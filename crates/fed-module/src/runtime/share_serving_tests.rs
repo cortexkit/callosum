@@ -385,7 +385,7 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
             matches!(class, Some(DeviceClass::Phone | DeviceClass::App)),
         );
         assert!(matches!(
-            harness.admission.share_authorize(&session.peer, "claustrum", "secret.deposit", None),
+            harness.admission.share_authorize(&session.peer, "claustrum", "secret.deposit", &Default::default(), None),
             Err("fed_not_exposed")
         ), "vault operations cannot be shared by {class:?}");
         phone.send(
@@ -2843,4 +2843,848 @@ async fn a_share_refusal_audit_append_failure_is_logged() {
     );
     drop(session);
     harness.cleanup();
+}
+
+/// The share sheet of a phone that has no access list. Its calls are allowed by
+/// what the running modules declare for phones, and the route is checked by a
+/// scripted daemon that answers like the real one.
+mod share_sheet {
+    use super::*;
+    use crate::{
+        android_proof::tests::{list_json, passed, SERIAL},
+        subc::{
+            scripted_daemon::{self, ScriptedDaemon},
+            CatalogDrainOffers, ModulePhoneDeclaration, PhoneAudience, PhoneOperation,
+            PhoneOperationSurface,
+        },
+    };
+    use fed_core::app_attest::{AttestedKey, Environment};
+    use serde_json::{json, Value};
+    use std::sync::atomic::AtomicU64;
+    use subc_protocol::FrameType;
+
+    const CHAT: &str = "occipital";
+    const ROOMS: &str = "prefrontal";
+    const SEND: &str = "session.enqueue_user_message";
+    const CHUNK: &str = "upload.chunk";
+    /// Declared for phones, but nothing a share sheet does.
+    const NOT_SHAREABLE: &str = "session.delete";
+
+    /// What the daemon lists: both modules, run by the process `spawn`.
+    #[derive(Clone)]
+    struct Modules {
+        generation: u64,
+        /// `None` while the modules restart.
+        spawn: Option<u64>,
+        digest: char,
+        declared: Vec<(&'static str, &'static str)>,
+        /// A module that the daemon starts for the first time.
+        first_start: bool,
+    }
+
+    impl Modules {
+        fn running(spawn: u64) -> Self {
+            Self {
+                generation: spawn,
+                spawn: Some(spawn),
+                digest: 'b',
+                declared: fed_core::profile::PHONE_SHARE_OPERATIONS
+                    .iter()
+                    .copied()
+                    .chain([(CHAT, NOT_SHAREABLE)])
+                    .collect(),
+                first_start: false,
+            }
+        }
+
+        fn declarations(
+            &self,
+            spawn: Option<u64>,
+        ) -> Arc<BTreeMap<String, ModulePhoneDeclaration>> {
+            let audiences: BTreeSet<_> =
+                [PhoneAudience::Phone, PhoneAudience::Simulator, PhoneAudience::App].into();
+            Arc::new(
+                [CHAT, ROOMS]
+                    .into_iter()
+                    .map(|module| {
+                        let operations = self
+                            .declared
+                            .iter()
+                            .filter(|(owner, _)| spawn.is_some() && *owner == module)
+                            .map(|(_, name)| {
+                                (
+                                    (PhoneOperationSurface::Management, (*name).to_owned()),
+                                    PhoneOperation {
+                                        audiences: audiences.clone(),
+                                        ..Default::default()
+                                    },
+                                )
+                            })
+                            .collect();
+                        let declaration = ModulePhoneDeclaration {
+                            operations,
+                            module_name: module.into(),
+                            management_descriptions: Default::default(),
+                            incarnation: spawn.map(|_| "daemon".into()),
+                            spawn,
+                            effective_digest: spawn.map(|_| self.digest.to_string().repeat(64)),
+                            unread: false,
+                        };
+                        (module.to_owned(), declaration)
+                    })
+                    .collect(),
+            )
+        }
+
+        fn catalog(&self) -> LocalCatalog {
+            let modules = [CHAT, ROOMS]
+                .into_iter()
+                .map(|module| {
+                    let operations = fed_core::profile::PHONE_SHARE_OPERATIONS
+                        .iter()
+                        .chain(&[(CHAT, NOT_SHAREABLE)])
+                        .filter(|(owner, _)| *owner == module)
+                        .map(|(_, name)| (*name).to_owned())
+                        .collect();
+                    let mut local = sender_local_module(module.into(), vec![], operations);
+                    if module == CHAT {
+                        local.operation_payload.insert(CHUNK.into(), 64);
+                    }
+                    local
+                })
+                .collect();
+            let mut catalog = sender_local_catalog(self.generation, modules);
+            catalog.phone_declarations = self.declarations(self.spawn);
+            if self.spawn.is_none() {
+                // The declarations of the process that ran before.
+                let before = (!self.first_start).then_some(7);
+                catalog.drain_offers = Some(CatalogDrainOffers {
+                    sharing: Default::default(),
+                    phone_declarations: self.declarations(before),
+                    modules: Arc::new([CHAT.to_owned(), ROOMS.to_owned()].into()),
+                });
+            }
+            catalog
+        }
+    }
+
+    /// What reached a module, and in which process.
+    #[derive(Clone)]
+    struct Received {
+        spawn: u64,
+        identity: subc_protocol::BindIdentity,
+        method: String,
+        framed: bool,
+    }
+
+    /// Answer the consumer as the daemon does. The process that runs now is
+    /// `running`, which the catalog of this computer may not know yet.
+    async fn serve_modules(
+        mut daemon: ScriptedDaemon,
+        running: Arc<AtomicU64>,
+        received: Arc<StdMutex<Vec<Received>>>,
+    ) {
+        let mut routes = HashMap::new();
+        let mut channel = scripted_daemon::FIRST_ROUTE_CHANNEL;
+        loop {
+            let frame = daemon.next_of(FrameType::Request).await;
+            let answer = |ty, body: Value| {
+                scripted_daemon::reply(
+                    ty,
+                    frame.header.channel,
+                    frame.header.epoch,
+                    frame.header.corr,
+                    serde_json::to_vec(&body).unwrap(),
+                )
+            };
+            if frame.header.channel != 0 {
+                let (spawn, identity) = &routes[&frame.header.channel];
+                let framed = frame.header.flags.is_binary();
+                let head: Value = if framed {
+                    subc_protocol::framed_body::decode(&frame.body).unwrap().0
+                } else {
+                    serde_json::from_slice(&frame.body).unwrap()
+                };
+                let method = head["method"].as_str().unwrap().to_owned();
+                received.lock().unwrap().push(Received {
+                    spawn: *spawn,
+                    identity: subc_protocol::BindIdentity::clone(identity),
+                    method: method.clone(),
+                    framed,
+                });
+                daemon.send(answer(FrameType::Response, json!({"done": method})));
+                continue;
+            }
+            let open: Value = serde_json::from_slice(&frame.body).unwrap();
+            let spawn = running.load(Ordering::SeqCst);
+            if open["expect_target"].is_object() && open["expect_target"]["spawn"] != spawn {
+                daemon.send(answer(
+                    FrameType::Error,
+                    json!({"code": "target_changed", "message": "spawn changed"}),
+                ));
+                continue;
+            }
+            let identity = serde_json::from_value(open["identity"].clone()).unwrap();
+            routes.insert(channel, (spawn, identity));
+            daemon.send(answer(
+                FrameType::Response,
+                json!({"op": "route.open", "route_channel": channel,
+                    "route_epoch": scripted_daemon::ROUTE_EPOCH,
+                    "target": {"kind": "spawn", "spawn": spawn, "incarnation": "daemon",
+                        "first_party": false, "authority_epoch": 1,
+                        "approved_declarations_digest": "0".repeat(64),
+                        "effective_declarations_digest": "b".repeat(64)}}),
+            ));
+            channel += 1;
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Proof {
+        None,
+        AppAttest,
+        /// An App Attest key of a development build.
+        Development,
+        Android,
+        /// Accepted once, then on Google's list of withdrawn keys.
+        AndroidWithdrawn,
+        /// Not decided, because the list was never loaded.
+        AndroidWaiting,
+    }
+
+    struct ShareSheet {
+        harness: Harness,
+        session: PeerSession,
+        _events: mpsc::Receiver<SessionEvent>,
+        context: SessionPreparation,
+        modules: tokio::task::JoinHandle<()>,
+        running: Arc<AtomicU64>,
+        received: Arc<StdMutex<Vec<Received>>>,
+        next_id: u64,
+        edits: u64,
+    }
+
+    impl ShareSheet {
+        async fn new(class: DeviceClass, proof: Proof) -> Self {
+            Self::with_daemon(class, proof, true).await
+        }
+
+        async fn with_daemon(class: DeviceClass, proof: Proof, target_pins: bool) -> Self {
+            let (dispatch, daemon) =
+                scripted_daemon::start_with_pin_capability("share-sheet", false, target_pins).await;
+            let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+            let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+            entry.device_class = Some(class);
+            harness.commit_access_fixture_roster(entry);
+            let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+            let (session, events, _, link) =
+                harness.peer_session_with_dispatch(None, None, &[], catalog, dispatch);
+            let context = SessionPreparation {
+                shared: Arc::clone(&session.shared),
+                peer: Arc::clone(&session.peer),
+                admission: Arc::clone(&session.link.admission),
+                execution_budget: Arc::clone(&link.execution_budget),
+                share_slot: Arc::clone(&link.share_slot),
+                before_hello: Arc::new(StdMutex::new(None)),
+            };
+            let running = Arc::new(AtomicU64::new(7));
+            let received = Arc::new(StdMutex::new(Vec::new()));
+            let modules = tokio::spawn(serve_modules(
+                daemon,
+                Arc::clone(&running),
+                Arc::clone(&received),
+            ));
+            let sheet = Self {
+                harness,
+                session,
+                _events: events,
+                context,
+                modules,
+                running,
+                received,
+                next_id: 0,
+                edits: 0,
+            };
+            sheet.prove(proof);
+            sheet.publish_pairing();
+            sheet.publish(&Modules::running(7)).await;
+            sheet
+        }
+
+        fn prove(&self, proof: Proof) {
+            let (store, peer) = (&self.harness.store, self.harness.peer_public);
+            let app_attest = |environment| AttestedKey {
+                public_key: [4; 65],
+                counter: 0,
+                environment,
+            };
+            let now = unix_now_ms();
+            match proof {
+                Proof::None => {
+                    assert!(store.roster_set_attestation(peer, None).unwrap());
+                }
+                Proof::AppAttest | Proof::Development => {
+                    let key = app_attest(if proof == Proof::AppAttest {
+                        Environment::Production
+                    } else {
+                        Environment::Development
+                    });
+                    assert!(store.roster_set_attestation(peer, Some(&key)).unwrap());
+                }
+                Proof::Android | Proof::AndroidWithdrawn => {
+                    store.android_put_list_for_test(now, &["b2"]);
+                    store.android_record_for_test(peer, &passed(now));
+                    if proof == Proof::AndroidWithdrawn {
+                        self.withdraw();
+                    }
+                }
+                Proof::AndroidWaiting => {
+                    store.android_record_for_test(peer, &passed(now));
+                }
+            }
+        }
+
+        /// Google lists the key of the phone's proof as withdrawn.
+        fn withdraw(&self) {
+            let changes = self
+                .harness
+                .store
+                .android_install_list(&list_json(&[SERIAL]), unix_now_ms())
+                .unwrap();
+            assert_eq!(changes.len(), 1);
+        }
+
+        /// Bring the running service in line with the stored pairing.
+        fn publish_pairing(&self) {
+            let (store, peer) = (&self.harness.store, self.harness.peer_public);
+            let entry = store.roster_entry(peer).unwrap().unwrap();
+            assert!(self.harness.admission.publish_roster_entry(entry));
+            self.session
+                .shared
+                .sharing
+                .register(store, peer, &self.harness.admission)
+                .unwrap();
+        }
+
+        /// Pair the same phone key again, without a proof.
+        fn store_new_pairing(&self) {
+            let peer = self.harness.peer_public;
+            let version = self
+                .harness
+                .store
+                .roster_entry(peer)
+                .unwrap()
+                .unwrap()
+                .roster_version;
+            assert!(crate::store::roster_cli_compare_and_grant(
+                &self.harness.root.join("store.db"),
+                &peer.to_hex(),
+                None,
+                version,
+            )
+            .unwrap());
+        }
+
+        async fn publish(&self, modules: &Modules) {
+            super::super::super::catalog::publish_catalog_if_changed(
+                &self.session.shared,
+                modules.catalog(),
+            )
+            .await
+            .unwrap();
+        }
+
+        /// Turn an operation on or off on the device's access screen.
+        fn switch(&mut self, module: &str, name: &str, enabled: bool) {
+            self.edits += 1;
+            let peer = self.harness.peer_public;
+            let store = &self.harness.store;
+            let choices = store.device_access_choices(peer).unwrap().unwrap();
+            let choice = serde_json::from_value(json!({"change": {"module": module,
+                "surface": "management", "name": name, "enabled": enabled}}))
+            .unwrap();
+            self.session
+                .shared
+                .sharing
+                .edit_device_access(
+                    store,
+                    peer,
+                    &choices,
+                    &format!("edit-{}", self.edits),
+                    |_, _| {
+                        Some((
+                            crate::store::DeviceAccessEdit::Append(vec![choice]),
+                            b"{}".to_vec(),
+                        ))
+                    },
+                )
+                .unwrap();
+        }
+
+        /// Put operations on the phone's access list for share connections.
+        fn list(&self, operations: &[(&str, &str)]) {
+            let entries: Vec<_> = operations
+                .iter()
+                .map(|(module, operation)| ExposeEntry::Operation {
+                    module: (*module).into(),
+                    operation: (*operation).into(),
+                })
+                .collect();
+            let mut state = self.harness.admission.lock_state();
+            state.static_expose = entries.clone().into();
+            state.share_operations = entries.into();
+        }
+
+        async fn phone(&self) -> Phone {
+            let mut phone = Phone::open_v2(&self.context, &self.harness.phone_keypair).await;
+            phone.ready().await;
+            phone
+        }
+
+        fn id(&mut self) -> String {
+            self.next_id += 1;
+            share_id(self.next_id)
+        }
+
+        async fn call(&mut self, phone: &mut Phone, module: &str, method: &str) -> FedFrame {
+            let id = self.id();
+            call(phone, &id, module, method).await
+        }
+
+        /// Send a call and hold it between its admission and its last check
+        /// while `change` happens. Returns the answer.
+        async fn call_during(
+            &mut self,
+            phone: &mut Phone,
+            id: &str,
+            change: impl AsyncFnOnce(&mut Self),
+        ) -> FedFrame {
+            let (entered, reached) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            *self.harness.admission.before_final_start.lock().unwrap() = Some((entered, wait));
+            send(phone, id, CHAT, SEND).await;
+            timeout(Duration::from_secs(30), reached)
+                .await
+                .expect("the call is admitted")
+                .unwrap();
+            change(self).await;
+            release.send(()).unwrap();
+            phone.next().await
+        }
+
+        fn received(&self) -> Vec<Received> {
+            self.received.lock().unwrap().clone()
+        }
+
+        fn finish(self) {
+            self.modules.abort();
+            drop(self.session);
+            self.harness.cleanup();
+        }
+    }
+
+    async fn send(phone: &mut Phone, id: &str, module: &str, method: &str) {
+        phone
+            .send(
+                &share_call_header(id, module).unwrap(),
+                &serde_json::to_vec(&json!({"method": method, "params": {}})).unwrap(),
+            )
+            .await;
+    }
+
+    async fn call(phone: &mut Phone, id: &str, module: &str, method: &str) -> FedFrame {
+        send(phone, id, module, method).await;
+        phone.next().await
+    }
+
+    fn answered(frame: &FedFrame, method: &str) {
+        assert!(
+            matches!(
+                frame.header,
+                FedHeader::ShareResult { kind: ShareResultKind::Response, never_ran: false, .. }
+            ),
+            "{method}: {frame:?}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            json!({"done": method})
+        );
+    }
+
+    /// A refusal that a later attempt can't change by itself.
+    fn not_allowed(frame: &FedFrame, why: &str) {
+        let code = serde_json::from_slice::<Value>(&frame.body).unwrap()["code"].clone();
+        assert!(
+            matches!(
+                frame.header,
+                FedHeader::ShareResult { kind: ShareResultKind::Error, never_ran: true, .. }
+            ) && (code == "fed_not_exposed" || code == "fed_unknown_module"),
+            "{why}: {frame:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_proven_phone_without_a_list_uploads_and_sends() {
+        for (proof, target_pins) in [
+            (Proof::AppAttest, true),
+            (Proof::Android, true),
+            // A daemon that can't pin still names the process it opened.
+            (Proof::AppAttest, false),
+        ] {
+            let mut sheet = ShareSheet::with_daemon(DeviceClass::Phone, proof, target_pins).await;
+            let mut phone = sheet.phone().await;
+            let mut expected = Vec::new();
+            for (module, method) in fed_core::profile::PHONE_SHARE_OPERATIONS {
+                expected.push(((*method).to_owned(), *method == CHUNK));
+                let reply = if *method == CHUNK {
+                    let body = subc_protocol::framed_body::encode(
+                        &json!({"method": method, "params": {}}),
+                        &[0, 255, 7],
+                    )
+                    .unwrap();
+                    let id = sheet.id();
+                    share_v2_send_to_module(&mut phone, &id, module, &body).await
+                } else {
+                    sheet.call(&mut phone, module, method).await
+                };
+                answered(&reply, method);
+            }
+            let received = sheet.received();
+            let calls: Vec<_> = received
+                .iter()
+                .map(|call| (call.method.clone(), call.framed))
+                .collect();
+            assert_eq!(calls, expected);
+            for call in received {
+                assert_eq!(call.spawn, 7);
+                assert_eq!(
+                    call.identity.harness,
+                    format!("fed-phone:{}", sheet.harness.peer_public.fingerprint())
+                );
+                assert_eq!(call.identity.build_class, None, "a share route carries no mark");
+            }
+            sheet.finish();
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_phone_whose_pairing_proved_the_genuine_app_needs_no_list() {
+        for (class, proof) in [
+            (DeviceClass::Phone, Proof::None),
+            (DeviceClass::Phone, Proof::Development),
+            (DeviceClass::Phone, Proof::AndroidWithdrawn),
+            (DeviceClass::Phone, Proof::AndroidWaiting),
+            (DeviceClass::Sim, Proof::AppAttest),
+            (DeviceClass::App, Proof::AppAttest),
+            (DeviceClass::Computer, Proof::AppAttest),
+        ] {
+            let mut sheet = ShareSheet::new(class, proof).await;
+            let mut phone = sheet.phone().await;
+            let reply = sheet.call(&mut phone, CHAT, SEND).await;
+            not_allowed(&reply, &format!("{class:?} with {proof:?}"));
+            assert!(sheet.received().is_empty());
+            sheet.finish();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proof_of_an_earlier_pairing_does_not_count() {
+        for proof in [Proof::AppAttest, Proof::Android] {
+            let mut sheet = ShareSheet::new(DeviceClass::Phone, proof).await;
+            sheet.store_new_pairing();
+            sheet.publish_pairing();
+            let mut phone = sheet.phone().await;
+            not_allowed(&sheet.call(&mut phone, CHAT, SEND).await, "paired again");
+            assert!(sheet.received().is_empty());
+            // The new pairing's own proof counts again.
+            sheet.prove(proof);
+            answered(&sheet.call(&mut phone, CHAT, SEND).await, SEND);
+            sheet.finish();
+        }
+    }
+
+    /// Between storing a new pairing and publishing it, the person's choices in
+    /// memory are still those for the pairing before.
+    #[tokio::test]
+    async fn a_new_pairing_waits_until_its_choices_are_loaded() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        sheet.store_new_pairing();
+        sheet.prove(Proof::AppAttest);
+        let mut phone = sheet.phone().await;
+        error(&sheet.call(&mut phone, CHAT, SEND).await, "fed_not_ready", true);
+        sheet.publish_pairing();
+        answered(&sheet.call(&mut phone, CHAT, SEND).await, SEND);
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_proof_never_allows_a_call() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        let mut phone = sheet.phone().await;
+        let db = rusqlite::Connection::open(sheet.harness.root.join("store.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA ignore_check_constraints = 1; UPDATE roster SET attest_public_key = x'04';",
+        )
+        .unwrap();
+        error(&sheet.call(&mut phone, CHAT, SEND).await, "fed_not_ready", true);
+        assert!(sheet.received().is_empty());
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn only_operations_that_are_both_fixed_and_declared_are_allowed() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        let mut phone = sheet.phone().await;
+        not_allowed(
+            &sheet.call(&mut phone, CHAT, NOT_SHAREABLE).await,
+            "declared, but not for the share sheet",
+        );
+        // The fixed list names an operation together with its module.
+        not_allowed(&sheet.call(&mut phone, ROOMS, SEND).await, "another module");
+        let mut modules = Modules::running(7);
+        modules.generation = 8;
+        modules.declared.retain(|(_, name)| *name != SEND);
+        sheet.publish(&modules).await;
+        not_allowed(&sheet.call(&mut phone, CHAT, SEND).await, "not declared");
+        assert!(sheet.received().is_empty());
+        answered(&sheet.call(&mut phone, ROOMS, "rooms.post").await, "rooms.post");
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn a_switch_that_is_off_stops_both_ways_and_a_replay_keeps_its_answer() {
+        for listed in [false, true] {
+            let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+            if listed {
+                sheet.list(&[(CHAT, SEND)]);
+            }
+            let mut phone = sheet.phone().await;
+            let id = sheet.id();
+            let first = call(&mut phone, &id, CHAT, SEND).await;
+            answered(&first, SEND);
+            sheet.switch(CHAT, SEND, false);
+            not_allowed(&sheet.call(&mut phone, CHAT, SEND).await, "switched off");
+            let replay = call(&mut phone, &id, CHAT, SEND).await;
+            assert_eq!((replay.header, replay.body), (first.header, first.body));
+            assert_eq!(sheet.received().len(), 1);
+            sheet.switch(CHAT, SEND, true);
+            answered(&sheet.call(&mut phone, CHAT, SEND).await, SEND);
+            sheet.finish();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_after_admission_is_retryable_and_the_new_process_gets_nothing() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        let mut phone = sheet.phone().await;
+        let id = sheet.id();
+        let restarting = Modules {
+            generation: 8,
+            spawn: None,
+            ..Modules::running(7)
+        };
+        let reply = sheet
+            .call_during(&mut phone, &id, async |sheet| sheet.publish(&restarting).await)
+            .await;
+        error(&reply, "fed_not_ready", true);
+        sheet.publish(&Modules::running(9)).await;
+        sheet.running.store(9, Ordering::SeqCst);
+        // A whole restart between the two checks.
+        let reply = sheet
+            .call_during(&mut phone, &id, async |sheet| {
+                sheet.publish(&Modules::running(10)).await;
+                sheet.running.store(10, Ordering::SeqCst);
+            })
+            .await;
+        error(&reply, "fed_not_ready", true);
+        // A restart that only the daemon knows of yet.
+        sheet.running.store(11, Ordering::SeqCst);
+        error(&call(&mut phone, &id, CHAT, SEND).await, "fed_not_ready", true);
+        assert!(sheet.received().is_empty(), "no new process got the call");
+        // The same id runs once the computer has read the new catalog.
+        sheet.publish(&Modules::running(11)).await;
+        answered(&call(&mut phone, &id, CHAT, SEND).await, SEND);
+        assert_eq!(
+            sheet.received().iter().map(|call| call.spawn).collect::<Vec<_>>(),
+            [11]
+        );
+        sheet.finish();
+    }
+
+    /// A daemon without pins opens a route to whatever process runs. The route
+    /// names that process, and the call is not sent on it.
+    #[tokio::test]
+    async fn an_unpinned_route_to_another_process_gets_nothing() {
+        let mut sheet =
+            ShareSheet::with_daemon(DeviceClass::Phone, Proof::AppAttest, false).await;
+        let mut phone = sheet.phone().await;
+        sheet.running.store(8, Ordering::SeqCst);
+        error(&sheet.call(&mut phone, CHAT, SEND).await, "fed_not_ready", true);
+        assert!(sheet.received().is_empty());
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn a_module_that_is_not_back_yet_is_not_a_refusal() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        let mut phone = sheet.phone().await;
+        for first_start in [false, true] {
+            let restarting = Modules {
+                generation: 8 + u64::from(first_start),
+                spawn: None,
+                first_start,
+                ..Modules::running(7)
+            };
+            sheet.publish(&restarting).await;
+            error(&sheet.call(&mut phone, CHAT, SEND).await, "fed_not_ready", true);
+            not_allowed(
+                &sheet.call(&mut phone, CHAT, NOT_SHAREABLE).await,
+                "a restart doesn't widen the fixed list",
+            );
+        }
+        // Before the first read of the catalog, nobody knows the declarations.
+        sheet.session.shared.catalog_tx.send_replace(None);
+        error(&sheet.call(&mut phone, CHAT, SEND).await, "fed_not_ready", true);
+        assert!(sheet.received().is_empty());
+        sheet.finish();
+
+        // An operation that was switched off before the restart stays refused.
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        let mut phone = sheet.phone().await;
+        sheet.switch(CHAT, SEND, false);
+        let restarting = Modules {
+            generation: 8,
+            spawn: None,
+            ..Modules::running(7)
+        };
+        sheet.publish(&restarting).await;
+        not_allowed(&sheet.call(&mut phone, CHAT, SEND).await, "off before the restart");
+        // A phone without a proof hears no either way.
+        sheet.switch(CHAT, SEND, true);
+        sheet.prove(Proof::None);
+        not_allowed(&sheet.call(&mut phone, CHAT, SEND).await, "no proof");
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn choices_that_are_not_loaded_yet_are_not_a_refusal() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+        let mut phone = sheet.phone().await;
+        sheet.harness.admission.lock_state().device_access = None;
+        error(&sheet.call(&mut phone, CHAT, SEND).await, "fed_not_ready", true);
+        assert!(sheet.received().is_empty());
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn whatever_ends_the_permission_after_admission_stops_the_call() {
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            Withdrawn,
+            PairedAgain,
+            PairedAgainWithProof,
+            Unpaired,
+            SwitchedOff,
+            SwitchedOffAndOn,
+            NewDeclaration,
+            DeclarationGone,
+        }
+        for (change, code) in [
+            (Change::Withdrawn, "fed_not_exposed"),
+            (Change::PairedAgain, "fed_not_exposed"),
+            (Change::PairedAgainWithProof, "fed_not_ready"),
+            (Change::Unpaired, "fed_not_exposed"),
+            (Change::SwitchedOff, "fed_not_exposed"),
+            (Change::SwitchedOffAndOn, "fed_not_ready"),
+            (Change::NewDeclaration, "fed_not_ready"),
+            (Change::DeclarationGone, "fed_not_exposed"),
+        ] {
+            let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::Android).await;
+            let mut phone = sheet.phone().await;
+            let id = sheet.id();
+            let reply = sheet
+                .call_during(&mut phone, &id, async |sheet| match change {
+                    Change::Withdrawn => sheet.withdraw(),
+                    Change::PairedAgain | Change::PairedAgainWithProof => {
+                        sheet.store_new_pairing();
+                        if matches!(change, Change::PairedAgainWithProof) {
+                            sheet.prove(Proof::Android);
+                        }
+                        sheet.publish_pairing();
+                    }
+                    Change::Unpaired => {
+                        let mut entry = sheet.harness.admission.roster_entry().unwrap();
+                        entry.provenance = Provenance::Local(LocalTrust::Revoked);
+                        sheet.harness.admission.lock_state().roster_entry = Some(entry);
+                    }
+                    Change::SwitchedOff => sheet.switch(CHAT, SEND, false),
+                    Change::SwitchedOffAndOn => {
+                        sheet.switch(CHAT, SEND, false);
+                        sheet.switch(CHAT, SEND, true);
+                    }
+                    Change::NewDeclaration | Change::DeclarationGone => {
+                        let mut modules = Modules {
+                            generation: 8,
+                            digest: 'c',
+                            ..Modules::running(7)
+                        };
+                        if matches!(change, Change::DeclarationGone) {
+                            modules.declared.retain(|(_, name)| *name != SEND);
+                        }
+                        sheet.publish(&modules).await;
+                    }
+                })
+                .await;
+            let answer: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(answer["code"], code, "{change:?}: {reply:?}");
+            error(&reply, code, true);
+            assert!(sheet.received().is_empty(), "{change:?}");
+            sheet.finish();
+        }
+    }
+
+    /// The last check is over, but the call still waits for its route.
+    #[tokio::test]
+    async fn a_withdrawal_after_the_last_check_stops_the_route() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::Android).await;
+        let gate = sheet.session.shared.dispatch.gate_dispatches();
+        let mut phone = sheet.phone().await;
+        let id = sheet.id();
+        send(&mut phone, &id, CHAT, SEND).await;
+        dispatched(&sheet.session.shared.dispatch, 1).await;
+        sheet.withdraw();
+        sheet
+            .harness
+            .store
+            .management_signals
+            .android_proofs()
+            .state_changed(sheet.harness.peer_public);
+        gate.add_permits(1);
+        error(&phone.next().await, "fed_not_ready", true);
+        assert!(sheet.received().is_empty());
+        sheet.finish();
+    }
+
+    #[tokio::test]
+    async fn a_phone_with_a_list_needs_neither_a_proof_nor_a_declaration() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::None).await;
+        sheet.list(&[(CHAT, NOT_SHAREABLE), (CHAT, SEND)]);
+        let mut modules = Modules::running(7);
+        modules.generation = 8;
+        modules.declared.clear();
+        sheet.publish(&modules).await;
+        let mut phone = sheet.phone().await;
+        for method in [NOT_SHAREABLE, SEND] {
+            answered(&sheet.call(&mut phone, CHAT, method).await, method);
+        }
+        not_allowed(&sheet.call(&mut phone, CHAT, "upload.begin").await, "not listed");
+        // Its calls are not tied to a process, so they follow a restart.
+        sheet.running.store(8, Ordering::SeqCst);
+        let id = sheet.id();
+        answered(
+            &sheet.call_during(&mut phone, &id, async |_| {}).await,
+            SEND,
+        );
+        sheet.finish();
+    }
 }

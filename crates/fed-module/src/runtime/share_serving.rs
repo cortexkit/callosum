@@ -1,8 +1,11 @@
 //! Share connections never install an ordinary session or enter its recovery path.
 
 use super::*;
-use crate::forwarder::{LocalDispatch, SurfaceDispatch, FED_NOT_READY};
-use crate::store::{AuditEvent, ShareAdmit, ShareReply, ShareRequest};
+use crate::device_access::Operation;
+use crate::forwarder::{
+    LocalDispatch, PreparedDispatch, RelayTarget, SurfaceDispatch, FED_NOT_READY,
+};
+use crate::store::{AuditEvent, PairingProof, ShareAdmit, ShareReply, ShareRequest};
 use fed_core::share::*;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -105,31 +108,40 @@ impl PeerAdmission {
     }
 
     /// Unlike ordinary dispatch, this fence has no dependency on the app's session generation.
+    ///
+    /// The phone's access list is asked first. A call that the list doesn't
+    /// allow is allowed by the module's own declaration, if `facts` and the
+    /// current state fulfil that rule (see [`Self::share_declared_locked`]).
+    /// With `expected`, the authority of an earlier check, nothing that check
+    /// rested on may have changed since.
     pub(super) fn share_authorize(
         &self,
         peer: &Peer,
         module: &str,
         method: &str,
-        expected: Option<&(DispatchAuthoritySnapshot, u64)>,
-    ) -> Result<(DispatchAuthoritySnapshot, u64), &'static str> {
+        facts: &ShareFacts,
+        expected: Option<&ShareAuthority>,
+    ) -> Result<ShareAuthority, &'static str> {
         let _barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
         // If the device's choices become unavailable, an otherwise authorized
         // call should retry even though the capability generation changed.
         let pending = Self::device_access_pending_locked(&state);
-        let operation =
-            crate::device_access::Operation::for_call(CallSurfaceKind::Management, module, method);
+        let operation = Operation::for_call(CallSurfaceKind::Management, module, method);
+        let changed = expected.is_some_and(|expected| {
+            let snapshot = &expected.snapshot;
+            state.authority_generation != snapshot.authority_generation
+                || (!pending && !Self::grant_unchanged_locked(&state, snapshot, &operation))
+                || local.generation != snapshot.local_membership_generation
+                || state.share_generation != expected.share_generation
+        });
+        let was_listed = expected.is_some_and(|expected| expected.declared.is_none());
         if !Self::share_transport_supported_locked(&state)
             || !local.allows_new
             || !self.new_session_allowed_locked(&state, unix_now_ms())
             || !Self::effective_verified_locked(&state)
-            || expected.is_some_and(|(snapshot, share_generation)| {
-                state.authority_generation != snapshot.authority_generation
-                    || (!pending && !Self::grant_unchanged_locked(&state, snapshot, &operation))
-                    || local.generation != snapshot.local_membership_generation
-                    || state.share_generation != *share_generation
-            })
+            || (was_listed && changed)
         {
             return Err("fed_not_exposed");
         }
@@ -143,6 +155,72 @@ impl PeerAdmission {
         {
             return Err("fed_not_exposed");
         }
+        let (level, device_enabled, declared) =
+            match Self::share_listed_locked(&mut state, peer, &operation, pending) {
+                // Share connections do not verify that a phone runs a release
+                // build, so the list is judged without any proof.
+                Ok(enabled) => (ProofLevel::None, enabled, None),
+                Err(code) if was_listed || code == FED_NOT_READY => return Err(code),
+                Err(code) => {
+                    let declared =
+                        Self::share_declared_locked(&mut state, module, method, facts, code)?;
+                    let enabled = Self::device_enabled_locked(&mut state, SHARE_PROOF_LEVEL);
+                    (SHARE_PROOF_LEVEL, enabled, Some(declared))
+                }
+            };
+        // The call is allowed now, but not by what allowed it before: the
+        // module has a new process, say, or the phone was paired again. A new
+        // attempt is judged and placed on the new state.
+        if expected
+            .and_then(|expected| expected.declared.as_ref())
+            .is_some_and(|before| changed || declared.as_ref() != Some(before))
+        {
+            return Err(FED_NOT_READY);
+        }
+        let share_generation = state.share_generation;
+        let capability_generation = state.capability_generation;
+        let grant_lease = state.grant_history.lease(capability_generation, level);
+        // Build the captured generations under this same lock, not a later snapshot.
+        let snapshot = DispatchAuthoritySnapshot {
+            device_class: state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class),
+            effective_verified: true,
+            org_grant_exposure: state.org_grant_exposure.clone(),
+            static_expose: Arc::clone(&state.static_expose),
+            exposure_indeterminate: false,
+            session_generation: 0,
+            authority_generation: state.authority_generation,
+            capability_generation,
+            local_membership_generation: local.generation,
+            exposure_provenance: state.exposure_provenance,
+            exposure_generation: state.exposure_generation,
+            // Share connections do not use named sharing switches.
+            unavailable_modules: Default::default(),
+            restart_offers: None,
+            // The one declared grant is kept beside the snapshot.
+            declared_grants: None,
+            device_access_pending: false,
+            device_enabled,
+            grant_lease: Some(grant_lease),
+        };
+        Ok(ShareAuthority {
+            snapshot,
+            share_generation,
+            declared,
+        })
+    }
+
+    /// Whether the phone's access list allows the call and its switch isn't
+    /// off. Returns the operations that are switched on.
+    fn share_listed_locked(
+        state: &mut PeerAdmissionState,
+        peer: &Peer,
+        operation: &Operation,
+        pending: bool,
+    ) -> Result<Option<Arc<BTreeSet<Operation>>>, &'static str> {
+        let (module, method) = (operation.module.as_str(), operation.name.as_str());
         if !peer.configured_module(
             module,
             &state.static_expose,
@@ -173,45 +251,157 @@ impl PeerAdmission {
         if pending {
             return Err(FED_NOT_READY);
         }
-        // Share connections do not verify that a phone runs a release build.
         // Apply choices to the profile allowlist without granting declarations.
-        let device_enabled = Self::device_enabled_locked(&mut state, ProofLevel::None);
+        let device_enabled = Self::device_enabled_locked(state, ProofLevel::None);
         if device_enabled
             .as_ref()
-            .is_some_and(|enabled| !enabled.contains(&operation))
+            .is_some_and(|enabled| !enabled.contains(operation))
         {
             return Err("fed_not_exposed");
         }
-        let share_generation = state.share_generation;
-        let capability_generation = state.capability_generation;
-        let grant_lease = state
-            .grant_history
-            .lease(capability_generation, ProofLevel::None);
-        // Build the captured generations under this same lock, not a later snapshot.
-        let snapshot = DispatchAuthoritySnapshot {
-            device_class: state
-                .roster_entry
-                .as_ref()
-                .and_then(|entry| entry.device_class),
-            effective_verified: true,
-            org_grant_exposure: state.org_grant_exposure.clone(),
-            static_expose: Arc::clone(&state.static_expose),
-            exposure_indeterminate: false,
-            session_generation: 0,
-            authority_generation: state.authority_generation,
-            capability_generation,
-            local_membership_generation: local.generation,
-            exposure_provenance: state.exposure_provenance,
-            exposure_generation: state.exposure_generation,
-            // Share connections do not use named sharing switches.
-            unavailable_modules: Default::default(),
-            restart_offers: None,
-            declared_grants: None,
-            device_access_pending: false,
-            device_enabled,
-            grant_lease: Some(grant_lease),
+        Ok(device_enabled)
+    }
+
+    /// Whether the running module's declaration allows a call that the access
+    /// list doesn't: the operation is on the fixed list for share sheets, the
+    /// module declares it for phones, the phone's current pairing proved the
+    /// genuine app, and the person hasn't switched it off.
+    ///
+    /// `refusal` is the list's answer, and stays the answer when this rule
+    /// doesn't allow the call either. While something is only missing for now,
+    /// the phone hears that it can try again, not that it may not.
+    fn share_declared_locked(
+        state: &mut PeerAdmissionState,
+        module: &str,
+        method: &str,
+        facts: &ShareFacts,
+        refusal: &'static str,
+    ) -> Result<DeclaredShare, &'static str> {
+        let Some(entry) = state.roster_entry.as_ref().filter(|entry| {
+            entry.device_class == Some(DeviceClass::Phone)
+                && fed_core::profile::PHONE_SHARE_OPERATIONS.contains(&(module, method))
+        }) else {
+            return Err(refusal);
         };
-        Ok((snapshot, share_generation))
+        let proof = match &facts.proof {
+            StoredPairingProof::Absent => return Err(refusal),
+            // The state here still belongs to the pairing before this proof,
+            // and so do the person's choices in it.
+            StoredPairingProof::Accepted(proof) if proof.roster_version != entry.roster_version => {
+                return Err(FED_NOT_READY)
+            }
+            StoredPairingProof::Unreadable => return Err(FED_NOT_READY),
+            StoredPairingProof::Accepted(proof) => proof.clone(),
+        };
+        let Some(catalog) = facts.catalog.as_ref() else {
+            return Err(FED_NOT_READY);
+        };
+        if state.exposure_indeterminate || Self::device_access_pending_locked(state) {
+            return Err(FED_NOT_READY);
+        }
+        let fence = Self::access_projection_locked(state, SHARE_PROOF_LEVEL)
+            .and_then(|projection| projection.declared_grants.as_ref())
+            .and_then(|grants| grants.fence_for(CallSurfaceKind::Management, module, method))
+            .cloned();
+        if let Some(fence) = fence {
+            // Grants are installed before the catalog that they came from is
+            // published. Until then, no route can be pinned to their process.
+            return if fence.matches_catalog(catalog, module) {
+                Ok(DeclaredShare { fence, proof })
+            } else {
+                Err(FED_NOT_READY)
+            };
+        }
+        let declared_before_restart = Self::restart_offers_locked(state, SHARE_PROOF_LEVEL)
+            .is_some_and(|offers| offers.declares(CallSurfaceKind::Management, module, method));
+        // A module that starts for the first time has not declared anything
+        // yet, and a declaration that could not be read says nothing either.
+        let declaration_unknown = state
+            .device_access
+            .as_ref()
+            .and_then(|input| input.offered().declarations.get(module))
+            .is_some_and(|declaration| {
+                declaration.unread
+                    || (state.draining_offer_modules.contains(module)
+                        && declared_operations::fence(declaration).is_none())
+            });
+        Err(if declared_before_restart || declaration_unknown {
+            FED_NOT_READY
+        } else {
+            refusal
+        })
+    }
+}
+
+/// The level of a share call that a declaration allows: it may use declared
+/// operations, but its route never carries the mark of a proven session.
+const SHARE_PROOF_LEVEL: ProofLevel = ProofLevel::OffersOnly;
+
+/// What the store says about the proof that came with a phone's pairing.
+#[derive(Debug, Default)]
+pub(super) enum StoredPairingProof {
+    #[default]
+    Absent,
+    /// The read failed, so nothing is known. It never allows a call.
+    Unreadable,
+    Accepted(PairingProof),
+}
+
+/// What a share call is judged by besides the peer's admission state. It is
+/// read first, because no store read may happen under the admission lock.
+#[derive(Default)]
+pub(super) struct ShareFacts {
+    pub(super) proof: StoredPairingProof,
+    /// `None` until the local catalog has been read.
+    pub(super) catalog: Option<Arc<LocalCatalog>>,
+}
+
+impl ShareFacts {
+    /// Blocking.
+    fn read(
+        store: &FedStore,
+        peer: PublicKey,
+        module: &str,
+        method: &str,
+        catalog: Option<Arc<LocalCatalog>>,
+    ) -> Self {
+        let proof = if fed_core::profile::PHONE_SHARE_OPERATIONS.contains(&(module, method)) {
+            match store.pairing_proof(peer) {
+                Ok(proof) => proof.map_or(StoredPairingProof::Absent, StoredPairingProof::Accepted),
+                Err(error) => {
+                    tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                        "could not read a phone's proof of the genuine app for a share call");
+                    StoredPairingProof::Unreadable
+                }
+            }
+        } else {
+            StoredPairingProof::Absent
+        };
+        Self { proof, catalog }
+    }
+}
+
+/// The declaration that allows a share call, and the proof that let the phone
+/// use it. The call may only go to the process that `fence` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeclaredShare {
+    fence: DeclarationFence,
+    proof: PairingProof,
+}
+
+/// What a share call was allowed on, for the second check before it is sent.
+#[derive(Debug)]
+pub(super) struct ShareAuthority {
+    snapshot: DispatchAuthoritySnapshot,
+    share_generation: u64,
+    /// `None` if the access list allows the call.
+    declared: Option<DeclaredShare>,
+}
+
+fn current_catalog(shared: &Shared) -> Option<Arc<LocalCatalog>> {
+    match &*shared.catalog_tx.borrow() {
+        Some(Ok(catalog)) => Some(Arc::clone(catalog)),
+        _ => None,
     }
 }
 
@@ -520,6 +710,9 @@ async fn call(
     let digest = request_digest(&module, &canonical.bytes);
     let peer_fp = peer.public_key.fingerprint();
     let store = Arc::clone(&shared.store);
+    // What the pairing's proof is worth to this one call. It stays empty for a
+    // call that the access list allows, and a withdrawal empties it for good.
+    let proof_of_call = Arc::new(ReleaseProof::default());
     let admitted = {
         let store = Arc::clone(&store);
         let peer_fp = peer_fp.clone();
@@ -532,15 +725,33 @@ async fn call(
         let drain = Arc::clone(shared.health.serving_drain());
         let shutdown = shared.shutdown.clone();
         let federated_scopes = shared.dispatch.federated_scopes.get().is_some();
-        let payload_catalog = match &*shared.catalog_tx.borrow() {
-            Some(Ok(catalog)) => Some(Arc::clone(catalog)),
-            _ => None,
-        };
+        let payload_catalog = current_catalog(&shared);
+        let proof_of_call = Arc::clone(&proof_of_call);
         let deadline = std::time::Instant::now() + SHARE_STORE_BOUND;
         tokio::time::timeout(
             SHARE_STORE_BOUND,
             run_blocking("share admission", move || {
-                let pre_authorized = admission.share_authorize(&peer, &module, &method, None);
+                // Watch for a withdrawal before reading the proof, so that one
+                // right after the read isn't missed.
+                store
+                    .management_signals
+                    .android_proofs()
+                    .track_share_call(peer.public_key, &proof_of_call);
+                let facts = ShareFacts::read(
+                    &store,
+                    peer.public_key,
+                    &module,
+                    &method,
+                    payload_catalog.clone(),
+                );
+                let pre_authorized =
+                    admission.share_authorize(&peer, &module, &method, &facts, None);
+                if pre_authorized
+                    .as_ref()
+                    .is_ok_and(|authority| authority.declared.is_some())
+                {
+                    proof_of_call.raise(SHARE_PROOF_LEVEL);
+                }
                 store.share_admit(
                     ShareRequest {
                         peer: &peer_fp,
@@ -630,7 +841,8 @@ async fn call(
     };
     let dispatch = Arc::new(
         PeerDispatch::with_identity_provider(Arc::clone(&shared.dispatch), identity)
-            .with_federated_peer(peer.public_key),
+            .with_federated_peer(peer.public_key)
+            .with_release_proof(&proof_of_call),
     );
     let effect = fed_core::frame::EffectRef {
         incarnation: id.clone(),
@@ -642,63 +854,126 @@ async fn call(
     let deadline = Instant::now() + remaining;
     #[cfg(test)]
     admission.wait_before_final_start().await;
-    let (state, reply) = if shared.shutdown.is_cancelled()
-        || shared.health.serving_drain().is_draining()
-    {
-        ("not_run", ShareReply::error("fed_busy", true))
-    } else if let Err(code) = admission.share_authorize(&peer, &module, &method, Some(&authority)) {
-        let code = if code == FED_NOT_READY {
-            code
-        } else {
-            "fed_not_exposed"
-        };
-        ("not_run", ShareReply::error(code, true))
+    // Read before the check, so the check judges the grants that belong to this
+    // catalog or newer ones, and refuses if they differ.
+    let catalog = current_catalog(&shared);
+    let facts = if authority.declared.is_some() {
+        let store = Arc::clone(&store);
+        let peer = peer.public_key;
+        let (module, method, catalog) = (module.clone(), method.clone(), catalog.clone());
+        // A read that takes too long is a read that failed.
+        tokio::time::timeout_at(
+            deadline,
+            run_blocking("share proof read", move || {
+                ShareFacts::read(&store, peer, &module, &method, catalog)
+            }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(ShareFacts {
+            proof: StoredPairingProof::Unreadable,
+            catalog: None,
+        })
     } else {
-        let future = dispatch.call(
-            &effect,
-            &module,
-            CallSurfaceKind::Management,
-            canonical.bytes,
-            framed,
-        );
-        tokio::pin!(future);
-        let outcome = tokio::select! {
-            biased;
-            () = tokio::time::sleep_until(deadline) => {
-                dispatch.cancel(&effect).await;
-                None
-            }
-            result = &mut future => Some(result),
+        ShareFacts::default()
+    };
+    let final_check =
+        if shared.shutdown.is_cancelled() || shared.health.serving_drain().is_draining() {
+            Err("fed_busy")
+        } else {
+            admission
+                .share_authorize(&peer, &module, &method, &facts, Some(&authority))
+                .map_err(|code| {
+                    if code == FED_NOT_READY {
+                        code
+                    } else {
+                        "fed_not_exposed"
+                    }
+                })
         };
-        match outcome {
-            Some(crate::forwarder::DispatchOutcome::NotExposed) => {
-                // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
-                ("not_run", ShareReply::error("fed_not_exposed", true))
-            }
-            // Share result frames have no binary marker (fed-wire
-            // §8.10), so a module's binary flag does not travel on a share
-            // reply. The shareable operations reply with JSON.
-            Some(crate::forwarder::DispatchOutcome::Response { body, .. }) => {
-                ("recorded", cap_outcome(ShareResultKind::Response, body))
-            }
-            Some(crate::forwarder::DispatchOutcome::ModuleError(body)) => (
-                "recorded",
-                cap_outcome(
-                    ShareResultKind::Error,
-                    crate::forwarder::relayed_module_error_body(body),
+    let (state, reply) = match final_check {
+        Err(code) => ("not_run", ShareReply::error(code, true)),
+        Ok(authority) => {
+            let declared = authority.declared.is_some();
+            let future = match authority.declared {
+                // Only the process whose declaration allowed the call may get it.
+                // The dispatch opens a route to exactly that process and sends the
+                // call once, as it does for the app's own session.
+                Some(DeclaredShare { fence, .. }) => {
+                    let pin = catalog
+                        .filter(|_| dispatch.supports_target_pins())
+                        .and_then(|catalog| catalog.target_pin(&module));
+                    dispatch.call_prepared(
+                        &effect,
+                        &module,
+                        &method,
+                        CallSurfaceKind::Management,
+                        canonical.bytes,
+                        framed,
+                        PreparedDispatch {
+                            declaration_fence: Some(fence),
+                            relay_target: Some(
+                                pin.map_or(RelayTarget::Unpinned, RelayTarget::Pinned),
+                            ),
+                            ..PreparedDispatch::default()
+                        },
+                    )
+                }
+                None => dispatch.call(
+                    &effect,
+                    &module,
+                    CallSurfaceKind::Management,
+                    canonical.bytes,
+                    framed,
                 ),
-            ),
-            // Only `NotDispatched` carries the SDK's whole-call proof that
-            // no attempt reached the module (fed-wire §8.8, r6.11).
-            // `Unavailable` and `Internal` carry no such proof, so they
-            // fall through to ambiguous below.
-            Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
-                ("not_run", ShareReply::error("fed_target_unavailable", true))
+            };
+            tokio::pin!(future);
+            let outcome = tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline) => {
+                    dispatch.cancel(&effect).await;
+                    None
+                }
+                result = &mut future => Some(result),
+            };
+            match outcome {
+                Some(crate::forwarder::DispatchOutcome::NotExposed) => {
+                    // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
+                    ("not_run", ShareReply::error("fed_not_exposed", true))
+                }
+                // Share result frames have no binary marker (fed-wire
+                // §8.10), so a module's binary flag does not travel on a share
+                // reply. The shareable operations reply with JSON.
+                Some(crate::forwarder::DispatchOutcome::Response { body, .. }) => {
+                    ("recorded", cap_outcome(ShareResultKind::Response, body))
+                }
+                Some(crate::forwarder::DispatchOutcome::ModuleError(body)) => (
+                    "recorded",
+                    cap_outcome(
+                        ShareResultKind::Error,
+                        crate::forwarder::relayed_module_error_body(body),
+                    ),
+                ),
+                // Only `NotDispatched` carries the SDK's whole-call proof that
+                // no attempt reached the module (fed-wire §8.8, r6.11).
+                // `Unavailable` and `Internal` carry no such proof, so they
+                // fall through to ambiguous below.
+                // If a declaration allowed the call, the process that made it is
+                // most likely gone, so the phone hears that it can try again.
+                Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
+                    let code = if declared {
+                        FED_NOT_READY
+                    } else {
+                        "fed_target_unavailable"
+                    };
+                    ("not_run", ShareReply::error(code, true))
+                }
+                _ => (
+                    "ambiguous",
+                    ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false),
+                ),
             }
-            _ => (
-                "ambiguous",
-                ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false),
-            ),
         }
     };
     let duration = committed_at.elapsed().as_millis() as u64;

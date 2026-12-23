@@ -302,7 +302,8 @@ impl KeyListSource for HttpKeyList {
 struct LiveSession {
     peer: PublicKey,
     proof: Weak<ReleaseProof>,
-    rotate: RekeyTrigger,
+    /// Absent for a share call: its connection ends by itself within minutes.
+    rotate: Option<RekeyTrigger>,
 }
 
 /// When the next fetch may start after failures.
@@ -350,8 +351,21 @@ impl AndroidProofs {
         proof: &Arc<ReleaseProof>,
         rotate: RekeyTrigger,
     ) {
+        self.track(peer, proof, Some(rotate));
+    }
+
+    /// Remember the proof that a share call runs on, to take it from the call
+    /// when its phone's state changes.
+    pub(crate) fn track_share_call(&self, peer: PublicKey, proof: &Arc<ReleaseProof>) {
+        self.track(peer, proof, None);
+    }
+
+    fn track(&self, peer: PublicKey, proof: &Arc<ReleaseProof>, rotate: Option<RekeyTrigger>) {
         let mut sessions = lock(&self.sessions);
-        sessions.retain(|session| session.rotate.is_live() && session.proof.strong_count() > 0);
+        sessions.retain(|session| {
+            session.proof.strong_count() > 0
+                && session.rotate.as_ref().is_none_or(RekeyTrigger::is_live)
+        });
         sessions.push(LiveSession {
             peer,
             proof: Arc::downgrade(proof),
@@ -370,7 +384,9 @@ impl AndroidProofs {
             if let Some(proof) = session.proof.upgrade() {
                 proof.close();
             }
-            session.rotate.request();
+            if let Some(rotate) = &session.rotate {
+                rotate.request();
+            }
         }
     }
 
