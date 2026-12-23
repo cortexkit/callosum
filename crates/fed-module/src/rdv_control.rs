@@ -203,17 +203,31 @@ pub mod test_log {
         TEST_LOG.lock().unwrap()[mark..].to_vec()
     }
 
-    #[cfg(test)]
-    pub(crate) fn scoped_test_logger() -> (
-        tracing::subscriber::DefaultGuard,
-        Arc<Mutex<Vec<TestLogRecord>>>,
-    ) {
+    /// Keeps a [`scoped_test_logger`] in place until it's dropped.
+    pub struct ScopedTestLogger {
+        _current: tracing::subscriber::DefaultGuard,
+        _second: tracing::Dispatch,
+    }
+
+    /// Captures only what the calling thread logs, so tests that run at the same time don't
+    /// see each other's lines. With `#[tokio::test]` that includes the tasks the test spawns,
+    /// but not blocking tasks.
+    pub fn scoped_test_logger() -> (ScopedTestLogger, Arc<Mutex<Vec<TestLogRecord>>>) {
         use tracing_subscriber::layer::SubscriberExt;
         let records = Arc::default();
         let layer = TestLogLayer(Arc::clone(&records));
-        let guard =
-            tracing::subscriber::set_default(tracing_subscriber::Registry::default().with(layer));
-        (guard, records)
+        let dispatch = tracing::Dispatch::new(tracing_subscriber::Registry::default().with(layer));
+        let logger = ScopedTestLogger {
+            _current: tracing::dispatcher::set_default(&dispatch),
+            // While the process has only one subscriber, tracing asks just the thread that
+            // reaches a log line first whether it's wanted, and keeps that answer for every
+            // thread. Another test could switch a line off here. With a second subscriber
+            // alive, tracing asks all of them.
+            _second: tracing::Dispatch::new(
+                tracing_subscriber::Registry::default().with(TestLogLayer(Arc::default())),
+            ),
+        };
+        (logger, records)
     }
 
     #[cfg(test)]
