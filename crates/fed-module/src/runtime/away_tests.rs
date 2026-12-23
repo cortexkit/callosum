@@ -476,9 +476,15 @@ fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
     health.set_poisoned_epoch_for_peer(peer, "computer", None);
     health.set_gate_open_for_peer(peer, "computer");
     assert_eq!(health.status(), (false, false));
-    health.set_for_peer(peer, "computer", "closed:handshake_refused");
+    health.set_session_ended_for_peer(
+        peer,
+        "computer",
+        &CloseReason::Violation {
+            what: "bad frame".into(),
+        },
+    );
     health.set_for_peer(peer, "computer", "dialing");
-    assert!(health.status().1, "retry must not hide a handshake fault");
+    assert!(health.status().1, "retry must not hide a session fault");
     health.set_established_for_peer(peer, "computer", CarrierKind::Tcp);
     assert_eq!(health.status(), (false, false));
 }

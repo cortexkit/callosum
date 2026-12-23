@@ -807,11 +807,12 @@ reasons, separated by `;`. The reasons are:
 - **Update the Credential Vault: Connected Devices needs a newer version to
   start** (failing). Update Credential Vault and restart Connected Devices.
   The upgrade has not changed the old configuration or identity files.
-- **No paired device can be reached** (failing). No device is connected and
-  at least one paired device is down. Check this computer's network, then see
-  the problems below.
-- **No device connection is available** (failing). No device is connected and
-  at least one link is down. Check this computer's network.
+- **No paired device can be reached** (failing). No device is connected, and at
+  least one paired device is unavailable, which is explained below. A device
+  that's only asleep, closed or switched off never causes this.
+- **No device connection is available** (failing). No device is connected, and
+  at least one device that isn't paired is unavailable. Run
+  `ck callosum devices` to see which one.
 - **The device connection service refused the connection.** The CortexKit cloud
   refused this computer. When there are no paired devices, this makes health
   failing. Check that the computer is still enrolled in your account.
@@ -853,24 +854,33 @@ reasons, separated by `;`. The reasons are:
   doesn't import the old configuration or identity files. Check the reported
   error, then restart Connected Devices.
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
-  Some links are down while others work. See the problems below.
+  Another device is connected, but these can't be used until something
+  changes. A device is unavailable when its membership is suspended, or when it
+  was restored from a backup and neither your account's device list nor a new
+  pairing has confirmed it yet. A paired computer is also unavailable when the
+  two computers' records of earlier calls don't match, or when this computer
+  couldn't settle earlier calls with it.
 - **Could not find network addresses to share with paired devices.** The
   computer couldn't list its network interfaces. Check its network connection.
 - **The network route for incoming device connections was lost.** The router
   port mapping was lost. Devices still connect on the local network or through
   the relay. Check your router's UPnP setting, or turn off
   `/network/router_port_mapping`.
-- **A connection to a paired device failed.** A link to a device hit an error.
-  It reconnects by itself; if this stays, check that device.
+- **A connection to a paired device failed.** A connection ended because one
+  side sent something that the other can't accept, for example because their
+  versions don't fit together or one side refuses the other's membership. The
+  reason clears after the next good connection with that device. If it stays,
+  update CortexKit on both devices and check that the device is still paired.
 - **Could not exchange shared feature lists with a paired device.** The lists
   of modules that two paired computers offer each other couldn't be exchanged,
   so some of that computer's modules may be missing here. The health details
   for that device name the reason.
-- **A paired device's connection is paused.** A device stopped answering and
-  its link is paused until it comes back.
 
-A paired computer that's asleep, or a phone waiting to dial in, doesn't count
-as unavailable.
+A device that isn't connected is normal and leaves the health `ok`: a phone
+that sleeps, an app that's closed, or a computer that's asleep or switched off.
+The same goes for a lost network connection, and for a device that Connected
+Devices is waiting for or trying to reach. A device you removed from your
+account doesn't count at all.
 
 ### A phone can't connect
 

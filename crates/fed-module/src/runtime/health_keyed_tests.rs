@@ -8,7 +8,7 @@ fn same_named_peers_keep_independent_health_and_subscription_state() {
     let name = "shared-device-name";
 
     health.set_for_peer(first, name, "established");
-    health.set_for_peer(second, name, "closed:transport");
+    health.set_for_peer(second, name, "closed:restore_unconfirmed");
     health.subscription_opened_for_peer(first);
     health.subscription_opened_for_peer(second);
 
@@ -31,7 +31,7 @@ fn same_named_peers_keep_independent_health_and_subscription_state() {
     assert_eq!(first_entry["tunnel"], "established");
     assert_eq!(first_entry["subscriptions_live"], 1);
     assert_eq!(second_entry["name"], name);
-    assert_eq!(second_entry["tunnel"], "closed:transport");
+    assert_eq!(second_entry["tunnel"], "closed:restore_unconfirmed");
     assert_eq!(second_entry["subscriptions_live"], 1);
     assert_eq!(health.status(), (false, true));
 

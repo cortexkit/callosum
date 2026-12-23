@@ -18,6 +18,15 @@ fn assert_health_summary(
     assert!(summary.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
 }
 
+async fn assert_ok(health: &Arc<HealthState>, case: &str) {
+    let report = health.report_async().await;
+    assert_eq!(
+        (report.0, report.1.as_deref()),
+        (HealthStatus::Ok, None),
+        "{case}"
+    );
+}
+
 #[tokio::test]
 async fn health_summary_counts_only_down_paired_devices_as_unavailable() {
     let health = Arc::new(HealthState::default());
@@ -31,7 +40,7 @@ async fn health_summary_counts_only_down_paired_devices_as_unavailable() {
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Degraded,
-        "2 of 5 paired devices are unavailable",
+        "1 of 5 paired devices is unavailable",
     );
 }
 
@@ -54,7 +63,7 @@ async fn health_summary_counts_connected_computer_with_blocked_sharing_as_unavai
 #[tokio::test]
 async fn health_summary_names_no_reachable_paired_devices_when_failing() {
     let health = Arc::new(HealthState::default());
-    health.set("unreachable", "closed:transport");
+    health.set("unreachable", "closed:restore_unconfirmed");
     health.set("waiting", "awaiting_dial");
 
     assert_health_summary(
@@ -128,7 +137,7 @@ async fn health_summary_reports_elapsed_bus_outage_in_whole_minutes() {
 #[tokio::test(start_paused = true)]
 async fn health_summary_puts_failing_cause_first_and_limits_output_to_two_causes() {
     let health = Arc::new(HealthState::default());
-    health.set("unreachable", "closed:transport");
+    health.set("unreachable", "closed:restore_unconfirmed");
     health.set_identity_unavailable();
     health.note_bus_publish_failed();
     tokio::time::advance(Duration::from_secs(180)).await;
@@ -144,7 +153,7 @@ async fn health_summary_puts_failing_cause_first_and_limits_output_to_two_causes
 async fn health_summary_puts_module_wide_issue_before_partial_device_outage() {
     let health = Arc::new(HealthState::default());
     health.set("connected", "established");
-    health.set("unreachable", "closed:transport");
+    health.set("unreachable", "closed:restore_unconfirmed");
     health.note_bus_publish_failed();
     tokio::time::advance(Duration::from_secs(180)).await;
 
@@ -353,17 +362,30 @@ async fn health_summary_names_lost_incoming_connection_route() {
 }
 
 #[tokio::test]
-async fn health_summary_names_transport_fault_retained_while_computer_is_away() {
-    let health = Arc::new(HealthState::default());
-    let computer = DeviceKeypair::generate().unwrap().public();
-    health.set_computer_for_peer(computer, "computer", true);
-    health.set_for_peer(computer, "computer", "closed:transport");
-    health.set_for_peer(computer, "computer", "awaiting_dial");
-    assert_health_summary(
-        health.report_async().await,
-        HealthStatus::Degraded,
-        "A connection to a paired device failed",
-    );
+async fn health_summary_names_a_session_fault_until_the_next_good_session() {
+    for computer in [false, true] {
+        let health = Arc::new(HealthState::default());
+        let peer = DeviceKeypair::generate().unwrap().public();
+        health.set_computer_for_peer(peer, "device", computer);
+        health.set_session_ended_for_peer(
+            peer,
+            "device",
+            &CloseReason::Violation {
+                what: "bad frame".into(),
+            },
+        );
+        for waiting in ["awaiting_dial", "dialing", "away"] {
+            health.set_for_peer(peer, "device", waiting);
+            assert_health_summary(
+                health.report_async().await,
+                HealthStatus::Degraded,
+                "A connection to a paired device failed",
+            );
+        }
+        health.set_for_peer(peer, "device", "established");
+        health.set_session_ended_for_peer(peer, "device", &CloseReason::Stale);
+        assert_ok(&health, "a good session ends the fault").await;
+    }
 }
 
 #[tokio::test]
@@ -380,14 +402,182 @@ async fn health_summary_names_failed_shared_feature_exchange() {
 }
 
 #[tokio::test]
-async fn health_summary_names_a_paused_connection_without_counting_it_as_down() {
+async fn health_stays_ok_during_the_grace_time_after_a_session() {
     let health = Arc::new(HealthState::default());
     health.set_dormant("phone", Instant::now() + Duration::from_secs(30));
+    assert_ok(&health, "the grace time after a session").await;
+}
+
+/// Health for each state a paired device can be in, alone on this computer,
+/// both for a computer and for any other class (a phone, a desktop app, a
+/// simulator or an unknown class).
+#[tokio::test]
+async fn health_follows_the_table_of_device_states() {
+    const UNREACHABLE: Option<&str> = Some("No paired device can be reached");
+    const FAULT: Option<&str> = Some("A connection to a paired device failed");
+    enum State {
+        Label(&'static str),
+        Dormant,
+        Ended(CloseReason),
+        PoisonedEpoch,
+        ClosedGate(&'static str),
+    }
+    use State::*;
+
+    let ended_by = |code: &str| {
+        [
+            CloseReason::PeerBye { code: code.into() },
+            CloseReason::LocalBye { code: code.into() },
+            CloseReason::LocalClose { code: code.into() },
+        ]
+    };
+    // (state, summary for other classes, summary for a computer); no summary
+    // is `ok`.
+    let mut rows = vec![
+        (Label("established"), None, None),
+        (Dormant, None, None),
+        (Label("awaiting_dial"), None, None),
+        (Label("dialing"), None, None),
+        (Label("closed:dormant_grace_elapsed"), None, None),
+        (Label("closed:tombstoned"), None, None),
+        (
+            Label("closed:restore_unconfirmed"),
+            UNREACHABLE,
+            UNREACHABLE,
+        ),
+        (Label("fed_suspended"), UNREACHABLE, UNREACHABLE),
+        (PoisonedEpoch, None, UNREACHABLE),
+        (ClosedGate("store recovery pending"), None, UNREACHABLE),
+        (ClosedGate("session recovery incomplete"), None, UNREACHABLE),
+        (ClosedGate("peer session closed"), None, None),
+        (ClosedGate("no active session"), None, None),
+        (ClosedGate("peer entered dormant state"), None, None),
+        (ClosedGate("session recovery has not completed"), None, None),
+        (ClosedGate(SNAPSHOT_ABSENT_BYE), None, None),
+    ];
+    for reason in [
+        CloseReason::Stale,
+        CloseReason::LocalOverload { queue: "events" },
+        CloseReason::Transport {
+            what: "connection reset".into(),
+        },
+        CloseReason::TransportClosed { code: None },
+        CloseReason::TransportClosed { code: Some(4000) },
+    ] {
+        rows.push((Ended(reason), None, None));
+    }
+    rows.push((
+        Ended(CloseReason::Violation {
+            what: "bad frame".into(),
+        }),
+        FAULT,
+        FAULT,
+    ));
+    for code in [
+        SHUTDOWN_BYE,
+        FED_REKEY_BYE,
+        FED_REKEY_NEEDED_BYE,
+        DUPLICATE_SESSION_BYE,
+        SNAPSHOT_ABSENT_BYE,
+        STARTUP_BUFFER_OVERFLOW_BYE,
+        "fed_admission_fenced",
+        "fed_recovery_incomplete",
+        "a_code_this_version_does_not_know",
+    ] {
+        rows.extend(ended_by(code).map(|reason| (Ended(reason), None, None)));
+    }
+    for code in [
+        "fed_protocol_violation",
+        "fed_version_unsupported",
+        "fed_limits_unsupported",
+        "fed_feature_downgrade",
+        INCOMPATIBLE_DAEMON_BYE,
+        FED_SUSPENDED_BYE,
+        SENDER_MEMBERSHIP_FENCED_BYE,
+    ] {
+        rows.extend(ended_by(code).map(|reason| (Ended(reason), FAULT, FAULT)));
+    }
+    // The other side refusing this computer is a fault. This side sends the
+    // same code when the device itself was removed from the account.
+    let [by_peer, by_us, by_us_unsent] = ended_by(RECIPIENT_TOMBSTONED_BYE);
+    rows.push((Ended(by_peer), FAULT, FAULT));
+    rows.push((Ended(by_us), None, None));
+    rows.push((Ended(by_us_unsent), None, None));
+
+    for (state, other_class, computer_class) in &rows {
+        for (computer, expected) in [(false, other_class), (true, computer_class)] {
+            let health = Arc::new(HealthState::default());
+            let peer = DeviceKeypair::generate().unwrap().public();
+            health.set_computer_for_peer(peer, "device", computer);
+            let case = match state {
+                Label(label) => {
+                    health.set_for_peer(peer, "device", *label);
+                    (*label).to_owned()
+                }
+                Dormant => {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    health.set_dormant_for_peer(peer, "device", deadline);
+                    "dormant".to_owned()
+                }
+                Ended(reason) => {
+                    health.set_session_ended_for_peer(peer, "device", reason);
+                    format!("{reason:?}")
+                }
+                PoisonedEpoch => {
+                    health.set_poisoned_epoch_for_peer(peer, "device", Some("epoch".into()));
+                    "poisoned epoch".to_owned()
+                }
+                ClosedGate(reason) => {
+                    health.set_gate_closed_for_peer(peer, "device", *reason);
+                    format!("gate closed: {reason}")
+                }
+            };
+            let status = match *expected {
+                None => HealthStatus::Ok,
+                UNREACHABLE => HealthStatus::Failing,
+                _ => HealthStatus::Degraded,
+            };
+            let report = health.report_async().await;
+            assert_eq!(
+                (report.0, report.1.as_deref()),
+                (status, *expected),
+                "{case}, computer: {computer}"
+            );
+        }
+    }
+}
+
+/// A device removed from the account counts neither as unavailable nor as
+/// paired, whatever its last session left behind.
+#[tokio::test]
+async fn health_ignores_a_removed_device_beside_a_connected_one() {
+    let health = Arc::new(HealthState::default());
+    health.set("connected", "established");
+    let removed = DeviceKeypair::generate().unwrap().public();
+    health.set_computer_for_peer(removed, "removed", true);
+    health.set_session_ended_for_peer(
+        removed,
+        "removed",
+        &CloseReason::Violation {
+            what: "bad frame".into(),
+        },
+    );
+    health.set_gate_closed_for_peer(removed, "removed", RECIPIENT_TOMBSTONED_BYE);
+    health.set_for_peer(removed, "removed", "closed:tombstoned");
+    assert_ok(&health, "a removed device beside a connected one").await;
+
+    health.set("suspended", "fed_suspended");
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Degraded,
-        "A paired device's connection is paused",
+        "1 of 2 paired devices is unavailable",
     );
+
+    // Paired again, it starts without the old fault.
+    health.set_gate_closed_for_peer(removed, "removed", "no active session");
+    health.set_for_peer(removed, "removed", "awaiting_dial");
+    health.set("suspended", "established");
+    assert_ok(&health, "a removed device that was paired again").await;
 }
 
 #[tokio::test(start_paused = true)]
