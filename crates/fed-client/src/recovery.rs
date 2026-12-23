@@ -932,7 +932,7 @@ pub enum LiveReconcile {
 /// the session.
 ///
 /// The host passes a permit that keeps the peer's reconnect recovery out, so
-/// that never both settle the same row at once. The
+/// that this pass and that recovery never settle the same row at once. The
 /// session's reader must route status results to `pending`. The recovery pass
 /// that opened this session already checked that the peer's ledger still holds
 /// the newest recorded call, so that check is not repeated here.

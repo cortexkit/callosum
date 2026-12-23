@@ -263,8 +263,8 @@ impl Device {
             OriginCallError::Deadline => "timeout",
             OriginCallError::OutcomeUnknown { .. } => "no_answer",
             OriginCallError::NotSent => "not_sent",
-            // The connection has ended, or is about to because an earlier
-            // change got no answer. Either way the next one is awaited.
+            // The connection has ended, or it ends now because the outcome of
+            // an earlier change is unknown. The program connects again.
             OriginCallError::SessionClosed
             | OriginCallError::Coordinator(CoordinatorError::RecoveryRequired) => {
                 return self.unreachable(&error.to_string())

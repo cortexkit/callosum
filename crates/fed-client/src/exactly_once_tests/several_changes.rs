@@ -365,10 +365,15 @@ async fn a_change_that_was_saved_in_spite_of_an_error_ends_the_session_and_is_se
 {
     for fault in [AfterSave::ReportsAnError, AfterSave::Panics] {
         let mut pair = Pair::new().await;
-        *pair.client.store.next_intent_fault.lock().unwrap() = Some(fault);
+        let store = Arc::clone(&pair.client.store);
+        *store.next_intent_fault.lock().unwrap() = Some(fault);
+        let (saving, save) = MemoryStore::pause_commit(&store.next_intent_pause);
         let change = pair.change(named("a"));
-        tokio::task::yield_now().await;
+        saving.await.unwrap();
         let waiting = pair.change(named("a"));
+        // Let it get in line behind the first.
+        tokio::task::yield_now().await;
+        save.send(()).unwrap();
         told_that_it_failed(change, MutationVerdict::Unknown).await;
         let error = told_that_it_failed(waiting, MutationVerdict::DidNotRun).await;
         assert!(
@@ -512,7 +517,8 @@ async fn a_new_connection_waits_for_the_store_work_of_a_session_that_is_gone() {
     let peer = pair.session.peer_epoch().fingerprint.clone();
     pair.computer.hang_up();
 
-    // The first connection to another computer forgets what nobody uses.
+    // The first connection to another computer drops the lanes that nobody
+    // holds any more. The store still works for this one.
     let mut other = Pair {
         client: Arc::clone(&pair.client),
         ..Pair::new().await

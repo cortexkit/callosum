@@ -241,3 +241,243 @@ pub(crate) async fn refuse_while_session_ends(
         harness,
     }
 }
+
+/// Answer to one question of `peer` about `effect`.
+async fn status_of(peer: &mut ActivationPeer, effect: &EffectRef) -> (EffectStatusKind, bool) {
+    let header = effect_status_header(&effect.incarnation, effect.seq);
+    peer.noise
+        .send_all(&mut peer.stream, &encode_frame(&header, &[]).unwrap())
+        .await
+        .unwrap();
+    loop {
+        let frame = peer.next_frame(Duration::from_secs(30)).await;
+        if let FedHeader::EffectStatusResult {
+            effect: answered,
+            status,
+            ledger_complete,
+            ..
+        } = frame.header
+        {
+            assert_eq!(answered, *effect);
+            return (status, ledger_complete);
+        }
+    }
+}
+
+/// A device sends a change and connects again while the ledger still saves the
+/// change. Then it asks what became of the change. If it hears that the change
+/// never ran, it may send it again as a new one. So that must stay true,
+/// whenever the save ends.
+///
+/// Usually the new session has to wait until the save is decided. Only a call
+/// whose deadline passes meanwhile is given up, and then it must never run.
+#[tokio::test]
+async fn an_answer_about_a_change_that_is_being_saved_stays_true_on_the_next_session() {
+    #[derive(Debug, PartialEq)]
+    enum Next {
+        /// The device stays on its session.
+        No,
+        /// The new session waits for the save.
+        Waits,
+        /// The call is given up first, so the new session doesn't wait.
+        AfterTheDeadline,
+    }
+    // A save that stands still before its commit fails when it goes on.
+    for (point, next, runs) in [
+        (FaultPoint::BeforeLedgerAdmission, Next::No, true),
+        (FaultPoint::BeforeLedgerAdmission, Next::Waits, true),
+        (FaultPoint::BeforeLedgerCommit, Next::Waits, false),
+        (
+            FaultPoint::BeforeLedgerAdmission,
+            Next::AfterTheDeadline,
+            false,
+        ),
+    ] {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (mut session, events, dispatch, _) = harness.peer_session(None, None);
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: b"done".to_vec(),
+            binary: false,
+        });
+        dispatch.enable_scripted_target_pins();
+        let remote = sender_local_module("remote".into(), vec!["mutate".into()], vec![]);
+        session.shared.catalog_tx.send_replace(Some(Ok(Arc::new(
+            sender_local_catalog(7, vec![remote]).with_test_registrations(),
+        ))));
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        let mut manager = ConnectionManager::new(PeerRuntime {
+            shared: Arc::clone(&session.shared),
+            peer: Arc::clone(&session.peer),
+            origin: PeerOrigin::StaticProfile,
+            admission: Arc::clone(&harness.admission),
+            mutating_lane: Arc::clone(&harness.lane),
+            accepted_rx,
+            control_rx,
+        });
+        session.link = Arc::clone(&manager.link);
+        manager.link.session.install(harness.handle.clone());
+        let task = harness.spawn_production_session(session, events);
+        let initiator_pubkey = harness.origin_keypair.public();
+        let candidate = |attempt: &str| SessionCandidate {
+            connection_attempt_id_hex: Some(attempt.repeat(32)),
+            initiator_pubkey,
+        };
+        let mut active = None;
+        manager.install_active_session(
+            &mut active,
+            ActivePeerSession {
+                candidate: candidate("b"),
+                handle: harness.handle.clone(),
+                task,
+                notices: mpsc::channel(1).1,
+                carrier: CarrierKind::Tcp,
+                negotiated: harness.negotiated.clone(),
+            },
+        );
+
+        // The session serves once it has sent its catalog.
+        harness.next_peer_catalog_frame().await;
+
+        let (held, holding) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        harness.store.fault_hooks().arm_callback(point, move || {
+            held.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(60)).unwrap();
+        });
+        let effect = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 1,
+        };
+        let deadline_ms = if next == Next::AfterTheDeadline {
+            200
+        } else {
+            30_000
+        };
+        harness
+            .send_mutating_call_with_deadline(&effect, deadline_ms)
+            .await;
+        timeout(Duration::from_secs(30), holding)
+            .await
+            .expect("the change is being saved")
+            .unwrap();
+
+        let answer = if runs {
+            (EffectStatusKind::Recorded, true)
+        } else {
+            (EffectStatusKind::NotFound, true)
+        };
+        let mut successor = None;
+        if next != Next::No {
+            let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+            let pinned = [harness.origin_keypair.public()];
+            let (local_noise, remote_noise) = tokio::join!(
+                initiate(
+                    &mut local,
+                    Arc::new(harness.origin_keypair.clone()),
+                    harness.peer_public
+                ),
+                respond(
+                    &mut remote,
+                    Arc::new(harness.phone_keypair.clone()),
+                    &pinned
+                ),
+            );
+            let (mut noise, mut peer_noise) = (local_noise.unwrap(), remote_noise.unwrap());
+            let ours = params(
+                "origin",
+                harness.store.incarnation(),
+                &[FEATURE_EFFECTS_V1],
+                1_000,
+            );
+            let theirs = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+            let (negotiated, _) = tokio::join!(
+                exchange_hello(&mut local, &mut noise, &ours),
+                exchange_hello(&mut remote, &mut peer_noise, &theirs),
+            );
+            let prepared = PreparedSession {
+                limits: None,
+                settled_hello_log: None,
+                remote_pairing_generation: None,
+                stream: Box::new(local),
+                noise,
+                negotiated: negotiated.unwrap(),
+                ours,
+                candidate: candidate("a"),
+                source: CandidateSource::StaticProfile,
+                carrier: CarrierKind::Tcp,
+                own_record_hello: OwnRecordHello::default(),
+            };
+            let admitted = AtomicBool::new(false);
+            let let_go = async {
+                if next == Next::Waits {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert!(
+                        !admitted.load(Ordering::SeqCst),
+                        "{point:?}: a new session could answer before the save is decided"
+                    );
+                    release.send(()).unwrap();
+                }
+            };
+            let mut dormant = None;
+            timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    async {
+                        manager
+                            .admit_prepared(&mut active, &mut dormant, prepared)
+                            .await;
+                        admitted.store(true, Ordering::SeqCst);
+                    },
+                    let_go
+                )
+            })
+            .await
+            .expect("the new session replaces the old one");
+            assert_eq!(
+                active
+                    .as_ref()
+                    .expect("the new session is active")
+                    .candidate
+                    .connection_attempt_id_hex,
+                candidate("a").connection_attempt_id_hex
+            );
+            let mut peer = ActivationPeer {
+                stream: remote,
+                noise: peer_noise,
+                records: RecordReader::new(),
+                assembler: FrameAssembler::new(1 << 24),
+                pending: VecDeque::new(),
+            };
+            assert_eq!(status_of(&mut peer, &effect).await, answer, "{point:?}");
+            successor = Some(peer);
+        }
+
+        // If the new session waited, the save has gone on already.
+        let _ = release.send(());
+        let registry = Arc::clone(&manager.link.effect_registry);
+        timeout(Duration::from_secs(30), async {
+            while !registry.ledgered_dispatching(&effect).is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the change comes to its end");
+        assert_eq!(
+            dispatch.dispatched_calls(),
+            usize::from(runs),
+            "{point:?} {next:?}"
+        );
+        if let Some(peer) = &mut successor {
+            assert_eq!(
+                status_of(peer, &effect).await,
+                answer,
+                "the first answer stays true"
+            );
+        }
+        if let Some(active) = active {
+            active.handle.fence();
+            let _ = active.task.await;
+        }
+        harness.cleanup();
+    }
+}
