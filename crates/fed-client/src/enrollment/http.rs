@@ -65,6 +65,19 @@ impl StartFailure {
             RefusedKeyCleanup::Always => true,
         }
     }
+
+    /// The same request was sent before, and that answer didn't arrive or was "not now". The
+    /// service may have acted on it, so a refusal that only speaks for a first attempt proves
+    /// nothing any more.
+    fn of_a_repeat(self) -> Self {
+        Self {
+            cleanup: match self.cleanup {
+                RefusedKeyCleanup::FirstAttempt => RefusedKeyCleanup::Never,
+                other => other,
+            },
+            ..self
+        }
+    }
 }
 
 impl From<EnrollmentError> for StartFailure {
@@ -108,6 +121,7 @@ impl Http {
     ) -> Result<(EnrollmentSuccess, u64), StartFailure> {
         let give_up = Instant::now() + LOST_ANSWER_LIMIT;
         let mut pause = Duration::from_secs(1);
+        let mut repeats = false;
         loop {
             let result = self
                 .start_request(
@@ -121,7 +135,13 @@ impl Http {
                 .await;
             let wait = result.as_ref().err().and_then(|it| it.ask_again_after);
             let Some(wait) = wait else {
-                return result;
+                return result.map_err(|failure| {
+                    if repeats {
+                        failure.of_a_repeat()
+                    } else {
+                        failure
+                    }
+                });
             };
             pause = pause.max(wait);
             if Instant::now() + pause > give_up {
@@ -129,6 +149,7 @@ impl Http {
             }
             sleep(pause).await;
             pause *= 2;
+            repeats = true;
         }
     }
 
