@@ -3375,6 +3375,36 @@ mod join_flow {
         }
     }
 
+    /// Neither command may leave a join in the way because this version can't read its state, and
+    /// both say that the cloud may still have it.
+    #[tokio::test]
+    async fn a_join_with_an_unreadable_state_can_be_stopped() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        for command in [CANCEL, crate::secret_ops::WITHDRAW] {
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let server = Server::new(vec![Step::get(
+                &path(""),
+                status(&pair_view(&device, &machine, "archived")),
+            )]);
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            seed_pending(&h, &machine);
+            let reply = call(&h, command, json!({})).await.unwrap();
+            if command == CANCEL {
+                assert_eq!(reply["cancelled"], true);
+            } else {
+                assert_eq!(reply["state"], "given_up");
+            }
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("may still be waiting there"), "{note}");
+            assert!(h.context.secrets.read_pending().unwrap().is_none());
+            assert_eq!(server.finish(), 1);
+            // Nothing blocks the next join.
+            call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+    }
+
     /// Joining again after the account no longer has this computer.
     mod joining_again {
         use super::*;

@@ -49,6 +49,18 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     Option::deserialize(d)
 }
 
+/// A request ends as `cancelled`. A service can also call it `removed`, when the device was
+/// approved and removed again before it collected its sign-in. For every reader that is the
+/// same end.
+fn request_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let state = String::deserialize(d)?;
+    Ok(if state == "removed" {
+        "cancelled".into()
+    } else {
+        state
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentView {
@@ -69,6 +81,7 @@ pub struct EnrollmentView {
     pub signin_method: String,
     pub created_at_ms: String,
     pub activate_after_ms: String,
+    #[serde(deserialize_with = "request_state")]
     pub state: String,
     pub state_version: String,
     pub installation_acknowledged: bool,

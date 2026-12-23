@@ -1284,6 +1284,107 @@ async fn withdraw_ends_on_already_cancelled_status() {
     .unwrap();
 }
 
+/// A device can be approved and removed again before it collected its sign-in, for example because
+/// its lid was closed. A service that calls this `removed` has ended the request like any other.
+#[tokio::test]
+async fn a_request_ends_when_the_device_was_removed_before_it_collected() {
+    timeout(Duration::from_secs(30), async {
+        for withdraws in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, store, mut enrollment) = pending_poll_fixture(&listener);
+            enrollment.state = "removed".into();
+            enrollment.state_version = "3".into();
+            let peer =
+                tokio::spawn(async move { reply_enrollment_status(&listener, enrollment).await });
+            if withdraws {
+                assert_terminal(
+                    client.withdraw().await,
+                    TerminalReason::AlreadyCancelled,
+                    "enrollment is already cancelled; this computer was not enrolled",
+                );
+            } else {
+                assert_terminal(
+                    client.poll(None, 0).await,
+                    TerminalReason::Cancelled,
+                    "enrollment cancelled; this computer was not enrolled",
+                );
+            }
+            peer.await.unwrap();
+            assert!(
+                store.read_pending().unwrap().is_none(),
+                "the ended request would block the next one"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A request blocks every other one, so the person can end it even if this version can't read
+/// how it stands. They then hear that the service may still have it.
+#[tokio::test]
+async fn withdraw_ends_a_request_whose_state_cannot_be_read() {
+    timeout(Duration::from_secs(30), async {
+        for (name, status, reply) in [
+            ("an unknown state", "200 OK", None),
+            ("another shape", "200 OK", Some(json!({"request": "new"}))),
+            (
+                "a lasting refusal",
+                "403 Forbidden",
+                Some(json!({"error": "app_not_allowed"})),
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, store, mut enrollment) = pending_poll_fixture(&listener);
+            enrollment.state = "archived".into();
+            let reply =
+                reply.unwrap_or_else(|| json!({"enrollment": enrollment, "retry_after_s": 1}));
+            let peer = tokio::spawn(async move {
+                let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
+                exchange_status(&listener, &get, "staged", status, reply).await;
+            });
+            let Err(EnrollmentError::Terminal { reason, message }) = client.withdraw().await else {
+                panic!("{name}: the request didn't end");
+            };
+            peer.await.unwrap();
+            assert_eq!(reason, TerminalReason::Unconfirmed, "{name}");
+            assert!(message.contains("may still be waiting there"), "{message}");
+            assert!(store.read_pending().unwrap().is_none(), "{name}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// What only this answer had is no reason to give a request up without the service.
+#[tokio::test]
+async fn withdraw_keeps_a_request_that_the_service_cannot_answer_now() {
+    timeout(Duration::from_secs(30), async {
+        for status in [
+            "429 Too Many Requests",
+            "500 Internal Server Error",
+            "503 Service Unavailable",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, store, _) = pending_poll_fixture(&listener);
+            let peer = tokio::spawn(async move {
+                let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
+                let reply = json!({"error": "internal"});
+                exchange_status(&listener, &get, "staged", status, reply).await;
+            });
+            let error = client.withdraw().await.unwrap_err();
+            peer.await.unwrap();
+            assert!(
+                !matches!(error, EnrollmentError::Terminal { .. }),
+                "{status}: {error:?}"
+            );
+            assert!(store.read_pending().unwrap().is_some(), "{status}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 async fn reply_enrollment_status(listener: &TcpListener, enrollment: EnrollmentView) {
     exchange(
         listener,
@@ -2071,50 +2172,4 @@ async fn poll_keeps_waiting_after_a_fault_as_the_service_reports_it() {
         .await
         .unwrap();
     }
-}
-
-/// A device can be approved and removed again before it collected its sign-in, for example because
-/// its lid was closed. The service then reports the enrollment as `removed`. That ends the request.
-/// If the saved request stays, the device can neither finish it, nor withdraw it, nor start another.
-#[tokio::test]
-async fn a_device_removed_before_it_collected_can_join_again() {
-    timeout(Duration::from_secs(30), async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let device = Arc::new(DeviceKeypair::generate().unwrap());
-        let saved = serde_json::to_vec(&PendingEnrollment {
-            enrollment: view(&device, false),
-            enrollment_token: "staged".into(),
-            enrollment_token_issued_at_ms: None,
-            control_url: url.clone(),
-            push_seal_pubkey_hex: None,
-        })
-        .unwrap();
-        let mut removed = view(&device, true);
-        removed.state = "removed".into();
-        removed.access_ready = false;
-        let peer = tokio::spawn(async move {
-            let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
-            let reply = json!({"enrollment": removed, "retry_after_s": 5});
-            loop {
-                exchange(&listener, &get, "staged", &reply).await;
-            }
-        });
-        let store = Arc::new(Memory::default());
-        store.0.lock().unwrap().pending = Some(saved);
-        let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
-        for round in 1..=2 {
-            eprintln!("poll {round}: {:?}", client.poll(None, 0).await.err());
-        }
-        eprintln!("withdraw: {:?}", client.withdraw_pair().await.err());
-        let start = client.start(start_params(url, ACCOUNT)).await.err();
-        eprintln!("start: {start:?}");
-        peer.abort();
-        assert!(
-            store.0.lock().unwrap().pending.is_none(),
-            "the ended request is still in the way"
-        );
-    })
-    .await
-    .unwrap();
 }

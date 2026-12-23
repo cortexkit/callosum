@@ -104,6 +104,9 @@ impl PairJoinResult {
                     TerminalReason::AccountDeletionPending => "account deletion pending",
                     TerminalReason::NotFound => "not found",
                     TerminalReason::Refused => "refused",
+                    TerminalReason::Unconfirmed => {
+                        "given up here without an answer from the account service"
+                    }
                 }
                 .into()
             }),
@@ -259,6 +262,10 @@ pub enum TerminalReason {
     AccountDeletionPending,
     /// The service could not find a request matching the saved ID and token.
     NotFound,
+    /// The person withdrew the request, but how it stands at the service couldn't be read. This
+    /// device has given it up. The service may still hold it, or may have approved it, so the
+    /// person has to look at the list of devices on another device.
+    Unconfirmed,
 }
 
 /// Enrollment could not advance or publish a credential.
@@ -668,6 +675,9 @@ impl EnrollmentClient {
     }
 
     /// Withdraw the currently saved enrollment with a possession proof.
+    ///
+    /// If nothing readable says how the enrollment stands, and another try can't change that,
+    /// this device gives it up alone and the result is [`TerminalReason::Unconfirmed`].
     pub async fn withdraw(&self) -> Result<(), EnrollmentError> {
         self.withdraw_inner(false).await
     }
@@ -684,10 +694,7 @@ impl EnrollmentClient {
             .await?
             .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
         self.owner_matches(&pending)?;
-        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
-        let result = self
-            .request_withdrawal(&http, &mut pending, record_pair)
-            .await;
+        let result = self.request_withdrawal(&mut pending, record_pair).await;
         let reason = match &result {
             Ok(()) => Some(TerminalReason::Cancelled),
             Err(EnrollmentError::Terminal { reason, .. }) => Some(*reason),
@@ -697,7 +704,12 @@ impl EnrollmentClient {
         if let Some(reason) = reason {
             self.discard_pending(&pending, record_pair.then_some(reason))
                 .await?;
-            if record_pair && reason != TerminalReason::AccountDeleted {
+            if record_pair
+                && !matches!(
+                    reason,
+                    TerminalReason::AccountDeleted | TerminalReason::Unconfirmed
+                )
+            {
                 return Ok(());
             }
         }
@@ -706,16 +718,17 @@ impl EnrollmentClient {
 
     async fn request_withdrawal(
         &self,
-        http: &Http,
         pending: &mut PendingEnrollment,
         record_pair: bool,
     ) -> Result<(), EnrollmentError> {
+        let http = Http::new(&pending.control_url, self.allow_insecure_http).map_err(give_up)?;
         self.read_status(
-            http,
+            &http,
             pending,
             "withdrawal status changed enrollment identity",
         )
-        .await?;
+        .await
+        .map_err(give_up)?;
         if pending.enrollment.state == "cancelled" {
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::AlreadyCancelled,
@@ -734,7 +747,9 @@ impl EnrollmentClient {
             });
         }
         self.save_pending(pending).await?;
-        let result: EnrollmentResult = self.possession(http, pending, "withdraw", "cancel").await?;
+        let result: EnrollmentResult = self
+            .possession(&http, pending, "withdraw", "cancel")
+            .await?;
         result.enrollment.validate().map_err(invalid)?;
         if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
             || result.enrollment.fingerprint != pending.enrollment.fingerprint
@@ -1286,6 +1301,33 @@ fn terminal_poll_refusal_reason(error: &EnrollmentError) -> Option<TerminalReaso
         (404, "enrollment_not_found") => Some(TerminalReason::NotFound),
         (409, "enrollment_cancelled") => Some(TerminalReason::Cancelled),
         _ => None,
+    }
+}
+
+/// A withdrawal has to know how the request stands. An error that only this answer had, or that
+/// has a meaning of its own, is kept. Any other one would come back at every try, and the request
+/// would block this device for good, so the person's wish to end it counts.
+fn give_up(error: EnrollmentError) -> EnrollmentError {
+    let comes_back = match &error {
+        EnrollmentError::Invalid(_) => true,
+        EnrollmentError::Refusal { status, code, .. } => {
+            (400..500).contains(status)
+                && *status != 429
+                && !matches!(code.as_str(), "challenge_expired" | "challenge_spent")
+                && terminal_poll_refusal_reason(&error).is_none()
+        }
+        _ => false,
+    };
+    if !comes_back {
+        return error;
+    }
+    EnrollmentError::Terminal {
+        reason: TerminalReason::Unconfirmed,
+        message: "This device has given up its request to join. How the request stands at the \
+                  account service couldn't be read, so it may still be waiting there or may have \
+                  been approved. Look at the list of devices on another device, and refuse or \
+                  remove this one there."
+            .into(),
     }
 }
 

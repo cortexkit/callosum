@@ -2,6 +2,7 @@
 //! the control-socket or device-credential paths.
 
 use super::*;
+use cortexkit_fed_client::enrollment::{EnrollmentError, TerminalReason};
 use fed_core::rdv::{approval_wire::*, device_approval::Transcript};
 use fed_core::time::card_time_utc;
 use serde::de::DeserializeOwned;
@@ -521,12 +522,19 @@ pub(crate) async fn daemon_withdraw(
         .saved_pending()
         .await
         .map_err(super::enrollment::cli_error)?;
-    if pending.is_some_and(|pending| pending.enrollment.is_computer_pair()) {
+    let withdrawn = if pending.is_some_and(|pending| pending.enrollment.is_computer_pair()) {
         client.withdraw_pair().await
     } else {
         client.withdraw().await
+    };
+    match withdrawn {
+        Ok(()) => {}
+        Err(EnrollmentError::Terminal {
+            reason: TerminalReason::Unconfirmed,
+            message,
+        }) => return Ok(json!({"state":"given_up", "note":message})),
+        Err(error) => return Err(super::enrollment::cli_error(error)),
     }
-    .map_err(super::enrollment::cli_error)?;
     crate::blocking::run_blocking("enrollment withdrawal confirmation", || {
         println!("Enrollment withdrawn; this computer was not enrolled.");
     })

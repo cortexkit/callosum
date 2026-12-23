@@ -34,7 +34,7 @@ use std::{sync::Arc, time::Duration};
 use cortexkit_fed_client::{
     enrollment::{
         EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
-        PushSealProvider,
+        PushSealProvider, TerminalReason,
     },
     renewal::CredentialStanding,
 };
@@ -843,10 +843,11 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
 
 /// Stops the join. Before `adopt`, it forgets the attempt and discards the key it staged.
 /// After `adopt`, it withdraws the saved enrollment from the service, which discards the key
-/// with the record.
+/// with the record. The reply has a `note` if the join ended only here.
 async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
     let client = client(context);
     let mut stopped = false;
+    let mut note = None;
     if let Some(saved) = client.saved_pending().await.map_err(unavailable)? {
         if saved.enrollment.roster != "pair" {
             return Err(refused(
@@ -854,7 +855,14 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
                 "an ordinary enrollment is waiting on this computer, not a computer join",
             ));
         }
-        client.withdraw_pair().await.map_err(unavailable)?;
+        match client.withdraw_pair().await {
+            Ok(()) => {}
+            Err(EnrollmentError::Terminal {
+                reason: TerminalReason::Unconfirmed,
+                message,
+            }) => note = Some(message),
+            Err(error) => return Err(unavailable(error)),
+        }
         stopped = true;
     }
     let context_for_store = Arc::clone(context);
@@ -875,7 +883,11 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
         Ok(true)
     })
     .await?;
-    Ok(json!({"cancelled": stopped || discarded}))
+    let mut reply = json!({"cancelled": stopped || discarded});
+    if let Some(note) = note {
+        reply["note"] = json!(note);
+    }
+    Ok(reply)
 }
 
 /// The account signing key that a person may give up here: the one kept when this computer

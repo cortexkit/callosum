@@ -676,7 +676,9 @@ RemovalChallenge = {challenge_id,nonce,expires_at_ms,account,lifecycle_generatio
  x25519_pubkey_hex,actor_roster,actor_device_id,actor_approval_generation,actor_key_id,transcript}
 ```
 
-**Members.** Enrollment state is `pending|active|cancelled`.
+**Members.** Enrollment state is `pending|active|cancelled`. To a device whose
+enrollment was removed before the device collected it, the service sends
+`cancelled`. A client takes `removed` in the same way.
 
 - `predecessor` is null for an addition. For a replacement it is the closed
   object `PredecessorView` naming the exact device being replaced; approval
