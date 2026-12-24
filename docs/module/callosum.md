@@ -114,7 +114,9 @@ the command says why, for example that its bootloader is unlocked. Such a phone
 is paired all the same, but can't approve anything. `ck callosum peer access
 <phone>` shows the reason again.
 
-The phone can then use the actions that modules offer to phones. To allow more,
+The phone can then use the actions that modules offer to phones. It can also use
+sign-ins and keys and confirm things on this computer, whatever group you give
+it; the question that you approve says so. To allow more actions,
 add `--group <group>` with the name of a permission group. Use `--class app` for
 the desktop app, or `--class sim` for a simulator, which gets only what its group
 allows. QR pairing needs an

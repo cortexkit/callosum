@@ -2525,10 +2525,17 @@ attest-only window callosum checks the four words before asking the operator.
 Callosum requests per-call approval via `ModuleHandle::confirm_enrollment` (an
 `operator.confirm` with kind `"enrollment"`, which the daemon always prompts
 for) on the original caller route. The prompt is
-`Pair "Phone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
-device name and operator-chosen profile group pass through
-`fed_core::pairing::display_safe`, and its short key is the first eight
-fingerprint characters. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. The prompt never includes the words. Set a consumer call
+`Pair "Phone" (key 4744 56dd) as a phone with "mobile" access? It can then use sign-ins and keys and confirm things here.`
+The last sentence stands in every question about a `phone` or an `app`, because
+the yes allows this whatever group the device gets. It is missing for a `sim`,
+which gets neither, and for an Android phone whose proof was refused: there the
+question says why the phone can't approve. An attest-only window asks
+`Record a verified release build for "Phone" (key 4744 56dd)? It can then use sign-ins and keys and confirm things here.`
+The registry device name and the operator-chosen profile group pass through
+`fed_core::pairing::display_safe`, and the short key is the first eight
+fingerprint characters. If a prompt would exceed the daemon's 200-scalar limit,
+the names of the device and of the group are shortened with an ellipsis, the
+longest first; everything else stays whole. The prompt never includes the words. Set a consumer call
 timeout of at least 300 seconds for this operation (the SDK's operator-confirm
 deadline is 290 seconds).
 
@@ -3026,7 +3033,8 @@ new device's side of the ceremony.
   see [What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows).
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
-  phone or app's hold and replies `{}`. A Locked-level refusal
+  phone or app's hold and replies `{}`. The question is
+  `Allow the device with key <8 hex> to use sign-ins and keys here?`. A Locked-level refusal
   (`operator_presence_unavailable` with reason `app_only`) is
   `fed_operator_app_only`:
   `This computer's safety level allows this change only from the Alfonso app.` If the target reports the platform does not
@@ -3192,9 +3200,9 @@ not admit a caller as D.
    Neither shape takes a class, target list or prompt text.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
-   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still confirms its vault actions.`
-   For a desktop app, the last sentence is `Each may still confirm its vault
-   actions.`, because a target may have allowed them when it paired with C.
+   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still has to confirm sign-ins and keys.`
+   For a desktop app, the last sentence is `Each may still have to confirm sign-ins
+   and keys.`, because a target may have allowed them when it paired with C.
    A target's name is followed by `(key <8 hex>)` only if another target has the
    same name, ignoring case. A name that isn't display-safe or contains a quote
    is replaced by the first 8 hex digits of its key. The text is for people and
@@ -3203,7 +3211,7 @@ not admit a caller as D.
     (`operator.confirm.review/v1`) instead of a system prompt or typed approval.
     Before asking, C checks that Alfonso can show a review on this computer or
     a paired device. The review title and summary are identical:
-    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to <N> computers? Each still confirms its vault actions.`
+    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to <N> computers? Each still has to confirm sign-ins and keys.`
     with the same change for a desktop app.
     The **Device** section gives D's name, system and short key. The **Computers**
     section lists every frozen target in order, applying the same rules for unsafe

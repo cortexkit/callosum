@@ -274,14 +274,14 @@ impl Confirmer {
         let (category, vault) = match attempt.class {
             Class::Phone => (
                 "standard phone access",
-                "Its vault actions wait for confirmation on",
+                "To use sign-ins and keys, it needs a confirmation on",
             ),
             Class::App => (
                 // The target may have allowed its sign-ins and keys for this
                 // app when the two computers paired. It doesn't tell this
                 // computer, so the text must be true in both cases.
                 "standard desktop app access",
-                "Its vault actions may wait for confirmation on",
+                "To use sign-ins and keys, it may need a confirmation on",
             ),
         };
         // The names are shortened if the prompt would exceed the daemon's
