@@ -352,10 +352,21 @@ impl std::fmt::Display for EnrollmentError {
                 stage,
                 status,
                 code,
-            } => {
-                let code = code.as_deref().unwrap_or("no error code");
-                write!(f, "enroll {stage} failed (HTTP {status}): {code}")
-            }
+            } => match (status, code.as_deref()) {
+                (409, Some("enroll_limit")) => f.write_str(
+                    "your account has no room for another device. Remove one you don't use, \
+                     then sign in again (enroll_limit)",
+                ),
+                (409, Some("enrolled_elsewhere")) => f.write_str(
+                    "this device belongs to another account. Remove it from that account, \
+                     then sign in again (enrolled_elsewhere)",
+                ),
+                (status, code) => write!(
+                    f,
+                    "enroll {stage} failed (HTTP {status}): {}",
+                    code.unwrap_or("no error code")
+                ),
+            },
             Self::Terminal { message, .. } => f.write_str(message),
             Self::AlreadyActive => f.write_str(
                 "this device is in the account already, so its request can't be withdrawn",

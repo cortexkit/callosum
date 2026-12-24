@@ -185,6 +185,12 @@ delivered to every device in the enrollment response and in
 `registry_snapshot`. Devices pin `(account_id → key_id, pubkey)` at
 enrollment.
 
+**At the first contact** the device has nothing to compare the key with, and HTTPS
+alone isn't enough: on a computer that also accepts the certificates of a company
+network or an antivirus program, that program can answer in the service's name. So
+the service proves the key with a certificate, and a client that asks for one
+refuses the enrollment without it (§3.3, "Account key certificate").
+
 **v1 lifecycle:** the key cannot be rotated. The envelope has carried `key_id`
 from the start, so rotation can ship later without a wire break.
 
@@ -398,6 +404,60 @@ missing device credential. The signed HTTP snapshot is unchanged: its payload
 has **no `server_seq`** and is not a control-socket cursor. Its envelope is
 `{type:"signed",key_id,payload:{type:"registry_snapshot",devices:[RegistryRow]},sig_hex}`
 without `alg`. RegistryRow remains closed and has no pending state.
+
+#### Account key certificate
+
+CortexKit's root key signs a public list of the keys that its services use. A key on
+that list with the purpose `account-key` certifies account signing keys. The service
+holds it apart from the accounts' own keys.
+
+A client asks for the certificate with the header `CK-Account-Key: 1` on every request
+that can answer with `account_signing_key`: `POST /v1/device/enroll` and the collect
+requests of §3.6, for a computer pair as well. The active reply then carries one more member:
+
+```jsonc
+"account_key_certificate": {
+  "document": "{\"account_id\":\"…\",\"format\":\"ck-account-key/v1\",\"key_id\":\"…\",\"public_key\":\"<64 lowercase hex>\"}",
+  "key_id": "account-key-1",      // the certifying key's id on the list
+  "signature": "<128 lowercase hex>"
+}
+```
+
+- Without the header the member is absent, because clients before this section refuse
+  a member that they don't know.
+- An active reply without `status` (see above) carries it in the same way.
+- If the service can't make the certificate, it answers 503
+  `account_key_unavailable` with `Retry-After`, before it stores anything, and only to a
+  request with the header. The client waits and tries again.
+- `document` is RFC 8785 canonical JSON with exactly these four string members. Its
+  `key_id` and `public_key` are the ones of `account_signing_key`.
+- `signature` is Ed25519 over the UTF-8 bytes of `ck-account-key/v1`, one zero byte and
+  the raw SHA-256 of the exact UTF-8 bytes of `document`.
+- It has no date. The service signs it when it sends the reply and stores nothing.
+
+A client that sent the header MUST check, in this order, before it stores anything of
+the reply:
+
+1. The member is there and has exactly these three members in these forms.
+2. `key_id` names a key with the purpose `account-key` that is active on the client's
+   verified list. A retired or withdrawn key doesn't count. If the id isn't there or
+   isn't active, the client fetches the newest list from
+   `https://rdv.cortexkit.io/.well-known/cortexkit-keys.json` once, and looks again. It
+   never uses a list older than the one it has.
+3. The signature is valid. Only then is `document` parsed.
+4. `account_id` is the account of the sign-in and of the device token, and `key_id` and
+   `public_key` equal `account_signing_key`.
+
+If one of these fails, the client refuses the enrollment locally (`account_key_unproven`)
+and keeps nothing of the reply: no token, no pin, no device list. It keeps the request
+itself as after a lost reply, so the person can try again, for example from another
+network. It MUST NOT repeat the request without the header.
+
+A device that already keeps a key for this account compares it as before (§2.2) and
+checks the certificate as well. Renewal carries no key and needs none.
+
+A program for a test service carries the root of the test service. Test and production
+roots, lists and certificates never mix.
 
 **Device-token internals are owned by the server.** Server-side the token names
 `{account_id, x25519_pubkey, token_id, token_version, expires_at_ms}`, and how
@@ -776,6 +836,14 @@ three keys differs, or when the Connected Devices half has renewed its token sin
 409 `key_retired` means that the account machine key was in use before, in this or
 another account, and isn't live anywhere now, for example after a removal: the
 computer has to make a new one.
+
+**A full account.** An account has room for 50 devices, computers included, and for 20
+computers with an account machine key. A device that would join at once, without an
+approval, gets 409 `enroll_limit` at `/v1/device/enroll` and `/v1/device/pair` when the
+50 are there, and 409 `key_limit` at `/v1/device/pair` when the 20 are. Both are final,
+without `Retry-After`, and nothing is stored: the person removes a device that they
+don't use and signs in again. Where a device waits for an approval, the request is taken
+as usual, and approving it answers `activation_pending` as long as the account is full.
 
 A pair view has `roster: "pair"`, the Connected Devices X25519 public key as
 `device_id`, both Connected Devices public keys, and
@@ -1306,7 +1374,7 @@ online, plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone` and
   pending one in place, and the window flushes at its end.
 - `generation` (a decimal string) increments with each accepted candidate-set
   write; §5.6 has the exception. Deltas carry the full new candidate set.
-- The device cap is 50 per account (`enroll_limit`). Registry reads exist only
+- The device cap is 50 per account (`enroll_limit`, §3.6). Registry reads exist only
   as signed snapshots and deltas over the WS.
 
 ### 5.3 `registry_delta` / `device_joined`
@@ -2620,4 +2688,5 @@ escapes.
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
-| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). |
+| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). A full account refuses a device with 409 `enroll_limit` or, for a computer pair, `key_limit` (§3.6). |
+| r7 | The service proves an account's signing key at the enrollment: `account_key_certificate` behind the header `CK-Account-Key: 1`, and the client's checks (§2.2, §3.3). |

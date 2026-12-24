@@ -1123,6 +1123,28 @@ async fn assert_terminal_poll_refusal(
     .unwrap();
 }
 
+#[test]
+fn a_person_reads_what_to_do_when_the_account_cannot_take_the_device() {
+    for (code, says) in [
+        (
+            "enroll_limit",
+            "your account has no room for another device",
+        ),
+        (
+            "enrolled_elsewhere",
+            "this device belongs to another account",
+        ),
+    ] {
+        let refused = EnrollmentError::StartRefusal {
+            stage: "enrollment",
+            status: 409,
+            code: Some(code.into()),
+        };
+        let text = refused.to_string();
+        assert!(text.starts_with(says) && text.contains(code), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn poll_ends_on_cancelled_status() {
     assert_terminal_poll_status(
