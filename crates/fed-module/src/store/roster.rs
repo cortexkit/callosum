@@ -499,6 +499,7 @@ impl FedStore {
             let tx = conn.unchecked_transaction()?;
             let bound = read_account && account_fact(super::pairing::bound(&tx)) == Some(true);
             let mut computers = Vec::new();
+            let mut introduced = super::introduce::introduced_computers_conn(&tx)?;
             for device in paired_devices_snapshot_conn(&tx)? {
                 if device.tombstoned
                     || !device.entry.effective_verified()
@@ -509,13 +510,16 @@ impl FedStore {
                 let Some(machine_id) = device.machine_id.filter(|id| includes(id)) else {
                     continue;
                 };
+                let introduced_by = introduced.remove(device.key.as_bytes());
                 computers.push(PairedComputer {
                     key: device.key,
                     machine_id,
                     name: super::paired_devices::paired_device_name_conn(&tx, device.key)?,
                     paired_by_person: device.entry.provenance
                         == Provenance::Local(LocalTrust::Verified)
-                        && device.ceremony_counter > 0,
+                        && device.ceremony_counter > 0
+                        && introduced_by.is_none(),
+                    introduced_by,
                     same_account: if bound {
                         account_fact(
                             super::pairing::live_device_on_bound_list(&tx, device.key)

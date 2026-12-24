@@ -566,14 +566,29 @@ pub fn rdv_cli_retire_roster_entry(
     peer_is_configured: bool,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let version = decimal_sql_value(expected_roster_version, "roster_version")?;
-    retire_roster_entry(path, peer_pubkey_hex, Some(version), peer_is_configured)
+    retire_roster_entry(
+        path,
+        peer_pubkey_hex,
+        Some(version),
+        peer_is_configured,
+        true,
+    )
 }
 
 pub fn rdv_cli_unpair_device(
     path: &Path,
     peer: PublicKey,
 ) -> Result<RosterRetirementOutcome, StoreError> {
-    retire_roster_entry(path, &peer.to_hex(), None, false)
+    retire_roster_entry(path, &peer.to_hex(), None, false, true)
+}
+
+/// End a pairing that this computer itself found to be wrong. Unlike
+/// [`rdv_cli_unpair_device`] it leaves no mark, because no person decided it.
+pub(crate) fn unpair_device_unmarked(
+    path: &Path,
+    peer: PublicKey,
+) -> Result<RosterRetirementOutcome, StoreError> {
+    retire_roster_entry(path, &peer.to_hex(), None, false, false)
 }
 
 fn retire_roster_entry(
@@ -581,6 +596,7 @@ fn retire_roster_entry(
     peer_pubkey_hex: &str,
     expected_roster_version: Option<i64>,
     legacy_peer_is_configured: bool,
+    mark: bool,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
@@ -658,96 +674,11 @@ fn retire_roster_entry(
             } else if still_configured {
                 RosterRetirementOutcome::StillConfigured
             } else {
-                let before = super::consent_key::voucher_before(&transaction, peer_pubkey_hex)
-                    .map_err(store_error)?;
-                delete_peer_projections_conn(&transaction, peer_pubkey_hex).map_err(|error| {
-                    StoreError::Backend(format!("delete retired projections: {error}"))
-                })?;
-                transaction
-                    .execute(
-                        "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
-                        rusqlite::params![peer_pubkey_hex],
-                    )
-                    .map_err(|error| {
-                        StoreError::Backend(format!("delete retired roster row: {error}"))
-                    })?;
-                // The row holds the device's present enrollment in the account,
-                // and up to which removal it replaced an older one. If the
-                // account ever removed this device, that is one half of the
-                // answer to "is it removed?"; the tombstone, which always stays,
-                // is the other half. Without the row, a device that joined the
-                // account again would count as removed from now on.
-                //
-                // While the account lists the device, the row stays as well. A
-                // new pairing notes the enrollment at its start, and the grant
-                // compares it. If the row came back only with the next message
-                // of the account, that message would refuse a pairing that is
-                // running, or end one that was just made.
-                let listed = super::roster::account_lists(&transaction, peer_pubkey_hex).map_err(
-                    |error| StoreError::Backend(format!("read the account's devices: {error}")),
-                )?;
-                transaction
-                    .execute(
-                        "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1 AND NOT ?2
-                         AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = ?1)",
-                        rusqlite::params![peer_pubkey_hex, listed],
-                    )
-                    .map_err(|error| {
-                        StoreError::Backend(format!("delete retired supersession row: {error}"))
-                    })?;
-                // Facts learned from the retired key's sessions go with its
-                // row, by explicit DELETE rather than the table's foreign-key
-                // cascade, which fires only on a connection that enforces
-                // foreign keys (a property of how SQLite was built or
-                // configured, not of this code). A store older than the table
-                // has no facts to leave behind, and retire must keep working
-                // on it. The per-kind key rows go first, by their own explicit
-                // DELETE for the same reason; a store migrated before they had
-                // a table of their own has none.
-                if table_exists(&transaction, "peer_keys").map_err(|error| {
-                    StoreError::Backend(format!("inspect peer keys table: {error}"))
-                })? {
-                    transaction
-                        .execute(
-                            "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
-                            rusqlite::params![peer_pubkey_hex],
-                        )
-                        .map_err(|error| {
-                            StoreError::Backend(format!("delete retired peer keys: {error}"))
-                        })?;
+                if mark && is_computer_row(&transaction, peer_pubkey_hex).map_err(store_error)? {
+                    super::introduce::mark_tx(&transaction, peer_pubkey_hex, now_unix_ms())
+                        .map_err(store_error)?;
                 }
-                if table_exists(&transaction, "peer_facts").map_err(|error| {
-                    StoreError::Backend(format!("inspect peer facts table: {error}"))
-                })? {
-                    transaction
-                        .execute(
-                            "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
-                            rusqlite::params![peer_pubkey_hex],
-                        )
-                        .map_err(|error| {
-                            StoreError::Backend(format!("delete retired peer facts: {error}"))
-                        })?;
-                }
-
-                super::consent_key::voucher_after(&transaction, peer_pubkey_hex, before)
-                    .map_err(store_error)?;
-
-                append_locked_roster_retirement_journal(
-                    &mut journal,
-                    &RosterJournalEntry::Retire {
-                        peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                        roster_version_retired: expected,
-                        retired_at_ms: now_unix_ms(),
-                    },
-                )?;
-
-                // Prove the journal append and fsync must occur before the
-                // commit: the fault fires in that window, so a crash between
-                // the two leaves an extra journal entry rather than a lost
-                // retirement.
-                #[cfg(test)]
-                run_roster_retirement_before_commit_hook(peer_pubkey_hex)?;
-
+                delete_roster_row_tx(&transaction, &mut journal, peer_pubkey_hex, expected)?;
                 RosterRetirementOutcome::Retired
             }
         }
@@ -756,17 +687,134 @@ fn retire_roster_entry(
     // same transaction; see `retire_serving_ledger_conn` and
     // `forget_answers_conn`.
     if outcome == RosterRetirementOutcome::Retired {
-        if let Ok(peer) = PublicKey::from_hex(peer_pubkey_hex) {
-            super::ledger::retire_serving_ledger_conn(&transaction, &peer.fingerprint())
-                .map_err(|error| StoreError::Backend(format!("retire serving ledger: {error}")))?;
-            super::send_log::forget_answers_conn(&transaction, &peer.fingerprint())
-                .map_err(|error| StoreError::Backend(format!("forget sent answers: {error}")))?;
-        }
+        forget_ledgers_tx(&transaction, peer_pubkey_hex)?;
     }
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
     Ok(outcome)
+}
+
+/// Whether the row is a computer's. A row without a class counts as one, as
+/// everywhere in computer pairing.
+fn is_computer_row(conn: &rusqlite::Connection, peer_pubkey_hex: &str) -> rusqlite::Result<bool> {
+    if !table_exists(conn, "introduction_marks")? {
+        return Ok(false);
+    }
+    conn.query_row(
+        "SELECT device_class IS NULL OR device_class = 'computer' FROM roster
+         WHERE peer_pubkey_hex = ?1",
+        [peer_pubkey_hex],
+        |row| row.get(0),
+    )
+}
+
+/// Delete a roster row with everything that belongs to its pairing, and write
+/// the retirement to the journal, which the caller has locked. The entry is on
+/// disk before the caller commits.
+pub(super) fn delete_roster_row_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    journal: &mut File,
+    peer_pubkey_hex: &str,
+    version: u64,
+) -> Result<(), StoreError> {
+    let store_error =
+        |error: rusqlite::Error| StoreError::Backend(format!("update paired device: {error}"));
+    let before =
+        super::consent_key::voucher_before(transaction, peer_pubkey_hex).map_err(store_error)?;
+    delete_peer_projections_conn(transaction, peer_pubkey_hex)
+        .map_err(|error| StoreError::Backend(format!("delete retired projections: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![peer_pubkey_hex],
+        )
+        .map_err(|error| StoreError::Backend(format!("delete retired roster row: {error}")))?;
+    // The row holds the device's present enrollment in the account,
+    // and up to which removal it replaced an older one. If the
+    // account ever removed this device, that is one half of the
+    // answer to "is it removed?"; the tombstone, which always stays,
+    // is the other half. Without the row, a device that joined the
+    // account again would count as removed from now on.
+    //
+    // While the account lists the device, the row stays as well. A
+    // new pairing notes the enrollment at its start, and the grant
+    // compares it. If the row came back only with the next message
+    // of the account, that message would refuse a pairing that is
+    // running, or end one that was just made.
+    let listed = super::roster::account_lists(transaction, peer_pubkey_hex)
+        .map_err(|error| StoreError::Backend(format!("read the account's devices: {error}")))?;
+    transaction
+        .execute(
+            "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1 AND NOT ?2
+             AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = ?1)",
+            rusqlite::params![peer_pubkey_hex, listed],
+        )
+        .map_err(|error| {
+            StoreError::Backend(format!("delete retired supersession row: {error}"))
+        })?;
+    // Facts learned from the retired key's sessions go with its
+    // row, by explicit DELETE rather than the table's foreign-key
+    // cascade, which fires only on a connection that enforces
+    // foreign keys (a property of how SQLite was built or
+    // configured, not of this code). A store older than the table
+    // has no facts to leave behind, and retire must keep working
+    // on it. The per-kind key rows go first, by their own explicit
+    // DELETE for the same reason; a store migrated before they had
+    // a table of their own has none.
+    if table_exists(transaction, "peer_keys")
+        .map_err(|error| StoreError::Backend(format!("inspect peer keys table: {error}")))?
+    {
+        transaction
+            .execute(
+                "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_pubkey_hex],
+            )
+            .map_err(|error| StoreError::Backend(format!("delete retired peer keys: {error}")))?;
+    }
+    if table_exists(transaction, "peer_facts")
+        .map_err(|error| StoreError::Backend(format!("inspect peer facts table: {error}")))?
+    {
+        transaction
+            .execute(
+                "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![peer_pubkey_hex],
+            )
+            .map_err(|error| StoreError::Backend(format!("delete retired peer facts: {error}")))?;
+    }
+
+    super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(store_error)?;
+
+    append_locked_roster_retirement_journal(
+        journal,
+        &RosterJournalEntry::Retire {
+            peer_pubkey_hex: peer_pubkey_hex.to_string(),
+            roster_version_retired: version,
+            retired_at_ms: now_unix_ms(),
+        },
+    )?;
+
+    // Prove the journal append and fsync must occur before the
+    // commit: the fault fires in that window, so a crash between
+    // the two leaves an extra journal entry rather than a lost
+    // retirement.
+    #[cfg(test)]
+    run_roster_retirement_before_commit_hook(peer_pubkey_hex)?;
+    Ok(())
+}
+
+/// Forget what a retired key called here and what it answered to us.
+pub(super) fn forget_ledgers_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    peer_pubkey_hex: &str,
+) -> Result<(), StoreError> {
+    if let Ok(peer) = PublicKey::from_hex(peer_pubkey_hex) {
+        super::ledger::retire_serving_ledger_conn(transaction, &peer.fingerprint())
+            .map_err(|error| StoreError::Backend(format!("retire serving ledger: {error}")))?;
+        super::send_log::forget_answers_conn(transaction, &peer.fingerprint())
+            .map_err(|error| StoreError::Backend(format!("forget sent answers: {error}")))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

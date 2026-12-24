@@ -182,6 +182,7 @@ impl RendezvousRuntime {
             .into_iter()
             .map(|row| (row.key, row))
             .collect();
+        let mut introduced = self.shared.store.introduced_computers()?;
         let mut devices = Vec::new();
         for (key, entry) in entries {
             if key == self.shared.keypair.public() {
@@ -251,6 +252,9 @@ impl RendezvousRuntime {
                     && entry.device_class == Some(DeviceClass::Computer)
             }) {
                 device["hub_conflict"] = serde_json::json!({"their_hub_fingerprint": fingerprint});
+            }
+            if let Some(introduced_by) = introduced.remove(key.as_bytes()) {
+                device["introduced_by"] = serde_json::json!(introduced_by);
             }
             if let Some(metadata) = metadata.get(&key) {
                 if let Some(platform) = &metadata.platform {
@@ -323,6 +327,14 @@ impl RendezvousRuntime {
         let own = self.own_computer_entry()?;
         let mut reply = self.hub_projection(hub.hub.as_ref(), true)?;
         reply["devices"] = serde_json::json!(devices);
+        if let Some(hub) = self.shared.remote_pairing.get() {
+            let missing = hub.missing_links(|key| {
+                self.shared.health.peer_snapshot(key)["tunnel"] == "established"
+            })?;
+            if !missing.is_empty() {
+                reply["missing_links"] = serde_json::json!(missing);
+            }
+        }
         reply["self"] = own;
         Ok(reply)
     }

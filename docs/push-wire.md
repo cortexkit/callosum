@@ -1263,7 +1263,8 @@ names it.
 ## Local computer names: `callosum.computers_read`
 
 This local-only query accepts the daemon-stamped `reserved:cingulate`,
-`reserved:cerebellum`, `reserved:claustrum`, `reserved:engram` or direct caller.
+`reserved:cerebellum`, `reserved:claustrum`, `reserved:plexus`,
+`reserved:entorhinal`, `reserved:engram` or direct caller.
 Other callers receive `fed_not_authorized`. The request params are `{}`
 or `{"machine_ids":[...]}` with no more than 64 machine id strings. Other shapes
 return `fed_bad_request`.
@@ -1282,10 +1283,26 @@ fingerprint. When `machine_ids` is supplied, the array contains only matching
 paired computers; unknown ids are absent. An empty filter still returns `self`
 and an empty `computers` array. There is no watch.
 
-Only `reserved:engram` receives additional members on `computers` rows, never
-on `self`. `verified_by_person` is always present. It is true only for a
+Two callers receive additional members on `computers` rows, never on `self`:
+
+| Caller | Additional members |
+| --- | --- |
+| `reserved:entorhinal` | `verified_by_person`, `introduced_by` |
+| `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms` |
+
+`verified_by_person` is always present for both. It is true only for a
 locally verified pairing with a recorded ceremony; a migrated trust bit or an
-organization grant is not evidence that a person paired the computer here.
+organization grant is not evidence that a person paired the computer here, and
+neither is an introduction by another computer (fed-wire §3.12).
+`introduced_by: {"fingerprint","name"}` is there only for a computer that was
+paired through an introduction. It names the computer that introduced it, and it
+stays when that one is unpaired here or removed from the account. `name` is the
+introducer's name now while it's paired here, and otherwise the one it had at the
+introduction, filtered for display; it's omitted if there was none.
+`introduced_by` names only this one introducer. Never follow it from computer to
+computer: after an unpairing and a new pairing two computers can name each other.
+Pairing the computer by code here takes the member away, and `verified_by_person`
+is true from then on.
 `same_account` answers whether the paired key is a live, approved member of the
 signed device list for the currently selected account credential. The local
 roster already determines that the peer is a computer; the list's platform and
@@ -1300,7 +1317,7 @@ milliseconds; it's omitted until Callosum has heard from it. The time is not
 stored, so after a restart it's missing for a computer that hasn't connected
 again. Both are omitted while Callosum is still starting its peer connections.
 Other callers' replies are unchanged.
-See `test-vectors/computers-read-v1.3/` for samples.
+See `test-vectors/computers-read-v1.4/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -1722,6 +1739,46 @@ it draws beside it. Otherwise it is the account device list name for that
 fingerprint, filtered for display the same way as the top-level
 `unpaired_hub.name`. The member is omitted when neither names it; unlike
 `unpaired_hub.name`, it never falls back to the fingerprint.
+
+A computer that was paired through an introduction (fed-wire §3.12) has
+`introduced_by: {"fingerprint":"<32 lowercase hex>","name":"studio"}`, the
+computer whose introduction made the pairing. It stays when that one is unpaired
+here or removed from the account, and a pairing by code here takes it away. `name`
+is the introducer's name now while it's paired here, and otherwise the one it had
+at the introduction. It's omitted if there was none. It names only this one
+introducer. Never follow it from computer to computer: after an unpairing and a
+new pairing two computers can name each other.
+
+The top-level `missing_links` lists the pairs of this computer's paired computers
+that aren't paired with each other:
+
+```json
+{"left":"<32 hex>","right":"<32 hex>","state":"waiting","waiting_for":"person","on":"<32 hex>"}
+```
+
+`left`, `right` and `on` are fingerprints of rows in `devices`. The order of
+`left` and `right` means nothing. The member is omitted when no pair is missing.
+
+| `state` | Members | Meaning |
+| --- | --- | --- |
+| `not_paired` | | They aren't paired, and no introduction runs. Offer `callosum.introduce` |
+| `waiting` | `waiting_for`, `on` | This computer introduces them to each other |
+| `refused` | `reason`, `on` | The last introduction ended without a pairing. `on` refused, with a `reason` of fed-wire §3.12. A person can start another one with `callosum.introduce` |
+
+| `waiting_for` | What `on` still needs |
+| --- | --- |
+| `connection` | It isn't connected to this computer, or its answer is on the way |
+| `person` | Somebody has to answer its question, there or on a phone or in the Alfonso app that is paired with it |
+| `account` | It hasn't got the other computer in its account's device list yet |
+| `update` | It's connected, but its version of Connected Devices doesn't know introductions |
+
+If both computers still need something, the entry names what a person can do
+something about first: `person`, then `update`, `connection` and `account`. The
+words change by themselves as things move on, for example from `update` once that
+computer runs a newer version. A pair about which nothing is known isn't listed:
+two older computers that were never introduced, while neither has told this one
+with whom it is paired. Samples are in
+[`test-vectors/introduce-v1`](../test-vectors/introduce-v1/README.md).
 
 When the stored choice names a computer that is not verified and paired here,
 `hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop"}`
@@ -2900,12 +2957,19 @@ each change, and ends after a terminal state. An unknown id receives
 | --- | --- | --- |
 | `waiting_for_device` | | Nothing to reach yet (dialer), or waiting to be dialed (acceptor) |
 | `connecting` | | An attempt is under way; no code yet |
-| `code` | `code` (`"NNN NNN"`), `confirm_by_ms` | Compare this code; both operators must answer by `confirm_by_ms`, 120 s after the claim |
-| `peer_confirmed` | `code`, `confirm_by_ms` | The other computer's operator said the codes match |
+| `code` | `code` (`"NNN NNN"`), `confirm_by_ms`, `also_pairs` | Compare this code; both operators must answer by `confirm_by_ms`, 120 s after the claim |
+| `peer_confirmed` | `code`, `confirm_by_ms`, `also_pairs` | The other computer's operator said the codes match |
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
 | `failed` (terminal) | `reason`, `old_device` (only with `machine_already_paired`) | See below |
+
+`also_pairs: [{"fingerprint","name"}]` names this computer's other paired
+computers. After the pairing it introduces the new computer to each of them
+(fed-wire §3.12), so show them before the person answers. It's omitted if there
+are none. The other computer can't know these names yet: its own list has its own
+other computers. Afterwards `missing_links` in `callosum.devices_read` says which
+pairs still wait, and for what.
 
 `reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
 under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
@@ -2936,11 +3000,11 @@ and shows `paired`; otherwise it shows `peer_failed`. In both cases its half has
 to be unpaired too before the next attempt.
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
-"match": <boolean>, "allow_remote_pairing": <optional boolean>, "app": <optional object>}` and replies
+"match": <boolean>, "allow_remote_pairing": <optional boolean>, "allow_introductions": <optional boolean>, "app": <optional object>}` and replies
 `{}`. With `app`, the installed Alfonso asks for the pairing and for itself with
 one question: see [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
-`allow_remote_pairing` defaults to `false`; with `match: false` it has no
-effect. It is valid only while the window shows
+`allow_remote_pairing` and `allow_introductions` default to `false`; with
+`match: false` they have no effect. The request is valid only while the window shows
 its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
 (or `fed_pairing_not_found` for an unknown id). `match: false` needs no
 prompt. `match: true` first asks the daemon's operator confirmation with kind
@@ -2948,6 +3012,10 @@ prompt. `match: true` first asks the daemon's operator confirmation with kind
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? Only if both computers show the code <NNN NNN>.`
 With `allow_remote_pairing: true` it is
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
+With `allow_introductions: true` as well it is
+`Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
+With `allow_introductions: true` alone it is
+`Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add other computers here. They share like one you pair by hand. Only if both show <NNN NNN>.`
 If the question would exceed the daemon's 200-scalar limit, the name is shortened with an ellipsis; the key, the code and what the other computer may do stay whole. What a yes allows is what this question says,
 whichever program sent the request: see
 [What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows). Every yes also turns on the
@@ -2974,13 +3042,18 @@ other computer declines or disconnects), callosum withdraws the prompt request
 and replies `fed_pairing_not_pending`. The grant writes the peer to the roster as
 a verified `computer` with the transcript's machine id, and adds a profile
 entry with no `expose_profile`. So a new computer peer is granted only its
-automatic shares and what `allow_remote_pairing` allows.
+automatic shares and what `allow_remote_pairing` and `allow_introductions` allow.
 
 #### What `allow_remote_pairing` allows
 
 The other computer may add phones and desktop apps to this one, as after
-`callosum.remote_pairing_permission_set` with both classes. The permission is
-saved in the same transaction as the pairing.
+`callosum.remote_pairing_permission_set` with `phone` and `app`. The permission is
+saved in the same transaction as the pairing. It doesn't cover computers: only
+`allow_introductions: true` lets the other computer pair further computers with
+this one without a question here (the class `computer`, fed-wire §3.12). A request
+with `app` has no room for `allow_introductions` in its question and gets
+`fed_bad_request`; offer `callosum.remote_pairing_permission_set` with
+`computer: true` afterwards.
 
 With the permission for apps, the other computer can also vouch for the approval
 key of an app that it added (`callosum.approval_key_confirm`, fed-wire §3.10).
@@ -3142,12 +3215,16 @@ new device's side of the ceremony.
   `This computer's safety level allows this change only from the Alfonso app.`
 - `callosum.remote_pairing_cancel {attempt_id}` cancels the named current
   attempt and replies `{}`. An obsolete attempt id gives `fed_pairing_expired`.
-- `callosum.remote_pairing_permission_set {fingerprint, phone, app}` sets T's
-  permission for the paired computer. Both switches are booleans. Enabling
-  either requires local enrollment confirmation; disabling alone does not. The
+- `callosum.remote_pairing_permission_set {fingerprint, phone, app, computer?}` sets T's
+  permission for the paired computer. All switches are booleans. A missing
+  `computer` leaves that one unchanged. Enabling
+  any of them requires local enrollment confirmation; disabling alone does not. The
   question is
   `May the computer with key <8 hex> confirm new <phones and desktops|phones|desktops> for this computer?`,
-  followed by ` The desktops can then confirm things here.` when `app` is turned on. A
+  followed by ` The desktops can then confirm things here.` when `app` is turned on
+  and by ` And add other computers? They share like one you pair by hand.` when
+  `computer` is turned on too. For `computer` alone it is
+  `May the computer with key <8 hex> add other computers here? They share like one you pair by hand.` A
   missing confirmation, here and for `callosum.vault_hold_clear`, is refused as in
   [Why a confirmation is missing](#why-a-confirmation-is-missing). A
   Locked-level refusal (`operator_presence_unavailable` with reason `app_only`)
@@ -3157,7 +3234,8 @@ new device's side of the ceremony.
   off class is the typed confirmation.
   Success replies `{}`. The permission defaults off and does not survive a
   re-pair. `callosum.pairing_computer_confirm` can also opt in locally with
-  the optional `allow_remote_pairing: true`, granting both classes at pairing;
+  the optional `allow_remote_pairing: true`, granting phones and apps at pairing,
+  and `allow_introductions: true`, granting computers;
   see [What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows).
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
@@ -3182,7 +3260,49 @@ the grant is refused and the person can retry. The permission for C to confirm
 this class is required whether or not T has an assignment. The T device
 inventory and watch mark held phones and apps with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
-`remote_pairing.confirmed_devices` (fingerprints).
+`remote_pairing.confirmed_devices` (fingerprints). `confirm_classes` contains
+`phone`, `app` and `computer` as far as they're allowed. Computers that came
+through another one aren't in `confirmed_devices`; their own row names it in
+`introduced_by`.
+
+### Introducing two computers: `callosum.introduce`
+
+`callosum.introduce {"left": "<32 hex>", "right": "<32 hex>"}` (mutate, direct
+callers, never federated) introduces two computers that are paired with this one to
+each other, so that they pair without a code (fed-wire §3.12). `left` and `right`
+are their fingerprints, in any order. One operator confirmation of kind
+`enrollment` names both:
+`Pair "<name>" and "<name>" with each other? This computer then vouches for each of them. They share like computers you pair by hand.`
+Long names are shortened with an ellipsis.
+
+The reply is `{"introduction_id": "<32 hex>", "state": "waiting"}`, as soon as the
+introduction is stored. How it goes on is in `missing_links` of
+`callosum.devices_read` and `callosum.devices_watch`; the pair leaves that list
+when both are paired. If an introduction of the two runs already, the reply is that
+one, and nobody is asked.
+
+| Refusal | When |
+| --- | --- |
+| `fed_bad_request` | The params are malformed, or name one computer twice |
+| `fed_not_paired` | One of them isn't a computer that is paired here now |
+| `fed_pair_again` with `detail.fingerprint` | This computer's pairing with that one is too old to say which computer it is. Unpair it and pair it again first |
+| `fed_operator_confirmation_refused` | The person said no, or [couldn't be asked](#why-a-confirmation-is-missing). Nothing changed |
+| `fed_operator_app_only` | This computer's safety level allows it only from the Alfonso app |
+
+After a pairing by code this computer introduces the new one to its other computers
+by itself, without this operation.
+
+`callosum.introduce_ask` isn't for other modules. With it Callosum asks the person at
+a computer to which another one was introduced. Only `reserved:callosum` may call it:
+the service asks questions only on behalf of a caller's route, so Callosum opens
+one to itself. Its params name the introduction, and the question is made from the
+store: `Pair "<this computer>" with "<name>" (<4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand.`
+The service asks at this computer and on every paired device that may answer.
+
+When a computer was paired that way, Callosum posts the notice
+`<name> is now paired with this computer, through <name>.` on it, with the key
+`introduced:<fingerprint>`. It leaves the notice out if it was itself paired by code
+with the introducer less than ten minutes before.
 
 ### Confirming a desktop approval key
 
@@ -3462,7 +3582,7 @@ it.
 | --- | --- | --- |
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
-| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller | Never federated |
+| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:plexus, reserved:entorhinal, reserved:engram or direct caller | Never federated |
 | `callosum.device_names` | `reserved:cingulate` | Never federated |
 | `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module | Never federated |
@@ -3527,6 +3647,8 @@ it.
 | `callosum.remote_pairing_cancel` | Direct caller | Never federated |
 | `callosum.remote_pairing_candidates_read` | Direct caller | Never federated |
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
+| `callosum.introduce` | Direct caller | Never federated |
+| `callosum.introduce_ask` | `reserved:callosum` | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
@@ -4766,3 +4888,5 @@ the test-vector set that publishes them.
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
 | `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |
 | `device-names-v1` | Added `callosum.device_names`, a local-only query for `reserved:cingulate` that returns the display-filtered names and classes of paired devices for 1 to 100 fingerprints. |
+| `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
+| `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |

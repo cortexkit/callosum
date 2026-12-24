@@ -742,6 +742,13 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         },
     ])
     .build();
+    // The person must be asked about an introduced computer also where only
+    // Alfonso may allow dangerous actions: another computer raised the
+    // question, not a program here. It isn't a routine operation, so the
+    // service never answers it by itself.
+    manifest.confirm_operations = Some(vec![
+        fed_module::remote_pair_runtime::introduce::ASK_OPERATION.into(),
+    ]);
     for watch in [
         HUB_WATCH_OPERATION,
         fleet_carrier::KEYBOOK_WATCH,
@@ -1334,6 +1341,13 @@ async fn run_module(
     router
         .remote_pairing()
         .configure_notices(shared.dispatch.clone());
+    let serving_drain = Arc::clone(shared.health.serving_drain());
+    router
+        .remote_pairing()
+        .start_introductions(shared.dispatch.clone(), move || {
+            let serving_drain = Arc::clone(&serving_drain);
+            Box::pin(async move { serving_drain.draining().await })
+        });
     // Connections are accepted only once a device is paired or a QR pairing
     // window is open; until then the address is held, and nobody is asked
     // whether Callosum may use the local network.
@@ -2465,6 +2479,20 @@ impl ModuleHandler for FedModuleHandler {
                 )
                 .await
             }
+            fed_module::remote_pair_runtime::introduce::ASK_OPERATION => {
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pair_runtime::introduce::handle_ask(
+                    hub.as_ref(),
+                    caller.as_ref(),
+                    &request.value["params"],
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
             fed_module::APPROVAL_KEY_CONFIRM_OPERATION => {
                 let hub =
                     self.state.peer_keys.lock().ok().and_then(|runtime| {
@@ -2508,6 +2536,7 @@ impl ModuleHandler for FedModuleHandler {
             | REMOTE_PAIRING_CANCEL_OPERATION
             | REMOTE_PAIRING_CANDIDATES_READ_OPERATION
             | REMOTE_PAIRING_PERMISSION_SET_OPERATION
+            | fed_module::INTRODUCE_OPERATION
             | VAULT_HOLD_CLEAR_OPERATION => {
                 let hub =
                     self.state.peer_keys.lock().ok().and_then(|runtime| {

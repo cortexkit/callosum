@@ -303,6 +303,8 @@ fn export_table_rows(
         spec.name == "roster" && !table_has_column(conn, "roster", "gone_from_account")?;
     let approval_missing =
         spec.name == "peer_sharing" && !table_has_column(conn, "peer_sharing", "approval_kind")?;
+    let computer_missing = spec.name == "remote_pair_permissions"
+        && !table_has_column(conn, "remote_pair_permissions", "computer")?;
     let mut attest_missing = Vec::new();
     if spec.name == "roster" {
         for column in ["attest_public_key", "attest_counter", "build_class"] {
@@ -321,7 +323,9 @@ fn export_table_rows(
         .map(|column| {
             if approval_missing && *column == "approval_kind" {
                 "'snapshot'"
-            } else if gone_missing && *column == "gone_from_account" {
+            } else if (gone_missing && *column == "gone_from_account")
+                || (computer_missing && *column == "computer")
+            {
                 "0"
             } else if (roster_unbound && *column == "peer_machine_id")
                 || (class_missing && *column == "device_class")
@@ -393,6 +397,8 @@ pub(super) fn remove_paired_device_tables(document: &mut TrustDocument) {
         "remote_pair_groups",
         "fleet_record_keys_seen",
         "rdv_peer_accounts",
+        "introduction_marks",
+        "introduced_computers",
     ] {
         document.tables.remove(table);
     }
@@ -423,6 +429,10 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
         // An older document doesn't say which account its removals and counters belong to. The
         // next start gives them to the account that the document names.
         .filter(move |spec| schema >= PEER_ACCOUNT_SCHEMA || spec.name != "rdv_peer_accounts")
+        .filter(move |spec| {
+            schema >= INTRODUCTIONS_SCHEMA
+                || !matches!(spec.name, "introduction_marks" | "introduced_computers")
+        })
         .chain(
             (APPROVAL_KEY_REMOVALS_SCHEMA..FLEET_CARRIER_SCHEMA)
                 .contains(&schema)
@@ -559,6 +569,9 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
                 (spec.name == "peer_sharing"
                     && column == "approval_kind"
                     && document.schema_version < 67)
+                    || (spec.name == "remote_pair_permissions"
+                        && column == "computer"
+                        && document.schema_version < INTRODUCTIONS_SCHEMA)
                     || spec.name == "roster"
                         && matches!(
                             column,
@@ -846,7 +859,8 @@ fn prepared_trust_rows(
                             // Keep its consent and vault hold, not the source
                             // store's session generation.
                             TrustSqlValue::Integer(_)
-                                if is_remote_pair_trust_table(spec.name)
+                                if (is_remote_pair_trust_table(spec.name)
+                                    || spec.name == "introduced_computers")
                                     && *column == "pairing_generation" =>
                             {
                                 Ok(rusqlite::types::Value::Integer(0))
@@ -854,6 +868,14 @@ fn prepared_trust_rows(
                             // An older document doesn't say it, so the first
                             // list after the restore does.
                             TrustSqlValue::Null if *column == "gone_from_account" => {
+                                Ok(rusqlite::types::Value::Integer(0))
+                            }
+                            // Nobody said yes to words that name computers
+                            // before this column existed.
+                            TrustSqlValue::Null
+                                if spec.name == "remote_pair_permissions"
+                                    && *column == "computer" =>
+                            {
                                 Ok(rusqlite::types::Value::Integer(0))
                             }
                             TrustSqlValue::Null => Ok(rusqlite::types::Value::Null),
@@ -1594,6 +1616,7 @@ fn verify_trust_import(
                 | "device_access_choices"
                 | "remote_pair_permissions"
                 | "remote_pair_grants"
+                | "introduced_computers"
                 | "hub_joined"
                 | "paired_devices"
         ) {
@@ -1613,6 +1636,20 @@ fn verify_trust_import(
                     }
                 })
                 .count()
+        } else if spec.name == "introduction_marks" {
+            // Replaying a retirement also marks its key.
+            document
+                .tables
+                .get(spec.name)
+                .into_iter()
+                .flatten()
+                .filter_map(|row| match row.get("device_key") {
+                    Some(TrustSqlValue::Text(key)) => Some(key),
+                    _ => None,
+                })
+                .chain(retired_keys)
+                .collect::<BTreeSet<_>>()
+                .len()
         } else if spec.name == "device_access_revisions" {
             // Legacy or untouched devices may not yet have a revision row.
             let peers = ["device_access_revisions", "roster"]
@@ -1969,6 +2006,12 @@ pub(super) fn import_trust_document_with_clock(
                     "DELETE FROM paired_devices WHERE public_key_hex = ?1", [&peer_pubkey_hex],
                 )?;
                 delete_peer_projections_conn(&transaction, &peer_pubkey_hex)?;
+                // The backup may be from before the unpairing. The journal
+                // remembers it, so a computer unpaired since then asks again.
+                transaction.execute(
+                    "INSERT OR IGNORE INTO introduction_marks (device_key, marked_ms) VALUES (?1, 0)",
+                    [&peer_pubkey_hex],
+                )?;
                 if deleted_roster > 0 || deleted_supersession > 0 || deleted_device > 0 {
                     reapplied += 1;
                 }

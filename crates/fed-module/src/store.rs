@@ -58,8 +58,8 @@ pub(crate) use pairing::{qr_cli_confirm_managed, qr_cli_open_managed, QrConfirma
 mod cpair;
 pub(crate) use cpair::CpairHold;
 pub use cpair::{
-    CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, OldDevice, GRANT_WITHDRAWN,
-    MACHINE_ALREADY_PAIRED,
+    CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, OldDevice, PairingAllows,
+    GRANT_WITHDRAWN, MACHINE_ALREADY_PAIRED,
 };
 
 #[path = "store/remote_pair.rs"]
@@ -69,6 +69,16 @@ pub(crate) use remote_pair::RemotePairProfile;
 pub(crate) use remote_pair::{
     RemotePairDevice, RemotePairGrant, RemotePairOpen, RemotePairPermission, RemotePairWindow,
 };
+
+#[path = "store/introduce.rs"]
+mod introduce;
+pub(crate) use introduce::{
+    IntroducedBy, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal, QuestionAnswer,
+    ReceivedId,
+};
+
+#[cfg(test)]
+pub(crate) use introduce::tests as introduce_test_support;
 
 #[path = "store/sharing.rs"]
 mod sharing;
@@ -134,6 +144,7 @@ const ANDROID_APPROVAL_KEY_SCHEMA: u32 = 104;
 const PEER_ACCOUNT_SCHEMA: u32 = 105;
 const GONE_DEVICE_SCHEMA: u32 = 106;
 const WAITING_CARD_SCHEMA: u32 = 107;
+const INTRODUCTIONS_SCHEMA: u32 = 108;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -447,7 +458,13 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
     },
     TrustTableSpec {
         name: "remote_pair_permissions",
-        columns: &["peer_pubkey_hex", "pairing_generation", "phone", "app"],
+        columns: &[
+            "peer_pubkey_hex",
+            "pairing_generation",
+            "phone",
+            "app",
+            "computer",
+        ],
         order_by: "peer_pubkey_hex",
     },
     TrustTableSpec {
@@ -457,6 +474,28 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "pairing_generation",
             "confirmer",
             "vault_held",
+        ],
+        order_by: "peer_pubkey_hex",
+    },
+    // A computer that somebody here unpaired or refused must not come back
+    // without a question after a restore.
+    TrustTableSpec {
+        name: "introduction_marks",
+        columns: &["device_key", "marked_ms"],
+        order_by: "device_key",
+    },
+    // Without these rows, a restore would show a computer that came through
+    // another one as paired by a person.
+    TrustTableSpec {
+        name: "introduced_computers",
+        columns: &[
+            "peer_pubkey_hex",
+            "pairing_generation",
+            "introducer_key",
+            "introducer_pairing_id",
+            "introducer_name",
+            "introduction_id",
+            "machine_proven",
         ],
         order_by: "peer_pubkey_hex",
     },
@@ -504,6 +543,10 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "remote_pair_opens",
     "remote_pair_receipts",
     "remote_pair_profile_commits",
+    // Unfinished introductions name pairings of the store that made them.
+    "introductions_made",
+    "introductions_received",
+    "introduction_questions",
     "qr_foreign_attempts",
     "qr_pairing_windows",
     "qr_account_devices",
@@ -1730,6 +1773,7 @@ pub(crate) struct PairedComputer {
     pub machine_id: String,
     pub name: Option<String>,
     pub paired_by_person: bool,
+    pub introduced_by: Option<IntroducedBy>,
     pub same_account: Option<bool>,
 }
 
@@ -2461,6 +2505,7 @@ source_files!(
         "store/cpair.rs",
         "store/ledger.rs",
         "store/hub.rs",
+        "store/introduce.rs",
         "store/migrations.rs",
         "store/paired_devices.rs",
         "store/pairing.rs",
@@ -2499,6 +2544,7 @@ source_files!(
         "store/store_retention_tests.rs",
         "store/store_schema_index_tests.rs",
         "store/remote_pair_tests.rs",
+        "store/introduce_tests.rs",
         "store/n1_ceremony_binding_tests.rs",
         "store/n1_session_facts_tests.rs",
         "store/store_tombstone_tests.rs",

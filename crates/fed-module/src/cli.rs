@@ -32,6 +32,7 @@ mod remote_pair_ops;
 mod secret_ops;
 #[cfg(test)]
 use enrollment::{enrollment_key_path, enrollment_transition_path, push_seal_key_path};
+mod introduce;
 pub(crate) mod qr_pair;
 pub(crate) mod unpair;
 mod unpair_device;
@@ -158,6 +159,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
+        "introduce" => introduce::run(args),
         "unpair" => unpair_device::run(args, json),
         "join" => join::run(args),
         "rename" => join::run_rename(args),

@@ -343,7 +343,7 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
         calls[2],
         (
             "callosum.pairing_computer_confirm".to_string(),
-            serde_json::json!({"window_id": 4294967297_i64, "match": true, "allow_remote_pairing": true})
+            serde_json::json!({"window_id": 4294967297_i64, "match": true, "allow_remote_pairing": true, "allow_introductions": true})
         )
     );
 }
@@ -993,7 +993,7 @@ async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
     assert_eq!(next.await, None, "the input was closed");
 }
 
-const ADD_DEVICES: &str = "Let \"Build box\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
+const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
 
 /// Run the ceremony with these typed lines, after which the input is closed.
 /// Returns the confirmations sent and the output.
@@ -1034,7 +1034,7 @@ async fn pair_computer_sends_both_answers_in_one_request() {
     let window = 4294967297_i64;
     let matched = |allow: bool| {
         serde_json::json!({
-            "window_id": window, "match": true, "allow_remote_pairing": allow
+            "window_id": window, "match": true, "allow_remote_pairing": allow, "allow_introductions": allow
         })
     };
     for (allow, typed, asked, sent) in [
@@ -1107,7 +1107,7 @@ async fn pair_computer_repeats_the_open_question_after_the_other_computers_answe
     assert!(!paired);
     let output = String::from_utf8(output).unwrap();
     assert!(
-        output.contains("The other computer says they match.\nLet \"Build box\" also add your phones and Alfonso to this computer? [y/n]: "),
+        output.contains("The other computer says they match.\nLet \"Build box\" also add your phones, Alfonso and your other computers to this computer? [y/n]: "),
         "{output}"
     );
 }
@@ -1134,4 +1134,26 @@ fn pair_computer_flags_answer_the_second_question() {
         let error = parse(line).unwrap_err();
         assert!(error.message.contains(message), "{line}: {error}");
     }
+}
+
+#[test]
+fn a_finished_pairing_says_which_other_computers_follow() {
+    let others = [
+        serde_json::json!({"fingerprint": "aa", "name": "server"}),
+        serde_json::json!({"fingerprint": "bb", "name": "mini"}),
+    ];
+    let inventory = serde_json::json!({"devices": [
+        {"fingerprint": "aa", "tunnel": "established"},
+        {"fingerprint": "bb", "tunnel": "closed:not_running"},
+    ]});
+    assert_eq!(
+        introduced_lines("laptop", &others, &inventory).unwrap(),
+        "Pairing laptop with your other computers now: server. If one of them asks you first, answer there or on your phone.\nNot connected now: mini. laptop is paired with it when it connects again, within 30 days."
+    );
+    assert_eq!(introduced_lines("laptop", &[], &inventory), None);
+    assert_eq!(
+        also_pairs("laptop", &others),
+        "\n\"laptop\" is then also paired with your other computers: server, mini."
+    );
+    assert_eq!(also_pairs("laptop", &[]), "");
 }

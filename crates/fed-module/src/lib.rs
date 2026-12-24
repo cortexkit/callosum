@@ -55,6 +55,8 @@ pub const REMOTE_PAIRING_CONFIRM_OPERATION: &str = "callosum.remote_pairing_conf
 pub const REMOTE_PAIRING_CANCEL_OPERATION: &str = "callosum.remote_pairing_cancel";
 pub const REMOTE_PAIRING_CANDIDATES_READ_OPERATION: &str =
     "callosum.remote_pairing_candidates_read";
+/// Introduces two paired computers to each other (fed-wire §3.12).
+pub const INTRODUCE_OPERATION: &str = "callosum.introduce";
 pub const REMOTE_PAIRING_PERMISSION_SET_OPERATION: &str = "callosum.remote_pairing_permission_set";
 pub const VAULT_HOLD_CLEAR_OPERATION: &str = "callosum.vault_hold_clear";
 pub mod remote_pairing;

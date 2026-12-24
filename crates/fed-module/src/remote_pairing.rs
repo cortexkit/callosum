@@ -43,6 +43,16 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        INTRODUCE_OPERATION,
+        "Introduces two computers that are paired with this one to each other.",
+        true,
+    ),
+    (
+        crate::remote_pair_runtime::introduce::ASK_OPERATION,
+        "Asks the person here about a computer that another one introduces; Connected Devices only.",
+        true,
+    ),
+    (
         VAULT_HOLD_CLEAR_OPERATION,
         "Confirms enabling vault actions for a remotely paired phone or app here.",
         true,
@@ -73,6 +83,9 @@ struct Permission {
     fingerprint: String,
     phone: bool,
     app: bool,
+    /// Missing means unchanged, so that a caller that doesn't know this class
+    /// neither gives nor takes it.
+    computer: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,24 +385,39 @@ where
             let permission = RemotePairPermission {
                 phone: params.phone,
                 app: params.app,
+                computer: params.computer.unwrap_or(expected.computer),
             };
-            if (permission.phone && !expected.phone) || (permission.app && !expected.app) {
+            let adds_devices =
+                (permission.phone && !expected.phone) || (permission.app && !expected.app);
+            let adds_computers = permission.computer && !expected.computer;
+            if adds_devices || adds_computers {
                 if !allow_widening {
                     return crate::settings::app_only_refusal();
                 }
-                let mut summary = format!(
-                    "May the computer with key {} confirm new {} for this computer?",
-                    &params.fingerprint[..8],
-                    match (permission.phone, permission.app) {
-                        (true, true) => "phones and desktops",
-                        (true, false) => "phones",
-                        _ => "desktops",
-                    }
-                );
+                let key = &params.fingerprint[..8];
+                let mut summary = if adds_devices {
+                    format!(
+                        "May the computer with key {key} confirm new {} for this computer?",
+                        match (permission.phone, permission.app) {
+                            (true, true) => "phones and desktops",
+                            (true, false) => "phones",
+                            _ => "desktops",
+                        }
+                    )
+                } else {
+                    format!("May the computer with key {key} add other computers here?")
+                };
                 if permission.app && !expected.app {
                     // The other computer can vouch for the approval key of an
                     // app that it added, and this computer doesn't ask again.
                     summary.push_str(" The desktops can then confirm things here.");
+                }
+                if adds_computers {
+                    summary.push_str(if adds_devices {
+                        " And add other computers? They share like one you pair by hand."
+                    } else {
+                        " They share like one you pair by hand."
+                    });
                 }
                 let answer = crate::sharing::direct_confirmation(tokio::select! {
                     biased; () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
@@ -409,6 +437,16 @@ where
                 Ok(Ok(false)) => error("fed_not_paired"),
                 _ => error("fed_not_ready"),
             }
+        }
+        INTRODUCE_OPERATION => {
+            crate::remote_pair_runtime::introduce::serve_introduce(
+                hub,
+                value["params"].clone(),
+                allow_widening,
+                prompt,
+                ended,
+            )
+            .await
         }
         VAULT_HOLD_CLEAR_OPERATION => {
             let params = match params::<Clear>(value) {

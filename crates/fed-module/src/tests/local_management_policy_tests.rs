@@ -62,7 +62,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.identity_read", "any local caller"),
         (
             "callosum.computers_read",
-            "reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller",
+            "reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:plexus, reserved:entorhinal, reserved:engram or direct caller",
         ),
         ("callosum.device_names", "reserved:cingulate"),
         ("callosum.account_read", "any local caller"),
@@ -187,6 +187,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.remote_pairing_cancel", "direct caller"),
         ("callosum.remote_pairing_candidates_read", "direct caller"),
         ("callosum.remote_pairing_permission_set", "direct caller"),
+        ("callosum.introduce", "direct caller"),
+        ("callosum.introduce_ask", "reserved:callosum"),
         ("callosum.vault_hold_clear", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal"),
         ("callosum.push_targets_read", "reserved:prefrontal"),
@@ -278,6 +280,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pairing::handle(")
                 || body.contains("remote_pairing_batch::handle(")
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
+                // Admits only this module itself, before it reads the params.
+                || body.contains("introduce::handle_ask(")
                 || body.contains("local_approval_key::handle(")
                 || body.contains("vault_approval_key::handle(")
                 || body.contains("computers_read::handle_value(")
@@ -398,6 +402,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 }
                 "REMOTE_PAIRING_PERMISSION_SET_OPERATION" => {
                     "callosum.remote_pairing_permission_set"
+                }
+                "fed_module::INTRODUCE_OPERATION" => "callosum.introduce",
+                "fed_module::remote_pair_runtime::introduce::ASK_OPERATION" => {
+                    "callosum.introduce_ask"
                 }
                 "VAULT_HOLD_CLEAR_OPERATION" => "callosum.vault_hold_clear",
                 "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",

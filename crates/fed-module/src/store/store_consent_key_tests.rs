@@ -217,7 +217,11 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
             peer,
             generation,
             expected,
-            RemotePairPermission { phone: false, app },
+            RemotePairPermission {
+                phone: false,
+                app,
+                computer: false,
+            },
         )
     };
     let key = crate::approval_public_key::ApprovalKey::parse(&key(1)).unwrap();
@@ -887,6 +891,7 @@ fn consent_key_of_an_app_that_left_approves_no_shared_permission() {
         let allowed = RemotePairPermission {
             phone: false,
             app: true,
+            computer: false,
         };
         assert!(store
             .remote_pair_permission_set(voucher, generation, expected, allowed)
@@ -992,6 +997,7 @@ fn allow_vouching(store: &FedStore, computer: PublicKey) {
     let allowed = RemotePairPermission {
         phone: false,
         app: true,
+        computer: false,
     };
     assert!(store
         .remote_pair_permission_set(computer, generation, expected, allowed)

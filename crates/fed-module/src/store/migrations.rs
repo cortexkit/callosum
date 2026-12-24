@@ -2201,4 +2201,129 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    // Two computers introduced to each other by one that both are paired with
+    // (fed-wire §3.12). Unpairing, a new pairing and what the account says
+    // about a device also write from outside the daemon, so triggers end the
+    // introductions in the same commit, whichever writer ran.
+    Migration {
+        version: INTRODUCTIONS_SCHEMA,
+        statements: "
+            ALTER TABLE remote_pair_permissions ADD COLUMN computer INTEGER NOT NULL DEFAULT 0
+                CHECK (computer IN (0, 1));
+
+            -- Introductions that this computer makes. The two computers are
+            -- stored in the order of their keys, so that a pair has one form.
+            CREATE TABLE introductions_made (
+                introduction_id TEXT PRIMARY KEY NOT NULL
+                    CHECK (length(introduction_id) = 32
+                        AND introduction_id NOT GLOB '*[^0-9a-f]*'),
+                left_key TEXT NOT NULL,
+                left_generation INTEGER NOT NULL,
+                right_key TEXT NOT NULL,
+                right_generation INTEGER NOT NULL,
+                automatic INTEGER NOT NULL CHECK (automatic IN (0, 1)),
+                created_ms INTEGER NOT NULL CHECK (created_ms >= 0),
+                left_state TEXT,
+                left_reason TEXT,
+                right_state TEXT,
+                right_reason TEXT,
+                committed INTEGER NOT NULL DEFAULT 0 CHECK (committed IN (0, 1)),
+                ended TEXT CHECK (ended IN ('paired', 'refused', 'ended')),
+                CHECK (left_key < right_key)
+            );
+            CREATE UNIQUE INDEX introductions_made_live
+                ON introductions_made (left_key, right_key) WHERE ended IS NULL;
+            CREATE UNIQUE INDEX introductions_made_automatic
+                ON introductions_made (left_key, left_generation, right_key, right_generation)
+                WHERE automatic = 1;
+
+            -- Introductions that another computer makes to this one. The four
+            -- pinned columns are what the account and the roster said about the
+            -- named computer when it was first found in the account.
+            CREATE TABLE introductions_received (
+                introducer_key TEXT NOT NULL,
+                introducer_generation INTEGER NOT NULL,
+                introduction_id TEXT NOT NULL,
+                device_key TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                opened_ms INTEGER NOT NULL CHECK (opened_ms >= 0),
+                pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+                pinned_enrollment_id TEXT,
+                pinned_supersession TEXT,
+                pinned_lineage TEXT,
+                pinned_roster_version INTEGER,
+                person_said_yes INTEGER NOT NULL DEFAULT 0 CHECK (person_said_yes IN (0, 1)),
+                state TEXT NOT NULL CHECK (state IN ('waiting', 'accepted', 'paired', 'refused')),
+                reason TEXT,
+                PRIMARY KEY (introducer_key, introducer_generation, introduction_id),
+                CHECK ((reason IS NULL) = (state IN ('accepted', 'paired')))
+            );
+            CREATE INDEX introductions_received_device ON introductions_received (device_key);
+
+            -- One row for each question that a person was asked.
+            CREATE TABLE introduction_questions (
+                introducer_key TEXT NOT NULL,
+                asked_ms INTEGER NOT NULL
+            );
+
+            -- Computers that a person here unpaired or said no to. They are
+            -- never accepted again without a question.
+            CREATE TABLE introduction_marks (
+                device_key TEXT PRIMARY KEY NOT NULL,
+                marked_ms INTEGER NOT NULL
+            );
+
+            -- The computers that are paired here through an introduction, and
+            -- by whom. No reference to the introducer's row, because this must
+            -- outlive it.
+            CREATE TABLE introduced_computers (
+                peer_pubkey_hex TEXT PRIMARY KEY NOT NULL,
+                pairing_generation INTEGER NOT NULL,
+                introducer_key TEXT NOT NULL,
+                introducer_pairing_id TEXT NOT NULL,
+                introducer_name TEXT,
+                introduction_id TEXT NOT NULL,
+                machine_proven INTEGER NOT NULL DEFAULT 0 CHECK (machine_proven IN (0, 1))
+            );
+
+            CREATE TRIGGER introductions_roster_delete AFTER DELETE ON roster BEGIN
+                DELETE FROM introduced_computers WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                UPDATE introductions_made SET ended = 'ended' WHERE ended IS NULL
+                    AND (left_key = OLD.peer_pubkey_hex OR right_key = OLD.peer_pubkey_hex);
+                UPDATE introductions_received SET state = 'refused', reason = 'ended'
+                    WHERE state != 'refused'
+                    AND (introducer_key = OLD.peer_pubkey_hex OR device_key = OLD.peer_pubkey_hex);
+            END;
+            CREATE TRIGGER introductions_roster_repair AFTER UPDATE OF ceremony_counter ON roster
+            WHEN OLD.ceremony_counter IS NOT NEW.ceremony_counter BEGIN
+                DELETE FROM introduced_computers WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                UPDATE introductions_made SET ended = 'ended' WHERE ended IS NULL
+                    AND (left_key = OLD.peer_pubkey_hex OR right_key = OLD.peer_pubkey_hex);
+                UPDATE introductions_received SET state = 'refused', reason = 'ended'
+                    WHERE state != 'refused' AND introducer_key = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER introductions_roster_withdrawn
+            AFTER UPDATE OF provenance, gone_from_account ON roster
+            -- A pairing changes the trust together with the counter. Trust that
+            -- changes alone was taken away.
+            WHEN (OLD.provenance IS NOT NEW.provenance
+                    AND OLD.ceremony_counter IS NEW.ceremony_counter)
+                OR (OLD.gone_from_account = 0 AND NEW.gone_from_account = 1) BEGIN
+                UPDATE introductions_made SET ended = 'ended' WHERE ended IS NULL
+                    AND (left_key = OLD.peer_pubkey_hex OR right_key = OLD.peer_pubkey_hex);
+                UPDATE introductions_received SET state = 'refused',
+                        reason = CASE WHEN device_key = OLD.peer_pubkey_hex THEN 'removed' ELSE 'ended' END
+                    WHERE state != 'refused'
+                    AND (introducer_key = OLD.peer_pubkey_hex OR device_key = OLD.peer_pubkey_hex);
+            END;
+            CREATE TRIGGER introductions_tombstone AFTER INSERT ON rdv_tombstones BEGIN
+                UPDATE introductions_made SET ended = 'ended' WHERE ended IS NULL
+                    AND (left_key = NEW.x25519_pubkey_hex OR right_key = NEW.x25519_pubkey_hex);
+                UPDATE introductions_received SET state = 'refused',
+                        reason = CASE WHEN device_key = NEW.x25519_pubkey_hex THEN 'removed' ELSE 'ended' END
+                    WHERE state != 'refused'
+                    AND (introducer_key = NEW.x25519_pubkey_hex OR device_key = NEW.x25519_pubkey_hex);
+            END;
+        ",
+    },
 ];

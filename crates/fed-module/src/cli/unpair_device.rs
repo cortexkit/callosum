@@ -77,10 +77,14 @@ fn added_devices(computer: &Value, devices: &[Value]) -> Vec<Value> {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let introduced = |device: &Value| {
+        device["introduced_by"]["fingerprint"].is_string()
+            && device["introduced_by"]["fingerprint"] == computer["fingerprint"]
+    };
     devices
         .iter()
         .filter(|device| {
-            added.contains(&device["fingerprint"])
+            (added.contains(&device["fingerprint"]) || introduced(device))
                 && device["trust"]
                     .as_str()
                     .is_none_or(|trust| trust == "verified")

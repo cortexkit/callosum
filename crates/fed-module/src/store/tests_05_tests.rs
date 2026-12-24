@@ -235,6 +235,48 @@
             "the set of functions that force Local(Verified) changed; read this test's comment \
              before editing the expected list"
         );
+
+        // Who may call the grant. Each caller holds its own gate in the same
+        // transaction.
+        let code = crate::source_scan::code(&source);
+        let mut callers = BTreeSet::new();
+        for (offset, _) in code.match_indices("roster_cli_compare_and_grant_tx(") {
+            let enclosing = code[..offset]
+                .rfind("fn ")
+                .expect("a call sits in a function");
+            let name: String = code[enclosing + 3..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let line = code[..enclosing].rfind('\n').map_or(0, |n| n + 1);
+            let test_gated = code[..line]
+                .lines()
+                .rev()
+                .take_while(|line| line.trim().starts_with('#') || line.trim().is_empty())
+                .any(|line| line.trim() == "#[cfg(test)]");
+            // The match in the definition itself isn't a call.
+            if name != "roster_cli_compare_and_grant_tx" && !test_gated {
+                callers.insert(name);
+            }
+        }
+        assert_eq!(
+            callers.into_iter().collect::<Vec<_>>(),
+            [
+                // A pairing by code: the window that this attempt owns, and
+                // the yes of a person here.
+                "cpair_grant_with_device",
+                // A pairing by QR code: a claimed window and the typed words.
+                "grant_window",
+                // An introduction (fed-wire 3.12): stored as accepted for a
+                // computer that is paired here, on the word of a computer that
+                // a person here allowed to introduce others, or on a person's
+                // yes to this very computer.
+                "introduction_commit",
+                // Remote pairing: a window confirmed by an allowed computer.
+                "remote_pair_grant",
+            ],
+            "a new way to mint trust; read this test's comment before editing the list"
+        );
     }
     #[test]
     fn production_cli_cannot_write_trust_or_widen_access() {

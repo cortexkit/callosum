@@ -405,6 +405,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_rsa_approval_key() {
         features.push(fed_core::approval_key::RSA_FEATURE);
     }
+    if negotiated.peer_supports_introductions() {
+        features.push(fed_core::introduce::FEATURE);
+    }
     features
 }
 
@@ -2847,9 +2850,16 @@ impl PeerSession {
                     return self.begin_protocol_close().await;
                 }
             }
-            // This computer doesn't offer `introduce-v1`, so the driver has
-            // already closed a session that sends one.
-            FedHeader::Introduce(_) => return self.begin_protocol_close().await,
+            FedHeader::Introduce(frame) => {
+                let (Some(hub), Some(control)) =
+                    (self.shared.remote_pairing.get(), &self.remote_pairing)
+                else {
+                    return self.begin_protocol_close().await;
+                };
+                if !hub.introduction_frame(control, frame).await {
+                    return self.begin_protocol_close().await;
+                }
+            }
             // The session driver closes an ordinary session that receives
             // `bridge_ready`, which belongs only to a leaf bridge (fed-wire
             // §3.9); should one get here, it is still a violation.

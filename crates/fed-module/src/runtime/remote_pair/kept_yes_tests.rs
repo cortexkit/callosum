@@ -153,6 +153,7 @@ impl Laptop {
             WatchState::Code {
                 code: "082 917".into(),
                 confirm_by_ms: fed_core::time::now_ms() + 120_000,
+                also_pairs: vec![],
             },
         );
         (window, answer)

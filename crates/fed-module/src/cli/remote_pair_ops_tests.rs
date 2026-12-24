@@ -12,17 +12,21 @@ const FOREIGN: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[test]
 fn class_options_parse_as_requested() {
-    for (classes, phone, app) in [
-        ("phone", true, false),
-        ("app", false, true),
-        ("app,phone", true, true),
+    for (classes, phone, app, computer) in [
+        ("phone", true, false, false),
+        ("app", false, true, false),
+        ("app,phone", true, true, false),
+        ("computer", false, false, true),
     ] {
         assert_eq!(
             parse_remote(&["allow", "Build box", "--classes", classes]).unwrap(),
             Command::Allow {
                 computer: "Build box",
-                phone,
-                app
+                allowed: Allowed {
+                    phone,
+                    app,
+                    computer
+                }
             }
         );
     }
@@ -216,7 +220,7 @@ async fn allow_off_clear_and_devices_send_daemon_requests() {
         respond(
             &mut daemon,
             "callosum.remote_pairing_permission_set",
-            json!({"fingerprint":TARGET,"phone":true,"app":true}),
+            json!({"fingerprint":TARGET,"phone":true,"app":true,"computer":false}),
             json!({}),
         )
         .await;
@@ -230,7 +234,7 @@ async fn allow_off_clear_and_devices_send_daemon_requests() {
         respond(
             &mut daemon,
             "callosum.remote_pairing_permission_set",
-            json!({"fingerprint":TARGET,"phone":false,"app":false}),
+            json!({"fingerprint":TARGET,"phone":false,"app":false,"computer":false}),
             json!({}),
         )
         .await;
@@ -282,7 +286,7 @@ async fn allow_reports_changed_and_nothing_changed_lines() {
                 respond(
                     &mut daemon,
                     "callosum.remote_pairing_permission_set",
-                    json!({"fingerprint":TARGET,"phone":false,"app":true}),
+                    json!({"fingerprint":TARGET,"phone":false,"app":true,"computer":false}),
                     json!({}),
                 )
                 .await;
@@ -305,7 +309,7 @@ async fn allow_off_reports_changed_and_nothing_changed_lines() {
         ),
         (
             paired_inventory(),
-            "Nothing changed: Build box (11111111) already may not confirm new phones or desktops for this computer.",
+            "Nothing changed: Build box (11111111) already may not confirm new phones or desktops for this computer or add other computers here.",
             false,
         ),
     ] {
@@ -319,7 +323,7 @@ async fn allow_off_reports_changed_and_nothing_changed_lines() {
                 respond(
                     &mut daemon,
                     "callosum.remote_pairing_permission_set",
-                    json!({"fingerprint":TARGET,"phone":false,"app":false}),
+                    json!({"fingerprint":TARGET,"phone":false,"app":false,"computer":false}),
                     json!({}),
                 )
                 .await;
@@ -391,8 +395,10 @@ async fn ambiguous_and_unknown_names_refuse_before_mutating() {
             &ops,
             Command::Allow {
                 computer: "Build box",
-                phone: true,
-                app: false,
+                allowed: Allowed {
+                    phone: true,
+                    ..Allowed::default()
+                },
             },
             &mut Vec::new(),
         )
@@ -1089,5 +1095,35 @@ fn app_only_decline_prints_the_app_sentence() {
         output
             .contains("This computer's safety level allows this change only from the Alfonso app."),
         "{output}"
+    );
+}
+
+#[test]
+fn allow_covers_every_class_unless_one_is_named() {
+    let allowed = |words: &[&str]| match parse_remote(words).unwrap() {
+        Command::Allow { allowed, .. } => (allowed.phone, allowed.app, allowed.computer),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(allowed(&["allow", "studio"]), (true, true, true));
+    assert_eq!(
+        allowed(&["allow", "studio", "--class", "computer"]),
+        (false, false, true)
+    );
+    assert_eq!(
+        allowed(&["allow", "studio", "--classes", "phone,computer"]),
+        (true, false, true)
+    );
+    assert_eq!(
+        allowed(&["allow", "studio", "--off"]),
+        (false, false, false)
+    );
+    let error = parse_remote(&["allow", "studio", "--class", "tablet"]).unwrap_err();
+    assert!(
+        error.message.contains("use phone, app or computer"),
+        "{error}"
+    );
+    assert_eq!(
+        Allowed::ALL.describe(false).unwrap(),
+        "confirm new phones and desktops for this computer and add other computers here"
     );
 }

@@ -2483,6 +2483,41 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.3 vectors)",
         "source_path": "crates/fed-module/src/computers_read_tests.rs",
     },
+    "test-vectors/introduce-v1/README.md": {
+        "sha256": "50aac5ae7cb8b31a17c30b780a2b533ff307d59df84b1c9ea6d0c33b19d51013",
+        "source_repo": "callosum (production-generated introduce-v1 vectors)",
+        "source_path": "test-vectors/introduce-v1/README.md",
+    },
+    "test-vectors/introduce-v1/SHA256SUMS": {
+        "sha256": "e1f2a514ef9fedbb0b2f5465cf04b9c3c4d34b1d17ae2dcf96f818ec055a7d1e",
+        "source_repo": "callosum (production-generated introduce-v1 vectors)",
+        "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
+    },
+    "test-vectors/introduce-v1/frames.json": {
+        "sha256": "aaa74adcd787c94d3acdbabb18ac6744ac313907972f1d7e220cdd5dadee6340",
+        "source_repo": "callosum (production-generated introduce-v1 vectors)",
+        "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
+    },
+    "test-vectors/introduce-v1/operations.json": {
+        "sha256": "a57ab48b3311b2696394ff480bbbfa28c172fbbaf0e97bacbe3840a830022e28",
+        "source_repo": "callosum (production-generated introduce-v1 vectors)",
+        "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
+    },
+    "test-vectors/computers-read-v1.4/README.md": {
+        "sha256": "ce1063b857dd14eabe826bf2076933a8bd49bee2998b3c83fd84cc4669e6f788",
+        "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
+        "source_path": "test-vectors/computers-read-v1.4/README.md",
+    },
+    "test-vectors/computers-read-v1.4/SHA256SUMS": {
+        "sha256": "157960440b33d63fd2d11879d3066cd738c6bfe9bed4ef90953dbb1c5ddd80ee",
+        "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
+        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.4/cases.json": {
+        "sha256": "e024362dfc45ef98b6f091d636f038935e731fc1280b36c056ecc5c4f233dc04",
+        "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
+        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+    },
     "test-vectors/vault-approval-key-v1/README.md": {
         "sha256": "5fd47efd47ca6c2495af4c843429003ce557b0f342062032c08d21ae9f506a7a",
         "source_repo": "callosum (production-generated vault-approval-key-v1 vectors)",

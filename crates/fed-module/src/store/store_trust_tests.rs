@@ -1469,6 +1469,8 @@ fn trust_export_and_import_keep_departed_computers_fleet_record_keys() {
     document.schema_version = FLEET_RECORD_KEYS_SEEN_SCHEMA - 1;
     document.tables.remove("fleet_record_keys_seen");
     document.tables.remove("rdv_peer_accounts");
+    document.tables.remove("introduction_marks");
+    document.tables.remove("introduced_computers");
     document.digest = trust_digest(&document).unwrap();
     let old_target = temp_dir("fleet-record-keys-import-old");
     import_trust_document(&serde_json::to_vec(&document).unwrap(), &old_target, None).unwrap();

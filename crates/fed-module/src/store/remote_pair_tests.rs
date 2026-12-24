@@ -45,7 +45,8 @@ fn enable(fixture: &Fixture, confirmer: PublicKey, generation: u64) {
             RemotePairPermission::default(),
             RemotePairPermission {
                 phone: true,
-                app: false
+                app: false,
+                computer: false
             }
         )
         .unwrap());
@@ -94,7 +95,8 @@ fn unassigned_app_attempt(device: Option<PublicKey>) -> (Fixture, RemotePairWind
             RemotePairPermission::default(),
             RemotePairPermission {
                 phone: false,
-                app: true
+                app: true,
+                computer: false
             },
         )
         .unwrap());
@@ -849,7 +851,11 @@ impl FirstAppRig {
                 computer,
                 generation,
                 before,
-                RemotePairPermission { phone: true, app },
+                RemotePairPermission {
+                    phone: true,
+                    app,
+                    computer: false
+                },
             )
             .unwrap());
     }

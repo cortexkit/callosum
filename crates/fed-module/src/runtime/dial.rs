@@ -2690,10 +2690,14 @@ impl ConnectionManager {
         let computer = class == Some(DeviceClass::Computer);
         let remote_pair = computer && negotiated.peer_supports_remote_pairing();
         let approval_key = computer && negotiated.peer_supports_approval_key();
+        let introduce = computer && negotiated.peer_supports_introductions();
         let remote_pairing = prepared
             .remote_pairing_generation
             .filter(|generation| {
-                (batch_device.is_some() && *generation > 0) || remote_pair || approval_key
+                (batch_device.is_some() && *generation > 0)
+                    || remote_pair
+                    || approval_key
+                    || introduce
             })
             .map(|generation| {
                 let control = crate::remote_pair_runtime::Control {
@@ -2710,6 +2714,7 @@ impl ConnectionManager {
                     remote_pair,
                     approval_key,
                     rsa_approval_key: approval_key && negotiated.peer_supports_rsa_approval_key(),
+                    introduce,
                     rotate: Some(rotate.clone()),
                 };
                 control.observe_driver(&mut driver);
