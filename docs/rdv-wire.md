@@ -312,6 +312,10 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
      malformed list is refused with HTTP 400. When the list is absent, the
      proof transcript omits the member (§2.3) and the enrolled row advertises
      no capabilities.
+   - `device_name` MUST be in NFC (§1.2), because it later stands in signed
+     payloads; the service refuses another form. People type names in both forms,
+     so a client composes a name before it signs or sends it, here, at
+     `/v1/device/pair` and in a rename.
 
    The Worker verifies the JWT through its account verifier (the CortexKit
    account service's JWKS in production; §1 R7 governs dev), resolves
@@ -336,7 +340,11 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 
 ### 3.2 Uniqueness, rotation, tombstone re-enrollment
 
-- `(account_id, x25519_pubkey)` is unique, enforced by an atomic
+- An X25519 key is live in one account at a time. Registering one that is live in
+  another account gives 409 `enroll_conflict`. Clients keep their key when the
+  person changes accounts, because pairings depend on it, so the device has to be
+  taken off the first account before: from another device, or by itself (§3.6).
+- Within an account, `(account_id, x25519_pubkey)` is unique, enforced by an atomic
   upsert-or-reject inside the DO. When one pubkey enrolls concurrently, one
   request wins and the loser gets `enroll_conflict`.
 - Re-enrolling a live pubkey requires a **rotation proof**: the old Ed25519
@@ -2590,4 +2598,4 @@ escapes.
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
-| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). |
+| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time (§3.2). |

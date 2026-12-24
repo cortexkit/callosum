@@ -147,7 +147,8 @@ pub struct StartEnrollment {
     pub account_id: String,
     /// Human sign-in bearer; not the active device or pending enrollment token.
     pub account_token: String,
-    /// Device name to publish in the registry.
+    /// Device name to publish in the registry. It is sent in Unicode's composed
+    /// form (NFC), as the service demands, so compare names in that form.
     pub device_name: String,
     /// Platform label to publish in the registry.
     pub platform: String,
@@ -420,8 +421,9 @@ impl EnrollmentClient {
     /// attempt instead of replacing it with a new one.
     pub async fn start(
         &self,
-        params: StartEnrollment,
+        mut params: StartEnrollment,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
+        params.device_name = fed_core::rdv::to_nfc(&params.device_name);
         let writer = self.reserve_writer().await;
         self.recover_unlocked(&writer).await?;
         if self.pending().await?.is_some() {

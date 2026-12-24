@@ -341,7 +341,7 @@ fn view(device: &DeviceKeypair, active: bool) -> EnrollmentView {
             .0,
         ed25519_pubkey_hex: ed,
         x25519_pubkey_hex: Some(public),
-        device_name: "Desk app".into(),
+        device_name: "Caf\u{e9} app".into(),
         platform: "example-os".into(),
         signin_method: "email".into(),
         created_at_ms: "1000".into(),
@@ -407,7 +407,7 @@ async fn app_rendezvous(
     .await;
     assert!(headers.contains("x-dev-enroll-secret: operator\r\n"));
     assert_eq!(request["platform"], "example-os");
-    assert_eq!(request["device_name"], "Desk app");
+    assert_eq!(request["device_name"], "Caf\u{e9} app");
     assert_eq!(request["signin_context"], "current-signin-context");
     assert_eq!(request["capabilities"], json!(["fed-dial"]));
     assert!(!request["capabilities"]
@@ -475,7 +475,8 @@ fn start_params(control_url: String, account_id: &str) -> StartEnrollment {
         control_url,
         account_id: account_id.into(),
         account_token: "human".into(),
-        device_name: "Desk app".into(),
+        // Typed with the accent as a character of its own.
+        device_name: "Cafe\u{301} app".into(),
         platform: "example-os".into(),
         capabilities: vec!["fed-dial".into()],
         signin_context: Some("current-signin-context".into()),

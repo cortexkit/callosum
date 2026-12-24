@@ -14,7 +14,7 @@ pub mod policy;
 
 pub use approval_notices::*;
 pub use device_record::*;
-pub use json::{canonical_bytes, canonical_string, parse as parse_json, JsonError};
+pub use json::{canonical_bytes, canonical_string, parse as parse_json, to_nfc, JsonError};
 pub use message::*;
 pub use policy::*;
 

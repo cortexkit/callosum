@@ -31,12 +31,14 @@ impl Rename {
     fn parse(params: Value) -> Result<Self, ErrorBody> {
         let rename: Self = serde_json::from_value(params)
             .map_err(|_| ErrorBody::new("fed_bad_request", "rename expects a name string"))?;
-        validate_name(&rename.name)?;
-        Ok(rename)
+        let name = checked_name(&rename.name)?;
+        Ok(Self { name })
     }
 }
 
-pub(crate) fn validate_name(name: &str) -> Result<(), ErrorBody> {
+/// The name as the account service takes it, or why it can't take it.
+pub(crate) fn checked_name(name: &str) -> Result<String, ErrorBody> {
+    let name = fed_core::rdv::to_nfc(name);
     // Rust strings only contain Unicode scalar values. The JSON decoder and
     // the CLI's UTF-8 conversion reject unpaired surrogates before this check.
     if name.is_empty()
@@ -49,7 +51,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), ErrorBody> {
             "device name must be 1 to 64 UTF-8 bytes with no control characters or |",
         ));
     }
-    Ok(())
+    Ok(name)
 }
 
 pub(crate) async fn handle(context: &Context, params: Value) -> HandlerOutcome {
@@ -328,6 +330,13 @@ mod tests {
         let at_limit = "é".repeat(32);
         assert_eq!(
             Rename::parse(json!({"name": at_limit})).unwrap().name,
+            at_limit
+        );
+        // The same name, typed with the accents as characters of their own.
+        assert_eq!(
+            Rename::parse(json!({"name": "e\u{301}".repeat(32)}))
+                .unwrap()
+                .name,
             at_limit
         );
         for bad in [

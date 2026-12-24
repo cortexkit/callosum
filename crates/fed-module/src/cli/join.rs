@@ -65,8 +65,8 @@ fn rename_with(
     let (name, rest) = args.split_first().ok_or_else(|| missing_argument("name"))?;
     no_extra_arguments(rest.first())?;
     let reply = match name.to_str() {
-        Some(name) => crate::device_name::validate_name(name)
-            .and_then(|()| request(crate::RENAME_OPERATION, json!({"name": name}))),
+        Some(name) => crate::device_name::checked_name(name)
+            .and_then(|name| request(crate::RENAME_OPERATION, json!({"name": name}))),
         None => Err(subc_protocol::ErrorBody::new(
             "fed_bad_request",
             "device name must be valid UTF-8",

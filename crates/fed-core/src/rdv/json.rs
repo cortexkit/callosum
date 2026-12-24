@@ -104,6 +104,13 @@ fn emit_string(s: &str, out: &mut Vec<u8>) -> Result<(), JsonError> {
     Ok(())
 }
 
+/// `text` in the one spelling that the account service takes. A person can type a
+/// name in another one, for example an accent as a character of its own; the
+/// service and [`canonical_bytes`] refuse that instead of changing it.
+pub fn to_nfc(text: &str) -> String {
+    text.nfc().collect()
+}
+
 fn is_nfc(s: &str) -> bool {
     s.nfc().eq(s.chars())
 }
