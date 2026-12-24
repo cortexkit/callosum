@@ -303,7 +303,7 @@ fn hub_cli_does_not_offer_to_switch_to_an_unpaired_other_hub() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outcome() {
     let ops = FakeOps::new(vec![
         serde_json::json!({"state": "waiting_for_device"}),
@@ -646,7 +646,7 @@ async fn pair_computer_with_closed_input_waits_for_the_outcome_without_reprompti
 /// that, says the other hasn't confirmed, and gives the recovery that works
 /// when the other side failed: unpair here first. The side that failed says
 /// the same from its end.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
     for (last, expected, refused) in [
         (
@@ -693,10 +693,90 @@ async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
     }
 }
 
+/// Answers `callosum.devices_read` with one reply after the other, the last one
+/// again and again, and everything else like [`FakeOps`].
+struct Inventories {
+    ops: FakeOps,
+    replies: Mutex<Vec<Result<Value, (String, String)>>>,
+}
+
+impl PairOps for Inventories {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        if method != "callosum.devices_read" {
+            return self.ops.call(method, params).await;
+        }
+        let mut replies = self.replies.lock().unwrap();
+        if replies.len() > 1 {
+            replies.remove(0)
+        } else {
+            replies[0].clone()
+        }
+    }
+
+    async fn watch(
+        &self,
+        window_id: i64,
+    ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+        self.ops.watch(window_id).await
+    }
+}
+
+/// A connection proves that the other computer paired too, so the person reads
+/// the recovery only when none came.
+#[tokio::test(start_paused = true)]
+async fn pair_computer_leaves_out_the_recovery_once_the_other_computer_connects() {
+    let tunnel = |fingerprint: &str, tunnel: &str| {
+        Ok(serde_json::json!({"devices": [{"fingerprint": fingerprint, "tunnel": tunnel}]}))
+    };
+    let build_box = "02d449a31fbb267c8f352e9968a79e3e";
+    let other = "9f72ea0cf49536e3c66c787f705186df";
+    for (replies, connected) in [
+        (
+            vec![
+                tunnel(build_box, "dialing"),
+                Err(("fed_target_unavailable".into(), "busy".into())),
+                tunnel(build_box, "established"),
+            ],
+            true,
+        ),
+        (vec![tunnel(build_box, "dialing")], false),
+        (vec![tunnel(other, "established")], false),
+    ] {
+        let ops = Inventories {
+            ops: FakeOps::new(vec![
+                serde_json::json!({"state": "code", "code": "082 917"}),
+                serde_json::json!({"state": "paired", "name": "Build box"}),
+            ]),
+            replies: Mutex::new(replies),
+        };
+        let (sender, answers) = tokio::sync::mpsc::channel(1);
+        sender.send("y\n".to_string()).await.unwrap();
+        let mut output = Vec::new();
+        assert!(pair_computer(
+            &ops,
+            "Build box",
+            Some(true),
+            &mut TypedLines::Channel(answers),
+            &mut output,
+        )
+        .await
+        .unwrap());
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(
+            output.ends_with(
+                "Waiting for Build box to connect…\nBuild box paired too, and it's connected.\n"
+            ),
+            connected,
+            "{output}"
+        );
+        assert_eq!(output.contains("hasn't confirmed"), !connected, "{output}");
+    }
+}
+
 /// Another device paired here has the computer's ID: the person reads what to do
 /// if it's the computer's old entry, and what if the computer is a copy. The
 /// other computer says where to look.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pair_computer_names_the_old_device_and_the_other_computer_points_here() {
     const OLD: &str = "9f72ea0cf49536e3c66c787f705186df";
     for (last, expected) in [
@@ -743,7 +823,7 @@ async fn pair_computer_names_the_old_device_and_the_other_computer_points_here()
 /// The success line says what the new computer can already use: the
 /// automatic shares pairing turned on, by their labels. Only with none does
 /// it say the computer can't use anything yet.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pair_computer_success_lists_the_automatic_shares() {
     for (shares, before, expected, refused) in [
         (

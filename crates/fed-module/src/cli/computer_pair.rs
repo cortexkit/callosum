@@ -280,9 +280,10 @@ pub(crate) async fn pair_computer(
             }
             "paired" => {
                 // Each computer commits its own grant, and this watch ends at
-                // this computer's. Say only that, and how to recover if the
-                // other computer's grant failed: it can't start again while
-                // this one lists it as paired.
+                // this computer's. A connection between them shows that the
+                // other's is there too. Without one, say how to recover if it
+                // failed: the other computer can't start again while this one
+                // lists it as paired.
                 let name = event["name"].as_str().unwrap_or("the other computer");
                 let access = if automatic_shares.is_empty() {
                     "It can't use anything here until you turn sharing on.".to_owned()
@@ -292,7 +293,16 @@ pub(crate) async fn pair_computer(
                         automatic_shares.join(", ")
                     )
                 };
-                writeln!(output, "Paired with {name} on this computer. {access}").map_err(io)?;
+                writeln!(
+                    output,
+                    "Paired with {name} on this computer. {access}\nWaiting for {name} to connect…"
+                )
+                .map_err(io)?;
+                output.flush().map_err(io)?;
+                if connects_soon(ops, &fingerprint).await {
+                    writeln!(output, "{name} paired too, and it's connected.").map_err(io)?;
+                    return Ok(true);
+                }
                 writeln!(
                     output,
                     "{name} hasn't confirmed that it paired too: if it reports that pairing failed, unpair {name} here first (in the desktop app: Computers, then Unpair) and do what {name} says. Then start again on both computers."
@@ -364,6 +374,37 @@ pub(crate) async fn pair_computer(
             _ => {}
         }
     }
+}
+
+/// How long a finished pairing waits for the other computer to connect. The
+/// first connection usually stands within a few seconds, also over the relay.
+const FIRST_CONNECTION_WAIT: Duration = Duration::from_secs(15);
+
+/// Whether the computer that was just paired connects within
+/// [`FIRST_CONNECTION_WAIT`]. Each computer accepts a session only from a device
+/// that it has paired itself, so a connection proves that both did.
+async fn connects_soon(ops: &impl PairOps, fingerprint: &str) -> bool {
+    let connected = async {
+        loop {
+            // A failed read says nothing about the other computer; ask again.
+            let inventory = ops
+                .call("callosum.devices_read", serde_json::json!({}))
+                .await
+                .unwrap_or_default();
+            let established = inventory["devices"].as_array().is_some_and(|devices| {
+                devices.iter().any(|device| {
+                    device["fingerprint"] == fingerprint && device["tunnel"] == "established"
+                })
+            });
+            if established {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(FIRST_CONNECTION_WAIT, connected)
+        .await
+        .is_ok()
 }
 
 /// The daemon's management surface, reached as its direct caller.
