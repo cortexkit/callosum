@@ -6,6 +6,8 @@ use std::{collections::HashMap, num::NonZeroU64, time::Duration};
 pub(crate) struct RemotePairPermission {
     pub phone: bool,
     pub app: bool,
+    /// Introduce other computers (fed-wire §3.12).
+    pub computer: bool,
 }
 
 impl RemotePairPermission {
@@ -161,9 +163,9 @@ pub(super) fn permission_conn(
     generation: u64,
 ) -> rusqlite::Result<RemotePairPermission> {
     Ok(conn.query_row(
-        "SELECT phone, app FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1 AND pairing_generation = ?2",
+        "SELECT phone, app, computer FROM remote_pair_permissions WHERE peer_pubkey_hex = ?1 AND pairing_generation = ?2",
         rusqlite::params![peer_hex, sql_integer(generation)?],
-        |row| Ok(RemotePairPermission { phone: row.get(0)?, app: row.get(1)? }),
+        |row| Ok(RemotePairPermission { phone: row.get(0)?, app: row.get(1)?, computer: row.get(2)? }),
     ).optional()?.unwrap_or_default())
 }
 
@@ -240,10 +242,11 @@ impl FedStore {
             let hex = peer.to_hex();
             let before = super::consent_key::voucher_before(tx, &hex)?;
             tx.execute(
-                "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
-                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
-                 pairing_generation = excluded.pairing_generation, phone = excluded.phone, app = excluded.app",
-                rusqlite::params![hex, sql_integer(generation)?, permission.phone, permission.app],
+                "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app, computer)
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                 pairing_generation = excluded.pairing_generation, phone = excluded.phone, app = excluded.app,
+                 computer = excluded.computer",
+                rusqlite::params![hex, sql_integer(generation)?, permission.phone, permission.app, permission.computer],
             )?;
             super::consent_key::voucher_after(tx, &hex, before)?;
             Ok(true)
@@ -256,6 +259,7 @@ impl FedStore {
             }
             drop(first_apps);
             self.management_signals.remote_pairing_changed();
+            self.management_signals.introductions_changed();
             if expected.app != permission.app {
                 self.management_signals.pairing_changed();
             }

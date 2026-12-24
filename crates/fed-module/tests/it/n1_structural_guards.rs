@@ -60,7 +60,13 @@ const ALLOWED: &[(&str, &str)] = &[
     // `#[cfg(test)]` module this per-file scan cannot see.
     ("computer_pairing_tests.rs", "machine_already_paired_cases"),
     // Removal: both delete the row's facts with the row.
-    ("pairing_cli.rs", "retire_roster_entry"),
+    ("pairing_cli.rs", "delete_roster_row_tx"),
+    // An introducer names the machine id bound at its own pairing.
+    ("introduce.rs", "working_computer"),
+    // The first hello of a computer that was introduced must carry the id
+    // bound at its introduction. Otherwise its pairing ends. This only ever
+    // takes trust away.
+    ("introduce.rs", "introduced_machine_check"),
     ("roster.rs", "roster_delete"),
     // Account removal copies the removed computer's pairing-bound id into the
     // device-removed event's outbox row in the same transaction, so the event

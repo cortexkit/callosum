@@ -1,0 +1,956 @@
+use super::*;
+use crate::{runtime::qr_pairing_tests::Fixture, store::cpair::PairingAllows};
+use fed_core::cpair::Role;
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// One computer's store, with an account that lists every computer the test
+/// names.
+pub(crate) struct Rig {
+    pub fixture: Fixture,
+    computers: Vec<PublicKey>,
+}
+
+pub(crate) fn key(byte: u8) -> PublicKey {
+    PublicKey::try_from_bytes([byte; 32]).unwrap()
+}
+
+pub(crate) fn machine(byte: u8) -> MachineId {
+    MachineId::from_bytes([byte; 16])
+}
+
+impl Rig {
+    pub fn new(computers: &[PublicKey]) -> Self {
+        let mut rig = Self {
+            fixture: Fixture::new(),
+            computers: Vec::new(),
+        };
+        rig.list(computers);
+        rig
+    }
+
+    pub fn store(&self) -> &FedStore {
+        &self.fixture.store
+    }
+
+    pub fn own(&self) -> PublicKey {
+        self.fixture.local.public()
+    }
+
+    pub fn sql(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> usize {
+        rusqlite::Connection::open(&self.fixture.path)
+            .unwrap()
+            .execute(sql, params)
+            .unwrap()
+    }
+
+    /// The account now lists exactly these computers.
+    pub fn list(&mut self, computers: &[PublicKey]) {
+        self.computers = computers.to_vec();
+        self.fixture.seed(computers);
+        for computer in computers {
+            self.register(*computer, "macos", r#"["fed-serve"]"#, "enrollment-1");
+        }
+    }
+
+    pub fn register(&self, key: PublicKey, platform: &str, capabilities: &str, enrollment: &str) {
+        self.sql(
+            "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, registry_name,
+                 updated_ms, enrollment_id, supersession_generation, capabilities)
+             VALUES (?1, ?2, ?3, 0, ?4, '0', ?5)
+             ON CONFLICT(peer_pubkey_hex) DO UPDATE SET platform = excluded.platform,
+                 registry_name = excluded.registry_name, enrollment_id = excluded.enrollment_id,
+                 supersession_generation = '0', capabilities = excluded.capabilities",
+            &[
+                &key.to_hex(),
+                &platform,
+                &format!("computer {}", &key.to_hex()[..2]),
+                &enrollment,
+                &capabilities,
+            ],
+        );
+    }
+
+    /// The whole ceremony of a pairing by code, as both persons confirm it.
+    pub fn pair_by_code(&self, peer: PublicKey, id: &MachineId, allows: PairingAllows) -> u64 {
+        let store = self.store();
+        let now = now_unix_ms();
+        let window = store.cpair_open(self.own(), peer, now).unwrap().unwrap();
+        let hold = (window.role == Role::Acceptor).then(|| {
+            store
+                .cpair_hold(self.own(), peer, "hold", now, 10_000)
+                .unwrap()
+                .unwrap();
+            "hold"
+        });
+        assert!(store
+            .cpair_take_ownership(window.id, window.generation, "attempt", hold, now)
+            .unwrap());
+        assert!(store
+            .cpair_consume(window.id, window.generation, "attempt")
+            .unwrap());
+        assert_eq!(
+            store
+                .cpair_grant_with_device(
+                    window.id,
+                    window.generation,
+                    "attempt",
+                    peer,
+                    &machine(0x0f),
+                    id,
+                    "prompt",
+                    allows,
+                    now,
+                    Some((self.own(), &format!("computer {}", &peer.to_hex()[..2]))),
+                )
+                .unwrap(),
+            CpairGrantOutcome::Granted
+        );
+        self.generation(peer)
+    }
+
+    pub fn generation(&self, peer: PublicKey) -> u64 {
+        self.store()
+            .remote_pair_computer_generation(peer)
+            .unwrap()
+            .unwrap()
+    }
+
+    pub fn paired(&self, peer: PublicKey) -> bool {
+        self.store()
+            .with_test_conn(|conn| working_computer(conn, peer))
+            .is_some()
+    }
+
+    fn marked(&self, peer: PublicKey) -> bool {
+        self.store()
+            .with_test_conn(|conn| Ok(marked(conn, &peer.to_hex())))
+    }
+
+    pub fn open(&self, at: ReceivedId, device: PublicKey, id: &MachineId) -> State {
+        self.store()
+            .introduction_open(self.own(), at, device, id, now_unix_ms())
+            .unwrap()
+    }
+
+    pub fn commit(&self, at: ReceivedId) -> Commit {
+        self.store()
+            .introduction_commit(self.own(), at, now_unix_ms())
+            .unwrap()
+    }
+
+    fn answer(&self, at: ReceivedId, answer: QuestionAnswer) -> State {
+        self.store()
+            .introduction_answered(at, answer, now_unix_ms())
+            .unwrap()
+    }
+
+    /// A trust export of the store as it is now. The export needs a store that
+    /// no process has open, so it reads a copy.
+    fn export(&self) -> Vec<u8> {
+        let copy = TestDir::new("introduce-export");
+        let path = copy.path.join("store.db");
+        self.sql("VACUUM INTO ?1", &[&path.to_string_lossy().into_owned()]);
+        export_trust_document(&path).unwrap().bytes
+    }
+
+    pub fn unpair(&self, peer: PublicKey) {
+        assert_eq!(
+            rdv_cli_unpair_device(&self.fixture.path, peer).unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+    }
+
+    fn permission(&self, peer: PublicKey, generation: u64, computer: bool) {
+        let (_, before) = self.store().remote_pair_permission(peer).unwrap().unwrap();
+        assert!(self
+            .store()
+            .remote_pair_permission_set(
+                peer,
+                generation,
+                before,
+                RemotePairPermission { computer, ..before }
+            )
+            .unwrap());
+    }
+
+    fn tombstone(&self, peer: PublicKey) {
+        self.sql(
+            "INSERT INTO rdv_tombstones (x25519_pubkey_hex, enrollment_id, generation,
+                 issued_at_ms, record_json, created_ms)
+             VALUES (?1, 'enrollment-1', '1', '1', '{}', 1)",
+            &[&peer.to_hex()],
+        );
+    }
+}
+
+impl FedStore {
+    fn with_test_conn<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> T {
+        self.store.with_conn(|conn| f(conn)).unwrap()
+    }
+}
+
+const ALL: PairingAllows = PairingAllows {
+    remote_pairing: true,
+    introductions: true,
+};
+
+/// B: paired with the introducer A, which may introduce computers; C is on the
+/// account.
+fn receiver() -> (Rig, PublicKey, PublicKey, ReceivedId) {
+    receiver_with(ALL)
+}
+
+fn receiver_with(allows: PairingAllows) -> (Rig, PublicKey, PublicKey, ReceivedId) {
+    let (a, c) = (key(0x0a), key(0x0c));
+    let rig = Rig::new(&[a, c]);
+    let generation = rig.pair_by_code(a, &machine(0xa0), allows);
+    let at = ReceivedId {
+        introducer: a,
+        generation,
+        id: [1; 16],
+    };
+    (rig, a, c, at)
+}
+
+const PERSON: State = State::Waiting(Waiting::Person);
+const ACCOUNT: State = State::Waiting(Waiting::Account);
+
+fn refused(reason: Refused) -> State {
+    State::Refused(reason)
+}
+
+#[test]
+fn an_accepted_introduction_pairs_only_on_the_commit() {
+    let (rig, a, c, at) = receiver();
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert!(!rig.paired(c), "accepted gives nothing");
+    // A repeat changes nothing.
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+
+    let commit = rig.commit(at);
+    assert_eq!((commit.state, commit.granted), (State::Paired, Some(c)));
+    assert!(rig.paired(c));
+    let entry = rig.store().roster_entry(c).unwrap().unwrap();
+    assert_eq!(entry.device_class, Some(DeviceClass::Computer));
+    let shares = rig.store().sharing_approvals(c).unwrap();
+    assert_eq!(shares.len(), crate::sharing::AUTOMATIC_SHARES.len());
+    let introduced = rig.store().introduced_computers().unwrap();
+    assert_eq!(
+        introduced[c.as_bytes()],
+        IntroducedBy {
+            fingerprint: a.fingerprint(),
+            name: Some("computer 0a".into())
+        }
+    );
+    assert_eq!(
+        rig.store().remote_pair_permission(c).unwrap().unwrap().1,
+        RemotePairPermission::default(),
+        "an introduced computer may add nothing"
+    );
+    assert!(
+        rig.store()
+            .introductions_made(now_unix_ms())
+            .unwrap()
+            .is_empty(),
+        "an introduction causes no further ones"
+    );
+
+    // The same commit again reports the pairing and writes nothing.
+    let generation = rig.generation(c);
+    let again = rig.commit(at);
+    assert_eq!((again.state, again.granted), (State::Paired, None));
+    assert_eq!(rig.generation(c), generation);
+}
+
+#[test]
+fn without_the_permission_a_person_decides() {
+    for allows in [PairingAllows::from(true), PairingAllows::default()] {
+        let (rig, _, c, at) = receiver_with(allows);
+        assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON);
+        assert_eq!(rig.commit(at).state, PERSON, "a commit without a yes");
+        assert!(!rig.paired(c));
+        let question = rig
+            .store()
+            .introduction_question(at, now_unix_ms())
+            .unwrap()
+            .unwrap();
+        assert_eq!(question.device_name, "computer 0c");
+        assert_eq!(question.introducer_name, "computer 0a");
+        assert_eq!(rig.answer(at, QuestionAnswer::Yes), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c));
+    }
+}
+
+#[test]
+fn a_no_is_remembered_and_a_missing_answer_is_not() {
+    let (rig, a, c, at) = receiver_with(false.into());
+    let second = ReceivedId { id: [2; 16], ..at };
+    let third = ReceivedId { id: [3; 16], ..at };
+    assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON);
+    assert_eq!(
+        rig.answer(at, QuestionAnswer::NoAnswer),
+        refused(Refused::NoAnswer)
+    );
+    assert!(!rig.marked(c));
+    assert_eq!(rig.open(second, c, &machine(0xc0)), PERSON);
+    assert_eq!(
+        rig.answer(second, QuestionAnswer::No),
+        refused(Refused::Declined)
+    );
+    assert!(rig.marked(c));
+    // The permission doesn't help against a mark, but a yes takes it away.
+    rig.permission(a, at.generation, true);
+    assert_eq!(rig.open(third, c, &machine(0xc0)), PERSON);
+    assert_eq!(rig.answer(third, QuestionAnswer::Yes), State::Accepted);
+    assert!(!rig.marked(c));
+    // An ended one stays ended.
+    assert_eq!(rig.open(at, c, &machine(0xc0)), refused(Refused::NoAnswer));
+    assert_eq!(rig.commit(second).state, refused(Refused::Declined));
+}
+
+#[test]
+fn marks_that_cannot_be_read_ask() {
+    let (rig, _, c, at) = receiver();
+    rig.sql(
+        "ALTER TABLE introduction_marks RENAME TO unreadable_marks",
+        &[],
+    );
+    assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON);
+}
+
+#[test]
+fn a_hostile_introducer_gets_nobody_paired() {
+    let (rig, a, _, at) = receiver();
+    let with = |id: u8| ReceivedId { id: [id; 16], ..at };
+
+    // A key that isn't on the account.
+    let stranger = key(0x55);
+    assert_eq!(rig.open(with(1), stranger, &machine(0x50)), ACCOUNT);
+    assert_eq!(rig.commit(with(1)).state, ACCOUNT);
+
+    // A phone's key, and a desktop app's.
+    rig.register(key(0x0c), "ios", "[]", "enrollment-1");
+    assert_eq!(rig.open(with(2), key(0x0c), &machine(0x50)), ACCOUNT);
+    rig.register(key(0x0c), "macos", "[]", "enrollment-1");
+    assert_eq!(rig.commit(with(2)).state, ACCOUNT);
+
+    // Its own key is paired already, and nothing of that pairing changes.
+    let before = rig.generation(a);
+    assert_eq!(rig.open(with(3), a, &machine(0x51)), State::Paired);
+    assert_eq!(rig.commit(with(3)).granted, None);
+    assert_eq!(rig.generation(a), before);
+
+    // This computer's own key.
+    assert_eq!(
+        rig.open(with(4), rig.own(), &machine(0x52)),
+        refused(Refused::Ended)
+    );
+    for peer in [stranger, key(0x0c)] {
+        assert!(!rig.paired(peer));
+    }
+
+    // A pairing generation that isn't the present one.
+    let old = ReceivedId {
+        generation: at.generation + 1,
+        id: [5; 16],
+        ..at
+    };
+    assert_eq!(
+        rig.open(old, key(0x0c), &machine(0x53)),
+        refused(Refused::Ended)
+    );
+}
+
+#[test]
+fn an_id_means_one_computer() {
+    let (rig, _, c, at) = receiver();
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(
+        rig.open(at, c, &machine(0xc1)),
+        refused(Refused::Changed),
+        "another machine id"
+    );
+    assert_eq!(rig.commit(at).state, refused(Refused::Changed));
+    let unknown = ReceivedId { id: [9; 16], ..at };
+    assert_eq!(rig.commit(unknown).state, refused(Refused::Unknown));
+    assert_eq!(
+        rig.store()
+            .introduction_cancel(unknown, now_unix_ms())
+            .unwrap(),
+        refused(Refused::Unknown)
+    );
+}
+
+#[test]
+fn a_wrong_machine_id_ends_the_pairing_without_a_mark() {
+    let (rig, _, c, at) = receiver();
+    rig.open(at, c, &machine(0xc0));
+    rig.commit(at);
+    let now = now_unix_ms();
+    let store = rig.store();
+    assert!(store.introduced_machine_unproven(c).unwrap());
+    for wrong in [None, Some(machine(0xee))] {
+        assert!(!store
+            .introduced_machine_check(c, wrong.as_ref().map(MachineId::as_str), now)
+            .unwrap());
+    }
+    assert_eq!(
+        store.introduction_state(at).unwrap(),
+        refused(Refused::Changed)
+    );
+    assert_eq!(
+        unpair_device_unmarked(&rig.fixture.path, c).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    assert!(!rig.paired(c) && !rig.marked(c));
+    assert_eq!(
+        store.introduction_state(at).unwrap(),
+        refused(Refused::Changed),
+        "the deleted row doesn't hide the reason"
+    );
+    assert_eq!(rig.commit(at).granted, None);
+}
+
+#[test]
+fn the_right_machine_id_is_checked_once() {
+    let (rig, _, c, at) = receiver();
+    rig.open(at, c, &machine(0xc0));
+    rig.commit(at);
+    let store = rig.store();
+    let now = now_unix_ms();
+    assert!(store
+        .introduced_machine_check(c, Some(machine(0xc0).as_str()), now)
+        .unwrap());
+    assert!(!store.introduced_machine_unproven(c).unwrap());
+    // Afterwards the ordinary rule for a changed machine id applies.
+    assert!(store
+        .introduced_machine_check(c, Some(machine(0xee).as_str()), now)
+        .unwrap());
+}
+
+#[test]
+fn a_late_commit_after_a_change_pairs_nobody() {
+    type Change = fn(&mut Rig, PublicKey, PublicKey, u64);
+    let changes: [(&str, Change, Refused); 9] = [
+        (
+            "removed from the account",
+            |rig, _, c, _| rig.tombstone(c),
+            Refused::Removed,
+        ),
+        (
+            "no longer listed",
+            |rig, a, _, _| rig.list(&[a]),
+            Refused::Removed,
+        ),
+        (
+            "joined the account again",
+            |rig, _, c, _| rig.register(c, "macos", r#"["fed-serve"]"#, "enrollment-2"),
+            Refused::Changed,
+        ),
+        (
+            "removed and joined again",
+            |rig, _, c, _| {
+                rig.sql(
+                    "INSERT INTO rdv_supersession (peer_pubkey_hex, superseded_through_generation,
+                         reenrollment_enrollment_id, authoritative_server_seq)
+                     VALUES (?1, '1', 'enrollment-2', 9)",
+                    &[&c.to_hex()],
+                );
+            },
+            Refused::Changed,
+        ),
+        (
+            "paired by code and unpaired",
+            |rig, _, c, _| {
+                rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+                rig.unpair(c);
+            },
+            Refused::Ended,
+        ),
+        (
+            "the permission was taken away",
+            |rig, a, _, generation| rig.permission(a, generation, false),
+            Refused::Ended,
+        ),
+        (
+            "the introducer was unpaired",
+            |rig, a, _, _| rig.unpair(a),
+            Refused::Ended,
+        ),
+        (
+            "the introducer was paired anew",
+            |rig, a, _, _| {
+                rig.unpair(a);
+                rig.pair_by_code(a, &machine(0xa0), ALL);
+            },
+            Refused::Ended,
+        ),
+        (
+            "the introducer was removed",
+            |rig, a, _, _| rig.tombstone(a),
+            Refused::Ended,
+        ),
+    ];
+    for (what, change, reason) in changes {
+        let (mut rig, a, c, at) = receiver();
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted, "{what}");
+        change(&mut rig, a, c, at.generation);
+        let commit = rig.commit(at);
+        assert_eq!(commit.state, refused(reason), "{what}");
+        assert_eq!(commit.granted, None, "{what}");
+        assert!(!rig.paired(c), "{what}");
+    }
+}
+
+#[test]
+fn a_persons_yes_outlives_the_permission_but_not_a_rejoin() {
+    let (rig, a, c, at) = receiver_with(false.into());
+    rig.open(at, c, &machine(0xc0));
+    rig.answer(at, QuestionAnswer::Yes);
+    rig.permission(a, at.generation, true);
+    rig.permission(a, at.generation, false);
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    rig.register(c, "macos", r#"["fed-serve"]"#, "enrollment-2");
+    assert_eq!(rig.commit(at).state, refused(Refused::Changed));
+
+    // A yes that comes after the rejoin was given to the old enrollment.
+    let next = ReceivedId { id: [2; 16], ..at };
+    assert_eq!(rig.open(next, c, &machine(0xc0)), PERSON);
+    rig.register(c, "macos", r#"["fed-serve"]"#, "enrollment-3");
+    assert_eq!(
+        rig.answer(next, QuestionAnswer::Yes),
+        refused(Refused::Changed)
+    );
+}
+
+#[test]
+fn unpairing_by_hand_marks_the_computer_and_a_code_clears_it() {
+    let (rig, _, c, at) = receiver();
+    rig.open(at, c, &machine(0xc0));
+    rig.commit(at);
+    rig.unpair(c);
+    assert!(rig.marked(c));
+    assert_eq!(rig.commit(at).state, refused(Refused::Ended));
+    let second = ReceivedId { id: [2; 16], ..at };
+    assert_eq!(rig.open(second, c, &machine(0xc0)), PERSON);
+
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    assert!(!rig.marked(c));
+    assert!(
+        rig.store().introduced_computers().unwrap().is_empty(),
+        "a person compared its code now"
+    );
+    assert_eq!(rig.open(second, c, &machine(0xc0)), State::Paired);
+}
+
+#[test]
+fn a_computer_that_joins_the_account_later_is_decided_then() {
+    let (mut rig, a, _, at) = receiver();
+    let late = key(0x44);
+    assert_eq!(rig.open(at, late, &machine(0x40)), ACCOUNT);
+    rig.list(&[a, late]);
+    assert_eq!(
+        rig.store().introductions_evaluate(now_unix_ms()).unwrap(),
+        vec![(at, State::Accepted)]
+    );
+    assert_eq!(rig.commit(at).granted, Some(late));
+}
+
+#[test]
+fn two_introducers_pair_a_computer_once() {
+    let (a, d, c) = (key(0x0a), key(0x0d), key(0x0c));
+    let rig = Rig::new(&[a, d, c]);
+    let by = |introducer, generation, id| ReceivedId {
+        introducer,
+        generation,
+        id: [id; 16],
+    };
+    let from_a = by(a, rig.pair_by_code(a, &machine(0xa0), ALL), 1);
+    let from_d = by(d, rig.pair_by_code(d, &machine(0xd0), ALL), 1);
+    assert_eq!(rig.open(from_a, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.open(from_d, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.commit(from_d).granted, Some(c));
+    let generation = rig.generation(c);
+    assert_eq!(
+        rig.store().introduction_state(from_a).unwrap(),
+        State::Paired
+    );
+    assert_eq!(rig.commit(from_a).granted, None);
+    assert_eq!(rig.generation(c), generation);
+    assert_eq!(
+        rig.store().introduced_computers().unwrap()[c.as_bytes()].fingerprint,
+        d.fingerprint(),
+        "the one whose introduction made the pairing"
+    );
+}
+
+#[test]
+fn five_questions_an_hour_and_only_asked_ones_count() {
+    let (a, d) = (key(0x0a), key(0x0d));
+    let others: Vec<_> = (0x21..0x29).map(key).collect();
+    let mut all = vec![a, d];
+    all.extend(&others);
+    let rig = Rig::new(&all);
+    let generation = rig.pair_by_code(a, &machine(0xa0), false.into());
+    let ids: Vec<_> = others
+        .iter()
+        .enumerate()
+        .map(|(n, other)| {
+            let at = ReceivedId {
+                introducer: a,
+                generation,
+                id: [n as u8; 16],
+            };
+            assert_eq!(rig.open(at, *other, &machine(0x60 + n as u8)), PERSON);
+            at
+        })
+        .collect();
+    assert_eq!(
+        rig.answer(ids[0], QuestionAnswer::Unasked),
+        State::Waiting(Waiting::Surface)
+    );
+    let now = now_unix_ms();
+    let to_ask = |now| rig.store().introductions_to_ask(now).unwrap();
+    assert_eq!(to_ask(now).len(), 8, "it stays to be asked");
+    for at in &ids[..5] {
+        rig.answer(*at, QuestionAnswer::NoAnswer);
+    }
+    assert!(to_ask(now).is_empty());
+    assert_eq!(
+        rig.store().introduction_question(ids[5], now).unwrap(),
+        None
+    );
+    assert_eq!(
+        rig.open(ids[5], others[5], &machine(0x65)),
+        PERSON,
+        "the rest waits"
+    );
+    // Another introducer has its own five.
+    let from_d = ReceivedId {
+        introducer: d,
+        generation: rig.pair_by_code(d, &machine(0xd0), false.into()),
+        id: [1; 16],
+    };
+    rig.open(from_d, others[6], &machine(0x66));
+    assert_eq!(to_ask(now_unix_ms()), vec![from_d]);
+    assert_eq!(to_ask(now_unix_ms() + QUESTION_WINDOW_MS).len(), 4);
+}
+
+#[test]
+fn an_introducer_cannot_fill_the_store() {
+    let (rig, _, _, at) = receiver();
+    let open = |n: u16| {
+        let mut id = [0; 16];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        let mut device = [7; 32];
+        device[..2].copy_from_slice(&n.to_be_bytes());
+        rig.open(
+            ReceivedId { id, ..at },
+            PublicKey::try_from_bytes(device).unwrap(),
+            &machine(1),
+        )
+    };
+    for n in 0..MAX_LIVE_PER_INTRODUCER as u16 {
+        assert_eq!(open(n), ACCOUNT);
+    }
+    assert_eq!(open(1000), refused(Refused::TooMany));
+    assert_eq!(open(0), ACCOUNT, "a known one is still answered");
+}
+
+#[test]
+fn an_introduction_ends_after_thirty_days() {
+    let (rig, _, c, at) = receiver();
+    rig.open(at, c, &machine(0xc0));
+    let store = rig.store();
+    let late = now_unix_ms() + 30 * DAY;
+    assert_eq!(
+        store
+            .introduction_commit(rig.own(), at, late)
+            .unwrap()
+            .state,
+        refused(Refused::Unknown)
+    );
+    assert!(!rig.paired(c));
+}
+
+#[test]
+fn a_working_machine_id_refuses_and_a_dead_row_is_replaced() {
+    let (a, c, old) = (key(0x0a), key(0x0c), key(0x0e));
+    let mut rig = Rig::new(&[a, c, old]);
+    let generation = rig.pair_by_code(a, &machine(0xa0), ALL);
+    rig.pair_by_code(old, &machine(0xc0), PairingAllows::default());
+    let at = |id| ReceivedId {
+        introducer: a,
+        generation,
+        id: [id; 16],
+    };
+    assert_eq!(
+        rig.open(at(1), c, &machine(0xc0)),
+        refused(Refused::MachineAlreadyPaired)
+    );
+    // After a restore, only a person decides whether the old pairing goes on.
+    rig.sql(
+        "INSERT INTO trust_restore_unconfirmed VALUES (?1, 0)",
+        &[&old.to_hex()],
+    );
+    assert_eq!(
+        rig.open(at(3), c, &machine(0xc0)),
+        refused(Refused::MachineAlreadyPaired)
+    );
+    rig.sql("DELETE FROM trust_restore_unconfirmed", &[]);
+    // The computer got a new key, and the account no longer lists the old one.
+    rig.list(&[a, c]);
+    rig.sql(
+        "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+        &[&old.to_hex()],
+    );
+    assert_eq!(rig.open(at(2), c, &machine(0xc0)), State::Accepted);
+    let commit = rig.commit(at(2));
+    assert_eq!((commit.granted, commit.replaced), (Some(c), Some(old)));
+    assert_eq!(rig.store().roster_entry(old).unwrap(), None);
+    assert!(!rig.marked(old), "nobody unpaired it by hand");
+}
+
+/// Such a computer would be missing wherever others are listed by machine id.
+#[test]
+fn a_computer_with_this_computers_own_machine_id_is_refused() {
+    let (rig, _, c, at) = receiver();
+    rig.sql(
+        "UPDATE fed_identity SET machine_id = ?1 WHERE id = 0",
+        &[&machine(0xc0).as_str()],
+    );
+    assert_eq!(
+        rig.open(at, c, &machine(0xc0)),
+        refused(Refused::MachineAlreadyPaired)
+    );
+}
+
+#[test]
+fn a_share_that_was_switched_off_stays_off() {
+    let (rig, _, c, at) = receiver();
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    let share = &crate::sharing::AUTOMATIC_SHARES[0];
+    assert!(rig
+        .store()
+        .sharing_set(c, share.module, share.share, None)
+        .unwrap());
+    // The computer was removed from the account and joined it again: its row
+    // waits for a new pairing, with the switches it had.
+    rig.sql(
+        "UPDATE roster SET provenance = 'local_pending', roster_version = roster_version + 1
+         WHERE peer_pubkey_hex = ?1",
+        &[&c.to_hex()],
+    );
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    assert_eq!(rig.commit(at).granted, Some(c));
+    let shares = rig.store().sharing_approvals(c).unwrap();
+    assert_eq!(shares.len(), crate::sharing::AUTOMATIC_SHARES.len());
+    for ((module, name), approval) in shares {
+        assert_eq!(
+            approval == crate::sharing::Approval::Off,
+            (module.as_str(), name.as_str()) == (share.module, share.share),
+            "{module}/{name}"
+        );
+    }
+}
+
+#[test]
+fn a_restore_keeps_marks_and_introducers_and_drops_open_introductions() {
+    let (a, c, e, f) = (key(0x0a), key(0x0c), key(0x0e), key(0x0f));
+    let rig = Rig::new(&[a, c, e, f]);
+    let generation = rig.pair_by_code(a, &machine(0xa0), ALL);
+    let at = |id| ReceivedId {
+        introducer: a,
+        generation,
+        id: [id; 16],
+    };
+    rig.open(at(1), c, &machine(0xc0));
+    rig.commit(at(1));
+    rig.pair_by_code(e, &machine(0xe0), PairingAllows::default());
+    rig.unpair(e);
+    assert_eq!(rig.open(at(2), f, &machine(0xf0)), State::Accepted);
+
+    let export = rig.export();
+    let dir = TestDir::new("introduce-restore");
+    import_trust_document(&export, &dir.path, None).unwrap();
+    let conn = rusqlite::Connection::open(dir.path.join("store.db")).unwrap();
+    let count = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert!(marked(&conn, &e.to_hex()));
+    assert_eq!(count("introductions_received"), 0);
+    assert_eq!(count("introductions_made"), 0);
+    assert_eq!(count("introduced_computers"), 1);
+    assert_eq!(
+        introduced_computers_conn(&conn).unwrap()[c.as_bytes()].fingerprint,
+        a.fingerprint()
+    );
+    let permission = super::super::remote_pair::permission_conn(&conn, &a.to_hex(), 0).unwrap();
+    assert!(permission.computer);
+    // Nothing works before the account's list confirms the restored pairings.
+    assert!(working_computer(&conn, a).unwrap().is_none());
+}
+
+#[test]
+fn a_restore_marks_what_was_unpaired_after_the_backup() {
+    let (rig, _, c, at) = receiver();
+    rig.open(at, c, &machine(0xc0));
+    rig.commit(at);
+    let export = rig.export();
+    rig.unpair(c);
+    let dir = TestDir::new("introduce-journal");
+    std::fs::copy(
+        rig.fixture.dir.join(ROSTER_RETIREMENTS_JOURNAL),
+        dir.path.join(ROSTER_RETIREMENTS_JOURNAL),
+    )
+    .unwrap();
+    import_trust_document(&export, &dir.path, None).unwrap();
+    let conn = rusqlite::Connection::open(dir.path.join("store.db")).unwrap();
+    assert!(marked(&conn, &c.to_hex()));
+}
+
+// The introducer.
+
+/// A: paired by code with B and C.
+fn introducer() -> (Rig, PublicKey, PublicKey) {
+    let (b, c) = (key(0x0b), key(0x0c));
+    let rig = Rig::new(&[b, c, key(0x0d)]);
+    rig.pair_by_code(b, &machine(0xb0), PairingAllows::default());
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    (rig, b, c)
+}
+
+fn made(rig: &Rig) -> Vec<Made> {
+    rig.store().introductions_made(now_unix_ms()).unwrap()
+}
+
+#[test]
+fn a_pairing_by_code_introduces_the_new_computer_to_every_other() {
+    let (rig, b, c) = introducer();
+    let first = made(&rig);
+    assert_eq!(first.len(), 1);
+    assert_eq!((first[0].left.key, first[0].right.key), (b, c));
+    let d = key(0x0d);
+    assert_eq!(
+        rig.store().introduction_others(d).unwrap(),
+        vec![(b, "computer 0b".into()), (c, "computer 0c".into())]
+    );
+    rig.pair_by_code(d, &machine(0xd0), PairingAllows::default());
+    let pairs: std::collections::BTreeSet<_> = made(&rig)
+        .iter()
+        .map(|made| (*made.left.key.as_bytes(), *made.right.key.as_bytes()))
+        .collect();
+    assert_eq!(pairs.len(), 3);
+}
+
+#[test]
+fn the_introducer_commits_once_both_agree() {
+    let (rig, b, c) = introducer();
+    let store = rig.store();
+    let id = made(&rig)[0].id;
+    let now = now_unix_ms();
+    let report = |from, state| {
+        store
+            .introduction_report(from, rig.generation(from), id, state, now)
+            .unwrap()
+    };
+    report(b, State::Accepted);
+    assert!(!store.introduction_commit_begin(id, now).unwrap());
+    report(c, PERSON);
+    assert!(!store.introduction_commit_begin(id, now).unwrap());
+    report(c, State::Accepted);
+    assert!(store.introduction_commit_begin(id, now).unwrap());
+    assert!(made(&rig)[0].committed);
+    report(b, State::Paired);
+    assert_eq!(made(&rig)[0].ended, None);
+    report(c, State::Paired);
+    assert_eq!(made(&rig)[0].ended, Some(MadeEnd::Paired));
+
+    // After the end, only the wrong machine id still changes the outcome.
+    report(b, refused(Refused::Ended));
+    assert_eq!(made(&rig)[0].ended, Some(MadeEnd::Paired));
+    report(b, refused(Refused::Changed));
+    let ended = &made(&rig)[0];
+    assert_eq!(ended.ended, Some(MadeEnd::Refused));
+    assert_eq!(ended.left.state, Some(refused(Refused::Changed)));
+    report(b, State::Accepted);
+    assert_eq!(made(&rig)[0].left.state, Some(refused(Refused::Changed)));
+}
+
+#[test]
+fn a_report_counts_only_for_its_own_computer_and_pairing() {
+    let (rig, b, c) = introducer();
+    let store = rig.store();
+    let id = made(&rig)[0].id;
+    let now = now_unix_ms();
+    for (from, generation) in [(key(0x0d), 1), (b, rig.generation(b) + 1)] {
+        store
+            .introduction_report(from, generation, id, refused(Refused::Declined), now)
+            .unwrap();
+    }
+    assert_eq!(made(&rig)[0].left.state, None);
+    assert_eq!(made(&rig)[0].ended, None);
+    store
+        .introduction_report(c, rig.generation(c), id, refused(Refused::Declined), now)
+        .unwrap();
+    assert_eq!(made(&rig)[0].ended, Some(MadeEnd::Refused));
+}
+
+#[test]
+fn a_person_can_introduce_again_and_unpairing_ends_it() {
+    let (rig, b, c) = introducer();
+    let store = rig.store();
+    let now = now_unix_ms();
+    let running = made(&rig)[0].id;
+    assert_eq!(
+        store.introduction_make(c, b, now).unwrap().unwrap().id,
+        running,
+        "one at a time"
+    );
+    store
+        .introduction_report(
+            b,
+            rig.generation(b),
+            running,
+            refused(Refused::Declined),
+            now,
+        )
+        .unwrap();
+    let again = store.introduction_make(b, c, now).unwrap().unwrap();
+    assert_ne!(again.id, running);
+    assert_eq!(
+        store.introduction_make(b, b, now).unwrap(),
+        Err(MakeRefusal::SameComputer)
+    );
+    assert_eq!(
+        store.introduction_make(b, key(0x0d), now).unwrap(),
+        Err(MakeRefusal::NotPaired(key(0x0d)))
+    );
+    rig.unpair(c);
+    assert!(made(&rig).iter().all(|made| made.ended.is_some()));
+    assert!(!store.introduction_commit_begin(again.id, now).unwrap());
+    rig.sql("UPDATE introductions_made SET created_ms = 1", &[]);
+    store.introductions_sweep(now).unwrap();
+    assert!(made(&rig).is_empty());
+}
+
+#[test]
+fn a_removed_introducer_still_names_the_computers_that_came_through_it() {
+    let (rig, a, c, at) = receiver();
+    let names = |introducer| introduced_cli_names(&rig.fixture.path, introducer).unwrap();
+    rig.open(at, c, &machine(0xc0));
+    assert!(names(a).is_empty());
+    assert_eq!(rig.commit(at).granted, Some(c));
+    rig.sql(
+        "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+        &[&a.to_hex()],
+    );
+    assert_eq!(names(a), ["computer 0c"]);
+    assert!(names(c).is_empty());
+    rig.unpair(c);
+    assert!(names(a).is_empty());
+}

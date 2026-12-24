@@ -661,6 +661,7 @@ async fn desktop_app_status_vectors_match_production() {
                 crate::store::RemotePairPermission {
                     phone: false,
                     app: true,
+                    computer: false
                 },
             )
             .unwrap());
@@ -724,6 +725,7 @@ async fn desktop_app_status_vectors_match_production() {
             crate::store::RemotePairPermission {
                 phone: false,
                 app: false,
+                computer: false
             },
         )
         .unwrap());

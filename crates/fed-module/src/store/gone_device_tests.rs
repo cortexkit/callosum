@@ -195,6 +195,8 @@ fn a_restore_keeps_what_the_account_said_about_a_device() {
     for row in older.tables.get_mut("roster").unwrap() {
         row.remove("gone_from_account");
     }
+    older.tables.remove("introduction_marks");
+    older.tables.remove("introduced_computers");
     older.digest = trust_digest(&older).unwrap();
     let older = serde_json::to_vec(&older).unwrap();
     // An older document can't say it. The first list after the restore does.

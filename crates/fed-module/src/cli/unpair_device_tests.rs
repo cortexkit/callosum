@@ -493,3 +493,25 @@ async fn unpairing_without_a_question_still_names_the_added_devices() {
         })
     );
 }
+
+/// Unpairing a computer names the computers that came through it as well.
+#[tokio::test]
+async fn unpair_names_the_computers_that_this_one_introduced() {
+    let laptop = "55555555555555555555555555555555";
+    let mut devices = standard_devices();
+    devices.as_array_mut().unwrap().extend([
+        serde_json::json!({"fingerprint": laptop, "name": "Laptop", "device_class": "computer",
+            "trust": "verified", "introduced_by": {"fingerprint": MAC_FP, "name": "Office Mac"}}),
+        serde_json::json!({"fingerprint": APP_FP, "name": "Mini", "device_class": "computer",
+            "trust": "verified", "introduced_by": {"fingerprint": SIM_FP}}),
+    ]);
+    let ops = FakeOps::new(devices);
+    let (result, output, notices) = run_case(&ops, "Office Mac", true, true, false, "").await;
+    result.unwrap();
+    assert!(notices.contains("It added Laptop here."), "{notices}");
+    let reply: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        reply["added_devices"],
+        serde_json::json!([{"name": "Laptop", "kind": "computer", "fingerprint": laptop}])
+    );
+}

@@ -36,6 +36,8 @@ pub use approval_key::handle_approval_key_confirm;
 pub(crate) mod batch;
 #[path = "remote_pair/confirmer.rs"]
 pub(crate) mod confirmer;
+#[path = "remote_pair/introduce.rs"]
+pub mod introduce;
 #[cfg(test)]
 #[path = "remote_pair/tests.rs"]
 mod tests;
@@ -101,6 +103,8 @@ pub(crate) struct Control {
     pub remote_pair: bool,
     pub approval_key: bool,
     pub rsa_approval_key: bool,
+    /// Introductions between computers travel on this session.
+    pub introduce: bool,
     /// Asks the ordinary session to rotate, when its driver supplied one.
     pub rotate: Option<fed_core::session::RekeyTrigger>,
 }
@@ -387,6 +391,7 @@ pub struct RemotePairHub {
     arbiter: arbiter::Arbiter,
     pub(crate) batches: batch::Coordinator,
     approval_keys: approval_key::Pending,
+    introductions: introduce::Introductions,
     tasks: TaskTracker,
     task_admission: Mutex<()>,
     #[cfg(test)]
@@ -451,6 +456,7 @@ impl RemotePairHub {
             arbiter: arbiter::Arbiter::default(),
             batches: batch::Coordinator::default(),
             approval_keys: approval_key::Pending::default(),
+            introductions: introduce::Introductions::default(),
             tasks: TaskTracker::new(),
             task_admission: Mutex::new(()),
             #[cfg(test)]
@@ -530,6 +536,7 @@ impl RemotePairHub {
         let hub = Arc::clone(self);
         let shutdown = self.config.get().map(|config| config.shutdown.clone());
         let retired = control.clone();
+        let is_device = control.batch_device.is_some();
         if !self.spawn_tracked(async move {
             tokio::select! {
                 () = retired.ended.cancelled() => {},
@@ -548,6 +555,12 @@ impl RemotePairHub {
         }) {
             controls.remove(&control.key);
             return false;
+        }
+        drop(controls);
+        if is_device {
+            self.introductions.device_connected();
+        } else {
+            self.introductions.session_changed();
         }
         true
     }

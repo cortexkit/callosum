@@ -21,6 +21,33 @@ struct Params {
     machine_ids: Option<Vec<String>>,
 }
 
+/// Which members a caller gets on the rows of paired computers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Members {
+    /// Names and ids.
+    Names,
+    /// Also who vouched for the pairing: a person here, or another computer.
+    Pairing,
+    /// Also the account, and the connection.
+    Everything,
+}
+
+impl Members {
+    /// `None` for a caller that may not read this at all.
+    fn of(caller: Option<&Principal>) -> Option<Self> {
+        match caller? {
+            Principal::Direct => Some(Self::Names),
+            Principal::Reserved { module_id } => match module_id.as_str() {
+                "cingulate" | "cerebellum" | "claustrum" | "plexus" => Some(Self::Names),
+                "entorhinal" => Some(Self::Pairing),
+                "engram" => Some(Self::Everything),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Computer {
     machine_id: String,
@@ -29,6 +56,11 @@ struct Computer {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     verified_by_person: Option<bool>,
+    /// Who introduced it, if the pairing came through another computer. Only
+    /// the nearest one: nobody may follow it from computer to computer, because
+    /// after an unpairing and a new pairing two computers can name each other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    introduced_by: Option<crate::store::IntroducedBy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     same_account: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -59,23 +91,12 @@ pub async fn handle_value(
     value: &Value,
     connection: impl Fn(PublicKey) -> Option<Connection> + Send + 'static,
 ) -> HandlerOutcome {
-    let for_engram = match caller {
-        Some(Principal::Direct) => false,
-        Some(Principal::Reserved { module_id }) if module_id == "engram" => true,
-        Some(Principal::Reserved { module_id })
-            if module_id == "cingulate"
-                || module_id == "cerebellum"
-                || module_id == "claustrum" =>
-        {
-            false
-        }
-        _ => {
-            // Preserve the published refusal for existing callers.
-            return error(
-                "fed_not_authorized",
-                "callosum.computers_read requires reserved:cingulate, reserved:cerebellum, reserved:claustrum or a direct caller",
-            );
-        }
+    let Some(members) = Members::of(caller) else {
+        // Preserve the published refusal for existing callers.
+        return error(
+            "fed_not_authorized",
+            "callosum.computers_read requires reserved:cingulate, reserved:cerebellum, reserved:claustrum or a direct caller",
+        );
     };
     let params = &value["params"];
     if value["method"] != OPERATION || params.get("machine_ids").is_some_and(|ids| !ids.is_array())
@@ -100,7 +121,7 @@ pub async fn handle_value(
         .map(|ids| ids.into_iter().collect::<HashSet<_>>());
     let reader = Arc::clone(&store);
     let result = run_blocking("computers read", move || {
-        read_computers(&reader, own_key, ids.as_ref(), for_engram, connection)
+        read_computers(&reader, own_key, ids.as_ref(), members, connection)
     })
     .await;
     let (own_id, computers) = match result {
@@ -114,6 +135,7 @@ pub async fn handle_value(
             fingerprint: own_key.fingerprint(),
             name: resolve_account_name(Some(store), own_key).await,
             verified_by_person: None,
+            introduced_by: None,
             same_account: None,
             connected: None,
             last_seen_ms: None,
@@ -127,22 +149,24 @@ fn read_computers(
     store: &FedStore,
     own_key: PublicKey,
     ids: Option<&HashSet<String>>,
-    for_engram: bool,
+    members: Members,
     connection: impl Fn(PublicKey) -> Option<Connection>,
 ) -> Result<Option<(String, Vec<Computer>)>, cortexkit_store::StoreError> {
     let Some(own_id) = store.machine_id()? else {
         return Ok(None);
     };
     let own_id = own_id.to_string();
+    let everything = members == Members::Everything;
+    let pairing = members != Members::Names;
     let mut computers: Vec<_> = store
         .paired_computers(
             |id| id != own_id && ids.is_none_or(|ids| ids.contains(id)),
-            for_engram,
+            everything,
         )?
         .into_iter()
         .filter(|peer| peer.key != own_key)
         .map(|peer| {
-            let connection = for_engram.then(|| connection(peer.key)).flatten();
+            let connection = everything.then(|| connection(peer.key)).flatten();
             let fingerprint = peer.key.fingerprint();
             let name = peer
                 .name
@@ -151,7 +175,8 @@ fn read_computers(
                 machine_id: peer.machine_id,
                 fingerprint,
                 name,
-                verified_by_person: for_engram.then_some(peer.paired_by_person),
+                verified_by_person: pairing.then_some(peer.paired_by_person),
+                introduced_by: peer.introduced_by.filter(|_| pairing),
                 same_account: peer.same_account,
                 connected: connection.as_ref().map(|live| live.connected),
                 last_seen_ms: connection.and_then(|live| live.last_seen_ms),

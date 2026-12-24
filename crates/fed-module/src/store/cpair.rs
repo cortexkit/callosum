@@ -160,6 +160,25 @@ pub enum CpairGrantOutcome {
     Refused(&'static str),
 }
 
+/// What the person here allowed the other computer with the yes to a pairing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PairingAllows {
+    /// Add phones and apps here (fed-wire §3.10).
+    pub remote_pairing: bool,
+    /// Introduce other computers here (fed-wire §3.12).
+    pub introductions: bool,
+}
+
+impl From<bool> for PairingAllows {
+    /// The older form of the answer, whose words name no computers.
+    fn from(remote_pairing: bool) -> Self {
+        Self {
+            remote_pairing,
+            introductions: false,
+        }
+    }
+}
+
 macro_rules! cpair_columns {
     () => {
         "id, generation, target_pubkey_hex, target_name, role, pinned_roster_version,
@@ -822,11 +841,12 @@ impl FedStore {
     /// row has the machine id, `failed {device_changed}` otherwise. The
     /// refusal's text is for logs; read the window for how it ended.
     ///
-    /// `allow_remote_pairing` lets the other computer add phones and apps here.
+    /// `allows` says what the other computer may add here: phones and apps, and
+    /// other computers.
     /// If the daemon's question said so (`prompt`), the first app that it adds
     /// within ten minutes starts without the vault hold.
     #[allow(clippy::too_many_arguments)]
-    pub fn cpair_grant(
+    pub fn cpair_grant<Allows: Into<PairingAllows>>(
         &self,
         id: i64,
         generation: i64,
@@ -835,7 +855,7 @@ impl FedStore {
         own_machine_id: &MachineId,
         peer_id: &MachineId,
         confirmed_with: &str,
-        allow_remote_pairing: bool,
+        allows: Allows,
         now: u64,
     ) -> Result<CpairGrantOutcome, StoreError> {
         self.cpair_grant_with_device(
@@ -846,14 +866,14 @@ impl FedStore {
             own_machine_id,
             peer_id,
             confirmed_with,
-            allow_remote_pairing,
+            allows,
             now,
             None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn cpair_grant_with_device(
+    pub(crate) fn cpair_grant_with_device<Allows: Into<PairingAllows>>(
         &self,
         id: i64,
         generation: i64,
@@ -862,10 +882,11 @@ impl FedStore {
         own_machine_id: &MachineId,
         peer_machine_id: &MachineId,
         confirmed_with: &str,
-        allow_remote_pairing: bool,
+        allows: Allows,
         now: u64,
         device: Option<(PublicKey, &str)>,
     ) -> Result<CpairGrantOutcome, StoreError> {
+        let allows = allows.into();
         let mut journal = match lock_roster_retirement_journal(self.data_dir()) {
             Ok(journal) => journal,
             Err(error) => {
@@ -983,12 +1004,12 @@ impl FedStore {
                     ),
                 })?;
             }
-            if allow_remote_pairing {
+            if allows != PairingAllows::default() {
                 let before = super::consent_key::voucher_before(tx, &hex)?;
                 tx.execute(
-                    "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
-                     SELECT peer_pubkey_hex, ceremony_counter, 1, 1 FROM roster WHERE peer_pubkey_hex = ?1",
-                    [&hex],
+                    "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app, computer)
+                     SELECT peer_pubkey_hex, ceremony_counter, ?2, ?2, ?3 FROM roster WHERE peer_pubkey_hex = ?1",
+                    rusqlite::params![hex, allows.remote_pairing, allows.introductions],
                 )?;
                 super::consent_key::voucher_after(tx, &hex, before)?;
             }
@@ -1026,6 +1047,7 @@ impl FedStore {
                 ],
             )?;
             cpair_audit(tx, &row, "granted", Some(confirmed_with), now)?;
+            super::introduce::paired_by_code_tx(tx, peer, now)?;
             Ok(Ok(confirmed))
         });
         let granted = match granted {
@@ -1041,9 +1063,9 @@ impl FedStore {
             Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
             Ok(confirmed) => {
                 self.first_apps
-                    .paired(peer, confirmed.filter(|_| allow_remote_pairing));
+                    .paired(peer, confirmed.filter(|_| allows.remote_pairing));
                 self.kept_yeses.paired(id, peer, confirmed);
-                self.management_signals.diagnostics_changed();
+                self.management_signals.introductions_changed();
                 self.management_signals.join_ack_outbox_changed();
                 if device.is_some() {
                     self.management_signals.notify_device_configuration();

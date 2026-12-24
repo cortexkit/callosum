@@ -298,6 +298,8 @@ struct ConfirmParams {
     matched: bool,
     #[serde(default)]
     allow_remote_pairing: bool,
+    #[serde(default)]
+    allow_introductions: bool,
     #[serde(default, deserialize_with = "present")]
     app: Option<AppParams>,
 }
@@ -505,6 +507,10 @@ enum AlsoAllows {
     Nothing,
     /// The other computer may add devices to this one.
     AddingDevices,
+    /// The same, and introduce other computers to this one.
+    AddingDevicesAndComputers,
+    /// The other computer may introduce other computers, and nothing else.
+    AddingComputers,
     /// Alfonso on this computer can use the other one.
     Alfonso {
         answers_confirmations: bool,
@@ -531,6 +537,8 @@ fn question(name: &str, fingerprint: &str, code: &str, also: AlsoAllows) -> Stri
         match also {
             AlsoAllows::Nothing => format!("Pair this computer {with} {digits}"),
             AlsoAllows::AddingDevices => format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show {code}."),
+            AlsoAllows::AddingDevicesAndComputers => format!("Pair this computer {with} It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. Only if both show {code}."),
+            AlsoAllows::AddingComputers => format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. Only if both show {code}."),
             AlsoAllows::Alfonso { answers_confirmations } => {
                 let and_answer = if answers_confirmations {
                     " and answer its confirmations"
@@ -582,10 +590,14 @@ async fn check_alfonso(
             "app is accepted only from the installed Alfonso",
         ));
     };
-    if params.allow_remote_pairing {
+    if params.allow_remote_pairing || params.allow_introductions {
         return Err(error(
             "fed_bad_request",
-            "one question can't name everything in this request; leave out app or allow_remote_pairing",
+            if params.allow_introductions {
+                "one question can't name everything in this request; leave out app or allow_introductions, and ask for it with callosum.remote_pairing_permission_set afterwards"
+            } else {
+                "one question can't name everything in this request; leave out app or allow_remote_pairing"
+            },
         ));
     }
     hub.waiting_for_answer(params.window_id)
@@ -608,7 +620,7 @@ async fn check_alfonso(
 }
 
 /// `callosum.pairing_computer_confirm {window_id, match, allow_remote_pairing,
-/// app}` → `{}`. Valid only while the window shows its code. "They match" goes
+/// allow_introductions, app}` → `{}`. Valid only while the window shows its code. "They match" goes
 /// through the daemon's operator confirmation (kind `enrollment`) before it
 /// reaches the session; a refused, broken or timed-out confirmation fails the
 /// attempt.
@@ -633,7 +645,7 @@ where
     }
     let params: ConfirmParams = match params(
         value,
-        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>, \"app\": <optional {\"device_key\": <64 lowercase hex>, \"approval_key\": <optional base64>}>}",
+        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>, \"allow_introductions\": <optional boolean>, \"app\": <optional {\"device_key\": <64 lowercase hex>, \"approval_key\": <optional base64>}>}",
     ) {
         Ok(params) => params,
         Err(refusal) => return refusal,
@@ -671,6 +683,10 @@ where
             not_pending()
         };
     }
+    let allows = crate::store::PairingAllows {
+        remote_pairing: params.allow_remote_pairing,
+        introductions: params.allow_introductions,
+    };
     let summary = question(
         &crate::cpair_runtime::display_name(&slot.window),
         &slot.window.target.fingerprint(),
@@ -679,8 +695,12 @@ where
             Some(alfonso) => AlsoAllows::Alfonso {
                 answers_confirmations: alfonso.approval_key.is_some(),
             },
-            None if params.allow_remote_pairing => AlsoAllows::AddingDevices,
-            None => AlsoAllows::Nothing,
+            None => match (params.allow_remote_pairing, params.allow_introductions) {
+                (true, true) => AlsoAllows::AddingDevicesAndComputers,
+                (true, false) => AlsoAllows::AddingDevices,
+                (false, true) => AlsoAllows::AddingComputers,
+                (false, false) => AlsoAllows::Nothing,
+            },
         },
     );
     tokio::pin!(cancelled);
@@ -710,13 +730,13 @@ where
             }
             OperatorAnswer::Match {
                 confirmed_with: "prompt",
-                allow_remote_pairing: params.allow_remote_pairing,
+                allows,
             }
         }
         Err(Some(refusal)) if presence_unavailable_is_platform_absence(&refusal) => {
             OperatorAnswer::Match {
                 confirmed_with: "typed",
-                allow_remote_pairing: params.allow_remote_pairing,
+                allows,
             }
         }
         Err(refusal) => {

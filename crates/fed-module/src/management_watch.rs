@@ -34,6 +34,8 @@ pub struct Signals {
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
+    /// An introduction between two computers changed in this process.
+    introductions: watch::Sender<u64>,
     exposure_recovery: tokio::sync::Notify,
     assertion_grace: tokio::sync::Notify,
     durable_roster: watch::Sender<u64>,
@@ -190,6 +192,16 @@ impl Signals {
 
     pub(crate) fn subscribe_remote_pairing(&self) -> watch::Receiver<u64> {
         self.remote_pairing.subscribe()
+    }
+
+    pub(crate) fn introductions_changed(&self) {
+        self.diagnostics_changed();
+        self.introductions
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_introductions(&self) -> watch::Receiver<u64> {
+        self.introductions.subscribe()
     }
 
     pub(crate) fn request_exposure_recovery(&self) {

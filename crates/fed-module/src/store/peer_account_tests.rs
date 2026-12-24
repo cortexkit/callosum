@@ -135,6 +135,8 @@ fn a_trust_restore_keeps_the_account_of_each_device() {
     older.schema_version = PEER_ACCOUNT_SCHEMA - 1;
     older.tables.remove("rdv_peer_accounts");
     older.tables.remove("tap_key_removals");
+    older.tables.remove("introduction_marks");
+    older.tables.remove("introduced_computers");
     older.digest = trust_digest(&older).unwrap();
     let older = serde_json::to_vec(&older).unwrap();
     for (document, former) in [(&artifact.bytes, "former"), (&older, binding.as_str())] {

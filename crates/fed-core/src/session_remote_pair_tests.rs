@@ -137,3 +137,50 @@ async fn rsa_approval_key_requires_both_features_from_both_hellos() {
         }
     }
 }
+
+#[tokio::test]
+async fn introduction_frames_need_both_offers_and_an_ordinary_session() {
+    use crate::introduce::{Frame, FEATURE};
+    for (alice_offers, bob_offers, share) in [
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, true),
+    ] {
+        let feature = [FEATURE];
+        let alice = params_with_features("alice", INC_A, if alice_offers { &feature } else { &[] });
+        let bob = params_with_features("bob", INC_B, if bob_offers { &feature } else { &[] });
+        let ((mut sa, mut na, _), (sb, nb, rb)) =
+            establish_pair_with_params(CarrierKind::Tcp, alice, bob.clone()).await;
+        assert_eq!(rb.peer_supports_introductions(), alice_offers && bob_offers);
+        let (driver, _handle, mut events) = SessionDriver::new(sb, nb, rb, bob);
+        let task = tokio::spawn(
+            if share {
+                driver.serving_shares()
+            } else {
+                driver
+            }
+            .run(),
+        );
+        let frame = Frame::Commit([1; 16]);
+        let wire = crate::frame::encode_frame(frame.header().as_bytes(), &[]).unwrap();
+        send_plaintext(&mut sa, &mut na, &wire).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if alice_offers && bob_offers && !share {
+            assert!(matches!(event, SessionEvent::Frame(FedFrame {
+                header: FedHeader::Introduce(received), ..
+            }) if received == frame));
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(matches!(
+                event,
+                SessionEvent::Closed(CloseReason::Violation { .. })
+            ));
+            task.await.unwrap();
+        }
+    }
+}

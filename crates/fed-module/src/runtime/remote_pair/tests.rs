@@ -125,6 +125,7 @@ impl Rig {
                 crate::store::RemotePairPermission {
                     phone: true,
                     app: false,
+                    computer: false,
                 },
             )
             .unwrap();
@@ -244,6 +245,7 @@ impl Rig {
             remote_pair: batch_device.is_none(),
             approval_key,
             rsa_approval_key,
+            introduce: false,
             rotate: Some(target_driver.rekey_trigger()),
         };
         control.observe_driver(&mut target_driver);
@@ -1925,10 +1927,12 @@ async fn remote_pair_live_and_status_grants_include_stored_machine_id() {
                     crate::store::RemotePairPermission {
                         phone: true,
                         app: false,
+                        computer: false,
                     },
                     crate::store::RemotePairPermission {
                         phone: false,
                         app: true,
+                        computer: false,
                     },
                 )
                 .unwrap();
@@ -2086,10 +2090,12 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
             crate::store::RemotePairPermission {
                 phone: true,
                 app: false,
+                computer: false,
             },
             crate::store::RemotePairPermission {
                 phone: false,
                 app: true,
+                computer: false,
             },
         )
         .unwrap();

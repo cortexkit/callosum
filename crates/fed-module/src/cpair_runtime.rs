@@ -47,7 +47,10 @@ use crate::{
         RelayCarrier, RelayControlError, RelayControlHandle, RelayDialError, RelayGrantTicket,
         RelayNoiseRole,
     },
-    store::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, FedStore, OldDevice},
+    store::{
+        CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, FedStore, OldDevice,
+        PairingAllows,
+    },
 };
 
 /// §3.4's handshake deadline, which on the acceptor runs from accept to the
@@ -89,10 +92,23 @@ pub enum WatchState {
     Connecting,
     /// The code to compare, rendered `NNN NNN`, and when the 120 s
     /// confirmation deadline from the claim ends.
-    Code { code: String, confirm_by_ms: u64 },
+    ///
+    /// `also_pairs` names this computer's other computers: it introduces the
+    /// new one to them (fed-wire §3.12). It's missing if there are none.
+    Code {
+        code: String,
+        confirm_by_ms: u64,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        also_pairs: Vec<OtherComputer>,
+    },
     /// The other computer's operator said the codes match; this one hasn't
     /// answered yet. The code stays on screen.
-    PeerConfirmed { code: String, confirm_by_ms: u64 },
+    PeerConfirmed {
+        code: String,
+        confirm_by_ms: u64,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        also_pairs: Vec<OtherComputer>,
+    },
     /// The local grant committed. `confirmed_with` is `prompt` when the
     /// daemon's operator prompt approved it, `typed` when the platform has no
     /// prompt and the direct caller's own answer stood.
@@ -113,6 +129,14 @@ pub enum WatchState {
         #[serde(skip_serializing_if = "Option::is_none")]
         old_device: Option<OldDevice>,
     },
+}
+
+/// A computer that is paired with this one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherComputer {
+    pub fingerprint: String,
+    /// Safe to show.
+    pub name: String,
 }
 
 impl WatchState {
@@ -191,7 +215,7 @@ pub enum OperatorAnswer {
     /// the platform has no prompt, by the direct caller alone (`typed`).
     Match {
         confirmed_with: &'static str,
-        allow_remote_pairing: bool,
+        allows: PairingAllows,
     },
     /// "They don't match".
     NoMatch,
@@ -1907,11 +1931,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         if let Some(live) = self.hub.live_window(self.id) {
             *live.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(sender);
         }
+        let peer = self.window.target;
+        let also_pairs = self
+            .blocking(move |store| store.introduction_others(peer))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, name)| OtherComputer {
+                fingerprint: key.fingerprint(),
+                name,
+            })
+            .collect::<Vec<_>>();
         self.hub.publish(
             self.id,
             WatchState::Code {
                 code: exchange.code.clone(),
                 confirm_by_ms: exchange.confirm_by_ms,
+                also_pairs: also_pairs.clone(),
             },
         );
         tracing::info!(target: "runtime", window_id = self.id,
@@ -1920,7 +1956,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let mut peer_confirmed = false;
         let mut answered = false;
         loop {
-            if let (Some((confirmed_with, allow_remote_pairing)), true) = (local, peer_confirmed) {
+            if let (Some((confirmed_with, allows)), true) = (local, peer_confirmed) {
                 // A frame already decoded behind the peer's confirmation (a
                 // second confirm in the same record, say) is out of order:
                 // refuse it before anything is granted.
@@ -1929,9 +1965,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                         .end(Some(ByeCode::Failed), CpairState::Failed, "protocol")
                         .await;
                 }
-                return self
-                    .grant(&exchange, confirmed_with, allow_remote_pairing, cancel)
-                    .await;
+                return self.grant(&exchange, confirmed_with, allows, cancel).await;
             }
             enum Event {
                 Answer(Option<OperatorAnswer>),
@@ -1952,12 +1986,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                     match answer {
                         Some(OperatorAnswer::Match {
                             confirmed_with,
-                            allow_remote_pairing,
+                            allows,
                         }) => {
                             if !self.send(CpairFrame::Confirm { matched: true }).await {
                                 return self.end(None, CpairState::Failed, "peer_failed").await;
                             }
-                            local = Some((confirmed_with, allow_remote_pairing));
+                            local = Some((confirmed_with, allows));
                         }
                         Some(OperatorAnswer::NoMatch) => {
                             self.send(CpairFrame::Confirm { matched: false }).await;
@@ -1986,6 +2020,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                             WatchState::PeerConfirmed {
                                 code: exchange.code.clone(),
                                 confirm_by_ms: exchange.confirm_by_ms,
+                                also_pairs: also_pairs.clone(),
                             },
                         );
                     }
@@ -2012,7 +2047,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         &mut self,
         exchange: &Exchange,
         confirmed_with: &'static str,
-        allow_remote_pairing: bool,
+        allows: PairingAllows,
         cancel: CancellationToken,
     ) {
         if cancel.is_cancelled() {
@@ -2028,7 +2063,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 peer_mid,
                 exchange.own_mid.clone(),
                 confirmed_with,
-                allow_remote_pairing,
+                allows,
                 exchange.deadline,
                 &cancel,
             )
@@ -2144,7 +2179,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         peer_mid: MachineId,
         own_mid: MachineId,
         confirmed_with: &'static str,
-        allow_remote_pairing: bool,
+        allows: PairingAllows,
         deadline: Instant,
         cancel: &CancellationToken,
     ) -> GrantWait {
@@ -2168,7 +2203,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 &own_mid,
                 &peer_mid,
                 confirmed_with,
-                allow_remote_pairing,
+                allows,
                 now_ms(),
                 own.map(|own| (own, name.as_str())),
             )

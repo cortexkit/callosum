@@ -142,6 +142,52 @@ impl SessionPreparation {
         .await
     }
 
+    /// The first ordinary hello of a computer that another one introduced must
+    /// carry the machine id that it was introduced with. Otherwise its pairing
+    /// ends here, before it gets a catalog or a share. Until then no other
+    /// kind of session with it is served. If the store can't be read, the
+    /// session is refused and the next one checks again.
+    async fn introduced_machine_admitted(&self, negotiated: &NegotiatedSession) -> bool {
+        let store = Arc::clone(&self.shared.store);
+        let peer = self.peer().public_key;
+        let ordinary = negotiated.peer_session_kind == fed_core::share::SessionKind::Ordinary;
+        let announced = negotiated.peer_announcement.machine_id.clone();
+        let checked = run_blocking("machine id of an introduced computer", move || {
+            if !store.introduced_machine_unproven(peer)? {
+                return Ok((true, false));
+            }
+            if !ordinary {
+                return Ok((false, false));
+            }
+            if store.introduced_machine_check(peer, announced.as_deref(), unix_now_ms())? {
+                return Ok((true, false));
+            }
+            store.end_introduced_pairing(peer)?;
+            Ok::<_, StoreError>((false, true))
+        })
+        .await;
+        match checked {
+            Ok(Ok((admitted, ended))) => {
+                if ended {
+                    tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
+                        name = %self.peer().name,
+                        "unpaired an introduced computer: it named another machine id than the computer that introduced it");
+                    self.shared
+                        .store
+                        .management_signals
+                        .notify_device_configuration();
+                }
+                admitted
+            }
+            Ok(Err(error)) => {
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "could not check the machine id of an introduced computer; refusing the session");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(super) fn record_peer_announcement_blocking(
         shared: &Shared,
         peer: &Peer,
@@ -342,6 +388,7 @@ impl SessionPreparation {
                     .then_some([
                         fed_core::approval_key::FEATURE,
                         fed_core::approval_key::RSA_FEATURE,
+                        fed_core::introduce::FEATURE,
                     ])
                     .into_iter()
                     .flatten()
@@ -419,6 +466,20 @@ impl SessionPreparation {
                 return None;
             }
         };
+
+        if !self.introduced_machine_admitted(&negotiated).await {
+            log_undelivered_bye(
+                &peer.name,
+                send_bye_bounded(
+                    &mut raw.stream,
+                    &mut raw.noise,
+                    "fed_goodbye",
+                    "this computer isn't the one that was introduced",
+                )
+                .await,
+            );
+            return None;
+        }
 
         if negotiated.peer_session_kind == fed_core::share::SessionKind::Share {
             share_serving::prepare(self, raw, negotiated, ours).await;

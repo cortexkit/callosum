@@ -102,7 +102,8 @@ fn choose(devices: &Value, wanted: &str) -> Result<(String, String), CliError> {
 enum Question {
     /// Whether both computers show the same code.
     Match,
-    /// Whether the other computer may add the person's phones and Alfonso.
+    /// Whether the other computer may add the person's phones, Alfonso and
+    /// other computers.
     AddDevices,
 }
 
@@ -115,7 +116,7 @@ fn yes_or_no(typed: &str) -> Option<bool> {
 }
 
 /// Run the ceremony for the computer named `wanted`. `allow` answers whether
-/// that computer may add phones and Alfonso here; `None` asks. `answers` yields
+/// that computer may add phones, Alfonso and other computers here; `None` asks. `answers` yields
 /// the operator's typed lines. Returns whether the computers were paired.
 pub(crate) async fn pair_computer(
     ops: &impl PairOps,
@@ -169,6 +170,8 @@ pub(crate) async fn pair_computer(
     let mut events = ops.watch(window_id).await.map_err(ops_error)?;
     let mut asked = false;
     let mut last = String::new();
+    // This computer's other computers. It introduces the new one to them.
+    let mut others = Vec::new();
     let mut question = Some(Question::Match);
     // Closed input (Ctrl-D, or stdin read from nothing) yields no more lines;
     // reading it again would return at once, so stop asking and wait for the
@@ -209,17 +212,19 @@ pub(crate) async fn pair_computer(
                         question = Some(Question::AddDevices);
                         write!(
                             output,
-                            "Let \"{name}\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: "
+                            "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: "
                         )
                         .map_err(io)?;
                         output.flush().map_err(io)?;
                         continue;
                     }
                     (Some(Question::Match), Some(allow)) => serde_json::json!({
-                        "window_id": window_id, "match": true, "allow_remote_pairing": allow
+                        "window_id": window_id, "match": true, "allow_remote_pairing": allow,
+                        "allow_introductions": allow
                     }),
                     (Some(Question::AddDevices) | None, _) => serde_json::json!({
-                        "window_id": window_id, "match": true, "allow_remote_pairing": yes
+                        "window_id": window_id, "match": true, "allow_remote_pairing": yes,
+                        "allow_introductions": yes
                     }),
                 };
                 question = None;
@@ -241,6 +246,9 @@ pub(crate) async fn pair_computer(
             continue;
         }
         last = state.clone();
+        if let Some(also) = event["also_pairs"].as_array() {
+            others.clone_from(also);
+        }
         match state.as_str() {
             "waiting_for_device" => {
                 writeln!(output, "Waiting for the other computer…").map_err(io)?
@@ -250,8 +258,9 @@ pub(crate) async fn pair_computer(
                 asked = true;
                 writeln!(
                     output,
-                    "Code: {}\nCheck that the other computer shows the same code.{shares_after}",
-                    event["code"].as_str().unwrap_or_default()
+                    "Code: {}\nCheck that the other computer shows the same code.{shares_after}{}",
+                    event["code"].as_str().unwrap_or_default(),
+                    also_pairs(&name, &others),
                 )
                 .map_err(io)?;
                 write!(output, "Do they match? [y/n]: ").map_err(io)?;
@@ -263,8 +272,9 @@ pub(crate) async fn pair_computer(
                     asked = true;
                     write!(
                         output,
-                        "Code: {}{shares_after}\nDo they match? [y/n]: ",
-                        event["code"].as_str().unwrap_or_default()
+                        "Code: {}{shares_after}{}\nDo they match? [y/n]: ",
+                        event["code"].as_str().unwrap_or_default(),
+                        also_pairs(&name, &others),
                     )
                     .map_err(io)?;
                     output.flush().map_err(io)?;
@@ -272,7 +282,7 @@ pub(crate) async fn pair_computer(
                     // The line above came between the question and its answer.
                     write!(
                         output,
-                        "Let \"{name}\" also add your phones and Alfonso to this computer? [y/n]: "
+                        "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer? [y/n]: "
                     )
                     .map_err(io)?;
                     output.flush().map_err(io)?;
@@ -301,6 +311,9 @@ pub(crate) async fn pair_computer(
                 output.flush().map_err(io)?;
                 if let Some(inventory) = connects_soon(ops, &fingerprint).await {
                     writeln!(output, "{name} paired too, and it's connected.").map_err(io)?;
+                    if let Some(lines) = introduced_lines(name, &others, &inventory) {
+                        writeln!(output, "{lines}").map_err(io)?;
+                    }
                     if let Some([_, switch, keep]) = hub_conflict_lines(&inventory, &fingerprint) {
                         writeln!(
                             output,
@@ -381,6 +394,55 @@ pub(crate) async fn pair_computer(
             _ => {}
         }
     }
+}
+
+/// The names of these computers, safe to print.
+fn names<'a>(computers: impl IntoIterator<Item = &'a Value>) -> String {
+    computers
+        .into_iter()
+        .filter_map(|computer| computer["name"].as_str())
+        .map(fed_core::pairing::display_safe)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What stands above the question whether the codes match, if this computer
+/// has other computers.
+fn also_pairs(name: &str, others: &[Value]) -> String {
+    if others.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\"{name}\" is then also paired with your other computers: {}.",
+        names(others)
+    )
+}
+
+/// Which of this computer's other computers get the new one now, and which are
+/// off.
+fn introduced_lines(name: &str, others: &[Value], inventory: &Value) -> Option<String> {
+    let connected = |other: &&Value| {
+        inventory["devices"].as_array().is_some_and(|devices| {
+            devices.iter().any(|device| {
+                device["fingerprint"] == other["fingerprint"] && device["tunnel"] == "established"
+            })
+        })
+    };
+    let (now, off): (Vec<_>, Vec<_>) = others.iter().partition(connected);
+    let mut lines = Vec::new();
+    if !now.is_empty() {
+        lines.push(format!(
+            "Pairing {name} with your other computers now: {}. If one of them asks you first, answer there or on your phone.",
+            names(now)
+        ));
+    }
+    if !off.is_empty() {
+        lines.push(format!(
+            "Not connected now: {}. {name} is paired with it when it connects again, within 30 days.",
+            names(off)
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// How long a finished pairing waits for the other computer to connect. The
@@ -536,7 +598,7 @@ impl PairOps for DaemonOps {
 }
 
 /// The computer to pair with, and the answer that `--allow` or `--no-allow`
-/// gives to whether it may add phones and Alfonso here.
+/// gives to whether it may add phones, Alfonso and other computers here.
 fn parse(args: &[OsString]) -> Result<(String, Option<bool>), CliError> {
     let mut wanted = None;
     let mut allow = None;

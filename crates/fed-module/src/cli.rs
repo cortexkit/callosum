@@ -32,6 +32,7 @@ mod remote_pair_ops;
 mod secret_ops;
 #[cfg(test)]
 use enrollment::{enrollment_key_path, enrollment_transition_path, push_seal_key_path};
+mod introduce;
 pub(crate) mod qr_pair;
 pub(crate) mod unpair;
 mod unpair_device;
@@ -158,6 +159,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
+        "introduce" => introduce::run(args),
         "unpair" => unpair_device::run(args, json),
         "join" => join::run(args),
         "rename" => join::run_rename(args),
@@ -1036,6 +1038,11 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
         println!("{}", gone_device_line(peer, name.as_deref()));
+        let introduced = crate::store::introduced_cli_names(&path, peer)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
+        if let Some(line) = introduced_computers_line(&introduced) {
+            println!("{line}");
+        }
     }
     for reenrolled in roster_cli_reenrolled_pending(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
@@ -1116,6 +1123,17 @@ fn gone_device_line(peer: PublicKey, name: Option<&str>) -> String {
         None => fingerprint,
     };
     format!("removed from your account, no access here: {shown}")
+}
+
+/// What stands below a removed computer that introduced others to this one.
+/// They stay paired, so the person has to decide about them.
+fn introduced_computers_line(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "  Paired here through it, and still paired: {}. If you no longer trust a computer, unpair it too: ck callosum unpair <name>",
+            names.join(", ")
+        )
+    })
 }
 
 fn cmd_trust(args: &[OsString]) -> Result<(), CliError> {

@@ -380,7 +380,7 @@ impl FedStore {
                    AND r.device_class = 'computer'",
             )?;
             let mut permission = snapshot.prepare_cached(
-                "SELECT p.phone, p.app FROM remote_pair_permissions p JOIN roster r USING (peer_pubkey_hex)
+                "SELECT p.phone, p.app, p.computer FROM remote_pair_permissions p JOIN roster r USING (peer_pubkey_hex)
                  WHERE p.peer_pubkey_hex = ?1 AND p.pairing_generation = r.ceremony_counter",
             )?;
             let mut confirmed = snapshot.prepare_cached(
@@ -423,9 +423,9 @@ impl FedStore {
                         platform,
                         pairing,
                         confirm_classes: {
-                            let (phone, app) = permission.query_row([&hex], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)))
+                            let (phone, app, computer) = permission.query_row([&hex], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)))
                                 .optional()?.unwrap_or_default();
-                            [phone.then_some("phone"), app.then_some("app")].into_iter().flatten().collect()
+                            [phone.then_some("phone"), app.then_some("app"), computer.then_some("computer")].into_iter().flatten().collect()
                         },
                         confirmed_devices: {
                             let keys = confirmed.query_map([&hex], |row| row.get::<_, String>(0))?

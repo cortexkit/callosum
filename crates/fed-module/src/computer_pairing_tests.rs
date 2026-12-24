@@ -957,6 +957,7 @@ async fn pairing_prompt_lifetime_computer_ends_with_the_answer_slot_or_window() 
             WatchState::Code {
                 code: "082 917".into(),
                 confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+                also_pairs: vec![],
             },
         );
         let (entered, waiting) = tokio::sync::oneshot::channel();
@@ -1137,6 +1138,7 @@ async fn ceremony_cases() -> Vec<Case> {
     let code = WatchState::Code {
         code: "082 917".into(),
         confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+        also_pairs: vec![],
     };
     hub.test_publish(window, code);
     seen.push(live.next().await);
@@ -1159,7 +1161,7 @@ async fn ceremony_cases() -> Vec<Case> {
         answer.await.unwrap(),
         OperatorAnswer::Match {
             confirmed_with: "prompt",
-            allow_remote_pairing: false,
+            allows: false.into(),
         }
     );
     let again = confirm_outcome(&hub, &direct(), &confirm_request(window, true)).await;
@@ -1174,6 +1176,7 @@ async fn ceremony_cases() -> Vec<Case> {
         WatchState::PeerConfirmed {
             code: "082 917".into(),
             confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            also_pairs: vec![],
         },
     );
     seen.push(live.next().await);
@@ -1372,6 +1375,7 @@ async fn alfonso_cases() -> Vec<Case> {
         WatchState::Code {
             code: "082 917".into(),
             confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            also_pairs: vec![],
         },
     );
 
@@ -2239,6 +2243,7 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             WatchState::Code {
                 code: "082 917".into(),
                 confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+                also_pairs: vec![],
             },
         );
         let shown = std::sync::Mutex::new(None);
@@ -2269,7 +2274,10 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
         assert!(matches!(
             answer.await.unwrap(),
             OperatorAnswer::Match {
-                allow_remote_pairing: true,
+                allows: crate::store::PairingAllows {
+                    remote_pairing: true,
+                    introductions: false,
+                },
                 ..
             }
         ));

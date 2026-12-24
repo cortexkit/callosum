@@ -1,10 +1,15 @@
 //! Direct management operations for remote pairing and its local permissions.
 
 use crate::{
-    blocking::run_blocking, remote_pair_runtime::RemotePairHub, store::RemotePairPermission,
+    blocking::run_blocking,
+    remote_pair_runtime::RemotePairHub,
+    store::{FedStore, RemotePairPermission},
     trust_confirmation, *,
 };
-use fed_core::remote_pair::{Class, Decision};
+use fed_core::{
+    identity::PublicKey,
+    remote_pair::{Class, Decision},
+};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{future::Future, sync::Arc};
@@ -43,6 +48,16 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        INTRODUCE_OPERATION,
+        "Introduces two computers that are paired with this one to each other.",
+        true,
+    ),
+    (
+        crate::remote_pair_runtime::introduce::ASK_OPERATION,
+        "Asks the person here about a computer that another one introduces; Connected Devices only.",
+        true,
+    ),
+    (
         VAULT_HOLD_CLEAR_OPERATION,
         "Confirms enabling vault actions for a remotely paired phone or app here.",
         true,
@@ -73,6 +88,9 @@ struct Permission {
     fingerprint: String,
     phone: bool,
     app: bool,
+    /// Missing means unchanged, so that a caller that doesn't know this class
+    /// neither gives nor takes it.
+    computer: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,6 +180,108 @@ pub async fn handle(
         ctx.cancelled(),
     )
     .await
+}
+
+/// The name of a paired device here, safe to show. `None` if it has none.
+fn shown_name(
+    store: &FedStore,
+    key: PublicKey,
+) -> Result<Option<String>, cortexkit_store::StoreError> {
+    Ok(store
+        .paired_device_name_rows()?
+        .into_iter()
+        .find(|row| row.key == key)
+        .and_then(|row| row.name)
+        .and_then(|name| crate::devices_read::paired_display_name(&name, &key.fingerprint())))
+}
+
+/// A question that names a device with its key behind it. Only the name is
+/// shortened to make the question fit.
+fn device_question(name: &str, fingerprint: &str, question: impl Fn(&str) -> String) -> String {
+    let key = format!("({} {})", &fingerprint[..4], &fingerprint[4..8]);
+    crate::trust_confirmation::fit_prompt(&[name], |names| {
+        question(&format!("\"{}\" {key}", names[0]))
+    })
+}
+
+fn vault_hold_question(name: Option<&str>, fingerprint: &str) -> String {
+    match name {
+        Some(name) => device_question(name, fingerprint, |device| {
+            format!("Allow {device} to use sign-ins and keys here?")
+        }),
+        None => format!(
+            "Allow the device with key {} to use sign-ins and keys here?",
+            &fingerprint[..8]
+        ),
+    }
+}
+
+/// Asks for what is new in `after`, and says what follows from it. The other
+/// computer can vouch for the approval key of a desktop that it added, and this
+/// computer doesn't ask again.
+fn permission_question(
+    name: Option<&str>,
+    fingerprint: &str,
+    before: RemotePairPermission,
+    after: RemotePairPermission,
+) -> String {
+    let desktops = after.app && !before.app;
+    let computers = after.computer && !before.computer;
+    let Some(name) = name else {
+        return unnamed_permission_question(&fingerprint[..8], before, after);
+    };
+    let new: Vec<_> = [
+        (after.phone && !before.phone, "phones"),
+        (desktops, "desktops"),
+        (computers, "computers"),
+    ]
+    .into_iter()
+    .filter_map(|(new, class)| new.then_some(class))
+    .collect();
+    let classes = match new.as_slice() {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => new.concat(),
+    };
+    let follows = match (desktops, computers) {
+        (true, true) => " Desktops can then confirm things here, and computers share like ones you pair by hand.",
+        (true, false) => " Desktops can then confirm things here.",
+        (false, true) => " Computers then share like ones you pair by hand.",
+        (false, false) => "",
+    };
+    device_question(name, fingerprint, |device| {
+        format!("May {device} add new {classes} to this computer?{follows}")
+    })
+}
+
+fn unnamed_permission_question(
+    key: &str,
+    before: RemotePairPermission,
+    after: RemotePairPermission,
+) -> String {
+    let adds_devices = (after.phone && !before.phone) || (after.app && !before.app);
+    let mut question = if adds_devices {
+        format!(
+            "May the computer with key {key} confirm new {} for this computer?",
+            match (after.phone, after.app) {
+                (true, true) => "phones and desktops",
+                (true, false) => "phones",
+                _ => "desktops",
+            }
+        )
+    } else {
+        format!("May the computer with key {key} add other computers here?")
+    };
+    if after.app && !before.app {
+        question.push_str(" The desktops can then confirm things here.");
+    }
+    if after.computer && !before.computer {
+        question.push_str(if adds_devices {
+            " And add other computers? They share like one you pair by hand."
+        } else {
+            " They share like one you pair by hand."
+        });
+    }
+    question
 }
 
 pub(crate) async fn serve<F, Fut, E, EF>(
@@ -357,14 +477,14 @@ where
                 else {
                     return Ok(None);
                 };
-                Ok::<_, cortexkit_store::StoreError>(
-                    store
-                        .remote_pair_permission(key)?
-                        .map(|(generation, permission)| (key, generation, permission)),
-                )
+                let Some((generation, permission)) = store.remote_pair_permission(key)? else {
+                    return Ok(None);
+                };
+                let name = shown_name(&store, key)?;
+                Ok::<_, cortexkit_store::StoreError>(Some((key, generation, permission, name)))
             })
             .await;
-            let (key, generation, expected) = match current {
+            let (key, generation, expected, name) = match current {
                 Ok(Ok(Some(current))) => current,
                 Ok(Ok(None)) => return error("fed_not_paired"),
                 _ => return error("fed_not_ready"),
@@ -372,25 +492,17 @@ where
             let permission = RemotePairPermission {
                 phone: params.phone,
                 app: params.app,
+                computer: params.computer.unwrap_or(expected.computer),
             };
-            if (permission.phone && !expected.phone) || (permission.app && !expected.app) {
+            let widens = (permission.phone && !expected.phone)
+                || (permission.app && !expected.app)
+                || (permission.computer && !expected.computer);
+            if widens {
                 if !allow_widening {
                     return crate::settings::app_only_refusal();
                 }
-                let mut summary = format!(
-                    "May the computer with key {} confirm new {} for this computer?",
-                    &params.fingerprint[..8],
-                    match (permission.phone, permission.app) {
-                        (true, true) => "phones and desktops",
-                        (true, false) => "phones",
-                        _ => "desktops",
-                    }
-                );
-                if permission.app && !expected.app {
-                    // The other computer can vouch for the approval key of an
-                    // app that it added, and this computer doesn't ask again.
-                    summary.push_str(" The desktops can then confirm things here.");
-                }
+                let summary =
+                    permission_question(name.as_deref(), &params.fingerprint, expected, permission);
                 let answer = crate::sharing::direct_confirmation(tokio::select! {
                     biased; () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
                     result = prompt(summary) => result,
@@ -410,6 +522,16 @@ where
                 _ => error("fed_not_ready"),
             }
         }
+        INTRODUCE_OPERATION => {
+            crate::remote_pair_runtime::introduce::serve_introduce(
+                hub,
+                value["params"].clone(),
+                allow_widening,
+                prompt,
+                ended,
+            )
+            .await
+        }
         VAULT_HOLD_CLEAR_OPERATION => {
             let params = match params::<Clear>(value) {
                 Ok(params) if params.clear && fingerprint(&params.fingerprint) => params,
@@ -428,22 +550,19 @@ where
                 else {
                     return Ok(None);
                 };
-                Ok::<_, cortexkit_store::StoreError>(
-                    store
-                        .remote_pair_vault_hold(key)?
-                        .map(|generation| (key, generation)),
-                )
+                let Some(generation) = store.remote_pair_vault_hold(key)? else {
+                    return Ok(None);
+                };
+                let name = shown_name(&store, key)?;
+                Ok::<_, cortexkit_store::StoreError>(Some((key, generation, name)))
             })
             .await;
-            let (key, generation) = match current {
+            let (key, generation, name) = match current {
                 Ok(Ok(Some(current))) => current,
                 Ok(Ok(None)) => return error("fed_not_allowed"),
                 _ => return error("fed_not_ready"),
             };
-            let summary = format!(
-                "Allow the device with key {} to use sign-ins and keys here?",
-                &params.fingerprint[..8]
-            );
+            let summary = vault_hold_question(name.as_deref(), &params.fingerprint);
             let answer = crate::sharing::direct_confirmation(tokio::select! {
                 biased; () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
                 result = prompt(summary) => result,

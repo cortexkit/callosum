@@ -20,6 +20,7 @@ use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::net::TcpStream;
 
 const WAIT: Duration = Duration::from_secs(30);
+const PROMPT_TIMEOUT_MS: &str = "1000";
 pub(super) const DESKTOP_APPROVAL_HARNESS: &str = "desktop-approval-e2e";
 
 fn route() -> RouteTarget {
@@ -118,7 +119,7 @@ pub(super) async fn start_computer_with_roster(
         peer_address,
         script,
         configure_profile,
-        (configure_store, json!({})),
+        (configure_store, json!({}), PROMPT_TIMEOUT_MS),
     )
     .await
 }
@@ -138,19 +139,20 @@ pub(super) async fn start_computer_with_modules(
         None,
         script,
         configure_profile,
-        (|_: &Path| {}, modules),
+        (|_: &Path| {}, modules, PROMPT_TIMEOUT_MS),
     )
     .await
 }
 
-async fn start_computer_configured(
+/// `prompt_timeout_ms` is how long the service waits for a person.
+pub(super) async fn start_computer_configured(
     binary: &Path,
     key: &DeviceKeypair,
     peer: PublicKey,
     peer_address: Option<&str>,
     script: &str,
     configure_profile: impl FnOnce(&mut Value),
-    (configure_store, mut modules): (impl FnOnce(&Path), Value),
+    (configure_store, mut modules, prompt_timeout_ms): (impl FnOnce(&Path), Value, &str),
 ) -> (DaemonRig, PathBuf, String) {
     let rig = unique_temp_dir("remote-pairing-computer");
     let store = seed_computer_roster(&rig, peer);
@@ -185,7 +187,7 @@ async fn start_computer_configured(
         WAIT,
         &[
             ("SUBC_TEST_OPERATOR_SCRIPT", script_path.into_os_string()),
-            ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "1000".into()),
+            ("SUBC_TEST_OPERATOR_TIMEOUT_MS", prompt_timeout_ms.into()),
             (
                 "SUBC_TEST_OPERATOR_APP_HARNESS",
                 DESKTOP_APPROVAL_HARNESS.into(),

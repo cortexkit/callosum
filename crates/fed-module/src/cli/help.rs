@@ -166,12 +166,23 @@ Enter the four words that the phone shows, then approve the pairing on this comp
   --attest <fingerprint>       Verify the release build on an already paired phone.
   --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint.
                                Both computers show a code. If it's the same, this command
-                               asks whether the other computer may also add your phones
-                               and Alfonso to this computer.
+                               asks whether the other computer may also add your phones,
+                               Alfonso and your other computers to this computer. The new
+                               computer is then also paired with this one's other
+                               computers, without a code; see ck callosum introduce --help.
   --allow                      With --computer: answer that question with yes. The
                                first Alfonso that the other computer adds within ten
                                minutes can then also use the sign-ins and keys here.
   --no-allow                   With --computer: answer that question with no."),
+        ("introduce", _) => ("introduce", " <computer> <computer>
+
+Pair two computers with each other that are both paired with this one, without codes.
+This computer vouches for each of them, and each checks that the other one is on your
+account. Verify it's you when this computer asks. A computer that hasn't allowed this
+one to add computers asks first, on its own screen or on your phone. A computer that
+is switched off is paired when it connects again, within 30 days.
+
+  <computer>              Name or full fingerprint of a paired computer."),
         ("share", _) => ("share", " <fingerprint> <module>/<share> on|off
 
 Turn access to a named share on or off for a paired device.
@@ -184,8 +195,9 @@ trust each other from this side. On a computer, unpair this computer there too
 or pair them again. Unpairing only takes access away, so it does not ask you to
 verify it's you.
 
-Phones and desktop apps that a computer added here stay paired when you unpair
-the computer. The command names them, so that you can unpair them too.
+Phones, desktop apps and computers that a computer added here stay paired when you
+unpair the computer. The command names them, so that you can unpair them too. A computer
+that you unpair doesn't come back through another computer without asking you.
 
   <device>                Name or 32-character fingerprint of a paired device.
   --yes                   Skip the 'Type yes to unpair:' question. Required when
@@ -341,12 +353,15 @@ With no command, show device join notices.
   removal-cancel   Cancel a pending device removal.
 
   --store <store-path>   Use this store instead of the default for join notices."),
-        ("remote-pair", "allow") => ("remote-pair allow", " <computer> (--classes phone,app | --off)
+        ("remote-pair", "allow") => ("remote-pair allow", " <computer> [--class phone|app|computer | --off]
 
-Run on the target computer. Choose the confirming computer by name or full fingerprint.
+Let another computer of yours add devices to this one. Run it here, and name the other
+computer by its name or full fingerprint. Without an option it may add your phones,
+Alfonso and your other computers. Computers that it adds share like one you pair by hand.
 
-  --classes <phone,app>   Allow pairing with the classes listed, separated by commas.
-  --off                   Revoke remote pairing permission for the chosen computer."),
+  --class <class>         Allow only this class: phone, app or computer.
+  --classes <class,…>     Allow only these classes, separated by commas.
+  --off                   Take the permission away. What was added stays paired."),
         ("remote-pair", "add") => ("remote-pair add", " <target-computer> <device> [--class phone|app]
 
 Run on the confirming computer. Use names or full fingerprints for the target computer and device.
@@ -381,6 +396,7 @@ Commands:
   expose        View or change which tools and operations paired devices can access.
   fingerprint   Show this computer's public key fingerprint.
   hub           View or change the hub computer.
+  introduce     Pair two of this computer's computers with each other.
   join          Give ck account this computer's half when it joins an account.
   login         Sign in this computer with an existing device token.
   pair          Pair a device or verify the release build on a paired phone.

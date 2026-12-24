@@ -509,6 +509,12 @@ impl HealthState {
         );
     }
 
+    /// As after a session with this peer came up on a direct connection.
+    #[cfg(test)]
+    pub(crate) fn set_connected_for_tests(&self, peer_key: PublicKey) {
+        self.set_established_for_peer(peer_key, "peer", CarrierKind::Tcp);
+    }
+
     #[cfg(test)]
     pub(super) fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
         self.set_established_for_peer(

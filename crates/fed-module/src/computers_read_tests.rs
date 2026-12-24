@@ -135,7 +135,9 @@ async fn computers_read_admits_named_modules_but_refuses_other_reserved_callers(
     assert_eq!(call("cerebellum").await, admitted);
     assert_eq!(call("claustrum").await, admitted);
     assert_eq!(call("engram").await, admitted);
-    let refused = call("plexus").await;
+    assert_eq!(call("plexus").await, admitted);
+    assert_eq!(call("entorhinal").await, admitted);
+    let refused = call("prefrontal").await;
     assert_eq!(refused["code"], "fed_not_authorized");
     assert_eq!(
         refused["message"],
@@ -349,16 +351,154 @@ async fn computers_read_vectors_match_production() {
     );
     cases.push(json!({"name":"engram_no_signed_list","caller":"reserved:engram","request":value,"reply":reply}));
 
+    let published: Value = serde_json::from_slice(
+        &std::fs::read(vectors.join("computers-read-v1.3/cases.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(&cases, published["cases"].as_array().unwrap());
+    cases.extend(introduced_cases().await);
+
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = vectors.join("computers-read-v1.3/cases.json");
+    let path = vectors.join("computers-read-v1.4/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
     }
+}
+
+/// What Engram reads about a computer that came through another one.
+async fn introduced_cases() -> Vec<Value> {
+    use crate::store::{
+        introduce_test_support::{machine, Rig},
+        rdv_cli_unpair_device, PairingAllows, ReceivedId,
+    };
+    let (studio, laptop) = (key(2), key(3));
+    let rig = Rig::new(&[studio, laptop]);
+    let store = &rig.fixture.store;
+    store.record_machine_id(&machine(0x11)).unwrap();
+    let allows = PairingAllows {
+        remote_pairing: true,
+        introductions: true,
+    };
+    let introduce = |id: u8| {
+        let at = ReceivedId {
+            introducer: studio,
+            generation: rig.pair_by_code(studio, &machine(0x22), allows),
+            id: [id; 16],
+        };
+        rig.open(at, laptop, &machine(0x33));
+        assert_eq!(rig.commit(at).granted, Some(laptop));
+    };
+    let read_as = |name: &'static str, module: &'static str| {
+        let rig = &rig;
+        async move {
+            let value = request(json!({}));
+            let caller = Principal::Reserved {
+                module_id: module.into(),
+            };
+            let reply = response(
+                handle_value(
+                    Arc::clone(&rig.fixture.store),
+                    Some(&rig.fixture.local),
+                    Some(&caller),
+                    &value,
+                    away,
+                )
+                .await,
+            );
+            json!({"name":name,"caller":format!("reserved:{module}"),"request":value,"reply":reply})
+        }
+    };
+    let read = |name| read_as(name, "engram");
+    let laptop_row = |case: &Value| {
+        case["reply"]["computers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["machine_id"] == json!(machine(0x33)))
+            .unwrap()
+            .clone()
+    };
+    let by = |name: Option<&str>| {
+        let mut by = json!({"fingerprint": studio.fingerprint()});
+        if let Some(name) = name {
+            by["name"] = json!(name);
+        }
+        by
+    };
+    let mut cases = Vec::new();
+
+    introduce(1);
+    let case = read("engram_introduced").await;
+    let row = laptop_row(&case);
+    assert_eq!(row["verified_by_person"], false);
+    assert_eq!(row["introduced_by"], by(Some("computer 02")));
+    let studio_row = case["reply"]["computers"][0].clone();
+    assert_eq!(studio_row["verified_by_person"], true);
+    assert!(studio_row.get("introduced_by").is_none());
+    cases.push(case);
+
+    // The same two computers for callers that get less.
+    let id = |row: &Value| {
+        json!({"machine_id": row["machine_id"], "fingerprint": row["fingerprint"],
+            "name": row["name"]})
+    };
+    let case = read_as("plexus", "plexus").await;
+    assert_eq!(
+        case["reply"]["computers"],
+        json!([id(&studio_row), id(&row)])
+    );
+    assert_eq!(
+        case["reply"],
+        read_as("cingulate", "cingulate").await["reply"]
+    );
+    cases.push(case);
+    let case = read_as("entorhinal_introduced", "entorhinal").await;
+    let (mut by_code, mut introduced) = (id(&studio_row), id(&row));
+    by_code["verified_by_person"] = json!(true);
+    introduced["verified_by_person"] = json!(false);
+    introduced["introduced_by"] = by(Some("computer 02"));
+    assert_eq!(case["reply"]["computers"], json!([by_code, introduced]));
+    cases.push(case);
+
+    rdv_cli_unpair_device(&rig.fixture.path, studio).unwrap();
+    let case = read("engram_introducer_gone").await;
+    assert_eq!(case["reply"]["computers"].as_array().unwrap().len(), 1);
+    assert_eq!(laptop_row(&case)["introduced_by"], by(Some("computer 02")));
+    cases.push(case);
+
+    // A computer without a usable name is saved under its fingerprint.
+    rdv_cli_unpair_device(&rig.fixture.path, laptop).unwrap();
+    rig.sql("DELETE FROM introduction_marks", &[]);
+    let generation = rig.pair_by_code(studio, &machine(0x22), allows);
+    rig.sql(
+        "UPDATE paired_devices SET name = ?1 WHERE public_key_hex = ?2",
+        &[&studio.fingerprint(), &studio.to_hex()],
+    );
+    let at = ReceivedId {
+        introducer: studio,
+        generation,
+        id: [2; 16],
+    };
+    rig.open(at, laptop, &machine(0x33));
+    assert_eq!(rig.commit(at).granted, Some(laptop));
+    let case = read("engram_introducer_without_name").await;
+    let row = laptop_row(&case);
+    assert_eq!(row["introduced_by"], by(None));
+    cases.push(case);
+
+    rdv_cli_unpair_device(&rig.fixture.path, laptop).unwrap();
+    rig.pair_by_code(laptop, &machine(0x33), PairingAllows::default());
+    let case = read("engram_paired_by_code_afterwards").await;
+    let row = laptop_row(&case);
+    assert_eq!(row["verified_by_person"], true);
+    assert!(row.get("introduced_by").is_none());
+    cases.push(case);
+    cases
 }
 
 fn with_facts(mut row: Value, verified_by_person: bool, same_account: Option<bool>) -> Value {

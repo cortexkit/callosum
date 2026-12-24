@@ -237,6 +237,16 @@ impl NegotiatedSession {
                 .any(|feature| feature == crate::remote_pair::FEATURE)
     }
 
+    /// True only when both ordinary hellos offered introductions. Whether the
+    /// peer is a paired computer is checked by the runtime.
+    pub fn peer_supports_introductions(&self) -> bool {
+        self.peer_session_kind == SessionKind::Ordinary
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == crate::introduce::FEATURE)
+    }
+
     /// Computer eligibility is checked by the runtime, not by the hello.
     pub fn peer_supports_approval_key(&self) -> bool {
         self.peer_session_kind == SessionKind::Ordinary
@@ -1395,6 +1405,11 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             .features
                             .iter()
                             .any(|offered| offered == crate::remote_pair::FEATURE))
+                    && (*feature != crate::introduce::FEATURE
+                        || ours
+                            .features
+                            .iter()
+                            .any(|offered| offered == crate::introduce::FEATURE))
                     && (*feature != crate::approval_key::FEATURE
                         || ours
                             .features
@@ -3161,6 +3176,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             FedHeader::ApprovalKey(_) if !self.negotiated.peer_supports_approval_key() => {
                 Dispatch::Close(CloseReason::Violation {
                     what: "approval key control frame without approval-key-v1".into(),
+                })
+            }
+            FedHeader::Introduce(_) if !self.negotiated.peer_supports_introductions() => {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "introduction frame without introduce-v1".into(),
                 })
             }
             FedHeader::SessionAssertion { assertion } => match assertion {

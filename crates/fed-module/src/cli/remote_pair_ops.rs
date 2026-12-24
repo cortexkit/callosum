@@ -22,8 +22,7 @@ const CANCEL_UNKNOWN: &str =
 enum Command<'a> {
     Allow {
         computer: &'a str,
-        phone: bool,
-        app: bool,
+        allowed: Allowed,
     },
     Add {
         target: &'a str,
@@ -37,6 +36,40 @@ enum Command<'a> {
     Clear {
         device: &'a str,
     },
+}
+
+/// What a computer may add to this one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Allowed {
+    phone: bool,
+    app: bool,
+    computer: bool,
+}
+
+impl Allowed {
+    const ALL: Self = Self {
+        phone: true,
+        app: true,
+        computer: true,
+    };
+
+    /// What it may do, as the end of a sentence. `or` joins it for a sentence
+    /// that says what it may not do. `None` if there is nothing.
+    fn describe(self, or: bool) -> Option<String> {
+        let join = if or { "or" } else { "and" };
+        let devices = match (self.phone, self.app) {
+            (true, true) => Some(format!("phones {join} desktops")),
+            (true, false) => Some("phones".to_owned()),
+            (false, true) => Some("desktops".to_owned()),
+            (false, false) => None,
+        }
+        .map(|classes| format!("confirm new {classes} for this computer"));
+        match (devices, self.computer) {
+            (Some(devices), true) => Some(format!("{devices} {join} add other computers here")),
+            (None, true) => Some("add other computers here".to_owned()),
+            (devices, false) => devices,
+        }
+    }
 }
 
 fn parse_class(text: &str) -> Option<Class> {
@@ -57,38 +90,43 @@ fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
                     no_extra_arguments(word(3))?;
                     return Ok(Command::Allow {
                         computer,
-                        phone: false,
-                        app: false,
+                        allowed: Allowed::default(),
                     });
                 }
-                Some("--classes") => required_argument(word(3), "classes for --classes")?,
+                Some(flag @ ("--class" | "--classes")) => {
+                    let classes = required_argument(word(3), "class")?;
+                    no_extra_arguments(word(4))?;
+                    (flag, classes)
+                }
                 Some(other) => return Err(unexpected_argument(other)),
-                None => return Err(CliError::usage("specify --classes or --off")),
+                None => {
+                    return Ok(Command::Allow {
+                        computer,
+                        allowed: Allowed::ALL,
+                    })
+                }
             };
-            no_extra_arguments(word(4))?;
-            let (mut phone, mut app) = (false, false);
+            let (option, classes) = classes;
+            let mut allowed = Allowed::default();
             for class in classes.split(',') {
-                let flag = match parse_class(class) {
-                    Some(Class::Phone) => &mut phone,
-                    Some(Class::App) => &mut app,
-                    None => {
+                let flag = match class {
+                    "phone" => &mut allowed.phone,
+                    "app" => &mut allowed.app,
+                    "computer" => &mut allowed.computer,
+                    _ => {
                         return Err(CliError::usage(format!(
-                            "invalid class {class:?} in --classes; use phone or app"
+                            "invalid class {class:?} in {option}; use phone, app or computer"
                         )))
                     }
                 };
                 if *flag {
                     return Err(CliError::usage(format!(
-                        "duplicate class {class:?} in --classes"
+                        "duplicate class {class:?} in {option}"
                     )));
                 }
                 *flag = true;
             }
-            Ok(Command::Allow {
-                computer,
-                phone,
-                app,
-            })
+            Ok(Command::Allow { computer, allowed })
         }
         "add" => {
             let target = required_argument(word(1), "target-computer")?;
@@ -331,33 +369,19 @@ fn paired<'a>(inventory: &'a Value, wanted: &str, class: &str) -> Result<&'a Val
     Ok(row)
 }
 
-fn confirm_classes(device: &Value) -> (bool, bool) {
+fn confirm_classes(device: &Value) -> Allowed {
     let classes = device
         .get("remote_pairing")
         .and_then(|remote| remote.get("confirm_classes"))
         .and_then(Value::as_array);
     let Some(classes) = classes else {
-        return (false, false);
+        return Allowed::default();
     };
     let has = |wanted: &str| classes.iter().any(|class| class.as_str() == Some(wanted));
-    (has("phone"), has("app"))
-}
-
-fn describe_allowed(phone: bool, app: bool) -> Option<String> {
-    match (phone, app) {
-        (true, true) => Some("phones and desktops".to_owned()),
-        (true, false) => Some("phones".to_owned()),
-        (false, true) => Some("desktops".to_owned()),
-        (false, false) => None,
-    }
-}
-
-fn describe_removed(phone: bool, app: bool) -> String {
-    match (phone, app) {
-        (true, true) => "phones or desktops".to_owned(),
-        (true, false) => "phones".to_owned(),
-        (false, true) => "desktops".to_owned(),
-        (false, false) => "phones or desktops".to_owned(),
+    Allowed {
+        phone: has("phone"),
+        app: has("app"),
+        computer: has("computer"),
     }
 }
 
@@ -401,56 +425,43 @@ async fn execute(
                 .map_err(output_error)?;
             }
         }
-        Command::Allow {
-            computer,
-            phone,
-            app,
-        } => {
+        Command::Allow { computer, allowed } => {
             let inventory = ops
                 .call_management(DEVICES_READ_OPERATION, json!({}))
                 .await
                 .map_err(ops_error)?;
             let computer = paired(&inventory, computer, "computer")?;
-            let (before_phone, before_app) = confirm_classes(computer);
+            let before = confirm_classes(computer);
             let name = label(computer);
             let full = fingerprint(computer)?.to_owned();
             let short = full[..8].to_owned();
-            if before_phone == phone && before_app == app {
-                if let Some(classes) = describe_allowed(phone, app) {
-                    writeln!(
-                        output,
-                        "Nothing changed: {name} ({short}) may already confirm new {classes} for this computer."
-                    )
+            if before == allowed {
+                let state = match allowed.describe(false) {
+                    Some(things) => format!("may already {things}"),
+                    None => format!(
+                        "already may not {}",
+                        Allowed::ALL.describe(true).expect("not empty")
+                    ),
+                };
+                writeln!(output, "Nothing changed: {name} ({short}) {state}.")
                     .map_err(output_error)?;
-                } else {
-                    writeln!(
-                        output,
-                        "Nothing changed: {name} ({short}) already may not confirm new phones or desktops for this computer."
-                    )
-                    .map_err(output_error)?;
-                }
                 return Ok(());
             }
             ops.call_management(
                 REMOTE_PAIRING_PERMISSION_SET_OPERATION,
-                json!({"fingerprint": full, "phone": phone, "app": app}),
+                json!({"fingerprint": full, "phone": allowed.phone, "app": allowed.app,
+                    "computer": allowed.computer}),
             )
             .await
             .map_err(ops_error)?;
-            if let Some(classes) = describe_allowed(phone, app) {
-                writeln!(
-                    output,
-                    "{name} ({short}) may now confirm new {classes} for this computer."
-                )
-                .map_err(output_error)?;
-            } else {
-                let removed = describe_removed(before_phone, before_app);
-                writeln!(
-                    output,
-                    "{name} ({short}) may no longer confirm new {removed} for this computer."
-                )
-                .map_err(output_error)?;
-            }
+            let state = match allowed.describe(false) {
+                Some(things) => format!("may now {things}"),
+                None => format!(
+                    "may no longer {}",
+                    before.describe(true).expect("something was allowed")
+                ),
+            };
+            writeln!(output, "{name} ({short}) {state}.").map_err(output_error)?;
         }
         Command::Clear { device } => {
             let inventory = ops

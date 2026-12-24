@@ -142,6 +142,7 @@ const CONFIRMING: &[(&str, &str)] = &[
         "remote-pair allow studio --classes phone",
         crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
     ),
+    ("introduce studio laptop", crate::INTRODUCE_OPERATION),
     ("vault-hold clear phone", crate::VAULT_HOLD_CLEAR_OPERATION),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),
     ("hub set studio", crate::HUB_SET_OPERATION),

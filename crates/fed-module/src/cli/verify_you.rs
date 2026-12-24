@@ -27,6 +27,7 @@ const ASKING: &[&str] = &[
     crate::PAIRING_QR_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+    crate::INTRODUCE_OPERATION,
     crate::SHARING_SET_OPERATION,
     crate::VAULT_HOLD_CLEAR_OPERATION,
     crate::device_approvals::ANSWER,
@@ -42,7 +43,7 @@ const ASKING: &[&str] = &[
 fn may_ask(args: &[OsString]) -> bool {
     let word = |i: usize| args.get(i).and_then(|arg| arg.to_str()).unwrap_or("");
     match (word(0), word(1)) {
-        ("pair", _)
+        ("pair" | "introduce", _)
         | ("remote-pair", "add" | "add-all")
         | ("vault-hold", "clear")
         | ("hub", "set" | "clear")

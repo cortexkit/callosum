@@ -54,7 +54,8 @@ pub(crate) fn allow_app(rig: &Rig) {
             expected,
             crate::store::RemotePairPermission {
                 phone: expected.phone,
-                app: true
+                app: true,
+                computer: false
             }
         )
         .unwrap());
