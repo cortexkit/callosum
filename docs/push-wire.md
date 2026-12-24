@@ -5013,7 +5013,8 @@ wrapper.
   resumes above the revision stored in the bucket. Repeating an answer, as after
   a restart, publishes nothing and keeps the time it was first given.
   Use the crate's result states and field rules. `waiting` requires
-  `signer_unknown`, `guard_unavailable` or, for a lift only, `deny_unknown`; `refused` can carry a reason;
+  `signer_unknown`, `guard_unavailable`, for a lift only `deny_unknown`, or for a grant
+  only `needs_check`; `refused` can carry a reason;
   `superseded` can carry `generation_conflict` and/or the winning setting id.
   Other states omit both optional fields. `queued` does not mean published.
 - `callosum.fleet_revoke_sign {record}` takes only the canonical revoke record
@@ -5069,8 +5070,12 @@ there.
 - A key that ended has `registered_at_ms: 0` and `removed_after`, as in `devices`.
   While the first key doesn't count, the second one doesn't either.
 
-Connected Devices doesn't yet deliver a record that a second key signed. It holds
-such a record as `signer_unknown`.
+Connected Devices delivers a grant that a second key signed like any other grant.
+It doesn't judge whether a tap is enough: the guard does, and answers `waiting` with
+`needs_check` if its computer wants the person's check. A guard that doesn't know
+second keys answers `signer_unknown`. A record of any other kind, or a grant signed
+in a list, never counts with a second key. Connected Devices holds it as
+`signer_unknown`.
 
 ### Status for clients
 
@@ -5090,7 +5095,7 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 | --- | --- |
 | `queued` | The local revoke, deny or answer is durable but not yet published. |
 | `pending` | There is no local guard answer yet. |
-| `waiting` | A prerequisite is missing: `signer_unknown`, `guard_unavailable` or, for a lift, `deny_unknown` (the computer doesn't have the deny, so the lift has had no effect there). |
+| `waiting` | A prerequisite is missing: `signer_unknown`, `guard_unavailable`, for a lift `deny_unknown` (the computer doesn't have the deny, so the lift has had no effect there), or for a grant `needs_check` (it was signed by a tap, and that computer wants the person's check). |
 | `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
 | `unverifiable` | No authenticated fleet-record key is available: `reason: "not_paired"` for an unpaired computer, or `"key_unknown"` for a paired computer that has not announced a key. |
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
@@ -5254,11 +5259,12 @@ the test-vector set that publishes them.
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
 | `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |
 | `device-names-v1` | Added `callosum.device_names`, a local-only query for `reserved:cingulate` that returns the display-filtered names and classes of paired devices for 1 to 100 fingerprints. |
-| `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. |
+| `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. Grants signed with it reach their guard, which can answer `waiting` with the new reason `needs_check`. |
 | Phone-acknowledged sealing keys | The phone supplies its own sealing key in `push.sender_key_ack`; the service's key is used only for older apps without an acknowledged key (§2, §7.2). Clarified that authenticated payload text is for display, not for taking action on an item (§6). |
 | `push-targets-v2` | Added `complete` beside `targets`. An unreadable removal state still withholds the phone and now makes the list incomplete, whether the read fails before or after the hosted lookups. |
-| `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
+| `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
+| `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |

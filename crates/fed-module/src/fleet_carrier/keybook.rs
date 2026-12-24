@@ -23,9 +23,8 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FleetKeyBook {
     pub devices: BTreeMap<String, DeviceKey>,
-    /// Keys that sign without asking the person. They are only for the guards
-    /// that ask for them: a record signed with one is held here as one whose
-    /// signer is unknown.
+    /// Keys that sign without asking the person. They count only for a grant,
+    /// and only guards that ask for them learn them.
     pub tap_devices: BTreeMap<String, DeviceKey>,
     /// Keys of this computer and of the ones paired with it now.
     pub computers: FleetRecordKeys,
@@ -50,6 +49,10 @@ pub(super) struct RecordKeys<'a> {
 impl KeyBook for RecordKeys<'_> {
     fn device(&self, fingerprint: &str) -> Option<DeviceKey> {
         self.book.devices.get(fingerprint).cloned()
+    }
+
+    fn tap_device(&self, fingerprint: &str) -> Option<DeviceKey> {
+        self.book.tap_devices.get(fingerprint).cloned()
     }
 
     fn computer(&self, box_id: &str) -> Vec<[u8; 32]> {

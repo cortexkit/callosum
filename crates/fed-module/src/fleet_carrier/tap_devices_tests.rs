@@ -1,10 +1,11 @@
-//! Second keys of devices in the key book: who gets them, and that the carrier
-//! itself takes no record that one signed.
+//! Second keys of devices: who gets them in the key book, and which records the
+//! carrier takes from them.
 use super::{
-    status_vectors_tests::{configure_carrier, grant, stage_record, Client, PAIRED_PEER},
+    status_vectors_tests::{configure_carrier, grant, revoke, stage_record, Client, PAIRED_PEER},
     *,
 };
 use crate::tap_key::fixture::{public_key, signed, signing_key};
+use cortexkit_fleet_records::Computers;
 use subc_protocol::FrameType;
 
 const FIRST: u8 = 42;
@@ -250,16 +251,12 @@ async fn a_key_book_watch_follows_the_capability_and_the_keys() {
     }
 }
 
-/// The carrier can't judge yet which records a second key may sign, so it holds
-/// such a record like one of an unknown signer.
+/// The guard decides whether a tap is enough, so the carrier delivers what a second
+/// key signed if it's a grant with a good signature, and nothing else.
 #[test]
-fn a_record_signed_by_a_second_key_is_held_as_of_an_unknown_signer() {
+fn only_a_grant_with_a_good_signature_is_delivered_for_a_second_key() {
     let fixture = with_second_keys();
-    let record = grant(1, &[SELF], ISSUER);
-    let decision = |seed: u8| {
-        stage_record(&fixture, &record, &signing_key(seed));
-        let mut entries = fixture.bucket.entries.lock().unwrap();
-        let (_, entry) = entries.pop_first().unwrap();
+    let decision = |container: &[u8]| {
         let book = fixture.carrier.book().unwrap();
         let context = Context {
             fleet_id: FLEET,
@@ -269,12 +266,64 @@ fn a_record_signed_by_a_second_key_is_held_as_of_an_unknown_signer() {
             keys: &book.records(),
             first_apply: false,
         };
-        match prefilter(entry.bytes.as_ref().unwrap(), context).0 {
+        match prefilter(container, context).0 {
             Decision::Deliver(_) => "deliver",
             Decision::Hold(refusal) => refusal.code(),
-            _ => "other",
+            Decision::Drop(refusal) => refusal.code(),
+            Decision::Ignore(_) => "ignore",
         }
     };
-    assert_eq!(decision(FIRST), "deliver");
-    assert_eq!(decision(TAP + 1), "signer_unknown");
+    let staged = |record: &Record, seed: u8| {
+        stage_record(&fixture, record, &signing_key(seed));
+        let (_, entry) = fixture.bucket.entries.lock().unwrap().pop_first().unwrap();
+        entry.bytes.unwrap()
+    };
+    let another = grant(2, &[SELF], ISSUER);
+    let grant = grant(1, &[SELF], ISSUER);
+    let revoke = revoke(3, Computers::Fleet, &"1".repeat(32));
+    let by_tap = staged(&grant, TAP + 1);
+    assert_eq!(decision(&staged(&grant, FIRST)), "deliver");
+    assert_eq!(decision(&by_tap), "deliver");
+    assert_eq!(decision(&staged(&grant, TAP + 9)), "signer_unknown");
+
+    // The second key's signature on another grant.
+    let mut forged: Value = serde_json::from_slice(&by_tap).unwrap();
+    let other: Value = serde_json::from_slice(&staged(&another, TAP + 1)).unwrap();
+    forged["signature"] = other["signature"].clone();
+    let forged = serde_json::to_vec(&forged).unwrap();
+    assert_eq!(decision(&forged), "signature_invalid");
+    // Of the other kinds, a tap counts for none.
+    assert_eq!(decision(&staged(&revoke, FIRST)), "deliver");
+    assert_eq!(decision(&staged(&revoke, TAP + 1)), "signer_unknown");
+}
+
+/// Only a grant can wait for the person's check.
+#[test]
+fn only_a_grant_can_be_answered_with_needs_check() {
+    let answer = |reason: &str| ResultRecord {
+        fleet_id: FLEET.into(),
+        record_id: "record".into(),
+        record_digest: "digest".into(),
+        machine_id: SELF.into(),
+        guard: ISSUER.into(),
+        state: State::Waiting,
+        reason: Some(reason.into()),
+        superseded_by: None,
+        revision: 1,
+        at_ms: 1,
+    };
+    for (kind, reason, fits) in [
+        (Kind::Grant, "needs_check", true),
+        (Kind::Revoke, "needs_check", false),
+        (Kind::DenyLift, "needs_check", false),
+        (Kind::DenyLift, "deny_unknown", true),
+        (Kind::Grant, "deny_unknown", false),
+        (Kind::Revoke, "guard_unavailable", true),
+    ] {
+        assert_eq!(
+            super::protocol::fits_kind(&answer(reason), kind),
+            fits,
+            "{kind:?} {reason}"
+        );
+    }
 }

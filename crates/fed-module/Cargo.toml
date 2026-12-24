@@ -64,10 +64,10 @@ cortexkit-lease = { workspace = true }
 subc-os = "0.1.69"
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
-cortexkit-fleet-records = "=0.2.3"
+cortexkit-fleet-records = "=0.2.4"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["process", "signal"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { workspace = true }
@@ -134,7 +134,7 @@ winnet = { path = "../winnet" }
 [dev-dependencies]
 cortexkit-doctor-conformance = "=0.6.1"
 cortexkit-log-manifest = "=0.3.4"
-cortexkit-fleet-records = { version = "=0.2.3", features = ["test-vectors"] }
+cortexkit-fleet-records = { version = "=0.2.4", features = ["test-vectors"] }
 subc-config = "0.2"
 # The integration tests run the `ck-callosum` binary with the
 # `CK_CALLOSUM_TEST_*` seams set, so test builds must compile those seams in.

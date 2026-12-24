@@ -39,10 +39,16 @@ pub(super) fn lacks_deny(answer: &ResultRecord) -> bool {
     answer.state == State::Waiting && answer.reason.as_deref() == Some("deny_unknown")
 }
 
+/// Whether the answer says that this computer wants the person's check for a
+/// grant that was signed by a tap.
+fn needs_check(answer: &ResultRecord) -> bool {
+    answer.state == State::Waiting && answer.reason.as_deref() == Some("needs_check")
+}
+
 /// Whether a record of this kind can have this answer. The library can't check
 /// it, because a result doesn't say what kind of record it answers.
 pub(super) fn fits_kind(answer: &ResultRecord, kind: Kind) -> bool {
-    kind == Kind::DenyLift || !lacks_deny(answer)
+    (kind == Kind::DenyLift || !lacks_deny(answer)) && (kind == Kind::Grant || !needs_check(answer))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -53,14 +59,24 @@ pub(super) enum Decision {
     Drop(Refusal),
 }
 
+/// Whether the guard gets this record. A grant that a device signed by a tap goes
+/// to the guard like any other: only the guard knows whether a tap is enough for
+/// this permission on this computer.
 pub(super) fn prefilter(container: &[u8], context: Context<'_>) -> (Decision, Option<Vec<u8>>) {
-    let decision = match records::verify(
-        container,
-        &Context {
-            first_apply: false,
-            ..context
+    let context = Context {
+        first_apply: false,
+        ..context
+    };
+    let checked = match records::verify(container, &context) {
+        // For any other kind this says "signer form refused", whoever signed it.
+        // The signer can still become known, so the record is held.
+        Err(Refusal::SignerUnknown) => match records::verify_tapped(container, &context) {
+            Err(Refusal::SignerFormRefused) => Err(Refusal::SignerUnknown),
+            tapped => tapped,
         },
-    ) {
+        checked => checked,
+    };
+    let decision = match checked {
         Ok(verified) => return (Decision::Deliver(verified.record), verified.payload),
         Err(reason @ (Refusal::FleetMismatch | Refusal::NotAddressed)) => Decision::Ignore(reason),
         Err(reason @ (Refusal::SignerUnknown | Refusal::IssuedInFuture)) => Decision::Hold(reason),
