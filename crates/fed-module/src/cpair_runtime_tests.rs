@@ -2538,7 +2538,7 @@ async fn an_early_account_computer_is_not_a_failed_trial() {
 /// again and is then unpaired, must be offered for pairing like any other
 /// device of the account.
 #[tokio::test]
-async fn audit_a_rejoined_computer_can_be_paired_again_after_an_unpair() {
+async fn a_rejoined_computer_can_be_paired_again_after_an_unpair() {
     let (a, b) = pair().await;
     pair_computers(&a, &b).await;
     b.rejoin_after_removal();
@@ -2556,26 +2556,74 @@ async fn audit_a_rejoined_computer_can_be_paired_again_after_an_unpair() {
     );
 }
 
-/// The same for a phone, through the QR ceremony's own account check.
+/// The same for a phone, with a real scan of the QR code. A removal that comes
+/// after the unpair still counts.
 #[tokio::test]
-async fn audit_a_rejoined_phone_is_an_account_device_after_an_unpair() {
+async fn a_rejoined_phone_pairs_again_after_an_unpair_but_not_after_a_new_removal() {
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
     let (computer, phone) = computer_with_phone().await;
     assert!(pair_by_qr(&computer, "phone").await);
     computer
         .observe_rejoin_of(phone, "Rejoined phone", "ios")
         .await;
     assert!(pair_by_qr(&computer, "phone").await);
-    crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
+    let unpair = || crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
+    unpair();
     assert!(!computer.store.rdv_is_tombstoned(phone).unwrap());
+    assert!(pair_by_qr(&computer, "phone").await);
+    unpair();
+    assert!(
+        computer
+            .runtime
+            .apply_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: phone.to_hex(),
+                enrollment_id: "enrollment-new".into(),
+                generation: DecimalString::from(2),
+                supersession_generation: Some(DecimalString::from(6)),
+                issued_at_ms: DecimalString::from(2),
+            })
+            .await
+    );
+    assert!(computer.store.rdv_is_tombstoned(phone).unwrap());
+    let secret = [8; 32];
+    crate::store::qr_cli_open_managed(
+        &computer.store_path,
+        &fed_core::pairing::derive_psk(computer.key(), &secret),
+        "phone",
+        None,
+        None,
+        now_ms(),
+    )
+    .unwrap();
+    crate::runtime::qr_pairing_tests::Phone::scan_is_refused(
+        computer.key(),
+        &secret,
+        computer.addr,
+    )
+    .await;
 }
 
-/// A computer whose device key is new but whose machine id is the same
-/// (its old row is still here) pairs, or the person is told what to do.
+/// A device that was never removed leaves no note of an earlier rejoin behind.
 #[tokio::test]
-async fn audit_a_computer_with_a_new_key_and_its_old_machine_id_pairs() {
+async fn an_unpair_leaves_no_rejoin_note_for_a_device_that_was_never_removed() {
+    let (a, b) = pair().await;
+    a.observe_account(&[(b.key(), "Computer B", "linux")]).await;
+    pair_computers(&a, &b).await;
+    assert!(a.store.rdv_supersession_for(b.key()).unwrap().is_some());
+    crate::cli::unpair::unpair(&a.store_path, &b.key().fingerprint()).unwrap();
+    assert!(a.store.rdv_supersession_for(b.key()).unwrap().is_none());
+}
+
+/// A computer has a new device key and its old machine id, and the row of its
+/// old key is still here. The pairing fails here with a reason of its own that
+/// names the old device, and the old row stays. After the person unpairs what
+/// the texts name, on both computers, it works.
+#[tokio::test]
+async fn a_computer_with_a_new_key_names_its_old_device_and_pairs_once_that_is_gone() {
     let (a, b) = pair().await;
     pair_computers(&a, &b).await;
-    // `a` reinstalled: another key, the same machine id, listed by the account.
+    // `a` was set up again: another key, the same machine id, listed by the
+    // account.
     let again = loop {
         let key = DeviceKeypair::generate().unwrap();
         if key.public().as_bytes() < b.key().as_bytes() {

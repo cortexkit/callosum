@@ -660,11 +660,17 @@ fn retire_roster_entry(
                     .map_err(|error| {
                         StoreError::Backend(format!("delete retired roster row: {error}"))
                     })?;
-                // A supersession watermark for a key with no roster row is an
-                // orphan that no later pairing or roster operation will clean up.
+                // The row says up to which removal a newer enrollment replaced
+                // the device's older one. If the account ever removed this
+                // device, that is one half of the answer to "is it removed?";
+                // the tombstone, which always stays, is the other half. Without
+                // the row, a device that joined the account again would count
+                // as removed from now on. For any other device it means nothing
+                // after the pairing.
                 transaction
                     .execute(
-                        "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+                        "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1
+                         AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = ?1)",
                         rusqlite::params![peer_pubkey_hex],
                     )
                     .map_err(|error| {
