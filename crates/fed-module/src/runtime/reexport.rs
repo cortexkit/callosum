@@ -748,7 +748,10 @@ impl ReexportHandler {
                     let settled = run_blocking("origin size refusal publication", move || {
                         let settled = match store.send_log_settle_state(&refused_effect, "not_sent")
                         {
-                            Ok(SettlementTransition::Applied) => true,
+                            Ok(
+                                SettlementTransition::Applied
+                                | SettlementTransition::AppliedWithoutBody,
+                            ) => true,
                             Ok(SettlementTransition::AlreadyTerminal(row)) => {
                                 row.state == "not_sent"
                             }
@@ -1165,9 +1168,10 @@ impl ReexportHandler {
                             admission.release_origin_reservation(&durable_effect)
                         }
                     },
-                    Ok(SettlementTransition::AlreadyTerminal(_)) => {
-                        admission.release_origin_reservation(&durable_effect)
-                    }
+                    Ok(
+                        SettlementTransition::AppliedWithoutBody
+                        | SettlementTransition::AlreadyTerminal(_),
+                    ) => admission.release_origin_reservation(&durable_effect),
                     Ok(SettlementTransition::Conflict) => {
                         mutation
                             .guard

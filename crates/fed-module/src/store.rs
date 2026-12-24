@@ -1586,6 +1586,10 @@ pub enum LedgerRetentionResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettlementTransition {
     Applied,
+    /// The outcome is recorded, but its body was not kept, because the computer
+    /// that gave it is no longer paired. Nothing counts against the capacity
+    /// for bodies.
+    AppliedWithoutBody,
     AlreadyTerminal(Box<SendLogRow>),
     Conflict,
 }
@@ -2480,6 +2484,7 @@ source_files!(
         "store/store_consent_key_tests.rs",
         "store/gone_device_tests.rs",
         "store/join_notice_tests.rs",
+        "store/forget_answers_tests.rs",
         "store/device_access.rs",
         "store/store_import_gate_tests.rs",
         "store/store_ledger_read_tests.rs",

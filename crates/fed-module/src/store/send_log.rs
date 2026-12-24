@@ -134,7 +134,11 @@ fn client_store_error(error: StoreError) -> client::StoreError {
 fn client_settlement_transition(transition: SettlementTransition) -> client::SettlementTransition {
     match transition {
         SettlementTransition::Applied => client::SettlementTransition::Applied,
-        SettlementTransition::AlreadyTerminal(_) => client::SettlementTransition::AlreadyTerminal,
+        // The client's only difference between the two is whether the body's
+        // bytes are counted as kept, and here none are.
+        SettlementTransition::AppliedWithoutBody | SettlementTransition::AlreadyTerminal(_) => {
+            client::SettlementTransition::AlreadyTerminal
+        }
         SettlementTransition::Conflict => client::SettlementTransition::Conflict,
     }
 }
@@ -237,8 +241,12 @@ impl FedStore {
     /// Duplicate settlements compare `outcome_kind` + BLAKE3 `body_digest` (not
     /// the full body), so a later body-compaction pass cannot turn an identical
     /// retry into a false conflict. A row whose stored digest is NULL first gets
-    /// its digest computed and saved by a separate guarded UPDATE; the
-    /// settlement itself is one atomic UPDATE.
+    /// its digest computed and saved.
+    ///
+    /// The answer of a computer that was removed while the call ran is recorded
+    /// without its body (see [`forget_answers_conn`]). The check and the write
+    /// share one write transaction, because a removal can commit from another
+    /// process at any time.
     pub fn send_log_settle(
         &self,
         effect: &EffectRef,
@@ -257,58 +265,63 @@ impl FedStore {
     ) -> Result<SettlementTransition, StoreError> {
         let settled_ms = now_unix_ms();
         let incoming_digest = send_log_body_digest(outcome_body);
-        self.store.with_conn(|conn| {
-            let changed = conn.execute(
-                "UPDATE send_log
-                 SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
-                      settled_ms = ?5, body_digest = ?6, body_compacted = 0, outcome_binary = ?7
-                 WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
-                rusqlite::params![
-                    effect.incarnation,
-                    sql_seq(effect.seq, "effect seq")?,
-                    outcome_kind,
-                    outcome_body,
-                    sql_seq(settled_ms, "send-log settled_ms")?,
-                    incoming_digest.as_slice(),
-                    binary,
-                ],
-            )?;
-            if changed == 1 {
-                #[cfg(test)]
-                self.durable_transaction_commits
-                    .fetch_add(1, Ordering::SeqCst);
-                return Ok(SettlementTransition::Applied);
+        core::with_maybe_write_transaction(self, |conn| {
+            let seq = sql_seq(effect.seq, "effect seq")?;
+            let unsettled_peer: Option<String> = conn
+                .query_row(
+                    "SELECT peer_fp FROM send_log
+                     WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
+                    rusqlite::params![effect.incarnation, seq],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(peer_fp) = unsettled_peer {
+                let keep_body = !origin_peer_removed_conn(conn, &peer_fp)?;
+                conn.execute(
+                    "UPDATE send_log
+                     SET state = 'recorded', outcome_kind = ?3, outcome_body = ?4,
+                         settled_ms = ?5, body_digest = ?6, body_compacted = ?8, outcome_binary = ?7
+                     WHERE incarnation = ?1 AND seq = ?2 AND state IN ('intent', 'sent')",
+                    rusqlite::params![
+                        effect.incarnation,
+                        seq,
+                        outcome_kind,
+                        keep_body.then_some(outcome_body),
+                        sql_seq(settled_ms, "send-log settled_ms")?,
+                        incoming_digest.as_slice(),
+                        binary,
+                        !keep_body,
+                    ],
+                )?;
+                let transition = if keep_body {
+                    SettlementTransition::Applied
+                } else {
+                    SettlementTransition::AppliedWithoutBody
+                };
+                return Ok((transition, true));
             }
             let Some(mut row) = send_log_get_conn(conn, effect)? else {
-                return Ok(SettlementTransition::Conflict);
+                return Ok((SettlementTransition::Conflict, false));
             };
-            if row.state != "recorded" {
-                return Ok(SettlementTransition::Conflict);
-            }
-            if row.outcome_kind.as_deref() != Some(outcome_kind) {
-                return Ok(SettlementTransition::Conflict);
+            if row.state != "recorded" || row.outcome_kind.as_deref() != Some(outcome_kind) {
+                return Ok((SettlementTransition::Conflict, false));
             }
 
-            #[cfg(test)]
             let changes_before = conn.total_changes();
-            let stored_digest = match resolve_stored_body_digest(conn, effect, &row)? {
-                Some(digest) => digest,
-                None => return Ok(SettlementTransition::Conflict),
+            let Some(stored_digest) = resolve_stored_body_digest(conn, effect, &row)? else {
+                return Ok((SettlementTransition::Conflict, false));
             };
-            #[cfg(test)]
-            if conn.total_changes() > changes_before {
-                self.durable_transaction_commits
-                    .fetch_add(1, Ordering::SeqCst);
-            }
+            let digest_saved = conn.total_changes() > changes_before;
             row.body_digest = Some(stored_digest.to_vec());
 
             // Digest equality is the settlement identity after record time.
             // Comparing full bodies here would false-conflict compacted rows.
-            if stored_digest == incoming_digest {
-                Ok(SettlementTransition::AlreadyTerminal(Box::new(row)))
+            let transition = if stored_digest == incoming_digest {
+                SettlementTransition::AlreadyTerminal(Box::new(row))
             } else {
-                Ok(SettlementTransition::Conflict)
-            }
+                SettlementTransition::Conflict
+            };
+            Ok((transition, digest_saved))
         })
     }
 
@@ -637,10 +650,7 @@ impl FedStore {
                 "SELECT outcome_body FROM send_log
                  WHERE incarnation = ?1 AND seq = ?2 AND outcome_body IS NOT NULL",
             )?;
-            let mut compact = transaction.prepare(
-                "UPDATE send_log SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
-                 WHERE incarnation = ?1 AND seq = ?2",
-            )?;
+            let mut compact = transaction.prepare(SEND_LOG_COMPACT_BODY_SQL)?;
             for (incarnation, seq, body_len, stored_digest) in &candidates {
                 let digest = match stored_digest {
                     Some(digest) if digest.len() == 32 => digest.clone(),
@@ -682,6 +692,58 @@ impl FedStore {
                 released_body_bytes,
             })
         })
+    }
+
+    /// Drop the answers still stored for computers that are no longer paired.
+    /// Removing a computer drops them in the same commit
+    /// ([`forget_answers_conn`]), so this finds only computers that an older
+    /// version removed. Each batch is a transaction of its own and rechecks the
+    /// removal; a pass with nothing to drop writes nothing.
+    ///
+    /// Leftover answers don't get in the way of serving, so a failure is logged
+    /// and the next start tries again.
+    pub(super) fn forget_answers_of_removed_peers(&self) {
+        let peers = self.store.with_conn(|conn| {
+            conn.prepare(
+                "SELECT DISTINCT peer_fp FROM send_log INDEXED BY send_log_recorded_body
+                  WHERE state = 'recorded' AND outcome_body IS NOT NULL",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        });
+        let peers = match peers {
+            Ok(peers) => peers,
+            Err(error) => {
+                tracing::warn!(target: "store", %error,
+                    "could not look for answers of computers that are no longer paired");
+                return;
+            }
+        };
+        for peer_fp in peers {
+            let mut rows = 0;
+            loop {
+                let dropped = core::with_maybe_write_transaction(self, |conn| {
+                    if !origin_peer_removed_conn(conn, &peer_fp)? {
+                        return Ok((0, false));
+                    }
+                    let dropped = forget_answer_batch_conn(conn, &peer_fp)?;
+                    Ok((dropped, dropped != 0))
+                });
+                match dropped {
+                    Ok(0) => break,
+                    Ok(dropped) => rows += dropped,
+                    Err(error) => {
+                        tracing::warn!(target: "store", peer_id = %peer_fp, %error,
+                            "could not drop the answers of a computer that is no longer paired");
+                        break;
+                    }
+                }
+            }
+            if rows != 0 {
+                tracing::info!(target: "store", peer_id = %peer_fp, row_count = rows,
+                    "dropped the answers of a computer that is no longer paired");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -857,6 +919,104 @@ impl FedStore {
             })
             .map_err(|_| StoreError::Backend("epoch cache poisoned; reload the store".into()))
     }
+}
+
+/// Drop one body and keep its digest, which stays the row's settlement identity.
+const SEND_LOG_COMPACT_BODY_SQL: &str =
+    "UPDATE send_log SET outcome_body = NULL, body_compacted = 1, body_digest = ?3
+     WHERE incarnation = ?1 AND seq = ?2";
+
+/// Most bodies one step of [`forget_answer_batch_conn`] drops.
+const FORGET_ANSWERS_BATCH_ROWS: usize = 256;
+
+/// Drop every answer that a removed computer gave, inside the transaction that
+/// removes it (unpair, retire, or a durable tombstone).
+///
+/// The hourly compaction runs only inside a paired computer's runtime, so the
+/// bodies, which can hold file contents, would stay forever. The rows stay:
+/// they are the record of what was sent. Neither the age of an answer nor an
+/// earlier call without one holds a body back, as they do for the compaction,
+/// because no recovery with this computer follows.
+///
+/// A row without an outcome is left as it is. If its answer still arrives, the
+/// settlement records it without the body
+/// ([`FedStore::send_log_settle_with_binary`]).
+///
+/// The capacity count in a runtime that is still ending then includes bytes
+/// that are gone. That can only refuse a call too early, and the runtime
+/// corrects it (`PeerAdmission::recount_origin_bodies`).
+pub(super) fn forget_answers_conn(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+) -> rusqlite::Result<()> {
+    while forget_answer_batch_conn(conn, peer_fp)? != 0 {}
+    Ok(())
+}
+
+/// Drop up to [`FORGET_ANSWERS_BATCH_ROWS`] bodies and return how many. Zero
+/// means that none are left.
+fn forget_answer_batch_conn(conn: &rusqlite::Connection, peer_fp: &str) -> rusqlite::Result<usize> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT incarnation, seq, body_digest
+               FROM send_log INDEXED BY send_log_recorded_body
+              WHERE peer_fp = ?1 AND state = 'recorded' AND outcome_body IS NOT NULL
+              LIMIT ?2",
+        )?
+        .query_map(
+            rusqlite::params![peer_fp, FORGET_ANSWERS_BATCH_ROWS as i64],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut read_body = conn.prepare_cached(
+        "SELECT CAST(outcome_body AS BLOB) FROM send_log WHERE incarnation = ?1 AND seq = ?2",
+    )?;
+    let mut compact = conn.prepare_cached(SEND_LOG_COMPACT_BODY_SQL)?;
+    for (incarnation, seq, stored_digest) in &rows {
+        // A damaged digest must not keep a computer from being removed, so it
+        // is computed again, like the missing one of a migrated row.
+        let digest = match stored_digest {
+            Some(digest) if digest.len() == 32 => digest.clone(),
+            _ => {
+                let body: Vec<u8> =
+                    read_body.query_row(rusqlite::params![incarnation, seq], |row| row.get(0))?;
+                send_log_body_digest(&body).to_vec()
+            }
+        };
+        compact.execute(rusqlite::params![incarnation, seq, digest])?;
+    }
+    Ok(rows.len())
+}
+
+/// Whether the computer that `peer_fp` names is no longer paired. The log keeps
+/// only the fingerprint, so the paired keys are searched for it. What counts as
+/// removed is the same as for the calls we serve
+/// (`super::ledger::serving_peer_removed_conn`).
+///
+/// A name that isn't a key's fingerprint says nothing about any computer, so it
+/// never counts as removed.
+fn origin_peer_removed_conn(conn: &rusqlite::Connection, peer_fp: &str) -> rusqlite::Result<bool> {
+    let mut keys = conn.prepare_cached(
+        "SELECT peer_pubkey_hex FROM roster UNION SELECT public_key_hex FROM paired_devices",
+    )?;
+    let mut rows = keys.query([])?;
+    while let Some(row) = rows.next()? {
+        let key = PublicKey::from_hex(&row.get::<_, String>(0)?);
+        if let Some(key) = key.ok().filter(|key| key.fingerprint() == peer_fp) {
+            return super::ledger::serving_peer_removed_conn(conn, key);
+        }
+    }
+    let is_fingerprint = peer_fp.len() == 32
+        && peer_fp
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    Ok(is_fingerprint)
 }
 
 /// Find the settled prefix in one snapshot so a concurrent intent cannot appear

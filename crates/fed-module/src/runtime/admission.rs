@@ -2812,6 +2812,57 @@ impl PeerAdmission {
         near_hard_cap
     }
 
+    /// Read the retained bytes again when the count is what holds calls back.
+    ///
+    /// Removing a computer drops its bodies in the store, often from another
+    /// process, and nobody tells this count. If the same computer is paired
+    /// again while this runtime lives, the count would stay too high. The count
+    /// is only ever too high, so there is no need to look before it matters.
+    ///
+    /// A settlement commits its body first and counts it afterwards. The new
+    /// total is used only if none can have been between the two: no call was
+    /// open before and after the read, none began in between, and every
+    /// reservation from before the restart still belongs to an unsettled row.
+    pub(super) fn recount_origin_bodies(&self, store: &FedStore, peer_fp: &str) {
+        let quiet = |state: &PeerAdmissionState| {
+            state
+                .guards
+                .values()
+                .all(|guard| guard.state == MutationGuardState::Disarmed)
+        };
+        let (next_guard_id, restarted) = {
+            let state = self.lock_state();
+            let usage = Self::origin_send_log_usage_locked(&state);
+            let holds_back = state.origin_send_log.drained
+                || Self::origin_send_log_near_hard_cap_locked(&state, usage);
+            if !state.origin_send_log.ready || !holds_back || !quiet(&state) {
+                return;
+            }
+            (
+                state.next_guard_id,
+                state.origin_send_log.restarted_reservations.by_effect.len(),
+            )
+        };
+        let snapshot = match store.send_log_capacity_snapshot(peer_fp) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                    "send-log capacity recount failed");
+                return;
+            }
+        };
+        let unsettled: HashSet<_> = snapshot.unsettled_effects.into_iter().collect();
+        let mut state = self.lock_state();
+        let reserved = &state.origin_send_log.restarted_reservations.by_effect;
+        if state.next_guard_id == next_guard_id
+            && quiet(&state)
+            && reserved.len() == restarted
+            && reserved.keys().all(|effect| unsettled.contains(effect))
+        {
+            state.origin_send_log.recorded_body_bytes = snapshot.recorded_body_bytes;
+        }
+    }
+
     /// Convert a live or reconstructed reservation into the body that a newly
     /// recorded terminal durably retained.
     pub(crate) fn record_origin_terminal(&self, effect: &EffectRef, body_bytes: u64) {

@@ -104,7 +104,9 @@ pub(super) async fn run_origin_compaction_task(
     loop {
         let reader = Arc::clone(&store);
         let peer = peer_fp.clone();
+        let recounted = Arc::clone(&admission);
         let deadline = run_blocking("compaction deadline", move || {
+            recounted.recount_origin_bodies(&reader, &peer);
             reader.send_log_next_compaction_ms(&peer)
         })
         .await;

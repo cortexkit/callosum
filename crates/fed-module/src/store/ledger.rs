@@ -2632,7 +2632,7 @@ pub(super) fn retire_serving_ledger_conn(
 /// tombstone that applies to the key's current enrollment makes the store's
 /// tombstone predicate hold. A device with only a paired-device row is still
 /// paired.
-fn serving_peer_removed_conn(
+pub(super) fn serving_peer_removed_conn(
     conn: &rusqlite::Connection,
     peer: PublicKey,
 ) -> rusqlite::Result<bool> {

@@ -192,6 +192,147 @@ fn reservation_totals_follow_every_guard_transition() {
     assert_usage(&admission, 13, "every guard settled");
 }
 
+fn unpair(harness: &Harness) {
+    assert_eq!(
+        crate::store::rdv_cli_unpair_device(&harness.root.join("store.db"), harness.peer_public)
+            .unwrap(),
+        crate::store::RosterRetirementOutcome::Retired
+    );
+}
+
+#[tokio::test]
+async fn an_answer_after_the_unpair_reaches_the_caller_and_holds_no_capacity() {
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let _pump = harness.spawn_origin_pump();
+    let handler = harness.handler(true, 300_000);
+    let waiting = tokio::spawn(async move {
+        handler
+            .handle_request(CancellationToken::new(), call_body("mutate"))
+            .await
+    });
+    let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+    let (effect, _, _) = take_call(frame);
+    unpair(&harness);
+    harness
+        .send_terminal(&effect, "response", b"late".to_vec())
+        .await;
+    assert_eq!(
+        waiting.await.unwrap(),
+        subc_client_rs::HandlerOutcome::Response(b"late".to_vec())
+    );
+    let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.outcome_body), ("recorded", None));
+    assert_usage(&harness.admission, 0, "an answer that was not kept");
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn a_recovery_after_the_unpair_holds_no_capacity() {
+    let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let effect = probe_effect("before-the-restart", 1);
+    harness
+        .store
+        .send_log_intent(&harness.peer_fp, "peer", "epoch", &effect, "mod", "op")
+        .unwrap();
+    harness
+        .admission
+        .configure_origin_send_log_capacity_for_test(100, 60, 10);
+    harness
+        .admission
+        .reconstruct_origin_send_log_capacity(&harness.store, &harness.peer_fp);
+    assert_usage(&harness.admission, 10, "the call before the restart");
+    unpair(&harness);
+    assert!(cortexkit_fed_client::test_probes::settle_recorded(
+        &harness.store,
+        &harness.admission,
+        &effect,
+        CallFrameKind::Response,
+        b"late",
+    ));
+    let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.outcome_body), ("recorded", None));
+    assert_usage(
+        &harness.admission,
+        0,
+        "a recovered answer that was not kept",
+    );
+    harness.cleanup();
+}
+
+/// The unpair drops the bodies in the store and can't tell the running count.
+/// If the computer is paired again at once, the same runtime goes on, and the
+/// bytes that are gone must not refuse its calls until the next start.
+#[tokio::test]
+async fn bodies_dropped_by_an_unpair_give_their_capacity_back() {
+    let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    harness
+        .admission
+        .configure_origin_send_log_capacity_for_test(100, 60, 10);
+    let effect = probe_effect("answered", 1);
+    harness
+        .store
+        .send_log_intent(&harness.peer_fp, "peer", "epoch", &effect, "mod", "op")
+        .unwrap();
+    let mut open = mint_probe_guard(&harness.admission);
+    harness
+        .store
+        .send_log_settle(&effect, "response", &[1; 95])
+        .unwrap();
+    unpair(&harness);
+    harness
+        .store
+        .pair_device_for_test(harness.peer_public)
+        .unwrap();
+
+    // The settlement counts its body after the removal has already dropped it.
+    // Until the call is over, a recount could miss a body, so there is none.
+    harness.admission.record_origin_terminal(&effect, 95);
+    let counted = usage_and_recount(&harness.admission).0;
+    harness
+        .admission
+        .recount_origin_bodies(&harness.store, &harness.peer_fp);
+    assert_usage(&harness.admission, counted, "a recount during a call");
+    assert!(matches!(
+        PeerAdmission::mint_guard_locked(
+            &mut harness.admission.state.lock().unwrap(),
+            1,
+            None,
+            Some("epoch".into())
+        ),
+        Err(MutationAdmissionError::Busy)
+    ));
+    open.commit_failed();
+    drop(open);
+
+    let shutdown = CancellationToken::new();
+    let worker = tokio::spawn(run_origin_compaction_task(
+        Arc::clone(&harness.store),
+        harness.peer_fp.clone(),
+        Arc::clone(&harness.admission),
+        shutdown.clone(),
+        Duration::from_millis(5),
+    ));
+    timeout(Duration::from_secs(30), async {
+        while harness
+            .admission
+            .state
+            .lock()
+            .unwrap()
+            .origin_send_log
+            .drained
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the dropped bodies give their capacity back");
+    shutdown.cancel();
+    worker.await.unwrap();
+    assert_usage(&harness.admission, 0, "the recount");
+    drop(mint_probe_guard(&harness.admission));
+    harness.cleanup();
+}
+
 #[tokio::test]
 async fn catalog_translation_runs_off_the_calling_thread() {
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

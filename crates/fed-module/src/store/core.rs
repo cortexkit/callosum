@@ -238,6 +238,8 @@ impl FedStore {
     /// the store open yet, and no device is waiting for an answer.
     pub fn open_for_serving(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let mut store = Self::open(descriptor)?;
+        // Dropped answers leave unused space, so this comes before giving it back.
+        store.forget_answers_of_removed_peers();
         store.compact();
         let effect_incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
