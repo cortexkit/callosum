@@ -17,7 +17,8 @@ use crate::{
 
 use super::{
     invalid, validate_key, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-    PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, WriterReservation,
+    PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, TerminalReason,
+    WriterReservation,
 };
 
 #[derive(Deserialize)]
@@ -77,6 +78,17 @@ impl EnrollmentClient {
             .recover_unlocked(&writer)
             .await?
             .map(|recovered| recovered.key_id))
+    }
+
+    /// End an interrupted install that can never be completed, together with the request it
+    /// belongs to. Returns whether there was one. The caller holds the writer lock.
+    pub(super) async fn give_up_lost_install(&self) -> Result<bool, EnrollmentError> {
+        let store = self.store.clone();
+        let Some(push) = self.push.clone() else {
+            return Ok(false);
+        };
+        self.storage(move || give_up_lost_install(store.as_ref(), push.as_ref()))
+            .await
     }
 
     pub(super) async fn recover_unlocked(
@@ -214,6 +226,54 @@ fn install(
     recover(store.as_ref(), credentials.as_ref(), push.as_deref()).map(drop)
 }
 
+/// Only the answer that the key is gone counts. If the key store can't be reached, its error is
+/// returned and nothing is deleted.
+fn give_up_lost_install(
+    store: &dyn EnrollmentStore,
+    push: &dyn PushSealProvider,
+) -> Result<bool, EnrollmentError> {
+    let Some(raw) = store.read_transition().map_err(EnrollmentError::Store)? else {
+        return Ok(false);
+    };
+    let transition: Value = serde_json::from_slice(&raw).unwrap_or_default();
+    let Some(public) = transition["push_seal_pubkey_hex"]
+        .as_str()
+        .filter(|public| PublicKey::from_hex(public).is_ok())
+    else {
+        return Ok(false);
+    };
+    if push
+        .find_staged(public)
+        .map_err(EnrollmentError::Store)?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let pending = store
+        .read_pending()
+        .map_err(EnrollmentError::Store)?
+        .and_then(|raw| PendingEnrollment::decode(&raw, true).ok())
+        .filter(|pending| {
+            transition["pending_enrollment_id"].as_str()
+                == Some(pending.enrollment.enrollment_id.as_str())
+        });
+    // The journal goes last, so that a crash before that leaves something to give up again.
+    if let Some(pending) = pending {
+        if pending.enrollment.is_computer_pair() {
+            let result = PairJoinResult::for_pending(&pending, Some(TerminalReason::Unconfirmed));
+            store
+                .write_pair_join_result(&result)
+                .map_err(EnrollmentError::Store)?;
+        }
+        store.delete_pending().map_err(EnrollmentError::Store)?;
+    }
+    store
+        .clear_enrollment_submission(public)
+        .map_err(EnrollmentError::Store)?;
+    store.delete_transition().map_err(EnrollmentError::Store)?;
+    Ok(true)
+}
+
 fn recover(
     store: &dyn EnrollmentStore,
     credentials: &dyn CredentialStore,
@@ -239,7 +299,7 @@ fn recover(
         let staged = push
             .find_staged(public)
             .map_err(EnrollmentError::Store)?
-            .ok_or_else(|| invalid("staged enrollment key missing"))?;
+            .ok_or(EnrollmentError::SealingKeyLost)?;
         if staged.to_hex() != public {
             return Err(invalid(
                 "staged enrollment key does not match confirmed key",

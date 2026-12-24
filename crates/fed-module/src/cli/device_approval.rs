@@ -548,6 +548,8 @@ pub(crate) async fn daemon_withdraw(
         Ok(pending) => pending.is_some_and(|pending| pending.enrollment.is_computer_pair()),
         // Nobody can tell what it is. `withdraw` ends it all the same.
         Err(EnrollmentError::Invalid(_)) if saved_request_is_unreadable(context).await? => false,
+        // It can never be completed, and `withdraw` ends it.
+        Err(EnrollmentError::SealingKeyLost) => false,
         Err(error) => return Err(super::enrollment::cli_error(error)),
     };
     let withdrawn = if is_pair {
@@ -561,6 +563,15 @@ pub(crate) async fn daemon_withdraw(
             reason: TerminalReason::Unconfirmed,
             message,
         }) => return Ok(json!({"state":"given_up", "note":message})),
+        Err(EnrollmentError::AlreadyActive) => {
+            return Err(cli_error(if is_pair {
+                crate::pair_join::CANNOT_STOP
+            } else {
+                "This computer is in your account already, so this request can't be withdrawn. To \
+                 finish it, run ck callosum enroll --resume. To take the computer off the account \
+                 instead, remove it on another device of yours."
+            }))
+        }
         Err(error) => return Err(super::enrollment::cli_error(error)),
     }
     crate::blocking::run_blocking("enrollment withdrawal confirmation", || {

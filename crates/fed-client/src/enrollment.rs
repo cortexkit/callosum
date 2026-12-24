@@ -265,8 +265,9 @@ pub enum TerminalReason {
     /// The service could not find a request matching the saved ID and token.
     NotFound,
     /// The person withdrew the request, but the saved request or how it stands at the service
-    /// couldn't be read. This device has given it up. The service may still hold it, or may have
-    /// approved it, so the person has to look at the list of devices on another device.
+    /// couldn't be read, or the sign-in it led to can't be completed. This device has given it up.
+    /// The service may still hold it, or may have approved it, so the person has to look at the
+    /// list of devices on another device.
     Unconfirmed,
 }
 
@@ -314,6 +315,15 @@ pub enum EnrollmentError {
         /// Human-readable details for display and logs, not for parsing.
         message: String,
     },
+    /// The request can't be withdrawn: a person has approved it, and this device
+    /// is in the account now. It stays saved. [`EnrollmentClient::poll`] finishes
+    /// it, unless what the service hands out can't be used here; then the way out
+    /// is to remove this device on another one.
+    AlreadyActive,
+    /// The sealing key of an interrupted sign-in is gone, so the sign-in can never
+    /// be completed. A key store that doesn't answer is a [`Self::Store`] error
+    /// instead. [`EnrollmentClient::withdraw`] gives the sign-in up.
+    SealingKeyLost,
     /// An input or service reply did not have the expected structure.
     Invalid(String),
     /// The active credential does not name the requested account and device.
@@ -347,6 +357,12 @@ impl std::fmt::Display for EnrollmentError {
                 write!(f, "enroll {stage} failed (HTTP {status}): {code}")
             }
             Self::Terminal { message, .. } => f.write_str(message),
+            Self::AlreadyActive => f.write_str(
+                "this device is in the account already, so its request can't be withdrawn",
+            ),
+            Self::SealingKeyLost => f.write_str(
+                "the sign-in can't be completed, because a key that belongs to it is gone",
+            ),
             Self::Invalid(reason) => f.write_str(reason),
             Self::ActiveCredentialMismatch => f.write_str(
                 "active enrollment credential does not match the requested account and device",
@@ -680,7 +696,10 @@ impl EnrollmentClient {
     /// Withdraw the currently saved enrollment with a possession proof.
     ///
     /// If nothing readable says how the enrollment stands, and another try can't change that,
-    /// this device gives it up alone and the result is [`TerminalReason::Unconfirmed`].
+    /// this device gives it up alone and the result is [`TerminalReason::Unconfirmed`]. The same
+    /// goes for a sign-in that can never be completed ([`EnrollmentError::SealingKeyLost`]).
+    ///
+    /// After the approval the service refuses, with [`EnrollmentError::AlreadyActive`].
     pub async fn withdraw(&self) -> Result<(), EnrollmentError> {
         self.withdraw_inner(false).await
     }
@@ -692,6 +711,16 @@ impl EnrollmentClient {
 
     async fn withdraw_inner(&self, record_pair: bool) -> Result<(), EnrollmentError> {
         let _writer = self.writer.lock().await;
+        if self.give_up_lost_install().await? {
+            return Err(EnrollmentError::Terminal {
+                reason: TerminalReason::Unconfirmed,
+                message: "The sign-in of this device can't be completed, because a key that \
+                          belongs to it is gone, so this device has given it up. It may be in the \
+                          account already. Look at the list of devices on another device, remove \
+                          this one there, and then sign in here again."
+                    .into(),
+            });
+        }
         let mut pending = match self.pending().await {
             // Its ID and its token can't be read, so the service can't be asked.
             Err(EnrollmentError::Invalid(_)) => return self.give_up_unreadable().await,
@@ -776,7 +805,15 @@ impl EnrollmentClient {
         self.save_pending(pending).await?;
         let result: EnrollmentResult = self
             .possession(&http, pending, "withdraw", "cancel")
-            .await?;
+            .await
+            .map_err(|error| match error {
+                EnrollmentError::Refusal {
+                    status: 409,
+                    ref code,
+                    ..
+                } if code == "enrollment_already_active" => EnrollmentError::AlreadyActive,
+                other => other,
+            })?;
         result.enrollment.validate().map_err(invalid)?;
         if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
             || result.enrollment.fingerprint != pending.enrollment.fingerprint

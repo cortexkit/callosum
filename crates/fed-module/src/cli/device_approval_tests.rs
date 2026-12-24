@@ -3460,6 +3460,99 @@ mod join_flow {
         }
     }
 
+    /// The cloud refuses to stop a join that was approved, however often the person tries.
+    #[tokio::test]
+    async fn an_approved_join_cannot_be_stopped_and_the_person_hears_what_helps() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        for command in [CANCEL, crate::secret_ops::WITHDRAW] {
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let view = pair_view(&device, &machine, "active");
+            let server = Server::new(vec![
+                Step::get(&path(""), status(&view)),
+                Step::post(&path("/proof/challenge"), p_challenge(&view, "withdraw")),
+                Step::post(&path("/cancel"), json!({})).refusal(409, "enrollment_already_active"),
+            ]);
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            seed_pending(&h, &machine);
+            let (code, refusal) = call(&h, command, json!({})).await.unwrap_err();
+            assert_eq!(
+                refusal["message"],
+                "This computer is in your account already, so this join can't be stopped. To \
+                 finish it, run ck account login. To take the computer off the account instead, \
+                 remove it on another device of yours."
+            );
+            if command == CANCEL {
+                assert_eq!(code, REFUSED);
+                assert_eq!(
+                    refusal["detail"],
+                    json!({"reason": "already_active", "enrollment_id": ID})
+                );
+            } else {
+                assert_eq!(code, "fed_operation_failed");
+            }
+            assert!(h.context.secrets.read_pending().unwrap().is_some());
+            assert_eq!(server.finish(), 3);
+        }
+    }
+
+    /// Nothing can complete a half-saved sign-in without its key. Every step says how to end it,
+    /// and both commands end it. The harness has no server, so nothing asks the cloud.
+    #[tokio::test]
+    async fn a_sign_in_whose_key_is_gone_can_be_stopped() {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        for command in [CANCEL, crate::secret_ops::WITHDRAW] {
+            let machine = ed25519_hex(6);
+            let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+            let pending = seed_pending(&h, &machine);
+            let key = pending.push_seal_pubkey_hex.unwrap();
+            let secrets = &h.context.secrets;
+            let transition = json!({
+                "credential": {"device_token": active().device_token,
+                    "account_signing_key": active().account_signing_key},
+                "pending_enrollment_id": ID,
+                "push_seal_pubkey_hex": key,
+                "previous_push_seal_pubkey_hex": null,
+            });
+            secrets
+                .write_transition(&serde_json::to_vec(&transition).unwrap())
+                .unwrap();
+            push(&h).discard_staged(&key).unwrap();
+            for blocked in [MATERIAL, STATUS, crate::secret_ops::LOGIN] {
+                let params = if blocked == MATERIAL {
+                    material_params()
+                } else {
+                    json!({})
+                };
+                let (_, refusal) = call(&h, blocked, params).await.unwrap_err();
+                let message = refusal["message"].as_str().unwrap();
+                assert!(
+                    message.contains("run ck callosum join cancel"),
+                    "{blocked}: {message}"
+                );
+            }
+            let reply = call(&h, command, json!({})).await.unwrap();
+            if command == CANCEL {
+                assert_eq!(reply["cancelled"], true);
+            } else {
+                assert_eq!(reply["state"], "given_up");
+            }
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("remove this one there"), "{note}");
+            assert!(secrets.read_transition().unwrap().is_none());
+            assert!(secrets.read_pending().unwrap().is_none());
+            let (code, ended) = call(&h, STATUS, json!({})).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(
+                ended["detail"],
+                json!({"reason": "ended", "enrollment_id": ID})
+            );
+            call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+    }
+
     /// The same for what a join saves before the cloud knows of it.
     #[tokio::test]
     async fn a_join_attempt_that_cannot_be_read_can_be_stopped() {
@@ -3821,6 +3914,35 @@ mod join_flow {
             assert_eq!(server.finish(), 3);
         }
 
+        /// The cloud hands out a sign-in only after the approval, so a join can't be stopped by
+        /// then. If this computer refuses that sign-in, only a removal helps.
+        #[tokio::test]
+        async fn a_sign_in_that_is_refused_here_sends_the_person_to_another_device() {
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let other_account = token(&device, "01ARZ3NDEKTSV4RRFFQ69G5FB1", TOKEN_ID);
+            let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+            let server = Server::new(collect(&device, &machine, other_account, &key));
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            seed_pending(&h, &machine);
+            let (code, refusal) = call(&h, STATUS, json!({})).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(
+                refusal["detail"],
+                json!({"reason": "mismatch", "enrollment_id": ID})
+            );
+            let message = refusal["message"].as_str().unwrap();
+            assert!(
+                message.ends_with(
+                    "This computer is in your account already, so this join can't be stopped \
+                     here. To end it, remove the computer from the account on another device of \
+                     yours."
+                ),
+                "{message}"
+            );
+            assert_eq!(server.finish(), 3);
+        }
+
         #[tokio::test]
         async fn a_changed_account_key_needs_the_persons_consent() {
             use subc_client_rs::OperatorConfirmError;
@@ -3958,6 +4080,7 @@ mod join_flow {
                 (InvalidRequest, "invalid_request"),
                 (Ended, "ended"),
                 (AccountKeyMismatch, "account_key_mismatch"),
+                (AlreadyActive, "already_active"),
             ] {
                 assert_eq!(json!(reason), name);
                 assert!(
