@@ -388,7 +388,12 @@ fn a_trust_export_carries_iphone_proofs_only() {
     let text = String::from_utf8(artifact.bytes.clone()).unwrap();
     assert!(!text.contains("android"), "{text}");
     assert!(!text.contains(&hex::encode(passed(0).public_key.unwrap())));
-    assert!(!text.contains(&hex::encode(approval)) && !text.contains(APPROVAL_SERIAL));
+    assert!(!text.contains(&hex::encode(approval)));
+    // With its quotes, because the short number also turns up by chance in the
+    // export's random keys and ids.
+    for quote in ["\"", "\\\""] {
+        assert!(!text.contains(&format!("{quote}{APPROVAL_SERIAL}{quote}")));
+    }
     assert!(text.contains(&"44".repeat(65)));
 
     import_trust_document(&artifact.bytes, &target, None).unwrap();
