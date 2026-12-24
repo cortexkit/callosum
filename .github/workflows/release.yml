@@ -163,10 +163,13 @@ jobs:
       # cc-rs passes source paths to the C compiler, which records them in the
       # short (8.3) form of the user folder (RUNNER~1) where compiler remap flags
       # do not match. Building from a Cargo home outside the user folder keeps
-      # those C file paths free of the user name.
+      # those C file paths free of the user name. The folder isn't called
+      # "cargo": strings lie side by side in a program, and one that ends in
+      # "c:" before a remapped "/cargo/..." would look like this folder to the
+      # check for build paths. At most eight letters, so it has no 8.3 form.
       - name: Keep crate sources outside the user folder
         if: runner.os == 'Windows'
-        run: echo 'CARGO_HOME=C:\cargo' >> "$GITHUB_ENV"
+        run: echo 'CARGO_HOME=C:\ckhome' >> "$GITHUB_ENV"
 
       - name: Build and inspect the production binary
         run: |
