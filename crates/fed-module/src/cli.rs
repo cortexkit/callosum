@@ -25,6 +25,7 @@ pub(crate) mod device_approval;
 mod device_approval_ops;
 pub(crate) mod enrollment;
 mod help;
+mod hub_join;
 mod join;
 #[cfg(test)]
 pub(crate) use join::exit_for as join_step_exit_for;

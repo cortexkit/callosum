@@ -649,9 +649,12 @@ different choice is recorded, while the first hub is being set, run the command
 again to confirm; the unconfirmed request changes nothing. Use
 `ck callosum hub show` to see the current choice and any conflict.
 
-If two computers already run different hubs when they pair, neither switches
-automatically. This also applies when pairing the same computers again.
-Pairing and sharing still work. Choose which hub to keep, then
+If two computers already run different hubs when they pair, Callosum switches
+neither. This also applies when pairing the same computers again.
+Pairing and sharing still work. After a pairing, `ck callosum pair --computer`
+and Alfonso start `ck hub join --stream --yes-if-empty`, which joins this
+computer to the other one if it has no Fonso, project or workspace. If both
+computers have something, choose which hub to keep, then
 run `ck hub join <name or fingerprint>` on the computer that must switch; it
 shows a report before you confirm. That computer must already be paired with the chosen hub.
 If the other hub isn't paired yet, `hub show` tells you to pair with it first,

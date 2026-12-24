@@ -18,7 +18,7 @@ pub(super) fn interface_name(interfaces: &[InterfaceRecord]) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn read_interface_name(_interfaces: &[InterfaceRecord]) -> Result<Option<String>, String> {
-    let output = super::system_tool_command("/sbin/route")
+    let output = super::child_command("/sbin/route")
         .args(["-n", "get", "default"])
         .output()
         .map_err(|error| error.to_string())?;

@@ -2150,6 +2150,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "cases.json": "2ec32d53bc49a821cfa156dee359510a0d63220692ca53ad49887736804c07a5",
         }.items()
     },
+    **{
+        f"crates/fed-module/tests/fixtures/ck-hub-join-stream-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "subconscious@9a11a5ad8e8f49355b02ba08629eb6b89bba9df7 (ck-hub-join-stream-v1-v1.0)",
+            "source_path": f"vectors/ck-hub-join-stream-v1/{name}",
+        }
+        for name, digest in {
+            "both-empty-stays.jsonl": "6ca4be7332452a6909ae65bda829c99294f36acafe1e1a3171037def0e2d715d",
+            "continues.jsonl": "da0fe4524e61ea4cc5303a418aa1b335baccfd42d973730efd91b31ad860098a",
+            "empty-yes.jsonl": "e3dc620af47a5f198fb13075ced14df3cd618773989fc52c46710f63eb52b2ac",
+            "not-now-after-report.jsonl": "1099d5b5ad795bd2444136cd39c03e508ab04a71b680425d2fd36e77c7b6ca30",
+            "other-computer-silent.jsonl": "f4dd554cd1d94cda609a8cbd71b52b569ec0efba792f6430853f85ef0add4490",
+            "stdin-closed.jsonl": "f7d4a8c79ccc19877f64dfe4556dbf77af381f9bf0ff4e9cf79fe6e9047fe0e0",
+        }.items()
+    },
     "test-vectors/fed-pairing-v1/README.md": {
         "sha256": "7ddef7289b1940c7929b3c1b6b5c3490a4399a048374502e50ebcbdd53820726",
         "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",

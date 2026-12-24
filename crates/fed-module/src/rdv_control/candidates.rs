@@ -1957,16 +1957,14 @@ pub(super) struct Ipv6AddressFlagsByInterface {
     pub(super) observed: Option<HashMap<String, HashSet<IpAddr>>>,
 }
 
-/// A command for a fixed system binary, by absolute path, with the module's
-/// supervisor launch nonce removed from its environment. The nonce is a bearer
-/// credential: any process holding it can open a daemon connection as
-/// `reserved:callosum`, so nothing callosum spawns may inherit it, even a
-/// system tool that would never use it. The descriptor variable goes too: once
-/// the nonce has been read the pipe it names is closed, so a child would only
-/// inherit a dangling number. Only macOS code spawns tools today; the test gate
-/// keeps the helper and its test compiling on every platform.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command {
+/// A command for a program by its absolute path, with the module's supervisor
+/// launch nonce removed from its environment. Every program that callosum
+/// starts goes through here. The nonce is a bearer credential: any process
+/// holding it can open a daemon connection as `reserved:callosum`, so nothing
+/// callosum spawns may inherit it, even a program that would never use it. The
+/// descriptor variable goes too: once the nonce has been read the pipe it names
+/// is closed, so a child would only inherit a dangling number.
+pub(crate) fn child_command(absolute_path: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(absolute_path);
     command.env_remove("SUBC_LAUNCH_NONCE");
     command.env_remove("SUBC_LAUNCH_NONCE_FD");
@@ -1977,7 +1975,7 @@ pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command 
 pub(super) fn ipv6_address_flags_by_interface(
     _interfaces: &[NetworkInterface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
-    let output = system_tool_command("/sbin/ifconfig")
+    let output = child_command("/sbin/ifconfig")
         .arg("-a")
         .output()
         .map_err(|error| format!("run /sbin/ifconfig: {error}"))?;

@@ -27,6 +27,14 @@ pub(crate) trait PairOps {
         &self,
         window_id: i64,
     ) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<Value>, (String, String)>> + Send;
+    /// Start the service's join with a paired computer and return the lines it
+    /// reports, or `None` if this computer has no service program that can do it.
+    fn join(
+        &self,
+        _fingerprint: &str,
+    ) -> impl Future<Output = Option<tokio::sync::mpsc::Receiver<Value>>> + Send {
+        async { None }
+    }
 }
 
 pub(super) fn ops_error((code, message): (String, String)) -> CliError {
@@ -314,13 +322,15 @@ pub(crate) async fn pair_computer(
                     if let Some(lines) = introduced_lines(name, &others, &inventory) {
                         writeln!(output, "{lines}").map_err(io)?;
                     }
-                    if let Some([_, switch, keep]) = hub_conflict_lines(&inventory, &fingerprint) {
-                        writeln!(
-                            output,
-                            "\nBoth computers have a message hub of their own. Keep one of them, so that what your computers share reaches both.\n{switch}\n{keep}"
-                        )
+                    let interrupted = async {
+                        // If Ctrl-C can't be watched for, the join runs to its end.
+                        if tokio::signal::ctrl_c().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    hub_join::settle(ops, name, &fingerprint, &inventory, interrupted, output)
+                        .await
                         .map_err(io)?;
-                    }
                     return Ok(true);
                 }
                 writeln!(
@@ -594,6 +604,10 @@ impl PairOps for DaemonOps {
             }
         });
         Ok(receiver)
+    }
+
+    async fn join(&self, fingerprint: &str) -> Option<tokio::sync::mpsc::Receiver<Value>> {
+        hub_join::start(fingerprint)
     }
 }
 
@@ -882,7 +896,7 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
 /// it chose, how to switch this computer to it, and how to keep this one's hub.
 /// The service's `ck hub join` shows what the switch means for the shared data
 /// first; `ck callosum hub set` only changes the choice.
-fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3]> {
+pub(super) fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3]> {
     let devices = hub_choices(inventory);
     let device = devices
         .iter()
@@ -923,7 +937,7 @@ fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3
         format!("Hub conflict: {computer} chose {safe_name} ({theirs})."),
         switch,
         // The other computer's display names may differ, but fingerprints do not.
-        format!("To keep this computer's hub, run on {computer}: ck hub join {ours}"),
+        format!("To keep this computer's choice, run on {computer}: ck hub join {ours}"),
     ])
 }
 

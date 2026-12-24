@@ -337,8 +337,7 @@ mod candidates;
 #[path = "rdv_control/local_network.rs"]
 mod local_network;
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) use candidates::system_tool_command;
+pub(crate) use candidates::child_command;
 pub(crate) use candidates::{bound_interface_for_gateway, qr_lan_hints, InterfaceTable};
 pub use candidates::{
     spawn_local_candidate_advertiser, BoundListener, CandidateSet, ListenerFamilies,

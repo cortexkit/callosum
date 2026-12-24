@@ -298,7 +298,7 @@ fn hub_cli_does_not_offer_to_switch_to_an_unpaired_other_hub() {
         );
         assert_eq!(
             lines[2],
-            format!("To keep this computer's hub, run on Teammate: ck hub join {ours}")
+            format!("To keep this computer's choice, run on Teammate: ck hub join {ours}")
         );
     }
 }
@@ -809,7 +809,7 @@ async fn pair_computer_says_that_both_computers_have_a_hub() {
     let output = String::from_utf8(output).unwrap();
     assert!(
         output.ends_with(&format!(
-            "it's connected.\n\nBoth computers have a message hub of their own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck hub join 'Build box'\nTo keep this computer's hub, run on Build box: ck hub join {own}\n"
+            "it's connected.\n\nEach of the two computers is a main computer of its own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck hub join 'Build box'\nTo keep this computer's choice, run on Build box: ck hub join {own}\n"
         )),
         "{output}"
     );

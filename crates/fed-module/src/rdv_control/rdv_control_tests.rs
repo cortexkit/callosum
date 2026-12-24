@@ -9975,7 +9975,7 @@ async fn empty_candidate_set_keepalive_reasserts_withdrawal() {
 
 #[test]
 fn system_tools_never_inherit_the_launch_nonce() {
-    let command = super::system_tool_command("/sbin/ifconfig");
+    let command = super::child_command("/sbin/ifconfig");
     assert!(
         command
             .get_envs()
