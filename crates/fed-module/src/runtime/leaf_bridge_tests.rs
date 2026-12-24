@@ -936,66 +936,36 @@ async fn reverse_relay_admission_stays_bounded_until_blocking_reads_finish() {
     drop(held);
 }
 
-/// Make every hub-row read on `store` take `delay` while `slow` is set,
-/// counting the reads in `reads`. The hook re-arms itself, because each
-/// armed callback fires once.
-fn slow_hub_reads(
-    store: Arc<FedStore>,
-    slow: Arc<std::sync::atomic::AtomicBool>,
-    reads: Arc<std::sync::atomic::AtomicUsize>,
-    delay: Duration,
-) {
-    let hooks = Arc::clone(&store);
-    hooks
+/// Collect in `readers` on which threads the hub row of `store` is read. The
+/// hook re-arms itself, because each armed callback fires once.
+fn record_hub_reads(store: &Arc<FedStore>, readers: Arc<StdMutex<Vec<std::thread::ThreadId>>>) {
+    // The store owns the hook, so the hook mustn't keep the store alive.
+    let armed_on = Arc::downgrade(store);
+    store
         .fault_hooks()
         .arm_callback(crate::store::FaultPoint::HubRead, move || {
-            if slow.load(std::sync::atomic::Ordering::SeqCst) {
-                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                std::thread::sleep(delay);
-                slow_hub_reads(store, slow, reads, delay);
+            readers.lock().unwrap().push(std::thread::current().id());
+            if let Some(store) = armed_on.upgrade() {
+                record_hub_reads(&store, readers);
             }
         });
 }
 
 #[tokio::test]
-async fn a_slow_hub_row_read_never_holds_the_async_runtime() {
-    // The test runtime has one thread. A hub-row read made on it would stop
-    // every task, the ticker below included, for the read's whole delay.
-    const DELAY: Duration = Duration::from_millis(500);
-    let pair = pair("slow-store", false, true).await;
-    let slow = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    slow_hub_reads(
-        Arc::clone(&pair.hub.shared.store),
-        Arc::clone(&slow),
-        Arc::clone(&reads),
-        DELAY,
-    );
-    let verdict = hub_verdict(&pair.bridging, &pair.hub);
-    tokio::pin!(verdict);
-    let mut longest_gap = Duration::ZERO;
-    let mut last = std::time::Instant::now();
-    let verdict = tokio::time::timeout(WAIT, async {
-        loop {
-            tokio::select! {
-                verdict = &mut verdict => break verdict,
-                () = tokio::time::sleep(Duration::from_millis(10)) => {
-                    longest_gap = longest_gap.max(last.elapsed());
-                    last = std::time::Instant::now();
-                }
-            }
-        }
-    })
-    .await
-    .expect("admission must answer while the store is slow");
-    slow.store(false, std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(verdict, Ok(()), "a slow store still admits the bridge");
-    // The hello's own announcement read and the admission read were slow.
-    assert!(reads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
-    assert!(
-        longest_gap < DELAY / 2,
-        "the runtime stalled for {longest_gap:?} during a hub-row read"
-    );
+async fn a_hub_row_read_never_runs_on_the_async_runtime() {
+    // The test runtime has one thread, this one. A slow read on it would stop
+    // every other task meanwhile.
+    let pair = pair("hub-row-readers", false, true).await;
+    let readers = Arc::new(StdMutex::new(Vec::new()));
+    record_hub_reads(&pair.hub.shared.store, Arc::clone(&readers));
+    let verdict = tokio::time::timeout(WAIT, hub_verdict(&pair.bridging, &pair.hub))
+        .await
+        .expect("admission must answer");
+    assert_eq!(verdict, Ok(()));
+    let readers = readers.lock().unwrap();
+    // The hello's own announcement read and the admission read.
+    assert!(readers.len() >= 2);
+    assert!(!readers.contains(&std::thread::current().id()));
 }
 
 #[tokio::test]
