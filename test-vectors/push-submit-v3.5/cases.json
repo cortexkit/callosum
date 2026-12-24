@@ -99,6 +99,9 @@
     },
     "refusal": {
       "code": "fed_bad_request",
+      "detail": {
+        "reason": "unknown_version"
+      },
       "message": "params.sealed_payload_base64 has unknown version"
     }
   }

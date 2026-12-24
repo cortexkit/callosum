@@ -531,7 +531,8 @@ announced by `push-seal/v3`; hosted and phone support deploy separately.
 
 **`callosum.push_submit` refuses version `0x01` as an unknown version.** The
 local refusal is `fed_bad_request` with the message
-`params.sealed_payload_base64 has unknown version`. It is returned before any
+`params.sealed_payload_base64 has unknown version` and
+`detail: {"reason":"unknown_version"}`. It is returned before any
 network I/O, including for a frame at the former 2097-byte cap. The iOS client
 no longer opens v1 frames, and the hosted surface's own refusal of v1 follows
 the local one.
@@ -5134,12 +5135,17 @@ expiry at or before its current time or more than 300,000 milliseconds ahead.
 Every other kind refuses `expires_at_ms` as an unknown param, even when it is
 `null`. Invalid params return `fed_bad_request`, naming the field, before any
 HTTP request. Sealed-payload
-refusals read `params.sealed_payload_base64 has unknown version` for any first
+refusals read `params.sealed_payload_base64 has unknown version`, with
+`detail: {"reason":"unknown_version"}`, for any first
 byte other than 2 or 3 (including retired version 1),
 `params.sealed_payload_base64 is too short for version N` for undersized frames,
 or `params.sealed_payload_base64 exceeds N decoded bytes`, where N is the cap of
 the frame's version. Callosum checks only the frame's version byte and decoded
 length; it never opens the frame, and forwards `sealed_payload_base64` unchanged.
+Go by `detail.reason`, not by the sentence. A newer Callosum may take a version
+that this one refuses, so a sender can keep the alert and submit it again later.
+Every other `fed_bad_request` stays the same on a repeat. Earlier Callosum
+versions send the sentence without `detail`.
 Version 1 is refused with the same code and message as every unknown version,
 regardless of its length. The HTTP JSON contains the six common fields, with
 the target renamed `x25519_pubkey_hex`, and the unchanged `expires_at_ms`

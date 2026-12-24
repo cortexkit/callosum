@@ -343,17 +343,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/push_submit.rs",
     },
     "test-vectors/push-submit-v3.5/README.md": {
-        "sha256": "38d7ffdc912d2696bcd84cdd6ec5f682e348b5a74c812043e557bc2cc6a68a22",
+        "sha256": "dc2ad9160e4bb56cb53a480dce8bb89eeadb4e99bb2e860425bef8585a20ba58",
         "source_repo": "callosum (push-submit-vectors-v3.5)",
         "source_path": "test-vectors/push-submit-v3.5/README.md",
     },
     "test-vectors/push-submit-v3.5/SHA256SUMS": {
-        "sha256": "741603703dd57a0d18d653a5227a84c8d05c7ec99bdfaf7a551876cea65a05e8",
+        "sha256": "a624e368a86c18b1379fd01c30ab9936e9ec23c2e848ea5fac66aef8ae66b4ca",
         "source_repo": "callosum (push-submit-vectors-v3.5)",
         "source_path": "test-vectors/push-submit-v3.5/SHA256SUMS",
     },
     "test-vectors/push-submit-v3.5/cases.json": {
-        "sha256": "88402a009cd127a62da30a8f907bc4b57b7e6b74eba83e6c835aef0c8005fd31",
+        "sha256": "7295fb87b14033a8890da4f09c70d54a2f5dfdf057ce595b10bfb94ee67a5758",
         "source_repo": "callosum (production-generated push-submit-vectors-v3.5)",
         "source_path": "crates/fed-module/src/push_submit.rs",
     },

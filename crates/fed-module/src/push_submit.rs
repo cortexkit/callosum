@@ -44,11 +44,20 @@ fn validate_sealed_payload_len(decoded_len: usize, limit: usize) -> Result<(), S
     }
 }
 
+const UNKNOWN_SEALED_VERSION: &str = "params.sealed_payload_base64 has unknown version";
+
 fn bad(message: String) -> HandlerOutcome {
-    HandlerOutcome::Error {
-        code: "fed_bad_request".into(),
-        message,
+    let code = "fed_bad_request".into();
+    // A newer Callosum may take the same request, so the sender must be able to
+    // tell this refusal from the final ones without reading the sentence.
+    if message == UNKNOWN_SEALED_VERSION {
+        return HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail: serde_json::json!({"reason": "unknown_version"}),
+        };
     }
+    HandlerOutcome::Error { code, message }
 }
 
 #[cfg(test)]
@@ -153,7 +162,7 @@ fn request_value(value: &Value, clock: impl FnOnce() -> u64) -> Result<Value, St
             ));
         }
         2 | 3 => SEALED_PAYLOAD_V2_V3_MAX_BYTES,
-        _ => return Err("params.sealed_payload_base64 has unknown version".into()),
+        _ => return Err(UNKNOWN_SEALED_VERSION.into()),
     };
     validate_sealed_payload_len(decoded.len(), limit)?;
     if !PUSH_KINDS.contains(&string("kind")) {
@@ -289,7 +298,9 @@ pub(super) async fn handle_value(
                     .to_string()
             })
             .unwrap_or("invalid_outcome".into()),
-        HandlerOutcome::Error { code, .. } => code.clone(),
+        HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => {
+            code.clone()
+        }
         _ => "internal".into(),
     };
     let kind = value["params"]["kind"]
@@ -745,13 +756,7 @@ mod tests {
                 result = handle(Some(&reader), Some(&principal), &op_body) => result,
                 _ = listener.accept() => panic!("v1 length {len} must be refused before network"),
             };
-            match refusal {
-                HandlerOutcome::Error { code, message } => {
-                    assert_eq!(code, "fed_bad_request", "v1 length {len}");
-                    assert_eq!(message, "params.sealed_payload_base64 has unknown version");
-                }
-                other => panic!("v1 length {len} must be refused before network: {other:?}"),
-            }
+            assert_unknown_version(refusal);
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept())
@@ -849,6 +854,22 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The one refusal that a newer Callosum may not give, so it has a reason of
+    /// its own.
+    fn assert_unknown_version(outcome: HandlerOutcome) {
+        let HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } = outcome
+        else {
+            panic!("an unknown version must be refused with a reason: {outcome:?}");
+        };
+        assert_eq!(code, "fed_bad_request");
+        assert_eq!(message, "params.sealed_payload_base64 has unknown version");
+        assert_eq!(detail, json!({"reason": "unknown_version"}));
+    }
+
     #[test]
     fn push_submit_sealed_unknown_versions_are_refused() {
         for version in [0, 4, 255] {
@@ -886,7 +907,8 @@ mod tests {
             .filter(|p| request(&body(p.clone())).is_err());
         for p in invalid().into_iter().chain(sealed_refusals) {
             match handle(Some(&reader), Some(&caller()), &body(p)).await {
-                HandlerOutcome::Error { code, message } => {
+                HandlerOutcome::Error { code, message }
+                | HandlerOutcome::ErrorWithDetail { code, message, .. } => {
                     assert_eq!(code, "fed_bad_request");
                     assert!(message.contains("params."));
                 }
@@ -894,13 +916,7 @@ mod tests {
             }
         }
         let unknown = body(sealed_params(&[4; 10]));
-        match handle(Some(&reader), Some(&caller()), &unknown).await {
-            HandlerOutcome::Error { code, message } => {
-                assert_eq!(code, "fed_bad_request");
-                assert_eq!(message, "params.sealed_payload_base64 has unknown version");
-            }
-            other => panic!("unknown version must be refused before network: {other:?}"),
-        }
+        assert_unknown_version(handle(Some(&reader), Some(&caller()), &unknown).await);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept())
                 .await
@@ -1256,7 +1272,14 @@ mod tests {
 
     #[test]
     fn push_submit_sealed_v3_5_vectors_match_production() {
-        let cases = sealed_version_vectors(sealed_v3_cases());
+        let mut cases = sealed_version_vectors(sealed_v3_cases());
+        // The samples of earlier versions stay without the reason.
+        for refusal in cases.iter_mut().filter_map(|case| case.get_mut("refusal")) {
+            let message = refusal["message"].as_str().unwrap().to_owned();
+            if let HandlerOutcome::ErrorWithDetail { detail, .. } = bad(message) {
+                refusal["detail"] = detail;
+            }
+        }
         let generated = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
         if let Some(output) = std::env::var_os("PUSH_SUBMIT_V3_5_VECTOR_OUTPUT") {
             let output = std::path::PathBuf::from(output);

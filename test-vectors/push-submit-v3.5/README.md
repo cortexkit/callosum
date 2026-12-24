@@ -2,9 +2,10 @@
 
 `cases.json` covers local admission for sealed payload version 3: its minimum
 and maximum lengths, the lengths just outside those bounds, and an unknown
-version. The production request validator and worker-body builder generate
-the forwarded request or local refusal. The frames are synthetic; they are
-not ciphertext examples for a phone to open. The earlier vectors are unchanged.
+version, whose refusal has `detail.reason` `unknown_version`. The production
+request validator and worker-body builder generate the forwarded request or
+local refusal. The frames are synthetic; they are not ciphertext examples for a
+phone to open. The earlier vectors are unchanged.
 
 To regenerate a copy in an output directory from the repository root:
 
