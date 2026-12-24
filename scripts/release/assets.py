@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -16,6 +16,22 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 BINARY = "ck-callosum"
 NOTICES = "THIRD-PARTY-NOTICES.md"
+APP = "Connected Devices.app"
+APP_PROGRAM = f"{APP}/Contents/MacOS/{BINARY}"
+APP_NOTICES = f"{APP}/Contents/Resources/{NOTICES}"
+APP_TICKET = f"{APP}/Contents/CodeResources"
+# What the shared macOS app step packs. Only the stapled notarization ticket can
+# be missing, and nothing may stand beside the app or loose inside it.
+APP_FILES = frozenset({
+    f"{APP}/Contents/Info.plist",
+    APP_PROGRAM,
+    APP_NOTICES,
+    f"{APP}/Contents/Resources/CortexKit.icns",
+    f"{APP}/Contents/_CodeSignature/CodeResources",
+    APP_TICKET,
+})
+APP_REQUIRED = APP_FILES - {APP_TICKET}
+APP_DIRS = {str(parent) for name in APP_FILES for parent in PurePosixPath(name).parents if parent.parts}
 PACKAGE = "fed-module"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -49,7 +65,39 @@ def checksum(path):
     return f"{digest.hexdigest()}  {path.name}\n".encode("ascii")
 
 
+def app_program_member(archive):
+    seen = set()
+    for entry in archive.infolist():
+        name = entry.filename
+        trimmed = name[:-1] if name.endswith("/") else name
+        parts = trimmed.split("/")
+        if "\\" in name or parts[0] != APP or any(part in ("", ".", "..") for part in parts):
+            raise ValueError(f"{archive.filename}: expected only {APP} in the ZIP, not {name!r}")
+        mode = entry.external_attr >> 16
+        kind = stat.S_IFMT(mode)
+        if trimmed in seen:
+            raise ValueError(f"{archive.filename}: {trimmed} is in the ZIP twice")
+        seen.add(trimmed)
+        if entry.is_dir():
+            if kind not in (0, stat.S_IFDIR) or trimmed not in APP_DIRS:
+                raise ValueError(f"{archive.filename}: {name} doesn't belong in {APP}")
+            continue
+        if kind not in (0, stat.S_IFREG):
+            raise ValueError(f"{archive.filename}: {name} is a link or another special file")
+        if name not in APP_FILES:
+            raise ValueError(f"{archive.filename}: {name} doesn't belong in {APP}")
+        if name == APP_PROGRAM and (not stat.S_ISREG(mode) or mode & 0o111 != 0o111):
+            raise ValueError(f"{archive.filename}: {APP_PROGRAM} must be a regular executable")
+        if name in (APP_PROGRAM, APP_NOTICES) and not entry.file_size:
+            raise ValueError(f"{archive.filename}: {name} must not be empty")
+    if missing := sorted(APP_REQUIRED - seen):
+        raise ValueError(f"{archive.filename}: {APP} lacks {', '.join(missing)}")
+    return archive.getinfo(APP_PROGRAM)
+
+
 def archive_member(archive, target):
+    if target.startswith("darwin-"):
+        return app_program_member(archive)
     expected = member_name(target)
     names = archive.namelist()
     if len(names) != 2 or set(names) != {expected, NOTICES}:
@@ -163,19 +211,32 @@ def verify_binary(args):
 
 def verify_target(args):
     path = archive_path(args.directory, args.target)
-    with tempfile.TemporaryDirectory() as scratch, ZipFile(path) as archive:
+    # On macOS a new program in $TMPDIR can take minutes to pass first-launch
+    # checks, while one in /tmp starts promptly.
+    tmp_root = "/tmp" if sys.platform == "darwin" else None
+    with tempfile.TemporaryDirectory(dir=tmp_root) as scratch, ZipFile(path) as archive:
         member = archive_member(archive, args.target)
         executable = Path(scratch) / member.filename
-        with archive.open(member) as source, executable.open("xb") as destination:
-            shutil.copyfileobj(source, destination)
-        executable.chmod(0o755)
+        if args.target.startswith("darwin-"):
+            # Start the program inside the unpacked app, never copied out: its
+            # signature names the app's Info.plist, without which macOS kills it.
+            # Signature and notarization checks belong to the shared app's check step.
+            for entry in archive.infolist():
+                if entry.is_dir():
+                    continue
+                destination = Path(scratch) / entry.filename
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry) as source, destination.open("xb") as out:
+                    shutil.copyfileobj(source, out)
+                destination.chmod(0o755 if entry.filename == member.filename else 0o644)
+        else:
+            with archive.open(member) as source, executable.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            executable.chmod(0o755)
         try:
             check_build_paths(executable, SCRIPTS.parent)
         except ValueError as error:
             raise ValueError(f"{path}: {error}") from error
-        if args.target.startswith("darwin-"):
-            subprocess.run(["bash", str(SCRIPTS / "release/macos-sign-notarize.sh"), "verify", str(executable)],
-                           check=True, timeout=30)
         verify_version(executable, args.version, args.revision, path.name)
     path.with_suffix(".zip.sha256").write_bytes(checksum(path))
 

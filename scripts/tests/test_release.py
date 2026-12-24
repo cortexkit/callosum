@@ -4,15 +4,16 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import runpy
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,9 @@ REVISION = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "0.1.0"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 NOTICE_TEXT = b"# Callosum third-party notices\n"
+APP = "Connected Devices.app"
+APP_PROGRAM = f"{APP}/Contents/MacOS/ck-callosum"
+APP_NOTICES = f"{APP}/Contents/Resources/{NOTICES}"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 WORKFLOW_PARSER = runpy.run_path(str(ROOT / "scripts/lib/workflow-gates.py"))["parse_workflow"]
 
@@ -32,6 +36,13 @@ def executable(path, body):
     path.write_text(body)
     path.chmod(0o755)
     return path
+
+
+def unix_info(name, mode):
+    info = ZipInfo(name)
+    info.create_system = 3
+    info.external_attr = mode << 16
+    return info
 
 
 class ReleaseAssetsTest(unittest.TestCase):
@@ -147,13 +158,115 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             self.verify("linux-x64")
         self.assertFalse(archive.with_suffix(".zip.sha256").exists())
 
+    def macos_app_archive(self, version=VERSION, stamp=REVISION[:12], extra=(), omit=(),
+                          replace=None, program_mode=0o755):
+        self.built.mkdir(exist_ok=True)
+        archive = self.archive("darwin-arm64")
+        # The program insists on running from inside the unpacked app with its Info.plist.
+        program = (
+            f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n"
+            f"case \"$0\" in */\"{APP}/Contents/MacOS/ck-callosum\") ;; *) exit 3 ;; esac\n"
+            f"[ -f \"$(dirname \"$0\")/../Info.plist\" ] || exit 4\n"
+            f"printf '%s\\n' 'ck-callosum {version} ({stamp})'\n"
+        ).encode()
+        files = {
+            f"{APP}/Contents/Info.plist": b"<plist><dict/></plist>\n",
+            APP_PROGRAM: program,
+            f"{APP}/Contents/Resources/CortexKit.icns": b"icns fixture\n",
+            APP_NOTICES: NOTICE_TEXT,
+            f"{APP}/Contents/_CodeSignature/CodeResources": b"sealed resources fixture\n",
+            f"{APP}/Contents/CodeResources": b"stapled ticket fixture\n",
+        }
+        for name in omit:
+            files.pop(name)
+        for name, content in (replace or {}).items():
+            files[name] = content
+        dirs = sorted({str(parent) + "/" for name in files for parent in PurePosixPath(name).parents
+                       if parent.parts})
+        with ZipFile(archive, "w", ZIP_DEFLATED) as zipped:
+            for name in dirs:
+                zipped.writestr(unix_info(name, stat.S_IFDIR | 0o755), b"")
+            for name, content in sorted(files.items()):
+                mode = program_mode if name == APP_PROGRAM else 0o644
+                zipped.writestr(unix_info(name, stat.S_IFREG | mode), content)
+            for name in extra:
+                zipped.writestr(unix_info(name, stat.S_IFREG | 0o644), b"extra\n")
+        return archive
+
+    def assert_macos_refused(self, archive, error):
+        with self.assertRaisesRegex(ValueError, error) as failure:
+            self.verify("darwin-arm64")
+        self.assertIn(archive.name, str(failure.exception))
+        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+
+    def test_macos_app_package_passes_verification_and_is_checksummed(self):
+        archive = self.macos_app_archive()
+        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+        self.verify("darwin-arm64")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(archive.with_suffix(".zip.sha256").read_bytes(),
+                         f"{digest}  ck-callosum-darwin-arm64.zip\n".encode("ascii"))
+
+    def test_macos_assembly_accepts_an_app_and_refuses_one_with_an_extra_file(self):
+        self.make_inventory()
+        self.assemble("with-app")
+        archive = self.macos_app_archive(extra=["beside-the-app.txt"])
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
+        with self.assertRaisesRegex(ValueError, "expected only Connected Devices.app"):
+            self.assemble("refused")
+        self.assertFalse((self.root / "refused").exists())
+
+    def test_macos_refuses_a_second_file_beside_the_app(self):
+        for extra in (["ck-callosum-test-vault"], ["README.txt"], [NOTICES],
+                      ["Other.app/Contents/Info.plist"], ["__MACOSX/._ck-callosum"]):
+            with self.subTest(extra=extra):
+                self.assert_macos_refused(self.macos_app_archive(extra=extra),
+                                          "expected only Connected Devices.app")
+
+    def test_macos_refuses_a_plain_layout_without_an_app(self):
+        self.fixture_binary()
+        self.assert_macos_refused(self.pack("darwin-arm64"), "expected only Connected Devices.app")
+
+    def test_macos_refuses_missing_or_empty_notices_and_missing_program(self):
+        for omit in ([APP_NOTICES], [APP_PROGRAM]):
+            with self.subTest(omit=omit):
+                self.assert_macos_refused(self.macos_app_archive(omit=omit), "lacks ")
+        self.assert_macos_refused(self.macos_app_archive(replace={APP_NOTICES: b""}), "must not be empty")
+
+    def test_macos_refuses_another_version_or_commit_inside_the_app(self):
+        for version, stamp in (("0.2.0", REVISION[:12]), (VERSION, "0" * 12)):
+            with self.subTest(version=version, stamp=stamp):
+                self.assert_macos_refused(self.macos_app_archive(version=version, stamp=stamp),
+                                          "unexpected --version")
+
+    def test_macos_refuses_a_non_executable_or_linked_program_and_extra_files_inside(self):
+        self.assert_macos_refused(self.macos_app_archive(program_mode=0o644), "must be a regular executable")
+        self.assert_macos_refused(self.macos_app_archive(extra=[f"{APP}/Contents/MacOS/ck-callosum-test-vault"]),
+                                  "doesn't belong")
+        archive = self.macos_app_archive()
+        with ZipFile(archive, "a") as zipped:
+            zipped.writestr(unix_info(f"{APP}/Contents/link", stat.S_IFLNK | 0o777), b"MacOS/ck-callosum")
+        self.assert_macos_refused(archive, "link or another special file")
+
+    def test_macos_refuses_build_machine_paths_inside_the_app_program(self):
+        body = (f"#!/bin/sh\nprintf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'\n".encode()
+                + b"# /Users/builduser/.cargo/registry/src/lib.rs\n")
+        self.assert_macos_refused(self.macos_app_archive(replace={APP_PROGRAM: body}), "contains build paths")
+
     def make_inventory(self):
         for target in TARGETS:
-            name = "ck-callosum.exe" if target.startswith("windows-") else "ck-callosum"
-            executable(self.source / name, f"fixture for {target}\n")
-            archive = self.pack(target)
-            with ZipFile(archive) as zipped:
-                self.assertCountEqual(zipped.namelist(), [name, NOTICES])
+            if target.startswith("darwin-"):
+                archive = self.macos_app_archive()
+                with ZipFile(archive) as zipped:
+                    self.assertIn(APP_PROGRAM, zipped.namelist())
+                    self.assertIn(APP_NOTICES, zipped.namelist())
+            else:
+                name = "ck-callosum.exe" if target.startswith("windows-") else "ck-callosum"
+                executable(self.source / name, f"fixture for {target}\n")
+                archive = self.pack(target)
+                with ZipFile(archive) as zipped:
+                    self.assertCountEqual(zipped.namelist(), [name, NOTICES])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
@@ -282,13 +395,21 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
     def test_release_generates_and_checks_notices_around_packaging(self):
         steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
         action = "cortexkit/commons/.github/actions/third-party-notices@"
+        app_action = "cortexkit/commons/.github/actions/macos-module-app@"
         generate, check = [i for i, step in enumerate(steps) if step.get("uses", "").startswith(action)]
-        macos = next(i for i, step in enumerate(steps) if "macos-sign-notarize.sh" in step.get("run", ""))
+        macos = next(i for i, step in enumerate(steps)
+                     if step.get("uses", "").startswith(app_action)
+                     and step.get("with", {}).get("mode", "build") == "build")
+        app_check = next(i for i, step in enumerate(steps)
+                         if step.get("uses", "").startswith(app_action)
+                         and step.get("with", {}).get("mode") == "check")
         pack = next(i for i, step in enumerate(steps) if "assets.py pack" in step.get("run", ""))
         verify = next(i for i, step in enumerate(steps) if "assets.py verify-target" in step.get("run", ""))
         self.assertLess(generate, min(macos, pack))
-        self.assertLess(max(macos, pack), check)
+        self.assertLess(macos, app_check)
+        self.assertLess(max(app_check, pack), check)
         self.assertLess(check, verify)
+        self.assertEqual(steps[pack]["if"], "runner.os != 'macOS'")
         self.assertRegex(steps[generate]["uses"], rf"^{action}[a-f0-9]{{40}}$")
         self.assertEqual(steps[generate]["uses"], steps[check]["uses"])
         for i in (generate, check):
@@ -305,6 +426,58 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             self.assertNotIn("features", inputs)
         self.assertEqual(steps[check]["with"]["mode"], "check")
         self.assertEqual(steps[check]["with"]["archive"], "target/release-assets/ck-callosum-${{ matrix.target }}.zip")
+
+    def test_release_packs_macos_as_an_app_with_the_shared_action(self):
+        steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
+        app_action = "cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e"
+        build_steps = [i for i, step in enumerate(steps) if step.get("uses") == app_action]
+        self.assertEqual(len(build_steps), 2)
+        build, check = build_steps
+        self.assertEqual(steps[build]["if"], "runner.os == 'macOS'")
+        self.assertNotIn("continue-on-error", steps[build])
+        self.assertNotIn("run", steps[build])
+        inputs = steps[build]["with"]
+        self.assertEqual(inputs["module-id"], "callosum")
+        self.assertEqual(inputs["program"], "target/release/ck-callosum")
+        self.assertEqual(inputs["version"], "${{ needs.verify.outputs.version }}")
+        self.assertEqual(inputs["notices"], "target/release/THIRD-PARTY-NOTICES.md")
+        self.assertEqual(inputs["output"], "target/release-assets")
+        self.assertEqual(inputs["api-key-path"], "${{ runner.temp }}/notary-key.p8")
+        self.assertEqual(inputs["api-key-id"], "${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}")
+        self.assertEqual(inputs["api-issuer-id"], "${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}")
+
+        self.assertEqual(steps[check]["if"], "runner.os == 'macOS'")
+        self.assertNotIn("continue-on-error", steps[check])
+        check_inputs = steps[check]["with"]
+        self.assertEqual(check_inputs["mode"], "check")
+        self.assertEqual(check_inputs["module-id"], "callosum")
+        self.assertEqual(check_inputs["archive"], "target/release-assets/ck-callosum-darwin-arm64.zip")
+        self.assertEqual(check_inputs["version"], "${{ needs.verify.outputs.version }}")
+        self.assertEqual(check_inputs["notices"], "target/release/THIRD-PARTY-NOTICES.md")
+        self.assertEqual(str(check_inputs["team-id"]), "5R5846NBPW")
+        self.assertEqual(check_inputs.get("notarized", "true"), "true")
+
+        key = next(i for i, step in enumerate(steps) if "notary-key.p8" in step.get("run", ""))
+        self.assertLess(key, build)
+        self.assertEqual(steps[key]["if"], "runner.os == 'macOS'")
+        self.assertIn("umask 077", steps[key]["run"])
+        self.assertEqual(steps[key]["env"]["APP_STORE_CONNECT_API_KEY"], "${{ secrets.APP_STORE_CONNECT_API_KEY }}")
+
+        cleanup = next(i for i, step in enumerate(steps) if step.get("name") == "Remove signing credentials")
+        self.assertLess(check, cleanup)
+        self.assertEqual(steps[cleanup]["if"], "always() && runner.os == 'macOS'")
+        self.assertIn("notary-key.p8", steps[cleanup]["run"])
+        self.assertIn("delete-keychain", steps[cleanup]["run"])
+
+        upload = next(step for step in steps if step.get("uses", "").startswith("actions/upload-artifact@"))
+        paths = upload["with"]["path"].splitlines()
+        self.assertTrue(paths)
+        for line in paths:
+            self.assertTrue(line.endswith((".zip", ".zip.sha256")), line)
+
+        self.assertFalse((ROOT / "scripts/release/macos-sign-notarize.sh").exists())
+        workflow_text = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("macos-sign-notarize.sh", workflow_text)
 
 
 class BuildPathsTest(unittest.TestCase):
@@ -554,63 +727,6 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
     def test_linux_binary_checker_rejects_glibc_2_29(self):
         result = self.run_script("check-release-binaries.sh", self.image, MOCK_GLIBC="2.29")
         self.assert_failed(result, "requires GLIBC_2.29, exceeds GLIBC_2.28")
-
-    def mock_signing_tools(self):
-        self.tool("security", '''printf '%s\\n' '  1) HASH "Developer ID Application: Fixture (TEAM)"'
-''')
-        self.tool("codesign", '''case "$1" in
-  --force)
-    [ "$*" = '--force --options runtime --timestamp --sign Developer ID Application: Fixture (TEAM) --identifier ck-callosum target/release/ck-callosum' ] || exit 95
-    printf '%s\\n' '# signed' >> "$9"
-    ;;
-  --verify) [ "$2" = --strict ] && test -s "$3" ;;
-  -d)
-    case "$2" in
-      --verbose=4)
-        printf '%s\\n' "Identifier=${MOCK_IDENTIFIER:-ck-callosum}" \
-          "CodeDirectory flags=0x10000(${MOCK_FLAGS:-runtime})" 'Authority=Developer ID Application: Fixture (TEAM)' >&2
-        ;;
-      --entitlements) printf '%s' "${MOCK_ENTITLEMENTS:-}" ;;
-      *) exit 96 ;;
-    esac
-    ;;
-  *) exit 97 ;;
-esac
-''')
-        self.tool("xcrun", '''[ "$1 $2" = 'notarytool submit' ] && test -f "$3"
-printf '{"status":"%s"}\\n' "${MOCK_NOTARY_STATUS:-Accepted}"
-''')
-
-    def test_macos_requires_matching_signature_and_accepted_notarization(self):
-        self.mock_signing_tools()
-        key = self.root / "mock.key"
-        key.touch()
-        env = dict(APP_STORE_CONNECT_API_KEY_PATH=str(key), APP_STORE_CONNECT_API_KEY_ID="mock",
-                   APP_STORE_CONNECT_API_ISSUER_ID="mock")
-        script = "release/macos-sign-notarize.sh"
-        for name, bad, error in (("identifier", {"MOCK_IDENTIFIER": "other"}, "wrong signing identifier"),
-                                 ("runtime", {"MOCK_FLAGS": "adhoc"}, "hardened runtime is missing"),
-                                 ("entitlements", {"MOCK_ENTITLEMENTS": "get-task-allow"}, "signed with entitlements"),
-                                 ("notary", {"MOCK_NOTARY_STATUS": "Invalid"}, "notarization was not accepted")):
-            with self.subTest(name=name):
-                result = self.run_script(script, "target/release", name, "darwin-arm64", **env, **bad)
-                self.assert_failed(result, error)
-        passed = self.run_script(script, "target/release", "accepted", "darwin-arm64", **env)
-        self.assertEqual(passed.returncode, 0, passed.stderr)
-        with ZipFile(self.root / "accepted/ck-callosum-darwin-arm64.zip") as zipped:
-            self.assertIn(b"# signed\n", zipped.read("ck-callosum"))
-            self.assertEqual(zipped.read(NOTICES), NOTICE_TEXT)
-        rejected = subprocess.run(
-            [sys.executable, str(self.scripts / "release/assets.py"), "verify-target", "accepted", "darwin-arm64",
-             VERSION, REVISION], cwd=self.root, env=dict(self.env, MOCK_IDENTIFIER="other"),
-            capture_output=True, text=True, timeout=15)
-        self.assert_failed(rejected, "wrong signing identifier")
-        sidecar = self.root / "accepted/ck-callosum-darwin-arm64.zip.sha256"
-        self.assertFalse(sidecar.exists())
-        checked = subprocess.run(rejected.args, cwd=self.root, env=self.env,
-                                 capture_output=True, text=True, timeout=15)
-        self.assertEqual(checked.returncode, 0, checked.stderr)
-        self.assertTrue(sidecar.is_file())
 
     def test_draft_is_published_only_after_download_and_tag_checks(self):
         workflow = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))
