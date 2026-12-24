@@ -111,7 +111,7 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
         std::fs::write(path, bytes).unwrap();
         return;
     }
-    let committed = std::fs::read("../../test-vectors/remote-pairing-ops-v1/ops.json").unwrap();
+    let committed = std::fs::read("../../test-vectors/remote-pairing-ops-v2/ops.json").unwrap();
     assert_eq!(committed, bytes);
 }
 

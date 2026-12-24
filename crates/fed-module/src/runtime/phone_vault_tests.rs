@@ -145,6 +145,29 @@ impl VaultPeer {
     }
 
     async fn call_bytes(&mut self, seq: u64, body: Vec<u8>) -> crate::forwarder::OutboundCallFrame {
+        self.call_bytes_with(seq, body, false).await
+    }
+
+    async fn call_mutating(
+        &mut self,
+        seq: u64,
+        method: &str,
+        mutating: bool,
+    ) -> crate::forwarder::OutboundCallFrame {
+        self.call_bytes_with(
+            seq,
+            serde_json::to_vec(&serde_json::json!({"method": method, "params": {}})).unwrap(),
+            mutating,
+        )
+        .await
+    }
+
+    async fn call_bytes_with(
+        &mut self,
+        seq: u64,
+        body: Vec<u8>,
+        mutating: bool,
+    ) -> crate::forwarder::OutboundCallFrame {
         self.forwarder
             .on_call(
                 &self.session.peer,
@@ -158,7 +181,7 @@ impl VaultPeer {
                     },
                     module: "claustrum".into(),
                     surface: fed_core::frame::CallSurface::Management,
-                    mutating: Some(false),
+                    mutating: Some(mutating),
                     confirmed_watermark: None,
                     peer_mgmt_v1: true,
                     authority_snapshot: self.harness.admission.authority_snapshot(),
@@ -225,7 +248,11 @@ async fn assert_fixed_vault_actions(class: DeviceClass) {
         .collect();
     let phone_only = fed_core::profile::PHONE_ONLY_VAULT_OPERATIONS.len();
     let all = fed_core::profile::PHONE_VAULT_OPERATIONS.len();
-    let expected = if class == DeviceClass::Phone { all } else { all - phone_only };
+    let expected = if class == DeviceClass::Phone {
+        all
+    } else {
+        all - phone_only
+    };
     assert_eq!(allowed.len(), expected);
     for (seq, operation) in fed_core::profile::PHONE_VAULT_OPERATIONS.iter().enumerate() {
         let reply = peer.call(seq as u64 + 2, operation).await;
@@ -415,10 +442,8 @@ pub(crate) async fn held_vault_dispatch_case() -> serde_json::Value {
     let (mut peer, _events) = vault_peer_with_hold(DeviceClass::Phone, true, false).await;
     let request = serde_json::json!({"method": "secret.home", "params": {}});
     let frame = peer.call_request(1, request.clone()).await;
-    assert_refused(&frame);
+    assert_vault_hold_refusal(&frame);
     let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
-    assert_eq!(frame.kind, "error");
-    assert_eq!(body["message"], "authority changed before dispatch");
     assert_eq!(peer.dispatch.dispatched_calls(), 0);
 
     let key = peer.harness.peer_public;
@@ -601,6 +626,198 @@ async fn remote_pair_vault_hold_refuses_an_app_until_local_clear() {
     assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
     assert_eq!(peer.call(2, "secret.home").await.body, b"vault reply");
     assert_eq!(peer.dispatch.dispatched_calls(), 1);
+    peer.cleanup();
+}
+
+/// A held, explicitly exposed app whose forwarder uses the serving ledger and
+/// whose catalog marks `secret.deposit` as a change: `secret.list` reaches the
+/// final-start fence on the pure path and `secret.deposit` on the ledgered path.
+async fn held_app_with_ledger() -> VaultPeer {
+    let (mut peer, _events) = vault_peer_with_hold(DeviceClass::App, true, false).await;
+    let key = peer.harness.peer_public;
+    let mut local = sender_local_catalog(
+        1,
+        vec![sender_local_module(
+            "claustrum".into(),
+            vec![],
+            vec!["secret.list".into(), "secret.deposit".into()],
+        )],
+    )
+    .with_test_registrations();
+    for op in local.modules[0]
+        .management
+        .as_mut()
+        .unwrap()
+        .operations
+        .iter_mut()
+    {
+        if op.name == "secret.deposit" {
+            op.kind = fed_core::catalog::WireOpKind::Mutate;
+        }
+    }
+    let catalog = tokio::sync::watch::channel(Some(Ok(Arc::new(local)))).1;
+    let dispatch = Arc::new(PeerDispatch::with_identity_provider(
+        Arc::clone(&peer.dispatch),
+        peer_bind_identity(
+            &peer.session.peer,
+            Arc::clone(&peer.harness.admission),
+            Arc::clone(&peer.release_build),
+        ),
+    ));
+    let admission = Arc::new(crate::ledger::LedgerAdmission::new(
+        Arc::clone(&peer.harness.store),
+        64,
+        1 << 20,
+        crate::forwarder::EffectRegistry::new(),
+    ));
+    let (tx, rx) = mpsc::channel(8);
+    peer.forwarder = Forwarder::with_execution_budget_and_authority(
+        dispatch,
+        admission,
+        Arc::clone(&peer.harness.store),
+        key.fingerprint(),
+        ExecutionBudget::new(8),
+        Duration::from_secs(30),
+        true,
+        4096,
+        Some(Arc::clone(&peer.harness.admission)),
+        catalog,
+        tx,
+    );
+    peer.output = rx;
+    peer
+}
+
+fn assert_vault_hold_refusal(frame: &crate::forwarder::OutboundCallFrame) {
+    assert_eq!(
+        frame.kind,
+        "error",
+        "{:?}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "fed_not_exposed");
+    assert_eq!(body["detail"], serde_json::json!({"reason": "vault_hold"}));
+    assert_eq!(
+        body["message"],
+        "this device was added through another computer and may not use the vault here until a person at this computer allows it"
+    );
+}
+
+#[tokio::test]
+async fn remote_pair_vault_hold_detail_names_a_held_app_read_and_change_until_cleared() {
+    let mut peer = held_app_with_ledger().await;
+    let key = peer.harness.peer_public;
+    let store = Arc::clone(&peer.harness.store);
+
+    assert_vault_hold_refusal(&peer.call_mutating(1, "secret.list", false).await);
+    assert_vault_hold_refusal(&peer.call_mutating(2, "secret.deposit", true).await);
+    assert_eq!(peer.dispatch.dispatched_calls(), 0, "held calls never run");
+
+    let db = rusqlite::Connection::open(peer.harness.root.join("store.db")).unwrap();
+    let ledger_rows: i64 = db
+        .query_row("SELECT COUNT(*) FROM dedup_ledger", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        ledger_rows, 0,
+        "a held refusal writes no admitted ledger row"
+    );
+    {
+        let mut audit = db
+            .prepare(
+                "SELECT decision, outcome, detail FROM fed_audit
+                 WHERE peer_fingerprint = ?1 AND seq IN (1, 2) ORDER BY seq",
+            )
+            .unwrap();
+        let rows = audit
+            .query_map([key.fingerprint()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "each refusal writes its audit row: {rows:?}");
+        for (decision, outcome, detail) in rows {
+            assert_eq!(decision, "fed_not_exposed");
+            assert_eq!(outcome.as_deref(), Some("fed_not_exposed"));
+            let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            assert_eq!(detail["code"], "fed_not_exposed");
+            assert_eq!(detail["reason"], "vault_hold");
+        }
+    }
+    drop(db);
+
+    let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
+    assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
+    for (seq, method, mutating) in [(3, "secret.list", false), (4, "secret.deposit", true)] {
+        let frame = peer.call_mutating(seq, method, mutating).await;
+        assert_eq!(frame.kind, "response", "{method}");
+        assert_eq!(frame.body, b"vault reply", "{method}");
+    }
+    assert_eq!(peer.dispatch.dispatched_calls(), 2);
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn remote_pair_vault_hold_store_failure_fails_closed_without_detail() {
+    let mut peer = held_app_with_ledger().await;
+    let key = peer.harness.peer_public;
+    let store = Arc::clone(&peer.harness.store);
+    assert!(store.remote_pair_vault_hold(key).unwrap().is_some());
+
+    // The grant row is still held, but reading the hold fails.
+    rusqlite::Connection::open(peer.harness.root.join("store.db"))
+        .unwrap()
+        .execute(
+            "ALTER TABLE remote_pair_grants RENAME TO remote_pair_grants_unreadable",
+            [],
+        )
+        .unwrap();
+
+    for (seq, method, mutating) in [(1, "secret.list", false), (2, "secret.deposit", true)] {
+        let frame = peer.call_mutating(seq, method, mutating).await;
+        assert_eq!(frame.kind, "error");
+        let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(body["code"], "fed_not_exposed");
+        assert!(
+            body.get("detail").is_none(),
+            "an unreadable hold names no reason: {body}"
+        );
+        assert_ne!(
+            body["message"],
+            "this device was added through another computer and may not use the vault here until a person at this computer allows it"
+        );
+    }
+    assert_eq!(
+        peer.dispatch.dispatched_calls(),
+        0,
+        "store failure fails closed"
+    );
+
+    let db = rusqlite::Connection::open(peer.harness.root.join("store.db")).unwrap();
+    {
+        let mut audit = db
+            .prepare(
+                "SELECT detail FROM fed_audit WHERE peer_fingerprint = ?1 AND seq IN (1, 2) ORDER BY seq",
+            )
+            .unwrap();
+        let details = audit
+            .query_map([key.fingerprint()], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(details.len(), 2);
+        for detail in details {
+            let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            assert_eq!(detail["code"], "fed_not_exposed");
+            assert!(detail.get("reason").is_none());
+        }
+    }
+    drop(db);
     peer.cleanup();
 }
 

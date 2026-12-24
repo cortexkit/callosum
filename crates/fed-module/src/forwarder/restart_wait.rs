@@ -80,6 +80,7 @@ impl<D: LocalDispatch> RestartWait<D> {
                             refusal.code,
                             &refusal.message,
                             refusal.payload_len,
+                            None,
                         )
                         .await,
                 ));
@@ -107,16 +108,16 @@ impl<D: LocalDispatch> RestartWait<D> {
                 )
                 .await
                 .map(|guard| (prepared, guard))
-                .map_err(|code| {
+                .map_err(|refusal| {
                     forwarder.final_start_refusal(
-                        code,
+                        refusal,
                         &call.module,
                         surface,
                         &canonical.name,
                         "authority changed before dispatch",
                     )
                 }),
-            Err(refusal) => Err(refusal),
+            Err((code, message)) => Err((FinalStartRefusal::plain(code), message)),
         };
         match started {
             Ok((mut prepared, guard)) => {
@@ -127,9 +128,17 @@ impl<D: LocalDispatch> RestartWait<D> {
                     _guard: guard,
                 })
             }
-            Err((code, message)) => Err(Box::new(
+            Err((refusal, message)) => Err(Box::new(
                 forwarder
-                    .refuse(&peer, &call, &canonical.name, code, message)
+                    .refuse_with_payload_len(
+                        &peer,
+                        &call,
+                        &canonical.name,
+                        refusal.code,
+                        message,
+                        None,
+                        refusal.reason,
+                    )
                     .await,
             )),
         }

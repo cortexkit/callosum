@@ -82,6 +82,10 @@ pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 /// fence lets anything run, so it always proves non-execution.
 pub(crate) const FED_NOT_READY: &str = "fed_not_ready";
 const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
+/// One sentence true for any device class held out of the vault by a remote
+/// pairing, telling the person what allows it without naming an app.
+const VAULT_HOLD_MESSAGE: &str =
+    "this device was added through another computer and may not use the vault here until a person at this computer allows it";
 /// The refusal for a target module that is not running. It proves the call
 /// never reached the module, so the caller may retry it.
 const FED_TARGET_UNAVAILABLE: &str = "fed_target_unavailable";
@@ -1421,6 +1425,49 @@ impl PreAdmissionRefusal {
     }
 }
 
+/// A cause the last check before a call starts proved itself, named in `detail.reason`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalStartRefusalReason {
+    VaultHold,
+}
+
+impl FinalStartRefusalReason {
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::VaultHold => "vault_hold",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::VaultHold => VAULT_HOLD_MESSAGE,
+        }
+    }
+}
+
+/// A refusal from the last check before a call starts on the module. Only a
+/// vault hold that check read as set carries a reason; a lock, store or task
+/// failure also fails closed with plain `fed_not_exposed`, because then nobody
+/// knows whether the hold is set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FinalStartRefusal {
+    code: &'static str,
+    reason: Option<FinalStartRefusalReason>,
+}
+
+impl FinalStartRefusal {
+    fn plain(code: &'static str) -> Self {
+        Self { code, reason: None }
+    }
+
+    fn vault_hold() -> Self {
+        Self {
+            code: "fed_not_exposed",
+            reason: Some(FinalStartRefusalReason::VaultHold),
+        }
+    }
+}
+
 /// What an admitted call's dispatch task takes from its session.
 struct DispatchTask<D> {
     dispatch: Arc<D>,
@@ -1703,7 +1750,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         module: &str,
         name: &str,
         snapshot: &DispatchAuthoritySnapshot,
-    ) -> Result<Option<InboundDispatchGuard>, &'static str> {
+    ) -> Result<Option<InboundDispatchGuard>, FinalStartRefusal> {
         #[cfg(test)]
         {
             let wait = self
@@ -1731,21 +1778,25 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let _fence = store
                     .remote_vault_fence
                     .lock()
-                    .map_err(|_| "fed_not_exposed")?;
-                if !matches!(store.remote_pair_vault_hold(peer.public_key), Ok(None)) {
-                    return Err("fed_not_exposed");
+                    .map_err(|_| FinalStartRefusal::plain("fed_not_exposed"))?;
+                match store.remote_pair_vault_hold(peer.public_key) {
+                    Ok(None) => {}
+                    Ok(Some(_)) => return Err(FinalStartRefusal::vault_hold()),
+                    Err(_) => return Err(FinalStartRefusal::plain("fed_not_exposed")),
                 }
                 authority
                     .final_start_checked(&peer, surface, &module, &name, &snapshot)
                     .map(Some)
+                    .map_err(FinalStartRefusal::plain)
             })
             .await
-            .unwrap_or(Err("fed_not_exposed"));
+            .unwrap_or_else(|_| Err(FinalStartRefusal::plain("fed_not_exposed")));
         }
         match &self.authority {
             Some(authority) => authority
                 .final_start_checked(peer, surface, module, name, snapshot)
-                .map(Some),
+                .map(Some)
+                .map_err(FinalStartRefusal::plain),
             // The legacy constructor remains available for profile-only unit
             // tests. Runtime-created forwarders always install an authority and
             // therefore cannot take this compatibility path.
@@ -1759,18 +1810,21 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// check.
     fn final_start_refusal(
         &self,
-        code: &'static str,
+        refusal: FinalStartRefusal,
         module: &str,
         surface: CallSurfaceKind,
         name: &str,
         fenced_message: &'static str,
-    ) -> (&'static str, &'static str) {
-        if code != FED_NOT_READY {
-            (code, fenced_message)
+    ) -> (FinalStartRefusal, &'static str) {
+        if refusal.code != FED_NOT_READY {
+            let message = refusal
+                .reason
+                .map_or(fenced_message, FinalStartRefusalReason::message);
+            (refusal, message)
         } else if self.dispatch.permits_call(module, surface, name) {
-            (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
+            (refusal, MODULE_NOT_READY_MESSAGE)
         } else {
-            ("fed_not_exposed", fenced_message)
+            (FinalStartRefusal::plain("fed_not_exposed"), fenced_message)
         }
     }
 
@@ -1942,6 +1996,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         code: &str,
         message: &str,
         payload_len: Option<usize>,
+        reason: Option<FinalStartRefusalReason>,
     ) -> OutboundCallFrame {
         if refusal_proves_never_ran(code) {
             if let Some(decision) = self.answer_for_other_copy(call_meta).await {
@@ -1950,8 +2005,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
             }
         }
-        self.refuse_with_payload_len(peer, call, canonical_name, code, message, payload_len)
-            .await
+        self.refuse_with_payload_len(
+            peer,
+            call,
+            canonical_name,
+            code,
+            message,
+            payload_len,
+            reason,
+        )
+        .await
     }
 
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
@@ -2024,6 +2087,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                     "fed_bad_call",
                     "invalid call origin facts",
                     None,
+                    None,
                 )
                 .await,
             );
@@ -2040,6 +2104,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         "",
                         "fed_bad_call",
                         "invalid claim or non-computer claimant",
+                        None,
                         None,
                     )
                     .await,
@@ -2067,6 +2132,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         refusal.code,
                         &refusal.message,
                         refusal.payload_len,
+                        None,
                     )
                     .await,
                 );
@@ -2111,6 +2177,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             &canonical.name,
                             code,
                             message,
+                            None,
                             None,
                         )
                         .await,
@@ -2704,9 +2771,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await
         {
             Ok(guard) => guard,
-            Err(code) => {
-                let refusal = self.final_start_refusal(
-                    code,
+            Err(refusal) => {
+                let (refusal, message) = self.final_start_refusal(
+                    refusal,
                     &call.module,
                     surface_kind,
                     &canonical.name,
@@ -2721,9 +2788,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                         &call,
                         &call_meta,
                         &canonical.name,
-                        refusal.0,
-                        refusal.1,
+                        refusal.code,
+                        message,
                         None,
+                        refusal.reason,
                     )
                     .await,
                 );
@@ -3218,11 +3286,11 @@ impl<D: LocalDispatch> Forwarder<D> {
             .await
         {
             Ok(guard) => guard,
-            Err(code) => {
+            Err(refusal) => {
                 reservation.release();
                 drop(permit);
-                let refusal = self.final_start_refusal(
-                    code,
+                let (refusal, message) = self.final_start_refusal(
+                    refusal,
                     &call.module,
                     surface_kind,
                     &canonical.name,
@@ -3234,9 +3302,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                         &call,
                         &call_meta,
                         &canonical.name,
-                        refusal.0,
-                        refusal.1,
+                        refusal.code,
+                        message,
                         None,
+                        refusal.reason,
                     )
                     .await,
                 );
@@ -4014,16 +4083,19 @@ impl<D: LocalDispatch> Forwarder<D> {
         code: &str,
         message: &str,
     ) -> OutboundCallFrame {
-        self.refuse_with_payload_len(peer, call, canonical_name, code, message, None)
+        self.refuse_with_payload_len(peer, call, canonical_name, code, message, None, None)
             .await
     }
 
     /// Record a refusal without storing its body or message. A framed call's
-    /// known payload length stays in the audit detail alongside the code.
+    /// known payload length stays in the audit detail alongside the code. A
+    /// proven `reason` also goes into the error body's `detail` and the audit
+    /// detail, while the audit decision and outcome keep `code`.
     ///
     /// The frame carries its audit row: the session queues it on its audit
     /// queue, which writes the row before the frame reaches the wire, so the
     /// session's frame loop never waits for the store here.
+    #[allow(clippy::too_many_arguments)]
     async fn refuse_with_payload_len(
         &self,
         peer: &Peer,
@@ -4032,26 +4104,46 @@ impl<D: LocalDispatch> Forwarder<D> {
         code: &str,
         message: &str,
         payload_len: Option<usize>,
+        reason: Option<FinalStartRefusalReason>,
     ) -> OutboundCallFrame {
         tracing::info!(target: "forwarder", peer_id = %peer.public_key.fingerprint(),
             name = %fed_core::pairing::display_safe(&peer.name), module_name = %call.module,
             operation = canonical_name.is_empty().then(|| call.operation_for_refusal_log()).flatten().as_deref().unwrap_or(canonical_name),
             code,
             "refused a call from a peer");
+        let frame = OutboundCallFrame::error(&call.effect, code, message);
+        let frame = match reason {
+            Some(reason) => OutboundCallFrame {
+                body: serde_json::to_vec(&serde_json::json!({
+                    "code": code,
+                    "message": message,
+                    "detail": { "reason": reason.wire_name() },
+                }))
+                .expect("error body serialization cannot fail"),
+                ..frame
+            },
+            None => frame,
+        };
+        let audit_detail = match reason {
+            Some(reason) => {
+                let mut detail: Value =
+                    serde_json::from_str(&AuditEvent::refusal_detail(code, payload_len))
+                        .expect("refusal audit detail is a JSON object");
+                detail["reason"] = serde_json::Value::from(reason.wire_name());
+                detail.to_string()
+            }
+            None => AuditEvent::refusal_detail(code, payload_len),
+        };
         let event = self.audit_event(
             &call.effect,
             &call.module,
             canonical_name,
             (code, Some(code)),
-            Some(AuditEvent::refusal_detail(code, payload_len)),
+            Some(audit_detail),
         );
-        cap_compliant_terminal(
-            OutboundCallFrame::error(&call.effect, code, message),
-            "fed_internal",
-            self.peer_max_body_bytes,
-        )
-        .0
-        .with_pending_audit(event)
+        cap_compliant_terminal(frame, "fed_internal", self.peer_max_body_bytes)
+            .0
+            .with_pending_audit(event)
     }
 
     /// A recorded effect's terminal, replayed. Like a refusal, it carries its
@@ -11657,33 +11749,36 @@ mod tests {
         let message = "authority changed before dispatch";
         assert_eq!(
             fwd.final_start_refusal(
-                FED_NOT_READY,
+                FinalStartRefusal::plain(FED_NOT_READY),
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
                 message
             ),
-            (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
+            (
+                FinalStartRefusal::plain(FED_NOT_READY),
+                MODULE_NOT_READY_MESSAGE
+            )
         );
         assert_eq!(
             fwd.final_start_refusal(
-                "fed_admission_fenced",
+                FinalStartRefusal::plain("fed_admission_fenced"),
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
                 message
             ),
-            ("fed_admission_fenced", message)
+            (FinalStartRefusal::plain("fed_admission_fenced"), message)
         );
         assert_eq!(
             fwd.final_start_refusal(
-                FED_NOT_READY,
+                FinalStartRefusal::plain(FED_NOT_READY),
                 "claustrum",
                 CallSurfaceKind::Management,
                 "op",
                 message
             ),
-            ("fed_not_exposed", message)
+            (FinalStartRefusal::plain("fed_not_exposed"), message)
         );
         std::fs::remove_dir_all(dir).ok();
     }
