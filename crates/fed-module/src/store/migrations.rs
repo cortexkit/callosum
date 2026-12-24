@@ -2186,4 +2186,19 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 CHECK (gone_from_account IN (0, 1));
         ",
     },
+    // The cards of settings requests that may wait for days, so that a request
+    // finds its card again after a restart of either side.
+    Migration {
+        version: WAITING_CARD_SCHEMA,
+        statements: "
+            CREATE TABLE waiting_cards (
+                plan_digest TEXT PRIMARY KEY NOT NULL,
+                correlation TEXT NOT NULL UNIQUE,
+                dedup_key TEXT NOT NULL,
+                filed_ms INTEGER NOT NULL CHECK (filed_ms >= 0),
+                elicitation_id TEXT CHECK (elicitation_id != ''),
+                settled_ms INTEGER CHECK (settled_ms >= 0)
+            );
+        ",
+    },
 ];

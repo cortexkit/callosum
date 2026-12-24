@@ -55,6 +55,13 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 | `MAX_ALERT_LIFECYCLES`, `ALERT_CALL_TIMEOUT` | 64 phone alerts (two phones per allowed hold on average); 5 s per local call | `crates/fed-module/src/presence.rs` `PresenceRegistry::start_confirmation_alert`, `ConfirmationAlert::spawn_call` | Bounded best-effort work. Alerts sent after a lost connection count too. Each admitted alert reserves room for its withdrawal, so waiting and withdrawal can overlap (at most two calls per slot). Both must finish before the slot is released after the hold ends. | Drop and log new waiting alerts at capacity; never queue them or take away an admitted alert's withdrawal slot. |
 | `MAX_ENDED_REFS`, `ENDED_REF_TTL_MS` | 256 references; retained no later than five minutes past original expiry | `crates/fed-module/src/presence.rs` `State::finish`, `State::prune_ended` | Ended any-device requests remembered for `callosum.presence_request_status`. | Oldest ended entries are evicted first at capacity; evicted or expired references return `unknown`. |
 
+## Settings approvals
+
+| Name | Value | Definition | Bounds | On limit |
+|---|---|---|---|---|
+| `MAX_OPEN_REQUESTS` | 4 requests | `crates/fed-module/src/config_consent.rs` `MAX_OPEN_REQUESTS`, `ConsentHandler::handle_short` | Open `consent/v1` requests without `waits`. | The daemon gets `approval_surface_unavailable`. |
+| `MAX_WAITING_REQUESTS` | 2 requests | `crates/fed-module/src/config_consent_waiting.rs` `MAX_WAITING_REQUESTS`, `ConsentHandler::handle_waiting` | Open `consent/v1` requests with `waits: true`: one and the one that replaces it, beside the four without. | As above. |
+
 ## Deadlines and timeouts
 
 | Name | Value | Definition | Bounds | When it fires |

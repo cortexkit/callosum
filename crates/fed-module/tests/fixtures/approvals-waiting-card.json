@@ -1,0 +1,503 @@
+{
+ "filing": {
+  "method": "consent.request",
+  "params": {
+   "binding": {
+    "correlation": "fake-correlation"
+   },
+   "config_plan": {
+    "apply": {
+     "modules": [],
+     "operation": "change",
+     "review": null,
+     "rollback_to": null
+    },
+    "base_revision": "42",
+    "changes": [
+     {
+      "apply": "live",
+      "module_id": "example-module",
+      "new": true,
+      "new_source": "project",
+      "old": false,
+      "old_source": "default",
+      "path": "settings.enabled",
+      "project_id": "example-project"
+     }
+    ],
+    "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+   },
+   "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "kind": "config_plan"
+  },
+  "reply": {
+   "result": {
+    "elicitation_id": "el_1"
+   }
+  }
+ },
+ "repeat": {
+  "method": "consent.request",
+  "params": {
+   "binding": {
+    "correlation": "fake-correlation"
+   },
+   "config_plan": {
+    "apply": {
+     "modules": [],
+     "operation": "change",
+     "review": null,
+     "rollback_to": null
+    },
+    "base_revision": "42",
+    "changes": [
+     {
+      "apply": "live",
+      "module_id": "example-module",
+      "new": true,
+      "new_source": "project",
+      "old": false,
+      "old_source": "default",
+      "path": "settings.enabled",
+      "project_id": "example-project"
+     }
+    ],
+    "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+   },
+   "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+   "kind": "config_plan"
+  },
+  "reply": {
+   "result": {
+    "elicitation_id": "el_1"
+   }
+  }
+ },
+ "requester_read": {
+  "method": "consent.await",
+  "params": {
+   "elicitation_id": "el_1",
+   "timeout_ms": 0
+  },
+  "reply": {
+   "result": {
+    "answer_seq": 1,
+    "answered_at_ms": 259210000,
+    "answered_choice_id": "approve",
+    "answered_device": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "answered_uptime_ms": 0,
+    "binding": {
+     "correlation": "fake-correlation"
+    },
+    "config_plan": {
+     "apply": {
+      "modules": [],
+      "operation": "change",
+      "review": null,
+      "rollback_to": null
+     },
+     "base_revision": "42",
+     "changes": [
+      {
+       "apply": "live",
+       "module_id": "example-module",
+       "new": true,
+       "new_source": "project",
+       "old": false,
+       "old_source": "default",
+       "path": "settings.enabled",
+       "project_id": "example-project"
+      }
+     ],
+     "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+    },
+    "created_at_ms": 10000,
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "default": "decline",
+    "elicitation_id": "el_1",
+    "facts": [],
+    "kind": "config_plan",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+     {
+      "effect": "choose",
+      "id": "approve",
+      "label": "Approve"
+     },
+     {
+      "effect": "decline",
+      "id": "decline",
+      "label": "Decline"
+     }
+    ],
+    "prompt": "Review this computer's settings changes.",
+    "requester_label": "reserved:callosum",
+    "scope": {},
+    "signature_b64url": "AQIDBA",
+    "state": "answered",
+    "statement": "eyJiYXNlX3JldmlzaW9uIjoiNDIiLCJjb21wdXRlciI6IjAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEiLCJkZWNpc2lvbiI6ImFwcHJvdmVkIiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJlbGljaXRhdGlvbl9pZCI6ImVsXzEiLCJpc3N1ZWRfYXRfbXMiOiIxMDAwMCIsInBhaXJpbmdfaWQiOiIwZjFlMmQzYy00YjVhLTY5NzgtODc5Ni1hNWI0YzNkMmUxZjA6MSIsInBsYW5fZGlnZXN0Ijoic2hhMjU2OmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJyb3VuZCI6IjAiLCJ2IjoiY2stY29uZmlnLWNvbnNlbnQvdjMifQ",
+    "subject": {
+     "label": "This computer's settings"
+    },
+    "target": {
+     "kind": "config_plan",
+     "label": "This computer's settings"
+    },
+    "title": "Settings change approval",
+    "urgency": "normal"
+   }
+  }
+ },
+ "report": {
+  "method": "consent.report_unverified",
+  "params": {
+   "answer_seq": 1,
+   "code": "time",
+   "elicitation_id": "el_1"
+  },
+  "reply": {
+   "result": {
+    "answer_seq": 1,
+    "binding": {
+     "correlation": "fake-correlation"
+    },
+    "config_plan": {
+     "apply": {
+      "modules": [],
+      "operation": "change",
+      "review": null,
+      "rollback_to": null
+     },
+     "base_revision": "42",
+     "changes": [
+      {
+       "apply": "live",
+       "module_id": "example-module",
+       "new": true,
+       "new_source": "project",
+       "old": false,
+       "old_source": "default",
+       "path": "settings.enabled",
+       "project_id": "example-project"
+      }
+     ],
+     "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+    },
+    "created_at_ms": 10000,
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "default": "decline",
+    "elicitation_id": "el_1",
+    "facts": [],
+    "kind": "config_plan",
+    "late_execution": "notify_only",
+    "material_damage": false,
+    "on_expiry": "deny",
+    "options": [
+     {
+      "effect": "choose",
+      "id": "approve",
+      "label": "Approve"
+     },
+     {
+      "effect": "decline",
+      "id": "decline",
+      "label": "Decline"
+     }
+    ],
+    "prompt": "Review this computer's settings changes.",
+    "requester_label": "reserved:callosum",
+    "round": 1,
+    "scope": {},
+    "state": "pending",
+    "subject": {
+     "label": "This computer's settings"
+    },
+    "target": {
+     "kind": "config_plan",
+     "label": "This computer's settings"
+    },
+    "title": "Settings change approval",
+    "unverified": {
+     "code": "time",
+     "reported_at_ms": 259210000
+    },
+    "urgency": "normal"
+   }
+  }
+ },
+ "replacing_filings": [
+  {
+   "method": "consent.request",
+   "params": {
+    "binding": {
+     "correlation": "fake-correlation"
+    },
+    "config_plan": {
+     "apply": {
+      "modules": [],
+      "operation": "change",
+      "review": null,
+      "rollback_to": null
+     },
+     "base_revision": "42",
+     "changes": [
+      {
+       "apply": "live",
+       "module_id": "example-module",
+       "new": true,
+       "new_source": "project",
+       "old": false,
+       "old_source": "default",
+       "path": "settings.enabled",
+       "project_id": "example-project"
+      }
+     ],
+     "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+    },
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "kind": "config_plan"
+   },
+   "reply": {
+    "result": {
+     "elicitation_id": "el_1"
+    }
+   }
+  },
+  {
+   "method": "consent.request",
+   "params": {
+    "binding": {
+     "correlation": "fake-correlation"
+    },
+    "config_plan": {
+     "apply": {
+      "modules": [],
+      "operation": "change",
+      "review": null,
+      "rollback_to": null
+     },
+     "base_revision": "43",
+     "changes": [
+      {
+       "apply": "live",
+       "module_id": "example-module",
+       "new": true,
+       "new_source": "project",
+       "old": false,
+       "old_source": "default",
+       "path": "settings.enabled",
+       "project_id": "example-project"
+      }
+     ],
+     "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+    },
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "kind": "config_plan"
+   },
+   "reply": {
+    "result": {
+     "elicitation_id": "el_2"
+    }
+   }
+  },
+  {
+   "method": "consent.request",
+   "params": {
+    "binding": {
+     "correlation": "fake-correlation"
+    },
+    "config_plan": {
+     "apply": {
+      "modules": [],
+      "operation": "change",
+      "review": null,
+      "rollback_to": null
+     },
+     "base_revision": "44",
+     "changes": [
+      {
+       "apply": "live",
+       "module_id": "example-module",
+       "new": true,
+       "new_source": "project",
+       "old": false,
+       "old_source": "default",
+       "path": "settings.enabled",
+       "project_id": "example-project"
+      }
+     ],
+     "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+    },
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+    "kind": "config_plan"
+   },
+   "reply": {
+    "result": {
+     "elicitation_id": "el_3"
+    }
+   }
+  }
+ ],
+ "found_by_key": {
+  "answered": {
+   "method": "consent.get",
+   "params": {
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+   },
+   "reply": {
+    "result": {
+     "answer_seq": 1,
+     "answered_at_ms": 10000,
+     "answered_choice_id": "approve",
+     "answered_device": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "answered_uptime_ms": 0,
+     "binding": {
+      "correlation": "fake-correlation"
+     },
+     "config_plan": {
+      "apply": {
+       "modules": [],
+       "operation": "change",
+       "review": null,
+       "rollback_to": null
+      },
+      "base_revision": "42",
+      "changes": [
+       {
+        "apply": "live",
+        "module_id": "example-module",
+        "new": true,
+        "new_source": "project",
+        "old": false,
+        "old_source": "default",
+        "path": "settings.enabled",
+        "project_id": "example-project"
+       }
+      ],
+      "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+     },
+     "created_at_ms": 10000,
+     "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+     "default": "decline",
+     "elicitation_id": "el_1",
+     "facts": [],
+     "kind": "config_plan",
+     "late_execution": "notify_only",
+     "material_damage": false,
+     "on_expiry": "deny",
+     "options": [
+      {
+       "effect": "choose",
+       "id": "approve",
+       "label": "Approve"
+      },
+      {
+       "effect": "decline",
+       "id": "decline",
+       "label": "Decline"
+      }
+     ],
+     "prompt": "Review this computer's settings changes.",
+     "requester_label": "reserved:callosum",
+     "scope": {},
+     "signature_b64url": "AQIDBA",
+     "state": "answered",
+     "statement": "eyJiYXNlX3JldmlzaW9uIjoiNDIiLCJjb21wdXRlciI6IjAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEiLCJkZWNpc2lvbiI6ImFwcHJvdmVkIiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCJlbGljaXRhdGlvbl9pZCI6ImVsXzEiLCJpc3N1ZWRfYXRfbXMiOiIxMDAwMCIsInBhaXJpbmdfaWQiOiIwZjFlMmQzYy00YjVhLTY5NzgtODc5Ni1hNWI0YzNkMmUxZjA6MSIsInBsYW5fZGlnZXN0Ijoic2hhMjU2OmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWIiLCJyb3VuZCI6IjAiLCJ2IjoiY2stY29uZmlnLWNvbnNlbnQvdjMifQ",
+     "subject": {
+      "label": "This computer's settings"
+     },
+     "target": {
+      "kind": "config_plan",
+      "label": "This computer's settings"
+     },
+     "title": "Settings change approval",
+     "urgency": "normal"
+    }
+   }
+  },
+  "before_the_filing": {
+   "method": "consent.get",
+   "params": {
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+   },
+   "reply": {
+    "error": {
+     "code": "elicitation_not_found",
+     "message": "no card was filed under this key"
+    }
+   }
+  },
+  "open": {
+   "method": "consent.get",
+   "params": {
+    "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+   },
+   "reply": {
+    "result": {
+     "answer_seq": 0,
+     "binding": {
+      "correlation": "fake-correlation"
+     },
+     "config_plan": {
+      "apply": {
+       "modules": [],
+       "operation": "change",
+       "review": null,
+       "rollback_to": null
+      },
+      "base_revision": "42",
+      "changes": [
+       {
+        "apply": "live",
+        "module_id": "example-module",
+        "new": true,
+        "new_source": "project",
+        "old": false,
+        "old_source": "default",
+        "path": "settings.enabled",
+        "project_id": "example-project"
+       }
+      ],
+      "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+     },
+     "created_at_ms": 10000,
+     "dedup_key": "config-plan:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+     "default": "decline",
+     "elicitation_id": "el_1",
+     "facts": [],
+     "kind": "config_plan",
+     "late_execution": "notify_only",
+     "material_damage": false,
+     "on_expiry": "deny",
+     "options": [
+      {
+       "effect": "choose",
+       "id": "approve",
+       "label": "Approve"
+      },
+      {
+       "effect": "decline",
+       "id": "decline",
+       "label": "Decline"
+      }
+     ],
+     "prompt": "Review this computer's settings changes.",
+     "requester_label": "reserved:callosum",
+     "scope": {},
+     "state": "pending",
+     "subject": {
+      "label": "This computer's settings"
+     },
+     "target": {
+      "kind": "config_plan",
+      "label": "This computer's settings"
+     },
+     "title": "Settings change approval",
+     "urgency": "normal"
+    }
+   }
+  }
+ }
+}

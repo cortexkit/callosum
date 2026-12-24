@@ -3639,6 +3639,48 @@ advertises `config-plan-local/v1` in its live catalog. If none of these keys
 can answer, Connected Devices returns `approval_surface_unavailable` to the
 daemon without filing a card.
 
+**Waiting requests.** Connected Devices lists `consent.waits/v1` in the
+`control_ops` of its HELLO beside `consent/v1`. No request comes under that name:
+it says that a `consent/v1` request may carry these members beside `plan`. None of
+them is part of the plan's digest.
+
+| Member | Meaning |
+| --- | --- |
+| `waits` | `true`: the card has no deadline, and the request stays open until a person has answered or the card is gone. Without it, or with `false`, the card ends after five minutes and every end without an approval is `declined`. |
+| `replaces` | Only with `waits`: the `plan_digest` of the earlier waiting request whose place this one takes. The daemon sends no CANCEL for that one; it's answered `expired` once the new card is there. |
+| `field_texts`, `field_directions` | With or without `waits`: two lists, each with one entry for every entry of `plan.changeset.fields` in the same order, which say each change in words. Connected Devices doesn't read them and passes each on as a member of the same name beside `config_plan` in the filing, if Approvals provides `config-plan-texts/v1`. A list with another number of entries or with more than 32 KiB, or a value that isn't a list, is left out. The card is filed all the same. |
+
+A waiting request is answered with one of these:
+
+| Answer | When |
+| --- | --- |
+| `approved` | A person approved, and the statement passed every check. |
+| `declined` | A person pressed Decline. Nothing else is `declined`. |
+| `expired` | Every other end of the card: somebody else withdrew it, a newer request took its place, or it couldn't be reopened after a refused approval. |
+| error `approval_surface_unavailable` | No device can answer, two waiting requests are open already, or Approvals can't be reached or doesn't provide `config-plan-no-expiry/v1`. The daemon asks again later. |
+| error `approval_plan_too_large` | The plan doesn't fit on the card. Asking again doesn't help. |
+| error `invalid_request` | The request contradicts itself: its digest, revision or input vector isn't the plan's, `replaces` names its own plan, or a member can't be read. |
+
+The card is filed without `expires_in_ms`. An approval's `issued_at_ms` must be no
+earlier than the first filing and no later than now, with the usual 30 seconds of
+clock skew on both sides. All other checks are those of a card with a deadline.
+
+After a restart of either side the daemon sends the same request again. Connected
+Devices finds the card by the plan's digest and goes on with it, so an answer given
+meanwhile counts. If Approvals no longer has the card, a new one is filed. An answer
+that Connected Devices has given may have got lost with the connection, so its next
+process gives it once more. Within one process, a new request for an answered plan
+asks the person again.
+
+A CANCEL for a waiting request withdraws its card, a lost connection doesn't. To tell
+them apart, Connected Devices calls the daemon once after either: only a connection
+that still works answers. A CANCEL after the daemon has announced that it will stop
+Connected Devices keeps the card too. Two minutes after its start, Connected Devices
+withdraws every card for which no request has come. If its filing was never
+confirmed, the card is looked up with `consent.get {"dedup_key"}`, for which
+Approvals must provide `consent-get-by-key/v1`. Without that, the row is kept for a
+later request, at most 30 days.
+
 The daemon's plan carries the core service's settings file, and a module's
 settings declaration, as whole documents before and after the change. In the
 card's `policy_changes` rows of kind `subc_jsonc` and `declaration`, `old` and
@@ -4689,3 +4731,4 @@ the test-vector set that publishes them.
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
+| `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |

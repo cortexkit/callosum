@@ -23,6 +23,9 @@
 //!    to the card with `consent.report_unverified`, which reopens it so the
 //!    person can try again while time remains. Anything else is declined.
 //!
+//! That is a request without `waits`. One with `waits: true` has no deadline
+//! and outlives restarts of both sides; [`waiting`] has its rules.
+//!
 //! Callosum's own module handler connects the SDK's channel-0 control hook to
 //! [`ConsentHandler::serve_control_request`], including cancellation. Advertising
 //! and serving `consent/v1` stay gated by [`CONSENT_V1_SERVED`] until the card
@@ -49,6 +52,13 @@ use crate::roster::DeviceClass;
 use crate::store::FedStore;
 use crate::subc::{CatalogClient, LocalManagementCall};
 
+#[path = "config_consent_waiting.rs"]
+mod waiting;
+pub use waiting::{
+    EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_REQUESTS, PLAN_TOO_LARGE, WAITS_V1,
+};
+use waiting::{RequestExtras, WaitingCards};
+
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
 /// what makes the daemon send it settings approvals. A card this handler files
 /// can reopen as a new round after a refused approval, so it may only be on
@@ -61,7 +71,10 @@ pub const CONSENT_V1_SERVED: bool = true;
 /// the plan instead of counting the request as declined.
 pub const SURFACE_UNAVAILABLE: &str = "approval_surface_unavailable";
 
-/// The daemon gives a settings approval at most five minutes.
+const INVALID_REQUEST: &str = "invalid_request";
+
+/// The daemon gives a settings approval at most five minutes, unless the
+/// request waits.
 pub const MAX_BUDGET: Duration = Duration::from_millis(300_000);
 
 /// Cingulate bounds one `consent.await` call at 120 seconds.
@@ -76,6 +89,9 @@ pub const MAX_OPEN_REQUESTS: usize = 4;
 const CINGULATE: &str = "cingulate";
 const LOCAL_CONFIG_PLAN_CAPABILITY: &str = "config-plan-local/v1";
 const CONFIG_PLAN_FILES_CAPABILITY: &str = "config-plan-files/v1";
+const CONFIG_PLAN_TEXTS_CAPABILITY: &str = "config-plan-texts/v1";
+const CONFIG_PLAN_NO_EXPIRY_CAPABILITY: &str = "config-plan-no-expiry/v1";
+const GET_BY_KEY_CAPABILITY: &str = "consent-get-by-key/v1";
 
 /// Bound on one filing, report or withdrawal call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,6 +102,16 @@ const AWAIT_MARGIN: Duration = Duration::from_secs(5);
 /// Pause before retrying an await that failed, or that came back pending well
 /// before its wait bound, so a failing Cingulate is not called in a tight loop.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// The pause grows up to this for a card without a deadline: Approvals may stay
+/// away for hours.
+const MAX_RETRY_PAUSE: Duration = Duration::from_secs(30);
+
+/// The card option a person picks to decline.
+const DECLINE_OPTION: &str = "decline";
+
+/// Approvals' code for an id that it doesn't know, or that isn't Callosum's.
+const NOT_OWNER_CODE: &str = "elicitation_not_owner";
 
 /// After one of these Approvals never answers for the card again, so neither a
 /// wait on it nor a report about it is repeated.
@@ -98,9 +124,11 @@ const FINAL_CARD_CODES: [&str; 4] = [
 
 /// The HELLO `control_ops` callosum adds beyond the SDK's own, given whether
 /// `consent/v1` is served. The SDK adapter passes [`CONSENT_V1_SERVED`].
+/// [`WAITS_V1`] only tells the daemon that a `consent/v1` request may carry
+/// `waits`; no request comes under that name.
 pub fn extra_control_ops(consent_served: bool) -> Vec<&'static str> {
     if consent_served {
-        vec![CONSENT_V1]
+        vec![CONSENT_V1, WAITS_V1]
     } else {
         Vec::new()
     }
@@ -158,13 +186,19 @@ impl ServiceError {
 }
 
 /// What the running Approvals can do with a `config_plan` card, from one read
-/// of its live catalog entry. An unreadable catalog counts as neither.
+/// of its live catalog entry. An unreadable catalog counts as none of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConfigPlanSupport {
     /// It can route a local Desktop answer.
     pub local_answers: bool,
     /// It accepts `files`, `safety_level` and `replaces_unreadable_settings`.
     pub files: bool,
+    /// It accepts `field_texts` and `field_directions` beside the plan.
+    pub texts: bool,
+    /// It accepts a card without `expires_in_ms`.
+    pub no_expiry: bool,
+    /// Its `consent.get` finds a card by the `dedup_key` it was filed under.
+    pub get_by_key: bool,
 }
 
 /// One management call to another local module, as callosum. Production
@@ -219,15 +253,24 @@ impl ModuleService for ManagementService {
         let Some(catalog) = &self.catalog else {
             return ConfigPlanSupport::default();
         };
-        let [local_answers, files] = catalog
+        let [local_answers, files, texts, no_expiry, get_by_key] = catalog
             .running_module_provides(
                 self.module,
-                [LOCAL_CONFIG_PLAN_CAPABILITY, CONFIG_PLAN_FILES_CAPABILITY],
+                [
+                    LOCAL_CONFIG_PLAN_CAPABILITY,
+                    CONFIG_PLAN_FILES_CAPABILITY,
+                    CONFIG_PLAN_TEXTS_CAPABILITY,
+                    CONFIG_PLAN_NO_EXPIRY_CAPABILITY,
+                    GET_BY_KEY_CAPABILITY,
+                ],
             )
             .await;
         ConfigPlanSupport {
             local_answers,
             files,
+            texts,
+            no_expiry,
+            get_by_key,
         }
     }
 
@@ -298,8 +341,15 @@ fn lifetime_ms(remaining: Duration) -> u64 {
 
 /// How a wait on the card ended.
 enum Settled {
+    /// A person approved, and every check of the statement passed.
     Approved,
+    /// A person pressed Decline. For a request that doesn't wait, `Unknown` and
+    /// `Over` count as this too.
     Declined,
+    /// Approvals has no such card, and it didn't in this wait's first read.
+    Unknown,
+    /// The card can't be answered any more, and no person has declined it.
+    Over,
     Cancelled,
     Expired,
 }
@@ -310,6 +360,7 @@ pub struct ConsentHandler {
     directory: Arc<dyn PhoneDirectory>,
     computer_hex: String,
     open_requests: Arc<Semaphore>,
+    waiting: Option<Arc<WaitingCards>>,
     clock: fn() -> u64,
 }
 
@@ -326,6 +377,7 @@ impl ConsentHandler {
             directory,
             computer_hex: computer.to_hex(),
             open_requests: Arc::new(Semaphore::new(MAX_OPEN_REQUESTS)),
+            waiting: None,
             clock: fed_core::time::now_ms,
         }
     }
@@ -347,14 +399,21 @@ impl ConsentHandler {
         body: Value,
         cancel: CancellationToken,
     ) -> Result<Value, (&'static str, String)> {
-        let request: ConsentRequest = serde_json::from_value(body).map_err(|_| {
+        let extras = RequestExtras::read(&body);
+        let request: Option<ConsentRequest> = serde_json::from_value(body).ok();
+        let (Some(request), Some(extras)) = (request, extras) else {
             tracing::warn!(target: "consent", "a consent/v1 request could not be decoded");
-            (
-                "invalid_request",
+            return Err((
+                INVALID_REQUEST,
                 "consent/v1 request could not be decoded".to_string(),
-            )
-        })?;
-        match self.handle(request, MAX_BUDGET, cancel).await {
+            ));
+        };
+        let reply = if extras.waits {
+            self.handle_waiting(request, extras, cancel).await
+        } else {
+            self.handle_short(request, extras, MAX_BUDGET, cancel).await
+        };
+        match reply {
             ConsentReply::Response(response) => serde_json::to_value(response).map_err(|_| {
                 (
                     "internal",
@@ -365,14 +424,25 @@ impl ConsentHandler {
         }
     }
 
-    /// Serve one request. `budget` is what remains of the daemon's wait for
-    /// it (capped at [`MAX_BUDGET`]); `cancel` fires when the daemon sends
+    /// Serve one request that doesn't wait. `budget` is what remains of the daemon's
+    /// wait for it (capped at [`MAX_BUDGET`]); `cancel` fires when the daemon sends
     /// CANCEL for the request. After a cancel nothing is approved: the card
     /// is withdrawn and the reply, which the daemon no longer reads, is a
     /// decline.
     pub async fn handle(
         &self,
         request: ConsentRequest,
+        budget: Duration,
+        cancel: CancellationToken,
+    ) -> ConsentReply {
+        self.handle_short(request, RequestExtras::default(), budget, cancel)
+            .await
+    }
+
+    async fn handle_short(
+        &self,
+        request: ConsentRequest,
+        extras: RequestExtras,
         budget: Duration,
         cancel: CancellationToken,
     ) -> ConsentReply {
@@ -401,12 +471,14 @@ impl ConsentHandler {
             .await
             .unwrap_or_default();
         // A live capability read is needed only for a local-only filing and for
-        // a plan with something that Approvals may not accept yet. One read
+        // a request with something that Approvals may not accept yet. One read
         // answers both. The key may have been removed while that read was in
         // flight, so check again.
         let mut support = ConfigPlanSupport::default();
         let mut any_key = paired_key;
-        if local_candidate || (paired_key && has_plan_facts(&request.plan.changeset.apply_plan)) {
+        let needs_support =
+            has_plan_facts(&request.plan.changeset.apply_plan) || !extras.texts.is_empty();
+        if local_candidate || (paired_key && needs_support) {
             support = self.cingulate.config_plan_support().await;
             let directory = Arc::clone(&self.directory);
             any_key = crate::blocking::run_blocking("consent key check", move || {
@@ -429,6 +501,7 @@ impl ConsentHandler {
         // Approvals returns the pending card for a repeated key. The key is
         // separate from the correlation, which only the binding may carry.
         params["dedup_key"] = json!(hex::encode(rand::random::<[u8; 16]>()));
+        extras.add_texts(&mut params, &request, support);
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
         let mut filed = self.file_card(&params).await;
@@ -470,7 +543,9 @@ impl ConsentHandler {
                 tracing::info!(target: "consent", "an eligible device approved the settings change");
                 ConsentReply::Response(ConsentResponse::new(&request, ConsentDecision::Approved))
             }
-            Settled::Declined => ConsentReply::declined(&request),
+            Settled::Declined | Settled::Unknown | Settled::Over => {
+                ConsentReply::declined(&request)
+            }
             Settled::Approved | Settled::Cancelled | Settled::Expired => {
                 self.withdraw(&elicitation_id).await;
                 ConsentReply::declined(&request)
@@ -522,13 +597,39 @@ impl ConsentHandler {
         card: &CardBinding,
         deadline: Instant,
     ) -> Settled {
+        match self.follow_card(elicitation_id, card, Some(deadline)).await {
+            // A request that doesn't wait can only be answered with yes or no.
+            Settled::Unknown | Settled::Over => Settled::Declined,
+            settled => settled,
+        }
+    }
+
+    /// Without a deadline, the wait goes on for as long as the card is open.
+    async fn follow_card(
+        &self,
+        elicitation_id: &str,
+        card: &CardBinding,
+        deadline: Option<Instant>,
+    ) -> Settled {
         let mut unconfirmed_report: Option<(u64, Check)> = None;
+        let mut card_read = false;
+        let mut retry_pause = RETRY_PAUSE;
+        // A wait without a deadline also ends when Approvals has never heard of the
+        // card, or it would go on for good. A short wait ends with its budget.
+        let ends_card = |error: &ServiceError| {
+            error.ends_card()
+                || (deadline.is_none() && error.code.as_deref() == Some(NOT_OWNER_CODE))
+        };
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let slice = match deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(AWAIT_SLICE),
+                None => AWAIT_SLICE,
+            };
+            if slice.is_zero() {
                 return Settled::Expired;
             }
-            let slice = remaining.min(AWAIT_SLICE);
             let asked = Instant::now();
             let record = match self
                 .cingulate
@@ -542,20 +643,36 @@ impl ConsentHandler {
                 )
                 .await
             {
-                Ok(record) => record,
-                Err(error) if error.ends_card() => {
-                    // The daemon knows only approved and declined, so this
-                    // line is the only place that says nobody declined.
-                    tracing::warn!(target: "consent",
-                        code = error.code.as_deref().unwrap_or("none"),
-                        "the approval card can no longer be answered; declining the settings change");
-                    return Settled::Declined;
+                Ok(record) => {
+                    card_read = true;
+                    retry_pause = RETRY_PAUSE;
+                    record
+                }
+                Err(error) if ends_card(&error) => {
+                    let code = error.code.as_deref().unwrap_or("none");
+                    if deadline.is_some() {
+                        // The daemon hears a decline here, so this line is the
+                        // only place that says nobody declined.
+                        tracing::warn!(target: "consent", code,
+                            "the approval card can no longer be answered; declining the settings change");
+                    } else {
+                        tracing::warn!(target: "consent", code,
+                            "the waiting approval card can no longer be answered");
+                    }
+                    return if card_read {
+                        Settled::Over
+                    } else {
+                        Settled::Unknown
+                    };
                 }
                 Err(error) => {
                     tracing::debug!(target: "consent",
                         code = error.code.as_deref().unwrap_or("none"),
                         "waiting on the approval card failed; retrying");
-                    tokio::time::sleep(RETRY_PAUSE).await;
+                    tokio::time::sleep(retry_pause).await;
+                    if deadline.is_none() {
+                        retry_pause = (retry_pause * 2).min(MAX_RETRY_PAUSE);
+                    }
                     continue;
                 }
             };
@@ -568,12 +685,12 @@ impl ConsentHandler {
                     continue;
                 }
                 Some("answered") => {}
-                _ => return Settled::Declined,
+                _ => return Settled::Over,
             }
-            if record["answered_choice_id"].as_str()
-                != Some(crate::consent_statement::APPROVE_OPTION)
-            {
-                return Settled::Declined;
+            match record["answered_choice_id"].as_str() {
+                Some(crate::consent_statement::APPROVE_OPTION) => {}
+                Some(DECLINE_OPTION) => return Settled::Declined,
+                _ => return Settled::Over,
             }
             let answer_seq = record["answer_seq"].as_u64();
             let (answer_seq, check) = match (unconfirmed_report, answer_seq) {
@@ -584,15 +701,21 @@ impl ConsentHandler {
                     tokio::time::sleep(RETRY_PAUSE).await;
                     continue;
                 }
-                (Some(_), None) => return Settled::Declined,
+                (Some(_), None) => return Settled::Over,
                 (_, seq) => {
-                    let Err(check) = self.check_answer(&record, card).await else {
+                    let mut card = card.clone();
+                    if deadline.is_none() {
+                        // Without a deadline, an approval may be signed at any
+                        // time until now.
+                        card.expires_at_ms = (self.clock)();
+                    }
+                    let Err(check) = self.check_answer(&record, &card).await else {
                         return Settled::Approved;
                     };
                     tracing::warn!(target: "consent", reason = check.name(),
                         "refused a settings approval because one of its checks failed");
                     let Some(seq) = seq else {
-                        return Settled::Declined;
+                        return Settled::Over;
                     };
                     (seq, check)
                 }
@@ -613,10 +736,10 @@ impl ConsentHandler {
                 Ok(_) => unconfirmed_report = None,
                 Err(error) => {
                     let code = error.code.as_deref();
-                    if error.ends_card() {
+                    if ends_card(&error) {
                         tracing::warn!(target: "consent", code,
                             "could not reopen the approval card after a refused approval");
-                        return Settled::Declined;
+                        return Settled::Over;
                     }
                     // A report may commit before its reply is lost. Follow
                     // the card and retry only if it still shows this answer.
@@ -713,7 +836,7 @@ pub fn filing_params(
     expires_in_ms: u64,
     files_supported: bool,
 ) -> Result<Value, ConsentReply> {
-    build_filing(request, correlation, expires_in_ms, files_supported).map_err(|()| {
+    build_filing(request, correlation, Some(expires_in_ms), files_supported).map_err(|()| {
         ConsentReply::unavailable("the plan exceeds or does not fit the approval card")
     })
 }
@@ -775,15 +898,16 @@ fn decimal(value: &Value) -> FilingResult<String> {
     Ok(s.to_string())
 }
 
+/// Without `expires_in_ms` the card has no deadline.
 fn build_filing(
     request: &ConsentRequest,
     correlation: &str,
-    expires_in_ms: u64,
+    expires_in_ms: Option<u64>,
     files_supported: bool,
 ) -> FilingResult<Value> {
     let base_revision = request.base_revision.to_string();
     let changeset = &request.plan.changeset;
-    fits((1..=300_000).contains(&expires_in_ms))?;
+    fits(expires_in_ms.is_none_or(|ms| (1..=300_000).contains(&ms)))?;
     fits(changeset.fields.len() <= 64)?;
     let changes: Vec<Value> = changeset.fields.iter().map(change_row).collect();
     for row in &changes {
@@ -968,9 +1092,8 @@ fn build_filing(
         plan["other_sections"] = Value::Object(other_sections);
         json_fits(&plan["other_sections"], 16_384)?;
     }
-    let params = json!({
+    let mut params = json!({
         "kind": "config_plan",
-        "expires_in_ms": expires_in_ms,
         "binding": {
             "correlation": correlation,
             "plan_digest": request.plan_digest.as_str(),
@@ -979,6 +1102,9 @@ fn build_filing(
         },
         "config_plan": plan,
     });
+    if let Some(expires_in_ms) = expires_in_ms {
+        params["expires_in_ms"] = json!(expires_in_ms);
+    }
     json_fits(&params["binding"], 4096)?;
     Ok(params)
 }
