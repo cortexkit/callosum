@@ -238,6 +238,15 @@ command prints why and asks for the words again. The window stays pending until
 two minutes after the scan, so no second scan is needed. Without a group, a phone or app can use the operations
 that modules declare for it, and a simulator can use none. `--group` names an
 existing permission group, which adds to them.
+
+A device that is paired already can be paired again, for example if the phone
+never got the result of the first pairing. The command prints
+`<name> is already paired here. Pairing it again starts afresh: …` before it asks
+for the words. The new pairing replaces the old one and ends its open session. The
+device's group, shares, choices and approval key of before are gone, as after an
+unpair. If the words were right and nothing was paired, the command says
+`The words were right, but …` with the reason.
+
 QR pairing needs an enrolled account. The device connects directly if it can reach
 an address in the code, and otherwise over a relay pipe of the account, for which
 both must be online there. The command shows a code if the computer has a LAN IPv4
@@ -1104,7 +1113,8 @@ and the peer receives `fed_suspended`.
    (add `--yes` without a terminal). Unpairing removes the device from this
    computer's device settings and retires its roster row together. If the
    pairing then still fails with `machine_already_paired`, it names the device
-   that has the machine ID: unpair that one too.
+   that has the machine ID: unpair that one too. Don't do that if the named device
+   is another computer that you use: see the next section.
 2. Pair the new device: use `ck callosum pair --computer <name or fingerprint>`
    for another computer, or `ck callosum pair --qr --class phone`
    for a phone, with `--group <group>` if it had a permission group. Compare what both devices show and approve the pairing through
@@ -1115,6 +1125,17 @@ seconds (the default keepalive interval, `DEFAULT_KEEPALIVE_MS`) and publishes
 them into the live authority, so the peer is admitted within about 15 seconds.
 Other peers are untouched, which is the reason to do this rather than wipe the
 store and migrate again.
+
+### A copied computer can't be paired
+
+`machine_already_paired` between two computers that both run means that one is a
+copy of the other: a cloned disk or virtual machine, or a server made from an
+image. If the copy was made after CortexKit's first start, it has the machine ID
+of the original, and its vault, its message bus account and its place for backups
+as well. No step makes such a copy a computer of its own, and unpairing the
+original only moves the problem to it. Install CortexKit on a system that never
+had it. To make several servers from one image, make the image before CortexKit's
+first start.
 
 ### Retire the old key after re-keying
 

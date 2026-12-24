@@ -318,17 +318,21 @@ pub(crate) async fn pair_computer(
                 return Ok(false);
             }
             "failed" if event["reason"] == crate::store::MACHINE_ALREADY_PAIRED => {
-                let first = match event["old_device"].as_object() {
-                    Some(old) => format!(
-                        "{name} is still paired here under its old key, as \"{}\". Unpair that first: ck callosum unpair {}.",
-                        fed_core::pairing::display_safe(old["name"].as_str().unwrap_or_default()),
-                        old["fingerprint"].as_str().unwrap_or_default(),
-                    ),
-                    None => format!("{name} was still paired here under its old key."),
+                let why = match event["old_device"].as_object() {
+                    Some(old) => {
+                        let old_name = fed_core::pairing::display_safe(
+                            old["name"].as_str().unwrap_or_default(),
+                        );
+                        let fingerprint = old["fingerprint"].as_str().unwrap_or_default();
+                        format!("{name} has the same computer ID as \"{old_name}\", which is paired here. If you set {name} up again, unpair the old entry first: ck callosum unpair {fingerprint}. If {name} is a copy of \"{old_name}\", CortexKit can't use the copy as a computer of its own: install it on a system that never had CortexKit.")
+                    }
+                    None => {
+                        format!("{name} had the same computer ID as a device that was paired here.")
+                    }
                 };
                 writeln!(
                     output,
-                    "Not paired: {first} If {name} reports that it paired, unpair this computer there too. Then start again on both computers.",
+                    "Not paired: {why} If {name} reports that it paired, unpair this computer there too. Then start again on both computers.",
                 )
                 .map_err(io)?;
                 return Ok(false);

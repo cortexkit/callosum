@@ -693,8 +693,9 @@ async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
     }
 }
 
-/// A computer that is still paired here under its old key: the person reads
-/// which device to unpair, and how. The other computer says where to look.
+/// Another device paired here has the computer's ID: the person reads what to do
+/// if it's the computer's old entry, and what if the computer is a copy. The
+/// other computer says where to look.
 #[tokio::test]
 async fn pair_computer_names_the_old_device_and_the_other_computer_points_here() {
     const OLD: &str = "9f72ea0cf49536e3c66c787f705186df";
@@ -702,11 +703,11 @@ async fn pair_computer_names_the_old_device_and_the_other_computer_points_here()
         (
             serde_json::json!({"state": "failed", "reason": "machine_already_paired",
                 "old_device": {"name": "Old box", "fingerprint": OLD}}),
-            format!("Not paired: Build box is still paired here under its old key, as \"Old box\". Unpair that first: ck callosum unpair {OLD}. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n"),
+            format!("Not paired: Build box has the same computer ID as \"Old box\", which is paired here. If you set Build box up again, unpair the old entry first: ck callosum unpair {OLD}. If Build box is a copy of \"Old box\", CortexKit can't use the copy as a computer of its own: install it on a system that never had CortexKit. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n"),
         ),
         (
             serde_json::json!({"state": "failed", "reason": "machine_already_paired"}),
-            "Not paired: Build box was still paired here under its old key. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n".to_owned(),
+            "Not paired: Build box had the same computer ID as a device that was paired here. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n".to_owned(),
         ),
         (
             serde_json::json!({"state": "failed", "reason": "peer_failed"}),

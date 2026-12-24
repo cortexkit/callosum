@@ -1855,7 +1855,7 @@ async fn remote_pair_shutdown_interrupts_inbound_relay_establishment() {
         .relay_openers
         .lock()
         .unwrap()
-        .contains(&rig.device.public()));
+        .contains_key(&rig.device.public()));
     rig.shutdown.cancel();
     assert!(
         rig.hub.drain(Duration::from_secs(1)).await,

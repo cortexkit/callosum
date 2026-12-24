@@ -86,7 +86,7 @@ networks that this machine isn't in.
 | `no_answer` | The computer was reached but didn't answer. The likeliest reason: this device isn't in the device list that the computer has. A wrong or used code looks the same. |
 | `computer_offline` | The computer isn't connected to the account right now, and none of its addresses could be reached. |
 | `no_network_path` | The computer couldn't be reached, neither at its addresses nor over the account's relay. |
-| `declined` | Somebody declined on the computer, or typed other words. |
+| `declined` | Somebody declined on the computer or typed other words, or the computer couldn't pair the device. The computer says which. |
 | `expired` | The code is too old, a newer one replaced it, or nobody typed the words in time. |
 | `not_confirmed` | `pair_confirm` said no. |
 | `not_a_pairing_code` | The text isn't a pairing code. |

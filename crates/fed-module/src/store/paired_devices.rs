@@ -266,10 +266,10 @@ fn write(conn: &rusqlite::Connection, state: &DeviceConfiguration) -> rusqlite::
     bump_revision(conn)
 }
 
-/// Drop the device saved by a pairing that a rejoin ended, before
-/// [`record_paired_device`] stores its new pairing. Otherwise the old address,
+/// Drop the device saved by a pairing that a new one replaces, before
+/// [`record_paired_device`] stores the new one. Otherwise the old address,
 /// local session name and display name would stay with the new pairing.
-pub(super) fn forget_ended_device(
+pub(super) fn forget_replaced_device(
     tx: &rusqlite::Connection,
     peer: PublicKey,
 ) -> rusqlite::Result<()> {

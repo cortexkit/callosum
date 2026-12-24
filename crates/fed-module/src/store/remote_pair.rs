@@ -888,7 +888,7 @@ impl FedStore {
             }
             if let Some((own, name)) = grant.stored_device {
                 if ended {
-                    super::paired_devices::forget_ended_device(tx, device.key)?;
+                    super::paired_devices::forget_replaced_device(tx, device.key)?;
                 }
                 super::paired_devices::record_paired_device(
                     tx,

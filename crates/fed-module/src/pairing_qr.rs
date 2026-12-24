@@ -8,8 +8,8 @@ use crate::{
     },
     qr_pairing::now_ms,
     store::{
-        qr_cli_check_words, qr_pending_approval, QrApproval, QrWindow, QrWindowWatch,
-        RdvPairingConfirmationOutcome, QR_WINDOW_MS,
+        qr_cli_check_words, qr_pending_approval, QrApproval, QrConfirmation, QrWindow,
+        QrWindowWatch, QR_WINDOW_MS,
     },
     trust_confirmation as confirmation,
 };
@@ -213,9 +213,9 @@ pub(crate) fn confirm_managed(
     row: &QrWindow,
     typed: &str,
     approval: &QrApproval,
-) -> Result<Option<bool>, CliError> {
+) -> Result<QrConfirmation, CliError> {
     let own = load_own_public_key(Some(store.to_path_buf()))?;
-    let Some(outcome) = crate::store::qr_cli_confirm_managed(
+    let outcome = crate::store::qr_cli_confirm_managed(
         store,
         row.id,
         typed,
@@ -223,18 +223,15 @@ pub(crate) fn confirm_managed(
         Some(own),
         Some(approval),
     )
-    .map_err(failure)?
-    else {
-        return Ok(None);
-    };
-    if let RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason } = &outcome {
+    .map_err(failure)?;
+    if let QrConfirmation::Granted {
+        journal_error: Some(reason),
+        ..
+    } = &outcome
+    {
         eprintln!("ck-callosum: warning: trust granted; journal repair failed: {reason} — a future trust import will retire this peer; re-pair after fixing the journal");
     }
-    Ok(Some(matches!(
-        outcome,
-        RdvPairingConfirmationOutcome::Granted
-            | RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { .. }
-    )))
+    Ok(outcome)
 }
 
 // Device and computer names come from the account registry or the hostname;
@@ -599,6 +596,21 @@ impl PairingQr {
         .await
     }
 
+    /// [`Self::confirm`] of the local terminal, with `operator` for the person.
+    #[cfg(test)]
+    pub(crate) async fn confirm_for_test<F, Fut>(
+        self: &Arc<Self>,
+        value: &Value,
+        operator: F,
+    ) -> HandlerOutcome
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        self.confirm_with(Some(&Principal::Direct), value, operator)
+            .await
+    }
+
     #[cfg(test)]
     async fn confirm_with<F, Fut>(
         self: &Arc<Self>,
@@ -799,45 +811,66 @@ impl PairingQr {
             let _confirming = confirming;
             let store = &this.managed_store;
             let confirm = || confirm_managed(&this.store, &row, &words, &approved);
-            let granted = match row.peer {
+            let confirmed = match row.peer {
                 Some(peer) => store
                     .management_signals
                     .android_proofs()
                     .closing_sessions(store, peer, confirm),
                 None => confirm(),
             };
-            if !matches!(granted, Ok(None)) {
+            if !matches!(confirmed, Ok(QrConfirmation::AskAgain)) {
                 store.management_signals.qr_changed();
             }
-            let granted = granted?;
-            if granted == Some(true) {
+            let confirmed = confirmed?;
+            let mut proof = None;
+            if let QrConfirmation::Granted { replaced, .. } = &confirmed {
                 store.management_signals.notify_device_configuration();
+                if let Some(peer) = row.peer {
+                    if *replaced {
+                        // An open session was made for the pairing that has just
+                        // ended: with its proof, its access and its approvals.
+                        // The device dials again and gets the new ones.
+                        store
+                            .management_signals
+                            .android_proofs()
+                            .state_changed(peer);
+                    }
+                    // Only for the words that the person reads next, so a failed
+                    // read costs no more than those.
+                    proof = store.android_proof(peer).ok().flatten();
+                }
             }
-            // Only for the words that the person reads next, so a failed read
-            // costs no more than those.
-            let proof = row
-                .peer
-                .filter(|_| granted == Some(true))
-                .and_then(|peer| store.android_proof(peer).ok().flatten())
-                .map(|proof| proof.state);
-            Ok::<_, crate::cli::CliError>((granted, proof))
+            Ok::<_, crate::cli::CliError>((confirmed, proof.map(|proof| proof.state)))
         })
         .await
         {
-            Ok(Ok((Some(true), proof))) => result_response("granted", proof),
-            Ok(Ok((Some(false), _))) => result_response("mismatch", refused),
-            Ok(Ok((None, _))) => confirmation::stale(),
+            Ok(Ok((QrConfirmation::Granted { .. }, proof))) => {
+                result_response("granted", proof, None)
+            }
+            Ok(Ok((QrConfirmation::Refused(refusal), _))) => {
+                // The state of the proof says more than the reason.
+                let reason = refusal.reason().filter(|_| refused.is_none());
+                result_response("mismatch", refused, reason)
+            }
+            Ok(Ok((QrConfirmation::AskAgain, _))) => confirmation::stale(),
             _ => error("fed_target_unavailable", "could not commit QR confirmation"),
         }
     }
 }
 
 /// The reply of a confirmation. Only a phone with an Android proof adds the
-/// member `proof`.
-fn result_response(result: &str, proof: Option<ProofState>) -> HandlerOutcome {
+/// member `proof`, and only right words that granted nothing add `reason`.
+fn result_response(
+    result: &str,
+    proof: Option<ProofState>,
+    reason: Option<&'static str>,
+) -> HandlerOutcome {
     let mut reply = json!({ "result": result });
     if let Some(proof) = proof {
         reply["proof"] = proof.to_json();
+    }
+    if let Some(reason) = reason {
+        reply["reason"] = reason.into();
     }
     response(reply)
 }
@@ -866,6 +899,8 @@ enum Notice {
         device_name: Option<String>,
         source_addr: String,
         fingerprint: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        already_paired: bool,
     },
     Granted,
     Declined,
@@ -939,6 +974,7 @@ impl Notices {
                     device_name: row.name.as_deref().map(display_safe),
                     source_addr,
                     fingerprint: key.fingerprint(),
+                    already_paired: row.already_paired,
                 }
             }
             "granted" | "declined" | "expired" => {
@@ -1648,6 +1684,47 @@ mod tests {
                 reply(granted),
                 json!({"result": "granted", "proof": reply_proof})
             );
+        }
+    }
+
+    /// The words are right, but the device leaves the account's list, or gets
+    /// another enrollment there, while the person reads the question. Nothing is
+    /// granted, and the reply says why instead of blaming the words.
+    #[tokio::test]
+    async fn right_words_that_grant_nothing_have_a_reason() {
+        for (change, reason) in [
+            (
+                "DELETE FROM qr_account_devices WHERE peer_pubkey_hex = ?1",
+                "device_not_available",
+            ),
+            (
+                "INSERT INTO rdv_supersession (peer_pubkey_hex, superseded_through_generation,
+                     reenrollment_enrollment_id, authoritative_server_seq)
+                 VALUES (?1, '3', 'another-enrollment', '4')",
+                "device_changed",
+            ),
+        ] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = pending(&f);
+            let (path, phone) = (f.path.clone(), f.phone.to_hex());
+            let refused = service
+                .confirm_with(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"window_id":id,"words":WORDS}}),
+                    |_| async move {
+                        let conn = rusqlite::Connection::open(path).unwrap();
+                        assert_eq!(conn.execute(change, [phone]).unwrap(), 1);
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(
+                reply(refused),
+                json!({"result": "mismatch", "reason": reason})
+            );
+            assert_eq!(f.row(id).state, "declined");
+            assert!(f.store.roster_entry(f.phone).unwrap().is_none());
         }
     }
 

@@ -116,7 +116,7 @@ Every limit here applies before the peer is authenticated, so every refusal clos
 
 ## QR pairing trial limits (fed-wire §3.6)
 
-A message 1 that is not a plain pinned IK handshake is tried against the open QR pairing window (fed-wire §3.6). These counters limit failed trials. They are separate from the listener limits above: the connection has already passed the per-source half-open cap and paid a msg1 token. A relay pipe (fed-wire §3.6) doesn't pass the listener. Its limit is one pipe per device and `LISTENER_HALF_OPEN_CAP` (32) in total in their handshake, shared with remote pairing (`crates/fed-module/src/runtime/remote_pair/qr_relay.rs` `relay_slot`). While a QR code admits the device, its pipe may wait 25 s for message 1 (`FIRST_MESSAGE_LIMIT` there) instead of 10 s; its failed trials count here together with those of direct connections.
+A message 1 that is not a plain pinned IK handshake is tried against the open QR pairing window (fed-wire §3.6). These counters limit failed trials. They are separate from the listener limits above: the connection has already passed the per-source half-open cap and paid a msg1 token. A relay pipe (fed-wire §3.6) doesn't pass the listener. Its limit is one pipe per device, the newest, and `LISTENER_HALF_OPEN_CAP` (32) in total in their handshake, shared with remote pairing (`crates/fed-module/src/runtime/remote_pair/qr_relay.rs` `relay_slot`). While a QR code admits the device, its pipe may wait 25 s for message 1 (`FIRST_MESSAGE_LIMIT` there) instead of 10 s; its failed trials count here together with those of direct connections.
 
 | Name | Value | Definition | Bounds | On limit |
 |---|---|---|---|---|

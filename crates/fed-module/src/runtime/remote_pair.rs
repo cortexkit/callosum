@@ -378,7 +378,9 @@ pub struct RemotePairHub {
     /// Relay pipes of unpaired devices in their handshake, whether for this
     /// ceremony or for a QR pairing.
     relay_half_open: tokio::sync::Semaphore,
-    relay_openers: Mutex<std::collections::HashSet<PublicKey>>,
+    /// The pipe that each device has in its handshake now. The token ends the
+    /// pipe's wait for its first message.
+    relay_openers: Mutex<HashMap<PublicKey, Arc<CancellationToken>>>,
     /// Failed QR trials, counted for the listener and for relay pipes together.
     pub(crate) qr_trials: Arc<crate::qr_pairing::TrialLimits>,
     pub(crate) confirmer: confirmer::Confirmer,

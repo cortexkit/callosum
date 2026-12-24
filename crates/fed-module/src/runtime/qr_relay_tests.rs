@@ -9,7 +9,7 @@ use crate::{
         qr_pairing_tests::Fixture,
         stand_in_relay::{relay_ticket, signing, stand_in_relay},
     },
-    store::{PermissionGroup, QrWindow},
+    store::{PermissionGroup, QrConfirmation, QrWindow},
 };
 use fed_core::{
     identity::DeviceKeypair,
@@ -220,9 +220,11 @@ impl Computer {
         let (row, approval) = crate::store::qr_pending_approval(&self.fixture.path, id)
             .unwrap()
             .unwrap();
-        assert_eq!(
-            crate::pairing_qr::confirm_managed(&self.fixture.path, &row, words, &approval).unwrap(),
-            Some(true)
+        let outcome =
+            crate::pairing_qr::confirm_managed(&self.fixture.path, &row, words, &approval).unwrap();
+        assert!(
+            matches!(outcome, QrConfirmation::Granted { .. }),
+            "{outcome:?}"
         );
         self.fixture.store.management_signals.qr_changed();
     }
@@ -236,6 +238,14 @@ impl Computer {
 
     /// Open an ordinary session over a new pipe and make a call in it.
     async fn call(&self, phone: &Arc<DeviceKeypair>) -> Value {
+        self.session(phone).await.0
+    }
+
+    /// [`Computer::call`], with the session that it was made in.
+    async fn session(
+        &self,
+        phone: &Arc<DeviceKeypair>,
+    ) -> (Value, SessionHandle, mpsc::Receiver<SessionEvent>) {
         let mut pipe = self.pipe(phone).await;
         let own = self.fixture.local.public();
         let hello = params(
@@ -270,7 +280,8 @@ impl Computer {
                 if let FedHeader::CallFrame { kind, .. } = frame.header {
                     if kind.is_terminal() {
                         assert_eq!(kind, CallFrameKind::Response);
-                        return serde_json::from_slice(&frame.body).unwrap();
+                        let answer = serde_json::from_slice(&frame.body).unwrap();
+                        return (answer, handle, events);
                     }
                 }
             }
@@ -428,16 +439,17 @@ async fn the_library_pairs_with_this_computer_over_the_relay() {
 
 #[tokio::test]
 async fn only_an_open_window_lets_an_unpaired_phones_grant_in() {
-    let (phone, other) = (phone(), phone());
+    let (phone, other, stranger) = (phone(), phone(), phone());
     let computer = Computer::with(&[&phone, &other]).await;
     computer.pair(&other).await;
     let hub = computer.hub();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = listener.local_addr().unwrap();
     let ticket = |side, key: &DeviceKeypair| relay_ticket(relay, side, key.public());
-    let taken = |ticket| {
+    let taken = |ticket: crate::rdv_relay::RelayGrantTicket| {
         let (hub, listener) = (&hub, &listener);
-        let (runtime, key) = (&computer.runtime, phone.public());
+        let runtime = &computer.runtime;
+        let key = PublicKey::from_hex(&ticket.grant().peer).unwrap();
         async move {
             let redeemed = hub.redeem(&ticket, key).await;
             runtime.apply_relay_grant(ticket).await;
@@ -467,11 +479,10 @@ async fn only_an_open_window_lets_an_unpaired_phones_grant_in() {
         !taken(ticket(PipeSide::A, &phone)).await,
         "the phone opens the pipe, never the computer"
     );
-    // One pipe per device, whatever it is for.
-    let slot = hub.relay_slot(phone.public()).expect("no pipe yet");
-    assert!(hub.relay_slot(phone.public()).is_none());
-    assert!(hub.relay_slot(other.public()).is_some());
-    drop(slot);
+    assert!(
+        !taken(ticket(PipeSide::B, &stranger)).await,
+        "the account doesn't list this key"
+    );
     assert!(taken(ticket(PipeSide::B, &phone)).await, "an open window");
 
     let store = &computer.fixture.store;
@@ -482,6 +493,40 @@ async fn only_an_open_window_lets_an_unpaired_phones_grant_in() {
         !taken(ticket(PipeSide::B, &phone)).await,
         "a claimed window takes nobody else"
     );
+    computer.close().await;
+}
+
+/// One device has one pipe in its handshake, and that is its newest one: a phone
+/// that lost its network can't say that it gave the older pipe up. Another
+/// device's pipe isn't touched.
+#[tokio::test]
+async fn a_newer_pipe_takes_the_place_of_the_devices_older_one() {
+    let (phone, other) = (phone(), phone());
+    let computer = Computer::with(&[&phone, &other]).await;
+    let (id, code) = computer.new_phone_code().await;
+    let mut lost = computer.pipe(&phone).await;
+    let mut others = computer.pipe(&other).await;
+    let mut byte = [0; 1];
+    let newer = computer.pipe(&phone).await;
+    assert_eq!(
+        timeout(WAIT, lost.read(&mut byte))
+            .await
+            .expect("the older pipe ends at once")
+            .unwrap_or(0),
+        0
+    );
+    assert!(
+        timeout(Duration::from_millis(200), others.read(&mut byte))
+            .await
+            .is_err(),
+        "the other device's pipe goes on"
+    );
+    let attempt = computer
+        .handshake(newer, &phone, &code.secret)
+        .await
+        .unwrap();
+    computer.confirm(id, &attempt.words()).await;
+    assert_eq!(attempt.result().await, granted_frame());
     computer.close().await;
 }
 
@@ -586,15 +631,6 @@ async fn an_attest_only_window_over_the_relay_records_only_the_proof() {
         (true, Some(DeviceClass::Phone), Some("mobile".into()))
     );
 
-    // A window for a new phone isn't one for a paired phone, which would only
-    // use it up.
-    let (id, code) = computer.new_phone_code().await;
-    assert!(computer
-        .attempt(&phone, &phone, &code.secret)
-        .await
-        .is_err());
-    assert_eq!(computer.fixture.row(id).state, "open");
-
     let fingerprint = phone.public().fingerprint();
     let (id, code) = computer.show_code(json!({ "attest": fingerprint })).await;
     assert_eq!(computer.call(&phone).await["state"], "none");
@@ -644,7 +680,7 @@ async fn a_first_message_after_eleven_seconds_still_pairs() {
         let computer = Computer::with(&[&phone]).await;
         let hub = computer.hub();
         let ordinary = tokio::time::Instant::now() + Duration::from_secs(10);
-        let first_by = || hub.first_message_deadline(phone.public(), paired, ordinary);
+        let first_by = || hub.first_message_deadline(phone.public(), ordinary);
         assert_eq!(first_by().await, ordinary, "no code is shown");
         let (id, code) = if paired {
             computer.pair(&phone).await;
@@ -672,7 +708,7 @@ async fn a_first_message_after_eleven_seconds_still_pairs() {
 /// its row here still says that it is trusted. A direct connection allows that,
 /// and the relay must allow it too: it is the only way to a rented server.
 #[tokio::test]
-async fn audit_a_phone_pairs_again_over_the_relay_after_this_computer_rejoined() {
+async fn a_phone_pairs_again_over_the_relay_after_this_computer_rejoined() {
     let phone = phone();
     let computer = Computer::with(&[&phone]).await;
     computer.pair(&phone).await;
@@ -723,7 +759,7 @@ async fn audit_a_phone_pairs_again_over_the_relay_after_this_computer_rejoined()
 /// here. The next device list of the account must not bring it back into the
 /// list of this computer's devices.
 #[tokio::test]
-async fn audit_an_unpaired_phone_that_once_rejoined_stays_out_of_the_device_list() {
+async fn an_unpaired_phone_that_once_rejoined_stays_out_of_the_device_list() {
     use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
     let phone = phone();
     let computer = Computer::with(&[&phone]).await;
@@ -758,28 +794,51 @@ async fn audit_an_unpaired_phone_that_once_rejoined_stays_out_of_the_device_list
             .apply_registry_snapshot(std::slice::from_ref(&row), 2)
             .await
     );
+    let to_repair = || {
+        crate::store::roster_cli_reenrolled_pending(&computer.fixture.path)
+            .unwrap()
+            .len()
+    };
     assert_eq!(listed(), [(json!("phone"), json!("suspended"))]);
+    assert_eq!(
+        to_repair(),
+        1,
+        "it is saved here and has to be paired again"
+    );
 
     crate::cli::unpair::unpair(&computer.fixture.path, &phone.public().fingerprint()).unwrap();
     runtime.refresh_roster_from_store().await;
     assert_eq!(listed(), []);
+    // The runtime reads the saved devices again on its own.
+    computer
+        .fixture
+        .store
+        .management_signals
+        .notify_device_configuration();
     assert!(
         runtime
             .apply_registry_snapshot(std::slice::from_ref(&row), 3)
             .await
     );
     runtime.refresh_roster_from_store().await;
-    assert_eq!(listed(), []);
+    let entry = runtime.shared.roster.entry(phone.public());
+    assert!(entry.is_some(), "the account's message made a row for it");
+    timeout(WAIT, async {
+        while !listed().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nobody paired it, so nobody has to repair it");
+    assert_eq!(to_repair(), 0);
     computer.close().await;
 }
 
 /// The computer has granted, but the phone never heard of it: its screen was
 /// locked while the person typed the words, or the person said no on the phone.
-/// So only the computer has the pairing. The library's documentation says that
-/// pairing again repairs that.
+/// So only the computer has the pairing, and pairing again must repair that.
 #[tokio::test]
-async fn audit_a_phone_that_missed_the_result_can_pair_again() {
-    let mut paired_again = Vec::new();
+async fn a_phone_that_missed_the_result_can_pair_again() {
     for over_relay in [false, true] {
         let phone = phone();
         let computer = Computer::with(&[&phone]).await;
@@ -789,13 +848,23 @@ async fn audit_a_phone_that_missed_the_result_can_pair_again() {
             .attempt(&phone, &phone, &code.secret)
             .await
             .unwrap();
+        let first = computer.window(id, |row| row.state == "pending").await;
+        assert!(!first.already_paired);
         computer.confirm(id, &attempt.words()).await;
         drop(attempt);
+        let pairing = || fixture.store.roster_ceremony_counter(phone.public());
+        let old = pairing().unwrap();
 
         let (id, code) = computer.new_phone_code().await;
-        let words = if over_relay {
-            let again = computer.attempt(&phone, &phone, &code.secret).await;
-            again.ok().map(|again| again.words())
+        if over_relay {
+            let again = computer
+                .attempt(&phone, &phone, &code.secret)
+                .await
+                .unwrap();
+            let second = computer.window(id, |row| row.state == "pending").await;
+            assert!(second.already_paired, "the person hears of it beforehand");
+            computer.confirm(id, &again.words()).await;
+            assert_eq!(again.result().await, granted_frame());
         } else {
             let (mut near, mut far) = tokio::io::duplex(4096);
             let limits = crate::qr_pairing::TrialLimits::default();
@@ -817,26 +886,55 @@ async fn audit_a_phone_that_missed_the_result_can_pair_again() {
                 ),
             );
             assert!(accepted.is_ok());
-            Some(confirmation_words(&noise.unwrap().handshake_hash()).join(" "))
-        };
-        // What the person at the computer gets for typing the right words.
-        let granted = words.map(|words| {
-            let (row, approval) = crate::store::qr_pending_approval(&fixture.path, id)
-                .unwrap()
-                .unwrap();
-            crate::pairing_qr::confirm_managed(&fixture.path, &row, &words, &approval).unwrap()
-        });
-        let way = if over_relay { "relay" } else { "direct" };
-        paired_again.push((way, granted, fixture.row(id).state));
+            let words = confirmation_words(&noise.unwrap().handshake_hash()).join(" ");
+            computer.confirm(id, &words).await;
+        }
+        assert_eq!(fixture.row(id).state, "granted");
+        assert_ne!(pairing().unwrap(), old, "a new pairing");
         computer.close().await;
     }
+}
+
+/// A phone that is paired and connected pairs again. The open session belongs to
+/// the old pairing, with its proof and its access, so the computer ends it. The
+/// phone dials again and has the new pairing.
+#[tokio::test]
+async fn pairing_again_ends_the_session_of_the_old_pairing() {
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    computer.pair(&phone).await;
+    let (_, _handle, mut events) = computer.session(&phone).await;
+
+    let (id, code) = computer.new_phone_code().await;
+    let attempt = computer
+        .attempt(&phone, &phone, &code.secret)
+        .await
+        .unwrap();
+    computer.window(id, |row| row.state == "pending").await;
+    let request = json!({"params": {"window_id": id, "words": attempt.words()}});
+    let reply = computer
+        .pairing
+        .confirm_for_test(&request, |_| async { Ok(()) })
+        .await;
+    let subc_client_rs::HandlerOutcome::Response(reply) = reply else {
+        panic!("not confirmed: {reply:?}");
+    };
     assert_eq!(
-        paired_again,
-        [
-            ("direct", Some(Some(true)), "granted".to_owned()),
-            ("relay", Some(Some(true)), "granted".to_owned()),
-        ]
+        serde_json::from_slice::<Value>(&reply).unwrap(),
+        json!({"result": "granted"})
     );
+    assert_eq!(attempt.result().await, granted_frame());
+    timeout(WAIT, async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::Closed(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the computer ends the session");
+    assert_eq!(computer.call(&phone).await["state"], "none");
+    computer.close().await;
 }
 
 /// The account once removed the phone and took it in again, before this
@@ -846,7 +944,7 @@ async fn audit_a_phone_that_missed_the_result_can_pair_again() {
 /// is paired again before that entry arrives the next time. The entry is no news
 /// then and must not end the new pairing.
 #[tokio::test]
-async fn audit_a_second_pairing_survives_the_next_account_row_of_a_phone_that_once_rejoined() {
+async fn a_second_pairing_survives_the_next_account_row_of_a_phone_that_once_rejoined() {
     let phone = phone();
     let computer = Computer::with(&[&phone]).await;
     let runtime = &computer.runtime;

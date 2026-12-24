@@ -88,6 +88,9 @@ impl GrantPublisher {
 impl RendezvousRuntime {
     /// Whether a runtime already exists, and whether this grant can use it.
     fn granted_peer_readiness(&self, peer: PublicKey) -> (bool, bool) {
+        // A new pairing can replace one that this runtime still has, which is
+        // verified, too. So wait for the roster row that is stored now.
+        let stored = self.shared.store.roster_entry(peer).ok().flatten();
         // A discovered runtime can already be verified, but adding a paired
         // device replaces its sender. Wait for the configured runtime.
         let (admission, registered) = {
@@ -120,6 +123,7 @@ impl RendezvousRuntime {
             registered
                 && !refused
                 && admission.effective_verified()
+                && stored.is_some_and(|stored| admission.roster_version() >= stored.roster_version)
                 && admission.new_session_allowed(),
         )
     }

@@ -1128,12 +1128,19 @@
             "tombstoned",
             "durable tombstone overrides verified roster"
         );
-        // Roster-only peers are still listed, even with no profile or runtime.
+        // Peers that are only on the roster are still listed, even with no
+        // profile or runtime. One that waits for a pairing is listed only if it
+        // was paired before, which its class says: nobody paired the other one.
         let extra = DeviceKeypair::generate().unwrap().public();
+        let mut paired_before = RosterEntry::local(LocalTrust::Pending, 1);
+        paired_before.device_class = Some(DeviceClass::Phone);
+        shared.roster.publish(extra, paired_before);
+        let never_paired = DeviceKeypair::generate().unwrap().public();
         shared
             .roster
-            .publish(extra, RosterEntry::local(LocalTrust::Pending, 1));
+            .publish(never_paired, RosterEntry::local(LocalTrust::Pending, 1));
         let reply = inventory.devices_read().unwrap();
+        assert_eq!(reply["devices"].as_array().unwrap().len(), 2);
         let row = reply["devices"]
             .as_array()
             .unwrap()
@@ -1141,7 +1148,7 @@
             .find(|row| row["fingerprint"] == extra.fingerprint())
             .unwrap();
         assert_eq!(row["name"], extra.fingerprint());
-        assert_eq!(row["device_class"], "unknown");
+        assert_eq!(row["device_class"], "phone");
         assert_eq!(row["trust"], "suspended");
         assert_eq!(row["tunnel"], "closed:not_running");
         assert_eq!(row["since_unix_ms"], 0);

@@ -167,6 +167,9 @@ pub struct QrWindow {
     /// A phone's checked Android proof, staged like the App Attest key. It is
     /// here only while the window is claimed or pending.
     pub(crate) android_proof: Option<CheckedProof>,
+    /// For a pending window of a new pairing: the device is paired here now, and
+    /// a grant replaces that pairing. Read with the window, not stored in it.
+    pub already_paired: bool,
 }
 
 impl QrWindow {
@@ -324,7 +327,64 @@ fn sql_error(error: QrPairingError) -> rusqlite::Error {
 }
 
 fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Option<QrWindow>> {
-    query_window(conn, id, None)
+    let mut row = query_window(conn, id, None)?;
+    if let Some(row) = row.as_mut().filter(|row| row.state == "pending") {
+        row.already_paired = match (row.peer, row.attest_target) {
+            (Some(peer), None) => matches!(
+                saved_pairing(conn, peer)?,
+                SavedPairing::Replaceable { trusted: true }
+            ),
+            _ => false,
+        };
+    }
+    Ok(row)
+}
+
+/// What this computer has saved about a device that is to be paired by code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SavedPairing {
+    /// No pairing. A device that was only entered by hand counts here, and its
+    /// name and address stay.
+    None,
+    /// A pairing of a phone, a simulator or a desktop app, or what a rejoin of
+    /// the account left of one. The new pairing takes its place, because the
+    /// person at this computer typed the words for this very key.
+    Replaceable { trusted: bool },
+    /// Any other pairing: a computer's, one that an organization granted, or an
+    /// old one whose kind isn't known. A code says nothing about those, so the
+    /// person has to end it first.
+    Other,
+}
+
+fn saved_pairing(conn: &rusqlite::Connection, peer: PublicKey) -> rusqlite::Result<SavedPairing> {
+    let hex = peer.to_hex();
+    let Some(entry) = super::roster::roster_entry_conn(conn, &hex)? else {
+        return Ok(SavedPairing::None);
+    };
+    let by_code = matches!(
+        entry.device_class,
+        Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App)
+    );
+    if by_code
+        && matches!(
+            entry.provenance,
+            Provenance::Local(LocalTrust::Verified | LocalTrust::Pending)
+        )
+    {
+        return Ok(SavedPairing::Replaceable {
+            trusted: entry.effective_verified(),
+        });
+    }
+    let saved = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
+        [&hex],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(if saved {
+        SavedPairing::Other
+    } else {
+        SavedPairing::None
+    })
 }
 
 /// The columns `window_row` maps, in its order.
@@ -367,6 +427,7 @@ fn window_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QrWindow> {
             .get::<_, Option<String>>(14)?
             .map(|staged| serde_json::from_str(&staged).map_err(|_| rusqlite::Error::InvalidQuery))
             .transpose()?,
+        already_paired: false,
     })
 }
 
@@ -818,7 +879,71 @@ pub fn qr_cli_confirm(
     typed: &str,
     now: u64,
 ) -> Result<RdvPairingConfirmationOutcome, StoreError> {
-    Ok(qr_cli_confirm_managed(path, id, typed, now, None, None)?.expect("no approval to compare"))
+    Ok(
+        match qr_cli_confirm_managed(path, id, typed, now, None, None)? {
+            QrConfirmation::Granted {
+                journal_error: None,
+                ..
+            } => RdvPairingConfirmationOutcome::Granted,
+            QrConfirmation::Granted {
+                journal_error: Some(reason),
+                ..
+            } => RdvPairingConfirmationOutcome::GrantedJournalRepairFailed { reason },
+            QrConfirmation::AskAgain | QrConfirmation::Refused(_) => {
+                RdvPairingConfirmationOutcome::Stale
+            }
+        },
+    )
+}
+
+/// How a confirmation of a pending window ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QrConfirmation {
+    /// What the person was asked about isn't what is stored any more. Nothing
+    /// was written, and a window that is still pending can be confirmed again.
+    AskAgain,
+    Granted {
+        /// The device was paired already. Its session still has the old pairing.
+        replaced: bool,
+        /// The trust is granted, but its journal couldn't be repaired.
+        journal_error: Option<String>,
+    },
+    /// The window is declined and no trust was granted.
+    Refused(QrRefusal),
+}
+
+/// Why a confirmation granted nothing. Only the first says anything about the
+/// words: for all others they were right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QrRefusal {
+    WrongWords,
+    /// The account's list doesn't have the device any more, or the device was
+    /// removed from the account, or its trust was ended here.
+    NotAvailable,
+    /// The device's trust here or its enrollment in the account changed after it
+    /// had scanned the code.
+    DeviceChanged,
+    /// See [`SavedPairing::Other`].
+    PairedOtherwise,
+    /// An attest-only window: the device isn't a verified phone here any more.
+    NotVerifiedPhone,
+    /// An attest-only window: no valid proof of a release build arrived.
+    NoProof,
+}
+
+impl QrRefusal {
+    /// The `reason` in the reply of `callosum.pairing_qr_confirm`. Wrong words
+    /// have none.
+    pub(crate) fn reason(self) -> Option<&'static str> {
+        Some(match self {
+            Self::WrongWords => return None,
+            Self::NotAvailable => "device_not_available",
+            Self::DeviceChanged => "device_changed",
+            Self::PairedOtherwise => "paired_otherwise",
+            Self::NotVerifiedPhone => "not_a_verified_phone",
+            Self::NoProof => "no_proof",
+        })
+    }
 }
 
 pub(crate) fn qr_cli_confirm_managed(
@@ -828,138 +953,173 @@ pub(crate) fn qr_cli_confirm_managed(
     now: u64,
     own: Option<PublicKey>,
     approval: Option<&QrApproval>,
-) -> Result<Option<RdvPairingConfirmationOutcome>, StoreError> {
+) -> Result<QrConfirmation, StoreError> {
     // The attest target is fixed when the window is inserted, so reading it
     // outside the confirmation transaction can't race a change to it.
     let attest_only = qr_cli_window(path, id, now)?.is_some_and(|row| row.attest_target.is_some());
     if attest_only {
         return Ok(match qr_confirm_attest(path, id, typed, now, approval)? {
-            QrAttestOutcome::Recorded => Some(RdvPairingConfirmationOutcome::Granted),
-            QrAttestOutcome::ApprovalChanged => None,
-            _ => Some(RdvPairingConfirmationOutcome::Stale),
+            QrAttestOutcome::Recorded => QrConfirmation::Granted {
+                replaced: false,
+                journal_error: None,
+            },
+            QrAttestOutcome::ApprovalChanged | QrAttestOutcome::NotPending => {
+                QrConfirmation::AskAgain
+            }
+            QrAttestOutcome::WordsMismatch => QrConfirmation::Refused(QrRefusal::WrongWords),
+            QrAttestOutcome::NoProof => QrConfirmation::Refused(QrRefusal::NoProof),
+            QrAttestOutcome::Ineligible => QrConfirmation::Refused(QrRefusal::NotVerifiedPhone),
         });
     }
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
     let mut conn = open_daemon_migrated_store(path)?;
-    let mut approval_changed = false;
-    let granted = db((|| {
+    let confirmed = db((|| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let now = now.max(crate::qr_pairing::now_ms());
         invalidate(&tx, now)?;
         expire(&tx, now, false)?;
         let row = window(&tx, Some(id))?.ok_or(rusqlite::Error::InvalidQuery)?;
         if row.state != "pending" {
-            approval_changed = approval.is_some();
             tx.commit()?;
-            return Ok(None);
+            return Ok(Err(QrConfirmation::AskAgain));
         }
         if approval
             .map(|approval| QrApproval::read(&tx, &row).map(|current| &current != approval))
             .transpose()?
             == Some(true)
         {
-            approval_changed = true;
-            return Ok(None);
+            return Ok(Err(QrConfirmation::AskAgain));
         }
         let digest = typed_words_audit_hash(typed);
-        if !words_match(&row, typed, &digest) {
-            decline(&tx, &row, "words_mismatch", &digest, now)?;
-            tx.commit()?;
-            return Ok(None);
-        }
-        let peer = row.peer.ok_or(rusqlite::Error::InvalidQuery)?;
-        if live_device(&tx, peer)?.is_none() {
-            decline(&tx, &row, "declined", &digest, now)?;
-            tx.commit()?;
-            return Ok(None);
-        }
-        let ended = own.is_some() && super::cpair::device_pairing_ended_by_rejoin(&tx, peer)?;
-        if own.is_some()
-            && !ended
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
-                [peer.to_hex()],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            decline(&tx, &row, "declined", &digest, now)?;
-            tx.commit()?;
-            return Ok(None);
-        }
-        let (version, enrollment): (u64, Option<String>) = tx.query_row("SELECT expected_roster_version, expected_enrollment_id FROM qr_pairing_windows WHERE id = ?1", [id], |r| Ok((sql_unsigned(r, 0)?, r.get(1)?)))?;
-        let granted = roster_cli_compare_and_grant_tx(
-            &tx,
-            &peer.to_hex(),
-            enrollment.as_deref(),
-            version,
-            None,
-        )
-        .map_err(|error| sql_error(QrPairingError::new(error.to_string())))?;
-        if granted {
-            tx.execute(
-                "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
-                rusqlite::params![peer.to_hex(), row.class],
-            )?;
-            let key = row
-                .attest_public_key
-                .filter(|_| row.class == "phone")
-                .map(|public_key| fed_core::app_attest::AttestedKey {
-                    public_key,
-                    counter: 0,
-                    environment: fed_core::app_attest::Environment::Production,
-                });
-            let android = row.android_proof.as_ref().filter(|_| row.class == "phone");
-            record_proof_conn(
-                &tx,
-                peer,
-                PhoneProof::from_kinds(key.as_ref(), android),
-                now,
-            )?;
-            if let Some(own) = own {
-                if ended {
-                    super::paired_devices::forget_ended_device(&tx, peer)?;
-                }
-                super::paired_devices::record_paired_device(
-                    &tx,
-                    own,
-                    PairedDevice {
-                        public_key: peer,
-                        name: row
-                            .name
-                            .clone()
-                            .unwrap_or_else(|| peer.fingerprint()[..8].to_owned()),
-                        address: None,
-                        bind_session: String::new(),
-                        permission_group: row.group.clone(),
-                    },
-                )?;
-            }
-            tx.execute(
-                "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
-                [id],
-            )?;
-            audit(&tx, &row, "granted", &digest, now)?;
+        let granted = if words_match(&row, typed, &digest) {
+            grant_window(&tx, &row, own, now)?
         } else {
-            decline(&tx, &row, "declined", &digest, now)?;
+            Err(QrRefusal::WrongWords)
+        };
+        match granted {
+            Ok(_) => audit(&tx, &row, "granted", &digest, now)?,
+            Err(QrRefusal::WrongWords) => decline(&tx, &row, "words_mismatch", &digest, now)?,
+            Err(_) => decline(&tx, &row, "declined", &digest, now)?,
         }
         tx.commit()?;
-        Ok(granted.then_some(peer))
+        Ok(granted.map_err(QrConfirmation::Refused))
     })())?;
-    if let Some(peer) = granted {
-        if let Err(error) = pairing_roster_repair(&mut journal, store_dir, &peer.to_hex(), now) {
-            return Ok(Some(
-                RdvPairingConfirmationOutcome::GrantedJournalRepairFailed {
-                    reason: error.to_string(),
-                },
-            ));
-        }
-        Ok(Some(RdvPairingConfirmationOutcome::Granted))
-    } else if approval_changed {
-        Ok(None)
-    } else {
-        Ok(Some(RdvPairingConfirmationOutcome::Stale))
+    let (peer, replaced) = match confirmed {
+        Ok(granted) => granted,
+        Err(outcome) => return Ok(outcome),
+    };
+    let journal_error = pairing_roster_repair(&mut journal, store_dir, &peer.to_hex(), now)
+        .err()
+        .map(|error| error.to_string());
+    Ok(QrConfirmation::Granted {
+        replaced,
+        journal_error,
+    })
+}
+
+/// Grant the pairing of a pending window whose words were typed correctly.
+/// Returns the device, and whether it was paired already. A refusal has written
+/// nothing yet; the caller declines the window.
+fn grant_window(
+    tx: &rusqlite::Transaction<'_>,
+    row: &QrWindow,
+    own: Option<PublicKey>,
+    now: u64,
+) -> rusqlite::Result<Result<(PublicKey, bool), QrRefusal>> {
+    let peer = row.peer.ok_or(rusqlite::Error::InvalidQuery)?;
+    let hex = peer.to_hex();
+    if live_device(tx, peer)?.is_none() {
+        return Ok(Err(QrRefusal::NotAvailable));
     }
+    let saved = saved_pairing(tx, peer)?;
+    if own.is_some() && saved == SavedPairing::Other {
+        return Ok(Err(QrRefusal::PairedOtherwise));
+    }
+    let (version, enrollment): (u64, Option<String>) = tx.query_row(
+        "SELECT expected_roster_version, expected_enrollment_id FROM qr_pairing_windows WHERE id = ?1",
+        [row.id],
+        |row| Ok((sql_unsigned(row, 0)?, row.get(1)?)),
+    )?;
+    if matches!(saved, SavedPairing::Replaceable { .. })
+        && !adopt_enrollment(tx, &hex, version, enrollment.as_deref())?
+    {
+        return Ok(Err(QrRefusal::DeviceChanged));
+    }
+    if !roster_cli_compare_and_grant_tx(tx, &hex, enrollment.as_deref(), version, None)
+        .map_err(|error| sql_error(QrPairingError::new(error.to_string())))?
+    {
+        return Ok(Err(QrRefusal::DeviceChanged));
+    }
+    tx.execute(
+        "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![hex, row.class],
+    )?;
+    let key = row
+        .attest_public_key
+        .filter(|_| row.class == "phone")
+        .map(|public_key| fed_core::app_attest::AttestedKey {
+            public_key,
+            counter: 0,
+            environment: fed_core::app_attest::Environment::Production,
+        });
+    let android = row.android_proof.as_ref().filter(|_| row.class == "phone");
+    record_proof_conn(tx, peer, PhoneProof::from_kinds(key.as_ref(), android), now)?;
+    if let Some(own) = own {
+        if matches!(saved, SavedPairing::Replaceable { .. }) {
+            super::paired_devices::forget_replaced_device(tx, peer)?;
+        }
+        super::paired_devices::record_paired_device(
+            tx,
+            own,
+            PairedDevice {
+                public_key: peer,
+                name: row
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| peer.fingerprint()[..8].to_owned()),
+                address: None,
+                bind_session: String::new(),
+                permission_group: row.group.clone(),
+            },
+        )?;
+    }
+    tx.execute(
+        "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
+        [row.id],
+    )?;
+    Ok(Ok((
+        peer,
+        saved == SavedPairing::Replaceable { trusted: true },
+    )))
+}
+
+/// Give the roster row that a new pairing replaces the enrollment that the
+/// device had in the account when it scanned the code. A row can still name
+/// another one, or none if the account's list came only after that pairing, and
+/// the grant refuses such a row. Returns `false`, with nothing written, if the
+/// row or the enrollment changed after the scan.
+fn adopt_enrollment(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    version: u64,
+    enrollment: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT reenrollment_enrollment_id FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+            [peer_hex],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if current.as_deref() != enrollment {
+        return Ok(false);
+    }
+    Ok(tx.execute(
+        "UPDATE roster SET reenrollment_enrollment_id = ?2
+         WHERE peer_pubkey_hex = ?1 AND roster_version = ?3",
+        rusqlite::params![peer_hex, enrollment, sql_integer(version)?],
+    )? == 1)
 }
 
 fn words_match(row: &QrWindow, typed: &str, digest: &[u8; 32]) -> bool {
@@ -1247,6 +1407,20 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let row = query_window(conn, None, Some(now))?;
             Ok(if bound(conn)? { row } else { None })
+        })
+    }
+
+    /// Whether a window is open that `device` may claim, as far as that can be
+    /// told before its handshake: the account lists the device, and an
+    /// attest-only window names it. Whether the device is paired already doesn't
+    /// matter, because a new pairing replaces the old one.
+    pub(crate) fn qr_window_admits(&self, device: PublicKey, now: u64) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let Some(row) = query_window(conn, None, Some(now))? else {
+                return Ok(false);
+            };
+            Ok(row.attest_target.is_none_or(|target| target == device)
+                && live_device(conn, device)?.is_some())
         })
     }
 

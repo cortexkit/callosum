@@ -124,7 +124,7 @@ pub(crate) async fn connect_relay_granted(
                     let accepted = tokio::time::Instant::now();
                     let timed_out = |_| RelayDialError::Noise("handshake timed out".into());
                     let ordinary = accepted + HANDSHAKE_TIMEOUT;
-                    let first_by = hub.first_message_deadline(peer_key, true, ordinary).await;
+                    let first_by = hub.first_message_deadline(peer_key, ordinary).await;
                     let read = read_handshake_record::<96>(&mut carrier);
                     let msg1 = tokio::time::timeout_at(first_by, read)
                         .await
@@ -151,8 +151,8 @@ pub(crate) async fn connect_relay_granted(
                                 if let Some((noise, slot)) = remote {
                                     return Some((noise, RelayPurpose::Remote(slot)));
                                 }
-                                // A paired phone's pipe comes here, and an
-                                // attest-only window is for a paired phone.
+                                // A paired phone's pipe comes here. Its person
+                                // can pair it again, or record its release build.
                                 let _slot = hub.relay_slot(peer_key)?;
                                 let (noise, pending) = hub
                                     .try_qr_accept(&mut carrier, &msg1, keypair, peer_key, true)

@@ -11,46 +11,71 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// phone the whole handshake timeout.
 const FIRST_MESSAGE_LIMIT: Duration = Duration::from_secs(25);
 
-/// One relay pipe in its handshake: the only one of its device, and one of a
+/// One relay pipe in its handshake: the newest one of its device, and one of a
 /// small number in total.
 pub(crate) struct RelaySlot<'a> {
     hub: &'a RemotePairHub,
     device: PublicKey,
+    replaced: Arc<CancellationToken>,
     _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl RelaySlot<'_> {
+    /// Ends when the device has opened a newer pipe. A device does one handshake
+    /// at a time, so it has given this pipe up, perhaps without being able to say
+    /// so. Listen to this only until message 1 is there: after that, the pipe
+    /// may have used up a window, and ending it would waste that.
+    pub(crate) async fn replaced(&self) {
+        self.replaced.cancelled().await;
+    }
 }
 
 impl Drop for RelaySlot<'_> {
     fn drop(&mut self) {
         if let Ok(mut openers) = self.hub.relay_openers.lock() {
-            openers.remove(&self.device);
+            // A newer pipe of the device keeps its own entry.
+            if openers
+                .get(&self.device)
+                .is_some_and(|newest| Arc::ptr_eq(newest, &self.replaced))
+            {
+                openers.remove(&self.device);
+            }
         }
     }
 }
 
 impl RemotePairHub {
+    /// Take a place for a pipe of `device`. An older pipe of the same device
+    /// that still waits for its first message ends.
     pub(crate) fn relay_slot(&self, device: PublicKey) -> Option<RelaySlot<'_>> {
         let permit = self.relay_half_open.try_acquire().ok()?;
-        self.relay_openers
+        let replaced = Arc::new(CancellationToken::new());
+        let older = self
+            .relay_openers
             .lock()
-            .is_ok_and(|mut openers| openers.insert(device))
-            .then(|| RelaySlot {
-                hub: self,
-                device,
-                _permit: permit,
-            })
+            .ok()?
+            .insert(device, Arc::clone(&replaced));
+        if let Some(older) = older {
+            older.cancel();
+        }
+        Some(RelaySlot {
+            hub: self,
+            device,
+            replaced,
+            _permit: permit,
+        })
     }
 
     /// Whether a QR window is open now that `device` may claim over a relay
-    /// pipe; see [`crate::qr_pairing::admits_relay_device`] for `paired`.
-    pub(crate) async fn qr_window_admits(&self, device: PublicKey, paired: bool) -> bool {
+    /// pipe.
+    pub(crate) async fn qr_window_admits(&self, device: PublicKey) -> bool {
         let store = Arc::clone(&self.store);
         matches!(
             run_blocking("QR pairing relay admission", move || {
-                store.qr_trial_window(crate::qr_pairing::now_ms())
+                store.qr_window_admits(device, crate::qr_pairing::now_ms())
             })
             .await,
-            Ok(Ok(Some(window)))
-                if crate::qr_pairing::admits_relay_device(&window, device, paired)
+            Ok(Ok(true))
         )
     }
 
@@ -59,10 +84,9 @@ impl RemotePairHub {
     pub(crate) async fn first_message_deadline(
         &self,
         device: PublicKey,
-        paired: bool,
         ordinary: Instant,
     ) -> Instant {
-        if self.qr_window_admits(device, paired).await {
+        if self.qr_window_admits(device).await {
             ordinary.max(Instant::now() + FIRST_MESSAGE_LIMIT)
         } else {
             ordinary
@@ -80,7 +104,7 @@ impl RemotePairHub {
         paired: bool,
     ) -> Option<(NoiseSession, crate::qr_pairing::Pending)> {
         use crate::qr_pairing::{accept_over_relay, record_failed_trial, AcceptError};
-        if !self.qr_window_admits(device, paired).await {
+        if !self.qr_window_admits(device).await {
             return None;
         }
         let accepted = accept_over_relay(

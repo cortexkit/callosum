@@ -226,7 +226,7 @@ impl RemotePairHub {
                 ) == Ok(wire::Mode::DeviceRelay)
         }) && (self.live_target(device)
             || self.status_candidate(device).await
-            || self.qr_window_admits(device, false).await)
+            || self.qr_window_admits(device).await)
     }
 
     pub(crate) fn accept_relay(self: &Arc<Self>, ticket: RelayGrantTicket, device: PublicKey) {
@@ -248,7 +248,7 @@ impl RemotePairHub {
                 );
                 let mut stream = tokio::time::timeout_at(hold, connect).await.ok()?.ok()?;
                 let accepted = Instant::now();
-                let first_by = hub.first_message_deadline(device, false, hold).await;
+                let first_by = hub.first_message_deadline(device, hold).await;
                 let read = read_handshake_record::<96>(&mut stream);
                 let msg1 = tokio::time::timeout_at(first_by, read).await.ok()?.ok()?;
                 let answer_by = if first_by > hold {
@@ -259,7 +259,11 @@ impl RemotePairHub {
                 Some((stream, msg1, accepted, answer_by))
             };
             let establishment = async {
-                let (mut stream, msg1, accepted, answer_by) = first_message.await?;
+                let (mut stream, msg1, accepted, answer_by) = tokio::select! {
+                    biased;
+                    () = pipe_slot.replaced() => return None,
+                    first = first_message => first?,
+                };
                 let answer = async {
                     let remote = hub
                         .try_remote_accept(

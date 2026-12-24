@@ -2486,6 +2486,7 @@ Notices are current state followed by changes, not a replay log:
 {"state":"open"}
 {"state":"foreign_attempt","source_addr":"192.168.1.9"}
 {"state":"claimed","device_name":"Phone","source_addr":"192.168.1.8","fingerprint":"0123456789abcdef0123456789abcdef"}
+{"state":"claimed","device_name":"Phone","source_addr":"relay","fingerprint":"0123456789abcdef0123456789abcdef","already_paired":true}
 {"state":"granted"}
 ```
 
@@ -2495,7 +2496,11 @@ lowercase hex key fingerprint, never null. `device_name` is the account registry
 name passed through `display_safe`, or JSON `null` when no name is available;
 an empty name stays empty. For both `claimed` and `foreign_attempt`, `source_addr`
 is an IP without a port (IPv6 has no socket brackets), or the word `relay` for a
-device that came over the account's relay. No fallback
+device that came over the account's relay. `already_paired` is `true` if this
+computer has a pairing with the device now, which the new one would replace, and
+is absent otherwise, never `false`. It is also absent for an attest-only window,
+which replaces nothing. Show it before the person types the words: what was chosen
+for the device's access is forgotten, and it gets what this window gives. No fallback
 device name or source address is invented. A pending claim missing a peer key
 or valid source is a store inconsistency: callosum logs an ERROR and emits
 `expired` instead of `claimed`, then ends the stream.
@@ -2515,11 +2520,12 @@ every 2 seconds, which finds changes made by another process such as a CLI
 command. Unsubscribe, route loss or connection loss cancels the handler and
 stops reading without a terminal notice or declining the window.
 
-`test-vectors/pairing-qr-watch/events.json`, and `test-vectors/pairing-qr-watch-v2/events.json`
-with the two `relay` notices added, pin exact serialized StreamData
+`test-vectors/pairing-qr-watch/events.json`, `test-vectors/pairing-qr-watch-v2/events.json`
+with the two `relay` notices added, and `test-vectors/pairing-qr-watch-v3/events.json`
+with one `already_paired` notice more, pin exact serialized StreamData
 bodies generated from the production typed builder, including null and present
 device names. Field order is fixed: `state` first, then `source_addr` for
-`foreign_attempt`; for `claimed`, `device_name`, `source_addr`, `fingerprint`.
+`foreign_attempt`; for `claimed`, `device_name`, `source_addr`, `fingerprint`, `already_paired`.
 See that directory's README for regeneration and reader rules.
 
 ### Confirm (mutate)
@@ -2573,9 +2579,24 @@ absent one. A device that sent no proof is never waited for. On approval, callos
 rechecks the pending transcript and configuration revision and then checks
 the words and commits the pairing or proof in the store. Matching words return
 `{"result":"granted"}` once; a
-mismatch returns `{"result":"mismatch"}` and declines the window. The store
-also refuses stale/revoked transcripts; these use the same mismatch result as
-the CLI's failed comparison and grant nothing. Repeating confirmation on a
+mismatch returns `{"result":"mismatch"}` and declines the window. The store can
+also refuse right words. The result is then `mismatch`, too, and the window is
+declined, but the reply has one member more, `reason`:
+
+| `reason` | Meaning |
+| --- | --- |
+| `device_not_available` | The account's list doesn't have the device any more, the account removed it, or its trust was ended here |
+| `device_changed` | The device's trust here, or its enrollment in the account, changed after the scan |
+| `paired_otherwise` | The device is paired here as a computer, through an organization, or in a way that isn't known any more. It must be unpaired first |
+| `not_a_verified_phone` | An attest-only window whose phone isn't a verified phone here any more |
+| `no_proof` | An attest-only window to which no valid proof came. A refused Android proof has `proof` instead |
+
+`{"result":"mismatch","reason":"device_changed"}` is an example. Without `reason`
+and `proof`, the words were wrong or blank. Never call the words wrong when one of
+the two is there, and treat an unknown `reason` as "the device couldn't be paired".
+A pairing with a phone, a simulator or a desktop app that is still there is no
+reason to refuse: the new one replaces it (fed-wire §3.6), and an open session of
+the device ends. Repeating confirmation on a
 terminal window returns `fed_pairing_not_pending`, without prompting again.
 While one confirmation of a window is in progress, another for the same window
 returns `fed_pairing_busy` without prompting. If the window ends while the
@@ -2847,9 +2868,15 @@ other computer is sent `fed_pairing_failed`) and `machine_already_paired`.
 `machine_already_paired` means that another device paired here has the other
 computer's machine id. That is usually the same computer under its old key, for
 example after it was set up again. `old_device: {name, fingerprint}` is that
-device; it is missing once the device is unpaired. Nothing here can tell an old
-key from a second computer that was copied from the first, so callosum never
-removes the old device itself: the person unpairs it and starts again. The other
+device; it is missing once the device is unpaired. The other case is a copy: the
+disk of a computer, or a server image, that was made after CortexKit's first start
+has the machine id of the original, and its vault, its message bus account and
+its place for backups as well. Such a copy can't be made a computer of its own.
+CortexKit has to be installed on a system that never had it, so make a server
+image before CortexKit's first start. Nothing here can tell the two cases apart,
+so callosum never removes the old device itself. Name both to the person: in the
+first case they unpair the old device and start again, in the second they must
+not, because the old device is another computer that works. The other
 computer is sent `fed_pairing_failed`. It has usually saved its own half by then
 and shows `paired`; otherwise it shows `peer_failed`. In both cases its half has
 to be unpaired too before the next attempt.
@@ -4583,6 +4610,7 @@ the test-vector set that publishes them.
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |
 | `pairing-qr-watch-v2` | A QR pairing can come over the account's relay: `source_addr` in `callosum.pairing_qr_watch` is then the word `relay`, and `callosum.pairing_qr_open` shows a code without an address if this computer is connected to the account service. |
+| `pairing-qr-watch-v3` | `callosum.pairing_qr_watch` has the optional member `already_paired` in `claimed`: the device is paired here, and a yes replaces that pairing. Before, the confirmation of such a device ended as `mismatch`. The reply of `callosum.pairing_qr_confirm` has the optional member `reason` for right words that granted nothing. Readers ignore members that they don't know. |
 | Route names, budgets | `platform_token` in the answers of `GET /v1/push/device/{target}`, `callosum.push_device_read` and `callosum.push_targets_read` is a name for the route now, no longer the phone's address (§3.1b). A phone takes up to 480 alerts and 480 silent messages per hour from all senders together (§4.3a). No message changes its shape. |
 | Reasons for a missing confirmation | `detail.reason` can be `account_without_password` as well ([Why a confirmation is missing](#why-a-confirmation-is-missing)). Such a refusal had `unavailable` before. |
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |

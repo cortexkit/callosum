@@ -1724,7 +1724,7 @@ fn delete_peer_rows(
 }
 
 /// Whether the account's signed device list, as saved here, has the device.
-fn account_lists(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
+pub(super) fn account_lists(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
     Ok(table_exists(conn, "qr_account_devices")?
         && conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM qr_account_devices WHERE peer_pubkey_hex = ?1)",

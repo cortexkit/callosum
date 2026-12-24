@@ -787,7 +787,10 @@ You can also run each command as `ck-callosum <command>`, for example when
   you.
 - `ck callosum pair --qr --class <phone|sim|app> [--group <group>]`:
   pairs a phone, simulator or desktop app by scanning or pasting the QR text,
-  entering four words, and approving the pairing on this computer.
+  entering four words, and approving the pairing on this computer. A device that
+  is paired already can be paired again, for example if the phone says that it
+  isn't. That starts afresh: what you had changed about its access is forgotten,
+  and the command says so before you type the words.
 - `ck callosum pair --qr --attest <fingerprint>`: records that an already
   paired phone runs a verified release build, with your approval.
 - `ck callosum pair --computer <name or fingerprint> [--allow | --no-allow]`:
