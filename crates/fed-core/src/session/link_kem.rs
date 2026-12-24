@@ -224,8 +224,9 @@ pub(super) fn answer(
 }
 
 /// Everything of the answer that follows from its random parts. Encapsulating
-/// can't be repeated with chosen randomness, so the recorded samples enter
-/// here with their ciphertext and shared secret.
+/// can't be repeated with chosen randomness, so the test against the published
+/// samples (`test-vectors/link-kem-v1`) calls this with their ciphertext and
+/// shared secret.
 fn answer_from(inputs: &Inputs<'_>) -> (Zeroizing<String>, Schedule) {
     (
         member("ct", inputs.ciphertext, inputs.dialer_random),

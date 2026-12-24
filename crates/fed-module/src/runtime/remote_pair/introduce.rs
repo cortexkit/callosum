@@ -30,8 +30,9 @@ const SEND_RETRY: Duration = Duration::from_secs(2);
 const ASK_AGAIN: Duration = Duration::from_secs(10 * 60);
 /// The pause after a question that got lost, or that the service held back.
 const ASK_LATER: Duration = Duration::from_secs(60);
-/// How long after a device connected it is asked: it first has to open the
-/// watch through which it gets questions.
+/// How long to wait after a device connected before asking it. The service
+/// sends questions only to devices that have subscribed to them
+/// (`callosum.presence_watch`), and a device does that after it connects.
 const DEVICE_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 /// Longer than the service waits for a person's answer.
 const ASK_DEADLINE: Duration = Duration::from_secs(300);
