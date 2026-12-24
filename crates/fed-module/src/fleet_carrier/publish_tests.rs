@@ -487,7 +487,7 @@ impl FleetSigner for QueueingSigner {
                 .store
                 .fleet_queue_revoke(FLEET, id, &fingerprint(&canonical), ISSUER, &canonical)
                 .unwrap();
-            carrier.queued_revoke();
+            carrier.queued_record();
         }
         self.inner.sign(record).await
     }

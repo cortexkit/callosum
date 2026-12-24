@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::{
     keybook::FleetKeyBook,
     management::{validate_lookup, Error},
-    protocol::{decode_any, Meta},
+    protocol::{decode_any, fits_kind, Meta},
     BucketEntry, FleetCarrier, FleetLease,
 };
 use crate::blocking::run_blocking;
@@ -195,7 +195,7 @@ impl FleetCarrier {
             .map_err(Error::backend)?;
         let local = self
             .store
-            .fleet_local_revoke(&lease.id, id, digest)
+            .fleet_local_record(&lease.id, id, digest)
             .map_err(Error::backend)?;
         let seen = self
             .store
@@ -204,7 +204,7 @@ impl FleetCarrier {
         let Some(bytes) = answer
             .as_ref()
             .map(|answer| &answer.record)
-            .or(local.as_ref())
+            .or(local.as_ref().map(|local| &local.record))
             .or(seen.as_ref().map(|(record, _)| record))
         else {
             return Ok(unknown(lookup));
@@ -213,11 +213,12 @@ impl FleetCarrier {
         let Some(meta) = Meta::from_record(&record) else {
             return Ok(unknown(lookup));
         };
-        let verified = if results.fleet == lease.id {
+        let mut verified = if results.fleet == lease.id {
             results.verify_result(lease, keys, lookup, meta.issuer)
         } else {
             BTreeMap::new()
         };
+        verified.retain(|_, answer| fits_kind(answer, record.kind()));
         let members = keys.membership.as_ref().filter(|view| {
             !matches!(meta.computers, Some(Computers::Listed(_))) && !view.members.is_empty()
         });
@@ -248,7 +249,11 @@ impl FleetCarrier {
         let mut rows = Vec::new();
         for machine in targets {
             let row = if machine == self.machine {
-                if let Some(answer) = &answer {
+                if let Some(reason) = local.as_ref().and_then(|local| local.refused.as_ref()) {
+                    // Shown before the guard's own answer: that can say the
+                    // deny counts here, but no other computer will get it.
+                    json!({"machine_id":machine,"state":"refused","reason":reason})
+                } else if let Some(answer) = &answer {
                     if answer.queued {
                         json!({"machine_id":machine,"state":"queued"})
                     } else if let Record::Result(answer) =

@@ -15,6 +15,35 @@ pub(crate) struct FleetReportWrite<'a> {
     pub incarnation: &'a str,
 }
 
+pub(crate) struct FleetDenyWrite<'a> {
+    pub fleet: &'a str,
+    pub id: &'a str,
+    pub digest: &'a str,
+    pub issuer: &'a str,
+    pub record: &'a [u8],
+    pub payload: &'a [u8],
+    /// The hub is known to have no record under this deny's key.
+    pub lost_by_hub: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum QueuedDeny {
+    Added,
+    /// Already waiting to be published, or published.
+    Known,
+    /// The vault refused this record for good, with this code.
+    NeverSigned(String),
+    /// Another record has this id.
+    IdTaken,
+}
+
+/// A revoke or deny of this computer that isn't published yet.
+pub(crate) struct FleetLocalRecord {
+    pub record: Vec<u8>,
+    /// The vault's code if it will never sign the record.
+    pub refused: Option<String>,
+}
+
 pub(crate) struct FleetAnswer {
     pub answer: Vec<u8>,
     pub record: Vec<u8>,
@@ -24,6 +53,7 @@ pub(crate) struct FleetAnswer {
 #[derive(Default)]
 pub(crate) struct FleetMarks {
     answered: BTreeMap<(String, String), String>,
+    lacking_deny: BTreeMap<(String, String), String>,
     delivered: BTreeMap<String, String>,
 }
 
@@ -31,6 +61,13 @@ impl FleetMarks {
     /// The guard process whose answer settles a record.
     pub fn answered_by(&self, id: &str, digest: &str) -> Option<&str> {
         self.answered
+            .get(&(id.to_owned(), digest.to_owned()))
+            .map(String::as_str)
+    }
+
+    /// The guard process that has looked at a lift and doesn't have its deny.
+    pub fn lacking_deny(&self, id: &str, digest: &str) -> Option<&str> {
+        self.lacking_deny
             .get(&(id.to_owned(), digest.to_owned()))
             .map(String::as_str)
     }
@@ -48,6 +85,8 @@ pub(crate) struct FleetPublication {
     pub digest: String,
     pub issuer: String,
     pub value: Vec<u8>,
+    /// What a deny forbids. Its container carries it next to the record.
+    pub payload: Option<Vec<u8>>,
     pub floor: u64,
 }
 
@@ -62,7 +101,7 @@ fn fleet_record_key(public: &str) -> Option<[u8; 32]> {
 }
 
 /// Remember a fleet-record key that a paired computer announced, so that the
-/// removals it signed still verify after it has left. The caller has checked
+/// removals and denies it signed still verify after it has left. The caller has checked
 /// that the peer is a verified computer and that `machine_id` is the one bound
 /// at its pairing. `announced_anew` makes a key that is already known the
 /// newest again. Returns whether a row changed.
@@ -194,14 +233,19 @@ impl FedStore {
     pub(crate) fn fleet_marks(&self, fleet: &str) -> Result<FleetMarks, StoreError> {
         self.store.with_read(|conn| {
             let mut answered = BTreeMap::new();
+            let mut lacking_deny = BTreeMap::new();
             let mut query = conn.prepare_cached(
                 "SELECT record_id, record_digest, answered_by, answer FROM fleet_answers WHERE fleet_id = ?1",
             )?;
             let mut rows = query.query([fleet])?;
             while let Some(row) = rows.next()? {
-                if crate::fleet_carrier::settles(row.get_ref(3)?.as_blob()?) {
-                    answered.insert((row.get(0)?, row.get(1)?), row.get(2)?);
-                }
+                use crate::fleet_carrier::{read_answer, Answer};
+                let marks = match read_answer(row.get_ref(3)?.as_blob()?) {
+                    Answer::Settled => &mut answered,
+                    Answer::LacksDeny => &mut lacking_deny,
+                    Answer::Open => continue,
+                };
+                marks.insert((row.get(0)?, row.get(1)?), row.get(2)?);
             }
             let mut query = conn.prepare_cached(
                 "SELECT container_hash, delivered_to FROM fleet_containers_seen
@@ -212,6 +256,7 @@ impl FedStore {
                 .collect::<rusqlite::Result<_>>()?;
             Ok(FleetMarks {
                 answered,
+                lacking_deny,
                 delivered,
             })
         })
@@ -222,7 +267,7 @@ impl FedStore {
     /// guard has answered and the answer is published. Settings change often
     /// and never come back, so a replaced one goes with its answer, unless it
     /// was delivered after `settings_since_ms`: an app can still be showing
-    /// it. Answers about grants and revokes stay, with the revision their next
+    /// it. Answers about every other record stay, with the revision their next
     /// publication has to exceed, because a guard can publish those records
     /// again.
     pub(crate) fn fleet_prune(
@@ -310,7 +355,7 @@ impl FedStore {
     ) -> Result<Option<Vec<u8>>, StoreError> {
         self.store.with_read(|conn| {
             conn.query_row(
-                "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke' AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4
+                "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind IN ('revoke', 'deny') AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4
                  UNION ALL SELECT record FROM fleet_containers_seen WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4 AND delivered_to = ?5 LIMIT 1",
                 rusqlite::params![fleet, id, digest, issuer, incarnation], |row| row.get(0),
             ).optional()
@@ -333,16 +378,16 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn fleet_local_revoke(
+    pub(crate) fn fleet_local_record(
         &self,
         fleet: &str,
         id: &str,
         digest: &str,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Option<FleetLocalRecord>, StoreError> {
         self.store.with_read(|conn| {
             conn.query_row(
-                "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke' AND record_id = ?2 AND record_digest = ?3",
-                rusqlite::params![fleet, id, digest], |row| row.get(0),
+                "SELECT value, refused FROM fleet_outbox WHERE fleet_id = ?1 AND kind IN ('revoke', 'deny') AND record_id = ?2 AND record_digest = ?3",
+                rusqlite::params![fleet, id, digest], |row| Ok(FleetLocalRecord { record: row.get(0)?, refused: row.get(1)? }),
             ).optional()
         })
     }
@@ -359,6 +404,96 @@ impl FedStore {
             conn.execute(
                 "INSERT OR IGNORE INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value) VALUES (?1, 'revoke', ?2, ?3, ?4, ?5)",
                 rusqlite::params![fleet, id, digest, issuer, record],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Queue a deny to be signed and published. The same deny again changes
+    /// nothing, unless the hub has lost it since it was published.
+    pub(crate) fn fleet_queue_deny(
+        &self,
+        deny: FleetDenyWrite<'_>,
+    ) -> Result<QueuedDeny, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let waiting: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT refused FROM fleet_outbox
+                     WHERE fleet_id = ?1 AND kind = 'deny' AND record_id = ?2 AND record_digest = ?3",
+                    [deny.fleet, deny.id, deny.digest],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(refused) = waiting {
+                return Ok(refused.map_or(QueuedDeny::Known, QueuedDeny::NeverSigned));
+            }
+            // Only a record this computer sent or has verified can hold an id.
+            // Anyone who can write the hub could take it with another one.
+            let genuine = "fleet_id = ?1 AND record_id = ?2 AND
+                (outcome IN ('deliver', 'published_local') OR delivered_at_ms IS NOT NULL)";
+            let published: bool = tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM fleet_containers_seen
+                         WHERE {genuine} AND record_digest = ?3)"
+                ),
+                [deny.fleet, deny.id, deny.digest],
+                |row| row.get(0),
+            )?;
+            if published {
+                if !deny.lost_by_hub {
+                    return Ok(QueuedDeny::Known);
+                }
+            } else {
+                // Results are filed under the record's id alone, so it has to
+                // differ from the ids of all kinds.
+                let taken: bool = tx.query_row(
+                    &format!(
+                        "SELECT EXISTS (SELECT 1 FROM fleet_containers_seen
+                                 WHERE {genuine} AND record_digest != ?3)
+                             OR EXISTS (SELECT 1 FROM fleet_outbox
+                                 WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest != ?3)
+                             OR EXISTS (SELECT 1 FROM fleet_answers
+                                 WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest != ?3)"
+                    ),
+                    [deny.fleet, deny.id, deny.digest],
+                    |row| row.get(0),
+                )?;
+                if taken {
+                    return Ok(QueuedDeny::IdTaken);
+                }
+            }
+            tx.execute(
+                "INSERT INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value, payload)
+                 VALUES (?1, 'deny', ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    deny.fleet,
+                    deny.id,
+                    deny.digest,
+                    deny.issuer,
+                    deny.record,
+                    deny.payload
+                ],
+            )?;
+            tx.commit()?;
+            Ok(QueuedDeny::Added)
+        })
+    }
+
+    /// Note that the vault will never sign a queued deny. The row stays, so
+    /// that its guard and a status can still say so.
+    pub(crate) fn fleet_deny_refused(
+        &self,
+        fleet: &str,
+        id: &str,
+        digest: &str,
+        code: &str,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE fleet_outbox SET refused = ?4
+                 WHERE fleet_id = ?1 AND kind = 'deny' AND record_id = ?2 AND record_digest = ?3",
+                [fleet, id, digest, code],
             )?;
             Ok(())
         })
@@ -470,7 +605,7 @@ impl FedStore {
         })
     }
 
-    /// What is waiting to be published, revokes first.
+    /// What is waiting to be published, revokes and denies first.
     pub(crate) fn fleet_publications(
         &self,
         fleet: &str,
@@ -478,11 +613,12 @@ impl FedStore {
         self.store.with_read(|conn| {
             let mut query = conn.prepare(
                 "SELECT o.kind, o.record_id, o.record_digest, o.issuer, o.value,
-                        COALESCE(a.revision_floor, 0)
+                        COALESCE(a.revision_floor, 0), o.payload
                  FROM fleet_outbox o LEFT JOIN fleet_answers a
                     ON o.kind = 'answer' AND a.fleet_id = o.fleet_id
                        AND a.record_id = o.record_id AND a.record_digest = o.record_digest
-                 WHERE o.fleet_id = ?1 ORDER BY o.kind = 'answer', o.record_id, o.record_digest",
+                 WHERE o.fleet_id = ?1 AND o.refused IS NULL
+                 ORDER BY o.kind = 'answer', o.record_id, o.record_digest",
             )?;
             let rows = query.query_map([fleet], |row| {
                 let floor: i64 = row.get(5)?;
@@ -492,6 +628,7 @@ impl FedStore {
                     digest: row.get(2)?,
                     issuer: row.get(3)?,
                     value: row.get(4)?,
+                    payload: row.get(6)?,
                     floor: u64::try_from(floor)
                         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, floor))?,
                 })
@@ -542,7 +679,7 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn fleet_revoke_published(
+    pub(crate) fn fleet_record_published(
         &self,
         fleet: &str,
         pending: &FleetPublication,
@@ -552,9 +689,9 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let matched = tx.execute(
-                "DELETE FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke'
+                "DELETE FROM fleet_outbox WHERE fleet_id = ?1 AND kind = ?5
                    AND record_id = ?2 AND record_digest = ?3 AND value = ?4",
-                rusqlite::params![fleet, pending.id, pending.digest, pending.value],
+                rusqlite::params![fleet, pending.id, pending.digest, pending.value, pending.kind],
             )?;
             if matched != 0 {
                 // Remember the record for status, without claiming it was delivered.

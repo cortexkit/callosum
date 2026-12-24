@@ -30,9 +30,10 @@ use crate::{
     subc::{ConsumerDispatchShared, LocalManagementCall},
 };
 
-pub(crate) use inventory::settles;
+pub(crate) use inventory::{read_answer, Answer};
 pub use management::{
-    handle, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
+    handle, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN, STATUS,
+    STATUS_WATCH,
 };
 pub(crate) use membership::ENTORHINAL_MODULE;
 
@@ -40,6 +41,8 @@ const ROLE: &str = "fleet-guard/v1";
 const GRANT: &str = "fleet-grant/v1";
 const REVOKE: &str = "fleet-revoke/v1";
 const SETTING: &str = "fleet-setting/v1";
+const DENY: &str = "fleet-deny/v1";
+const LIFT: &str = "fleet-deny-lift/v1";
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +84,8 @@ pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
                     GRANT => Some(Kind::Grant),
                     REVOKE => Some(Kind::Revoke),
                     SETTING => Some(Kind::Setting),
+                    DENY => Some(Kind::Deny),
+                    LIFT => Some(Kind::DenyLift),
                     _ => None,
                 })
                 .collect();
@@ -301,7 +306,8 @@ pub struct FleetCarrier {
     results: Mutex<status::Results>,
     /// The record each guard is being handed right now, by module.
     delivering: Mutex<BTreeMap<String, delivery::InFlight>>,
-    /// Grant and revoke keys the hub holds, known only while a watch is live.
+    /// The keys of grants, revokes, denies and lifts the hub holds, known only
+    /// while a watch is live.
     hub_keys: Mutex<Option<BTreeSet<String>>>,
     /// Asks for a check that the hub still holds every guard's records.
     republish: tokio::sync::Notify,
@@ -310,9 +316,10 @@ pub struct FleetCarrier {
     /// Counts changes that can give a guard something to receive, apart from
     /// changes of the records themselves.
     records_wanted: watch::Sender<u64>,
-    /// Counts publications added to the outbox, and the revokes among them.
+    /// Counts publications added to the outbox, and the revokes and denies
+    /// among them.
     queued: watch::Sender<u64>,
-    queued_revokes: watch::Sender<u64>,
+    queued_records: watch::Sender<u64>,
     cut_requested: watch::Sender<u64>,
     dropped: std::sync::atomic::AtomicU64,
     /// Passes over the records, and signature checks made in them.
@@ -361,7 +368,7 @@ impl FleetCarrier {
             changed: watch::Sender::new(0),
             records_wanted: watch::Sender::new(0),
             queued: watch::Sender::new(0),
-            queued_revokes: watch::Sender::new(0),
+            queued_records: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -412,8 +419,9 @@ impl FleetCarrier {
         self.queued.send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
-    fn queued_revoke(&self) {
-        self.queued_revokes
+    /// A revoke or deny was added to the outbox.
+    fn queued_record(&self) {
+        self.queued_records
             .send_modify(|rev| *rev = rev.wrapping_add(1));
         self.queued_publication();
     }

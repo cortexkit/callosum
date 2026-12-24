@@ -2186,4 +2186,30 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 CHECK (gone_from_account IN (0, 1));
         ",
     },
+    // The send queue also takes a computer's own denies. Such a row keeps the
+    // payload, which the record names only by its digest, and the vault's code
+    // if it will never sign the deny. SQLite can't change a CHECK in place.
+    Migration {
+        version: FLEET_DENY_SCHEMA,
+        statements: "
+            CREATE TABLE fleet_outbox_new (
+                fleet_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('answer', 'revoke', 'deny')),
+                record_id TEXT NOT NULL,
+                record_digest TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                value BLOB NOT NULL,
+                payload BLOB,
+                refused TEXT,
+                PRIMARY KEY (fleet_id, kind, record_id, record_digest),
+                CHECK ((kind = 'deny') = (payload IS NOT NULL)),
+                CHECK (refused IS NULL OR kind = 'deny')
+            ) WITHOUT ROWID;
+            INSERT INTO fleet_outbox_new
+                (fleet_id, kind, record_id, record_digest, issuer, value)
+                SELECT fleet_id, kind, record_id, record_digest, issuer, value FROM fleet_outbox;
+            DROP TABLE fleet_outbox;
+            ALTER TABLE fleet_outbox_new RENAME TO fleet_outbox;
+        ",
+    },
 ];

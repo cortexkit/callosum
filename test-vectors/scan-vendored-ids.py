@@ -416,6 +416,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ("fleet-plan", "c6ed781a4945329627557777bc75e9ffd503ec2da77cd71c890d87ea58960ce0"),
         )
     },
+    "test-vectors/fleet-deny-v1/README.md": {
+        "sha256": "dfb15fc6d3248ff71c7ef81785c484e70b9ad95c4eb0f06ae718731104ea0a70",
+        "source_repo": "callosum (fleet-deny-v1 vectors)",
+        "source_path": "test-vectors/fleet-deny-v1/README.md",
+    },
+    "test-vectors/fleet-deny-v1/SHA256SUMS": {
+        "sha256": "c1e17b6f6d33fd5a5791296f38242ae40c26ac919f3747786f72b5476ad0f6b6",
+        "source_repo": "callosum (fleet-deny-v1 vectors)",
+        "source_path": "test-vectors/fleet-deny-v1/SHA256SUMS",
+    },
+    "test-vectors/fleet-deny-v1/cases.json": {
+        "sha256": "51b7c20284ededfcb5686044c1e9733e154dc888e01d1bd20dd79e8f21bee95a",
+        "source_repo": "callosum (production-generated fleet-deny-v1 vectors)",
+        "source_path": "crates/fed-module/src/fleet_carrier/deny_samples_tests.rs",
+    },
     "test-vectors/fleet-revoke-sign-v1/README.md": {
         "sha256": "da7228c85a97f67953a2294b480e538e379a49d238eabbd6a824f47378606472",
         "source_repo": "callosum (fleet-revoke-sign-v1 vectors)",

@@ -1,12 +1,49 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_records::{self as records, Computers, Context, Kind, Record, Refusal};
+use cortexkit_fleet_records::{
+    self as records, fingerprint,
+    result::{ResultRecord, State},
+    Computers, Context, Kind, Record, Refusal, Signer,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::{GRANT, REVOKE, SETTING};
+use super::{DENY, GRANT, LIFT, REVOKE, SETTING};
 
-pub(super) const PERMISSIONS: &[Kind] = &[Kind::Grant, Kind::Revoke, Kind::Setting];
+pub(super) const PERMISSIONS: &[Kind] = &[
+    Kind::Grant,
+    Kind::Revoke,
+    Kind::Setting,
+    Kind::Deny,
+    Kind::DenyLift,
+];
 pub(super) const CLOCK_SKEW_MS: u64 = 300_000;
+
+/// Whether a guard keeps records of this kind and puts them back on a hub that
+/// lost them. Settings are not among them: a newer one replaces the old one.
+pub(super) fn held_by_guards(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Grant | Kind::Revoke | Kind::Deny | Kind::DenyLift
+    )
+}
+
+/// The same question about a record's key in the bucket.
+pub(super) fn key_held_by_guards(key: &str) -> bool {
+    ["grant.", "revoke.", "deny.", "lift."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// Whether the answer says that the deny a lift names isn't here yet.
+pub(super) fn lacks_deny(answer: &ResultRecord) -> bool {
+    answer.state == State::Waiting && answer.reason.as_deref() == Some("deny_unknown")
+}
+
+/// Whether a record of this kind can have this answer. The library can't check
+/// it, because a result doesn't say what kind of record it answers.
+pub(super) fn fits_kind(answer: &ResultRecord, kind: Kind) -> bool {
+    kind == Kind::DenyLift || !lacks_deny(answer)
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Decision {
@@ -95,6 +132,22 @@ impl<'a> Meta<'a> {
                 computers: None,
                 issued_at_ms: r.issued_at_ms,
             },
+            Record::Deny(r) => Meta {
+                id: &r.id,
+                issuer: &r.issuer,
+                fleet: &r.fleet_id,
+                kind: DENY,
+                computers: Some(&r.computers),
+                issued_at_ms: r.issued_at_ms,
+            },
+            Record::DenyLift(r) => Meta {
+                id: &r.id,
+                issuer: &r.issuer,
+                fleet: &r.fleet_id,
+                kind: LIFT,
+                computers: Some(&r.computers),
+                issued_at_ms: r.issued_at_ms,
+            },
             _ => return None,
         })
     }
@@ -121,27 +174,74 @@ pub(super) fn check_revoke(
     fleet: &str,
     now: u64,
 ) -> Result<(Record, String), &'static str> {
-    let record = Record::decode(raw.get().as_bytes()).map_err(|e| e.code())?;
-    let Record::Revoke(revoke) = &record else {
+    check_own(raw, Kind::Revoke, issuer, machine, fleet, now)
+}
+
+/// Check a deny and its payload. A receiver drops a deny whose payload doesn't
+/// fit, so such a one is refused here, where the guard can still hear of it.
+pub(super) fn check_deny(
+    raw: &RawValue,
+    payload: &[u8],
+    issuer: &str,
+    machine: &str,
+    fleet: &str,
+    now: u64,
+) -> Result<(Record, String), &'static str> {
+    let (record, id) = check_own(raw, Kind::Deny, issuer, machine, fleet, now)?;
+    let Record::Deny(deny) = &record else {
         return Err("kind_unexpected");
     };
-    if revoke.issuer != issuer {
+    let canonical = serde_json::from_slice::<serde_json::Value>(payload)
+        .is_ok_and(|value| serde_jcs::to_vec(&value).is_ok_and(|jcs| jcs == payload));
+    if !canonical {
+        return Err("payload_not_canonical");
+    }
+    if fingerprint(payload) != deny.payload_digest {
+        return Err("payload_digest_mismatch");
+    }
+    // The library doesn't publish its limit for payloads. Everything else that
+    // a container needs was checked above.
+    let signer = Signer::Computer {
+        box_id: machine.into(),
+    };
+    records::encode_container(&record, &signer, &[0; 64], Some(payload))
+        .map_err(|_| "payload_too_large")?;
+    Ok((record, id))
+}
+
+/// Check a record that the calling guard wants this computer to sign.
+fn check_own(
+    raw: &RawValue,
+    kind: Kind,
+    issuer: &str,
+    machine: &str,
+    fleet: &str,
+    now: u64,
+) -> Result<(Record, String), &'static str> {
+    let record = Record::decode(raw.get().as_bytes()).map_err(|e| e.code())?;
+    let meta = Meta::from_record(&record)
+        .filter(|_| record.kind() == kind)
+        .ok_or("kind_unexpected")?;
+    if meta.issuer != issuer {
         return Err("issuer_mismatch");
     }
-    if revoke.fleet_id != fleet {
+    if meta.fleet != fleet {
         return Err("fleet_mismatch");
     }
-    if !matches!(&revoke.computers, Computers::Fleet)
-        && !matches!(&revoke.computers, Computers::Listed(ids) if ids.as_slice() == [machine])
-    {
+    let own = match meta.computers {
+        Some(Computers::Fleet) => true,
+        Some(Computers::Listed(ids)) => ids.as_slice() == [machine],
+        None => false,
+    };
+    if !own {
         return Err("not_addressed");
     }
-    if revoke.issued_at_ms > now.saturating_add(CLOCK_SKEW_MS) {
+    if meta.issued_at_ms > now.saturating_add(CLOCK_SKEW_MS) {
         return Err("issued_in_future");
     }
     if !id_hex(machine, 32) {
         return Err("signer_form_refused");
     }
-    let id = revoke.id.clone();
+    let id = meta.id.to_owned();
     Ok((record, id))
 }

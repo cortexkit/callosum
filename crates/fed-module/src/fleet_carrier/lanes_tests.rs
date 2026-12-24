@@ -9,17 +9,17 @@ use super::{
 };
 use records::Computers;
 
-const OTHER_GUARD: &str = "other-guard";
+pub(super) const OTHER_GUARD: &str = "other-guard";
 
 /// Guards that log every call. A hung one never answers, so each call to it
 /// lasts until the call times out. One in `refuses_caught_up` takes records but
 /// refuses to hear that it has them all.
 #[derive(Default)]
-struct Guarded {
-    hung: BTreeSet<&'static str>,
-    refuses_caught_up: BTreeSet<&'static str>,
-    held: Vec<Vec<u8>>,
-    calls: Mutex<Vec<(String, String, String)>>,
+pub(super) struct Guarded {
+    pub(super) hung: BTreeSet<&'static str>,
+    pub(super) refuses_caught_up: BTreeSet<&'static str>,
+    pub(super) held: Vec<Vec<u8>>,
+    pub(super) calls: Mutex<Vec<(String, String, String)>>,
 }
 
 impl Guarded {
@@ -32,11 +32,11 @@ impl Guarded {
             .collect()
     }
 
-    fn delivered(&self, module: &str) -> Vec<String> {
+    pub(super) fn delivered(&self, module: &str) -> Vec<String> {
         self.calls(module, "fleet.record_deliver")
     }
 
-    fn caught_up(&self, module: &str) -> bool {
+    pub(super) fn caught_up(&self, module: &str) -> bool {
         !self.calls(module, "fleet.records_caught_up").is_empty()
     }
 }
@@ -77,16 +77,16 @@ impl GuardCaller for Guarded {
     }
 }
 
-struct Lanes {
-    fixture: Fixture,
+pub(super) struct Lanes {
+    pub(super) fixture: Fixture,
     device: p256::ecdsa::SigningKey,
-    guarded: Arc<Guarded>,
+    pub(super) guarded: Arc<Guarded>,
 }
 
 impl Lanes {
     /// Two registered guards, [`ISSUER`] and [`OTHER_GUARD`], and one device
     /// whose key is known.
-    fn new(guarded: Guarded) -> Self {
+    pub(super) fn new(guarded: Guarded) -> Self {
         let mut fixture = Fixture::new();
         let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
         let point = device.verifying_key().to_encoded_point(false);
@@ -111,17 +111,17 @@ impl Lanes {
         }
     }
 
-    fn stage(&self, record: &Record) {
+    pub(super) fn stage(&self, record: &Record) {
         stage_record(&self.fixture, record, &self.device);
     }
 
-    fn run(&self) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    pub(super) fn run(&self) -> (CancellationToken, tokio::task::JoinHandle<()>) {
         let stop = CancellationToken::new();
         let run = tokio::spawn(self.fixture.carrier.clone().run(stop.clone()));
         (stop, run)
     }
 
-    async fn report(&self, record: &Record, seq: u64) {
+    pub(super) async fn report(&self, record: &Record, seq: u64) {
         let carrier = &self.fixture.carrier;
         let guard = self.fixture.guards.borrow()[Meta::from_record(record).unwrap().issuer].clone();
         carrier
@@ -135,7 +135,7 @@ impl Lanes {
     }
 }
 
-async fn until(what: &str, ready: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, ready: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(120), async {
         while !ready() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -145,7 +145,7 @@ async fn until(what: &str, ready: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("{what}"));
 }
 
-fn id(record: &Record) -> String {
+pub(super) fn id(record: &Record) -> String {
     Meta::from_record(record).unwrap().id.into()
 }
 

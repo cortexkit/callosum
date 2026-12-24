@@ -709,3 +709,48 @@ fn fleet_record_keys_seen_migration_copies_paired_computers_valid_keys() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn fleet_deny_migration_keeps_what_waits_to_be_published() {
+    let dir = temp_dir("fleet-deny-migration");
+    let legacy = store_at_schema(&dir, FLEET_DENY_SCHEMA - 1);
+    legacy
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO fleet_outbox VALUES ('fleet', 'revoke', 'r', 'digest-r', 'guard', x'01');
+                 INSERT INTO fleet_outbox VALUES ('fleet', 'answer', 'a', 'digest-a', 'guard', x'02');",
+            )
+        })
+        .unwrap();
+    drop(legacy);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let rows: Vec<_> = store
+        .fleet_publications("fleet")
+        .unwrap()
+        .into_iter()
+        .map(|row| {
+            (
+                row.kind,
+                row.id,
+                row.digest,
+                row.issuer,
+                row.value,
+                row.payload,
+            )
+        })
+        .collect();
+    let row = |kind: &str, id: &str, value: u8| {
+        let digest = format!("digest-{id}");
+        (
+            kind.into(),
+            id.into(),
+            digest,
+            "guard".into(),
+            vec![value],
+            None,
+        )
+    };
+    assert_eq!(rows, [row("revoke", "r", 1), row("answer", "a", 2)]);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -135,7 +135,7 @@ pub(super) fn configure_carrier(
     spki
 }
 
-fn list(ids: &[&str]) -> Computers {
+pub(super) fn list(ids: &[&str]) -> Computers {
     Computers::Listed(ids.iter().map(|id| (*id).into()).collect())
 }
 
@@ -184,7 +184,11 @@ pub(super) fn stage_record(fixture: &Fixture, record: &Record, key: &p256::ecdsa
     };
     let digest_input = records::signing_input(record, &signer);
     let signature: p256::ecdsa::Signature = key.sign(&digest_input);
-    let payload = matches!(record, Record::Grant(_) | Record::Setting(_)).then_some(PAYLOAD);
+    let payload = matches!(
+        record,
+        Record::Grant(_) | Record::Setting(_) | Record::Deny(_)
+    )
+    .then_some(PAYLOAD);
     let bytes =
         records::encode_container(record, &signer, signature.to_der().as_bytes(), payload).unwrap();
     fixture
@@ -247,14 +251,14 @@ impl ModuleHandler for ManagementHandler {
     }
 }
 
-struct Client {
-    module: ModuleHarness,
+pub(super) struct Client {
+    pub(super) module: ModuleHarness,
     route: RouteHandle,
-    caller: &'static str,
+    pub(super) caller: &'static str,
 }
 
 impl Client {
-    async fn new(fixture: &Fixture, caller: &'static str) -> Self {
+    pub(super) async fn new(fixture: &Fixture, caller: &'static str) -> Self {
         let principal = match caller.strip_prefix("reserved:") {
             Some(id) => Principal::Reserved {
                 module_id: id.into(),
@@ -291,7 +295,7 @@ impl Client {
             .await
     }
 
-    async fn reply(&mut self, request: &Value, ty: FrameType) -> Value {
+    pub(super) async fn reply(&mut self, request: &Value, ty: FrameType) -> Value {
         let corr = self.send(request).await;
         let frame = timeout(HANG_GUARD, self.module.read_reply(self.route, corr))
             .await
@@ -320,20 +324,26 @@ impl Client {
         serde_json::from_slice(&frame.body).unwrap()
     }
 
-    async fn status_case(&mut self, name: &str, record: &Record) -> Value {
+    pub(super) async fn status_case(&mut self, name: &str, record: &Record) -> Value {
         let request = request(STATUS, vec![lookup(record)]);
         let reply = self.reply(&request, FrameType::Response).await;
         json!({"name":name,"caller":self.caller,"request":request,"reply":reply})
     }
 
-    async fn refusal(&mut self, name: &str, request: Value, code: &str) -> Value {
+    pub(super) async fn refusal(&mut self, name: &str, request: Value, code: &str) -> Value {
         let error = self.reply(&request, FrameType::Error).await;
         assert_eq!(error["code"], code);
         json!({"name":name,"caller":self.caller,"request":request,"error":error})
     }
 }
 
-fn assert_target(case: &Value, index: usize, machine: &str, state: &str, reason: Option<&str>) {
+pub(super) fn assert_target(
+    case: &Value,
+    index: usize,
+    machine: &str,
+    state: &str,
+    reason: Option<&str>,
+) {
     let target = &case["reply"]["records"][0]["targets"][index];
     assert_eq!(target["machine_id"], machine, "{}", case["name"]);
     assert_eq!(target["state"], state, "{}", case["name"]);

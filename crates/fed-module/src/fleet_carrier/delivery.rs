@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     inventory::{Delivery, Inventory, Sweep, DELIVERY_RETRY},
-    protocol::Meta,
+    protocol::{key_held_by_guards, Meta},
     settings::{DeliveryError, SettingsAttempt, SettingsSweep},
     Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards,
 };
@@ -27,7 +27,7 @@ const REOPEN: Duration = Duration::from_secs(5);
 /// [`DELIVERY_RETRY`].
 const GUARD_RETRY: Duration = Duration::from_secs(5);
 /// How many records a guard gets before the next look at what it needs, so a
-/// revoke that arrives during a long backlog is next.
+/// revoke or deny that arrives during a long backlog is next.
 const LANE_BATCH: usize = 16;
 /// The least time between two passes asked for by reports or key changes.
 const SWEEP_GAP: Duration = Duration::from_millis(100);
@@ -343,9 +343,8 @@ impl FleetCarrier {
                     wake = wake.min(until);
                     continue;
                 }
-                let mut batch = offered.remove(&guard.module).unwrap_or_default();
-                batch.retain(|delivery| lane.due(&delivery.hash));
-                batch.truncate(LANE_BATCH);
+                let offered = offered.remove(&guard.module).unwrap_or_default();
+                let batch = lane.next_batch(offered);
                 let (carrier, lease) = (self.clone(), lease.clone());
                 if !batch.is_empty() {
                     lane.busy = true;
@@ -600,10 +599,28 @@ impl Pause {
 }
 
 impl GuardLane {
-    fn due(&self, hash: &str) -> bool {
-        self.attempts
-            .get(hash)
-            .is_none_or(|last| last.elapsed() >= DELIVERY_RETRY)
+    /// The records to hand over now. A lift that the guard already has goes
+    /// again with a deny it names, or right after it, and not only when its
+    /// next turn comes.
+    fn next_batch(&self, mut offered: Vec<Delivery>) -> Vec<Delivery> {
+        let due: BTreeSet<_> = offered
+            .iter()
+            .filter(|delivery| {
+                self.attempts
+                    .get(&delivery.hash)
+                    .is_none_or(|last| last.elapsed() >= DELIVERY_RETRY)
+            })
+            .map(|delivery| delivery.hash.clone())
+            .collect();
+        offered.retain(|delivery| {
+            let last = self.attempts.get(&delivery.hash);
+            due.contains(&delivery.hash)
+                || delivery.lifted.iter().any(|deny| {
+                    due.contains(deny) || self.attempts.get(deny).is_some_and(|at| Some(at) > last)
+                })
+        });
+        offered.truncate(LANE_BATCH);
+        offered
     }
 
     fn finish(&mut self, answered: bool) {
@@ -671,14 +688,15 @@ enum Done {
     Settings(SettingsAttempt, Result<(), DeliveryError>),
 }
 
-/// The grant and revoke keys the hub holds, for as long as a cut is followed.
+/// The keys the hub holds of records that guards could put back, for as long
+/// as a cut is followed.
 struct HubKeys<'a>(&'a FleetCarrier);
 
 impl<'a> HubKeys<'a> {
     fn new(carrier: &'a FleetCarrier, entries: &[BucketEntry]) -> Self {
         let keys = entries
             .iter()
-            .filter(|entry| entry.bytes.is_some() && is_permission(&entry.key))
+            .filter(|entry| entry.bytes.is_some() && key_held_by_guards(&entry.key))
             .map(|entry| entry.key.clone())
             .collect();
         *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(keys);
@@ -688,7 +706,7 @@ impl<'a> HubKeys<'a> {
 
     fn follow(&self, next: Option<Result<BucketEntry, String>>) -> Result<BucketEntry, String> {
         let entry = next.ok_or("fleet records watch ended")??;
-        if is_permission(&entry.key) {
+        if key_held_by_guards(&entry.key) {
             let mut keys = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
             let keys = keys.get_or_insert_default();
             if entry.bytes.is_some() {
@@ -718,10 +736,6 @@ fn log_records_watch_end(error: &str) {
 
 fn log_results_watch_end(error: &str) {
     tracing::debug!(target: "runtime", %error, "fleet results watch interrupted");
-}
-
-fn is_permission(key: &str) -> bool {
-    key.starts_with("grant.") || key.starts_with("revoke.")
 }
 
 pub(super) struct InFlight {

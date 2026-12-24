@@ -124,6 +124,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::fleet_carrier::KEYBOOK_WATCH,
     crate::fleet_carrier::REPORT,
     crate::fleet_carrier::REVOKE_SIGN,
+    crate::fleet_carrier::DENY_SIGN,
     crate::fleet_carrier::RESYNC,
     crate::fleet_carrier::STATUS,
     crate::fleet_carrier::STATUS_WATCH,

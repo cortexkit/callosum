@@ -6,12 +6,12 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_records::{self as records, fingerprint, Kind, Record, Signer};
+use cortexkit_fleet_records::{self as records, fingerprint, Record, Signer};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
-    protocol::{decode_any, decode_held, Meta},
+    protocol::{decode_any, decode_held, held_by_guards, Meta},
     status::verify_slot,
     Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
     Guard, SignError, CALL_TIMEOUT,
@@ -69,6 +69,13 @@ fn transient_sign_code(code: &str) -> bool {
             // signs only what it has saved. Our request can be faster than that.
             | "result_not_reported"
     ) || code.starts_with("route_")
+}
+
+/// Codes that no later try can change, because they are about the deny itself.
+/// Every other refusal can go away. A vault that doesn't know denies yet calls
+/// each of them `record_invalid`, for example, and signs them after its update.
+fn ends_deny(code: &str) -> bool {
+    matches!(code, "deny_not_requested" | "deny_not_addressed")
 }
 
 fn decode_sign_reply(reply: &[u8]) -> Result<FleetSignature, SignError> {
@@ -165,12 +172,12 @@ impl FleetCarrier {
         warned: &mut BTreeSet<String>,
     ) {
         let mut retries = BTreeMap::new();
-        let mut revokes = self.queued_revokes.subscribe();
+        let mut records = self.queued_records.subscribe();
         let bucket = self.bucket.as_ref().expect("outbox requires a bucket");
         let signer = self.signer.as_ref().expect("outbox requires a signer");
         loop {
             queued.borrow_and_update();
-            revokes.borrow_and_update();
+            records.borrow_and_update();
             recut.borrow_and_update();
             let carrier = self.clone();
             let fleet = lease.id.clone();
@@ -182,9 +189,9 @@ impl FleetCarrier {
             if let Ok(Ok(rows)) = rows {
                 let mut live_retries = BTreeMap::new();
                 for row in rows {
-                    // Answers can take a while. A revoke queued meanwhile
-                    // goes before the rest of them.
-                    if row.kind == "answer" && revokes.has_changed().unwrap_or(false) {
+                    // Answers can take a while. A revoke or deny queued
+                    // meanwhile goes before the rest of them.
+                    if row.kind == "answer" && records.has_changed().unwrap_or(false) {
                         live_retries.append(&mut retries);
                         next = Instant::now();
                         break;
@@ -205,8 +212,11 @@ impl FleetCarrier {
                         .publish_one(lease, bucket.as_ref(), signer.as_ref(), &row)
                         .await
                     {
+                        if self.end_refused_deny(lease, &row, &error).await {
+                            continue;
+                        }
                         if matches!(error, PublishError::DifferentBytes) {
-                            tracing::error!(target: "runtime", record_id = %row.id, "fleet revoke key already holds different bytes; retaining outbox entry");
+                            tracing::error!(target: "runtime", record_id = %row.id, "fleet record key already holds different bytes; retaining outbox entry");
                         }
                         let at = Instant::now() + error.retry_after(backoff, &row.kind, warned);
                         next = next.min(at);
@@ -223,6 +233,39 @@ impl FleetCarrier {
         }
     }
 
+    /// Stop trying to publish a deny that the vault will never sign. Returns
+    /// whether that is noted; if not, the deny is tried again.
+    async fn end_refused_deny(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        row: &FleetPublication,
+        error: &PublishError,
+    ) -> bool {
+        let PublishError::Sign(SignError::Refused(code)) = error else {
+            return false;
+        };
+        if row.kind != "deny" || !ends_deny(code) {
+            return false;
+        }
+        let carrier = self.clone();
+        let (lease, id, digest) = (lease.clone(), row.id.clone(), row.digest.clone());
+        let reason = code.clone();
+        let ended = run_blocking("end refused fleet deny", move || {
+            carrier.while_current(&lease, || {
+                carrier
+                    .store
+                    .fleet_deny_refused(&lease.id, &id, &digest, &reason)
+            })
+        })
+        .await;
+        let ended = matches!(ended, Ok(Some(Ok(()))));
+        if ended {
+            tracing::warn!(target: "runtime", record_id = %row.id, issuer = %row.issuer, reason = %code, "the vault never signs this shared denial, so no other computer gets it");
+            self.signal();
+        }
+        ended
+    }
+
     pub(super) async fn publish_one(
         self: &Arc<Self>,
         lease: &FleetLease,
@@ -233,14 +276,14 @@ impl FleetCarrier {
         let attempt = async {
             let record = Record::decode(&pending.value)
                 .map_err(|error| PublishError::Retry(error.to_string()))?;
-            let (revision, bytes, key) = match record {
-                Record::Result(answer) if pending.kind == "answer" => {
+            let (revision, bytes, key) = match (record, pending.kind.as_str()) {
+                (Record::Result(answer), "answer") => {
                     let (revision, canonical) = self
                         .publish_answer(lease, bucket, signer, pending, answer)
                         .await?;
                     (Some(revision), canonical, String::new())
                 }
-                record @ Record::Revoke(_) if pending.kind == "revoke" => {
+                (record @ Record::Revoke(_), "revoke") | (record @ Record::Deny(_), "deny") => {
                     let key = records::bucket_key(&record)
                         .map_err(|error| PublishError::Retry(error.to_string()))?;
                     // A successful slot read distinguishes an absent key from a missing bucket.
@@ -249,15 +292,19 @@ impl FleetCarrier {
                         .await
                         .map_err(PublishError::Retry)?;
                     let signed = self.sign_for(signer, &pending.value).await?;
-                    let bytes =
-                        records::encode_container(&record, &signed.signer, &signed.signature, None)
-                            .map_err(|error| PublishError::Retry(error.to_string()))?;
+                    let bytes = records::encode_container(
+                        &record,
+                        &signed.signer,
+                        &signed.signature,
+                        pending.payload.as_deref(),
+                    )
+                    .map_err(|error| PublishError::Retry(error.to_string()))?;
                     bucket
                         .create_or_same(&lease.id, Bucket::Records, &key, bytes.clone())
                         .await?;
                     if !read_back(bucket, &lease.id, Bucket::Records, &key, &bytes).await? {
                         return Err(PublishError::Retry(
-                            "revoke changed before hub read-back".into(),
+                            "record changed before hub read-back".into(),
                         ));
                     }
                     (None, bytes, key)
@@ -281,7 +328,7 @@ impl FleetCarrier {
                             .store
                             .fleet_answer_published(&lease.id, &pending, revision, &bytes)
                     } else {
-                        carrier.store.fleet_revoke_published(
+                        carrier.store.fleet_record_published(
                             &lease.id,
                             &pending,
                             &key,
@@ -410,8 +457,8 @@ impl FleetCarrier {
         Ok(signed)
     }
 
-    /// Put back grants and revokes the hub lost and a guard here still holds:
-    /// hourly, when a key is deleted, and after every new cut or guard change.
+    /// Put back records the hub lost and a guard here still holds: hourly, when
+    /// a key is deleted, and after every new cut or guard change.
     pub(super) async fn drive_republish(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
         if self.signer.is_none() {
@@ -450,7 +497,7 @@ impl FleetCarrier {
     }
 
     /// Whether the hub lacks a key, or `None` while no watch can tell.
-    fn hub_lacks(&self, key: &str) -> Option<bool> {
+    pub(super) fn hub_lacks(&self, key: &str) -> Option<bool> {
         let keys = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
         keys.as_ref().map(|keys| !keys.contains(key))
     }
@@ -461,12 +508,9 @@ impl FleetCarrier {
         bucket: &dyn FleetBucket,
         guard: &Guard,
     ) -> Result<(), String> {
-        let holds_permissions = guard
-            .kinds
-            .iter()
-            .any(|kind| matches!(kind, Kind::Grant | Kind::Revoke));
+        let holds_records = guard.kinds.iter().any(|kind| held_by_guards(*kind));
         // The next cut asks again.
-        if !guard.ready || !holds_permissions || self.hub_lacks("").is_none() {
+        if !guard.ready || !holds_records || self.hub_lacks("").is_none() {
             return Ok(());
         }
         let mut cursors = BTreeSet::new();
@@ -486,7 +530,7 @@ impl FleetCarrier {
                 let Some(meta) = Meta::from_record(&record) else {
                     continue;
                 };
-                if !matches!(record.kind(), Kind::Grant | Kind::Revoke)
+                if !held_by_guards(record.kind())
                     || meta.fleet != lease.id
                     || meta.issuer != guard.module
                     || !guard.kinds.contains(&record.kind())
