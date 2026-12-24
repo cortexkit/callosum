@@ -137,6 +137,44 @@ async fn a_confirmed_grant_pairs_and_dials_the_computer() {
     app.end().await;
 }
 
+/// The computer's old connection is still there while the person pairs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_computer_that_is_paired_already_pairs_again_without_a_question() {
+    let computer = ShownCode::new().await;
+    let peer = computer.key.public();
+    let device = joined(&[peer]);
+    let (mut app, _stream) = until_granted(&computer, &device).await;
+    app.send(json!({"id": 3, "op": "pair_confirm", "pair": 1, "accepted": true}))
+        .await;
+    by_id([app.next().await, app.next().await]);
+    let _old = timeout(WAIT, computer.listener.accept()).await.unwrap();
+
+    app.send(computer.request()).await;
+    let (mut stream, mut noise) = loop {
+        // The old link also dials this address, with another first message.
+        let (mut stream, _) = timeout(WAIT, computer.listener.accept())
+            .await
+            .expect("the app didn't dial the computer again")
+            .unwrap();
+        let Ok(first) = read_handshake_record::<96>(&mut stream).await else {
+            continue;
+        };
+        let psk = derive_psk(peer, &SECRET);
+        let trial = pairing_trial(&first, computer.key.clone(), Some(&psk)).unwrap();
+        if let Some(handshake) = trial.and_then(|trial| trial.finish().ok()) {
+            let noise = handshake.send_message2(&mut stream).await.unwrap();
+            break (stream, noise);
+        }
+    };
+    assert!(app.next().await["event"]["words"].is_array());
+    noise.send_all(&mut stream, &granted_frame()).await.unwrap();
+    assert_eq!(
+        app.next().await,
+        json!({"id": 1, "ok": {"computer": peer.fingerprint()}})
+    );
+    app.end().await;
+}
+
 #[tokio::test]
 async fn a_no_and_an_end_before_the_answer_save_nothing() {
     for answered in [true, false] {
