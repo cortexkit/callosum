@@ -49,6 +49,11 @@ pub(crate) const HOLD_DEADLINE: Duration = fed_core::transport::HANDSHAKE_TIMEOU
 const DIAL_RETRY: Duration = Duration::from_secs(2);
 /// The relay is asked for a pipe at most this often while dialing.
 const RELAY_RETRY: Duration = Duration::from_secs(10);
+/// How long the dialer waits in a pipe for the other computer. That one can
+/// only come while its own window is open, and a pipe opened before that stays
+/// empty until its grant ends after a minute. So the dialer soon asks for a new
+/// one: two people never start at the same moment.
+const RELAY_PEER_WAIT: Duration = Duration::from_secs(10);
 /// A direct dial's connect and handshake each get this long.
 const DIRECT_DIAL_BUDGET: Duration = Duration::from_secs(5);
 /// A frame write gets this long before the session is treated as lost.
@@ -2005,6 +2010,20 @@ async fn dial_direct(
     Some((Box::new(stream), noise))
 }
 
+/// The pipe of `ticket` with both computers in it, or `None` if the other one
+/// hasn't come within `wait`.
+async fn shared_pipe(
+    keypair: &DeviceKeypair,
+    target: PublicKey,
+    ticket: &RelayGrantTicket,
+    store: &Arc<FedStore>,
+    wait: Duration,
+) -> Option<crate::rdv_relay::RelayCarrier> {
+    let pipe =
+        crate::rdv_relay::connect_relay_carrier_for_pairing(keypair, target, ticket, Some(store));
+    tokio::time::timeout(wait, pipe).await.ok()?.ok()
+}
+
 async fn dial_relay(
     hub: &CpairHub,
     config: &CpairConfig,
@@ -2024,14 +2043,14 @@ async fn dial_relay(
     if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Initiator {
         return None;
     }
-    let mut carrier = crate::rdv_relay::connect_relay_carrier_for_pairing(
+    let mut carrier = shared_pipe(
         &config.keypair,
         target,
         &ticket,
-        Some(&hub.store),
+        &hub.store,
+        RELAY_PEER_WAIT,
     )
-    .await
-    .ok()?;
+    .await?;
     let noise = fed_core::transport::initiate_computer_pairing(
         &mut carrier,
         config.keypair.clone(),

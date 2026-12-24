@@ -2401,6 +2401,23 @@ async fn a_hold_release_waits_again_while_another_handshake_holds_the_window() {
     assert_eq!(b.status(id), WatchState::WaitingForDevice);
 }
 
+/// The person at the other computer starts later. The pipe that waits for it is
+/// given up long before its grant ends, so that the next one finds it.
+#[tokio::test]
+async fn a_pipe_without_the_other_computer_is_given_up_soon() {
+    use crate::runtime::stand_in_relay::{relay_ticket, signing, stand_in_relay};
+    let (a, b) = pair().await;
+    let (relay, task) = stand_in_relay().await;
+    let ticket = relay_ticket(relay, fed_core::rdv::PipeSide::A, b.key());
+    let started = Instant::now();
+    let keypair = signing(&a.keypair);
+    let wait = Duration::from_millis(500);
+    let pipe = shared_pipe(&keypair, b.key(), &ticket, &a.store, wait).await;
+    assert!(pipe.is_none());
+    assert!(started.elapsed() >= wait, "it did wait for the other one");
+    task.abort();
+}
+
 mod audit {
     include!("cpair_runtime_audit_tests.rs");
 }
