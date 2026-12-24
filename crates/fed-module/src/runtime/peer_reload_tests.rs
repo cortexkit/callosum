@@ -326,6 +326,33 @@ async fn paired_registry_name_collision_keeps_both_peers_admitted_after_reload()
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Another process can unpair a device by writing the store. Until
+/// the next check of the roster, this process still has the old row in memory. A
+/// runtime that is created for the device in between must not trust it: this
+/// computer would dial a device that the person has just unpaired.
+#[tokio::test]
+async fn a_runtime_created_right_after_an_unpair_does_not_trust_the_device() {
+    let (root, shared) = catalog_test_shared("unpaired-before-creation", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let key = DeviceKeypair::generate().unwrap().public();
+    assert!(
+        runtime
+            .apply_roster_change(key, RosterEntry::local(LocalTrust::Verified, 1))
+            .await
+    );
+    crate::store::rdv_cli_unpair_device(&root.join("store.db"), key).unwrap();
+    assert!(
+        shared.roster.entry(key).unwrap().effective_verified(),
+        "memory hasn't heard of the unpair yet"
+    );
+    discover(&runtime, key).await;
+    assert_eq!(runtime.effective_verified(key), Some(false));
+
+    stop_peers(&runtime).await;
+    shared.shutdown.cancel();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn deferred_device_policy_reports_health_until_the_store_update_applies() {
     let (root, shared) = catalog_test_shared("deferred-device-policy", Vec::new());

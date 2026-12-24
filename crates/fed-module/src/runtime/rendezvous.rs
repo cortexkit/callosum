@@ -1381,8 +1381,9 @@ impl RendezvousRuntime {
         admission.lock_state().static_expose = peer.expose.clone().into();
         admission.lock_state().share_operations = peer.share_operations.clone().into();
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
-            Ok(Some(entry)) => Some(entry),
-            Ok(None) => self.shared.roster.entry(peer.public_key),
+            // Without a stored row the device isn't trusted. Memory may still
+            // hold the row of a device that another process has just unpaired.
+            Ok(entry) => entry,
             Err(error) => {
                 tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(), %error,
                     "roster lookup during peer creation failed; refusing peer");
