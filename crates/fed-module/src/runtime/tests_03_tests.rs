@@ -118,6 +118,7 @@
                 initiator_pubkey,
             },
             handle,
+            last_heard: just_heard(),
             task,
             notices: mpsc::channel(1).1,
             carrier: CarrierKind::Tcp,

@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -84,19 +84,30 @@ impl SleepClock for SystemSleepClock {
 pub struct LastHeard {
     clock: Arc<dyn SleepClock>,
     at_ms: AtomicU64,
+    heard: AtomicBool,
 }
 
 impl LastHeard {
     /// Start measuring, with the peer heard just now.
     pub fn new(clock: Arc<dyn SleepClock>) -> Self {
         let at_ms = AtomicU64::new(milliseconds(clock.now()));
-        Self { clock, at_ms }
+        Self {
+            clock,
+            at_ms,
+            heard: AtomicBool::new(false),
+        }
     }
 
     /// Record that the peer was heard just now.
     pub fn touch(&self) {
         self.at_ms
             .store(milliseconds(self.clock.now()), Ordering::Relaxed);
+        self.heard.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the peer was heard at all since [`Self::new`].
+    pub fn was_heard(&self) -> bool {
+        self.heard.load(Ordering::Relaxed)
     }
 
     /// Time since the peer was last heard, sleep included.
