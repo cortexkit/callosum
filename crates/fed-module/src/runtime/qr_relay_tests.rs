@@ -840,10 +840,11 @@ async fn audit_a_phone_that_missed_the_result_can_pair_again() {
 }
 
 /// The account once removed the phone and took it in again, before this
-/// computer joined. So the computer has never stored a removal, but every row of
-/// the phone still says that it came back. After an unpair the phone is paired
-/// again before its next row arrives. That row is no news and must not end the
-/// new pairing.
+/// computer joined. So the computer has never stored a removal, but the phone's
+/// entry in the account's device list says each time it arrives that the phone
+/// was removed before (`reenrolled_after_tombstone`). After an unpair the phone
+/// is paired again before that entry arrives the next time. The entry is no news
+/// then and must not end the new pairing.
 #[tokio::test]
 async fn audit_a_second_pairing_survives_the_next_account_row_of_a_phone_that_once_rejoined() {
     let phone = phone();
