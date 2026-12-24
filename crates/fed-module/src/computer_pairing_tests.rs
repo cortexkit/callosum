@@ -732,7 +732,12 @@ fn vault_default_repair_resets_evidence_and_rejects_old_results() {
         .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
         .unwrap());
     assert_eq!(
-        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        source
+            .store
+            .devices_metadata_many(&[peer], source.local.public())
+            .unwrap()
+            .devices[0]
+            .pairing,
         Some("confirmed_both")
     );
     // A pending roster transition permits another ceremony without changing
@@ -752,7 +757,12 @@ fn vault_default_repair_resets_evidence_and_rejects_old_results() {
         .cpair_record_peer_granted(peer, first.id, first.generation, "inventory")
         .unwrap());
     assert_eq!(
-        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        source
+            .store
+            .devices_metadata_many(&[peer], source.local.public())
+            .unwrap()
+            .devices[0]
+            .pairing,
         Some("granted_here")
     );
     assert!(!source
@@ -811,7 +821,12 @@ async fn devices_pairing_retire_then_repair_clears_confirmation() {
     refresh_registry(3);
     let second = grant_inventory_peer(&source, peer);
     assert_eq!(
-        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        source
+            .store
+            .devices_metadata_many(&[peer], source.local.public())
+            .unwrap()
+            .devices[0]
+            .pairing,
         Some("granted_here")
     );
     assert!(source
@@ -829,7 +844,12 @@ async fn devices_pairing_retire_then_repair_clears_confirmation() {
     refresh_registry(4);
     grant_inventory_peer(&source, peer);
     assert_eq!(
-        source.store.devices_metadata_many(&[peer]).unwrap()[0].pairing,
+        source
+            .store
+            .devices_metadata_many(&[peer], source.local.public())
+            .unwrap()
+            .devices[0]
+            .pairing,
         Some("granted_here")
     );
     source.store.roster_delete(peer).unwrap();
@@ -879,7 +899,10 @@ fn devices_pairing_trust_restore_leaves_evidence_absent() {
         .unwrap()
         .unwrap()
         .effective_verified());
-    assert!(store.devices_metadata_many(&[peer]).unwrap()[0]
+    assert!(store
+        .devices_metadata_many(&[peer], source.local.public())
+        .unwrap()
+        .devices[0]
         .pairing
         .is_none());
     // A restored store cannot recreate pairing evidence from a late result

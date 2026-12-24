@@ -629,8 +629,9 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
     assert!(
         fixture
             .store
-            .devices_metadata_many(&[fixture.phone])
-            .unwrap()[0]
+            .devices_metadata_many(&[fixture.phone], fixture.local.public())
+            .unwrap()
+            .devices[0]
             .pairing_release_build
     );
     let held = fixture
@@ -946,7 +947,11 @@ impl FirstAppRig {
         assert_eq!(self.try_add(computer, device, false), Ok(()));
         let held = self.store.remote_pair_vault_hold(device).unwrap().is_some();
         assert_eq!(
-            self.store.devices_metadata_many(&[device]).unwrap()[0].vault_held,
+            self.store
+                .devices_metadata_many(&[device], self.fixture.local.public())
+                .unwrap()
+                .devices[0]
+                .vault_held,
             held
         );
         let row = audit_cli_rows(&self.path).unwrap().pop().unwrap();
@@ -1229,8 +1234,12 @@ fn an_added_app_stays_paired_and_is_still_asked_after_its_computer_is_unpaired()
     // so the names have to come before.
     assert!(rig
         .store
-        .devices_metadata_many(&[rig.apps[0], rig.phone, rig.other])
+        .devices_metadata_many(
+            &[rig.apps[0], rig.phone, rig.other],
+            rig.fixture.local.public(),
+        )
         .unwrap()
+        .devices
         .iter()
         .all(|device| device.confirmed_devices.is_empty()));
 }

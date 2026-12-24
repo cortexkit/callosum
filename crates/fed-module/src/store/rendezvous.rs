@@ -74,6 +74,40 @@ pub(crate) struct DeviceMetadata {
     pub pairing_release_build: bool,
     /// Only for a phone that sent an Android proof in its current pairing.
     pub android_proof: Option<crate::android_proof::ProofState>,
+    /// Unix milliseconds of this device's current enrollment in the account,
+    /// read from its enrollment ULID; `None` when unknown or not in the list.
+    pub account_joined_ms: Option<u64>,
+}
+
+pub(crate) struct DevicesMetadataBatch {
+    pub devices: Vec<DeviceMetadata>,
+    /// When this computer joined the account, from its own row in the list or,
+    /// without that row, from its stored device credential's join record.
+    pub own_account_joined_ms: Option<u64>,
+}
+
+/// Fallback for `self` when the account's signed device list has no row for this
+/// computer. Only an active computer-join result belonging to the account of
+/// the stored credential names the current enrollment; an ended or foreign
+/// record says nothing about this credential. Never guesses an id.
+fn own_credential_joined_ms(conn: &rusqlite::Connection) -> rusqlite::Result<Option<u64>> {
+    let Some(account) = enrollment::read_field(conn, "account_id")?
+        .and_then(|value| value.as_str().map(str::to_owned))
+    else {
+        return Ok(None);
+    };
+    let Some(result) = enrollment::read_field(conn, crate::pair_join::RESULT_FIELD)? else {
+        return Ok(None);
+    };
+    if result.get("state").and_then(|state| state.as_str()) != Some("active")
+        || result.get("account").and_then(|owner| owner.as_str()) != Some(account.as_str())
+    {
+        return Ok(None);
+    }
+    Ok(result
+        .get("enrollment_id")
+        .and_then(|id| id.as_str())
+        .and_then(fed_core::time::ulid_time_ms))
 }
 
 fn approved_here_mark(peer_hex: &str, enrollment_id: &str) -> String {
@@ -286,12 +320,55 @@ impl FedStore {
 
     /// Advisory registry labels and local ceremony evidence for one inventory
     /// snapshot. Batch the reads so large rosters need only one store checkout.
+    /// `own` names this computer's key, whose join time follows `self` rules.
     pub(crate) fn devices_metadata_many(
         &self,
         peers: &[PublicKey],
-    ) -> Result<Vec<DeviceMetadata>, StoreError> {
+        own: PublicKey,
+    ) -> Result<DevicesMetadataBatch, StoreError> {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
+            // The account's device list membership lives in `qr_account_devices`,
+            // which a snapshot replaces and a withdrawal updates, bound to the
+            // selected credential's account. Read it once for all peers rather
+            // than once per device: `rdv_registry_platform.enrollment_id` is also
+            // kept for roster rows the list no longer names.
+            let mut listed: std::collections::HashMap<
+                String,
+                (Option<String>, Option<String>),
+            > = std::collections::HashMap::new();
+            if pairing::bound(&snapshot)? {
+                let mut statement = snapshot.prepare(
+                    "SELECT d.peer_pubkey_hex, p.enrollment_id, s.reenrollment_enrollment_id
+                     FROM qr_account_devices d
+                     LEFT JOIN rdv_registry_platform p USING (peer_pubkey_hex)
+                     LEFT JOIN rdv_supersession s USING (peer_pubkey_hex)",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (key, platform_enrollment, supersession_enrollment) = row?;
+                    listed.insert(key, (platform_enrollment, supersession_enrollment));
+                }
+            }
+            let own_hex = own.to_hex();
+            let own_account_joined_ms = match listed.get(&own_hex) {
+                // Peers carry their list `enrollment_id` in `rdv_registry_platform`.
+                // Snapshot sync does not write own's enrollment id to that
+                // table, so own's list `enrollment_id` comes from its
+                // supersession lineage row.
+                Some((platform_enrollment, supersession_enrollment)) => platform_enrollment
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .or(supersession_enrollment.as_deref())
+                    .and_then(fed_core::time::ulid_time_ms),
+                None => own_credential_joined_ms(&snapshot)?,
+            };
             let mut platform = snapshot.prepare_cached(
                 "SELECT platform FROM rdv_registry_platform
                  WHERE peer_pubkey_hex = ?1 AND platform <> ''",
@@ -318,10 +395,18 @@ impl FedStore {
                 "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1
                  AND device_class = 'phone' AND build_class = 'production')",
             )?;
-            peers
+            let devices = peers
                 .iter()
                 .map(|peer| {
                     let hex = peer.to_hex();
+                    let account_joined_ms = if *peer == own {
+                        own_account_joined_ms
+                    } else {
+                        listed
+                            .get(&hex)
+                            .and_then(|(platform_enrollment, _)| platform_enrollment.as_deref())
+                            .and_then(fed_core::time::ulid_time_ms)
+                    };
                     let platform = platform.query_row([&hex], |row| row.get(0)).optional()?;
                     let pairing = pairing
                         .query_row([&hex], |row| row.get::<_, bool>(0))
@@ -351,9 +436,14 @@ impl FedStore {
                         pairing_release_build: attested.query_row([&hex], |row| row.get(0))?,
                         android_proof: super::android_proof::stored_proof_conn(&snapshot, &hex)?
                             .map(|proof| proof.state),
+                        account_joined_ms,
                     })
                 })
-                .collect()
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(DevicesMetadataBatch {
+                devices,
+                own_account_joined_ms,
+            })
         })
     }
 

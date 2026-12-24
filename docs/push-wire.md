@@ -1650,6 +1650,7 @@ Example reply (timestamps and addresses are illustrative):
   "self": {
     "fingerprint": "fedcba9876543210fedcba9876543210",
     "account_name": "Studio",
+    "account_joined_ms": 1792490000000,
     "listen_addr": "0.0.0.0:7841",
     "lan_addrs": ["192.168.1.2:7841"],
     "rendezvous": "disabled",
@@ -1686,6 +1687,36 @@ it draws beside it. Otherwise it is the account device list name for that
 fingerprint, filtered for display the same way as the top-level
 `unpaired_hub.name`. The member is omitted when neither names it; unlike
 `unpaired_hub.name`, it never falls back to the fingerprint.
+
+When two computers each chose themselves as hub and disagree, a client can
+compare when they joined the account: the one that joined later has the larger
+`account_joined_ms`. `account_joined_ms` is an optional Unix millisecond JSON
+number (like `since_unix_ms`) on rows of `devices[]` with
+`device_class: "computer"`, and on `self`. It is never `null`.
+
+On a `devices[]` computer row it comes from that device's `enrollment_id` in
+this computer's stored account device list (`rdv_registry_platform.enrollment_id`
+for a device the signed list currently names, and only while that list is bound
+to the selected credential's account). On `self` it comes from this computer's
+own row in the same list; if the list has no own row, it comes from the stored
+device credential's join record when that record is active and names an
+enrollment id for this credential's account. The member is omitted when there
+is no id, when the device is not in the current account device list (for
+example after removal, or when the stored list belongs to another account), or
+when the id is not a canonical ULID: 26 characters of uppercase Crockford
+base32 with a first character from `0` to `7`. The time is the first 48 bits of
+that ULID, minted by the account service; it is never guessed from local
+clocks, pairing dates or removal records, and it is separate from
+`since_unix_ms`.
+
+A computer that was removed from the account and joined again has a new
+`enrollment_id`, so it gets the later join time; that is intended, and such a
+computer counts as having joined later. `account_joined_ms` does not change
+between reads unless the stored list or credential record changes, and
+`callosum.devices_watch` sends a notice when `account_joined_ms` on a computer
+row or on `self` appears, disappears or changes. See
+`test-vectors/hub-conflicts-v1/cases-v1.2.json` for a conflict reply with both
+times and one computer without a time.
 
 When the stored choice names a computer that is not verified and paired here,
 `hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop"}`
@@ -4676,4 +4707,5 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
+| `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |

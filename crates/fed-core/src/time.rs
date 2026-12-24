@@ -161,6 +161,27 @@ fn milliseconds(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Unix milliseconds encoded in the first 48 bits of a canonical uppercase ULID
+/// (`[0-7][0-9A-HJKMNP-TV-Z]{25}`), or `None` for any other string. A ULID minted
+/// by the account service, such as `enrollment_id`, carries its creation time in
+/// its leading ten characters, independent of any local clock.
+pub fn ulid_time_ms(value: &str) -> Option<u64> {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let bytes = value.as_bytes();
+    if bytes.len() != 26 || !matches!(bytes[0], b'0'..=b'7') {
+        return None;
+    }
+    if !bytes.iter().all(|byte| ALPHABET.contains(byte)) {
+        return None;
+    }
+    let mut ms = 0_u64;
+    for byte in &bytes[..10] {
+        let digit = ALPHABET.iter().position(|candidate| candidate == byte)? as u64;
+        ms = (ms << 5) | digit;
+    }
+    Some(ms)
+}
+
 /// Render decimal Unix milliseconds as UTC to the minute for approval cards and
 /// computer notices. Invalid input is shown unchanged, never used as a clock or
 /// an admission decision.
@@ -210,6 +231,43 @@ mod tests {
             "Sun, 06 Nov 1994 08:49:37 GMT again",
         ] {
             assert_eq!(http_date_ms(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn ulid_time_reads_the_48_bit_timestamp_of_canonical_ulids_only() {
+        assert_eq!(
+            ulid_time_ms("01ARZ3NDEKTSV4RRFFQ69G5FAX"),
+            Some(1_469_922_850_259)
+        );
+        assert_eq!(ulid_time_ms("00000000000000000000000000"), Some(0));
+        assert_eq!(
+            ulid_time_ms("01M8H8T5EJ0000000000000000"),
+            Some(1_795_876_001_234)
+        );
+        assert_eq!(
+            ulid_time_ms("7ZZZZZZZZZ0000000000000000"),
+            Some((1_u64 << 48) - 1)
+        );
+
+        for invalid in [
+            "",
+            "01ARZ3NDEKTSV4RRFFQ69G5FA",   // 25 characters
+            "01ARZ3NDEKTSV4RRFFQ69G5FAXX", // 27 characters
+            "01arz3ndektsv4rrffq69g5fax",  // lowercase
+            "81ARZ3NDEKTSV4RRFFQ69G5FAX",  // first character above 7
+            "91ARZ3NDEKTSV4RRFFQ69G5FAX",
+            "ZZZZZZZZZZZZZZZZZZZZZZZZZZ",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAI", // I is not Crockford base32
+            "01ARZ3NDEKTSV4RRFFQ69G5FAL", // L
+            "01ARZ3NDEKTSV4RRFFQ69G5FAO", // O
+            "01ARZ3NDEKTSV4RRFFQ69G5FAU", // U
+            "01IRZ3NDEKTSV4RRFFQ69G5FAX", // I in the timestamp part
+            "01ARZ3NDEKT-V4RRFFQ69G5FAX", // separator
+            "01ARZ3NDEKTSV4RRFFQ69G5FA ", // trailing space
+            "000000000000000000000000é",  // 26 bytes, non-ASCII
+        ] {
+            assert_eq!(ulid_time_ms(invalid), None, "{invalid:?}");
         }
     }
 

@@ -175,10 +175,13 @@ impl RendezvousRuntime {
             durable_tombstones.insert(key, result?);
         }
         let listed_keys: Vec<_> = entries.iter().map(|(key, _)| *key).collect();
-        let metadata: HashMap<_, _> = self
+        let metadata_batch = self
             .shared
             .store
-            .devices_metadata_many(&listed_keys)?
+            .devices_metadata_many(&listed_keys, own_key)?;
+        let own_account_joined_ms = metadata_batch.own_account_joined_ms;
+        let metadata: HashMap<_, _> = metadata_batch
+            .devices
             .into_iter()
             .map(|row| (row.key, row))
             .collect();
@@ -253,6 +256,11 @@ impl RendezvousRuntime {
                 device["hub_conflict"] = serde_json::json!({"their_hub_fingerprint": fingerprint});
             }
             if let Some(metadata) = metadata.get(&key) {
+                if entry.device_class == Some(DeviceClass::Computer) {
+                    if let Some(account_joined_ms) = metadata.account_joined_ms {
+                        device["account_joined_ms"] = serde_json::json!(account_joined_ms);
+                    }
+                }
                 if let Some(platform) = &metadata.platform {
                     device["platform"] =
                         serde_json::json!(fed_core::pairing::display_safe(platform));
@@ -320,7 +328,10 @@ impl RendezvousRuntime {
                 device["hub_conflict"]["their_hub_name"] = serde_json::json!(name);
             }
         }
-        let own = self.own_computer_entry()?;
+        let mut own = self.own_computer_entry()?;
+        if let Some(account_joined_ms) = own_account_joined_ms {
+            own["account_joined_ms"] = serde_json::json!(account_joined_ms);
+        }
         let mut reply = self.hub_projection(hub.hub.as_ref(), true)?;
         reply["devices"] = serde_json::json!(devices);
         reply["self"] = own;

@@ -1941,6 +1941,151 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
 }
 
 #[tokio::test]
+async fn hub_join_time_vectors_production_matches_published_samples() {
+    use fed_core::rdv::{DecimalString, RegistryRow};
+
+    fn fixed_fixture(peer: PublicKey) -> InventoryFixture {
+        let mut seed = crate::sharing::tests::setup(peer);
+        let mut key_bytes = [0x21; 65];
+        key_bytes[0] = 1;
+        let keypair = fed_core::identity::DeviceKeypair::from_secret_bytes(&key_bytes).unwrap();
+        let mut fixture = InventoryFixture::with_named_peer(
+            "hub-join-time-vectors",
+            peer,
+            "Studio",
+            seed.shared.store.clone(),
+            Arc::new(keypair),
+        );
+        fixture.store_root = seed.store_root.take();
+        fixture.runtime.publish_roster_entry_startup(
+            peer,
+            fixture.shared.store.roster_entry(peer).unwrap().unwrap(),
+        );
+        fixture
+    }
+
+    fn row(key: PublicKey, name: &str, platform: &str, enrollment_id: &str) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: key.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: name.to_owned(),
+            platform: platform.to_owned(),
+            capabilities: Vec::new(),
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: enrollment_id.to_owned(),
+            supersession_generation: (!enrollment_id.is_empty()).then(|| DecimalString::from(1)),
+        }
+    }
+
+    let peer_a = peer();
+    let peer_b = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    let f = fixed_fixture(peer_a);
+    let own_key = f.shared.keypair.public();
+    let own = own_key.fingerprint();
+
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("hub-conflicts", [7; 32]).pin();
+    f.shared
+        .store
+        .set_sign_in_fields(&[
+            ("account_signing_key", json!(pin)),
+            ("account_id", json!("hub-conflict-vectors")),
+        ])
+        .unwrap();
+    f.shared
+        .store
+        .qr_select_vault_credential(true, 1_795_876_000_000)
+        .unwrap();
+    let binding = f.shared.store.qr_account_binding().unwrap().unwrap();
+
+    let extra_roster = RosterEntry::local(LocalTrust::Verified, 1);
+    let extra_roster = f.shared.store.roster_upsert(peer_b, extra_roster).unwrap();
+    crate::store::roster_cli_set_class(
+        &f.store_root.as_ref().unwrap().join("store.db"),
+        peer_b,
+        extra_roster.roster_version,
+        None,
+        "computer",
+    )
+    .unwrap();
+    f.runtime.publish_roster_entry_startup(
+        peer_b,
+        f.shared.store.roster_entry(peer_b).unwrap().unwrap(),
+    );
+
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    receive(
+        &f,
+        peer_a,
+        announcement(&peer_a.fingerprint(), 2, &peer_a.fingerprint()),
+    );
+
+    // This computer and Studio each chose itself as hub and disagree; Studio
+    // joined the account later. Workshop has a legacy list row with no
+    // enrollment id, so its join time is omitted.
+    let rows = [
+        row(own_key, "Desk", "macos", "01JGFJJZ00AAAAAAAAAAAAAAAA"),
+        row(peer_a, "Studio", "macos", "01JGFJK3W8AAAAAAAAAAAAAAAA"),
+        row(peer_b, "Workshop", "linux", ""),
+    ];
+    assert!(
+        f.runtime
+            .apply_registry_snapshot_bound(&rows, 1, Some(binding))
+            .await
+    );
+
+    let mut conflict = crate::devices_read::read_reply(Some(&f.runtime), None, Some(vec![]))
+        .await
+        .unwrap();
+    // Startup records the real time. Keep the published example fixed.
+    for device in conflict["devices"].as_array_mut().unwrap() {
+        device["since_unix_ms"] = json!(1_795_876_000_000_i64);
+        if !device["away_since_ms"].is_null() {
+            device["away_since_ms"] = json!(1_795_876_000_000_i64);
+        }
+    }
+
+    assert_eq!(
+        conflict["self"]["account_joined_ms"],
+        json!(1_735_689_600_000_i64)
+    );
+    assert_eq!(conflict["self"]["account_name"], json!("Desk"));
+    assert_eq!(conflict["hub"]["fingerprint"], json!(own));
+    let rows = conflict["devices"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let studio = rows
+        .iter()
+        .find(|device| device["fingerprint"] == peer_a.fingerprint())
+        .unwrap();
+    assert_eq!(studio["account_joined_ms"], json!(1_735_689_605_000_i64));
+    assert_eq!(
+        studio["hub_conflict"],
+        json!({"their_hub_fingerprint": peer_a.fingerprint(), "their_hub_name": "Studio"})
+    );
+    let workshop = rows
+        .iter()
+        .find(|device| device["fingerprint"] == peer_b.fingerprint())
+        .unwrap();
+    assert_eq!(workshop["device_class"], json!("computer"));
+    assert!(workshop.get("account_joined_ms").is_none());
+    assert!(workshop.get("hub_conflict").is_none());
+
+    let cases = json!({"conflict": conflict});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("HUB_CONFLICT_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases-v1.2.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/hub-conflicts-v1/cases-v1.2.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
 async fn hub_set_vectors_production_matches_published_samples() {
     async fn sample<Fut>(
         fixture: Option<&InventoryFixture>,
