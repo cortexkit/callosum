@@ -607,6 +607,17 @@ pub enum RendezvousHealth {
     WaitingForApproval,
     #[serde(rename = "account_key_mismatch")]
     AccountKeyMismatch,
+    /// The network's proxy is why the account service can't be reached. Only
+    /// the health summary says so; readers of this value see `unreachable`.
+    #[serde(untagged, serialize_with = "serialize_unreachable")]
+    ProxyFault(cortexkit_fed_client::internet::Fault),
+}
+
+fn serialize_unreachable<S: serde::Serializer>(
+    _: &cortexkit_fed_client::internet::Fault,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&RendezvousHealth::Unreachable, serializer)
 }
 
 impl RendezvousHealth {

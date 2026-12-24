@@ -10,6 +10,8 @@ pub enum ControlError {
     LocalCredential(String),
     /// A control frame or socket operation violated the protocol.
     Protocol(String),
+    /// The socket could not reach the service through the computer's proxy.
+    Proxy(cortexkit_tls::proxy::ProxyError),
     /// The authenticated body could not be decoded.
     SignedPayloadParse(MessageError),
     /// A rendezvous message could not be encoded or decoded.
@@ -134,6 +136,7 @@ impl fmt::Display for ControlError {
             }
             Self::BadSignature(e) => write!(f, "bad signed rendezvous message: {e}"),
             Self::Protocol(e) => write!(f, "{e}"),
+            Self::Proxy(error) => f.write_str(crate::internet::proxy_failure(error)),
             Self::SignedPayloadParse(e) => write!(f, "signed payload parse: {e}"),
             Self::Message(e) => write!(f, "{e}"),
             Self::AccountKeyMismatch => write!(f, "account signing key mismatch"),
@@ -171,4 +174,11 @@ impl fmt::Display for ControlError {
     }
 }
 
-impl std::error::Error for ControlError {}
+impl std::error::Error for ControlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Proxy(error) => Some(error),
+            _ => None,
+        }
+    }
+}

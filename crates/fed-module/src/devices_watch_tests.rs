@@ -716,6 +716,19 @@ fn local_network_sample(reply: &[u8]) -> Value {
     reply
 }
 
+#[tokio::test]
+async fn a_proxy_fault_is_listed_as_an_unreachable_account_service() {
+    let fixture = local_network_fixture();
+    fixture
+        .shared
+        .health
+        .set_rendezvous(crate::runtime::RendezvousHealth::ProxyFault(
+            cortexkit_fed_client::internet::Fault::ProxyRefused,
+        ));
+    let reply: Value = serde_json::from_slice(&devices_read_reply(&fixture).await).unwrap();
+    assert_eq!(reply["self"]["rendezvous"], "unreachable");
+}
+
 /// The published sample of `self.local_network_name`: the refusal while the
 /// program runs in an app, whose name macOS shows in its settings.
 #[tokio::test]

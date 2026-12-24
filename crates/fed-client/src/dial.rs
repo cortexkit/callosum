@@ -103,6 +103,8 @@ pub(crate) trait DirectConnector: Send + Sync {
     async fn connect(&self, address: &str) -> io::Result<DirectStream>;
 }
 
+/// Device-to-device sockets go directly to the peer's advertised address,
+/// without sending private network addresses to the computer's Internet proxy.
 pub(crate) struct TcpConnector;
 
 #[async_trait]
@@ -141,6 +143,7 @@ pub(crate) async fn connect_leaf_candidate(
     Ok((stream, noise))
 }
 
+/// Like [`TcpConnector`], connect straight to the peer, not an Internet proxy.
 pub(crate) async fn connect_direct_socket(
     address: &str,
     admitted: impl Future<Output = bool>,

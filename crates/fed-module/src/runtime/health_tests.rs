@@ -116,6 +116,37 @@ async fn health_summary_marks_account_signing_key_mismatch_as_failing() {
     );
 }
 
+#[tokio::test]
+async fn health_summary_names_proxy_fault_without_changing_unreachable_metrics() {
+    use cortexkit_fed_client::internet::Fault;
+
+    let health = Arc::new(HealthState::default());
+    for (fault, summary) in [
+        (
+            Fault::ProxyUnreachable,
+            "Can't reach your CortexKit account: the network's proxy doesn't answer",
+        ),
+        (
+            Fault::ProxyRefused,
+            "Can't reach your CortexKit account: the network's proxy refused the connection",
+        ),
+        (
+            Fault::ProxyWantsSignIn,
+            "Can't reach your CortexKit account: the network's proxy wants a sign-in",
+        ),
+    ] {
+        health.set_rendezvous(RendezvousHealth::ProxyFault(fault));
+        let report = health.report_async().await;
+        assert_eq!(report.2["rendezvous"], "unreachable");
+        assert_health_summary(report, HealthStatus::Degraded, summary);
+    }
+    health.set_rendezvous(RendezvousHealth::Unreachable);
+    assert_ok(&health, "an ordinary unreachable connection").await;
+    health.set_rendezvous(RendezvousHealth::ProxyFault(Fault::ProxyWantsSignIn));
+    health.set_rendezvous(RendezvousHealth::Connected);
+    assert_ok(&health, "connected again").await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn health_summary_reports_elapsed_bus_outage_in_whole_minutes() {
     let health = Arc::new(HealthState::default());
