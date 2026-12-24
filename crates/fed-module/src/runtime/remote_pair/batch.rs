@@ -450,6 +450,7 @@ fn approved(row: &crate::store::PairedDeviceState) -> bool {
     !row.tombstoned
         && !row.entry.resync_required
         && row.entry.provenance == Provenance::Local(LocalTrust::Verified)
+        && row.entry.effective_verified()
 }
 
 fn system_name(platform: &str) -> &'static str {

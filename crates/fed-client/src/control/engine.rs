@@ -1803,9 +1803,10 @@ where
             // `resync_required` carries server_seq, and the cursor refuses any
             // such frame before the session's barrier snapshot, so that snapshot
             // has already been applied here. It is the resync the service asks
-            // for (rdv-wire.md section 4): peers absent from it were withdrawn
-            // when it was applied. Reconnecting would only fetch the same
-            // snapshot again.
+            // for (rdv-wire.md sections 4 and 5.5): the host applied it as the
+            // whole account, so a removal that the service no longer sends still
+            // counts, because the device is missing there. Reconnecting would
+            // only fetch the same snapshot again.
             tracing::info!(target: "rdv-control",
                 "rendezvous sent resync_required; the barrier snapshot already applied in this session is the resync"
             );

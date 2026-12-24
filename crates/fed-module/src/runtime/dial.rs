@@ -947,6 +947,7 @@ impl ConnectionManager {
                 let tunnel = match membership_status {
                     PeerMembershipStatus::Allowed => unreachable!("allowed status handled above"),
                     PeerMembershipStatus::Unpaired => "unpaired",
+                    PeerMembershipStatus::Removed => health::TUNNEL_TOMBSTONED,
                     PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
                 };
                 self.runtime
@@ -3125,11 +3126,24 @@ impl ConnectionManager {
             }
             PeerControl::RosterChanged(entry) => {
                 if !entry.effective_verified() {
-                    if matches!(entry.provenance, Provenance::Local(LocalTrust::Revoked)) {
+                    if entry.gone_from_account
+                        || matches!(entry.provenance, Provenance::Local(LocalTrust::Revoked))
+                    {
                         self.link.machine_notice("unpaired");
                     }
                     self.cancel_pending_connections().await;
-                    if self.link.admission.hard_fenced() {
+                    if entry.gone_from_account {
+                        // The account removed the device, so its session ends at
+                        // once and doesn't wait for running calls. No tombstone is
+                        // latched: the account may list the device again.
+                        self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
+                        self.runtime
+                            .shared
+                            .leaf_bridges
+                            .close_peer(self.peer().public_key);
+                        self.close_active_for_snapshot_withdrawal(active, dormant)
+                            .await;
+                    } else if self.link.admission.hard_fenced() {
                         self.close_active_for_tombstone(active, dormant).await;
                     } else {
                         self.close_active_for_roster(active, dormant).await;

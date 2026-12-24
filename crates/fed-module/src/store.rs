@@ -130,6 +130,7 @@ const FLEET_RECORD_KEYS_SEEN_SCHEMA: u32 = 102;
 const ANDROID_PROOF_SCHEMA: u32 = 103;
 const ANDROID_APPROVAL_KEY_SCHEMA: u32 = 104;
 const PEER_ACCOUNT_SCHEMA: u32 = 105;
+const GONE_DEVICE_SCHEMA: u32 = 106;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -245,6 +246,8 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "attest_public_key",
             "attest_counter",
             "build_class",
+            // The restored store has forgotten the list that said so.
+            "gone_from_account",
         ],
         order_by: "peer_pubkey_hex",
     },
@@ -2292,9 +2295,11 @@ use ledger::*;
 mod migrations;
 use migrations::*;
 
+mod gone_device;
 mod peer_account;
 
 mod pairing_cli;
+pub use gone_device::roster_cli_gone_devices;
 #[cfg(test)]
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony;
 #[cfg(test)]
@@ -2449,6 +2454,7 @@ source_files!(
         "store/pairing.rs",
         "store/enrollment.rs",
         "store/pairing_cli.rs",
+        "store/gone_device.rs",
         "store/peer_account.rs",
         "store/rdv_cli.rs",
         "store/read_summary.rs",
@@ -2469,6 +2475,7 @@ source_files!(
         "store/store_app_attest_tests.rs",
         "store/store_android_proof_tests.rs",
         "store/store_consent_key_tests.rs",
+        "store/gone_device_tests.rs",
         "store/device_access.rs",
         "store/store_import_gate_tests.rs",
         "store/store_ledger_read_tests.rs",

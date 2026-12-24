@@ -143,7 +143,8 @@ pub(super) fn verified_generation(
     }
     conn.query_row(
         "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1
-         AND provenance = ?2 AND device_class = ?3 AND resync_required = 0",
+         AND provenance = ?2 AND device_class = ?3 AND resync_required = 0
+         AND gone_from_account = 0",
         rusqlite::params![
             hex,
             super::roster::encode_provenance(Provenance::Local(LocalTrust::Verified)),

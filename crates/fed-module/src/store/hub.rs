@@ -176,6 +176,7 @@ impl FedStore {
                     "SELECT choices.peer_key_hex, choices.fingerprint FROM hub_peer_choices choices
                      JOIN roster ON roster.peer_pubkey_hex = choices.peer_key_hex
                      WHERE choices.fingerprint != ?1 AND roster.device_class = 'computer'
+                       AND roster.gone_from_account = 0
                        AND roster.provenance NOT IN (
                          'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')",
                 )?;

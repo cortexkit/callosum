@@ -712,6 +712,7 @@
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
                 false,
             )
@@ -766,6 +767,7 @@
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             })
             .expect("restoring membership advances a generation");
         assert!(inbound_permit(restored), "inbound permit after restore");
@@ -873,6 +875,7 @@
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
                 false,
             )
@@ -903,6 +906,7 @@
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             })
             .expect("restoring local membership advances a generation");
         assert!(resolves(), "restored local membership must resolve again");
@@ -1045,6 +1049,7 @@
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
                 false,
             )
@@ -1073,6 +1078,7 @@
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             })
             .expect("restoring local membership advances a generation");
         assert!(exact(), "restored local membership must resolve again");
@@ -1212,6 +1218,7 @@
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
                 false,
             )
@@ -1242,6 +1249,7 @@
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             })
             .expect("restoring local membership advances a generation");
         assert!(
@@ -1452,6 +1460,7 @@
                     reenrollment_enrollment_id: Some("enrollment-9".into()),
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
                 false,
             )
@@ -1488,6 +1497,7 @@
                 reenrollment_enrollment_id: Some("enrollment-10".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             })
             .expect("restoring local membership advances a generation");
         let mut restored = snapshot.clone();

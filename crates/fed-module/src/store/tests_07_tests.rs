@@ -568,6 +568,7 @@
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         }
     }
     #[cfg(test)]

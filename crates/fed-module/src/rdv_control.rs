@@ -602,9 +602,7 @@ impl ControlHooks for CallosumControl<'_> {
                     })?;
                     let binding = binding.map(str::to_owned);
                     self.runtime
-                        .run_registry_publication(Some(peer), "registry withdrawal", move |store| {
-                            store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())
-                        })
+                        .withdraw_registry_peer(peer, binding)
                         .await
                         .map_err(|error| {
                             ControlError::Protocol(format!(
@@ -757,7 +755,15 @@ impl ControlHooks for CallosumControl<'_> {
 
     async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError> {
         let store = Arc::clone(&self.shared.store);
-        match blocking_control_unit(move || store.rdv_is_tombstoned(peer)).await {
+        let removed = move || {
+            Ok::<_, cortexkit_store::StoreError>(
+                store.rdv_is_tombstoned(peer)?
+                    || store
+                        .roster_entry(peer)?
+                        .is_some_and(|entry| entry.gone_from_account),
+            )
+        };
+        match blocking_control_unit(removed).await {
             Ok(Ok(false)) => Ok(()),
             _ => Err(RelayControlError::AdmissionRefused),
         }

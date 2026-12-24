@@ -682,6 +682,7 @@
                     reenrollment_enrollment_id: None,
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
             )
             .unwrap();
@@ -741,6 +742,7 @@
                     reenrollment_enrollment_id: Some("enrollment-1".into()),
                     resync_required: false,
                     device_class: None,
+                    gone_from_account: false,
                 },
             )
             .unwrap()
@@ -824,6 +826,7 @@
             reenrollment_enrollment_id: Some("enrollment".into()),
             resync_required,
             device_class: None,
+            gone_from_account: false,
         };
         let member = DeviceKeypair::generate().unwrap().public();
         let suspended = DeviceKeypair::generate().unwrap().public();

@@ -1759,6 +1759,7 @@ impl RendezvousRuntime {
                 .unwrap_or_else(|| fingerprint.clone());
             let tombstoned = self.router.transiently_tombstoned(key)
                 || durable_tombstones.get(&key).copied().unwrap_or(true)
+                || entry.gone_from_account
                 || matches!(
                     entry.provenance,
                     Provenance::OrgGrant(OrgMembership::Tombstoned)
@@ -2344,11 +2345,14 @@ impl RendezvousRuntime {
                 if let Some(entry) = &applied.reset {
                     runtime.publish_account_change_reset(pubkey, entry);
                 }
+                if let Some(entry) = &applied.standing {
+                    runtime.publish_standing(&[(pubkey, entry.clone())]);
+                }
                 runtime.publish_paired_names(applied.renamed.map(|name| (pubkey, name)));
                 let standing_changed = applied.reconciliation.is_some_and(|reconciliation| {
                     runtime.apply_supersession_reconciliation(reconciliation)
                 });
-                Ok::<_, StoreError>((standing_changed, applied.reset))
+                Ok::<_, StoreError>((standing_changed, applied.standing.or(applied.reset)))
             })
             .await
             .map_err(|error| StoreError::Backend(error.to_string()))??;
@@ -2873,7 +2877,7 @@ impl RendezvousRuntime {
                             .iter()
                             .map(|(key, ed)| (*key, ed.as_str()))
                             .collect::<Vec<_>>();
-                        match store.rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+                        match store.rdv_apply_authoritative_registry_snapshot_retaining(
                             &authoritative_rows,
                             authoritative_server_seq,
                             &platforms,
@@ -2882,12 +2886,15 @@ impl RendezvousRuntime {
                             &ed25519_keys,
                             Some(runtime.shared.keypair.public()),
                             Some(&registry_rows),
+                            &retained,
                         ) {
                             Ok(applied) => {
                                 for (key, entry) in &applied.reset {
                                     runtime.publish_account_change_reset(*key, entry);
                                 }
+                                runtime.publish_standing(&applied.standing);
                                 reset = applied.reset;
+                                reset.extend(applied.standing);
                                 for reconciliation in applied.reconciliations {
                                     if reconciliation.pubkey != runtime.shared.keypair.public() {
                                         standing_changed |= runtime
@@ -3199,6 +3206,8 @@ impl RendezvousRuntime {
             .and_then(Clone::clone)
             .or_else(|| self.shared.roster.entry(pubkey));
         if let Some(current) = current {
+            // The store keeps this whatever the transition says.
+            new_entry.gone_from_account = current.gone_from_account;
             if new_entry.roster_version <= current.roster_version {
                 // SQLite stores roster_version as INTEGER, so the durable roster can never
                 // reach u64::MAX; only a row published straight into the in-memory roster
@@ -3673,6 +3682,7 @@ impl RendezvousRuntime {
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
             device_class: current.as_ref().and_then(|entry| entry.device_class),
+            gone_from_account: false,
         };
         if !self
             .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))
@@ -3832,6 +3842,7 @@ impl RendezvousRuntime {
                 .and_then(|entry| entry.reenrollment_enrollment_id.clone()),
             resync_required: false,
             device_class: current.as_ref().and_then(|entry| entry.device_class),
+            gone_from_account: false,
         };
         if self
             .apply_roster_change_with_freshness(pubkey, entry, Some(freshness_generation))

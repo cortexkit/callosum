@@ -120,6 +120,7 @@
                 reenrollment_enrollment_id: Some("enrollment-4".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             })
             .expect("local membership generation advances");
 

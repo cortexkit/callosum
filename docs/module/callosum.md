@@ -226,8 +226,9 @@ the one in front of you. The two computers must already be paired.
 - `ck callosum roster list` lists every trusted device key on this computer,
   with how it was trusted and whether it is still a configured device.
 - `ck callosum devices` lists unacknowledged "device
-  joined" notices, and removed devices that are enrolling again and need
-  pairing again.
+  joined" notices, paired devices that were removed from your account, and
+  removed devices that are enrolling again and need pairing again. A device that
+  was removed from your account has no access here. To forget it, unpair it.
 
 ### Remove a device
 
@@ -829,7 +830,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
 - `ck callosum hub clear`: stops using a message hub.
 - `ck callosum devices`: lists device-joined notices
-  that need acknowledging, and removed devices that need pairing again.
+  that need acknowledging, paired devices that were removed from your account,
+  and removed devices that need pairing again.
 - `ck callosum devices ack <fingerprint>`: acknowledges
   a device-joined notice.
 - `ck callosum devices list [--store <store path>]`: lists waiting join and
@@ -1001,8 +1003,9 @@ devices still connect directly. Nothing needs to change; you can set
 
 - Make sure the device is on, online, and running CortexKit. A sleeping
   computer reconnects when it wakes.
-- Run `ck callosum devices`. A removed device that is
-  enrolling again appears there and needs pairing again.
+- Run `ck callosum devices`. A paired device that was removed from your account
+  appears there and has no access here. A removed device that is
+  enrolling again appears there, too, and needs pairing again.
 - A device that got a new key (a reinstall, a wiped store or a new computer)
   is a new device. Pair it again, then remove the old key with
   `ck callosum roster retire`.

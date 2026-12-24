@@ -595,6 +595,10 @@ request and brings a sign-in that was there before back into use. The request ma
 still be waiting in the account, or may have been approved, so look at the device
 list on another device.
 
+`ck callosum join cancel` can't stop a join that was approved, because the
+computer is in the account by then. It says so. Finish the join with `ck account
+login`, or remove the computer on another device.
+
 When the account enforces new-device approval, enrollment also needs the
 sign-in context that the account service returns with that login
 (`--signin-context-file`). The context is bound to that exact token and lasts
@@ -1180,9 +1184,9 @@ INSERT gets the row right and these guarantees wrong.
 
 ### What to expect after re-keying
 
-- `ck callosum devices --store <store.db>` lists peers that re-enrolled and
-  need re-pairing, not all local peers. A locally verified peer is deliberately
-  absent.
+- `ck callosum devices --store <store.db>` lists paired devices that the account
+  doesn't list any more, and peers that re-enrolled and need re-pairing, not all
+  local peers. Any other locally verified peer is deliberately absent.
 - The stale roster row for the old key can stay for a while. Use
   `ck callosum roster retire` once the key is absent from the paired-device list and the
   standing local trust grant should be removed.

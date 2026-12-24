@@ -1816,6 +1816,7 @@ fn org_member(epoch: u64, resync_required: bool) -> RosterEntry {
         reenrollment_enrollment_id: None,
         resync_required,
         device_class: None,
+        gone_from_account: false,
     }
 }
 
@@ -3062,6 +3063,7 @@ async fn epoch_push_control_handler_publishes_latch_before_commit() {
         reenrollment_enrollment_id: None,
         resync_required: false,
         device_class: None,
+        gone_from_account: false,
     };
     let member = shared.store.roster_commit(peer, member).unwrap();
     shared.roster.publish(peer, member);
@@ -3698,6 +3700,7 @@ async fn org_resync_bulk_publishes_returned_rows_without_full_roster_reload() {
                 reenrollment_enrollment_id: None,
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             },
         )
         .unwrap();

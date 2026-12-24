@@ -1369,6 +1369,7 @@ this closed list. `detail` keeps its other members, such as `enrollment_id`.
 | `invalid_request` | The request is malformed. |
 | `ended` | The join was cancelled or refused, or it expired. |
 | `account_key_mismatch` | The account has another signing key than the one this computer knows. |
+| `already_active` | The join was approved, so the computer is in the account and the join can't be stopped here. Only `join_cancel` is refused with this reason. |
 
 The boundary is the local user: any program the person
 runs can call them, and the vault signs with the account machine key for any such
@@ -1428,14 +1429,24 @@ another sign-in over the join.
   that does not answer is `fed_target_unavailable`, with the join kept. If this
   computer was signed out of the same account before and the account's signing key
   has changed since, the call is refused with `account_key_mismatch`. The join
-  stays saved until the person accepts the new key or cancels the join. Nothing
+  stays saved until the person accepts the new key, or removes this computer from
+  the account on another device; the next `join_status` then answers `ended`. Nothing
   else polls a saved join, so `ck account` calls this each time it checks its own
   half. While the daemon is running, a call before the saved join's poll delay
   elapses answers `pending` without another cloud request.
 - `callosum.join_cancel` takes `{}` and stops the join. Before adopt it forgets
   the attempt and discards the staged push-seal key; after adopt it withdraws the
   saved join from the cloud, which discards the key with it. It replies
-  `{"cancelled": true}`, or `false` when there was nothing to stop.
+  `{"cancelled": true}`, or `false` when there was nothing to stop. A join that a
+  person has approved can't be stopped: the computer is in the account by then. The
+  call is refused with `already_active` and `detail.enrollment_id`, and the join
+  stays saved. `ck account login` finishes it, and removing the computer on another
+  device takes it off the account.
+  A join also ends here alone if what is saved about it can't be read, if how it
+  stands in the cloud can't be read, or if a key of its half-saved sign-in is gone
+  for good. The reply then has a `note` that sends the person to the list of
+  devices on another device. A vault that doesn't answer is
+  `fed_target_unavailable` and ends nothing.
 - `callosum.join_accept_new_key` takes `{}` and accepts the new signing key of the
   account that this computer was signed out of. A person runs it as `ck callosum
   join accept-new-key`, after resetting the account. Callosum first asks the
@@ -1657,7 +1668,8 @@ Every peer in the runtime's roster cache appears, ordered by fingerprint,
 including pending and unverified entries; the local identity is excluded.
 `device_class` is the roster declaration (`phone|sim|app|computer|unknown`), not a name
 or learned platform. `trust` is `tombstoned` when the durable/transient tombstone
-gate or roster tombstone applies, otherwise `verified` for local Verified or org
+gate or roster tombstone applies, or when the account that named the device last
+doesn't list it any more, otherwise `verified` for local Verified or org
 Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
 Names use the runtime/profile name, falling back to the fingerprint.
 
@@ -4011,7 +4023,8 @@ The watch emits a complete body on open and whenever the projection changes:
 ```
 
 The hub is null if no choice or a cleared choice is held, the chosen computer is
-unpaired here or removed from the account by an account-signed tombstone, or
+unpaired here, removed from the account by an account-signed tombstone or missing
+in the account's current device list, or
 another computer was chosen and its pin is not known. When this computer is the
 hub, `source` is `self`, and the choice shows even
 before its pin is known, with `spki_sha256` omitted: ckbus sets up the hub only
@@ -4166,7 +4179,9 @@ unpair is reflected on the next call. No result is cached.
 
 `tombstones` is the vault's source of account removals for epoch rotation. A
 local unpair only removes a device from `devices`; it does not create an account
-tombstone. The tombstone list is independent of device class, pairing eligibility
+tombstone. Neither does a device list that doesn't name a device any more: the
+device leaves `devices` with it, and is back once the account lists it again under
+the same enrollment. The tombstone list is independent of device class, pairing eligibility
 and presence in the roster. It includes one entry for every public key the
 store's admission predicate currently considers tombstoned. A key drops out
 once a rendezvous-signed re-enrollment (`docs/rdv-wire.md`) raises the key's
@@ -4373,7 +4388,9 @@ wrapper.
   the computer rows are `{box_id, public_keys_b64url: [...]}`. A retained removed device
   without an active registration has `registered_at_ms: 0` and `removed_after` set.
   A key ends when it's removed or replaced, and when its device is unpaired, paired
-  again or removed from the account.
+  again or removed from the account. While the account doesn't list a paired device,
+  its key has `registered_at_ms: 0`, too. When the account lists it again under the
+  same enrollment, the key counts from that moment.
   Give both timestamps to the crate: removed device keys still verify revokes,
   but do not authorize new grants or settings. Computer keys are the paired
   computers' announced fleet-record keys and this computer's own vault-backed

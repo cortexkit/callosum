@@ -154,6 +154,10 @@ pub struct RosterEntry {
     pub resync_required: bool,
     /// Operator-declared at pairing, never learned from a peer's session.
     pub device_class: Option<DeviceClass>,
+    /// The account that named this device last doesn't list it any more, so
+    /// it isn't trusted, although its pairing is kept. Only the store sets this
+    /// (`store::gone_device`), together with the list that says so.
+    pub gone_from_account: bool,
 }
 
 impl RosterEntry {
@@ -170,10 +174,14 @@ impl RosterEntry {
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         }
     }
 
     pub fn effective_verified(&self) -> bool {
+        if self.gone_from_account {
+            return false;
+        }
         match self.provenance {
             Provenance::Local(LocalTrust::Pending) => false,
             Provenance::Local(LocalTrust::Verified) => true,
@@ -780,6 +788,7 @@ mod tests {
                 reenrollment_enrollment_id: None,
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             };
             assert_eq!(
                 entry.effective_verified(),
@@ -803,6 +812,7 @@ mod tests {
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         };
         assert!(org_session_admission_fresh(
             &entry,
@@ -843,6 +853,7 @@ mod tests {
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         };
         let first = authority.latch_downgrade(dissolved.clone(), false).unwrap();
         assert!(!authority.valid_for(first));
@@ -892,6 +903,7 @@ mod tests {
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         };
         authority
             .latch_downgrade(compromised.clone(), true)
@@ -964,6 +976,7 @@ mod tests {
             reenrollment_enrollment_id: Some("enrollment-4".into()),
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         };
         authority.publish_entry(member.clone()).unwrap();
 
@@ -1001,6 +1014,7 @@ mod tests {
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         };
         let first = authority.begin_reconnect();
         assert!(!authority.org_session_admission_fresh(peer, &member, 1_000));
@@ -1041,6 +1055,7 @@ mod tests {
             reenrollment_enrollment_id: None,
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         };
 
         let local = LocalMembershipAuthority::new();

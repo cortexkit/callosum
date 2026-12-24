@@ -42,8 +42,8 @@ use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredent
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
     export_trust_document, import_trust_document, rdv_cli_join_notices, rdv_cli_request_join_acks,
-    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_reenrolled_pending,
-    ReenrolledPending, RosterRetirementOutcome,
+    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_gone_devices,
+    roster_cli_reenrolled_pending, ReenrolledPending, RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -1047,6 +1047,11 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
             notice.join_event_id
         );
     }
+    for (peer, name) in roster_cli_gone_devices(&path)
+        .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
+    {
+        println!("{}", gone_device_line(peer, name.as_deref()));
+    }
     for reenrolled in roster_cli_reenrolled_pending(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
@@ -1070,6 +1075,17 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// The line of `ck callosum devices` for a paired device that the account doesn't list any more.
+fn gone_device_line(peer: PublicKey, name: Option<&str>) -> String {
+    let fingerprint = peer.fingerprint();
+    let name = name.map(fed_core::pairing::display_safe);
+    let shown = match name.filter(|name| !name.is_empty()) {
+        Some(name) => format!("{name} ({fingerprint})"),
+        None => fingerprint,
+    };
+    format!("removed from your account, no access here: {shown}")
 }
 
 fn cmd_trust(args: &[OsString]) -> Result<(), CliError> {
@@ -1396,10 +1412,15 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
             "no"
         };
         println!(
-            "peer_pubkey_hex={} provenance={} roster_version={} profile_peer={profile_peer}",
+            "peer_pubkey_hex={} provenance={} roster_version={} profile_peer={profile_peer}{}",
             peer.to_hex(),
             roster_provenance_name(entry.provenance),
             entry.roster_version,
+            if entry.gone_from_account {
+                " gone_from_account=yes"
+            } else {
+                ""
+            },
         );
     }
     Ok(())
