@@ -9,6 +9,10 @@ mod account_online {
     include!("../rdv_control_account_online_tests.rs");
 }
 
+mod dialer_wake {
+    include!("../rdv_control_dialer_wake_tests.rs");
+}
+
 mod snapshot_retention {
     include!("../rdv_snapshot_retention_tests.rs");
 }

@@ -188,6 +188,15 @@ impl PeerControlHandle {
     }
 }
 
+/// What became of the tombstone of a peer whose newer enrollment is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TombstoneOutcome {
+    /// A tombstone is still in force that the enrollment doesn't supersede.
+    Kept,
+    NothingToClear,
+    Cleared,
+}
+
 pub(super) fn is_unpaired_discovered_peer(
     origin: PeerOrigin,
     stored_entry: Option<&RosterEntry>,
@@ -456,7 +465,7 @@ impl AcceptRouter {
         pubkey: PublicKey,
         watermark: Option<u64>,
         admission: &PeerAdmission,
-    ) -> bool {
+    ) -> TombstoneOutcome {
         let gate = self.tombstone_gate(pubkey);
         let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut tombstones = self
@@ -464,6 +473,11 @@ impl AcceptRouter {
             .transient_tombstones
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A new tombstone is published under this gate as well, so none can fall
+        // between this look and the clearing below.
+        let pending = tombstones
+            .get(&pubkey)
+            .is_some_and(|state| state.legacy || !state.generations.is_empty());
         let safe = tombstones.get_mut(&pubkey).is_none_or(|state| {
             if state.legacy
                 || state
@@ -483,11 +497,15 @@ impl AcceptRouter {
             }
             !state.legacy && state.generations.is_empty()
         });
-        if safe {
-            tombstones.remove(&pubkey);
-            admission.clear_tombstone();
+        if !safe {
+            return TombstoneOutcome::Kept;
         }
-        safe
+        tombstones.remove(&pubkey);
+        if admission.clear_tombstone() || pending {
+            TombstoneOutcome::Cleared
+        } else {
+            TombstoneOutcome::NothingToClear
+        }
     }
 
     pub(super) fn enqueue_roster_retry(
@@ -1665,17 +1683,17 @@ impl RendezvousRuntime {
                 let Some((admission, control)) = target else {
                     return false;
                 };
-                let was_tombstoned = admission.is_tombstoned();
                 let cleared = self.router.reconcile_tombstone_and_admission(
                     pubkey,
                     Some(superseded_through_generation),
                     &admission,
-                );
+                ) == TombstoneOutcome::Cleared;
+                // Nearly every row gets here, and nearly no peer has a tombstone.
+                // The command drops a running dial, so it isn't sent for nothing.
                 if cleared {
                     control.try_send(PeerControl::TombstoneCleared);
                 }
-                // `cleared` also holds when there was no tombstone to clear.
-                cleared && was_tombstoned
+                cleared
             }
             RdvSupersessionDisposition::Tombstoned {
                 supersession_generation,
@@ -4353,7 +4371,9 @@ fn reconcile_tombstone_inner(
         // in-memory projection says Verified.
         return;
     }
-    if !router.reconcile_tombstone_and_admission(pubkey, watermark, &admission) {
+    if router.reconcile_tombstone_and_admission(pubkey, watermark, &admission)
+        == TombstoneOutcome::Kept
+    {
         return;
     }
     control.try_send(PeerControl::TombstoneCleared);

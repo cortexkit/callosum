@@ -100,6 +100,29 @@ async fn first_changed_row_after_bulk_snapshot_wakes_the_peer() {
     finish(root, shared);
 }
 
+/// The service sends a supersession generation with every row. Only one that
+/// lifts a refusal may tell the dialer so, because that drops a running dial.
+#[tokio::test]
+async fn only_a_row_that_clears_a_tombstone_tells_the_dialer_so() {
+    let (root, shared, registry) = test_registry("tombstone-cleared-command");
+    let (key, mut runtime) = idle_peer(&registry, PeerOrigin::StaticProfile);
+    let mut row = snapshot_registry_row(key);
+    row.enrollment_id = "enrollment-test".into();
+    row.supersession_generation = Some(2.into());
+    for (seq, tombstoned) in [(1, false), (2, true), (3, false)] {
+        if tombstoned {
+            runtime.admission.publish_tombstone();
+        }
+        registry.apply_registry_row(&row, seq).await.unwrap();
+        assert!(!runtime.admission.is_tombstoned());
+        let told = std::iter::from_fn(|| runtime.control_rx.try_recv().ok())
+            .any(|command| matches!(command, PeerControl::TombstoneCleared));
+        assert_eq!(told, tombstoned, "row {seq}");
+    }
+    drop((runtime, registry));
+    finish(root, shared);
+}
+
 /// One past `u64::MAX`: a valid decimal string that does not fit the field.
 fn overflowing_generation_row(peer: PublicKey, sticky: bool) -> RegistryRow {
     let mut row = snapshot_registry_row(peer);

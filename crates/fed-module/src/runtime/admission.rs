@@ -2432,10 +2432,11 @@ impl PeerAdmission {
 
     /// Clear only the tombstone axis. The roster latch remains authoritative,
     /// so a superseded peer cannot become admissible without a fresh pairing.
-    pub(super) fn clear_tombstone(&self) {
+    /// Returns whether there was a tombstone to clear.
+    pub(super) fn clear_tombstone(&self) -> bool {
         let mut state = self.lock_state();
         if !state.tombstoned {
-            return;
+            return false;
         }
         state.tombstoned = false;
         // Never uncancel the old token: guards and stale tasks retain the
@@ -2443,6 +2444,7 @@ impl PeerAdmission {
         state.tombstone_token = CancellationToken::new();
         drop(state);
         self.publish_authority_change();
+        true
     }
 
     pub(super) fn poison_epoch(&self, epoch: &str) {
