@@ -187,7 +187,7 @@ jobs:
       # The WAN acceptance driver needs a separate deployment and stays
       # ignored; the two-daemon e2e is loopback-only and runs here.
       - name: Test
-        run: cargo test --locked --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
 
       - name: Two-daemon e2e (loopback)
         run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
@@ -227,7 +227,7 @@ jobs:
           fi
 
       - name: Test
-        run: cargo test --locked --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets --no-fail-fast
 
   windows-test:
     name: Test (${{ matrix.target }})
@@ -311,7 +311,7 @@ jobs:
       # Daemon-rig suites are ignored and require a sibling ck-subc build;
       # this job runs the non-ignored suite against native Windows APIs.
       - name: Test
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
