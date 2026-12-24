@@ -11,14 +11,12 @@ use fed_core::time::now_ms;
 use subc_protocol::Principal;
 
 const PUSH_SUBMIT_REPLY_LIMIT: usize = 64 * 1024;
-/// Largest decoded version 2 frame: 2048 plaintext bytes plus the measured
-/// 49 bytes of sealing overhead and the 8-byte sender key id.
-const SEALED_PAYLOAD_V2_MAX_BYTES: usize = 2105;
-const SEALED_PAYLOAD_V2_KEY_ID_BYTES: usize = 8;
-/// Smallest decoded version 2 frame: the version byte, the sender key id and at
-/// least one byte of encapsulated key and ciphertext. Callosum checks only this
-/// layout and forwards the frame unchanged; it never opens it.
-const SEALED_PAYLOAD_V2_MIN_BYTES: usize = 1 + SEALED_PAYLOAD_V2_KEY_ID_BYTES + 1;
+/// Versions 2 and 3 allow 2048 plaintext bytes and have the same 57-byte overhead.
+const SEALED_PAYLOAD_V2_V3_MAX_BYTES: usize = 2105;
+const SEALED_PAYLOAD_KEY_ID_BYTES: usize = 8;
+/// The version byte, sender key id and at least one byte after it. Callosum
+/// does not check the encapsulated key or ciphertext.
+const SEALED_PAYLOAD_V2_V3_MIN_BYTES: usize = 1 + SEALED_PAYLOAD_KEY_ID_BYTES + 1;
 const COLLAPSE_ID_MAX_BYTES: usize = 64;
 const CONFIRMATION_WAITING: &str = "confirmation_waiting";
 const CONFIRMATION_EXPIRY_WINDOW_MS: u64 = 5 * 60 * 1000;
@@ -147,13 +145,14 @@ fn request_value(value: &Value, clock: impl FnOnce() -> u64) -> Result<Value, St
     if decoded.is_empty() {
         return Err("params.sealed_payload_base64 must be non-empty standard base64".into());
     }
-    // Only version 2 carries the sender key id required by the push receiver.
-    // Refuse retired versions before any credential lookup or network request.
-    let limit = match decoded[0] {
-        2 if decoded.len() < SEALED_PAYLOAD_V2_MIN_BYTES => {
-            return Err("params.sealed_payload_base64 is too short for version 2".into());
+    let version = decoded[0];
+    let limit = match version {
+        2 | 3 if decoded.len() < SEALED_PAYLOAD_V2_V3_MIN_BYTES => {
+            return Err(format!(
+                "params.sealed_payload_base64 is too short for version {version}"
+            ));
         }
-        2 => SEALED_PAYLOAD_V2_MAX_BYTES,
+        2 | 3 => SEALED_PAYLOAD_V2_V3_MAX_BYTES,
         _ => return Err("params.sealed_payload_base64 has unknown version".into()),
     };
     validate_sealed_payload_len(decoded.len(), limit)?;
@@ -708,9 +707,8 @@ mod tests {
         p["sealed_payload_base64"] = json!(STANDARD.encode(payload));
         p
     }
-    /// Named sealed frames at the retired v1 sizes and current v2 boundaries. The generated
-    /// `sealed-versions.json` vectors are built from exactly these frames.
-    fn sealed_version_cases() -> Vec<(&'static str, Vec<u8>)> {
+    /// Retired v1 sizes and v2 boundaries from the published sealed-version vectors.
+    fn sealed_v1_v2_cases() -> Vec<(&'static str, Vec<u8>)> {
         vec![
             ("v1_refused_one_byte", vec![1; 1]),
             ("v1_refused_below_cap", vec![1; 2096]),
@@ -720,7 +718,16 @@ mod tests {
             ("v2_refused_over_cap", vec![2; 2106]),
             ("v2_accepted_at_minimum", vec![2; 10]),
             ("v2_refused_too_short", vec![2; 9]),
-            ("version_3_refused", vec![3; 10]),
+        ]
+    }
+
+    fn sealed_v3_cases() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            ("v3_accepted_at_cap", vec![3; 2105]),
+            ("v3_refused_over_cap", vec![3; 2106]),
+            ("v3_accepted_at_minimum", vec![3; 10]),
+            ("v3_refused_too_short", vec![3; 9]),
+            ("version_4_refused", vec![4; 10]),
         ]
     }
     #[tokio::test]
@@ -790,15 +797,67 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn push_submit_sealed_v3_size_boundaries() {
+        for len in [10, 11, 2104, 2105] {
+            assert!(
+                request(&body(sealed_params(&vec![3; len]))).is_ok(),
+                "v3 length {len}"
+            );
+        }
+        for len in [1, 8, 9] {
+            assert_eq!(
+                request(&body(sealed_params(&vec![3; len]))).unwrap_err(),
+                "params.sealed_payload_base64 is too short for version 3",
+                "v3 length {len}"
+            );
+        }
+        assert_eq!(
+            request(&body(sealed_params(&[3; 2106]))).unwrap_err(),
+            "params.sealed_payload_base64 exceeds 2105 decoded bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn push_submit_sealed_v3_goes_out_unchanged() {
+        let root = temp_dir("submit-v3-unchanged");
+        let (url, task) = push_device_stub("200 OK", br#"{"ok":true}"#.to_vec()).await;
+        let reader = test_push_device_reader(&url, &root);
+        let mut frame = vec![3; 2105];
+        frame[1..9].copy_from_slice(b"sender-3");
+        let padded = STANDARD.encode(frame);
+        // The unpadded form is valid and must not be re-encoded on the way out.
+        let encoded = padded.trim_end_matches('=');
+        let mut p = params();
+        p["sealed_payload_base64"] = json!(encoded);
+        assert_eq!(
+            response_value(handle(Some(&reader), Some(&caller()), &body(p)).await),
+            json!({"ok":true})
+        );
+        let wire = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wire.starts_with("POST /v1/push/submit HTTP/1.1\r\n"));
+        let sent: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(sent["sealed_payload_base64"], encoded);
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn push_submit_sealed_unknown_versions_are_refused() {
-        for version in [0, 3, 255] {
+        for version in [0, 4, 255] {
             assert_eq!(
                 request(&body(sealed_params(&[version; 10])))
                     .err()
                     .as_deref(),
                 Some("params.sealed_payload_base64 has unknown version"),
-                "only sealed payload version 2 is accepted: version {version} must be refused"
+                "only sealed payload versions 2 and 3 are accepted: version {version} must be refused"
             );
         }
     }
@@ -820,8 +879,9 @@ mod tests {
             &format!("ws://{}/v1/ws", listener.local_addr().unwrap()),
             &root,
         );
-        let sealed_refusals = sealed_version_cases()
+        let sealed_refusals = sealed_v1_v2_cases()
             .into_iter()
+            .chain(sealed_v3_cases())
             .map(|(_, payload)| sealed_params(&payload))
             .filter(|p| request(&body(p.clone())).is_err());
         for p in invalid().into_iter().chain(sealed_refusals) {
@@ -832,6 +892,14 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             }
+        }
+        let unknown = body(sealed_params(&[4; 10]));
+        match handle(Some(&reader), Some(&caller()), &unknown).await {
+            HandlerOutcome::Error { code, message } => {
+                assert_eq!(code, "fed_bad_request");
+                assert_eq!(message, "params.sealed_payload_base64 has unknown version");
+            }
+            other => panic!("unknown version must be refused before network: {other:?}"),
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(50), listener.accept())
@@ -1187,6 +1255,42 @@ mod tests {
     }
 
     #[test]
+    fn push_submit_sealed_v3_5_vectors_match_production() {
+        let cases = sealed_version_vectors(sealed_v3_cases());
+        let generated = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+        if let Some(output) = std::env::var_os("PUSH_SUBMIT_V3_5_VECTOR_OUTPUT") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join("cases.json"), generated).unwrap();
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/push-submit-v3.5/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
+
+    fn sealed_version_vectors(cases: Vec<(&str, Vec<u8>)>) -> Vec<Value> {
+        cases
+            .into_iter()
+            .map(|(name, payload)| {
+                let op_body = body(sealed_params(&payload));
+                let mut case = json!({
+                    "name": name,
+                    "decoded_len": payload.len(),
+                    "op_request": serde_json::from_slice::<Value>(&op_body).unwrap(),
+                });
+                match request(&op_body) {
+                    Ok(worker_body) => case["worker_body"] = worker_body,
+                    Err(message) => {
+                        case["refusal"] = json!({"code":"fed_bad_request","message":message})
+                    }
+                }
+                case
+            })
+            .collect()
+    }
+
+    #[test]
     fn push_submit_generated_vectors_match() {
         let mut requests = Vec::new();
         // What a producer sends to the local op, paired with the worker body
@@ -1210,26 +1314,6 @@ mod tests {
                 json!({"params":p,"refusal":{"code":"fed_bad_request","message":error}})
             })
             .collect();
-        // Each named frame with what the op does with it: the worker body it
-        // forwards, or the refusal it returns before any HTTP request.
-        let sealed_versions: Vec<_> = sealed_version_cases()
-            .into_iter()
-            .map(|(name, payload)| {
-                let op_body = body(sealed_params(&payload));
-                let mut case = json!({
-                    "name": name,
-                    "decoded_len": payload.len(),
-                    "op_request": serde_json::from_slice::<Value>(&op_body).unwrap(),
-                });
-                match request(&op_body) {
-                    Ok(worker_body) => case["worker_body"] = worker_body,
-                    Err(message) => {
-                        case["refusal"] = json!({"code":"fed_bad_request","message":message})
-                    }
-                }
-                case
-            })
-            .collect();
         let mut responses = vec![
             serde_json::from_slice::<Value>(&outcome("rendezvous_unavailable", true)).unwrap(),
             serde_json::from_slice(&outcome("rendezvous_indeterminate", true)).unwrap(),
@@ -1239,12 +1323,18 @@ mod tests {
         }
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/push-submit");
+        let mut published: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(root.join("sealed-versions.json")).unwrap())
+                .unwrap();
+        // The published v3 refusal is historical. Check every other case
+        // against current behavior without rewriting the published file.
+        published.retain(|case| case["name"] != "version_3_refused");
+        assert_eq!(sealed_version_vectors(sealed_v1_v2_cases()), published);
         for (file, value) in [
             ("requests.json", json!(requests)),
             ("accepted.json", json!(accepted)),
             ("refusals.json", json!(refusals)),
             ("responses.json", json!(responses)),
-            ("sealed-versions.json", json!(sealed_versions)),
         ] {
             let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
             if std::env::var_os("UPDATE_PUSH_SUBMIT_VECTORS").is_some() {

@@ -342,6 +342,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated push-submit-vectors-v3.3)",
         "source_path": "crates/fed-module/src/push_submit.rs",
     },
+    "test-vectors/push-submit-v3.5/README.md": {
+        "sha256": "38d7ffdc912d2696bcd84cdd6ec5f682e348b5a74c812043e557bc2cc6a68a22",
+        "source_repo": "callosum (push-submit-vectors-v3.5)",
+        "source_path": "test-vectors/push-submit-v3.5/README.md",
+    },
+    "test-vectors/push-submit-v3.5/SHA256SUMS": {
+        "sha256": "741603703dd57a0d18d653a5227a84c8d05c7ec99bdfaf7a551876cea65a05e8",
+        "source_repo": "callosum (push-submit-vectors-v3.5)",
+        "source_path": "test-vectors/push-submit-v3.5/SHA256SUMS",
+    },
+    "test-vectors/push-submit-v3.5/cases.json": {
+        "sha256": "88402a009cd127a62da30a8f907bc4b57b7e6b74eba83e6c835aef0c8005fd31",
+        "source_repo": "callosum (production-generated push-submit-vectors-v3.5)",
+        "source_path": "crates/fed-module/src/push_submit.rs",
+    },
     "test-vectors/fleet-record-status-v1/README.md": {
         "sha256": "ec9d33fbfedd33d9e17373ad9493a233f3de7367ba10ec8a527738f46eade460",
         "source_repo": "callosum (fleet-record-status-v1 vectors)",
@@ -713,6 +728,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/push-targets/cases-v1.2.json": {
         "sha256": "8aa5e7e637bef2b3371c299c9ff483579d0cd170737dee83165fafa9da91c17b",
         "source_repo": "callosum (production-generated push-targets v1.2 vectors)",
+        "source_path": "crates/fed-module/src/push_targets.rs",
+    },
+    "test-vectors/push-targets-v2/README.md": {
+        "sha256": "ba84588fa7f77a9af29acdabb9ef3caa27a3be6a3752cc2164720502e4dc58a1",
+        "source_repo": "callosum (push-targets-v2)",
+        "source_path": "test-vectors/push-targets-v2/README.md",
+    },
+    "test-vectors/push-targets-v2/SHA256SUMS": {
+        "sha256": "20ac217ea5da233e5c4b9a580f3616bfdae4ee1595c23e68e8b21388c9c523bd",
+        "source_repo": "callosum (push-targets-v2)",
+        "source_path": "test-vectors/push-targets-v2/SHA256SUMS",
+    },
+    "test-vectors/push-targets-v2/cases.json": {
+        "sha256": "e71205659a4d503b6c62eac7d1a4ce90d16d792a87e89592a44f553a1e9f5955",
+        "source_repo": "callosum (production-generated push-targets-v2)",
         "source_path": "crates/fed-module/src/push_targets.rs",
     },
     "test-vectors/push-fcm-v1.1/README.md": {

@@ -22,7 +22,7 @@ pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut Relay
 pub(super) fn select_push_targets(
     entries: Vec<(PublicKey, RosterEntry)>,
     profile: &Profile,
-    tombstoned: impl Fn(PublicKey) -> bool,
+    mut tombstoned: impl FnMut(PublicKey) -> bool,
 ) -> Vec<PushTarget> {
     let mut targets: Vec<_> = entries
         .into_iter()

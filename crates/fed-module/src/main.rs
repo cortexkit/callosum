@@ -374,6 +374,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // Fleet records that a device signed together are delivered. Approvals
         // offers one check for a whole card only if everyone on the way does this.
         "signature-list/v1".into(),
+        "push-seal/v3".into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
     ];
@@ -3987,6 +3988,7 @@ mod tests {
             "connected-devices/v1",
             "doctor/v1",
             "signature-list/v1",
+            "push-seal/v3",
             "presence-request/v1",
             "presence-request-any/v1",
             "presence-request-review/v1",
