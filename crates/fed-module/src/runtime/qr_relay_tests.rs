@@ -838,3 +838,54 @@ async fn audit_a_phone_that_missed_the_result_can_pair_again() {
         ]
     );
 }
+
+/// The account once removed the phone and took it in again, before this
+/// computer joined. So the computer has never stored a removal, but every row of
+/// the phone still says that it came back. After an unpair the phone is paired
+/// again before its next row arrives. That row is no news and must not end the
+/// new pairing.
+#[tokio::test]
+async fn audit_a_second_pairing_survives_the_next_account_row_of_a_phone_that_once_rejoined() {
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    let runtime = &computer.runtime;
+    let mut row = snapshot_registry_row(phone.public());
+    row.reenrolled_after_tombstone = true;
+    row.enrollment_id = "enrollment-new".into();
+    row.supersession_generation = Some(fed_core::rdv::DecimalString::from(5));
+    let trust = || {
+        let devices = runtime.devices_read().unwrap()["devices"].clone();
+        let fingerprint = phone.public().fingerprint();
+        let devices = devices.as_array().unwrap().iter();
+        devices
+            .filter(|device| device["fingerprint"] == fingerprint.as_str())
+            .map(|device| device["trust"].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut after_a_row = Vec::new();
+    for sequence in [2, 4] {
+        if sequence == 2 {
+            assert!(
+                runtime
+                    .apply_registry_snapshot(std::slice::from_ref(&row), 1)
+                    .await
+            );
+        }
+        computer.pair(&phone).await;
+        let paired = trust();
+        assert!(
+            runtime
+                .apply_registry_snapshot(std::slice::from_ref(&row), sequence)
+                .await
+        );
+        after_a_row.push((paired, trust()));
+        crate::cli::unpair::unpair(&computer.fixture.path, &phone.public().fingerprint()).unwrap();
+        runtime.refresh_roster_from_store().await;
+    }
+    let first = after_a_row[0].0.clone();
+    assert_eq!(
+        after_a_row,
+        [(first.clone(), first.clone()), (first.clone(), first)]
+    );
+    computer.close().await;
+}
