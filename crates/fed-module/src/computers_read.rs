@@ -146,8 +146,7 @@ fn read_computers(
             let fingerprint = peer.key.fingerprint();
             let name = peer
                 .name
-                .map(|name| fed_core::pairing::display_safe(&name))
-                .filter(|name| !name.trim().is_empty() && *name != fingerprint);
+                .and_then(|name| crate::devices_read::paired_display_name(&name, &fingerprint));
             Computer {
                 machine_id: peer.machine_id,
                 fingerprint,

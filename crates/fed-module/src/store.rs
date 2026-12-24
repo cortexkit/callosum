@@ -2397,7 +2397,7 @@ use rendezvous::*;
 mod roster;
 use roster::*;
 pub use roster::{roster_cli_effective_verified, BuildClass, RosterAttestation};
-pub(crate) use roster::{PairingProof, SessionProofRow, StoredPairingProof};
+pub(crate) use roster::{PairedDeviceNameRow, PairingProof, SessionProofRow, StoredPairingProof};
 
 mod send_log;
 #[cfg(test)]

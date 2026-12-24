@@ -64,6 +64,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "callosum.computers_read",
             "reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller",
         ),
+        ("callosum.device_names", "reserved:cingulate"),
         ("callosum.account_read", "any local caller"),
         (
             "callosum.fleet_keybook_read",
@@ -280,6 +281,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("local_approval_key::handle(")
                 || body.contains("vault_approval_key::handle(")
                 || body.contains("computers_read::handle_value(")
+                || body.contains("device_names::handle_value(")
                 || body.contains("fleet_carrier::handle(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
@@ -305,6 +307,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "\"fed.effect_status\"" => "fed.effect_status",
                 "IDENTITY_READ_OPERATION" => "callosum.identity_read",
                 "fed_module::computers_read::OPERATION" => "callosum.computers_read",
+                "fed_module::DEVICE_NAMES_OPERATION" => "callosum.device_names",
                 "fleet_carrier::KEYBOOK_READ" => "callosum.fleet_keybook_read",
                 "fleet_carrier::KEYBOOK_WATCH" => "callosum.fleet_keybook_watch",
                 "fleet_carrier::REPORT" => "callosum.fleet_result_report",

@@ -1,0 +1,374 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:cingulate",
+      "name": "named_devices",
+      "reply": {
+        "names": {
+          "648aa5c579fb30f38af744d97d6ec840": {
+            "class": "app",
+            "name": "Desk app"
+          },
+          "75877bb41d393b5fb8455ce60ecd8dda": {
+            "class": "phone",
+            "name": "Ada's iPhone"
+          },
+          "9f4fb68f3e1dac82202f9aa581ce0bbf": {
+            "class": "computer",
+            "name": "Studio Desk"
+          }
+        }
+      },
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "648aa5c579fb30f38af744d97d6ec840",
+            "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "cd93782b7fb95559de14f738b65988af"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "classes_and_unnamed",
+      "reply": {
+        "names": {
+          "e802086ad6a1e16b78352ad7296d2aab": {
+            "class": "unknown",
+            "name": "Mystery Box"
+          },
+          "f849d67325facf04177bc663b2dc5440": {
+            "class": "sim",
+            "name": "Spare SIM"
+          }
+        }
+      },
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "f849d67325facf04177bc663b2dc5440",
+            "e802086ad6a1e16b78352ad7296d2aab",
+            "4bb06f8e4e3a7715d201d573d0aa4237"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.device_names requires reserved:cingulate"
+      },
+      "name": "direct_caller_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:prefrontal",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.device_names requires reserved:cingulate"
+      },
+      "name": "other_module_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "unverified",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.device_names requires reserved:cingulate"
+      },
+      "name": "unverified_caller_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "unstamped",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.device_names requires reserved:cingulate"
+      },
+      "name": "unstamped_caller_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.device_names requires reserved:cingulate"
+      },
+      "name": "caller_refused_before_params",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": []
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "empty_fingerprints_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": []
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "too_many_fingerprints_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda",
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "extra_param_member_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "extra": true,
+          "fingerprints": [
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "uppercase_fingerprint_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "ABABABABABABABABABABABABABABABAB"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "short_fingerprint_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "non_hex_fingerprint_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": {
+          "fingerprints": [
+            "gggggggggggggggggggggggggggggggg"
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "missing_params_refused",
+      "request": {
+        "method": "callosum.device_names"
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "null_params_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": null
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device_names requires params with only fingerprints, an array of 1 to 100 lowercase 32-character hex fingerprints"
+      },
+      "name": "array_params_refused",
+      "request": {
+        "method": "callosum.device_names",
+        "params": [
+          [
+            "75877bb41d393b5fb8455ce60ecd8dda"
+          ]
+        ]
+      }
+    }
+  ],
+  "version": "1"
+}
