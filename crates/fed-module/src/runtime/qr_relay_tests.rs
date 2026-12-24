@@ -772,3 +772,69 @@ async fn audit_an_unpaired_phone_that_once_rejoined_stays_out_of_the_device_list
     assert_eq!(listed(), []);
     computer.close().await;
 }
+
+/// The computer has granted, but the phone never heard of it: its screen was
+/// locked while the person typed the words, or the person said no on the phone.
+/// So only the computer has the pairing. The library's documentation says that
+/// pairing again repairs that.
+#[tokio::test]
+async fn audit_a_phone_that_missed_the_result_can_pair_again() {
+    let mut paired_again = Vec::new();
+    for over_relay in [false, true] {
+        let phone = phone();
+        let computer = Computer::with(&[&phone]).await;
+        let fixture = &computer.fixture;
+        let (id, code) = computer.new_phone_code().await;
+        let attempt = computer
+            .attempt(&phone, &phone, &code.secret)
+            .await
+            .unwrap();
+        computer.confirm(id, &attempt.words()).await;
+        drop(attempt);
+
+        let (id, code) = computer.new_phone_code().await;
+        let words = if over_relay {
+            let again = computer.attempt(&phone, &phone, &code.secret).await;
+            again.ok().map(|again| again.words())
+        } else {
+            let (mut near, mut far) = tokio::io::duplex(4096);
+            let limits = crate::qr_pairing::TrialLimits::default();
+            let pins = [phone.public()];
+            let (accepted, noise) = tokio::join!(
+                crate::qr_pairing::accept(
+                    &mut near,
+                    &fixture.local,
+                    &pins,
+                    Arc::clone(&fixture.store),
+                    "192.0.2.7:1".parse().unwrap(),
+                    &limits,
+                ),
+                initiate_qr_pairing(
+                    &mut far,
+                    phone.clone(),
+                    fixture.local.public(),
+                    &code.secret
+                ),
+            );
+            assert!(accepted.is_ok());
+            Some(confirmation_words(&noise.unwrap().handshake_hash()).join(" "))
+        };
+        // What the person at the computer gets for typing the right words.
+        let granted = words.map(|words| {
+            let (row, approval) = crate::store::qr_pending_approval(&fixture.path, id)
+                .unwrap()
+                .unwrap();
+            crate::pairing_qr::confirm_managed(&fixture.path, &row, &words, &approval).unwrap()
+        });
+        let way = if over_relay { "relay" } else { "direct" };
+        paired_again.push((way, granted, fixture.row(id).state));
+        computer.close().await;
+    }
+    assert_eq!(
+        paired_again,
+        [
+            ("direct", Some(Some(true)), "granted".to_owned()),
+            ("relay", Some(Some(true)), "granted".to_owned()),
+        ]
+    );
+}

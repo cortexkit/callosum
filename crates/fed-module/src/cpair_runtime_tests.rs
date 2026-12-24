@@ -2792,3 +2792,117 @@ async fn an_unpaired_phone_can_be_added_again_through_another_computer() {
     crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
     assert!(known(&computer), "the account still lists the phone");
 }
+
+impl Computer {
+    /// The account service says that `peer` came online or changed its
+    /// addresses: one row for a device that never left the account.
+    async fn observe_row(&self, peer: PublicKey, name: &str, platform: &str) {
+        use fed_core::rdv::{DecimalString, RegistryRow};
+        let row = RegistryRow {
+            x25519_pubkey_hex: peer.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: name.into(),
+            platform: platform.into(),
+            capabilities: if platform == "linux" {
+                vec![fed_core::rdv::FED_SERVE_CAPABILITY.into()]
+            } else {
+                Vec::new()
+            },
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(4_102_444_700_001),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: format!("enrollment-{}", &peer.to_hex()[..8]),
+            supersession_generation: Some(DecimalString::from(1)),
+        };
+        let binding = self.store.qr_account_binding().unwrap();
+        self.runtime
+            .apply_registry_row_bound(&row, 3, binding, true)
+            .await
+            .unwrap();
+    }
+}
+
+/// A phone is unpaired and paired again at once. Its app has just been opened,
+/// so the account's row that says it is online arrives between the scan and the
+/// words. Nothing about the phone has changed, so the pairing must succeed.
+#[tokio::test]
+async fn audit_an_unpaired_phone_pairs_again_although_its_account_row_arrives_meanwhile() {
+    let mut granted = Vec::new();
+    for unpaired_before in [false, true] {
+        let (computer, phone) = computer_with_phone().await;
+        computer
+            .observe_account(&[(phone, "Test phone", "ios")])
+            .await;
+        if unpaired_before {
+            assert!(pair_by_qr(&computer, "phone").await);
+            crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
+        }
+        let secret = [8; 32];
+        let id = crate::store::qr_cli_open_managed(
+            &computer.store_path,
+            &fed_core::pairing::derive_psk(computer.key(), &secret),
+            "phone",
+            None,
+            None,
+            now_ms(),
+        )
+        .unwrap();
+        let scanned = crate::runtime::qr_pairing_tests::Phone::dial_computer(
+            computer.key(),
+            &secret,
+            computer.addr,
+        )
+        .await;
+        computer.observe_row(phone, "Test phone", "ios").await;
+        let (row, approval) = crate::store::qr_pending_approval(&computer.store_path, id)
+            .unwrap()
+            .unwrap();
+        let answer = crate::pairing_qr::confirm_managed(
+            &computer.store_path,
+            &row,
+            &scanned.words,
+            &approval,
+        )
+        .unwrap();
+        granted.push((unpaired_before, answer));
+    }
+    assert_eq!(granted, [(false, Some(true)), (true, Some(true))]);
+}
+
+/// The same for two computers. A computer's row arrives whenever its addresses
+/// change, for example because it gave up its router port when it unpaired its
+/// only device.
+#[tokio::test]
+async fn audit_unpaired_computers_pair_again_although_an_account_row_arrives_meanwhile() {
+    let (a, b) = pair().await;
+    a.observe_account(&[(b.key(), "Computer B", "linux")]).await;
+    b.observe_account(&[(a.key(), "Computer A", "linux")]).await;
+    let mut ends = Vec::new();
+    for unpaired_before in [false, true] {
+        if unpaired_before {
+            crate::cli::unpair::unpair(&a.store_path, &b.key().fingerprint()).unwrap();
+            crate::cli::unpair::unpair(&b.store_path, &a.key().fingerprint()).unwrap();
+        }
+        *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
+        a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+        let id_b = open_via_op(&b.pairing(), &b.hub, a.key()).await;
+        let id_a = open_via_op(&a.pairing(), &a.hub, b.key()).await;
+        let is_code = |state: &WatchState| matches!(state, WatchState::Code { .. });
+        a.wait_status(id_a, is_code).await;
+        b.wait_status(id_b, is_code).await;
+        a.observe_row(b.key(), "Computer B", "linux").await;
+        for (computer, id) in [(&b, id_b), (&a, id_a)] {
+            confirm(computer, id, true).await;
+        }
+        ends.push((
+            unpaired_before,
+            a.wait_status(id_a, WatchState::is_terminal).await,
+        ));
+    }
+    assert!(
+        ends.iter()
+            .all(|(_, end)| matches!(end, WatchState::Paired { .. })),
+        "{ends:?}"
+    );
+}
