@@ -396,6 +396,41 @@ async fn pair_computer_names_unpair_only_for_a_paired_computer() {
 }
 
 #[tokio::test]
+async fn pair_computer_lists_connected_computers_of_one_name_first() {
+    let row = |fingerprint: &str, more: Value| {
+        let mut row = serde_json::json!({"fingerprint": fingerprint, "name": "Office",
+            "platform": "macos", "state": "available"});
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        row(
+            "aa",
+            serde_json::json!({"online": false, "last_seen_ms": 5})
+        ),
+        row("bb", serde_json::json!({})),
+        row("cc", serde_json::json!({"online": true})),
+    ]));
+    let (_sender, answers) = tokio::sync::mpsc::channel(1);
+    let error = pair_computer(
+        &ops,
+        "Office",
+        None,
+        &mut TypedLines::Channel(answers),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.message,
+        "3 computers are named \"Office\"; name one by fingerprint: \
+         cc (macos), aa (macos, not connected now), bb (macos)"
+    );
+}
+
+#[tokio::test]
 async fn share_resolves_inventory_and_calls_the_daemon_for_on_and_off() {
     for enabled in [true, false] {
         let ops = FakeOps::new(vec![]);

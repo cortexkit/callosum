@@ -875,11 +875,18 @@ impl PeerSession {
             self.shared.health.set_ledger_capacity_for_peer(
                 peer.public_key,
                 &peer.name,
-                self.shared
-                    .live_settings()
-                    .map_or(peer.max_ledger_bytes_per_peer, |live| {
-                        live.max_ledger_bytes_per_peer
-                    }),
+                self.shared.live_settings().map_or(
+                    (
+                        peer.max_ledger_rows_per_peer,
+                        peer.max_ledger_bytes_per_peer,
+                    ),
+                    |live| {
+                        (
+                            live.max_ledger_rows_per_peer,
+                            live.max_ledger_bytes_per_peer,
+                        )
+                    },
+                ),
                 self.negotiated.peer_max_body_bytes,
                 peer.max_in_flight,
             );

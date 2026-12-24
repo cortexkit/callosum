@@ -596,7 +596,7 @@
         });
         assert_eq!(
             sql.iter()
-                .filter(|sql| sql.contains("SELECT incarnation, high_water_seq, expired_floor_seq"))
+                .filter(|sql| sql.contains("SELECT m.incarnation, m.high_water_seq, m.expired_floor_seq"))
                 .count(),
             1,
             "retention must enumerate candidates once"

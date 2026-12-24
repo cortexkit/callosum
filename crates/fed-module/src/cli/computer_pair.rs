@@ -70,19 +70,30 @@ fn choose(devices: &Value, wanted: &str) -> Result<(String, String), CliError> {
             }
             Err(CliError::usage(message))
         }
-        several => Err(CliError::usage(format!(
-            "{} computers are named {wanted:?}; name one by fingerprint: {}",
-            several.len(),
-            several
-                .iter()
-                .map(|device| format!(
-                    "{} ({})",
-                    device["fingerprint"].as_str().unwrap_or_default(),
-                    device["platform"].as_str().unwrap_or_default()
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))),
+        several => {
+            let mut several = several.to_vec();
+            // A stable sort, so each group keeps the order of the list.
+            several.sort_by_key(|device| device["online"] != true);
+            Err(CliError::usage(format!(
+                "{} computers are named {wanted:?}; name one by fingerprint: {}",
+                several.len(),
+                several
+                    .iter()
+                    .map(|device| format!(
+                        "{} ({}{})",
+                        device["fingerprint"].as_str().unwrap_or_default(),
+                        device["platform"].as_str().unwrap_or_default(),
+                        // Without the member it isn't known, so nothing is said.
+                        if device["online"] == false {
+                            ", not connected now"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+        }
     }
 }
 

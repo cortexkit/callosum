@@ -503,6 +503,43 @@
     }
     #[cfg(test)]
     #[test]
+    fn a_device_whose_changes_are_refused_for_good_degrades_health_until_one_is_admitted() {
+        const REASON: &str = "a paired device can't change anything here; its change record is full";
+        let health = Arc::new(HealthState::default());
+        health.set_established("peer-a", CarrierKind::Tcp);
+        health.set_ledger_capacity("peer-a", 100, 20, 5);
+        let observer = health
+            .ledger_quota_observer(HealthState::test_peer_key_from_name("peer-a"), "peer-a");
+        let refuses = |health: &HealthState| {
+            health.snapshot()["peers"]["peer-a"]["ledger_capacity"]["refuses_changes"].clone()
+        };
+        assert_eq!(
+            health.snapshot()["peers"]["peer-a"]["ledger_capacity"]["quota_rows"],
+            fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER
+        );
+        assert_eq!(refuses(&health), false);
+
+        observer.observe_lasting_full();
+        assert_eq!(refuses(&health), true);
+        assert_eq!(health.status(), (false, true));
+        let reason = health
+            .issues()
+            .degraded
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(reason, [REASON]);
+
+        observer.observe_admitted();
+        assert_eq!(refuses(&health), false);
+        assert_eq!(health.status(), (false, false));
+
+        observer.observe_lasting_full();
+        health.set_ledger_capacity("peer-a", 100, 20, 5);
+        assert_eq!(refuses(&health), false, "a new session starts without it");
+    }
+    #[cfg(test)]
+    #[test]
     fn body_cap_above_quota_warns_without_closing_health_gate() {
         let health = HealthState::default();
         health.set_established("peer-a", CarrierKind::Tcp);

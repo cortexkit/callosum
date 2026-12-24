@@ -275,14 +275,11 @@ async fn only_another_own_network_brings_a_left_out_address_back_early() {
 async fn an_equal_list_does_nothing_and_another_one_ends_the_wait() {
     let rig = rig(&[(NEAR, Site::Refused)]);
     let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
-    // Into the middle of a long wait.
+    // Shortly after an attempt, when the next one is most of a minute away.
     tokio::time::sleep(Duration::from_secs(300)).await;
-    loop {
-        take_opened(&rig);
+    take_opened(&rig);
+    while take_opened(&rig).is_empty() {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        if take_opened(&rig).is_empty() {
-            break;
-        }
     }
     let moment = Duration::from_millis(5);
     link.update_direct_candidates(listed(&[NEAR], HOME));

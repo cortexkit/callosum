@@ -389,6 +389,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
                     initiator_pubkey,
                 },
                 handle: harness.handle.clone(),
+                last_heard: just_heard(),
                 task,
                 notices: mpsc::channel(1).1,
                 carrier: CarrierKind::Tcp,

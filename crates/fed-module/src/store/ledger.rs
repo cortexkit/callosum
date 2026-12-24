@@ -2,6 +2,11 @@ use super::*;
 
 const SERVING_LEDGER_PRUNE_BATCH_ROWS: u64 = 512;
 
+/// Most rows one admission deletes when the ledger of a device is full. Large
+/// enough that a device which is always at its limit pays for it only once in
+/// so many changes.
+pub(super) const SERVING_LEDGER_MAKE_ROOM_ROWS: u64 = 256;
+
 impl LedgerApplyResult {
     pub fn committed(self) -> bool {
         matches!(self, Self::Committed)
@@ -252,6 +257,9 @@ impl FedStore {
     /// releases tentatively drained at the start of the transaction. A device
     /// the store shows as removed is refused before anything else
     /// (`serving_peer_removed_conn`).
+    ///
+    /// A device at one of its limits makes room with its oldest confirmed rows
+    /// ([`make_ledger_room`]), and is refused only if none are left.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ledger_admit_claim(
         &self,
@@ -375,7 +383,7 @@ impl FedStore {
                 ));
             }
             let usage_exists = usage.is_some();
-            let current = usage.unwrap_or_default();
+            let mut current = usage.unwrap_or_default();
             let quota_exempt = incarnation_is_quota_exempt(
                 &transaction,
                 peer_fp,
@@ -383,21 +391,30 @@ impl FedStore {
                 current.superseded_through_generation,
             )?;
             if !quota_exempt {
-                let row_count = checked_nonnegative(current.row_count, "row_count")? as u64;
-                let reserved =
-                    checked_nonnegative(current.reserved_bytes, "reserved_bytes")? as u64;
-                let settled = checked_nonnegative(current.settled_bytes, "settled_bytes")? as u64;
-                let row_full = u128::from(row_count) + 1 > u128::from(max_rows_per_peer);
-                let byte_full =
-                    u128::from(reserved) + u128::from(settled) + u128::from(reservation_bytes)
-                        > u128::from(max_bytes_per_peer);
-                if row_full || byte_full {
-                    return Ok(LedgerAdmitResult {
-                        decision: LedgerAdmitDecision::LedgerFull {
-                            reservation_driven: byte_full,
-                        },
-                        committed: false,
-                    });
+                let limits = LedgerLimits {
+                    rows: max_rows_per_peer,
+                    bytes: max_bytes_per_peer,
+                };
+                if limits.refusal(current, reservation_bytes)?.is_some() {
+                    // This call's own watermark can confirm the rows that make
+                    // room for it.
+                    if let Some(watermark) = confirmed_watermark {
+                        note_confirmed_watermark(&transaction, peer_fp, watermark)?;
+                    }
+                    let deleted = make_ledger_room(&transaction, peer_fp, current)?;
+                    current = query_usage_row(&transaction, peer_fp)?.unwrap_or_default();
+                    // A full batch says that there may be more to delete. Then
+                    // the change goes ahead although the ledger is still over a
+                    // limit, and the next changes delete the rest: the ledger
+                    // shrinks by far more rows than it gains.
+                    if deleted < SERVING_LEDGER_MAKE_ROOM_ROWS {
+                        if let Some(decision) = limits.refusal(current, reservation_bytes)? {
+                            return Ok(LedgerAdmitResult {
+                                decision,
+                                committed: false,
+                            });
+                        }
+                    }
                 }
             }
             if !try_acquire() {
@@ -478,20 +495,7 @@ impl FedStore {
             if let Some(watermark) =
                 confirmed_watermark.filter(|watermark| watermark.incarnation != effect.incarnation)
             {
-                // Another incarnation's watermark only bounds rows already
-                // held for it; see `ledger_note_confirmed_watermark`.
-                if let Some(mut watermark_meta) =
-                    query_ledger_meta(&transaction, peer_fp, &watermark.incarnation)?
-                {
-                    if advance_confirmed_watermark(&mut watermark_meta, watermark) {
-                        upsert_ledger_meta(
-                            &transaction,
-                            peer_fp,
-                            &watermark.incarnation,
-                            &watermark_meta,
-                        )?;
-                    }
-                }
+                note_confirmed_watermark(&transaction, peer_fp, watermark)?;
             }
             #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
@@ -1090,9 +1094,18 @@ impl FedStore {
         )
     }
 
-    /// First-seen mappings are immutable.  The per-peer watermark is a cached
-    /// accounting boundary: it lets ordinary call admission keep using counters
-    /// while this cold session path removes only newly superseded rows once.
+    /// Note that the device uses `incarnation` at `generation`, which counts how
+    /// often its key was enrolled in the account.
+    ///
+    /// An incarnation last used before the newest enrollment belongs to a store
+    /// that is gone, for example of a deleted app. Nobody will confirm its rows
+    /// any more, so they stop counting towards the device's limits. An app that
+    /// keeps its store when the person signs in again also keeps its
+    /// incarnation, so the generation of an incarnation follows its latest use,
+    /// and its rows count again if they had stopped.
+    ///
+    /// The counters in `ledger_peer_usage` let admission check the limits
+    /// without reading the rows. Only this rare session path recounts them.
     pub(crate) fn ledger_note_incarnation_generation(
         &self,
         peer_fp: &str,
@@ -1100,53 +1113,73 @@ impl FedStore {
         generation: u64,
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |conn| {
-            let mapping_inserted = conn.execute(
-                "INSERT INTO ledger_incarnation_generation
-                 (peer_fp, incarnation, attested_generation)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(peer_fp, incarnation) DO NOTHING",
-                rusqlite::params![peer_fp, incarnation, generation.to_string()],
-            )? == 1;
             let prior_usage = query_usage_row(conn, peer_fp)?;
             let mut usage = prior_usage.unwrap_or_default();
             let prior_generation = usage.superseded_through_generation;
-            let mut newly_exempted = BTreeSet::new();
-
-            if generation > prior_generation {
-                // A normal start changes the incarnation, not the attested
-                // generation. Only a new supersession can release old quota.
-                let mappings = ledger_incarnation_generations(conn, peer_fp)?;
-                newly_exempted.extend(
-                    mappings
-                        .iter()
-                        .filter(|(_, mapped_generation)| {
-                            *mapped_generation >= prior_generation
-                                && *mapped_generation < generation
-                        })
-                        .map(|(mapped_incarnation, _)| mapped_incarnation.clone()),
-                );
-                usage.superseded_through_generation = generation;
-            } else if mapping_inserted && generation < prior_generation {
-                newly_exempted.insert(incarnation.to_string());
+            let mappings = ledger_incarnation_generations(conn, peer_fp)?;
+            let mapped = mappings
+                .iter()
+                .find(|(known, _)| known == incarnation)
+                .map(|(_, generation)| *generation);
+            let used_at = mapped.map_or(generation, |mapped| mapped.max(generation));
+            if mapped != Some(used_at) {
+                conn.execute(
+                    "INSERT INTO ledger_incarnation_generation
+                     (peer_fp, incarnation, attested_generation)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(peer_fp, incarnation) DO UPDATE SET
+                         attested_generation = excluded.attested_generation",
+                    rusqlite::params![peer_fp, incarnation, used_at.to_string()],
+                )?;
             }
+            usage.superseded_through_generation = prior_generation.max(generation);
+            // An app can use a new incarnation at every start. Without rows, an
+            // earlier one has nothing to count, and if it is ever used again,
+            // its session notes it again.
+            conn.execute(
+                "DELETE FROM ledger_incarnation_generation AS known
+                  WHERE peer_fp = ?1 AND incarnation != ?2 AND NOT EXISTS (
+                      SELECT 1 FROM dedup_ledger AS d
+                       WHERE d.peer_fp = known.peer_fp AND d.incarnation = known.incarnation)",
+                rusqlite::params![peer_fp, incarnation],
+            )?;
 
-            for exempted_incarnation in newly_exempted {
-                let released = ledger_usage_for_incarnation(conn, peer_fp, &exempted_incarnation)?;
-                usage.row_count = checked_counter_sub(
-                    usage.row_count,
-                    checked_nonnegative(released.row_count, "row_count")? as u64,
-                    "row_count",
-                )?;
-                usage.reserved_bytes = checked_counter_sub(
-                    usage.reserved_bytes,
-                    checked_nonnegative(released.reserved_bytes, "reserved_bytes")? as u64,
-                    "reserved_bytes",
-                )?;
-                usage.settled_bytes = checked_counter_sub(
-                    usage.settled_bytes,
-                    checked_nonnegative(released.settled_bytes, "settled_bytes")? as u64,
-                    "settled_bytes",
-                )?;
+            // An incarnation without a generation counts, as in
+            // `incarnation_is_quota_exempt`.
+            let counted = |known: Option<u64>| known.is_none_or(|known| known >= prior_generation);
+            let newest_generation = usage.superseded_through_generation;
+            let counts = |known: u64| known >= newest_generation;
+            let mut changed: Vec<(&str, bool)> = mappings
+                .iter()
+                .filter(|(known, _)| known != incarnation)
+                .filter(|(_, known)| counted(Some(*known)) && !counts(*known))
+                .map(|(known, _)| (known.as_str(), false))
+                .collect();
+            if counted(mapped) != counts(used_at) {
+                changed.push((incarnation, counts(used_at)));
+            }
+            for (incarnation, now_counts) in changed {
+                let rows = ledger_usage_for_incarnation(conn, peer_fp, incarnation)?;
+                for (total, part, name) in [
+                    (&mut usage.row_count, rows.row_count, "row_count"),
+                    (
+                        &mut usage.reserved_bytes,
+                        rows.reserved_bytes,
+                        "reserved_bytes",
+                    ),
+                    (
+                        &mut usage.settled_bytes,
+                        rows.settled_bytes,
+                        "settled_bytes",
+                    ),
+                ] {
+                    let part = checked_nonnegative(part, name)? as u64;
+                    *total = if now_counts {
+                        checked_counter_add(*total, part, name)?
+                    } else {
+                        checked_counter_sub(*total, part, name)?
+                    };
+                }
             }
 
             if prior_usage.is_some() {
@@ -1272,13 +1305,8 @@ impl FedStore {
             return Ok(None);
         }
         self.with_ledger_transaction(peer_fp, |conn| {
-            let Some(mut meta) = query_ledger_meta(conn, peer_fp, &watermark.incarnation)? else {
-                return Ok(None);
-            };
-            if advance_confirmed_watermark(&mut meta, watermark) {
-                upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &meta)?;
-            }
-            Ok(meta.confirmed_watermark_seq)
+            Ok(note_confirmed_watermark(conn, peer_fp, watermark)?
+                .and_then(|meta| meta.confirmed_watermark_seq))
         })
     }
 
@@ -1330,6 +1358,9 @@ impl FedStore {
 
     /// Delay in connected time, not wall time. This only plans a wake: the
     /// pruning transaction still rechecks the confirmation and age bounds.
+    ///
+    /// It runs after every change, and `ledger_meta` keeps an entry for every
+    /// past start of an app, so it reads only those that still have rows.
     pub(crate) fn ledger_retention_delay_ms(
         &self,
         peer_fp: &str,
@@ -1340,19 +1371,29 @@ impl FedStore {
             return Ok(Some(0));
         }
         self.store.with_conn(|conn| {
-            let mut query = conn.prepare_cached(
-                "SELECT m.reachable_time_ms,
+            let mut query = conn.prepare_cached(counted_sql(
+                "WITH RECURSIVE retained(incarnation) AS (
+                     SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                     UNION ALL
+                     SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                             WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                     FROM retained WHERE incarnation IS NOT NULL
+                 )
+                 SELECT m.reachable_time_ms,
                         MIN(COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms))
-                 FROM ledger_meta m JOIN dedup_ledger d
+                 FROM retained
+                 CROSS JOIN ledger_meta m
+                   ON m.peer_fp = ?1 AND m.incarnation = retained.incarnation
+                 CROSS JOIN dedup_ledger d
                    ON d.peer_fp = m.peer_fp AND d.incarnation = m.incarnation
-                 WHERE m.peer_fp = ?1 AND (
+                 WHERE (
                      (m.confirmed_watermark_seq >= d.seq AND d.state IN ('recorded','admitted','not_dispatched'))
                      OR (d.seq > m.confirmed_watermark_seq AND d.state IN ('recorded','not_dispatched')
                          AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges r
                             WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
                               AND d.seq BETWEEN r.from_seq AND r.to_seq)))
                  GROUP BY m.incarnation",
-            )?;
+            ))?;
             let mut delays = query.query_map([peer_fp], |row| {
                 let sampled: u64 = sql_unsigned(row, 0)?;
                 let stamp: u64 = sql_unsigned(row, 1)?;
@@ -1871,6 +1912,15 @@ pub(super) fn has_eligible_retention_rows(
         counted_sql(
             "SELECT EXISTS(
              SELECT 1 FROM ledger_meta AS m WHERE m.peer_fp = ?1
+              AND m.incarnation IN (
+                  WITH RECURSIVE retained(incarnation) AS (
+                      SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                      UNION ALL
+                      SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                              WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                      FROM retained WHERE incarnation IS NOT NULL
+                  )
+                  SELECT incarnation FROM retained)
               AND (m.confirmed_watermark_seq != -1 OR EXISTS (
                   SELECT 1 FROM ledger_confirmed_ranges AS r
                    WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation))
@@ -1908,14 +1958,22 @@ pub(super) fn eligible_retention_candidates(
 ) -> rusqlite::Result<Vec<RetentionCandidate>> {
     let metas = {
         let mut statement = conn.prepare_cached(counted_sql(
-            "SELECT incarnation, high_water_seq, expired_floor_seq,
-                    confirmed_watermark_seq, reachable_time_ms
-             FROM ledger_meta
-             WHERE peer_fp = ?1 AND (confirmed_watermark_seq != ?2
+            "WITH RECURSIVE retained(incarnation) AS (
+                 SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                 UNION ALL
+                 SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                         WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                 FROM retained WHERE incarnation IS NOT NULL
+             )
+             SELECT m.incarnation, m.high_water_seq, m.expired_floor_seq,
+                    m.confirmed_watermark_seq, m.reachable_time_ms
+             FROM retained
+             CROSS JOIN ledger_meta AS m
+               ON m.peer_fp = ?1 AND m.incarnation = retained.incarnation
+             WHERE m.confirmed_watermark_seq != ?2
                 OR EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
-                           WHERE r.peer_fp = ledger_meta.peer_fp
-                             AND r.incarnation = ledger_meta.incarnation))
-             ORDER BY incarnation ASC",
+                           WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation)
+             ORDER BY m.incarnation ASC",
         ))?;
         let metas = statement
             .query_map(rusqlite::params![peer_fp, NONE_SEQ], |row| {
@@ -2160,6 +2218,165 @@ fn delete_eligible_confirmed_rows(
     Ok(pruned)
 }
 
+/// What one device may hold in the ledger.
+#[derive(Clone, Copy)]
+struct LedgerLimits {
+    rows: u64,
+    bytes: u64,
+}
+
+impl LedgerLimits {
+    /// Why one more change with this reservation doesn't fit, if it doesn't.
+    fn refusal(
+        self,
+        usage: LedgerUsageRow,
+        reservation_bytes: u64,
+    ) -> rusqlite::Result<Option<LedgerAdmitDecision>> {
+        let rows = checked_nonnegative(usage.row_count, "row_count")? as u64;
+        let reserved = checked_nonnegative(usage.reserved_bytes, "reserved_bytes")? as u64;
+        let settled = checked_nonnegative(usage.settled_bytes, "settled_bytes")? as u64;
+        let row_full = u128::from(rows) + 1 > u128::from(self.rows);
+        let settled_and_new = u128::from(settled) + u128::from(reservation_bytes);
+        let byte_full = settled_and_new + u128::from(reserved) > u128::from(self.bytes);
+        Ok(
+            (row_full || byte_full).then_some(LedgerAdmitDecision::LedgerFull {
+                reservation_driven: byte_full,
+                lasting: row_full || settled_and_new > u128::from(self.bytes),
+            }),
+        )
+    }
+}
+
+/// Delete up to [`SERVING_LEDGER_MAKE_ROOM_ROWS`] of the oldest rows that this
+/// device has confirmed, although their time isn't over yet, and return how
+/// many went.
+///
+/// The device has promised never to need the outcome of a confirmed change
+/// again, so the time these rows stay is only a precaution, and a device that
+/// can't change anything any more is worse. A change under way and an outcome
+/// that isn't confirmed always stay. The expired floor and the high-water mark
+/// keep a repeated change from running a second time.
+///
+/// Rows of incarnations that don't count towards the limits stay: deleting them
+/// makes no room.
+fn make_ledger_room(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    usage: LedgerUsageRow,
+) -> rusqlite::Result<u64> {
+    // Numbers come from one counter per device, so the incarnation with the
+    // lowest number is the oldest.
+    let incarnations = conn
+        .prepare_cached(
+            "WITH RECURSIVE retained(incarnation) AS (
+                 SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                 UNION ALL
+                 SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                         WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                 FROM retained WHERE incarnation IS NOT NULL
+             )
+             SELECT incarnation FROM retained WHERE incarnation IS NOT NULL
+             ORDER BY (SELECT MIN(seq) FROM dedup_ledger
+                       WHERE peer_fp = ?1 AND incarnation = retained.incarnation)",
+        )?
+        .query_map([peer_fp], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut deleted = PrunedLedgerRows::default();
+    for incarnation in incarnations {
+        let remaining = SERVING_LEDGER_MAKE_ROOM_ROWS - deleted.row_count;
+        if remaining == 0 {
+            break;
+        }
+        if incarnation_is_quota_exempt(
+            conn,
+            peer_fp,
+            &incarnation,
+            usage.superseded_through_generation,
+        )? {
+            continue;
+        }
+        let Some(mut meta) = query_ledger_meta(conn, peer_fp, &incarnation)? else {
+            continue;
+        };
+        let rows = delete_oldest_confirmed_rows(
+            conn,
+            peer_fp,
+            &incarnation,
+            meta.confirmed_watermark_seq,
+            remaining,
+        )?;
+        if rows.row_count == 0 {
+            continue;
+        }
+        if let Some(high) = rows.high_seq {
+            let floor = meta.expired_floor_seq.map_or(high, |floor| floor.max(high));
+            meta.expired_floor_seq = Some(floor);
+            upsert_ledger_meta(conn, peer_fp, &incarnation, &meta)?;
+            evict_confirmed_ranges(conn, peer_fp, &incarnation, floor)?;
+        }
+        clear_empty_incarnation_clock(conn, peer_fp, &incarnation)?;
+        deleted.merge(rows)?;
+    }
+    release_pruned_usage(conn, peer_fp, Some(usage), &deleted)?;
+    Ok(deleted.row_count)
+}
+
+/// Delete the oldest confirmed rows of one incarnation that counts towards the
+/// limits. `high_seq` of the result is the highest deleted number that the
+/// watermark confirms: a confirmed range doesn't raise the expired floor.
+fn delete_oldest_confirmed_rows(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+    watermark: Option<u64>,
+    batch_rows: u64,
+) -> rusqlite::Result<PrunedLedgerRows> {
+    let mut statement = conn.prepare_cached(
+        "WITH oldest AS MATERIALIZED (
+           SELECT seq FROM dedup_ledger AS d
+            WHERE peer_fp = ?1 AND incarnation = ?2 AND state IN ('recorded', 'not_dispatched')
+              AND (seq <= ?3 OR EXISTS (
+                  SELECT 1 FROM ledger_confirmed_ranges AS r
+                   WHERE r.peer_fp = d.peer_fp AND r.incarnation = d.incarnation
+                     AND d.seq BETWEEN r.from_seq AND r.to_seq))
+            ORDER BY seq LIMIT ?4
+         )
+         DELETE FROM dedup_ledger
+          WHERE peer_fp = ?1 AND incarnation = ?2 AND seq IN (SELECT seq FROM oldest)
+          RETURNING seq, LENGTH(outcome_body)",
+    )?;
+    let deleted = statement.query_map(
+        rusqlite::params![
+            peer_fp,
+            incarnation,
+            encode_seq_option(watermark)?,
+            sql_seq(batch_rows, "serving ledger room batch size")?,
+        ],
+        |row| {
+            Ok((
+                nonnegative_i64(row.get(0)?, "dedup_ledger.seq")?,
+                row.get::<_, Option<i64>>(1)?,
+            ))
+        },
+    )?;
+    let mut rows = PrunedLedgerRows::default();
+    for row in deleted {
+        let (seq, body_len) = row?;
+        let body_len = checked_nonnegative(body_len.unwrap_or(0), "outcome body length")? as u64;
+        rows.row_count += 1;
+        rows.charged_row_count += 1;
+        rows.charged_settled_bytes = checked_u64_add(
+            rows.charged_settled_bytes,
+            body_len,
+            "deleted settled_bytes",
+        )?;
+        if watermark.is_some_and(|watermark| seq <= watermark) {
+            rows.high_seq = Some(rows.high_seq.map_or(seq, |high| high.max(seq)));
+        }
+    }
+    Ok(rows)
+}
+
 fn ledger_has_rows(conn: &rusqlite::Connection, peer_fp: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1)",
@@ -2217,7 +2434,7 @@ pub(super) fn ledger_incarnation_generations(
     Ok(mappings)
 }
 
-fn ledger_usage_for_incarnation(
+pub(super) fn ledger_usage_for_incarnation(
     conn: &rusqlite::Connection,
     peer_fp: &str,
     incarnation: &str,
@@ -2487,6 +2704,24 @@ fn drain_orphan_releases(
             superseded_through_generation: usage.superseded_through_generation,
         },
     )
+}
+
+/// Advance the watermark of an incarnation that has ledger state, and return
+/// that state. A watermark only bounds rows already held, so one that names
+/// another incarnation is ignored; see
+/// [`FedStore::ledger_note_confirmed_watermark`].
+fn note_confirmed_watermark(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    watermark: &EffectRef,
+) -> rusqlite::Result<Option<LedgerMeta>> {
+    let Some(mut meta) = query_ledger_meta(conn, peer_fp, &watermark.incarnation)? else {
+        return Ok(None);
+    };
+    if advance_confirmed_watermark(&mut meta, watermark) {
+        upsert_ledger_meta(conn, peer_fp, &watermark.incarnation, &meta)?;
+    }
+    Ok(Some(meta))
 }
 
 fn advance_confirmed_watermark(meta: &mut LedgerMeta, watermark: &EffectRef) -> bool {

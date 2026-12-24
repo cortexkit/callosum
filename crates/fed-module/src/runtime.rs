@@ -66,11 +66,12 @@ use fed_core::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
         effect_status_result_header, effect_status_running_header, send_bye_bounded,
         send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
-        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionClosed, SessionDriver, SessionEvent, SessionHandle, SessionSendError,
+        CatalogCreditReacquirer, CloseReason, EchoError, HelloParams, NegotiatedSession,
+        OutboundFrame, SessionClosed, SessionDriver, SessionEvent, SessionHandle, SessionSendError,
         FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
         SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
+    time::{LastHeard, SystemSleepClock},
     transport::{respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use futures_util::{future::join_all, StreamExt};
@@ -639,12 +640,18 @@ pub enum CandidatePublicationHealth {
 
 #[derive(Clone, serde::Serialize)]
 pub struct LedgerCapacityHealth {
+    pub quota_rows: u64,
     pub quota_bytes: u64,
     pub reservation_bytes: u64,
     pub capacity_ratio: f64,
     pub guaranteed_concurrent_admissions: u64,
     pub local_execution_target: u64,
     pub reservation_full_observed: bool,
+    /// The peer's last change was refused, and the next ones will be, too: its
+    /// ledger is at one of the two quotas with changes that the peer hasn't
+    /// confirmed, so none can be deleted. Unlike the other fields, this
+    /// degrades health. A new session starts without it.
+    pub refuses_changes: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -694,7 +701,8 @@ pub struct PeerHealthEntry {
     pub poisoned_ledger_epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_refusal_reason: Option<String>,
-    /// Informational reservation capacity; warnings never close the serving gate.
+    /// The peer's ledger quotas. Warnings are informational and never close the
+    /// serving gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_capacity: Option<LedgerCapacityHealth>,
     /// Subscriptions currently open for this peer, across all of its
@@ -1159,6 +1167,7 @@ struct PreparedSession {
 struct ActivePeerSession {
     candidate: SessionCandidate,
     handle: SessionHandle,
+    last_heard: Arc<LastHeard>,
     task: tokio::task::JoinHandle<CloseReason>,
     notices: mpsc::Receiver<SessionNotice>,
     carrier: CarrierKind,
@@ -2516,6 +2525,10 @@ pub(crate) mod tests {
     mod restart_goodbye_tests {
         include!("runtime/restart_goodbye_tests.rs");
     }
+
+    mod older_session_tests {
+        include!("runtime/older_session_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2808,6 +2821,7 @@ source_files!(
         "runtime/catalog_drop_tests.rs",
         "runtime/catalog_restart_tests.rs",
         "runtime/restart_goodbye_tests.rs",
+        "runtime/older_session_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
         "runtime/device_removed_tests.rs",
         "runtime/dial_planning_churn_tests.rs",

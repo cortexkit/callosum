@@ -69,9 +69,9 @@ where
     state.recompute_retry_not_before();
     Ok(())
 }
-/// The rendezvous refuses a candidate_update only with `bad_request`, which a
-/// resend cannot fix. `rate_limited` and `internal` would pass with time, so
-/// they keep the session and resend instead of reconnecting.
+/// A resend cannot fix a candidate_update that was refused with `bad_request`.
+/// `rate_limited` and `internal` pass with time, so they keep the session and
+/// resend instead of reconnecting (rdv-wire.md section 8.1).
 pub fn candidate_update_refusal_is_transient(code: &str) -> bool {
     matches!(code, "rate_limited" | "internal")
 }

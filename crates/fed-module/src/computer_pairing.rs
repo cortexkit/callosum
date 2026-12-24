@@ -6,6 +6,7 @@
 //! names them.
 
 use crate::{
+    account_online::Report,
     cli::unpair::{unpair, UnpairError},
     cpair_runtime::{
         presence_unavailable_is_platform_absence, AnswerSlotError, CpairHub, CpairOpenError,
@@ -19,10 +20,11 @@ use crate::{
     PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
     PAIRING_COMPUTER_WATCH_OPERATION, UNPAIR_OPERATION,
 };
+use cortexkit_store::StoreError;
 use fed_core::{identity::PublicKey, pairing::display_safe};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
 use tokio::sync::Mutex;
@@ -147,18 +149,27 @@ pub(crate) async fn candidates(
     };
     let path = pairing.store.clone();
     let own = pairing.own;
+    let managed_store = pairing.managed_store.clone();
     match crate::blocking::run_blocking("pairing candidates", move || {
-        rdv_cli_pairing_candidates(&path, own)
+        let candidates = rdv_cli_pairing_candidates(&path, own)?;
+        let online = match managed_store {
+            Some(store) => store
+                .management_signals
+                .account_online
+                .of_account(store.qr_account_binding()?.as_deref()),
+            None => HashMap::new(),
+        };
+        Ok::<_, StoreError>((candidates, online))
     })
     .await
     {
-        Ok(Ok(candidates)) => {
+        Ok(Ok((candidates, online))) => {
             let automatic_shares = pairing
                 .managed_store
                 .as_ref()
                 .map(|store| store.management_signals.automatic_shares())
                 .unwrap_or_default();
-            response(candidates_reply(&candidates, &automatic_shares))
+            response(candidates_reply(&candidates, &online, &automatic_shares))
         }
         Ok(Err(failure)) => {
             tracing::warn!(target: "callosum", error = %failure,
@@ -181,16 +192,26 @@ pub(crate) async fn candidates(
 
 fn candidates_reply(
     candidates: &PairingCandidates,
+    online: &HashMap<PublicKey, Report>,
     automatic_shares: &[crate::sharing::AutomaticShareDisplay],
 ) -> Value {
     json!({
         "registry": if candidates.registry_synced { "synced" } else { "waiting" },
-        "devices": candidates.devices.iter().map(|device| json!({
-            "fingerprint": device.public_key.fingerprint(),
-            "name": display_safe(&device.name),
-            "platform": device.platform,
-            "state": device.state.as_str(),
-        })).collect::<Vec<_>>(),
+        "devices": candidates.devices.iter().map(|device| {
+            let mut row = json!({
+                "fingerprint": device.public_key.fingerprint(),
+                "name": display_safe(&device.name),
+                "platform": device.platform,
+                "state": device.state.as_str(),
+            });
+            if let Some(report) = online.get(&device.public_key) {
+                row["online"] = json!(report.online);
+                if let Some(last_seen_ms) = report.last_seen_ms.filter(|_| !report.online) {
+                    row["last_seen_ms"] = json!(last_seen_ms);
+                }
+            }
+            row
+        }).collect::<Vec<_>>(),
         "automatic_shares": automatic_shares,
     })
 }
