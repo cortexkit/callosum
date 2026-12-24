@@ -74,7 +74,7 @@ fn transient_sign_code(code: &str) -> bool {
 /// Codes that no later try can change, because they are about the deny itself.
 /// Every other refusal can go away. A vault that doesn't know denies yet calls
 /// each of them `record_invalid`, for example, and signs them after its update.
-fn ends_deny(code: &str) -> bool {
+pub(super) fn ends_deny(code: &str) -> bool {
     matches!(code, "deny_not_requested" | "deny_not_addressed")
 }
 

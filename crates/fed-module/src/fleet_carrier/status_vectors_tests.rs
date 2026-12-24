@@ -1161,33 +1161,39 @@ async fn fleet_revoke_sign_vectors_match_production() {
 }
 
 #[derive(serde::Deserialize)]
-struct ClaustrumRevokeCase {
+struct ClaustrumCase {
     request: Value,
     reply_frame: Option<String>,
     reply: Option<Box<RawValue>>,
 }
 
-fn claustrum_revoke_cases() -> BTreeMap<String, ClaustrumRevokeCase> {
-    const MANIFEST: &str =
-        include_str!("../../tests/fixtures/claustrum-fleet-revoke-v1/SHA256SUMS");
-    const CASES: &[u8] =
-        include_bytes!("../../tests/fixtures/claustrum-fleet-revoke-v1/cases.json");
+type ClaustrumCases = BTreeMap<String, ClaustrumCase>;
+
+/// Read a sample set of the vault, whose published checksum file has `digest`.
+fn claustrum_cases(manifest: &str, cases: &[u8], digest: &str) -> ClaustrumCases {
     assert_eq!(
-        fingerprint(MANIFEST.as_bytes()),
-        "5e04cd962de7381f99fd6ca534a1d4b7cade5ebeb0a12db7d9ac743c55cd50be",
+        fingerprint(manifest.as_bytes()),
+        digest,
         "Credential Vault fixture manifest differs from the published SHA256SUMS"
     );
-    assert_eq!(
-        format!("{}  cases.json\n", fingerprint(CASES)),
-        MANIFEST,
+    assert!(
+        manifest.contains(&format!("{}  cases.json\n", fingerprint(cases))),
         "cases.json differs from the published checksum"
     );
-    // Permission listing, revoke intents, signing refusals, and rejection of
-    // malformed caught-up notices are tested by the vault, which owns them.
-    serde_json::from_slice(CASES).unwrap()
+    serde_json::from_slice(cases).unwrap()
 }
 
-struct ReplayVault<'a>(&'a ClaustrumRevokeCase);
+/// Permission listing, revoke intents, signing refusals, and rejection of
+/// malformed caught-up notices are tested by the vault, which owns them.
+fn claustrum_revoke_cases() -> ClaustrumCases {
+    claustrum_cases(
+        include_str!("../../tests/fixtures/claustrum-fleet-revoke-v1/SHA256SUMS"),
+        include_bytes!("../../tests/fixtures/claustrum-fleet-revoke-v1/cases.json"),
+        "5e04cd962de7381f99fd6ca534a1d4b7cade5ebeb0a12db7d9ac743c55cd50be",
+    )
+}
+
+struct ReplayVault<'a>(&'a ClaustrumCase);
 
 #[async_trait::async_trait]
 impl LocalManagementCall for ReplayVault<'_> {
@@ -1199,7 +1205,7 @@ impl LocalManagementCall for ReplayVault<'_> {
     ) -> Result<Vec<u8>, String> {
         assert_eq!(module, VAULT_MODULE_ID);
         let actual: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(actual, self.0.request, "sign_revoke request");
+        assert_eq!(actual, self.0.request, "signing request");
         assert_eq!(self.0.reply_frame.as_deref(), Some("response"));
         Ok(self.0.reply.as_ref().unwrap().get().as_bytes().to_vec())
     }
@@ -1268,6 +1274,69 @@ async fn fleet_carrier_claustrum_fleet_revoke_v1_signing() {
     assert_eq!(
         container["signer"],
         json!({"key":"computer","box_id":machine})
+    );
+}
+
+/// The vault's signatures of a deny fit what the library signs, and only the two
+/// refusals that are about the deny itself end it.
+#[tokio::test]
+async fn fleet_carrier_claustrum_fleet_deny_sign_v1() {
+    let cases = claustrum_cases(
+        include_str!("../../tests/fixtures/claustrum-fleet-deny-sign-v1/SHA256SUMS"),
+        include_bytes!("../../tests/fixtures/claustrum-fleet-deny-sign-v1/cases.json"),
+        "57adebfc2aeae75fc5e3b2cdd237185aa98144ee1ebce01b5862e0938de31e56",
+    );
+    let vault_key = SigningKey::from_bytes(&[7; 32]).verifying_key();
+    let mut outcomes = BTreeMap::<_, Vec<_>>::new();
+    for (name, case) in &cases {
+        let record = case.request["params"]["record_b64url"].as_str().unwrap();
+        let record = URL_SAFE_NO_PAD.decode(record).unwrap();
+        let outcome = match publish::sign_via_vault(&ReplayVault(case), &record).await {
+            Ok(signed) => {
+                let deny = Record::decode(&record).unwrap();
+                let input = records::signing_input(&deny, &signed.signer);
+                let signature = ed25519_dalek::Signature::from_slice(&signed.signature).unwrap();
+                vault_key.verify_strict(&input, &signature).expect(name);
+                "signed"
+            }
+            Err(SignError::Transient(_)) => "again soon",
+            Err(SignError::Refused(code)) if publish::ends_deny(&code) => "never",
+            Err(SignError::Refused(_)) => "again later",
+        };
+        outcomes.entry(outcome).or_default().push(name.as_str());
+    }
+    assert_eq!(
+        outcomes,
+        BTreeMap::from([
+            (
+                "signed",
+                vec![
+                    "sign_deny_fleet",
+                    "sign_deny_fleet_repeated",
+                    "sign_deny_this_computer"
+                ]
+            ),
+            ("again soon", vec!["machine_id_unavailable"]),
+            (
+                "again later",
+                vec![
+                    "deny_with_an_end",
+                    "fleet_mismatch",
+                    "issued_in_future",
+                    "lift",
+                    "no_current_fleet",
+                    "other_caller"
+                ]
+            ),
+            (
+                "never",
+                vec![
+                    "issuer_claustrum",
+                    "other_computer",
+                    "this_and_another_computer"
+                ]
+            ),
+        ])
     );
 }
 

@@ -2068,6 +2068,18 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "cases.json": "8bd1160a0768ccfce20b7f90f11a1d198fa1bf5e91def066c02ab230591a5658",
         }.items()
     },
+    **{
+        f"crates/fed-module/tests/fixtures/claustrum-fleet-deny-sign-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "claustrum (fleet-deny-sign-v1, before its tag)",
+            "source_path": f"crates/credentials-module/tests/fixtures/fleet-deny-sign-v1/{name}",
+        }
+        for name, digest in {
+            "README.md": "6f674515e688f4b5c33adafa851c9015801c6979ce0d9fd7c354c5bc89b71cdc",
+            "SHA256SUMS": "57adebfc2aeae75fc5e3b2cdd237185aa98144ee1ebce01b5862e0938de31e56",
+            "cases.json": "2ec32d53bc49a821cfa156dee359510a0d63220692ca53ad49887736804c07a5",
+        }.items()
+    },
     "test-vectors/fed-pairing-v1/README.md": {
         "sha256": "7ddef7289b1940c7929b3c1b6b5c3490a4399a048374502e50ebcbdd53820726",
         "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",
