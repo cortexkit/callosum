@@ -185,15 +185,6 @@ fn active_view(effective: Value) -> ConfigView {
 #[tokio::test]
 async fn refused_first_settings_delivery_keeps_startup_health_only() {
     let root = tests::temp_dir("settings-refusal");
-    let profile = root.join("fed-profile.json");
-    let key = root.join("device.key");
-    let originals = [
-        (&profile, b"{\"device_key_path\":\"device.key\"}".as_slice()),
-        (&key, b"legacy private key".as_slice()),
-    ];
-    for (path, body) in originals {
-        std::fs::write(path, body).unwrap();
-    }
     let (handler, settings) = settings_handler(root.join("callosum.jsonc"));
     handler.state.health.set_identity_unavailable();
     handler
@@ -223,16 +214,13 @@ async fn refused_first_settings_delivery_keeps_startup_health_only() {
     );
     drop(connected);
     assert_eq!(startup.await.unwrap(), Err(ConnectionEnd::Closed));
-    for (path, body) in originals {
-        assert_eq!(std::fs::read(path).unwrap(), body);
-    }
     assert!(!settings.user_file.exists());
     assert!(handler.state.store.lock().unwrap().is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
-async fn gated_first_delivery_boots_defaults_and_relays_both_health_notices() {
+async fn gated_first_delivery_boots_defaults_and_says_so_in_health() {
     let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
     handler
         .on_config_state(ConfigState::ConfigGated {
@@ -250,38 +238,22 @@ async fn gated_first_delivery_boots_defaults_and_relays_both_health_notices() {
         fed_module::settings::Settings::default()
     );
 
-    let values = json!({"network":{"listen_address":"0.0.0.0:7841"}});
-    handler
-        .state
-        .imported_settings
-        .set(format!(
-            "{}{values}",
-            fed_module::profile_import::IMPORT_SUMMARY_PREFIX
-        ))
-        .unwrap();
     let report = checked_health(&handler).await;
     assert_eq!(report.status, HealthStatus::Degraded);
-    assert_eq!(report.summary.as_deref(), Some("Using default settings until your settings are approved; Set in Settings: listen address 0.0.0.0:7841"));
+    assert_eq!(
+        report.summary.as_deref(),
+        Some("Using default settings until your settings are approved")
+    );
     let metrics = report.metrics.unwrap();
     assert_eq!(metrics["settings_first_delivery"], "gated");
-    assert_eq!(metrics["imported_settings"], values);
 }
 
 #[tokio::test]
-async fn later_refusal_keeps_the_view_and_relays_oversized_import_details() {
+async fn later_refusal_keeps_the_view_and_shortens_an_oversized_message() {
     let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
     let view = active_view(json!({"network":{"router_port_mapping":false}}));
     handler.config_apply(view.clone()).await.unwrap();
     handler.on_config_state(ConfigState::Active(view)).await;
-    let values = json!({"network":{"listen_address":"[::1]:7841"}, "cloud":{"service_url":format!("wss://{}/v1/ws", "host".repeat(100))}});
-    handler
-        .state
-        .imported_settings
-        .set(format!(
-            "{}{values}",
-            fed_module::profile_import::IMPORT_SUMMARY_PREFIX
-        ))
-        .unwrap();
     let message = format!("bad [value\n{{}} `operator`\u{2028} {}", "é".repeat(200));
     handler
         .on_config_error(ConfigError::Refused(subc_protocol::ErrorBody::new(
@@ -305,10 +277,9 @@ async fn later_refusal_keeps_the_view_and_relays_oversized_import_details() {
         ),
         "{summary}"
     );
-    assert!(summary.contains("2 settings from the old configuration need setting; see Connected Devices health details"), "{summary}");
+    assert!(summary.ends_with('…'), "{summary}");
     let metrics = report.metrics.unwrap();
     assert_eq!(metrics["settings_error"]["message"], message);
-    assert_eq!(metrics["imported_settings"], values);
 }
 
 #[tokio::test]
@@ -379,10 +350,9 @@ fn identity_vault_bootstrap_follows_registration_and_precedes_runtime() {
     let registered = body.find("serve_with_handle(").unwrap();
     let settings = body.find(".ready_at_start(").unwrap();
     let store = body.find("open_boot_store_off_worker(").unwrap();
-    let legacy = body.find("LegacyProfile::load(").unwrap();
     let consumer = body.find("ConsumerDispatchShared::connect(").unwrap();
     let identity = body.find("secret_source::wait_for_identity(").unwrap();
     let runtime = body.find("Arc::new(Shared {").unwrap();
-    assert!(registered < settings && settings < store && store < legacy);
-    assert!(legacy < consumer && consumer < identity && identity < runtime);
+    assert!(registered < settings && settings < store && store < consumer);
+    assert!(consumer < identity && identity < runtime);
 }

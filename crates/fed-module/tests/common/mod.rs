@@ -928,7 +928,7 @@ pub(crate) fn stub_event_count(path: &Path, kind: &str) -> usize {
         .count()
 }
 
-/// Generate an owner-only legacy import fixture and return its public identity.
+/// Write an owner-only key file for a rig fixture and return its public identity.
 pub(crate) fn fed_init(key_path: &Path) -> (String, String) {
     let identity = fed_core::identity::DeviceKeypair::generate().unwrap();
     identity.save(key_path).unwrap();

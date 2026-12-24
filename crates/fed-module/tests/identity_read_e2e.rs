@@ -52,11 +52,8 @@ async fn wait_for_module(stream: &mut tokio::net::TcpStream, module_id: &str) {
 
 struct IdentityRig {
     daemon: DaemonRig,
-    key_path: PathBuf,
-    legacy_profile: PathBuf,
     keys_dir: PathBuf,
-    /// The rig key's public halves, read before callosum starts: callosum
-    /// imports the key file into the vault and deletes it on first start.
+    /// The public halves of the key that the rig puts in the vault.
     x25519_hex: String,
     ed25519_hex: String,
     fingerprint: String,
@@ -82,15 +79,7 @@ async fn start_identity_rig() -> IdentityRig {
         .cloud_signing_public_hex()
         .expect("rig key must have an Ed25519 signing public key");
     let fingerprint = keypair.public().fingerprint();
-    let profile_path = keys_dir.join("fed-profile.json");
-    std::fs::write(
-        &profile_path,
-        serde_json::to_vec_pretty(&rig_profile(
-            json!({ "device_key_path": key_path, "listen_addr": "127.0.0.1:0" }),
-        ))
-        .unwrap(),
-    )
-    .unwrap();
+    let fixture = rig_profile(json!({ "device_key_path": key_path, "listen_addr": "127.0.0.1:0" }));
 
     let daemon = start_daemon_with_config_store(
         &subc_core,
@@ -101,7 +90,7 @@ async fn start_identity_rig() -> IdentityRig {
             "modules": {
                 "callosum": {
                     "program": fed_module,
-                    "env": { "FED_PROFILE": profile_path },
+                    "test_fixture": fixture,
                     "reserved": true,
                     "reserved_prefixes": ["fed:"]
                 }
@@ -113,8 +102,6 @@ async fn start_identity_rig() -> IdentityRig {
 
     IdentityRig {
         daemon,
-        key_path,
-        legacy_profile: profile_path,
         keys_dir,
         x25519_hex,
         ed25519_hex,
@@ -230,19 +217,6 @@ async fn identity_read_returns_producer_real_vector() {
         fingerprint, rig.fingerprint,
         "fingerprint_hex must equal the rig device public-key fingerprint"
     );
-    assert!(
-        !rig.key_path.exists(),
-        "callosum must delete the legacy key file once the vault holds the identity"
-    );
-    assert!(
-        !rig.legacy_profile.exists(),
-        "import removes the old profile name"
-    );
-    assert!(rig
-        .daemon
-        .rig
-        .join("data/cortexkit/callosum/fed-profile.imported.json")
-        .is_file());
     let settings = rig.daemon.rig.join("config/cortexkit/callosum.jsonc");
     let settings: Value = serde_json::from_slice(&std::fs::read(settings).unwrap()).unwrap();
     assert_eq!(settings["network"]["listen_address"], "127.0.0.1:0");
@@ -280,7 +254,11 @@ async fn identity_read_returns_producer_real_vector() {
         .unwrap()
         .parse()
         .unwrap();
-    assert_eq!(bound.ip(), configured.ip(), "bind to the imported address");
+    assert_eq!(
+        bound.ip(),
+        configured.ip(),
+        "bind to the configured address"
+    );
     assert_ne!(bound.port(), 0, "port zero requests an OS-assigned port");
     let health = control_rpc(
         &mut catalog_consumer,

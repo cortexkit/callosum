@@ -130,27 +130,14 @@ impl Harness {
             root,
         }
     }
-    fn identity_file(&self) -> DeviceKeypair {
+    fn stored_identity(&self) -> DeviceKeypair {
         let key = DeviceKeypair::generate().unwrap();
-        key.save(&self.key).unwrap();
+        self.vault
+            .insert(IDENTITY, key.secret_bytes().unwrap().to_vec(), true);
         key
     }
     fn start(&self) -> Result<SecretSource, StartupError> {
-        SecretSource::load_vault(
-            &self.key,
-            Some(&self.token),
-            self.store.clone(),
-            self.vault.clone(),
-        )
-    }
-    fn secret_file(&self, path: &Path, bytes: &[u8]) {
-        let mut file = fed_core::atomic_file::AtomicFile::new(
-            path,
-            fed_core::atomic_file::FileMode::OwnerOnly,
-        )
-        .unwrap();
-        file.write_all(bytes).unwrap();
-        file.publish(false).unwrap();
+        SecretSource::load_vault(self.store.clone(), self.vault.clone())
     }
 }
 impl Drop for Harness {
@@ -160,10 +147,9 @@ impl Drop for Harness {
 }
 
 #[test]
-fn vault_only_start_loads_and_updates_a_bound_token_without_a_legacy_path() {
+fn vault_start_loads_and_updates_a_bound_token() {
     let h = Harness::new();
-    let boot =
-        || SecretSource::load_vault(&h.key, None, Arc::clone(&h.store), h.vault.clone()).unwrap();
+    let boot = || h.start().unwrap();
     let source = boot();
     let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
     let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("account", [7; 32]).pin();
@@ -174,19 +160,17 @@ fn vault_only_start_loads_and_updates_a_bound_token_without_a_legacy_path() {
         token
     );
     assert_eq!(source.credential_path(), None);
-    assert!(!h.token.exists());
 }
 
-/// A computer set up after the vault move has no token file path. Its
-/// enrollment journal must still work, or every join and enroll on it fails
-/// before staging a key, and a journal left by a crash stops the next start.
+/// A vault-backed source has no token file path. Its enrollment journal must
+/// still work, or every join and enroll fails before staging a key, and a
+/// journal left by a crash stops the next start.
 #[test]
-fn vault_only_start_keeps_the_enrollment_journal_without_a_legacy_path() {
+fn vault_start_keeps_the_enrollment_journal_without_a_token_path() {
     use cortexkit_fed_client::enrollment::EnrollmentStore;
 
     let h = Harness::new();
-    let boot =
-        || SecretSource::load_vault(&h.key, None, Arc::clone(&h.store), h.vault.clone()).unwrap();
+    let boot = || h.start().unwrap();
     let source = boot();
     assert_eq!(source.credential_path(), None);
     assert_eq!(source.read_transition().unwrap(), None);
@@ -222,7 +206,7 @@ fn a_saved_request_that_cannot_be_read_does_not_stop_the_start() {
     use cortexkit_fed_client::enrollment::EnrollmentStore;
 
     let h = Harness::new();
-    let boot = || SecretSource::load_vault(&h.key, None, Arc::clone(&h.store), h.vault.clone());
+    let boot = || h.start();
     boot().unwrap().write_pending(br#"{"format":2}"#).unwrap();
     let source = boot().unwrap();
     let request = source.boot_request().unwrap();
@@ -242,7 +226,6 @@ async fn boot_health_reuses_the_successful_pending_read() {
     let health = Arc::new(crate::runtime::HealthState::default());
     let source = wait_for_identity(
         h.key.clone(),
-        Some(h.token.clone()),
         h.store.clone(),
         h.vault.clone(),
         health.clone(),
@@ -326,7 +309,6 @@ async fn boot_replays_active_enrollment_and_clears_the_wait_before_serving() {
     };
     let source = wait_for_identity(
         h.key.clone(),
-        Some(h.token.clone()),
         h.store.clone(),
         h.vault.clone(),
         Arc::new(crate::runtime::HealthState::default()),
@@ -477,97 +459,28 @@ fn lost_pending_put_reply_does_not_adopt_a_competing_write() {
 }
 
 #[test]
-fn vault_import_absent_puts_compares_then_deletes_and_restart_is_idempotent() {
+fn vault_first_start_crash_after_put_keeps_the_created_identity() {
     let h = Harness::new();
-    let key = h.identity_file();
-    files::write_token_file(&h.token, "first-token").unwrap();
-    let writer_lock = h.root.join("token.json.lock");
-    fs::write(&writer_lock, b"").unwrap();
-    let source = h.start().unwrap();
-    assert_eq!(source.keypair().public(), key.public());
-    assert_eq!(source.token().unwrap(), "first-token");
-    assert!(!h.key.exists());
-    assert!(!h.token.exists());
-    assert!(
-        !writer_lock.exists(),
-        "the file backend's writer lock goes with the imported token"
-    );
-    assert_eq!(
-        h.vault.get(IDENTITY).unwrap().bytes,
-        key.secret_bytes().unwrap().as_slice()
-    );
-    assert!(h.vault.get(IDENTITY).unwrap().protected);
-    assert_eq!(
-        h.vault.state.lock().unwrap().puts,
-        vec![
-            (IDENTITY.into(), None, true),
-            (DEVICE_TOKEN.into(), None, false)
-        ]
-    );
-    fs::write(&writer_lock, b"").unwrap();
-    let restarted = h.start().unwrap();
-    assert_eq!(restarted.token().unwrap(), "first-token");
-    assert!(
-        !writer_lock.exists(),
-        "a lock left by an earlier import goes on the next start"
-    );
-    assert_eq!(h.vault.state.lock().unwrap().puts.len(), 2);
-}
-#[test]
-fn vault_import_present_equal_removes_files_without_put() {
-    let h = Harness::new();
-    let key = h.identity_file();
-    h.vault
-        .insert(IDENTITY, key.secret_bytes().unwrap().to_vec(), true);
-    files::write_token_file(&h.token, "equal-token").unwrap();
-    h.vault.insert(DEVICE_TOKEN, b"equal-token".to_vec(), false);
-    h.start().unwrap();
-    assert!(!h.key.exists());
-    assert!(!h.token.exists());
-    assert!(h.vault.state.lock().unwrap().puts.is_empty());
-}
-#[test]
-fn vault_import_different_identity_refuses_and_keeps_every_copy() {
-    let h = Harness::new();
-    h.identity_file();
-    let before = fs::read(&h.key).unwrap();
-    let other = DeviceKeypair::generate().unwrap();
-    h.vault
-        .insert(IDENTITY, other.secret_bytes().unwrap().to_vec(), true);
-    assert!(matches!(h.start(), Err(StartupError::Invalid(_))));
-    assert_eq!(fs::read(&h.key).unwrap(), before);
-    assert!(h.vault.state.lock().unwrap().puts.is_empty());
-}
-#[test]
-fn vault_import_crash_after_put_keeps_file_and_restart_compares() {
-    let h = Harness::new();
-    let key = h.identity_file();
-    let before = fs::read(&h.key).unwrap();
     h.vault.state.lock().unwrap().crash_after_put = true;
     assert!(matches!(h.start(), Err(StartupError::Unavailable)));
-    assert_eq!(fs::read(&h.key).unwrap(), before);
-    assert_eq!(
-        h.vault.get(IDENTITY).unwrap().bytes,
-        key.secret_bytes().unwrap().as_slice()
-    );
-    assert_eq!(h.start().unwrap().keypair().public(), key.public());
-    assert!(!h.key.exists());
+    assert_eq!(h.store.recorded_public_identity().unwrap(), None);
+    let created = h.vault.get(IDENTITY).unwrap().bytes;
+    let source = h.start().unwrap();
+    assert_eq!(source.keypair().secret_bytes().unwrap().as_slice(), created);
     assert_eq!(h.vault.state.lock().unwrap().puts.len(), 1);
 }
 #[test]
-fn vault_import_lost_put_reply_reads_before_retry_and_does_not_duplicate_put() {
+fn vault_first_start_lost_put_reply_reads_before_retry_and_does_not_duplicate_put() {
     let h = Harness::new();
-    h.identity_file();
     h.vault.state.lock().unwrap().lost_put_reply = true;
     h.start().unwrap();
-    assert!(!h.key.exists());
     assert_eq!(h.vault.state.lock().unwrap().puts.len(), 1);
 }
 #[test]
 fn vault_token_renewal_uses_version_and_conflict_never_overwrites_winner() {
     let h = Harness::new();
-    h.identity_file();
-    files::write_token_file(&h.token, "old").unwrap();
+    h.stored_identity();
+    h.vault.insert(DEVICE_TOKEN, b"old".to_vec(), false);
     let source = h.start().unwrap();
     assert!(source.renew_token("old", "new".into()).unwrap());
     assert_eq!(h.vault.get(DEVICE_TOKEN).unwrap().bytes, b"new");
@@ -581,16 +494,15 @@ fn vault_token_renewal_uses_version_and_conflict_never_overwrites_winner() {
     assert_eq!(h.vault.get(DEVICE_TOKEN).unwrap().bytes, b"other-writer");
     let state = h.vault.state.lock().unwrap();
     assert_eq!(state.puts.last().unwrap().1, Some(2));
-    assert!(!h.token.exists());
 }
 
 #[test]
-fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repairs() {
+fn sign_in_pin_write_failure_refuses_the_new_bearer_and_login_repairs() {
     use fed_core::rdv::AccountSigningKeyPair;
 
-    for (initial_vault, reopen_vault) in [(true, true), (false, false), (false, true)] {
+    for use_vault in [true, false] {
         let h = Harness::new();
-        let key = Arc::new(h.identity_file());
+        let key = Arc::new(h.stored_identity());
         let token = |expiry| crate::rdv_renew::tests::token(&key, expiry);
         let old = token(1_900_000_000_000);
         let new = token(2_000_000_000_000);
@@ -603,8 +515,12 @@ fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repair
                 ("account_id", json!(enrollment_account(&old).unwrap())),
             ])
             .unwrap();
-        files::write_token_file(&h.token, &old).unwrap();
-        let start = |use_vault| {
+        if use_vault {
+            h.vault.insert(DEVICE_TOKEN, old.as_bytes().to_vec(), false);
+        } else {
+            files::write_token_file(&h.token, &old).unwrap();
+        }
+        let start = || {
             if use_vault {
                 h.start().unwrap()
             } else {
@@ -613,7 +529,7 @@ fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repair
                 source
             }
         };
-        let source = start(initial_vault);
+        let source = start();
         assert_eq!(
             source.authentication_credential().unwrap().device_token,
             old
@@ -630,11 +546,11 @@ fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repair
             .is_err());
         drop(source);
 
-        let restarted = start(reopen_vault);
+        let restarted = start();
         assert_eq!(
             restarted.authentication_credential().err().as_deref(),
             Some(CREDENTIAL_BINDING_ERROR),
-            "a new bearer must not be served under the old SQLite pin (vault before={initial_vault}, vault after={reopen_vault})",
+            "a new bearer must not be served under the old SQLite pin (vault={use_vault})",
         );
         assert_eq!(
             restarted.token().err().as_deref(),
@@ -644,7 +560,7 @@ fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repair
             h.store.enrollment_field("account_signing_key").unwrap(),
             Some(json!(old_pin))
         );
-        let raw = if reopen_vault {
+        let raw = if use_vault {
             h.vault.get(DEVICE_TOKEN).unwrap().bytes
         } else {
             fs::read(&h.token).unwrap()
@@ -658,7 +574,7 @@ fn sign_in_pin_write_failure_refuses_interrupted_legacy_upgrade_and_login_repair
         restarted
             .publish_sign_in(new.clone(), new_pin.clone())
             .unwrap();
-        let credential = start(reopen_vault).authentication_credential().unwrap();
+        let credential = start().authentication_credential().unwrap();
         assert_eq!(credential.device_token, new);
         assert_eq!(credential.account_signing_key, new_pin);
     }
@@ -671,7 +587,6 @@ fn vault_fresh_install_generates_one_protected_identity_without_any_file() {
     assert_eq!(first.keypair().public(), second.keypair().public());
     assert!(first.keypair().has_cloud_signing_key());
     assert!(h.vault.get(IDENTITY).unwrap().protected);
-    assert!(!h.key.exists());
     assert_eq!(h.vault.state.lock().unwrap().puts.len(), 1);
 }
 #[test]
@@ -684,31 +599,23 @@ fn vault_recorded_identity_missing_refuses_instead_of_minting() {
     let Err(StartupError::Invalid(message)) = h.start() else {
         panic!("must refuse missing recorded identity");
     };
-    assert!(message.contains("identity is missing"));
+    assert!(
+        message.contains("identity is missing from the vault"),
+        "{message}"
+    );
+    assert!(
+        message.contains("restore the Credential Vault"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("file"),
+        "no file can bring the identity back: {message}"
+    );
     assert!(h.vault.state.lock().unwrap().puts.is_empty());
     assert_eq!(
         h.store.recorded_public_identity().unwrap(),
         Some(old.public().to_hex())
     );
-}
-#[test]
-fn vault_legacy_identity_companion_survives_crash_without_changing_x25519() {
-    let h = Harness::new();
-    let key = h.identity_file();
-    let mut document: Value = serde_json::from_slice(&fs::read(&h.key).unwrap()).unwrap();
-    document
-        .as_object_mut()
-        .unwrap()
-        .remove("ed25519_private_hex");
-    h.secret_file(&h.key, &serde_json::to_vec(&document).unwrap());
-    h.vault.state.lock().unwrap().crash_after_put = true;
-    assert!(h.start().is_err());
-    let stored = h.vault.get(IDENTITY).unwrap().bytes;
-    let source = h.start().unwrap();
-    assert_eq!(source.keypair().public(), key.public());
-    assert_eq!(source.keypair().secret_bytes().unwrap().as_slice(), stored);
-    assert!(source.keypair().has_cloud_signing_key());
-    assert!(!h.key.exists());
 }
 #[test]
 fn vault_attestation_list_failure_never_creates_identity() {
@@ -721,12 +628,11 @@ fn vault_attestation_list_failure_never_creates_identity() {
 #[tokio::test]
 async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
     let h = Harness::new();
-    h.identity_file();
+    h.stored_identity();
     h.vault.unavailable.store(true, Ordering::SeqCst);
     let health = Arc::new(crate::runtime::HealthState::default());
     let task = tokio::spawn(wait_for_identity(
         h.key.clone(),
-        Some(h.token.clone()),
         h.store.clone(),
         h.vault.clone(),
         health.clone(),
@@ -734,7 +640,6 @@ async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
     assert!(!task.is_finished());
     assert_eq!(health.snapshot()["identity_error"], "identity_unavailable");
-    assert!(h.key.exists());
     assert!(h.vault.state.lock().unwrap().puts.is_empty());
     h.vault.unavailable.store(false, Ordering::SeqCst);
     let source = tokio::time::timeout(std::time::Duration::from_secs(30), task)
@@ -744,24 +649,14 @@ async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
         .unwrap();
     assert!(source.keypair().has_cloud_signing_key());
     assert!(health.snapshot()["identity_error"].is_null());
-    let rendered = health.snapshot().to_string();
-    assert!(!rendered.contains(h.key.to_str().unwrap()));
 }
 #[tokio::test]
-async fn vault_old_unknown_method_preserves_all_files_and_reports_upgrade() {
+async fn vault_old_unknown_method_creates_nothing_and_reports_upgrade() {
     let h = Harness::new();
-    h.identity_file();
-    files::write_token_file(&h.token, "legacy-token").unwrap();
-    let before_key = fs::read(&h.key).unwrap();
-    let before_token = fs::read(&h.token).unwrap();
-    let profile = h.root.join("fed-profile.json");
-    let before_profile = serde_json::json!({"device_key_path": h.key,"peers":[]}).to_string();
-    fs::write(&profile, &before_profile).unwrap();
     h.vault.old.store(true, Ordering::SeqCst);
     let health = Arc::new(crate::runtime::HealthState::default());
     let start = tokio::spawn(wait_for_identity(
         h.key.clone(),
-        Some(h.token.clone()),
         h.store.clone(),
         h.vault.clone(),
         health.clone(),
@@ -775,7 +670,7 @@ async fn vault_old_unknown_method_preserves_all_files_and_reports_upgrade() {
     .expect("old vault did not report upgrade status");
     assert!(
         !start.is_finished(),
-        "the serving runtime must never receive a file-backed identity"
+        "the serving runtime must not start without an identity from the vault"
     );
     let (status, summary, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Failing);
@@ -783,10 +678,6 @@ async fn vault_old_unknown_method_preserves_all_files_and_reports_upgrade() {
         summary.as_deref(),
         Some("Update the Credential Vault: Connected Devices needs a newer version to start")
     );
-    assert_eq!(fs::read(&h.key).unwrap(), before_key);
-    assert_eq!(fs::read(&h.token).unwrap(), before_token);
-    assert_eq!(fs::read_to_string(&profile).unwrap(), before_profile);
-    assert!(!h.root.join("fed-profile.imported.json").exists());
     assert_eq!(h.store.device_configuration_revision().unwrap(), 0);
     assert_eq!(
         health.snapshot()["identity_error"],
@@ -797,36 +688,26 @@ async fn vault_old_unknown_method_preserves_all_files_and_reports_upgrade() {
     assert!(matches!(start.await, Err(error) if error.is_cancelled()));
 }
 #[test]
-fn vault_journals_and_push_keys_import_and_use_versioned_updates_and_deletes() {
+fn vault_journals_and_push_keys_use_versioned_updates_and_deletes() {
     let h = Harness::new();
-    h.identity_file();
     let key = fed_core::identity::PushSealKeypair::generate();
-    let staged = h
-        .key
-        .with_extension(format!("push-seal.{}.key", key.public().to_hex()));
-    key.save(&staged).unwrap();
-    key.save(&h.key.with_extension("push-seal.key")).unwrap();
-    let pending = h.token.with_extension("pending-enrollment.json");
-    let transition = h.token.with_extension("enroll-transition.json");
-    h.secret_file(&pending, b"pending journal bytes");
-    h.secret_file(&transition, b"transition journal bytes");
     let source = h.start().unwrap();
-    assert!(!pending.exists());
-    assert!(!transition.exists());
-    assert!(!staged.exists());
-    assert_eq!(
-        source
-            .push_key(&h.key, Some(&key.public().to_hex()))
-            .unwrap()
-            .unwrap()
-            .public(),
-        key.public()
-    );
-    assert_eq!(
-        source.push_key(&h.key, None).unwrap().unwrap().public(),
-        key.public()
-    );
-    for (name, path) in [(vault::PENDING, pending), (vault::TRANSITION, transition)] {
+    source.save_push_key(&h.key, &key, false).unwrap();
+    source.save_push_key(&h.key, &key, true).unwrap();
+    let source = h.start().unwrap();
+    for public in [Some(key.public().to_hex()), None] {
+        assert_eq!(
+            source
+                .push_key(&h.key, public.as_deref())
+                .unwrap()
+                .unwrap()
+                .public(),
+            key.public()
+        );
+    }
+    for name in [vault::PENDING, vault::TRANSITION] {
+        let path = h.root.join("never-written");
+        source.write_secret(name, &path, b"journal bytes").unwrap();
         assert!(source.read_secret(name, &path).unwrap().is_some());
         source.write_secret(name, &path, b"updated").unwrap();
         assert_eq!(h.vault.get(name).unwrap().version, 2);
@@ -842,270 +723,6 @@ fn vault_journals_and_push_keys_import_and_use_versioned_updates_and_deletes() {
         assert!(!path.exists());
     }
     assert!(vault::push_name(&key.public().to_hex()).unwrap().len() <= 64);
-}
-#[test]
-fn vault_import_staging_copies_require_comparison_even_without_destination() {
-    let h = Harness::new();
-    let key = h.identity_file();
-    let staged = h.root.join(".identity.json.tmp-123-0123456789abcdef");
-    fs::rename(&h.key, &staged).unwrap();
-    let token_staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
-    files::write_token_file(&token_staged, "staged-token").unwrap();
-    let source = h.start().unwrap();
-    assert_eq!(source.keypair().public(), key.public());
-    assert_eq!(source.token().unwrap(), "staged-token");
-    assert!(!staged.exists());
-    assert!(!token_staged.exists());
-}
-#[test]
-fn vault_import_different_token_or_journal_keeps_that_file() {
-    for name in [DEVICE_TOKEN, vault::PENDING, vault::TRANSITION] {
-        let h = Harness::new();
-        h.identity_file();
-        let path = match name {
-            DEVICE_TOKEN => {
-                files::write_token_file(&h.token, "file-secret").unwrap();
-                h.token.clone()
-            }
-            vault::PENDING => h.token.with_extension("pending-enrollment.json"),
-            _ => h.token.with_extension("enroll-transition.json"),
-        };
-        if name != DEVICE_TOKEN {
-            h.secret_file(&path, b"file-secret");
-        }
-        let before = fs::read(&path).unwrap();
-        h.vault
-            .insert(name, b"different-vault-secret".to_vec(), false);
-        assert!(matches!(h.start(), Err(StartupError::Invalid(_))));
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(h.vault.get(name).unwrap().bytes, b"different-vault-secret");
-    }
-}
-
-#[test]
-fn legacy_token_repair_survives_profile_archive_and_restart() {
-    use crate::{profile_import::LegacyProfile, settings::DeveloperFlags};
-
-    let h = Harness::new();
-    h.identity_file();
-    h.secret_file(&h.token, b"old-plain-token");
-    let profile = h.root.join("fed-profile.json");
-    let user_file = h.root.join("callosum.jsonc");
-    fs::write(
-        &profile,
-        json!({
-            "device_key_path": h.key,
-            "rendezvous": {
-                "account": true,
-                "control_url": "wss://rdv.cortexkit.io/v1/ws",
-                "relay_base_url": "wss://rdv.cortexkit.io",
-                "device_token_path": h.token,
-            },
-            "peers": [],
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let legacy = LegacyProfile::load(&h.store, &profile).unwrap().unwrap();
-    let first = SecretSource::load_vault(
-        &h.key,
-        legacy.token_path().as_deref(),
-        h.store.clone(),
-        h.vault.clone(),
-    )
-    .unwrap();
-    assert!(first.token().unwrap_err().contains("cannot be imported"));
-    legacy
-        .commit(
-            &h.store,
-            first.keypair().public(),
-            false,
-            DeveloperFlags::default(),
-            first.pending_legacy_token_import_path(),
-        )
-        .unwrap();
-    crate::profile_import::finish(&h.store, &user_file, false).unwrap();
-    assert!(LegacyProfile::load(&h.store, &profile).unwrap().is_none());
-    drop(first);
-
-    let restart =
-        || SecretSource::load_vault(&h.key, None, h.store.clone(), h.vault.clone()).unwrap();
-    let source = restart();
-    assert!(source.token().unwrap_err().contains("cannot be imported"));
-    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
-    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("repaired", [7; 32]).pin();
-    h.vault.state.lock().unwrap().crash_after_put = true;
-    assert!(source.publish_sign_in(token.clone(), pin.clone()).is_err());
-    assert_eq!(fs::read(&h.token).unwrap(), b"old-plain-token");
-    source.publish_sign_in(token.clone(), pin).unwrap();
-    assert!(!h.token.exists());
-    let source = restart();
-    assert_eq!(source.token().as_deref(), Ok(token.as_str()));
-    assert!(source.credential_path().is_none());
-}
-
-#[test]
-fn legacy_token_repair_crash_before_pin_commit_allows_login_again() {
-    let h = Harness::new();
-    let staged = mixed_legacy_token_copies(&h);
-    let source = h.start().unwrap();
-    assert!(source.token().is_err());
-    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("replacement", [6; 32]).pin();
-    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
-    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER interrupt_pin BEFORE INSERT ON fed_enrollment_state
-        WHEN NEW.name = 'account_signing_key' BEGIN SELECT RAISE(ABORT, 'pin not committed'); END;",
-    )
-    .unwrap();
-    assert!(source
-        .publish_sign_in(token.clone(), pin.clone())
-        .unwrap_err()
-        .contains("pin not committed"));
-    assert_eq!(
-        VaultToken::decode(&h.vault.get(DEVICE_TOKEN).unwrap().bytes)
-            .unwrap()
-            .device_token,
-        token
-    );
-    assert!(h
-        .store
-        .enrollment_field("account_signing_key")
-        .unwrap()
-        .is_none());
-    let intent = h
-        .store
-        .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
-        .unwrap()
-        .unwrap();
-    assert!(!intent.to_string().contains(&token));
-    conn.execute_batch("DROP TRIGGER interrupt_pin").unwrap();
-    drop(source);
-
-    let source = h
-        .start()
-        .expect("an interrupted replacement must allow login again");
-    assert!(source.token().is_err());
-    assert!(h.token.exists() && staged.exists());
-    let retry = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_001_000);
-    source.publish_sign_in(retry.clone(), pin).unwrap();
-    assert_eq!(source.token().unwrap(), retry);
-    assert!(!h.token.exists() && !staged.exists());
-    assert!(h
-        .store
-        .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
-        .unwrap()
-        .is_none());
-}
-
-#[test]
-fn legacy_token_repair_crash_after_pin_commit_resumes_cleanup() {
-    let h = Harness::new();
-    let staged = mixed_legacy_token_copies(&h);
-    let token = interrupt_legacy_repair_after_pin_commit(&h);
-    assert!(h.token.exists() && staged.exists());
-    let source = h
-        .start()
-        .expect("a committed replacement must resume cleanup");
-    assert_eq!(source.token().unwrap(), token);
-    assert!(!h.token.exists() && !staged.exists());
-    assert!(h
-        .store
-        .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
-        .unwrap()
-        .is_none());
-}
-
-#[test]
-fn legacy_token_repair_does_not_excuse_an_unrecorded_copy() {
-    let h = Harness::new();
-    let staged = mixed_legacy_token_copies(&h);
-    interrupt_legacy_repair_after_pin_commit(&h);
-    let unrelated = h.root.join(".token.json.tmp-345-0123456789abcdef");
-    let original = fs::read(&staged).unwrap();
-    h.secret_file(&unrelated, &original);
-    let Err(StartupError::Invalid(error)) = h.start() else {
-        panic!("the new copy is not part of the repair")
-    };
-    assert!(error.contains("differs from vault"), "{error}");
-    assert!(h.token.exists() && staged.exists() && unrelated.exists());
-    fs::remove_file(unrelated).unwrap();
-    h.secret_file(&staged, br#"{"device_token":"changed-after-sign-in"}"#);
-    assert!(
-        matches!(h.start(), Err(StartupError::Invalid(error)) if error.contains("differs from vault"))
-    );
-    assert!(staged.exists());
-    h.secret_file(&staged, &original);
-    h.start().unwrap();
-    assert!(!h.token.exists() && !staged.exists());
-}
-
-fn mixed_legacy_token_copies(h: &Harness) -> PathBuf {
-    h.identity_file();
-    h.secret_file(&h.token, b"old-plain-token");
-    let staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
-    h.secret_file(&staged, br#"{"device_token":"old-structured-token"}"#);
-    staged
-}
-
-fn interrupt_legacy_repair_after_pin_commit(h: &Harness) -> String {
-    let source = h.start().unwrap();
-    assert!(source.token().is_err());
-    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
-    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("replacement", [6; 32]).pin();
-    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER interrupt_cleanup BEFORE INSERT ON qr_credential_selector
-        BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END;",
-    )
-    .unwrap();
-    assert!(source
-        .publish_sign_in(token.clone(), pin.clone())
-        .unwrap_err()
-        .contains("cleanup interrupted"));
-    assert_eq!(
-        h.store.enrollment_field("account_signing_key").unwrap(),
-        Some(json!(pin))
-    );
-    conn.execute_batch("DROP TRIGGER interrupt_cleanup")
-        .unwrap();
-    token
-}
-
-#[test]
-fn vault_login_supersedes_unimportable_token_only_after_read_back() {
-    for raw in [
-        b"old-plain-token".as_slice(),
-        br#"{"device_token":42}"#,
-        br#"{}"#,
-    ] {
-        let h = Harness::new();
-        h.identity_file();
-        h.secret_file(&h.token, raw);
-        let source = h.start().unwrap();
-        assert!(source.token().is_err());
-        assert_eq!(fs::read(&h.token).unwrap(), raw);
-        assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
-        let pin = AccountSigningKeyPin {
-            key_id: "test-account".into(),
-            ed25519_pubkey_hex: "11".repeat(32),
-        };
-        h.vault.state.lock().unwrap().crash_after_put = true;
-        assert!(source
-            .publish_sign_in("login-token".into(), pin.clone())
-            .is_err());
-        assert!(
-            h.token.exists(),
-            "a put reply alone must not authorize deletion"
-        );
-        source.publish_sign_in("login-token".into(), pin).unwrap();
-        assert!(!h.token.exists());
-        assert_eq!(source.token().unwrap(), "login-token");
-        let saved = VaultToken::decode(&h.vault.get(DEVICE_TOKEN).unwrap().bytes).unwrap();
-        assert_eq!(saved.device_token, "login-token");
-        assert!(saved.pin_digest.is_some());
-        assert_eq!(h.start().unwrap().token().unwrap(), "login-token");
-    }
 }
 #[test]
 fn vault_error_mapping_distinguishes_old_vault_from_absence() {
@@ -1131,7 +748,7 @@ fn vault_error_mapping_distinguishes_old_vault_from_absence() {
 #[test]
 fn vault_reader_cannot_refresh_away_a_journal_writer_version_conflict() {
     let h = Harness::new();
-    h.identity_file();
+    h.stored_identity();
     let source = h.start().unwrap();
     let path = h.token.with_extension("pending-enrollment.json");
     source.write_secret(vault::PENDING, &path, b"one").unwrap();
@@ -1162,7 +779,7 @@ fn vault_source_manifest_covers_every_split_file() {
         ("files.rs", include_str!("files.rs")),
         ("test_support.rs", include_str!("test_support.rs")),
         ("vault.rs", include_str!("vault.rs")),
-        ("import.rs", include_str!("import.rs")),
+        ("startup.rs", include_str!("startup.rs")),
         ("auxiliary.rs", include_str!("auxiliary.rs")),
         ("vault_tests.rs", include_str!("vault_tests.rs")),
     ];
@@ -1187,8 +804,8 @@ fn vault_source_manifest_covers_every_split_file() {
 #[test]
 fn vault_lost_renewal_reply_and_read_outage_reconciles_before_retry() {
     let h = Harness::new();
-    h.identity_file();
-    files::write_token_file(&h.token, "old").unwrap();
+    h.stored_identity();
+    h.vault.insert(DEVICE_TOKEN, b"old".to_vec(), false);
     let source = h.start().unwrap();
     {
         let mut state = h.vault.state.lock().unwrap();
@@ -1209,132 +826,23 @@ fn vault_lost_renewal_reply_and_read_outage_reconciles_before_retry() {
 }
 
 #[test]
-fn vault_token_import_checks_all_copies_before_writing_public_state() {
-    let h = Harness::new();
-    h.identity_file();
-    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy", [7; 32]).pin();
-    let peer = DeviceKeypair::generate().unwrap().public().to_hex();
-    h.secret_file(&h.token, &serde_json::to_vec(&json!({
-        "device_token": "same-token", "account_signing_key": pin,
-        "tombstones": [{"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "1", "issued_at_ms": "1"}]
-    })).unwrap());
-    let staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
-    h.secret_file(
-        &staged,
-        br#"{"device_token":"same-token","tombstones":"not a list"}"#,
-    );
-
-    let Err(StartupError::Invalid(error)) = h.start() else {
-        panic!("a malformed staging document must refuse import")
-    };
-    assert!(error.contains("legacy tombstones"), "{error}");
-    assert_eq!(
-        h.store.enrollment_field("account_signing_key").unwrap(),
-        None
-    );
-    assert!(h.store.enrollment_tombstones().unwrap().is_empty());
-    assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
-    assert!(h.token.exists() && staged.exists());
-}
-
-#[test]
-fn vault_token_import_rolls_back_fields_and_earlier_tombstones_on_store_failure() {
-    let h = Harness::new();
-    h.identity_file();
-    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy", [7; 32]).pin();
-    let peer = DeviceKeypair::generate().unwrap().public().to_hex();
-    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_second_tombstone BEFORE INSERT ON rdv_tombstones
-                        WHEN NEW.generation = '2' BEGIN SELECT RAISE(ABORT, 'second tombstone blocked'); END;")
-        .unwrap();
-    h.secret_file(&h.token, &serde_json::to_vec(&json!({
-        "device_token": "legacy-token", "account_signing_key": pin,
-        "tombstones": [
-            {"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "1", "issued_at_ms": "1"},
-            {"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "2", "issued_at_ms": "2"}
-        ]
-    })).unwrap());
-
-    let Err(StartupError::Invalid(error)) = h.start() else {
-        panic!("a storage failure must refuse import")
-    };
-    assert!(error.contains("second tombstone blocked"), "{error}");
-    assert_eq!(
-        h.store.enrollment_field("account_signing_key").unwrap(),
-        None
-    );
-    assert!(h.store.enrollment_tombstones().unwrap().is_empty());
-    assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
-    assert!(h.token.exists());
-}
-
-#[test]
-fn vault_token_staging_public_state_is_imported_before_verified_cleanup() {
-    let h = Harness::new();
-    h.identity_file();
-    files::write_token_file(&h.token, "same-token").unwrap();
-    let staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
-    let pin = serde_json::json!({"key_id":"staged-account", "ed25519_pubkey_hex":"11".repeat(32)});
-    h.secret_file(
-        &staged,
-        &serde_json::to_vec(
-            &serde_json::json!({"device_token":"same-token", "account_signing_key":pin}),
-        )
-        .unwrap(),
-    );
-    h.start().unwrap();
-    assert!(!staged.exists());
-    assert!(!h.token.exists());
-    assert_eq!(
-        h.store.enrollment_field("account_signing_key").unwrap(),
-        Some(pin)
-    );
-}
-#[test]
-fn vault_push_staging_copy_without_destination_is_imported_before_cleanup() {
-    let h = Harness::new();
-    h.identity_file();
-    let key = fed_core::identity::PushSealKeypair::generate();
-    let public = key.public().to_hex();
-    let staged = h.root.join(format!(
-        ".identity.push-seal.{public}.key.tmp-123-0123456789abcdef"
-    ));
-    h.secret_file(&staged, &key.secret_bytes());
-    let source = h.start().unwrap();
-    assert!(!staged.exists());
-    assert_eq!(
-        source
-            .push_key(&h.key, Some(&public))
-            .unwrap()
-            .unwrap()
-            .public(),
-        key.public()
-    );
-}
-
-#[test]
-fn vault_recorded_ed25519_companion_mismatch_refuses_without_changes() {
-    for import_file in [false, true] {
+fn vault_identity_that_differs_from_the_recorded_one_refuses_without_changes() {
+    for (changed_byte, refusal) in [
+        (33, "Ed25519 companion"),
+        (5, "differs from recorded public identity"),
+    ] {
         let h = Harness::new();
-        let original = h.identity_file();
+        let original = DeviceKeypair::generate().unwrap();
         h.store
             .record_public_key(original.public(), original.cloud_signing_public_hex())
             .unwrap();
         let mut replacement = original.secret_bytes().unwrap();
-        replacement[33] ^= 1;
-        let replacement_key = DeviceKeypair::from_secret_bytes(&replacement).unwrap();
-        fs::remove_file(&h.key).unwrap();
-        if import_file {
-            replacement_key.save(&h.key).unwrap();
-        } else {
-            h.vault.insert(IDENTITY, replacement.to_vec(), true);
-        }
-        let before = fs::read(&h.key).ok();
+        replacement[changed_byte] ^= 1;
+        h.vault.insert(IDENTITY, replacement.to_vec(), true);
         let Err(StartupError::Invalid(message)) = h.start() else {
-            panic!("must refuse a different recorded Ed25519 companion");
+            panic!("must refuse: {refusal}");
         };
-        assert!(message.contains("Ed25519 companion"), "{message}");
-        assert_eq!(fs::read(&h.key).ok(), before);
+        assert!(message.contains(refusal), "{message}");
         assert!(h.vault.state.lock().unwrap().puts.is_empty());
         assert_eq!(
             h.store.recorded_public_identity().unwrap(),
@@ -1348,35 +856,9 @@ fn vault_recorded_ed25519_companion_mismatch_refuses_without_changes() {
 }
 
 #[test]
-fn vault_legacy_import_cannot_regenerate_an_already_recorded_companion() {
-    let h = Harness::new();
-    let original = h.identity_file();
-    h.store
-        .record_public_key(original.public(), original.cloud_signing_public_hex())
-        .unwrap();
-    let mut document: Value = serde_json::from_slice(&fs::read(&h.key).unwrap()).unwrap();
-    document
-        .as_object_mut()
-        .unwrap()
-        .remove("ed25519_private_hex");
-    let bytes = serde_json::to_vec(&document).unwrap();
-    h.secret_file(&h.key, &bytes);
-    let Err(StartupError::Invalid(message)) = h.start() else {
-        panic!("must restore, not regenerate, the recorded companion");
-    };
-    assert!(message.contains("Ed25519 companion key is missing"));
-    assert_eq!(fs::read(&h.key).unwrap(), bytes);
-    assert!(h.vault.state.lock().unwrap().puts.is_empty());
-    assert_eq!(
-        h.store.recorded_public_companion().unwrap(),
-        original.cloud_signing_public_hex()
-    );
-}
-
-#[test]
 fn vault_legacy_bearer_is_read_then_bound_on_renewal() {
     let h = Harness::new();
-    let key = h.identity_file();
+    let key = h.stored_identity();
     let old = crate::rdv_renew::tests::token(&key, 1_900_000_000_000);
     let renewed = crate::rdv_renew::tests::token(&key, 2_000_000_000_000);
     let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("old-pin", [1; 32]).pin();
@@ -1416,7 +898,7 @@ fn vault_legacy_bearer_is_read_then_bound_on_renewal() {
 #[test]
 fn vault_bound_bearer_is_rechecked_when_account_changes_while_live() {
     let h = Harness::new();
-    let key = h.identity_file();
+    let key = h.stored_identity();
     let bearer = crate::rdv_renew::tests::token(&key, 2_000_000_000_000);
     let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("same-pin", [1; 32]).pin();
     let source = h.start().unwrap();

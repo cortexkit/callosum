@@ -2411,7 +2411,7 @@ The seven §3.10 C↔T control types are protocol violations outside a feature-n
 
 ## 13. Profile (the configuration this protocol reads)
 
-Profiles are plain JSON files, parsed under the §5.0 strict-JSON rules. `ck callosum` is a convenience and validation layer, not a second config format; hand-authored files remain valid if they satisfy this section. The parser, `crates/fed-core/src/profile.rs`, is the authoritative schema. Unknown top-level and per-peer fields are ignored, so a newer profile still loads; unknown keys inside `remote_pairing` are a load error. Some settings that earlier profiles carried now live elsewhere: the per-peer link limits come from Connected Devices' settings (below), and `device_key_path` and the rendezvous `account` and `device_token_path` fields are no longer profile fields. Only the one-time import of an old settings file reads those three; the parser ignores them like any unknown field.
+Profiles are plain JSON files, parsed under the §5.0 strict-JSON rules. `ck callosum` is a convenience and validation layer, not a second config format; hand-authored files remain valid if they satisfy this section. The parser, `crates/fed-core/src/profile.rs`, is the authoritative schema. Unknown top-level and per-peer fields are ignored, so a newer profile still loads; unknown keys inside `remote_pairing` are a load error. Some settings that earlier profiles carried now live elsewhere: the per-peer link limits come from Connected Devices' settings (below), and `device_key_path` and the rendezvous `account` and `device_token_path` fields are no longer profile fields; the parser ignores them like any unknown field.
 
 Top-level fields:
 

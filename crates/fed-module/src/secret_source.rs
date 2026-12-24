@@ -3,10 +3,9 @@
 //! Callers consume memory and public store state, not per-request vault reads.
 mod auxiliary;
 pub(crate) mod files;
-mod import;
+mod startup;
 pub mod vault;
-pub use import::wait_for_identity;
-pub use import::StartupError;
+pub use startup::{wait_for_identity, StartupError};
 #[cfg(any(test, feature = "fault-hooks"))]
 mod test_support;
 #[cfg(test)]
@@ -38,11 +37,8 @@ struct TokenState {
     pin_digest: Option<String>,
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
-    legacy_unimportable: Option<Vec<import::LegacyTokenFile>>,
     cloud_session: CancellationToken,
 }
-
-pub(crate) const LEGACY_TOKEN_REPAIR_FIELD: &str = "legacy_token_repair_intent";
 
 /// Why this computer is signed out of an account that it had joined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +149,6 @@ impl SecretSource {
                 pin_digest: None,
                 dirty: false,
                 backend: None,
-                legacy_unimportable: None,
                 cloud_session: CancellationToken::new(),
             }),
             enrollment_changes: watch::Sender::new(()),
@@ -210,18 +205,6 @@ impl SecretSource {
             .unwrap_or_else(|p| p.into_inner())
             .path
             .clone()
-    }
-
-    /// The legacy token file that login must still replace, if any. Startup
-    /// records this path with the archived legacy settings profile, so a
-    /// restart still requires login. The path is never part of a trust export.
-    pub fn pending_legacy_token_import_path(&self) -> Option<PathBuf> {
-        let state = crate::lock_poison::lock(&self.token);
-        state
-            .legacy_unimportable
-            .is_some()
-            .then(|| state.path.clone())
-            .flatten()
     }
 
     pub(crate) fn has_credential_storage(&self) -> bool {
@@ -510,19 +493,6 @@ impl SecretSource {
             return Err("the account was deleted".into());
         }
         let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
-        // The vault write can succeed before SQLite commits the matching pin.
-        // Record exactly which old files this login supersedes before that gap.
-        let repair = state
-            .legacy_unimportable
-            .as_ref()
-            .map(|files| {
-                let path = state
-                    .path
-                    .as_deref()
-                    .ok_or("legacy repair has no source path")?;
-                import::LegacyTokenRepair::begin(&self.store, path, &token, files)
-            })
-            .transpose()?;
         // Write the bound bearer first. If the pin commit is interrupted, even
         // a sign-in over a legacy unbound record reopens with a digest mismatch.
         let written =
@@ -562,23 +532,6 @@ impl SecretSource {
             self.store
                 .qr_select_vault_credential(has_account, crate::qr_pairing::now_ms())
                 .map_err(|error| error.to_string())?;
-        }
-        if let Some(repair) = repair {
-            let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
-            let raw = backend
-                .read(vault::DEVICE_TOKEN)?
-                .ok_or("device token disappeared after login")?;
-            let confirmed = VaultToken::decode(&raw)?;
-            if Some(confirmed.device_token.as_str()) != self.checked_token(&state)?
-                || confirmed.pin_digest != state.pin_digest
-            {
-                return Err(
-                    "device token read-back differs after login; keeping legacy file".into(),
-                );
-            }
-            repair.finish(&self.store)?;
-            state.legacy_unimportable = None;
-            tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
         }
         Ok(())
     }
@@ -966,11 +919,11 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
 }
 
 impl SecretSource {
-    /// The legacy file beside the token file. A computer set up after the
-    /// vault move has no token file path; its journal lives only in the
-    /// vault, and `read_secret` and its siblings ignore the path when the
-    /// vault backs this source. Like the pending record, it must not refuse
-    /// for a missing path, or every enrollment on such a computer fails.
+    /// The file beside the token file, for a source that keeps its secrets in
+    /// files. When the vault backs this source there is no token file path,
+    /// and `read_secret` and its siblings ignore the path they are given. So
+    /// like the pending record, this must not refuse for a missing path, or
+    /// every enrollment on such a computer fails.
     fn transition_path(&self) -> PathBuf {
         enrollment_transition_path(&self.credential_path().unwrap_or_default())
     }

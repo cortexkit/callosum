@@ -65,10 +65,11 @@ There is no command that generates or upgrades a key.
    to the vault through its own daemon connection, so the vault knows the
    caller is callosum. A connection that cannot prove this sees no module
    secrets. While the vault is unreachable, startup waits and only health is
-   served until the identity has loaded. A fresh store with no legacy file and
-   no vault identity provisions a protected identity. A store that already
-   records a public identity refuses to mint a replacement: restore the
-   original identity before restarting, or existing pairings break.
+   served until the identity has loaded. On a first start, with no identity in
+   the vault and none recorded in the store, callosum creates a protected
+   identity. A store that already records a public identity refuses to mint a
+   replacement: restore the Credential Vault data that holds the original
+   identity before restarting, or existing pairings break.
 4. Print the recorded fingerprint, then exchange public keys and add peers as
    in §3:
 
@@ -81,30 +82,24 @@ ck callosum fingerprint --store /path/to/callosum/store.db
 `fingerprint` takes no key or profile path; a path argument is refused without
 opening it. The daemon must have recorded the public identity first.
 
-At startup, callosum imports each legacy secret separately. It lists the
-attested module space, creates the item if it is absent, reads it back and
-compares the bytes, then deletes the file and its matching atomic-write staging
-copies. An existing item with equal bytes needs no write. An existing item with
-different bytes stops startup and keeps that item's remaining files. Never
-delete the vault identity to resolve a mismatch unless you restore the original
-identity. After a crash or a lost reply to a write, callosum recovers by reading
-and comparing, never by writing again blindly. An ordinary callosum update
-cannot replace the protected identity item; only the operator can delete it.
+Callosum keeps its secrets only in the vault. An ordinary callosum update cannot
+replace the protected identity item; only the operator can delete it. After a
+crash or a lost reply to a write, callosum recovers by reading and comparing,
+never by writing again blindly.
 
-| Legacy import source | Module-secret item |
+| Module-secret item | What it holds |
 |---|---|
-| `device_key_path` | `identity` (protected; versioned X25519 private key and Ed25519 seed) |
-| `rendezvous.device_token_path` | `device-token` |
-| Device key path with extension `push-seal.key` | `push-seal.current` |
-| Device key path with extension `push-seal.<public-hex>.key` | `push-seal.<first-52-public-hex>` |
-| Token path with extension `pending-enrollment.json` | `pending-enrollment` |
-| Token path with extension `enroll-transition.json` | `enroll-transition` |
+| `identity` (protected) | Versioned X25519 private key and Ed25519 seed |
+| `device-token` | The account's device token, bound to the account signing pin |
+| `push-seal.current` | The active key for opening push notifications |
+| `push-seal.<first-52-public-hex>` | A staged or previous key of that kind |
+| `pending-enrollment` | A saved request to join an account |
+| `enroll-transition` | A join that is being installed |
 
-All items are private to callosum's attested module space. The import changes
-no cloud or phone wire format. Plain pins and revocation history stay in the
-managed store. Credential Vault must support module secrets. An older vault
-leaves every legacy file unchanged and Connected Devices serves only its failing
-health report. Update Credential Vault and restart Connected Devices to import.
+All items are private to callosum's attested module space. Plain pins and
+revocation history stay in the managed store. Credential Vault must support
+module secrets. With an older vault, Connected Devices serves only its failing
+health report. Update Credential Vault and restart Connected Devices.
 
 ## 3. Paired devices and permission groups
 
@@ -116,12 +111,8 @@ services, see the [developer startup flags](development.md#local-module-settings
 
 **Start the daemon before using `fingerprint` or `add-peer`.** The daemon
 provisions its identity in the vault and records the
-X25519 and public Ed25519 identity halves in its store. An existing identity is
-imported without changing its X25519 private key. A legacy identity without an
-Ed25519 companion gets one during import, in memory, before the protected item
-is created. If the store already records an Ed25519 public companion, a
-differing or missing private companion stops startup instead of generating a
-replacement.
+X25519 and public Ed25519 identity halves in its store. If the vault's identity
+differs from the recorded halves, startup stops instead of replacing either.
 
 `add-peer` records an unverified key without giving it any access. It refuses
 this computer's own key and keys that are already verified. For store reads
@@ -513,14 +504,6 @@ Use the desktop Settings page for network, cloud, audit and connection limits.
 It shows which changes apply immediately, to new connections only, or on the
 next module start. See the [settings reference](module/callosum.md#settings).
 
-When upgrading an older install, the first start imports the devices and
-permission groups from `fed-profile.json`. `FED_PROFILE` selects a non-default
-legacy input for that import only. The old file is then moved to the managed
-data folder as `fed-profile.imported.json`. If settings changes don't need
-approval, Connected Devices writes non-default values to `callosum.jsonc` only
-if that file does not exist. The health summary lists any values that were not
-written so you can set them in desktop Settings.
-
 ### LAN mDNS discovery
 
 A listening computer advertises `_cortexkit._tcp` on the local network by
@@ -572,22 +555,6 @@ the CortexKit cloud, so a normal install needs no edit. First enrollment creates
 They accept neither `--key` nor `--credential`, and no positional path to the
 daemon's device-token file. `--account-file` and `login --token-file` are
 temporary request inputs, not daemon configuration.
-
-At startup, callosum copies the account server's pinned public signing key and
-the readable device revocations into the store before it validates the device
-token. Missing files and old plain-token files still allow startup, so that
-`login` can repair them. Malformed structured JSON stops startup instead of
-silently losing revocations. The error names the file and tells you to move it
-aside, restart callosum, then run `ck callosum login`. Keep the moved file
-owner-only, and recover any revocation history you need from a trusted backup
-before discarding it.
-
-A legacy plain-token file, or JSON whose `device_token` is missing or not a
-string, cannot be compared with the vault's token bytes. Such files are kept,
-not imported, and one warning names the file and the `ck callosum login`
-repair. A later successful login writes the vault token and reads it back
-before deleting the superseded invalid legacy file, and logs the cleanup at
-info level.
 
 For a local token or pin error that `login` can repair, `health.check` includes
 `rendezvous_credential_error: "local_device_credential_invalid"` alongside the
@@ -663,8 +630,7 @@ a message or a website.
 Delete that temporary input after a successful import. If the import fails, keep the
 file owner-only for a retry until the daemon confirms storage: it may be the
 only durable copy of the issued device token. Neither `login` nor `enroll`
-accepts `--key`. Identity provisioning and the legacy companion upgrade happen
-only at daemon startup.
+accepts `--key`. Only daemon startup creates an identity.
 
 ### Choosing a message hub
 

@@ -1578,8 +1578,11 @@ impl FedStore {
         })
     }
 
-    /// Migrate the legacy profile boolean exactly once.  Only explicit true
-    /// rows mint trust; peers without that legacy bit remain Pending by absence.
+    /// Give a test rig's store its verified devices. Only the first call on a
+    /// store has an effect, and only explicit true rows mint trust. Deployed
+    /// builds don't contain this function: it would trust a device that was
+    /// never paired.
+    #[cfg(any(test, feature = "fault-hooks"))]
     pub fn migrate_profile_verified(
         &self,
         peers: &[(PublicKey, bool)],
@@ -1588,7 +1591,8 @@ impl FedStore {
     }
 }
 
-pub(super) fn migrate_profile_verified_conn(
+#[cfg(any(test, feature = "fault-hooks"))]
+fn migrate_profile_verified_conn(
     tx: &rusqlite::Connection,
     peers: &[(PublicKey, bool)],
 ) -> rusqlite::Result<bool> {

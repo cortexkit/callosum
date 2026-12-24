@@ -901,8 +901,6 @@ async fn run_module(
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
         settings: Some(Arc::clone(&managed_settings)),
-        imported_settings: std::sync::OnceLock::new(),
-        legacy_import_notices: std::sync::OnceLock::new(),
         startup_stage: std::sync::Mutex::new(Some((
             "settings",
             "Waiting for Connected Devices settings",
@@ -939,10 +937,9 @@ async fn run_module(
     let _ = handler_state.module_handle.set(handle.clone());
     let serve_task = tokio::spawn(serve_future);
 
-    let initial_delivery = match managed_settings.ready_at_start(&mut connection_end).await? {
-        Ok(delivery) => delivery,
-        Err(end) => return Ok(Stop::Closed(end)),
-    };
+    if let Err(end) = managed_settings.ready_at_start(&mut connection_end).await? {
+        return Ok(Stop::Closed(end));
+    }
     handler_state.set_startup_stage(Some(("store", "Opening the Connected Devices store")));
     let storage_value = storage_rx
         .await
@@ -968,23 +965,9 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&store));
 
-    use fed_module::settings::Delivery;
-    let unstamped = matches!(initial_delivery, Delivery::Unstamped | Delivery::Files);
-    let profile_path = fed_module::profile_import::legacy_path(&managed_settings.user_file);
-    let legacy = {
-        let store = Arc::clone(&store);
-        let profile_path = profile_path.clone();
-        run_blocking("read old device configuration for import", move || {
-            fed_module::profile_import::LegacyProfile::load(&store, &profile_path)
-        })
-        .await
-        .map_err(|error| error.to_string())??
-    };
-    let device_key_path = legacy
-        .as_ref()
-        .and_then(|profile| profile.identity_path())
-        .unwrap_or_else(|| store.data_dir().join("device-key.json"));
-    let token_import = legacy.as_ref().and_then(|profile| profile.token_path());
+    // With the vault serving secrets this path is never opened. It only names
+    // the sealing keys, as the file-backed store used in tests does.
+    let device_key_path = store.data_dir().join("device-key.json");
     // Registration must precede consumer calls: the SDK authenticates them with
     // its registration claim. Only health is available while identity waits.
     let dispatch = ConsumerDispatchShared::connect(&connection_file)
@@ -998,7 +981,7 @@ async fn run_module(
         "Waiting for the vault to load this computer's identity",
     )));
     let secrets = tokio::select! {
-        result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), token_import, store.clone(), vault, health.clone()) => result?,
+        result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), store.clone(), vault, health.clone()) => result?,
         end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
     };
     handler_state.set_startup_stage(Some((
@@ -1008,48 +991,12 @@ async fn run_module(
     let keypair = secrets.keypair();
     let policy = {
         let store = Arc::clone(&store);
-        let user_file = managed_settings.user_file.clone();
-        let own = keypair.public();
-        let pending_token_path = secrets.pending_legacy_token_import_path();
-        let (policy, imported) = run_blocking("import old device configuration", move || {
-            if let Some(legacy) = legacy {
-                legacy.commit(&store, own, unstamped, developer_flags, pending_token_path)?;
-            }
-            let imported = fed_module::profile_import::finish(&store, &user_file, unstamped)?;
-            let policy = store
-                .device_configuration()
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((policy, imported))
+        run_blocking("load device configuration", move || {
+            store.device_configuration()
         })
         .await
-        .map_err(|error| error.to_string())??;
-        if let Some(summary) = imported.summary {
-            let _ = handler_state.imported_settings.set(summary);
-        }
-        if !imported.notices.is_empty() {
-            let _ = handler_state.legacy_import_notices.set(imported.notices);
-        }
-        if imported.settings_written {
-            if matches!(initial_delivery, Delivery::Files) {
-                managed_settings
-                    .active
-                    .fallback(&managed_settings.module_id, &managed_settings.user_file)
-                    .await;
-            } else {
-                let mut views = managed_settings.active.subscribe();
-                let mut delivery = managed_settings.active.delivery();
-                drop(views.borrow_and_update());
-                drop(delivery.borrow_and_update());
-                if handle.refresh_config() {
-                    tokio::select! {
-                        result = views.changed() => result.map_err(|_| "settings delivery closed after import")?,
-                        result = delivery.changed() => result.map_err(|_| "settings delivery closed after import")?,
-                        end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
-                    }
-                }
-            }
-        }
-        policy
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?
     };
     *handler_state
         .device_keypair
@@ -1769,8 +1716,6 @@ struct FedModuleHandler {
 
 struct FedModuleHandlerState {
     settings: Option<Arc<ModuleSettings>>,
-    imported_settings: std::sync::OnceLock<String>,
-    legacy_import_notices: std::sync::OnceLock<Vec<String>>,
     startup_stage: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
@@ -2886,18 +2831,8 @@ impl ModuleHandler for FedModuleHandler {
             .settings
             .as_ref()
             .and_then(|settings| settings.active.delivery().borrow().clone());
-        let summary = settings_health::compose(
-            &mut status,
-            summary,
-            &mut metrics,
-            first,
-            latest.as_ref(),
-            self.state.imported_settings.get().map(String::as_str),
-            self.state
-                .legacy_import_notices
-                .get()
-                .map_or(&[], Vec::as_slice),
-        );
+        let summary =
+            settings_health::compose(&mut status, summary, &mut metrics, first, latest.as_ref());
         metrics["listen_addr"] =
             serde_json::json!(self.state.held_listen_addr().map(|addr| addr.to_string()));
         // Read-summary rows the store could not commit, and how many reads a
@@ -4658,8 +4593,6 @@ mod tests {
         });
         let state = Arc::new(FedModuleHandlerState {
             settings: Some(Arc::clone(&settings)),
-            imported_settings: std::sync::OnceLock::new(),
-            legacy_import_notices: std::sync::OnceLock::new(),
             startup_stage: std::sync::Mutex::new(None),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
@@ -5026,8 +4959,6 @@ mod tests {
         FedModuleHandler {
             state: Arc::new(FedModuleHandlerState {
                 settings: None,
-                imported_settings: std::sync::OnceLock::new(),
-                legacy_import_notices: std::sync::OnceLock::new(),
                 startup_stage: std::sync::Mutex::new(None),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),
