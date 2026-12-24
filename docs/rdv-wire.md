@@ -2235,12 +2235,14 @@ is plain and unsigned, because it carries no account state. Codes:
 `not_initiator`, `duplicate_rejected`, `enroll_conflict`, `enroll_limit`,
 `bad_request`, `internal`.
 
-A `candidate_update` is refused only with `bad_request`. The same
+A malformed `candidate_update` is refused with `bad_request`. The same
 advertisement would be refused again, so the client ends the control
 session and reconnects, and repeated refusals reach its health surface.
-Should a server answer one with `rate_limited` or `internal`, the client
-keeps the session and resends its current advertisement after
-`retry_after_ms`.
+A device may change its addresses 30 times at once, and then once every 30
+seconds. A change beyond that is refused with `rate_limited`, always with
+`retry_after_ms`, and the session stays open. After `rate_limited` or
+`internal`, the client keeps the session and sends its current advertisement
+again after `retry_after_ms`.
 
 ### 8.2 Authority table
 
