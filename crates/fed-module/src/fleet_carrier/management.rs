@@ -14,7 +14,7 @@ use subc_protocol::Principal;
 use super::{
     protocol::{check_deny, check_revoke, decode_held, fits_kind, id_hex, Meta},
     status::StatusRequest,
-    FleetCarrier, FleetLease, Guard, APPROVALS_MODULE, CALL_TIMEOUT,
+    FleetCarrier, FleetLease, Guard, APPROVALS_MODULE, CALL_TIMEOUT, ENTORHINAL_MODULE,
 };
 use crate::{
     blocking::run_blocking,
@@ -150,6 +150,10 @@ enum Reader {
     Guard(Guard),
     /// Approvals while it isn't a guard. The route ends with its process.
     Approvals,
+    /// Agents and Projects, which takes a permission that a person has just
+    /// signed as their yes to an installation, so that nobody confirms twice.
+    /// It never gets the second keys, because a tap isn't a check.
+    AgentsAndProjects,
 }
 
 /// What a watch sends.
@@ -191,6 +195,7 @@ async fn handle_request(
         let reader = match guard {
             Some(guard) => Reader::Guard(guard),
             None if module_id == APPROVALS_MODULE => Reader::Approvals,
+            None if module_id == ENTORHINAL_MODULE => Reader::AgentsAndProjects,
             None => return Err(Error::denied()),
         };
         let _: Empty = params(request)?;
@@ -307,6 +312,7 @@ impl FleetCarrier {
                 Ok(guards[&guard.module].takes_taps)
             }
             Reader::Approvals => Ok(*self.approvals_takes_taps.borrow()),
+            Reader::AgentsAndProjects => Ok(false),
         }
     }
 

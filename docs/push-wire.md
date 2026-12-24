@@ -3702,8 +3702,8 @@ it.
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller | Never federated |
 | `callosum.device_names` | `reserved:cingulate` | Never federated |
-| `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module or reserved:cingulate | Never federated |
-| `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module or reserved:cingulate | Never federated |
+| `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal | Never federated |
+| `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal | Never federated |
 | `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_revoke_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_deny_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
@@ -4916,7 +4916,7 @@ A device can have a second key, which signs without asking the person
 A module that tells the two apart lists `fleet-guard-tap/v1` in the
 `capabilities.provides` of its manifest. Its key book then has a third array,
 `tap_devices`, with rows of the same form as `devices`. Approvals gets it by the
-same rule. Every other reader gets the book without this member and can't mistake
+same rule, Agents and Projects never. Every other reader gets the book without this member and can't mistake
 a tap for a check, but a record that a second key signed has an unknown signer
 there.
 

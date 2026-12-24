@@ -84,6 +84,10 @@ async fn tap_key_book_vectors_match_production() {
             }));
         }
     }
+    // Agents and Projects never gets the second keys, not even while Approvals does.
+    let mut agents = Client::new(&fixture, "reserved:entorhinal").await;
+    let reply = agents.reply(&read(), FrameType::Response).await;
+    assert_eq!(reply, today);
     let mut other = Client::new(&fixture, "reserved:unknown-module").await;
     let error = other.reply(&read(), FrameType::Error).await;
     assert_eq!(error["code"], "fed_not_authorized");
