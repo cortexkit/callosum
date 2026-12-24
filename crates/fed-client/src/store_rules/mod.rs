@@ -126,10 +126,19 @@ impl Rule {
     }
 }
 
+/// The keys of the two computers in the rules for `ClientStore`, always the same.
+///
+/// A store that keeps answers only of paired computers pairs these two in
+/// [`StoreFiles::open`].
+pub fn computer_keys() -> [PublicKey; 2] {
+    ["0a", "0b"].map(|byte| PublicKey::from_hex(&byte.repeat(32)).expect("32 bytes are a key"))
+}
+
 /// Two computers that differ in everything.
 fn computers() -> [PeerEpoch; 2] {
-    ["a", "b"].map(|name| PeerEpoch {
-        fingerprint: name.repeat(32),
+    let [a, b] = computer_keys();
+    [("a", a), ("b", b)].map(|(name, key)| PeerEpoch {
+        fingerprint: key.fingerprint(),
         incarnation: format!("computer-{name}-incarnation"),
         ledger_epoch: format!("computer-{name}-epoch"),
     })

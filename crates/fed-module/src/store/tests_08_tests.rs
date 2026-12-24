@@ -120,8 +120,15 @@
             /// Not `open_for_serving`: at each start of the module that gives this
             /// computer a new incarnation and epoch, so that a restored backup
             /// never repeats a number. The rules here hold within one of them.
+            ///
+            /// The answers of a computer that isn't paired are recorded without
+            /// their bodies, so the two computers of the rules are paired.
             fn open(&self) -> Arc<FedStore> {
-                Arc::new(FedStore::open(&descriptor(&self.0)).unwrap())
+                let store = FedStore::open(&descriptor(&self.0)).unwrap();
+                for key in cortexkit_fed_client::store_rules::computer_keys() {
+                    store.pair_device_for_test(key).unwrap();
+                }
+                Arc::new(store)
             }
         }
 
