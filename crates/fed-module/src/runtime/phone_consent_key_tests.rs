@@ -96,6 +96,7 @@ impl ConsentPeer {
             session.admission_generation,
             &session.release_build,
             pairing_counter,
+            &[],
         );
         session.pairing_counter = pairing_counter;
         dispatch.set_scripted_outcome(DispatchOutcome::Response {
@@ -143,6 +144,22 @@ impl ConsentPeer {
             output,
             events,
         }
+    }
+
+    /// Serve subscriptions as on a session whose hello listed
+    /// `presence-marks-v1`.
+    fn announce_presence_marks(&mut self) {
+        self.session.subscriptions = session_subscription_relay(
+            &self.session.shared,
+            &self.session.peer,
+            &self.session.negotiated,
+            &self.session.handle,
+            &self.harness.admission,
+            self.session.admission_generation,
+            &self.session.release_build,
+            self.session.pairing_counter,
+            &[fed_core::session::FEATURE_PRESENCE_MARKS_V1.to_owned()],
+        );
     }
 
     async fn call(&mut self, seq: u64, body: serde_json::Value) -> OutboundCallFrame {
@@ -1663,6 +1680,54 @@ async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admissi
             frame.header
         );
         caller.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn presence_marks_are_served_only_if_this_sessions_hello_listed_them() {
+    for announced in [false, true] {
+        let mut phone = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+        if announced {
+            phone.announce_presence_marks();
+        }
+        assert_eq!(phone.call(1, register()).await.kind, "response");
+        phone
+            .session
+            .subscriptions
+            .on_subscribe(
+                1,
+                "callosum".into(),
+                presence::WATCH.into(),
+                br#"{"marks":true}"#.to_vec(),
+            )
+            .await;
+        let open = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
+        assert_eq!(open.header, FedHeader::Open { id: 1 });
+        if announced {
+            let mark = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
+            assert!(matches!(mark.header, FedHeader::Notice { id: 1, .. }));
+            assert_eq!(mark.body, br#"{"replayed":true}"#);
+        }
+
+        let registry = Arc::clone(phone.dispatch.presence().unwrap());
+        let id = "00000000000000000000000000000035";
+        let req = PresenceRequest::new(
+            id.into(),
+            phone.harness.peer_public.fingerprint(),
+            "Confirm this action".into(),
+            "example-module".into(),
+            fed_core::time::now_ms() + 30_000,
+        );
+        let cancel = CancellationToken::new();
+        let request_cancel = cancel.clone();
+        let task = tokio::spawn(async move { registry.request(req, request_cancel).await });
+        let notice = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
+        let shown: serde_json::Value = serde_json::from_slice(&notice.body).unwrap();
+        assert_eq!(shown["request_id"], id);
+        assert_eq!(shown.get("remaining_ms").is_some(), announced, "{shown}");
+        cancel.cancel();
+        assert_eq!(task.await.unwrap().reason.as_deref(), Some("withdrawn"));
+        phone.cleanup();
     }
 }
 

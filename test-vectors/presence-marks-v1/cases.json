@@ -1,0 +1,112 @@
+{
+  "hello_feature": "presence-marks-v1",
+  "nothing_to_replay": {
+    "notices": [
+      {
+        "computer_time_ms": 1796687700000,
+        "notice": {
+          "replayed": true
+        }
+      }
+    ],
+    "request": {
+      "method": "callosum.presence_watch",
+      "params": {
+        "any_device": true,
+        "marks": true,
+        "reviews": true
+      }
+    }
+  },
+  "version": "presence-marks-v1",
+  "watch": {
+    "notices": [
+      {
+        "computer_time_ms": 1796687712345,
+        "notice": {
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 1796687990000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 277655,
+          "request_id": "00000000000000000000000000000001",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        }
+      },
+      {
+        "computer_time_ms": 1796687712345,
+        "notice": {
+          "any_device": true,
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Example Computer",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 1796687990000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 277655,
+          "request_id": "00000000000000000000000000000002",
+          "request_ref": "f6ed2e655ba57e384dcb8add259be67e",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        }
+      },
+      {
+        "computer_time_ms": 1796687712345,
+        "notice": {
+          "any_device": true,
+          "asked_by": "Example Module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Example Computer",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 1796687990000,
+          "opened_by": "Example App",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 277655,
+          "request_id": "00000000000000000000000000000003",
+          "request_ref": "04b68a9dde3e2c4bc13aeb5ea520bf3c",
+          "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgTW9kdWxlIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg3OTkwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiRXhhbXBsZSBBcHAiLCJyZXF1ZXN0X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJyZXZpZXciOnsiZm9ybWF0Ijoib3BlcmF0b3ItcmV2aWV3L3YxIiwic2VjdGlvbnMiOlt7ImVudHJpZXMiOlt7ImRldGFpbCI6IkV4YW1wbGUgb25seSIsImxhYmVsIjoiU2FtcGxlIHNldHRpbmcifV0sImhlYWRpbmciOiJFeGFtcGxlIHNldHRpbmdzIn1dLCJ0aXRsZSI6IkVuYWJsZSBleGFtcGxlIHNldHRpbmdzIn0sInN1bW1hcnkiOiJFbmFibGUgZXhhbXBsZSBzZXR0aW5ncyJ9",
+          "review_digest": "572fde0a6aab5aae61ff22553cc36ef60d0b441dbac62bfa99178c467c60e042",
+          "scope": "any",
+          "summary": "Enable example settings"
+        }
+      },
+      {
+        "computer_time_ms": 1796687712345,
+        "notice": {
+          "replayed": true
+        }
+      },
+      {
+        "computer_time_ms": 1796687720000,
+        "notice": {
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 1796687990000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "remaining_ms": 270000,
+          "request_id": "00000000000000000000000000000004",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        }
+      },
+      {
+        "computer_time_ms": 1796687725000,
+        "notice": {
+          "ended": "answered",
+          "request_id": "00000000000000000000000000000004"
+        }
+      }
+    ],
+    "request": {
+      "method": "callosum.presence_watch",
+      "params": {
+        "any_device": true,
+        "marks": true,
+        "reviews": true
+      }
+    }
+  }
+}

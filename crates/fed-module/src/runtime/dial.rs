@@ -2502,6 +2502,7 @@ impl ConnectionManager {
         let peer_fp = peer.public_key.fingerprint();
         let negotiated = prepared.negotiated.clone();
         let local_max_in_flight = prepared.ours.max_in_flight as usize;
+        let offered_features = prepared.ours.features.clone();
         let limits = prepared.limits;
         let session_peer = limits.map_or_else(
             || Arc::clone(&self.runtime.peer),
@@ -2658,6 +2659,7 @@ impl ConnectionManager {
                 admission_generation,
                 &release_build,
                 prepared.remote_pairing_generation,
+                &offered_features,
             ),
             handshake_hash,
             release_build,

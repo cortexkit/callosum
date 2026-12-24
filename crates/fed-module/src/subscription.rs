@@ -633,6 +633,8 @@ fn is_presence_watch(module: &str, op: &str) -> bool {
 /// bind identity.
 pub(crate) struct PeerWatchRoutes {
     peer_max_body_bytes: u64,
+    /// Whether our hello on this session listed `presence-marks-v1`.
+    presence_marks: bool,
     federated_peer: Option<fed_core::identity::PublicKey>,
     pairing_counter: Option<u64>,
     dispatch: Arc<ConsumerDispatchShared>,
@@ -681,6 +683,7 @@ impl PeerWatchRoutes {
             federated_peer: None,
             pairing_counter: None,
             peer_max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
+            presence_marks: false,
             dispatch,
             identity,
             release_proof: None,
@@ -705,6 +708,11 @@ impl PeerWatchRoutes {
 
     pub(crate) fn with_peer_max_body_bytes(mut self, cap: u64) -> Self {
         self.peer_max_body_bytes = cap;
+        self
+    }
+
+    pub(crate) fn with_presence_marks(mut self, announced: bool) -> Self {
+        self.presence_marks = announced;
         self
     }
 
@@ -822,7 +830,11 @@ impl WatchRoutes for PeerWatchRoutes {
             };
             let call: serde_json::Value =
                 serde_json::from_slice(&request).map_err(|_| FED_BAD_CALL)?;
-            let options = crate::presence::watch_params(&call["params"], self.peer_max_body_bytes);
+            let options = crate::presence::watch_params(
+                &call["params"],
+                self.peer_max_body_bytes,
+                self.presence_marks,
+            );
             return presence
                 .watch_opts(peer, self.pairing_counter, options)
                 .await
@@ -2575,8 +2587,8 @@ impl SubscriptionRelay {
         // queue, even when the queue is empty.
         let notice_limit = if is_presence_watch(&served.module, &served.op) {
             // A replay can deliver all held and device-route requests before
-            // the session's writer gets a turn.
-            crate::presence::MAX_REPLAY_NOTICES
+            // the session's writer gets a turn, and a mark after them.
+            crate::presence::MAX_QUEUED_NOTICES
         } else {
             RELAY_QUEUE_NOTICES
         };

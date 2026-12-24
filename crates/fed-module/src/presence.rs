@@ -49,7 +49,12 @@ const ALERT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const LATE_ALERT_MIN_LEFT: Duration = Duration::from_secs(10);
 const CONFIRMATION_WAITING: &str = "push.confirmation_waiting";
 const CONFIRMATION_ENDED: &str = "push.confirmation_ended";
-pub(crate) const MAX_REPLAY_NOTICES: usize = MAX_HELD + MAX_PENDING;
+const MAX_REPLAY_NOTICES: usize = MAX_HELD + MAX_PENDING;
+/// Tells a watch opened with `marks` that every request still open was sent.
+const REPLAYED_MARK: &[u8] = br#"{"replayed":true}"#;
+/// Room for a full replay and the mark after it. The replay is queued in one
+/// go, before anything reads the queue.
+pub(crate) const MAX_QUEUED_NOTICES: usize = MAX_REPLAY_NOTICES + 1;
 const MAX_ENDED_REFS: usize = 256;
 const ENDED_REF_TTL_MS: u64 = 300_000;
 const MAX_COMPUTER_NAME_CHARS: usize = 80;
@@ -62,7 +67,8 @@ const MAX_ENCODED_REVIEW_BYTES: usize = (MAX_REVIEW_BYTES * 4).div_ceil(3);
 // Repeated header strings fit inside the canonical byte cap. Leave room for
 // transport-only fields, identity bindings, and JSON member names.
 const MAX_REVIEW_NOTICE_BYTES: usize = MAX_ENCODED_REVIEW_BYTES + MAX_REVIEW_BYTES + 1024;
-const REVIEW_RELAY_QUEUE_BYTES: usize = MAX_REPLAY_NOTICES * MAX_REVIEW_NOTICE_BYTES;
+const REVIEW_RELAY_QUEUE_BYTES: usize =
+    MAX_REPLAY_NOTICES * MAX_REVIEW_NOTICE_BYTES + REPLAYED_MARK.len();
 /// Keep manifest advertisement and review watch opt-in in step.
 pub const REVIEWS_ADVERTISED: bool = true;
 
@@ -70,25 +76,47 @@ pub const REVIEWS_ADVERTISED: bool = true;
 pub(crate) struct WatchOptions {
     pub(crate) any_device: bool,
     pub(crate) review_cap: Option<u64>,
+    /// Send the time left with every request, and a mark after the replay.
+    /// Never stored: it says how this watch is served, not what it may get.
+    pub(crate) marks: bool,
 }
 
-pub(crate) fn watch_params(params: &Value, peer_max_body_bytes: u64) -> WatchOptions {
-    parse_watch_params(params, peer_max_body_bytes, REVIEWS_ADVERTISED)
+/// `marks_advertised` says whether this session's hello listed
+/// `presence-marks-v1`. Without it `marks` is an unknown member.
+pub(crate) fn watch_params(
+    params: &Value,
+    peer_max_body_bytes: u64,
+    marks_advertised: bool,
+) -> WatchOptions {
+    parse_watch_params(
+        params,
+        peer_max_body_bytes,
+        REVIEWS_ADVERTISED,
+        marks_advertised,
+    )
 }
 
-fn parse_watch_params(params: &Value, cap: u64, reviews_advertised: bool) -> WatchOptions {
+fn parse_watch_params(
+    params: &Value,
+    cap: u64,
+    reviews_advertised: bool,
+    marks_advertised: bool,
+) -> WatchOptions {
     let Some(fields) = params.as_object() else {
         return WatchOptions::default();
     };
     if fields.iter().any(|(name, value)| {
         value != &Value::Bool(true)
-            || !(name == "any_device" || (reviews_advertised && name == "reviews"))
+            || !(name == "any_device"
+                || (reviews_advertised && name == "reviews")
+                || (marks_advertised && name == "marks"))
     }) {
         return WatchOptions::default();
     }
     WatchOptions {
         any_device: fields.contains_key("any_device"),
         review_cap: fields.contains_key("reviews").then_some(cap),
+        marks: fields.contains_key("marks"),
     }
 }
 
@@ -364,6 +392,9 @@ struct RequestNotice<'a> {
     any_device: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<&'a str>,
+    // A review carries its own `remaining_ms`, for every watch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining_ms: Option<u64>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     review: Option<ReviewNotice<'a>>,
 }
@@ -469,13 +500,15 @@ impl Pending {
         computer: &'a str,
         owner: &'a CurrentPhone,
         fingerprint: &'a str,
+        marks: bool,
     ) -> RequestNotice<'a> {
         let fields = self.request.fields();
+        let remaining_ms = fields.expires_at_ms.saturating_sub((self.now_ms)());
         let review = self.request.review().map(|data| ReviewNotice {
             review: data.encoded,
             review_digest: data.digest,
             opened_by: data.opened_by,
-            remaining_ms: fields.expires_at_ms.saturating_sub((self.now_ms)()),
+            remaining_ms,
             scope: if self.request.is_any() {
                 ReviewScope::Any
             } else {
@@ -494,6 +527,7 @@ impl Pending {
             pairing_id: &owner.pairing_id,
             any_device: self.request.is_any().then_some(true),
             computer_name: self.request.computer_name(),
+            remaining_ms: (marks && review.is_none()).then_some(remaining_ms),
             review,
         }
     }
@@ -516,8 +550,10 @@ impl Pending {
         }
     }
 
-    fn notice_bytes(&self, computer: &str, owner: &CurrentPhone) -> Vec<u8> {
-        serde_json::to_vec(&self.notice(computer, owner, &owner.peer.fingerprint()))
+    /// The notice for one watch. A review's notice is the same with and
+    /// without `marks`.
+    fn notice_bytes(&self, computer: &str, owner: &CurrentPhone, marks: bool) -> Vec<u8> {
+        serde_json::to_vec(&self.notice(computer, owner, &owner.peer.fingerprint(), marks))
             .expect("serialize presence notice")
     }
 
@@ -662,7 +698,14 @@ impl State {
         });
     }
 
-    fn send(&mut self, owner: &CurrentPhone, purpose: Purpose, bytes: Vec<u8>) -> bool {
+    /// Send a notice to the device's watches. `bytes` builds it for a watch
+    /// with or without `marks`.
+    fn send(
+        &mut self,
+        owner: &CurrentPhone,
+        purpose: Purpose,
+        bytes: impl Fn(bool) -> Vec<u8>,
+    ) -> bool {
         // A watch that has stopped taking notices must reconnect for a fresh
         // list; it cannot hold up the other watches of the same device.
         let mut sent = false;
@@ -673,14 +716,19 @@ impl State {
             if !watch.receives(owner, purpose) {
                 return true;
             }
-            let delivered = watch.sender.try_send(bytes.clone()).is_ok();
+            let delivered = watch.sender.try_send(bytes(watch.options.marks)).is_ok();
             sent |= delivered;
             delivered
         });
         sent
     }
 
-    fn send_shared(&mut self, owner: &CurrentPhone, request_id: &str, bytes: Vec<u8>) -> bool {
+    fn send_shared(
+        &mut self,
+        owner: &CurrentPhone,
+        request_id: &str,
+        bytes: impl Fn(bool) -> Vec<u8>,
+    ) -> bool {
         let sent = self.send(owner, Purpose::AnyDevice, bytes);
         // A watch that could not take the notice is gone from the list now.
         for watch in &mut self.watches {
@@ -730,7 +778,7 @@ impl State {
         bytes: Vec<u8>,
     ) {
         if !matches!(purpose, Purpose::Review(_)) {
-            self.send(owner, purpose, bytes);
+            self.send(owner, purpose, |_| bytes.clone());
             for watch in &mut self.watches {
                 if watch.owner == *owner {
                     watch.sent.remove(request_id);
@@ -1392,7 +1440,7 @@ impl PresenceRegistry {
         let mut unreached_phones = Vec::new();
         match &pending.recipients {
             Recipients::Device(owner) => {
-                let bytes = pending.notice_bytes(&self.computer, owner);
+                let bytes = pending.notice_bytes(&self.computer, owner, false);
                 if is_review
                     && state.watched(owner, Purpose::Device)
                     && !state.review_watched(owner, &bytes)
@@ -1413,7 +1461,9 @@ impl PresenceRegistry {
                         return Err("not_connected");
                     }
                 } else {
-                    state.send(owner, purpose, bytes);
+                    state.send(owner, purpose, |marks| {
+                        pending.notice_bytes(&self.computer, owner, marks)
+                    });
                 }
             }
             Recipients::AnyDevice(_) => {
@@ -1425,7 +1475,7 @@ impl PresenceRegistry {
                         peer: candidate.peer,
                         pairing_id: candidate.pairing_id.clone(),
                     };
-                    let bytes = pending.notice_bytes(&self.computer, &owner);
+                    let bytes = pending.notice_bytes(&self.computer, &owner, false);
                     review_fits(candidate.review_cap, bytes.len())
                         || ((!candidate.phone || (self.release_proven)(candidate.peer))
                             && state.review_watched(&owner, &bytes))
@@ -1470,7 +1520,7 @@ impl PresenceRegistry {
                             let binding = DeviceBinding::from(candidate);
                             let owner = &binding.owner;
                             let (can_alert, reached) = if is_review {
-                                let bytes = pending.notice_bytes(&self.computer, owner);
+                                let bytes = pending.notice_bytes(&self.computer, owner, false);
                                 (
                                     review_fits(review_cap, bytes.len()),
                                     current && state.send_review(owner, &id, &bytes),
@@ -1480,11 +1530,9 @@ impl PresenceRegistry {
                                     opted_in,
                                     opted_in
                                         && current
-                                        && state.send_shared(
-                                            owner,
-                                            &id,
-                                            pending.notice_bytes(&self.computer, owner),
-                                        ),
+                                        && state.send_shared(owner, &id, |marks| {
+                                            pending.notice_bytes(&self.computer, owner, marks)
+                                        }),
                                 )
                             };
                             let alerted = phone && can_alert && !reached;
@@ -1633,7 +1681,7 @@ impl PresenceRegistry {
         let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
         // A reconnect can replay the whole hold set alongside its own
         // device-route requests before the transport starts reading.
-        let (sender, receiver) = mpsc::channel(MAX_REPLAY_NOTICES);
+        let (sender, receiver) = mpsc::channel(MAX_QUEUED_NOTICES);
         state.next_watch += 1;
         let id = state.next_watch;
         let mut watch = Watching {
@@ -1655,7 +1703,7 @@ impl PresenceRegistry {
             if !watch.receives(&watch.owner, purpose) {
                 continue;
             }
-            let bytes = pending.notice_bytes(&self.computer, &watch.owner);
+            let bytes = pending.notice_bytes(&self.computer, &watch.owner, options.marks);
             let is_review = matches!(purpose, Purpose::Review(_));
             if is_review && !watch.fits_review(&watch.owner, bytes.len()) {
                 continue;
@@ -1684,6 +1732,14 @@ impl PresenceRegistry {
             if is_review || pending.request.is_any() {
                 watch.sent.insert(request_id.clone());
             }
+        }
+        // The state stays locked until the watch is in the list, so a request
+        // is either in the replay above or comes after the mark, never both.
+        if options.marks {
+            watch
+                .sender
+                .try_send(REPLAYED_MARK.to_vec())
+                .expect("the mark fits the watch queue after a full replay");
         }
         state.watches.push(watch);
         Ok(Box::new(Watch {
@@ -1769,7 +1825,7 @@ impl PresenceRegistry {
             let still_wanted = match request.request.purpose() {
                 Purpose::Review(_) => review_fits(
                     review_cap,
-                    request.notice_bytes(&self.computer, owner).len(),
+                    request.notice_bytes(&self.computer, owner, false).len(),
                 ),
                 _ => opted_in,
             };
