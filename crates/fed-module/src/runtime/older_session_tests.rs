@@ -654,76 +654,38 @@ async fn a_goodbye_that_is_stuck_holds_up_the_new_session_for_two_seconds() {
     harness.cleanup();
 }
 
-/// Two computers get each other's connection at the same moment, as in
-/// [`two_computers_that_choose_at_the_same_moment_keep_the_same_connection`],
-/// after `prepare` has changed both.
-async fn kept_after_both_dialed(prepare: impl Fn(&Computer)) -> [Option<String>; 2] {
-    let (mut first, mut second) = (Computer::new().await, Computer::new().await);
-    prepare(&first);
-    prepare(&second);
-    let [near, far] = connection("0000000000000000000000000000000a").await;
-    let [other_near, other_far] = connection("0000000000000000000000000000000b").await;
-    tokio::join!(first.gets(near), second.gets(other_near));
-    tokio::join!(first.gets(other_far), second.gets(far));
-    let kept = [&first, &second].map(|computer| computer.kept().map(str::to_owned));
-    for mut computer in [first, second] {
-        if let Some(session) = computer.active.take() {
-            session.handle.fence();
-        }
-        computer.harness.cleanup();
-    }
-    kept
-}
-
-/// A computer that was paired before classes existed has none. Nobody answers on
-/// its connection either while it chooses.
+/// Computers that were paired before there were classes have none. Nobody
+/// answers on their connection either while they choose.
 #[tokio::test(start_paused = true)]
 async fn two_computers_without_a_class_that_dial_at_once_keep_the_same_connection() {
-    let without_a_class = |computer: &Computer| {
+    let (mut first, mut second) = (Computer::new().await, Computer::new().await);
+    for computer in [&first, &second] {
         let entry = RosterEntry::local(LocalTrust::Verified, 2);
         assert_eq!(entry.device_class, None);
         computer.harness.admission.publish_roster_entry(entry);
-    };
-    // One connection alone is admitted, so a failure below is about the choice.
-    let mut alone = Computer::new().await;
-    without_a_class(&alone);
-    let [near, _far] = connection("0000000000000000000000000000000c").await;
-    alone.gets(near).await;
-    assert!(alone.kept().is_some());
-    alone.active.take().unwrap().handle.fence();
-    alone.harness.cleanup();
+    }
+    let [near, far] = connection("0000000000000000000000000000000a").await;
+    let [other_near, other_far] = connection("0000000000000000000000000000000b").await;
+    first.gets(near).await;
+    second.gets(other_near).await;
+    assert!(first.kept().is_some() && second.kept().is_some());
 
-    let kept = kept_after_both_dialed(without_a_class).await;
-    assert!(
-        kept[0].is_some() && kept[0] == kept[1],
-        "each computer kept: {kept:?}"
-    );
+    tokio::join!(first.gets(other_far), second.gets(far));
+    assert!(first.kept().is_some());
+    assert_eq!(first.kept(), second.kept());
+    for mut computer in [first, second] {
+        computer.active.take().unwrap().handle.fence();
+        computer.harness.cleanup();
+    }
 }
 
-/// Each computer has sent the other one a change whose outcome it doesn't know
-/// yet, so each asks about it first on the connection that it dialed.
+/// These devices never dial a computer that dials them, so silence means that
+/// they are gone.
 #[tokio::test(start_paused = true)]
-async fn two_computers_with_open_changes_that_dial_at_once_keep_the_same_connection() {
-    let kept = kept_after_both_dialed(|computer| {
-        let store = &computer.harness.store;
-        let effect = EffectRef {
-            incarnation: store.incarnation().to_string(),
-            seq: 1,
-        };
-        store
-            .send_log_intent(
-                &computer.manager.peer().public_key.fingerprint(),
-                "peer-incarnation",
-                "peer-ledger-epoch",
-                &effect,
-                "remote",
-                "mutate",
-            )
-            .unwrap();
-    })
-    .await;
-    assert!(
-        kept[0].is_some() && kept[0] == kept[1],
-        "each computer kept: {kept:?}"
-    );
+async fn a_phone_or_an_app_that_said_nothing_yet_has_to_answer() {
+    for class in [DeviceClass::Phone, DeviceClass::Sim, DeviceClass::App] {
+        let peer = SilentPeer::new(&[FEATURE_ECHO_V1], class).await;
+        assert!(!peer.asked_after(NOW).await.0, "{class:?}");
+        peer.end();
+    }
 }

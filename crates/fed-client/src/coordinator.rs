@@ -443,6 +443,8 @@ struct ChangePlace {
 }
 
 impl ChangePlace {
+    /// Nothing more is to be done about the change on this session, so its end
+    /// is no reason to replace the session.
     fn settled(&self) {
         self.settled.store(true, Ordering::Release);
     }
@@ -898,6 +900,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     _place: place,
                 }),
                 effect: effect.clone(),
+                settled_before: None,
                 peer: session.peer.clone(),
                 handle: session.handle.clone(),
                 phase: MutationPhase::Queued,
@@ -1089,6 +1092,8 @@ pub(crate) struct OriginMutation<S> {
     work: Arc<Work>,
     place: Arc<ChangePlace>,
     effect: EffectRef,
+    /// How far the changes before this one were settled when it was recorded.
+    settled_before: Option<EffectRef>,
     peer: PeerEpoch,
     handle: SessionHandle,
     phase: MutationPhase,
@@ -1107,10 +1112,21 @@ impl<S: ClientStore> OriginMutation<S> {
         let held = slot.clone();
         let intent_store = Arc::clone(store);
         let intent_peer = peer.clone();
-        let effect = work
+        let (effect, settled_before) = work
             .blocking(move || {
                 // Keep the whole slot until the row is saved.
                 let held = held;
+                // Read first, so that a failure here leaves no row behind. The
+                // change can go without it.
+                let settled_before = crate::read_epoch_watermark(
+                    intent_store.as_ref(),
+                    &intent_peer.fingerprint,
+                    &intent_peer.ledger_epoch,
+                )
+                .unwrap_or_else(|error| {
+                    log_unread_watermark(&error);
+                    None
+                });
                 let effect = EffectRef {
                     incarnation: intent_store.local_identity()?.incarnation,
                     seq: intent_store.next_sequence()?,
@@ -1119,7 +1135,7 @@ impl<S: ClientStore> OriginMutation<S> {
                 // A place is for one change, so this is still empty.
                 let _ = held.place.effect.set(effect.clone());
                 intent_store.record_intent(&intent_peer, &effect, &module, &name)?;
-                Ok::<_, StoreError>(effect)
+                Ok::<_, StoreError>((effect, settled_before))
             })
             .await??;
         Ok(Self {
@@ -1127,6 +1143,7 @@ impl<S: ClientStore> OriginMutation<S> {
             work: Arc::clone(work),
             place: Arc::clone(&slot.place),
             effect,
+            settled_before,
             peer,
             handle: session.handle.clone(),
             phase: MutationPhase::Unwritten,
@@ -1140,6 +1157,13 @@ impl<S: ClientStore> OriginMutation<S> {
     /// The durable effect identifier to put in the call frame.
     pub(crate) fn effect(&self) -> &EffectRef {
         &self.effect
+    }
+
+    /// The settled prefix for the call frame, so that the computer can forget
+    /// the changes before this one. An app that never pauses sends no keepalive,
+    /// which would say the same.
+    pub(crate) fn settled_before(&self) -> Option<&EffectRef> {
+        self.settled_before.as_ref()
     }
 
     /// Queue the call once on the session used to log the intent. The supplied
@@ -1275,6 +1299,12 @@ impl<S: ClientStore> OriginMutation<S> {
                     publish_watermark(self.store, &self.work, self.peer, self.handle);
                     return Ok(settlement);
                 }
+                Some(LiveReconcile::LeftOut { kind }) => {
+                    // The change is over, so its turn is, too. Its row stays for
+                    // a later session, and this one goes on.
+                    self.place.settled();
+                    return Ok(RecoverySettlement::LeftOut { kind });
+                }
                 Some(LiveReconcile::Fallback(result)) => break result,
             }
         };
@@ -1360,11 +1390,13 @@ fn publish_watermark<S: ClientStore>(
                 let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(watermark)).await;
             }
             Ok(None) | Err(CoordinatorError::Stopped) => {}
-            Err(error) => {
-                tracing::warn!(target: "fed_client", %error, "cannot read the settled watermark");
-            }
+            Err(error) => log_unread_watermark(&error),
         }
     });
+}
+
+fn log_unread_watermark(error: &dyn Error) {
+    tracing::warn!(target: "fed_client", %error, "cannot read the settled watermark");
 }
 
 #[cfg(test)]

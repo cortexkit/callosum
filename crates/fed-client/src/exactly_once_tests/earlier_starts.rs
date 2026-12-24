@@ -77,25 +77,26 @@ async fn a_session_confirms_the_changes_of_earlier_starts_at_once() {
             .unwrap();
         let answered = tokio::time::Instant::now();
 
-        if v2 {
-            let SessionEvent::Keepalive {
-                confirmed_watermark: None,
-                confirmed_effects: Some(ranges),
-            } = next_event(&mut peer).await
-            else {
-                panic!("the first frame after recovery confirms the earlier starts");
-            };
-            assert!(answered.elapsed() < Duration::from_secs(1));
-            let expected: Vec<_> = earlier[..MAX_CONFIRMED_RANGES]
-                .iter()
-                .map(|settled| ConfirmedRange {
-                    incarnation: settled.incarnation.clone(),
-                    from: 0,
-                    to: settled.seq,
-                })
-                .collect();
-            assert_eq!(ranges, expected);
-        }
+        // It also says what this start has settled. Older computers understand
+        // only that part.
+        let SessionEvent::Keepalive {
+            confirmed_watermark: Some(present),
+            confirmed_effects,
+        } = next_event(&mut peer).await
+        else {
+            panic!("the first frame after recovery confirms what is settled");
+        };
+        assert!(answered.elapsed() < Duration::from_secs(1));
+        assert_eq!(present, unsettled);
+        let expected: Vec<_> = earlier[..MAX_CONFIRMED_RANGES]
+            .iter()
+            .map(|settled| ConfirmedRange {
+                incarnation: settled.incarnation.clone(),
+                from: 0,
+                to: settled.seq,
+            })
+            .collect();
+        assert_eq!(confirmed_effects, v2.then_some(expected));
         timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
 
         // Every second regular keepalive carries one of them as a watermark, the

@@ -2529,6 +2529,10 @@ pub(crate) mod tests {
     mod older_session_tests {
         include!("runtime/older_session_tests.rs");
     }
+
+    mod change_confirmation_tests {
+        include!("runtime/change_confirmation_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2822,6 +2826,7 @@ source_files!(
         "runtime/catalog_restart_tests.rs",
         "runtime/restart_goodbye_tests.rs",
         "runtime/older_session_tests.rs",
+        "runtime/change_confirmation_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
         "runtime/device_removed_tests.rs",
         "runtime/dial_planning_churn_tests.rs",

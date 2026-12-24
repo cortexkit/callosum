@@ -3,8 +3,8 @@
 
 use super::{
     arriving_answers::{
-        assert_took, read, recorded, reply, reply_without_body, secs, Change, Keys, Opening,
-        SlowComputer,
+        assert_took, read, recorded, reply, reply_without_body, secs, too_long, Change, Keys,
+        Opening, SlowComputer,
     },
     *,
 };
@@ -604,15 +604,13 @@ impl Pair {
 #[tokio::test(start_paused = true)]
 async fn an_app_that_is_never_quiet_for_long_still_confirms_its_changes() {
     let mut pair = Pair::new().await;
-    for _ in 0..200 {
+    for number in 1..=200 {
         let (change, effect) = pair.out(named("upload")).await;
+        let confirmed = pair.computer.confirmed.last().map(|settled| settled.seq);
+        assert_eq!(confirmed, (number > 1).then(|| number - 1));
         pair.answered(change, &effect).await;
         pair.is_quiet_for(secs(5)).await;
     }
-    assert!(
-        !pair.computer.confirmed.is_empty(),
-        "200 changes are settled, and the computer heard of none of them in 1,000 seconds"
-    );
 }
 
 /// The same for an app that is open for a few seconds each time. Its store keeps
@@ -621,23 +619,20 @@ async fn an_app_that_is_never_quiet_for_long_still_confirms_its_changes() {
 #[tokio::test(start_paused = true)]
 async fn an_app_that_is_open_for_seconds_only_still_confirms_its_changes() {
     let mut pair = Pair::new().await;
-    let mut confirmed = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..3 {
         let (change, effect) = pair.out(named("a")).await;
         pair.answered(change, &effect).await;
         pair.is_quiet_for(secs(10)).await;
-        confirmed.append(&mut pair.computer.confirmed);
+        assert_ne!(pair.computer.confirmed.last(), Some(&effect));
         let opening = pair.reconnect().await;
         // The library checks that the computer still has the newest change.
         pair.computer.asked_about(&effect).await;
         pair.computer.send(&recorded(&effect), b"done").await;
         pair.catalogs += 1;
         pair.session = pair.computer.opened(opening, pair.catalogs).await;
+        pair.is_quiet_for(secs(1)).await;
+        assert_eq!(pair.computer.confirmed, [effect]);
     }
-    assert!(
-        !confirmed.is_empty(),
-        "the computer heard of none of 20 settled changes on 20 connections of 10 seconds"
-    );
 }
 
 /// An app may lower the largest answer that it takes, for example in an update
@@ -646,19 +641,30 @@ async fn an_app_that_is_open_for_seconds_only_still_confirms_its_changes() {
 #[tokio::test(start_paused = true)]
 async fn an_outcome_that_no_longer_fits_does_not_keep_the_app_from_connecting() {
     let mut pair = Pair::new().await;
-    let (_change, effect) = pair.out(named("a")).await;
+    let (change, effect) = pair.out(named("a")).await;
     let opening = pair.reconnect().await;
     pair.computer.asked_about(&effect).await;
-    let too_long = effect_status_result_header(
-        &effect.incarnation,
-        effect.seq,
-        EPOCH,
-        EffectStatusKind::Recorded,
-        Some(CallFrameKind::Response),
-        true,
-        true,
-    );
-    pair.computer.send(&too_long, b"").await;
-    let opened = opening.await.unwrap();
-    assert!(opened.is_ok(), "{:?}", opened.err());
+    pair.computer.send(&too_long(&effect), b"").await;
+    let error = told_that_it_failed(change, MutationVerdict::Unknown).await;
+    assert_eq!(unknown_cause(&error), UnknownCause::AnswerLeftOut);
+    assert!(error.to_string().contains("the change ran"), "{error}");
+
+    // Other changes go on, also one that waited for this one.
+    pair.goes_on(opening, 2).await;
+    let (after, after_effect) = pair.out(named("a")).await;
+    pair.answered(after, &after_effect).await;
+    // It isn't asked about again on this connection, and it isn't confirmed.
+    pair.nothing_arrives().await;
+    assert!(pair.is_unsettled(&effect).await);
+    assert!(pair.computer.confirmed.is_empty());
+
+    // The app allows long answers again.
+    let opening = pair.reconnect().await;
+    pair.computer.asked_about(&after_effect).await;
+    pair.computer.send(&recorded(&after_effect), b"done").await;
+    pair.computer.asked_about(&effect).await;
+    pair.computer.send(&recorded(&effect), b"long").await;
+    pair.goes_on(opening, 4).await;
+    let state = row_state(&pair.client, effect).await;
+    assert!(matches!(state, SendLogState::Recorded { body: Some(body), .. } if body == b"long"));
 }

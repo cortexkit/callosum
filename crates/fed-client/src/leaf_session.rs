@@ -43,33 +43,41 @@ use crate::{
     PendingStatusQueries,
 };
 
-/// Tell the computer what this device had settled before it was started, so that
-/// the computer can forget it. A failure means that the session is over, and
-/// the next one says it again.
-async fn confirm_earlier(
+/// Tell the computer what this device has settled, so that the computer can
+/// forget it: `current` for this incarnation of the store, and `earlier` for
+/// those before it. A failure means that the session is over, and the next one
+/// says it again.
+async fn confirm_settled(
     handle: &SessionHandle,
     negotiated: &NegotiatedSession,
-    watermarks: Vec<EffectRef>,
+    current: Option<EffectRef>,
+    earlier: Vec<EffectRef>,
 ) {
     // All at once in one frame: an app may be open for a few seconds only.
-    if negotiated.peer_supports_effects_v2() {
-        let ranges: Vec<_> = watermarks
-            .iter()
-            .map(|settled| ConfirmedRange {
-                incarnation: settled.incarnation.clone(),
-                from: 0,
-                to: settled.seq,
-            })
-            .collect();
+    let ranges: Vec<_> = earlier
+        .iter()
+        .filter(|_| negotiated.peer_supports_effects_v2())
+        .map(|settled| ConfirmedRange {
+            incarnation: settled.incarnation.clone(),
+            from: 0,
+            to: settled.seq,
+        })
+        .collect();
+    if current.is_some() || !ranges.is_empty() {
         let frame = OutboundFrame {
-            header_json: keepalive_header_with_confirmations(None, &ranges),
+            header_json: keepalive_header_with_confirmations(current.as_ref(), &ranges),
             body: Vec::new(),
         };
         let _ = timeout(QUEUE_TIMEOUT, handle.send(frame)).await;
     }
     // And one by one on later keepalives. Only a watermark lets the computer
     // forget a change whose outcome it lost itself, in a crash.
-    let _ = timeout(QUEUE_TIMEOUT, handle.set_prior_watermarks(watermarks)).await;
+    if !earlier.is_empty() {
+        let _ = timeout(QUEUE_TIMEOUT, handle.set_prior_watermarks(earlier)).await;
+    }
+    if let Some(current) = current {
+        let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(current)).await;
+    }
 }
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -385,14 +393,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 })
                 .await
             {
-                Ok((watermark, earlier)) => {
-                    if !earlier.is_empty() {
-                        confirm_earlier(&session.handle, &negotiated, earlier).await;
-                    }
-                    if let Some(watermark) = watermark {
-                        let _ =
-                            timeout(QUEUE_TIMEOUT, session.handle.set_watermark(watermark)).await;
-                    }
+                Ok((current, earlier)) => {
+                    confirm_settled(&session.handle, &negotiated, current, earlier).await;
                 }
                 Err(error) => {
                     tracing::error!(target: "fed_client", %error, "leaf session watermark load failed")

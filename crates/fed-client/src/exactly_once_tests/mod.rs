@@ -3203,7 +3203,16 @@ async fn assert_leaf_startup_recovery(v2: bool) {
     }
     assert_eq!(
         client.keepalive_confirmations(&session).await.unwrap(),
-        (Some(unsettled), None)
+        (Some(unsettled.clone()), None)
+    );
+    // The session starts by confirming what recovery has just settled.
+    let started = timeout(GUARD, peer.events.recv()).await.unwrap().unwrap();
+    assert!(
+        matches!(&started, SessionEvent::Keepalive {
+            confirmed_watermark: Some(settled),
+            confirmed_effects: None,
+        } if *settled == unsettled),
+        "{started:?}"
     );
     let call = tokio::spawn({
         let client = Arc::clone(&client);

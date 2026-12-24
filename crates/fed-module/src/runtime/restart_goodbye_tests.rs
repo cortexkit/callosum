@@ -48,17 +48,19 @@ impl Instance {
             peer["address"] = address.to_string().into();
         }
         let profile = Profile::parse(&json!({"peers": [peer]}).to_string(), key.public()).unwrap();
-        let shared = Arc::new(Shared::for_test(
-            Arc::clone(key),
-            profile,
-            Arc::clone(store),
-            root,
-        ));
+        let shared = Shared::for_test(Arc::clone(key), profile, Arc::clone(store), root);
+        Self::run(shared, device, listener)
+    }
+
+    /// Serve `device` as this program's settings say.
+    pub(super) fn run(shared: Shared, device: PublicKey, listener: TcpListener) -> Self {
+        let shared = Arc::new(shared);
         shared
             .catalog_tx
             .send_replace(Some(Ok(Arc::new(local_catalog(1)))));
         let (runtimes, router, control) = build_runtimes_with_control(Arc::clone(&shared));
-        control.publish_roster_entry_startup(device, store.roster_entry(device).unwrap().unwrap());
+        let entry = shared.store.roster_entry(device).unwrap().unwrap();
+        control.publish_roster_entry_startup(device, entry);
         let address = listener.local_addr().unwrap();
         let mut tasks: Vec<_> = runtimes
             .into_iter()
@@ -66,7 +68,7 @@ impl Instance {
             .collect();
         tasks.push(tokio::spawn(run_listener(
             listener,
-            Arc::clone(key),
+            Arc::clone(&shared.keypair),
             vec![device],
             Arc::new(router),
             Default::default(),

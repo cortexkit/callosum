@@ -39,7 +39,8 @@ pub(super) struct SlowComputer {
     noise: NoiseSession,
     assembler: FrameAssembler,
     frames: VecDeque<FedFrame>,
-    /// The settled prefixes that the phone has confirmed.
+    /// The settled prefixes that the phone has confirmed, with a keepalive or
+    /// with a change.
     pub(super) confirmed: Vec<EffectRef>,
 }
 
@@ -150,6 +151,13 @@ impl SlowComputer {
                     confirmed_watermark,
                     ..
                 } => self.confirmed.extend(confirmed_watermark),
+                FedHeader::Call {
+                    ref confirmed_watermark,
+                    ..
+                } => {
+                    self.confirmed.extend(confirmed_watermark.clone());
+                    return Some(frame);
+                }
                 _ => return Some(frame),
             }
         }
@@ -232,6 +240,20 @@ pub(super) fn recorded(effect: &EffectRef) -> Vec<u8> {
         EffectStatusKind::Recorded,
         Some(CallFrameKind::Response),
         false,
+        true,
+    )
+}
+
+/// The answer to a question about a change whose outcome is longer than the
+/// phone allows.
+pub(super) fn too_long(effect: &EffectRef) -> Vec<u8> {
+    effect_status_result_header(
+        &effect.incarnation,
+        effect.seq,
+        EPOCH,
+        EffectStatusKind::Recorded,
+        Some(CallFrameKind::Response),
+        true,
         true,
     )
 }

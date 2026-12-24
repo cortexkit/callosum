@@ -70,6 +70,15 @@ pub struct LeafDialConfig {
     /// a value outside that range counts as the nearest bound. The computer
     /// refuses a call whose reply is larger with `fed_body_too_large`. Lower
     /// it on a device with little memory.
+    ///
+    /// Better choose it once than lower it later, for example in an update of
+    /// the app. If the answer to a change got lost with its connection and is
+    /// longer than the new limit, the computer can't hand it over any more. The
+    /// change ran, but its outcome stays unknown until the limit is raised
+    /// again ([`UnknownCause::AnswerLeftOut`](crate::UnknownCause::AnswerLeftOut)).
+    /// Until then the computer also keeps all later changes made under the same
+    /// incarnation of the store, and it refuses new ones when its record is
+    /// full.
     pub max_body_bytes: u64,
 }
 

@@ -1022,6 +1022,12 @@ impl ReexportHandler {
                                     "fed_dispatch_ambiguous",
                                     "recovery could not prove the dispatch outcome",
                                 ),
+                                RecoverySettlement::LeftOut { .. } => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_body_too_large",
+                                    "the call ran, but its answer is longer than this computer allows",
+                                ),
                             }
                         }
                         OutboundReply::SentCallLost(error_body) => {
@@ -1250,7 +1256,11 @@ impl ReexportHandler {
                 None => LiveReconcile::Fallback(ReconcileResult::SessionClosed),
             };
             match outcome {
-                LiveReconcile::Settled(_) => mutation.guard.disarm(),
+                // An answer that is too long for this session stays for a later
+                // one. The call is over either way.
+                LiveReconcile::Settled(_) | LiveReconcile::LeftOut { .. } => {
+                    mutation.guard.disarm()
+                }
                 LiveReconcile::Fallback(result) => {
                     tracing::warn!(target: "runtime", effect_id = %effect, detail = ?result,
                         "could not settle a call on the live session; ending the session for reconnect recovery");
