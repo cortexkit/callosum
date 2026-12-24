@@ -299,8 +299,15 @@ pub(crate) async fn pair_computer(
                 )
                 .map_err(io)?;
                 output.flush().map_err(io)?;
-                if connects_soon(ops, &fingerprint).await {
+                if let Some(inventory) = connects_soon(ops, &fingerprint).await {
                     writeln!(output, "{name} paired too, and it's connected.").map_err(io)?;
+                    if let Some([_, switch, keep]) = hub_conflict_lines(&inventory, &fingerprint) {
+                        writeln!(
+                            output,
+                            "\nBoth computers have a message hub of their own. Keep one of them, so that what your computers share reaches both.\n{switch}\n{keep}"
+                        )
+                        .map_err(io)?;
+                    }
                     return Ok(true);
                 }
                 writeln!(
@@ -380,10 +387,11 @@ pub(crate) async fn pair_computer(
 /// first connection usually stands within a few seconds, also over the relay.
 const FIRST_CONNECTION_WAIT: Duration = Duration::from_secs(15);
 
-/// Whether the computer that was just paired connects within
-/// [`FIRST_CONNECTION_WAIT`]. Each computer accepts a session only from a device
-/// that it has paired itself, so a connection proves that both did.
-async fn connects_soon(ops: &impl PairOps, fingerprint: &str) -> bool {
+/// Wait up to [`FIRST_CONNECTION_WAIT`] until the computer that was just paired
+/// connects, and return the inventory that shows it. Each computer accepts a
+/// session only from a device that it has paired itself, so a connection proves
+/// that both did.
+async fn connects_soon(ops: &impl PairOps, fingerprint: &str) -> Option<Value> {
     let connected = async {
         loop {
             // A failed read says nothing about the other computer; ask again.
@@ -397,14 +405,14 @@ async fn connects_soon(ops: &impl PairOps, fingerprint: &str) -> bool {
                 })
             });
             if established {
-                return;
+                return inventory;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
     tokio::time::timeout(FIRST_CONNECTION_WAIT, connected)
         .await
-        .is_ok()
+        .ok()
 }
 
 /// The daemon's management surface, reached as its direct caller.
@@ -784,60 +792,62 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
             fed_core::pairing::display_safe(name)
         ));
     }
+    for device in hub_choices(inventory) {
+        let fingerprint = device["fingerprint"].as_str().unwrap_or_default();
+        lines.extend(
+            hub_conflict_lines(inventory, fingerprint)
+                .into_iter()
+                .flatten(),
+        );
+    }
+    (serde_json::json!({"hub": inventory["hub"]}), lines)
+}
+
+/// Three lines if the paired computer chose another hub than this one: which hub
+/// it chose, how to switch this computer to it, and how to keep this one's hub.
+fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3]> {
     let devices = hub_choices(inventory);
+    let device = devices
+        .iter()
+        .find(|device| device["fingerprint"].as_str() == Some(fingerprint))?;
+    let conflict = &device["hub_conflict"];
+    let theirs = conflict["their_hub_fingerprint"].as_str()?;
     let ours = inventory["hub"]["fingerprint"]
         .as_str()
         .or_else(|| inventory["unpaired_hub"]["fingerprint"].as_str())
         .unwrap_or("<your hub fingerprint>");
-    for device in &devices {
-        let conflict = &device["hub_conflict"];
-        let Some(theirs) = conflict["their_hub_fingerprint"].as_str() else {
-            continue;
-        };
-        let computer = device["name"].as_str().unwrap_or_else(|| {
-            device["fingerprint"]
-                .as_str()
-                .unwrap_or("the paired computer")
-        });
-        let computer = fed_core::pairing::display_safe(computer);
-        let paired_hub = devices
-            .iter()
-            .find(|hub| hub["fingerprint"].as_str() == Some(theirs));
-        let name = match paired_hub {
-            Some(hub) => hub["name"].as_str(),
-            None => conflict["their_hub_name"].as_str(),
-        }
-        .unwrap_or(theirs);
-        let safe_name = fed_core::pairing::display_safe(name);
-        lines.push(format!(
-            "Hub conflict: {computer} chose {safe_name} ({theirs})."
-        ));
-        if paired_hub.is_some() {
-            let argument = if name == safe_name
-                && name != "self"
-                && !name.starts_with('-')
-                && resolve_paired_device(&devices, name)
-                    .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
-            {
-                name
-            } else {
-                theirs
-            };
-            let argument = format!("'{}'", argument.replace('\'', "'\\''"));
-            lines.push(format!(
-                "To switch this computer, run: ck callosum hub set {argument}"
-            ));
-        } else {
-            lines.push(format!(
-                "To switch this computer, pair with {safe_name} first."
-            ));
-        }
-        // The other computer's display names may differ, but fingerprints do not.
-        lines.push(format!(
-            "To keep this computer's hub, run on {computer}: ck callosum hub set {ours}"
-        ));
+    let computer = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(fingerprint));
+    let paired_hub = devices
+        .iter()
+        .find(|hub| hub["fingerprint"].as_str() == Some(theirs));
+    let name = match paired_hub {
+        Some(hub) => hub["name"].as_str(),
+        None => conflict["their_hub_name"].as_str(),
     }
-    (serde_json::json!({"hub": inventory["hub"]}), lines)
+    .unwrap_or(theirs);
+    let safe_name = fed_core::pairing::display_safe(name);
+    let switch = if paired_hub.is_some() {
+        let argument = if name == safe_name
+            && name != "self"
+            && !name.starts_with('-')
+            && resolve_paired_device(&devices, name)
+                .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
+        {
+            name
+        } else {
+            theirs
+        };
+        let argument = format!("'{}'", argument.replace('\'', "'\\''"));
+        format!("To switch this computer, run: ck callosum hub set {argument}")
+    } else {
+        format!("To switch this computer, pair with {safe_name} first.")
+    };
+    Some([
+        format!("Hub conflict: {computer} chose {safe_name} ({theirs})."),
+        switch,
+        // The other computer's display names may differ, but fingerprints do not.
+        format!("To keep this computer's hub, run on {computer}: ck callosum hub set {ours}"),
+    ])
 }
 
 pub(super) fn run_hub(args: &[OsString], json: bool) -> Result<(), CliError> {

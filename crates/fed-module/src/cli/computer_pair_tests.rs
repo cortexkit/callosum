@@ -773,6 +773,48 @@ async fn pair_computer_leaves_out_the_recovery_once_the_other_computer_connects(
     }
 }
 
+/// Each computer picks itself as the hub while it's alone, so the first pairing
+/// is where a person meets the question which one to keep.
+#[tokio::test(start_paused = true)]
+async fn pair_computer_says_that_both_computers_have_a_hub() {
+    let build_box = "02d449a31fbb267c8f352e9968a79e3e";
+    let own = "33".repeat(16);
+    let ops = Inventories {
+        ops: FakeOps::new(vec![
+            serde_json::json!({"state": "code", "code": "082 917"}),
+            serde_json::json!({"state": "paired", "name": "Build box"}),
+        ]),
+        replies: Mutex::new(vec![Ok(serde_json::json!({
+            "hub": {"fingerprint": own},
+            "self": {"fingerprint": own, "account_name": "Laptop"},
+            "devices": [{
+                "fingerprint": build_box, "name": "Build box", "tunnel": "established",
+                "device_class": "computer", "trust": "verified",
+                "hub_conflict": {"their_hub_fingerprint": build_box},
+            }],
+        }))]),
+    };
+    let (sender, answers) = tokio::sync::mpsc::channel(1);
+    sender.send("y\n".to_string()).await.unwrap();
+    let mut output = Vec::new();
+    pair_computer(
+        &ops,
+        "Build box",
+        Some(true),
+        &mut TypedLines::Channel(answers),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.ends_with(&format!(
+            "it's connected.\n\nBoth computers have a message hub of their own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck callosum hub set 'Build box'\nTo keep this computer's hub, run on Build box: ck callosum hub set {own}\n"
+        )),
+        "{output}"
+    );
+}
+
 /// Another device paired here has the computer's ID: the person reads what to do
 /// if it's the computer's old entry, and what if the computer is a copy. The
 /// other computer says where to look.
