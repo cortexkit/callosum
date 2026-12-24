@@ -71,6 +71,7 @@ pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_wa
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
+pub(crate) mod account_online;
 pub mod admission;
 // The profile for approval keys has no caller yet: a phone with an Android
 // proof can't register one.
@@ -82,7 +83,6 @@ mod backoff;
 pub mod blocking;
 mod claims;
 pub mod cli;
-pub(crate) mod account_online;
 pub mod computer_pairing;
 pub mod computers_read;
 pub mod config_consent;
