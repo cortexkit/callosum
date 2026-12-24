@@ -573,6 +573,12 @@ fn parse_phone_operations(
             ignored = true;
             continue;
         };
+        // Every client drops a catalog entry whose name breaks these rules, so
+        // the phone could never call it (fed-wire §7.1: no dot in a tool's name).
+        let can_cross = match surface {
+            PhoneOperationSurface::Tool => fed_core::profile::valid_identifier(name),
+            PhoneOperationSurface::Management => fed_core::profile::valid_operation_name(name),
+        };
         let own_operation = entry.roles.iter().any(|role| match (surface, role) {
             (PhoneOperationSurface::Tool, ProviderRole::ToolProvider { tools, .. }) => {
                 tools.iter().any(|tool| tool.name == name)
@@ -584,6 +590,7 @@ fn parse_phone_operations(
             _ => false,
         });
         if !own_operation
+            || !can_cross
             || fed_core::profile::CONSUMED_SERVICES.contains(&entry.module_id.as_str())
             || (surface == PhoneOperationSurface::Management
                 && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
@@ -6978,6 +6985,30 @@ pub(crate) mod tests {
         ]}));
         let (operations, warning) = parse_phone_operations(&entry, Some(&declaration));
         assert!(operations.is_empty());
+        assert!(warning.is_some());
+    }
+
+    /// The same name as an operation is fine, and it's what the module should use.
+    #[test]
+    fn a_declared_tool_that_no_client_can_name_is_left_out() {
+        let mut tools = tool_role();
+        if let ProviderRole::ToolProvider { tools, .. } = &mut tools {
+            tools[0].name = "usage.get".into();
+        }
+        let entry = CatalogEntry::new(
+            "quota",
+            vec![tools, management_role(Concurrency::Serial)],
+            vec![],
+        );
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "usage.get", "audience": ["phone"]},
+            {"surface": "management", "name": "usage.get", "audience": ["phone"]}
+        ]}));
+        let (operations, warning) = parse_phone_operations(&entry, Some(&declaration));
+        assert_eq!(
+            operations.keys().collect::<Vec<_>>(),
+            [&(PhoneOperationSurface::Management, "usage.get".to_owned())]
+        );
         assert!(warning.is_some());
     }
 
