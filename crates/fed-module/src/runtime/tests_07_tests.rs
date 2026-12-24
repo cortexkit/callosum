@@ -1709,6 +1709,13 @@
     #[cfg(test)]
     #[tokio::test]
     async fn recovery_settles_retained_waiter_without_a_second_store_write() {
+        for left_out in [false, true] {
+            recovery_answers_a_retained_waiter(left_out).await;
+        }
+    }
+    /// With `left_out`, the outcome is longer than this session allows.
+    #[cfg(test)]
+    async fn recovery_answers_a_retained_waiter(left_out: bool) {
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let mut recovery_session = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let pending = pending_status_queries();
@@ -1764,14 +1771,14 @@
             },
             effect
         );
-        let body = b"recovered".to_vec();
+        let body = if left_out { Vec::new() } else { b"recovered".to_vec() };
         let header = effect_status_result_header(
             &effect.incarnation,
             effect.seq,
             "peer-ledger-epoch",
             EffectStatusKind::Recorded,
             Some(CallFrameKind::Response),
-            false,
+            left_out,
             true,
         );
         let frame = encode_frame(&header, &body).unwrap();
@@ -1786,14 +1793,17 @@
             OutboundReply::Recovery(RecoverySettlement::Recorded { binary: true,
                 kind: CallFrameKind::Response,
                 body: recovered,
-            }) => assert_eq!(recovered, body),
+            }) if !left_out => assert_eq!(recovered, body),
+            OutboundReply::Recovery(RecoverySettlement::LeftOut {
+                kind: CallFrameKind::Response,
+            }) if left_out => {}
             _ => panic!("expected typed recovery settlement"),
         }
         guard.accept_recovery_settlement();
         assert!(harness.admission.obligations_clear());
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "recorded"
+            if left_out { "intent" } else { "recorded" }
         );
         pump.abort();
         harness.cleanup();

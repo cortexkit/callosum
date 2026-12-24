@@ -1142,16 +1142,15 @@ mod tests {
                 .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
                 .await;
         }
-        harness
-            .send_status_with_body_omitted(
-                &effects[2],
-                EffectStatusKind::Recorded,
-                Some(CallFrameKind::Response),
-                true,
-                true,
-                vec![],
-            )
-            .await;
+        // The peer stays too busy for the third.
+        for asked in 1..=3 {
+            harness
+                .send_status(&effects[2], EffectStatusKind::Busy, None, true, vec![])
+                .await;
+            if asked < 3 {
+                assert_eq!(harness.next_status_query().await, effects[2]);
+            }
+        }
         assert_eq!(
             timeout(Duration::from_secs(30), recovery)
                 .await
@@ -1214,7 +1213,7 @@ mod tests {
             .send_status(&effects[0], EffectStatusKind::NotFound, None, true, vec![])
             .await;
 
-        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
         assert_eq!(harness.state(&effects[1]), "intent");
         for effect in [&effects[0], &effects[2], &effects[3]] {
             assert_eq!(
@@ -1543,7 +1542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recorded_body_omission_is_incomplete_and_never_settles_empty_bytes() {
+    async fn an_omitted_outcome_stays_open_and_never_settles_empty_bytes() {
         let mut harness = Harness::new().await;
         let effect = harness.insert_unsettled(4);
         let recovery = harness.spawn_recovery();
@@ -1559,12 +1558,27 @@ mod tests {
             )
             .await;
 
-        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
         // An omitted replay body cannot be corrupted into a recorded empty response.
-        assert_eq!(
-            harness.store.send_log_get(&effect).unwrap().unwrap().state,
-            "intent"
-        );
+        assert_eq!(harness.state(&effect), "intent");
+        assert_eq!(harness.watermark(), None);
+
+        // The next session asks again and may get it.
+        let recovery = harness.spawn_recovery();
+        assert_eq!(harness.next_status_query().await, effect);
+        harness
+            .send_status(
+                &effect,
+                EffectStatusKind::Recorded,
+                Some(CallFrameKind::Response),
+                true,
+                b"long".to_vec(),
+            )
+            .await;
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        let row = harness.store.send_log_get(&effect).unwrap().unwrap();
+        assert_eq!(row.outcome_body.as_deref(), Some(&b"long"[..]));
+        assert_eq!(harness.watermark(), Some(effect));
         harness.cleanup();
     }
 

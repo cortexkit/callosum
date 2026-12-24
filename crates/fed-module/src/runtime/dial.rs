@@ -2943,6 +2943,9 @@ impl ConnectionManager {
         }
         // The final scan is protected by the recovery lock, so activation cannot
         // observe Complete while a durable row or generation obligation remains.
+        // Only a row whose outcome is longer than this session allows stays: a
+        // connection without that one answer is better than none.
+        let left_out = permit.left_out();
         let store = Arc::clone(&self.runtime.shared.store);
         let peer_fp = peer_fp.to_owned();
         let admission = Arc::clone(&self.link.admission);
@@ -2957,7 +2960,15 @@ impl ConnectionManager {
             let _permit = permit;
             store
                 .send_log_unsettled_for_peer(&scan_peer_fp)
-                .map(|rows| rows.is_empty() && admission.obligations_clear())
+                .map(|rows| {
+                    let settled = rows.iter().all(|row| {
+                        left_out.contains(&EffectRef {
+                            incarnation: row.incarnation.clone(),
+                            seq: row.seq,
+                        })
+                    });
+                    settled && admission.obligations_clear()
+                })
         })
         .await;
         match scan {
@@ -3416,8 +3427,14 @@ impl ConnectionManager {
         // Two computers that dial each other at the same moment both have to
         // choose. Until the other one has chosen `session`, nothing reads or
         // answers there. Each would take its own older session for dead and keep
-        // the newer one, and those are two different ones.
-        if self.link.admission.is_computer() && !session.last_heard.was_heard() && heard_lately {
+        // the newer one, and those are two different ones. A computer that was
+        // paired before there were classes has none.
+        let entry = self.link.admission.roster_entry();
+        let may_be_a_computer = match entry.and_then(|entry| entry.device_class) {
+            Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App) => false,
+            Some(DeviceClass::Computer) | None => true,
+        };
+        if may_be_a_computer && !session.last_heard.was_heard() && heard_lately {
             return true;
         }
         match session.handle.echo(OLDER_ECHO_WAIT, OLDER_ECHO_WAIT).await {

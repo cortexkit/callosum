@@ -1725,6 +1725,67 @@
         assert!(harness.admission.obligations_clear());
         harness.cleanup();
     }
+    /// The change ran, but its answer is longer than this session allows. That
+    /// is no reason to end the session, and the next change goes out.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn an_answer_too_long_for_the_live_session_frees_the_lane() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let change = || {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            })
+        };
+        let guard = Duration::from_secs(30);
+        let first = change();
+        let (effect, _, _) = take_call(harness.next_peer_call_frame(guard).await);
+        let unsure = subc_protocol::ErrorBody::new("fed_deadline", "too late");
+        harness
+            .send_terminal(&effect, "error", serde_json::to_vec(&unsure).unwrap())
+            .await;
+        timeout(guard, first).await.unwrap().unwrap();
+        let next = change();
+        assert!(matches!(
+            harness.next_peer_non_keepalive().await.header,
+            FedHeader::EffectStatus { effect: asked } if asked == effect
+        ));
+        let header = effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            &harness.negotiated.peer_ledger_epoch,
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            true,
+            true,
+        );
+        let frame = encode_frame(&header, &[]).unwrap();
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+
+        let (next_effect, _, _) = take_call(harness.next_peer_call_frame(guard).await);
+        harness
+            .send_terminal(&next_effect, "response", b"next".to_vec())
+            .await;
+        assert_eq!(
+            timeout(guard, next).await.unwrap().unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"next".to_vec())
+        );
+        assert!(!harness.handle.is_closed());
+        assert!(harness.admission.obligations_clear());
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "intent"
+        );
+        harness.cleanup();
+    }
     /// When the live status query gets no answer within the recovery bound,
     /// the origin falls back to fencing the session and leaves the row,
     /// unsettled, to reconnect recovery, which then settles it.

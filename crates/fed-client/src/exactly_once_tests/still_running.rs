@@ -2,7 +2,7 @@
 //! connections. The computer is played by hand on a paused clock.
 
 use super::{
-    arriving_answers::{assert_took, recorded, reply, secs, Change, SlowComputer},
+    arriving_answers::{assert_took, recorded, reply, secs, too_long, Change, SlowComputer},
     several_changes::{
         named, not_found, questions, told_that_it_failed, told_that_it_ran, Pair, LATE_ANSWER,
         LONG_MS, SHORT_MS,
@@ -97,13 +97,16 @@ async fn a_change_in_turn_waits_for_one_that_runs_longer_than_its_caller() {
     pair.answered(now, &now_effect).await;
 
     assert!(!second.is_finished());
-    pair.asks_and_it_ran(&effect).await;
-    let second_effect = pair.arrives_as(4).await;
-    assert!(pair.is_recorded(&effect).await);
+    pair.computer.asked_about(&effect).await;
     assert!(
         pair.computer.confirmed.is_empty(),
         "a confirmation would let the computer forget the open change"
     );
+    pair.computer.send(&recorded(&effect), b"done").await;
+    let second_effect = pair.arrives_as(4).await;
+    assert!(pair.is_recorded(&effect).await);
+    // Now all three are settled, and the fourth says so.
+    assert_eq!(pair.computer.confirmed.last().unwrap().seq, 3);
     pair.answered(second, &second_effect).await;
     pair.nothing_arrives().await;
     assert_eq!(pair.computer.confirmed.last().unwrap().seq, 4);
@@ -447,4 +450,27 @@ async fn a_change_that_finishes_while_the_app_asks_is_settled_once() {
     told_that_it_ran(third).await;
     pair.asks_and_it_ran(&third_effect).await;
     pair.goes_on(opening, 4).await;
+}
+
+/// The change ends with an answer that is longer than this device allows. A
+/// later connection may bring it, and this one has other things to do.
+#[tokio::test(start_paused = true)]
+async fn a_change_that_ends_with_a_too_long_answer_frees_its_turn_and_keeps_the_session() {
+    let mut pair = Pair::new().await;
+    let (first, effect) = pair.out(named("a")).await;
+    pair.reconnect_while_it_runs(&effect).await;
+    let second = pair.change(named("a"));
+    pair.asks_and_it_runs(&effect).await;
+    pair.computer.asked_about(&effect).await;
+    assert!(!first.is_finished());
+    pair.computer.send(&too_long(&effect), b"").await;
+    let error = told_that_it_failed(first, MutationVerdict::Unknown).await;
+    assert_eq!(unknown_cause(&error), UnknownCause::AnswerLeftOut);
+
+    let second_effect = pair.arrives_as(2).await;
+    pair.answered(second, &second_effect).await;
+    pair.nothing_arrives().await;
+    assert!(!pair.session.handle.is_closed());
+    assert!(pair.is_unsettled(&effect).await);
+    assert!(pair.computer.confirmed.is_empty());
 }

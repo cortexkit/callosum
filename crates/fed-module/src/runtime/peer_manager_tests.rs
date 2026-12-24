@@ -110,8 +110,16 @@ async fn in_flight_dial_survives_events_that_yield_no_connection() {
             let (mut local_stream, mut remote_stream) = tokio::io::duplex(1 << 16);
             let pinned_peer = [peer_public];
             let (local_noise, remote_noise) = tokio::join!(
-                respond(&mut local_stream, std::sync::Arc::new(local_key.clone()), &pinned_peer),
-                initiate(&mut remote_stream, std::sync::Arc::new(peer_key.clone()), local_public),
+                respond(
+                    &mut local_stream,
+                    std::sync::Arc::new(local_key.clone()),
+                    &pinned_peer
+                ),
+                initiate(
+                    &mut remote_stream,
+                    std::sync::Arc::new(peer_key.clone()),
+                    local_public
+                ),
             );
             remote_noise.unwrap();
             manager.start_preparation(RawConnection {
@@ -160,9 +168,13 @@ async fn in_flight_dial_survives_events_that_yield_no_connection() {
             );
         }
 
-        respond(&mut accepted, std::sync::Arc::new(peer_key.clone()), &[local_public])
-            .await
-            .expect("the original dial must still be handshaking");
+        respond(
+            &mut accepted,
+            std::sync::Arc::new(peer_key.clone()),
+            &[local_public],
+        )
+        .await
+        .expect("the original dial must still be handshaking");
         let (manager, attempt) = timeout(Duration::from_secs(30), &mut dial)
             .await
             .unwrap_or_else(|_| panic!("{event:?}: the held dial did not finish"))
@@ -386,6 +398,65 @@ async fn a_contradiction_found_during_recovery_refuses_the_session() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// This computer takes shorter answers than when it made the change. It can't
+/// get this one, but everything else between the two computers has to work.
+#[tokio::test]
+async fn an_outcome_that_no_longer_fits_does_not_keep_two_computers_apart() {
+    let (root, store, mut manager, prepared, mut wire, _health) =
+        first_clean_activation_fixture().await;
+    let peer = manager.peer().public_key.fingerprint();
+    let epoch = prepared.negotiated.peer_ledger_epoch.clone();
+    let changes = [1, 2].map(|seq| EffectRef {
+        incarnation: store.incarnation().to_owned(),
+        seq,
+    });
+    for change in &changes {
+        store
+            .send_log_intent(&peer, INC_B, &epoch, change, "remote", "mutate")
+            .unwrap();
+    }
+    let activation = tokio::spawn(async move {
+        let recovery = ActivationRecovery::SynchronousReconnect;
+        let active = manager
+            .activate_prepared_with_recovery(prepared, recovery, None)
+            .await;
+        (manager, active)
+    });
+    let guard = Duration::from_secs(30);
+    for _ in &changes {
+        let FedHeader::EffectStatus { effect } = wire.next_effect_frame(guard).await.header else {
+            panic!("expected a question about a change");
+        };
+        let fits = effect == changes[1];
+        let header = fed_core::session::effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            &epoch,
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            !fits,
+            true,
+        );
+        let body: &[u8] = if fits { b"done" } else { b"" };
+        let reply = fed_core::frame::encode_frame(&header, body).unwrap();
+        wire.noise
+            .send_chunk(&mut wire.stream, &reply)
+            .await
+            .unwrap();
+    }
+
+    let (manager, active) = timeout(guard, activation).await.unwrap().unwrap();
+    assert!(active.is_some(), "the session must open");
+    let state = |change| store.send_log_get(change).unwrap().unwrap().state;
+    assert_eq!(state(&changes[0]), "intent");
+    assert_eq!(state(&changes[1]), "recorded");
+    assert_eq!(store.send_log_settled_watermark(&peer).unwrap(), None);
+    manager.runtime.shared.shutdown.cancel();
+    manager.close_active_for_shutdown(active, None).await;
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Activation answers a failed final scan with `fed_recovery_incomplete`
 /// alone, which names no cause. The store error must reach the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -413,7 +484,10 @@ async fn failed_final_activation_scan_logs_the_store_error() {
     .await
     .expect("activation did not finish");
 
-    assert!(active.is_none(), "a failed final scan must refuse activation");
+    assert!(
+        active.is_none(),
+        "a failed final scan must refuse activation"
+    );
     let text = log.text();
     assert!(
         text.contains("final unsettled send-log scan before activation failed")
@@ -448,7 +522,10 @@ async fn panicked_final_activation_scan_refuses_activation_and_logs_once() {
     .await
     .expect("activation did not finish");
 
-    assert!(active.is_none(), "a panicked final scan must refuse activation");
+    assert!(
+        active.is_none(),
+        "a panicked final scan must refuse activation"
+    );
     let text = log.text();
     assert_eq!(
         text.matches("a blocking task panicked task=\"recovery activation scan\" error=\"final scan seam panic\"")

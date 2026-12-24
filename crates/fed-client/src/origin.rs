@@ -223,7 +223,9 @@ pub enum OriginCallError {
     /// also after a reconnect or a restart of the app, for as long as the
     /// computer works on the change. It records in the store what it learns,
     /// which can also be that nobody knows. It never sends the change again. An
-    /// outcome that comes after this error isn't reported.
+    /// outcome that comes after this error isn't reported. With
+    /// [`UnknownCause::AnswerLeftOut`] the change ran, and only its answer is
+    /// missing.
     OutcomeUnknown {
         /// The original effect ID; allocating a fresh ID may repeat an effect.
         effect: EffectRef,
@@ -266,8 +268,12 @@ pub enum UnknownCause {
     /// This device failed, for example its store. The computer may well have
     /// answered.
     DeviceFailed,
-    /// The answer to a read was too long for this session, and the computer
-    /// left it out.
+    /// The answer is longer than this device allows
+    /// ([`LeafDialConfig::max_body_bytes`](crate::LeafDialConfig::max_body_bytes)),
+    /// and the computer left it out. A change with this cause ran, so don't send
+    /// it again; the reason in words says whether it ended with an error. The
+    /// library asks once for each new connection and records the answer when the
+    /// limit is high enough again.
     AnswerLeftOut,
 }
 
@@ -292,8 +298,10 @@ impl OriginCallError {
     /// [`MutationVerdict::DidNotRun`] is given only when it is certain that the
     /// change never ran; it may then be sent again.
     /// In every other case the answer is [`MutationVerdict::Unknown`], also
-    /// where a run is only unlikely. An error never proves that the change ran,
-    /// so the answer is never [`MutationVerdict::Ran`].
+    /// where a run is only unlikely. The answer is never
+    /// [`MutationVerdict::Ran`]: a change whose answer was left out
+    /// ([`UnknownCause::AnswerLeftOut`]) did run, but the app can't tell from
+    /// this whether it succeeded.
     ///
     /// Use it with the errors of [`ClientCoordinator::call_mutating`] and
     /// [`ClientCoordinator::call_mutating_with_verdict`].
@@ -1091,6 +1099,7 @@ impl Request {
         module: &str,
         effect: &EffectRef,
         mutating: bool,
+        settled_before: Option<&EffectRef>,
         deadline_ms: u64,
     ) -> Vec<u8> {
         let negotiated = &wire.negotiated;
@@ -1101,7 +1110,7 @@ impl Request {
             module,
             (negotiated.peer_supports_mgmt() || effects).then_some(&self.surface),
             effects.then_some(mutating),
-            None,
+            settled_before.filter(|_| effects),
             deadline_ms,
         );
         if self.payload_len.is_none() {
@@ -1187,7 +1196,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         )
         .await
         .map_err(|_| OriginCallError::Deadline)??;
-        let header = request.header(&session.origin, module, &effect, false, deadline_ms);
+        let header = request.header(&session.origin, module, &effect, false, None, deadline_ms);
         let (_registration, reply) = self
             .work
             .run_ordered(async {
@@ -1320,7 +1329,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             return Err(error);
                         }
                     };
-                let header = request.header(&session.origin, &module, &effect, true, deadline_ms);
+                let header = request.header(
+                    &session.origin,
+                    &module,
+                    &effect,
+                    true,
+                    mutation.settled_before(),
+                    deadline_ms,
+                );
                 let live = if caller_cancelled.is_cancelled() {
                     Err(OriginCallError::NotSent)
                 } else {
@@ -1815,13 +1831,24 @@ fn recovered_outcome(effect: EffectRef, settlement: RecoverySettlement) -> Chang
             UnknownCause::NobodyKnows,
             &OriginCallError::Ambiguous,
         )),
+        RecoverySettlement::LeftOut { kind } => {
+            let ended = match kind {
+                CallFrameKind::Error => "with an error",
+                _ => "without an error",
+            };
+            let reason = format!(
+                "the change ran and ended {ended}, but its answer is longer than this device allows"
+            );
+            let cause = UnknownCause::AnswerLeftOut;
+            Err(unknown_mutation(effect, cause, &reason))
+        }
     }
 }
 
 fn unknown_mutation(
     effect: EffectRef,
     cause: UnknownCause,
-    error: &OriginCallError,
+    error: &dyn fmt::Display,
 ) -> OriginCallError {
     let reason = error.to_string();
     tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq, detail = %reason, "mutation outcome unknown");

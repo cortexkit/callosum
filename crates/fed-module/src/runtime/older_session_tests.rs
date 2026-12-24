@@ -653,3 +653,39 @@ async fn a_goodbye_that_is_stuck_holds_up_the_new_session_for_two_seconds() {
     );
     harness.cleanup();
 }
+
+/// Computers that were paired before there were classes have none. Nobody
+/// answers on their connection either while they choose.
+#[tokio::test(start_paused = true)]
+async fn two_computers_without_a_class_that_dial_at_once_keep_the_same_connection() {
+    let (mut first, mut second) = (Computer::new().await, Computer::new().await);
+    for computer in [&first, &second] {
+        let entry = RosterEntry::local(LocalTrust::Verified, 2);
+        assert_eq!(entry.device_class, None);
+        computer.harness.admission.publish_roster_entry(entry);
+    }
+    let [near, far] = connection("0000000000000000000000000000000a").await;
+    let [other_near, other_far] = connection("0000000000000000000000000000000b").await;
+    first.gets(near).await;
+    second.gets(other_near).await;
+    assert!(first.kept().is_some() && second.kept().is_some());
+
+    tokio::join!(first.gets(other_far), second.gets(far));
+    assert!(first.kept().is_some());
+    assert_eq!(first.kept(), second.kept());
+    for mut computer in [first, second] {
+        computer.active.take().unwrap().handle.fence();
+        computer.harness.cleanup();
+    }
+}
+
+/// These devices never dial a computer that dials them, so silence means that
+/// they are gone.
+#[tokio::test(start_paused = true)]
+async fn a_phone_or_an_app_that_said_nothing_yet_has_to_answer() {
+    for class in [DeviceClass::Phone, DeviceClass::Sim, DeviceClass::App] {
+        let peer = SilentPeer::new(&[FEATURE_ECHO_V1], class).await;
+        assert!(!peer.asked_after(NOW).await.0, "{class:?}");
+        peer.end();
+    }
+}

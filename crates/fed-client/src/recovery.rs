@@ -10,7 +10,9 @@
 //! the settled prefix that the peer may forget comes from the send log. Rows
 //! with no answer remain unsettled and are never replayed as calls. If the peer
 //! says that it still works on a call, a host can leave the row open and ask
-//! again later ([`RecoveryWaiters::keep_open`]).
+//! again later ([`RecoveryWaiters::keep_open`]). A row whose outcome is longer
+//! than this session allows stays open, too, until a session allows it
+//! ([`RecoverySettlement::LeftOut`]).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -196,7 +198,8 @@ impl StatusQueryAnswer {
 /// Whether recovery established enough durable state to admit mutations.
 pub enum ReconcileResult {
     /// All obligations are settled, or the host keeps them open
-    /// ([`RecoveryWaiters::keep_open`]), and the epoch is not poisoned.
+    /// ([`RecoveryWaiters::keep_open`]), or their outcomes are longer than the
+    /// session allows ([`RecoveryPermit::left_out`]). The epoch is not poisoned.
     Complete,
     /// As [`Self::Complete`], but the epoch is poisoned: the peer's ledger
     /// contradicts a recorded outcome. The host decides whether to open a
@@ -209,7 +212,8 @@ pub enum ReconcileResult {
 }
 
 #[derive(Debug)]
-/// The durable answer delivered to an origin waiter during recovery.
+/// The answer delivered to an origin waiter during recovery. It is durable,
+/// except for [`Self::LeftOut`].
 pub enum RecoverySettlement {
     /// A terminal is available from the send log or the destination's ledger.
     Recorded {
@@ -224,6 +228,13 @@ pub enum RecoverySettlement {
     NotSent,
     /// The outcome cannot be safely determined.
     Ambiguous,
+    /// The effect ran, and the destination has its outcome, but the outcome is
+    /// longer than this session allows. The row stays unsettled. The next
+    /// session asks again, and one that allows the length settles it.
+    LeftOut {
+        /// The kind of the recorded terminal.
+        kind: CallFrameKind,
+    },
 }
 
 #[derive(Debug)]
@@ -298,6 +309,7 @@ pub struct RecoveryPermit {
     work: Arc<Work>,
     pacer: Arc<EffectStatusQueryPacer>,
     carrier_failed: AtomicBool,
+    left_out: StdMutex<HashSet<EffectRef>>,
     #[cfg(feature = "test-probes")]
     /// Optional instrumentation for tests of bounded recovery.
     pub probe: Option<Arc<TestRecoveryProbe>>,
@@ -410,9 +422,20 @@ impl RecoveryPermit {
             work,
             pacer,
             carrier_failed: AtomicBool::new(false),
+            left_out: StdMutex::default(),
             #[cfg(feature = "test-probes")]
             probe: None,
         }
+    }
+
+    /// The rows that [`reconcile_peer`] left unsettled under this permit,
+    /// because their outcomes are longer than the session allows. They don't
+    /// keep the session from opening, so a host that looks for unsettled rows
+    /// itself has to pass over them.
+    pub fn left_out(&self) -> HashSet<EffectRef> {
+        self.left_out
+            .lock()
+            .map_or_else(|_| HashSet::new(), |left_out| left_out.clone())
     }
 
     pub(crate) fn carrier_failed(&self) -> bool {
@@ -631,18 +654,41 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                 .held_bytes
                 .fetch_max(held, std::sync::atomic::Ordering::Relaxed);
         }
+        let mut left_out = Vec::new();
         batch.retain(|(_, effect, answer)| {
-            let keep = matches!(answer, Ok(StatusQueryAnswer::Running { ledger_epoch })
-                if *ledger_epoch == peer_ledger_epoch)
-                && context
+            let keep = match answer {
+                Ok(answer) if answer.ledger_epoch() != peer_ledger_epoch => false,
+                Ok(StatusQueryAnswer::Running { .. }) => context
                     .owner
                     .as_ref()
-                    .is_some_and(|owner| owner.keep_open(effect));
+                    .is_some_and(|owner| owner.keep_open(effect)),
+                Ok(StatusQueryAnswer::Recorded {
+                    kind,
+                    body_omitted: true,
+                    ..
+                }) => {
+                    left_out.push((effect.clone(), *kind));
+                    true
+                }
+                _ => false,
+            };
             if keep {
                 kept_open.insert(effect.clone());
             }
             !keep
         });
+        // These aren't asked about again on this session: the answer would be
+        // the same.
+        for (effect, kind) in left_out {
+            if let Ok(mut left_out) = permit.left_out.lock() {
+                left_out.insert(effect.clone());
+            }
+            if let Some(owner) = context.owner.as_ref() {
+                owner
+                    .deliver(&effect, RecoverySettlement::LeftOut { kind })
+                    .await;
+            }
+        }
         if batch.is_empty() {
             continue;
         }
@@ -920,6 +966,8 @@ fn apply_recovery_answer<S: ClientStore, A: RecoveryAccounting>(
                     binary: kind == CallFrameKind::Response,
                 },
             ),
+            // An omitted body leaves the row open, which both callers do before
+            // they get here.
             StatusQueryAnswer::Recorded {
                 body_omitted: true, ..
             }
@@ -966,6 +1014,13 @@ pub enum LiveReconcile {
     /// The effect's row is settled, by this pass or already before it. The
     /// settlement is what reconnect recovery would deliver for it.
     Settled(RecoverySettlement),
+    /// The effect ran, but its outcome is longer than this session allows; see
+    /// [`RecoverySettlement::LeftOut`]. The session stays, and this row must not
+    /// be asked about on it again.
+    LeftOut {
+        /// The kind of the recorded terminal.
+        kind: CallFrameKind,
+    },
     /// The live session could not settle the row, which is still unsettled:
     /// the host falls back to ending the session, and reconnect recovery
     /// settles the row.
@@ -1038,6 +1093,7 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
     permit: &RecoveryPermit,
     keep_open: bool,
 ) -> Option<LiveReconcile> {
+    let mut left_out = None;
     let failure = match query_with_retries(handle, pending, permit, &effect, peer_ledger_epoch)
         .await
     {
@@ -1045,6 +1101,15 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
             if keep_open && ledger_epoch == peer_ledger_epoch =>
         {
             return None;
+        }
+        Ok(StatusQueryAnswer::Recorded {
+            ledger_epoch,
+            kind,
+            body_omitted: true,
+            ..
+        }) if ledger_epoch == peer_ledger_epoch => {
+            left_out = Some(kind);
+            ReconcileResult::Incomplete
         }
         Ok(answer) => {
             let (row_peer, row_epoch, row_effect) = (
@@ -1091,9 +1156,10 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
                 // is left as it is; the caller learns only that the outcome is
                 // not available here.
                 OwnedRowAction::Stop => LiveReconcile::Settled(RecoverySettlement::Ambiguous),
-                OwnedRowAction::Vacuous | OwnedRowAction::LeaveForWire => {
-                    LiveReconcile::Fallback(failure)
-                }
+                OwnedRowAction::Vacuous | OwnedRowAction::LeaveForWire => left_out
+                    .map_or(LiveReconcile::Fallback(failure), |kind| {
+                        LiveReconcile::LeftOut { kind }
+                    }),
             },
             Some(Ok(None)) | Some(Err(_)) | None => LiveReconcile::Fallback(failure),
         },
