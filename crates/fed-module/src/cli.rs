@@ -1879,6 +1879,7 @@ enum CliErrorKind {
     UnknownExposeProfile,
     InvalidAppExposeProfile,
     AccountKeyMismatch,
+    AccountKeyUnproven,
 }
 
 impl std::fmt::Display for CliError {
@@ -1911,6 +1912,17 @@ impl CliError {
             ),
             kind: CliErrorKind::AccountKeyMismatch,
         }
+    }
+
+    fn account_key_unproven() -> Self {
+        Self {
+            kind: CliErrorKind::AccountKeyUnproven,
+            ..Self::new(EXIT_FAILURE, crate::signing_keys::UNPROVEN_MESSAGE)
+        }
+    }
+
+    pub(crate) fn is_account_key_unproven(&self) -> bool {
+        self.kind == CliErrorKind::AccountKeyUnproven
     }
 
     pub(crate) fn unknown_expose_profile(exposure: &str) -> Self {

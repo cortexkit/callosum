@@ -150,6 +150,7 @@ struct Request {
     method: String,
     path: String,
     authorization: Option<String>,
+    asks_for_certificate: bool,
     body: Value,
 }
 type RequestCheck = Box<dyn FnOnce(&Request) + Send>;
@@ -239,6 +240,7 @@ impl Server {
                 let parts: Vec<_> = first.split_whitespace().collect();
                 let mut length = 0;
                 let mut authorization = None;
+                let mut asks_for_certificate = false;
                 loop {
                     let mut line = String::new();
                     reader.read_line(&mut line).unwrap();
@@ -252,6 +254,10 @@ impl Server {
                         if name.eq_ignore_ascii_case("authorization") {
                             authorization = Some(value.trim().to_string());
                         }
+                        if name.eq_ignore_ascii_case("ck-account-key") {
+                            assert_eq!(value.trim(), "1");
+                            asks_for_certificate = true;
+                        }
                     }
                 }
                 let mut raw = vec![0; length];
@@ -260,6 +266,7 @@ impl Server {
                     method: parts[0].into(),
                     path: parts[1].into(),
                     authorization,
+                    asks_for_certificate,
                     body: if raw.is_empty() {
                         Value::Null
                     } else {
@@ -2940,6 +2947,121 @@ mod join_flow {
     /// The second registration challenge `ck account` may ask for after a lost reply.
     const RETRY_CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB2";
 
+    /// The approved enrollment's reply for this computer.
+    fn collected(device: &DeviceKeypair) -> Value {
+        let claims = json!({
+            "account_id": ACCOUNT, "x25519_pubkey_hex": device.public().to_hex(),
+            "token_id": "installed",
+        });
+        let mut credential = active();
+        credential.device_token = format!("{}.seal", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        serde_json::to_value(EnrollmentSuccess::Active(credential)).unwrap()
+    }
+
+    /// One round for an approved enrollment. Only collecting asks for the certificate.
+    fn collect_round(ready: &EnrollmentView, asks: bool, reply: Value) -> Vec<Step> {
+        let challenge = p_challenge(ready, "collect");
+        vec![
+            Step::get(&path(""), status(ready)).check(|request| {
+                assert!(!request.asks_for_certificate);
+            }),
+            Step::post(&path("/proof/challenge"), &challenge).check(|request| {
+                assert!(!request.asks_for_certificate);
+            }),
+            Step::post(&path("/collect"), reply).check(move |request| {
+                assert_eq!(request.asks_for_certificate, asks);
+            }),
+        ]
+    }
+
+    /// `callosum.enroll` and `callosum.join_status` refuse a reply without a proven
+    /// account key, save nothing of it, and take the proven one at the next call.
+    #[tokio::test]
+    async fn an_unproven_account_key_is_refused_and_the_next_try_can_succeed() {
+        use crate::signing_keys::tests::{certify, SampleKeys};
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        let machine = ed25519_hex(6);
+        for pair in [true, false] {
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let make_view = if pair {
+                |device: &DeviceKeypair, machine: &str, state: &str| {
+                    pair_view(device, machine, state)
+                }
+            } else {
+                |device: &DeviceKeypair, _: &str, state: &str| view(device, state)
+            };
+            let ready = make_view(&device, &machine, "active");
+            let mut proven = collected(&device);
+            certify(&mut proven, ACCOUNT);
+            let mut steps = collect_round(&ready, true, collected(&device));
+            steps.extend(collect_round(&ready, true, proven));
+            let server = Server::new(steps);
+            let mut h = harness_with_device(&server.url, Some(machine.clone()), device);
+            Arc::get_mut(&mut h.context).unwrap().signing_keys = Some(Arc::new(SampleKeys));
+            let mut pending = seed_pending(&h, &machine);
+            pending.enrollment = make_view(&h.device, &machine, "pending");
+            let saved = serde_json::to_vec(&pending).unwrap();
+            h.context.secrets.write_pending(&saved).unwrap();
+
+            let (operation, params, code, detail, done) = if pair {
+                (
+                    STATUS,
+                    json!({}),
+                    REFUSED,
+                    json!({"reason": "account_key_unproven", "enrollment_id": ID}),
+                    json!({"state": "active", "enrollment_id": ID, "account": ACCOUNT}),
+                )
+            } else {
+                (
+                    crate::secret_ops::ENROLL,
+                    json!({"resume": true}),
+                    "fed_operation_failed",
+                    json!({"reason": "account_key_unproven"}),
+                    json!({"state": "active"}),
+                )
+            };
+            let refusal = call(&h, operation, params.clone()).await.unwrap_err();
+            let message = "This device couldn't check that the answer really came from CortexKit. \
+                           Nothing was saved. If you're in a company network, try again from \
+                           another one.";
+            assert_eq!(
+                refusal,
+                (code.into(), json!({"message": message, "detail": detail}))
+            );
+            let secrets = &h.context.secrets;
+            assert_eq!(secrets.read_pending().unwrap(), Some(saved));
+            assert!(secrets.read_transition().unwrap().is_none());
+            assert!(secrets
+                .optional_authentication_credential()
+                .unwrap()
+                .is_none());
+
+            assert_eq!(call(&h, operation, params).await.unwrap(), done);
+            assert!(secrets.read_pending().unwrap().is_none());
+            assert_eq!(
+                secrets.credential().unwrap().account_signing_key,
+                active().account_signing_key
+            );
+            assert_eq!(server.finish(), 6);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_root_key_a_join_asks_for_no_certificate() {
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let ready = pair_view(&device, &machine, "active");
+        let server = Server::new(collect_round(&ready, false, collected(&device)));
+        let h = harness_with_device(&server.url, Some(machine.clone()), device);
+        seed_pending(&h, &machine);
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap()["state"],
+            "active"
+        );
+        assert_eq!(server.finish(), 3);
+    }
+
     fn adopt_params(h: &Harness, machine: &str, challenge: &str) -> Value {
         json!({"status":"pending","enrollment":pair_view(&h.device, machine, "pending"),
             "device_enrollment_token":"enrollment-secret","challenge_id":challenge})
@@ -4080,6 +4202,7 @@ mod join_flow {
                 (InvalidRequest, "invalid_request"),
                 (Ended, "ended"),
                 (AccountKeyMismatch, "account_key_mismatch"),
+                (AccountKeyUnproven, "account_key_unproven"),
                 (AlreadyActive, "already_active"),
             ] {
                 assert_eq!(json!(reason), name);

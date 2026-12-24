@@ -459,6 +459,9 @@ checks the certificate as well. Renewal carries no key and needs none.
 A program for a test service carries the root of the test service. Test and production
 roots, lists and certificates never mix.
 
+A repair in which a person hands over the key by hand (`ck callosum login`) isn't a reply
+of the service and carries no certificate.
+
 **Device-token internals are owned by the server.** Server-side the token names
 `{account_id, x25519_pubkey, token_id, token_version, expires_at_ms}`, and how
 that is sealed or stored is an implementation choice. Pipe tokens are the

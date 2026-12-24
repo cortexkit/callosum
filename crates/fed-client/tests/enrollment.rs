@@ -7,10 +7,11 @@ use std::{
 use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::{
+    cortexkit_trust::{verify, TrustRoot, VerifiedKeyList, VerifyingKey},
     enrollment::{
         enrollment_account, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-        PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, StartEnrollment,
-        TerminalReason,
+        PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, SigningKeyList,
+        StartEnrollment, TerminalReason, UnprovenReason,
     },
     renewal::{
         CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
@@ -591,6 +592,308 @@ async fn cloud_enrollment_vectors_match_client_requests() {
             "{flow}: enrollment state did not match the recorded reply"
         );
     }
+}
+
+/// The key list from the account service's samples.
+struct SampleKeys;
+
+#[async_trait]
+impl SigningKeyList for SampleKeys {
+    async fn stored(&self) -> Option<VerifiedKeyList> {
+        let samples: Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/account-key-v1/cases.json"
+        ))
+        .unwrap();
+        let public = hex::decode(samples["trust"]["public_key"].as_str().unwrap()).unwrap();
+        let root = TrustRoot {
+            key_id: samples["trust"]["key_id"].as_str().unwrap().into(),
+            public_key: VerifyingKey::from_bytes(&public.try_into().unwrap()).unwrap(),
+        };
+        Some(verify(samples["list"].as_str().unwrap().as_bytes(), &root).unwrap())
+    }
+    async fn refreshed(&self) -> Option<VerifiedKeyList> {
+        panic!("the stored list has the active key");
+    }
+}
+
+/// The reply with a certificate from the test key of this name, made as
+/// `test-vectors/account-key-v1/README.md` says. Only `account-key-test-1` is active on the list.
+fn certified(reply: EnrollmentSuccess, certifier: &str) -> Value {
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    let mut reply = serde_json::to_value(reply).unwrap();
+    let key = &reply["account_signing_key"];
+    let document = format!(
+        r#"{{"account_id":"{ACCOUNT}","format":"ck-account-key/v1","key_id":{},"public_key":{}}}"#,
+        key["key_id"], key["ed25519_pubkey_hex"],
+    );
+    let seed = Sha256::digest(format!("CortexKit example only: account-key/{certifier}"));
+    let mut signed = b"ck-account-key/v1\0".to_vec();
+    signed.extend_from_slice(&Sha256::digest(&document));
+    let signature = ed25519_dalek::SigningKey::from_bytes(&seed.into()).sign(&signed);
+    reply["account_key_certificate"] = json!({
+        "document": document, "key_id": "account-key-test-1",
+        "signature": hex::encode(signature.to_bytes()),
+    });
+    reply
+}
+
+const ASKS_FOR_CERTIFICATE: &str = "ck-account-key: 1\r\n";
+
+/// Answer as the service does when it can't make a certificate now.
+async fn certificate_unavailable(listener: &TcpListener, line: &str, bearer: &str, wait: u64) {
+    let (mut socket, headers, _) = read_request(listener, line, bearer).await;
+    assert!(headers.contains(ASKS_FOR_CERTIFICATE), "{headers}");
+    let body = r#"{"error":"account_key_unavailable"}"#;
+    let reply = format!("HTTP/1.1 503 Service Unavailable\r\nRetry-After: {wait}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    socket.write_all(reply.as_bytes()).await.unwrap();
+}
+
+/// One poll of an approved enrollment, up to the collect request, which only
+/// `collect` answers.
+async fn answer_until_collect(listener: &TcpListener, enrollment: &EnrollmentView) -> String {
+    let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+    let status = EnrollmentStatus {
+        enrollment: enrollment.clone(),
+        retry_after_s: 1,
+    };
+    let line = format!("GET {path} HTTP/1.1");
+    let (status, _) = exchange(listener, &line, "staged", status).await;
+    let line = format!("POST {path}/proof/challenge HTTP/1.1");
+    let challenge = possession_challenge(enrollment, "collect");
+    let (challenge, _) = exchange(listener, &line, "staged", challenge).await;
+    for headers in [status, challenge] {
+        assert!(!headers.contains("ck-account-key"), "{headers}");
+    }
+    format!("POST {path}/collect HTTP/1.1")
+}
+
+#[tokio::test]
+async fn a_collected_reply_is_installed_only_with_a_proven_account_key() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let client = client(store.clone(), device.clone(), false)
+            .with_insecure_http(true)
+            .with_signing_keys(Arc::new(SampleKeys));
+        let saved = serde_json::to_vec(&PendingEnrollment {
+            enrollment: view(&device, false),
+            enrollment_token: "staged".into(),
+            enrollment_token_issued_at_ms: None,
+            control_url: format!("http://{}", listener.local_addr().unwrap()),
+            push_seal_pubkey_hex: None,
+        })
+        .unwrap();
+        store.write_pending(&saved).unwrap();
+        let ready = view(&device, true);
+        let installed = token(&device, EXPIRY, "new");
+        let reply = active_reply(installed.clone());
+
+        for (reply, reason) in [
+            (
+                serde_json::to_value(&reply).unwrap(),
+                UnprovenReason::Missing,
+            ),
+            (
+                certified(reply.clone(), "another"),
+                UnprovenReason::BadSignature,
+            ),
+        ] {
+            let (polled, headers) = tokio::join!(client.poll(None, 0), async {
+                let line = answer_until_collect(&listener, &ready).await;
+                exchange(&listener, &line, "staged", reply).await.0
+            });
+            assert!(headers.contains(ASKS_FOR_CERTIFICATE), "{headers}");
+            let Err(error) = polled else {
+                panic!("installed an account key that isn't proven");
+            };
+            assert!(
+                matches!(error, EnrollmentError::AccountKeyUnproven(found) if found == reason),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("account_key_unproven"));
+            assert!(!format!("{error} {error:?}").contains(&installed));
+            let state = store.0.lock().unwrap();
+            assert_eq!(state.pending.as_ref(), Some(&saved));
+            assert!(state.active.is_none() && state.transition.is_none());
+        }
+
+        let (polled, ()) = tokio::join!(client.poll(None, 0), async {
+            let line = answer_until_collect(&listener, &ready).await;
+            certificate_unavailable(&listener, &line, "staged", 7).await;
+        });
+        assert!(matches!(
+            polled,
+            Ok(Some(EnrollmentOutcome::Pending {
+                retry_after_s: 7,
+                poll_errors: 0,
+                ..
+            }))
+        ));
+
+        let (polled, _) = tokio::join!(client.poll(None, 0), async {
+            let line = answer_until_collect(&listener, &ready).await;
+            exchange(
+                &listener,
+                &line,
+                "staged",
+                certified(reply, "account-key-test-1"),
+            )
+            .await
+        });
+        assert!(matches!(polled, Ok(Some(EnrollmentOutcome::Active { .. }))));
+        let state = store.0.lock().unwrap();
+        assert_eq!(state.active, Some((installed, pin())));
+        assert!(state.pending.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+/// The service gives the same answer to a new try only if it brings the same
+/// sealing key, as after a lost reply.
+#[tokio::test]
+async fn an_unproven_start_keeps_the_sealing_key_for_the_next_try() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let push = Arc::new(LimitedPush::new(1));
+        let client = staged_enrollment_client(store.clone(), device.clone(), push.clone())
+            .with_signing_keys(Arc::new(SampleKeys));
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let reply = active_reply(token(&device, EXPIRY, "new"));
+            let (started, key) = tokio::join!(
+                client.start(start_params(base.clone(), ACCOUNT)),
+                reply_to_start(&listener, reply),
+            );
+            assert!(matches!(
+                started,
+                Err(EnrollmentError::AccountKeyUnproven(UnprovenReason::Missing))
+            ));
+            assert_eq!(store.uncertain_enrollment_keys().unwrap(), [key.to_hex()]);
+            keys.push(key);
+        }
+        assert_eq!(keys[0], keys[1]);
+        assert_eq!(*push.keys.lock().unwrap(), keys[..1]);
+        let state = store.0.lock().unwrap();
+        assert!(state.active.is_none() && state.transition.is_none() && state.pending.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_start_asks_for_the_certificate_and_waits_until_the_service_has_it() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let client = client(store.clone(), device.clone(), false)
+            .with_insecure_http(true)
+            .with_signing_keys(Arc::new(SampleKeys));
+        let installed = token(&device, EXPIRY, "new");
+        let mut reply = certified(active_reply(installed.clone()), "account-key-test-1");
+        // A service can leave out these two members of an active reply.
+        reply.as_object_mut().unwrap().remove("status");
+        reply.as_object_mut().unwrap().remove("enrollment_id");
+        let (started, ()) = tokio::join!(client.start(start_params(base, ACCOUNT)), async {
+            let challenge = json!({
+                "challenge_id": CHALLENGE, "nonce": NONCE, "expires_at_ms": EXPIRY.to_string(),
+                "server_eph_x25519_pubkey": DeviceKeypair::generate().unwrap().public().to_hex(),
+            });
+            let line = "POST /v1/device/enroll/challenge HTTP/1.1";
+            let (headers, _) = exchange(&listener, line, "human", challenge).await;
+            assert!(!headers.contains("ck-account-key"), "{headers}");
+            let line = "POST /v1/device/enroll HTTP/1.1";
+            certificate_unavailable(&listener, line, "human", 1).await;
+            let (headers, _) = exchange(&listener, line, "human", reply).await;
+            assert!(headers.contains(ASKS_FOR_CERTIFICATE), "{headers}");
+        });
+        assert!(matches!(started, Ok(EnrollmentOutcome::Active { .. })));
+        assert_eq!(store.0.lock().unwrap().active, Some((installed, pin())));
+    })
+    .await
+    .unwrap();
+}
+
+/// A proven key that isn't the one this device keeps is refused as before.
+#[tokio::test]
+async fn a_proven_key_does_not_replace_the_kept_one() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let kept = AccountSigningKeyPair::from_seed("kept", [8; 32]).pin();
+        let old = token(&device, NOW, "old");
+        store.0.lock().unwrap().active = Some((old.clone(), kept.clone()));
+        let client =
+            staged_enrollment_client(store.clone(), device.clone(), Arc::new(LimitedPush::new(1)))
+                .with_signing_keys(Arc::new(SampleKeys));
+        let reply = certified(
+            active_reply(token(&device, EXPIRY, "new")),
+            "account-key-test-1",
+        );
+        let (started, _) = tokio::join!(
+            client.start(start_params(base, ACCOUNT)),
+            reply_to_start(&listener, reply),
+        );
+        assert!(matches!(
+            started,
+            Err(EnrollmentError::AccountKeyMismatch { current, .. }) if current == "kept"
+        ));
+        assert_eq!(store.0.lock().unwrap().active, Some((old, kept)));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn without_a_key_list_nothing_is_asked_and_a_certificate_is_an_unknown_member() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let client =
+            staged_enrollment_client(store.clone(), device.clone(), Arc::new(LimitedPush::new(1)));
+        let reply = certified(
+            active_reply(token(&device, EXPIRY, "new")),
+            "account-key-test-1",
+        );
+        let (started, headers) = tokio::join!(client.start(start_params(base, ACCOUNT)), async {
+            reply_to_start_challenge(&listener).await;
+            let line = "POST /v1/device/enroll HTTP/1.1";
+            exchange(&listener, line, "human", reply).await.0
+        });
+        assert!(!headers.contains("ck-account-key"), "{headers}");
+        assert!(matches!(started, Err(EnrollmentError::Invalid(_))));
+        assert!(store.0.lock().unwrap().active.is_none());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_client_with_a_key_list_refuses_a_response_that_cannot_carry_the_proof() {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let store = Arc::new(Memory::default());
+    let client =
+        client(store.clone(), device.clone(), false).with_signing_keys(Arc::new(SampleKeys));
+    let EnrollmentSuccess::Active(reply) = active_reply(token(&device, EXPIRY, "new")) else {
+        unreachable!()
+    };
+    assert!(matches!(
+        client.install(reply.into_credential_response(), None).await,
+        Err(EnrollmentError::AccountKeyUnproven(UnprovenReason::Missing))
+    ));
+    let state = store.0.lock().unwrap();
+    assert!(state.active.is_none() && state.transition.is_none());
 }
 
 struct LimitedPush {

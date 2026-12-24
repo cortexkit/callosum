@@ -1338,7 +1338,10 @@ at a time, because enrollment, login and withdrawal share staged state.
   none. Its message says why in words, and when to try again.
 
 A failure reported by the cloud or the enrollment client returns
-`fed_operation_failed` with its message. A local failure to complete the
+`fed_operation_failed` with its message. If `callosum.enroll` couldn't check that
+the account's signing key comes from CortexKit (rdv-wire §3.3), it has
+`detail.reason` `account_key_unproven` and a message for the person; nothing of the
+answer was saved, and the same call can be made again. A local failure to complete the
 operation returns `fed_target_unavailable`.
 
 ## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`, `join_cancel`, `join_accept_new_key`
@@ -1369,6 +1372,7 @@ this closed list. `detail` keeps its other members, such as `enrollment_id`.
 | `invalid_request` | The request is malformed. |
 | `ended` | The join was cancelled or refused, or it expired. |
 | `account_key_mismatch` | The account has another signing key than the one this computer knows. |
+| `account_key_unproven` | This computer couldn't check that the account's signing key comes from CortexKit ([rdv-wire §3.3](rdv-wire.md), "Account key certificate"). Nothing of the answer was saved, the join stays saved, and the next `join_status` tries again. The message is written for the person. |
 | `already_active` | The join was approved, so the computer is in the account and the join can't be stopped here. Only `join_cancel` is refused with this reason. |
 
 The boundary is the local user: any program the person
@@ -4669,3 +4673,4 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
+| Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |

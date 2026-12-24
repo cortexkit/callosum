@@ -93,6 +93,36 @@ trait's documentation for the hash that each platform needs. The hook replaces
 of the account connection and its relay from the service's `https` address, which
 is all that a person or a settings file has to give your app.
 
+## Proving the account's key when a device joins
+
+When a device joins an account, it gets the account's signing key and believes
+everything that key signs from then on. A company network or an antivirus program
+that inspects connections could hand it a false one. Give the enrollment client
+CortexKit's signed key list, and it takes only a key that this list proves:
+
+```rust,ignore
+let client = EnrollmentClient::new(credentials, store, identity, signer, push)
+    .with_signing_keys(Arc::new(MyKeyList::new(root)));
+```
+
+- **What to hand over:** a `SigningKeyList`. `stored` returns the list that your
+  app has, and `refreshed` fetches the newest one from
+  `https://rdv.cortexkit.io/.well-known/cortexkit-keys.json` first. Verify it with
+  the re-exported `cortexkit_trust` against the root key that is built into your
+  app, and keep it in a `KeyListState`, which refuses an older list. An app for a
+  test service has the root of the test service, and a release never does.
+- **What the new error means:** `EnrollmentError::AccountKeyUnproven`
+  (`account_key_unproven`) says that the key wasn't proven. Nothing of the answer
+  was saved, and what was saved for joining stays. A new try with `start` or
+  `poll`, whichever failed, goes on from there. The `UnprovenReason` is for your log.
+- **What to show:** "This device couldn't check that the answer really came from
+  CortexKit. Nothing was saved. If you're in a company network, try again from
+  another one."
+
+Without `with_signing_keys` nothing changes: the client sends and accepts what it
+did before. With it, `EnrollmentClient::install` refuses every response, because
+`EnrollmentResponse` can't carry the proof.
+
 ## Did the change run?
 
 `ClientCoordinator::call_mutating_with_verdict` returns a verdict with each

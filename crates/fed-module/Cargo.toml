@@ -49,7 +49,8 @@ cortexkit-fed-client = { path = "../fed-client", features = ["daemon-host"] }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
-subc-client-rs = { workspace = true }
+# `key-list` adds the request for the service's list of CortexKit's signing keys.
+subc-client-rs = { workspace = true, features = ["key-list"] }
 subc-control = { workspace = true }
 subc-jsonc = "=0.1.5"
 rand = { workspace = true }

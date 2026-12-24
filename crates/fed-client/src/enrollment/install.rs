@@ -18,7 +18,7 @@ use crate::{
 use super::{
     invalid, validate_key, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
     PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, TerminalReason,
-    WriterReservation,
+    UnprovenReason, WriterReservation,
 };
 
 #[derive(Deserialize)]
@@ -110,11 +110,17 @@ impl EnrollmentClient {
     /// For a push-capable device, `public` must name the staged key bound in
     /// that enrollment's proof. The registry signature is checked before any
     /// durable write; the stored pin, if applicable, must match the reply.
+    ///
+    /// `EnrollmentResponse` can't carry the certificate of the account key, so a
+    /// client with [`Self::with_signing_keys`] refuses every response here.
     pub async fn install(
         &self,
         response: EnrollmentResponse,
         public: Option<String>,
     ) -> Result<(), EnrollmentError> {
+        if self.signing_keys.is_some() {
+            return Err(EnrollmentError::AccountKeyUnproven(UnprovenReason::Missing));
+        }
         let writer = self.reserve_writer().await;
         self.install_unlocked(&writer, response, public, None).await
     }

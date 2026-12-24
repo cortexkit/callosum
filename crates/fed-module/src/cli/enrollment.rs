@@ -27,8 +27,7 @@ pub(crate) async fn start_or_poll(
     context: &crate::secret_ops::Context,
     params: crate::secret_ops::EnrollParams,
 ) -> Result<Value, CliError> {
-    let client = client(context.secrets.clone(), &context.device_key_path)
-        .with_insecure_http(context.allow_insecure_enrollment);
+    let client = context.enrollment_client();
     let result = match client
         .poll(params.control_url.as_deref(), params.poll_errors)
         .await
@@ -101,6 +100,7 @@ pub(super) fn cli_error(error: EnrollmentError) -> CliError {
         EnrollmentError::AccountKeyMismatch { current, presented } => {
             CliError::account_key_mismatch(&current, &presented)
         }
+        EnrollmentError::AccountKeyUnproven(_) => CliError::account_key_unproven(),
         other => CliError::new(EXIT_FAILURE, other.to_string()),
     }
 }

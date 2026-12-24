@@ -45,6 +45,7 @@ mod rig_profile_guard;
 mod room2_exposure_preflight;
 mod serving_drain_e2e;
 mod share_coexistence;
+mod signing_root_guards;
 mod source_scan;
 mod sqlite_memstatus;
 mod std_lock_interop;

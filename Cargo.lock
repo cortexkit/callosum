@@ -720,6 +720,8 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cortexkit-fed-core",
+ "cortexkit-trust",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "if-addrs",
@@ -858,6 +860,19 @@ dependencies = [
  "sha2",
  "subc-os",
  "tokio",
+]
+
+[[package]]
+name = "cortexkit-trust"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83789a716e61bfb4b0fe07fce66e2f1a4ec01e05a12323973d8f6fc7b2323644"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
