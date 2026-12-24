@@ -1,6 +1,6 @@
 [package]
 name = "cortexkit-fed-client"
-version = "0.18.0"
+version = "0.19.0"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -15,7 +15,7 @@ exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
 async-trait = "0.1"
 base64 = { workspace = true }
 blake3 = { workspace = true }
-fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.14.0" }
+fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.15.0" }
 futures-util = { workspace = true }
 hex = { workspace = true }
 # For the feature `own-networks` only. It sees every kind of network adapter on
