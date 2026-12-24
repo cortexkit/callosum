@@ -575,6 +575,16 @@ the key. A vouch does not attest D's later sessions or give them a `build_class`
 B asks its operator nothing at that moment. The question with which A got the
 permission for apps already said that such an app can confirm things on B.
 
+**After the computer that added a device is gone.** Here A is the
+computer that added an app or phone, and B the computer that it was added to. The
+app or phone is paired with B in its own right. Unpairing A on B, or withdrawing
+A's permission, ends neither that pairing nor the approval key registered for it:
+the app or phone keeps its access and goes on answering what B asks. B therefore
+names the devices that A added when a person unpairs A, so that the person can
+unpair them too. Settings that a device signs for every computer of the account
+are stricter: B accepts them from a vouched key only while the computer that
+vouched for it is verified on B and has the permission for apps.
+
 **Half-paired and status.** If D recorded its match but lost the result, it remains unpinned and may keep only the attempt's id, generation, transcript hash, authenticated T key and its own match. This is a lookup receipt, never resumable ceremony state or nonces. D does not keep a receipt after a ceremony `not_granted` or `bye`; it deletes an existing receipt on a status `not_granted`. D offers **Check status** separately while holding a receipt. **Start pairing** always supersedes and deletes any old receipt before starting, regardless of status availability.
 
 T keys each terminal receipt by `(D key, window id, generation)` and retains it for 24 h from the attempt's end. A later open cannot overwrite a granted receipt. Unpairing, tombstoning or re-pairing D deletes D's existing receipts. When a grant receipt exists, a status result can be `granted` only while D's current roster row still has the pairing id that grant created. A failed attempt with no transcript can never yield a granted receipt. A query never writes or replays a grant or changes any roster row.

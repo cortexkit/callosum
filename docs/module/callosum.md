@@ -232,7 +232,12 @@ the one in front of you. The two computers must already be paired.
   what happens, then asks `Type yes to unpair:`. Type `yes` to go ahead; any
   other answer leaves everything unchanged. `--yes` skips the question and
   is required without a terminal. `--json` prints
-  `{"fingerprint","name"}` and still asks unless `--yes` is also given.
+  `{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
+  given.
+  If the computer had added phones or Alfonso here, these stay paired: they keep
+  their access and can still confirm things here. The command names them before
+  it asks, and `--json` lists them in `added_devices`. If you no longer trust
+  them, for example because the laptop is lost, unpair each of them too.
   Unpairing doesn't ask you to verify it's you. It removes the device from
   this computer's device settings and trust here, so this computer and the
   device no longer trust each other from this side, but the device stays in
@@ -805,8 +810,10 @@ You can also run each command as `ck-callosum <command>`, for example when
   phone, simulator or desktop app from this computer, after you type `yes`.
   `<device>` is a name or 32-character fingerprint. `--yes` skips the question
   and is required without a terminal. `--json` prints
-  `{"fingerprint","name"}` and still asks unless `--yes` is also given. It
-  doesn't ask you to verify it's you, and the device stays in your account.
+  `{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
+  given. It doesn't ask you to verify it's you, and the device stays in your
+  account. Phones and desktop apps that an unpaired computer had added stay
+  paired; the command names them.
 - `ck callosum hub show`: shows the message hub and any conflict.
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
 - `ck callosum hub clear`: stops using a message hub.

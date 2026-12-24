@@ -182,11 +182,15 @@ trust each other from this side. On a computer, unpair this computer there too
 or pair them again. Unpairing only takes access away, so it does not ask you to
 verify it's you.
 
+Phones and desktop apps that a computer added here stay paired when you unpair
+the computer. The command names them, so that you can unpair them too.
+
   <device>                Name or 32-character fingerprint of a paired device.
   --yes                   Skip the 'Type yes to unpair:' question. Required when
                           standard input is not a terminal.
-  --json                  Print {\"fingerprint\",\"name\"} as JSON instead of text;
-                          still asks for 'yes' unless --yes is also given."),
+  --json                  Print {\"fingerprint\",\"name\",\"added_devices\"} as JSON
+                          instead of text; still asks for 'yes' unless --yes is
+                          also given."),
         ("peer", "set-profile") => ("peer set-profile", " --peer <name> --profile <name>
 
 Widening a paired device's access requires approval on this computer.

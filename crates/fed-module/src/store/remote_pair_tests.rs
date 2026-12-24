@@ -1107,10 +1107,11 @@ fn after_a_restart_the_first_app_starts_with_the_vault_hold() {
     assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
 }
 
-/// What the first app may do after the computer that added it, and on
-/// which it runs, was unpaired. This test shows the behavior; it passes.
+/// An app is paired in its own right. Unpairing the computer that added it
+/// takes neither its access nor its place among the devices that answer this
+/// computer's questions. That is why unpairing a computer names these devices.
 #[test]
-fn audit_shows_that_an_app_keeps_everything_when_its_computer_is_unpaired() {
+fn an_added_app_stays_paired_and_is_still_asked_after_its_computer_is_unpaired() {
     let rig = FirstAppRig::new();
     rig.pair(rig.laptop, "prompt", true);
     assert!(!rig.held_after_adding(rig.laptop, rig.apps[0]));
@@ -1148,8 +1149,8 @@ fn audit_shows_that_an_app_keeps_everything_when_its_computer_is_unpaired() {
     rdv_cli_unpair_device(&rig.path, rig.laptop).unwrap();
     assert!(rig.store.roster_entry(rig.laptop).unwrap().is_none());
     // The app is still one of the devices that a question is sent to, although
-    // the computer that vouched for its key is gone. Only the settings that it
-    // signs for the whole fleet no longer count.
+    // the computer that vouched for its key is gone. The settings that it signs
+    // for every computer are stricter: they no longer count.
     let asked = rig.store.presence_candidates(None).unwrap();
     assert_eq!(asked.len(), 1);
     assert_eq!((asked[0].peer, asked[0].opted_in), (rig.apps[0], true));
@@ -1167,8 +1168,8 @@ fn audit_shows_that_an_app_keeps_everything_when_its_computer_is_unpaired() {
         .remote_pair_vault_hold(rig.apps[0])
         .unwrap()
         .is_none());
-    // The list of devices that a computer added is shown only with that
-    // computer, so nothing leads from the unpaired laptop to its app any more.
+    // Afterwards nothing leads from the unpaired computer to its app any more,
+    // so the names have to come before.
     assert!(rig
         .store
         .devices_metadata_many(&[rig.apps[0], rig.phone, rig.other])

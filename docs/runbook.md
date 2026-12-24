@@ -214,7 +214,10 @@ This works through the local subc daemon for a paired computer, phone,
 simulator or desktop app, without the desktop app. It shows the device and
 asks you to type `yes`; it does not ask you to verify it's you. `--yes`
 skips the question and is required without a terminal. `--json` prints
-`{"fingerprint","name"}` and still asks unless `--yes` is also given.
+`{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
+given. `added_devices` lists the phones and desktop apps that an unpaired computer
+had added here, each with `name`, `kind` and `fingerprint`. They stay paired, and
+the command names them before it asks, or with `--yes` on standard error.
 Unpairing ends only this computer's side: the device stays in your account,
 so on another computer run `ck callosum unpair` for this one too, or pair
 them again. Use `ck callosum roster retire` (see "Retire the old key after

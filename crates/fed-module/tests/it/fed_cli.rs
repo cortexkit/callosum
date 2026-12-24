@@ -609,7 +609,7 @@ fn unpair_help_and_no_terminal_behaviour() {
             stdout.starts_with("usage: ck callosum unpair <device>")
                 && stdout.contains("--yes")
                 && stdout.contains("--json")
-                && stdout.contains("{\"fingerprint\",\"name\"}")
+                && stdout.contains("{\"fingerprint\",\"name\",\"added_devices\"}")
                 && stdout.contains("stays in your account"),
             "{stdout}"
         );
