@@ -866,6 +866,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(negotiated.peer_incarnation, CLIENT_INCARNATION);
+            assert!(negotiated.quantum_safe, "accepted over a relay pipe");
             (server_ticket, carrier, noise)
         });
 
@@ -883,6 +884,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(negotiated.peer_incarnation, PEER_INCARNATION);
+        assert!(negotiated.quantum_safe, "dialed over a relay pipe");
 
         let (server_ticket, _, _) = timeout(Duration::from_secs(30), server)
             .await
@@ -1225,6 +1227,7 @@ mod tests {
                 .map(|feature| (*feature).to_string())
                 .collect(),
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
 

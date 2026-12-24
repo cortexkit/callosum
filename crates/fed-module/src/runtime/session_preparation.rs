@@ -349,18 +349,26 @@ impl SessionPreparation {
                 )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
+            quantum_safe_link: limits.is_none_or(|limits| limits.quantum_safe_link),
         };
         // Captured BEFORE the peer's hello is read, so every fact this session
         // writes was announced after the capture. A pairing ceremony between
         // here and the write moves the counter, and the write is skipped.
         let store = Arc::clone(&self.shared.store);
         let peer_key = peer.public_key;
-        let captured_ceremony_counter = match run_blocking("ceremony counter read", move || {
+        let ceremony_counter = run_blocking("ceremony counter read", move || {
             store.roster_ceremony_counter(peer_key)
-        })
-        .await
-        .ok()?
-        {
+        });
+        // Read before the record itself: a change that lands after this read
+        // then shows as a newer generation when the session is installed, and
+        // the session is rotated instead of keeping a stale record.
+        let mut own_record_hello = self.shared.health.own_record_sessions().hello_stamp();
+        // An accepting side's hello goes first, and the peer waits for it. Our
+        // hello doesn't need the counter, so it isn't read ahead of the rest.
+        let (ceremony_counter, announce) =
+            tokio::join!(ceremony_counter, self.local_announcement());
+        let announce = announce.ok()?;
+        let captured_ceremony_counter = match ceremony_counter.ok()? {
             Ok(counter) => counter,
             Err(error) => {
                 tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
@@ -369,11 +377,6 @@ impl SessionPreparation {
                 None
             }
         };
-        // Read before the record itself: a change that lands after this read
-        // then shows as a newer generation when the session is installed, and
-        // the session is rotated instead of keeping a stale record.
-        let mut own_record_hello = self.shared.health.own_record_sessions().hello_stamp();
-        let announce = self.local_announcement().await.ok()?;
 
         use cortexkit_fed_client::dial::{exchange_admitted_hello, AdmittedHelloError};
         let negotiated = match exchange_admitted_hello(

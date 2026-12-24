@@ -155,6 +155,7 @@ async fn observe_session_stamp(
             device_name: "class-peer".into(),
             features: vec![],
             connection_attempt_id: None,
+            quantum_safe_link: true,
         },
     )
     .await;

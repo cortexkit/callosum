@@ -1065,6 +1065,7 @@
                 .map(|feature| (*feature).to_string())
                 .collect(),
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
     #[cfg(test)]

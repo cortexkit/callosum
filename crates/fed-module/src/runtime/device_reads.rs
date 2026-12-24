@@ -245,6 +245,9 @@ impl RendezvousRuntime {
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
             }
+            if let Some(quantum_safe) = live["quantum_safe"].as_bool() {
+                device["quantum_safe"] = serde_json::json!(quantum_safe);
+            }
             if let Some(fingerprint) = hub.conflicts.get(&key.to_hex()).filter(|_| {
                 !tombstoned
                     && entry.effective_verified()

@@ -427,6 +427,7 @@ pub(super) fn log_settled_hello(
         features = %settled_features(negotiated).join(", "), address = %remote_endpoint,
         attempt_id = ours.connection_attempt_id.as_deref(),
         peer_attempt_id = negotiated.peer_connection_attempt_id.as_deref(),
+        is_quantum_safe = negotiated.quantum_safe,
         offered_features = ?display_features(&ours.features),
         peer_offered_features = ?display_features(&negotiated.peer_offered_features),
         "the hello with a peer settled the features of the session");

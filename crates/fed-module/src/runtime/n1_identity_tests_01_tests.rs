@@ -361,6 +361,7 @@
                 .map(|feature| (*feature).to_string())
                 .collect(),
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
     /// What the hand-driven remote sends as its hello.
@@ -715,11 +716,11 @@
             headers.extend(frames.into_iter().map(|frame| frame.header));
         }
     }
-    /// Run the real `prepare_session` against a remote whose first frame is
-    /// `first_frame_header`, and return whether the session was prepared and
-    /// every frame header the remote read after our hello until the close.
+    /// Run the real `prepare_session`, as the dialing side, against a remote
+    /// whose first frame is `first_frame_header`. Return whether the session
+    /// was prepared and every frame header the remote read until the close.
     #[cfg(test)]
-    async fn frames_after_hello(
+    async fn frames_until_close(
         manager: &ConnectionManager,
         local: &DeviceKeypair,
         remote: &DeviceKeypair,
@@ -738,13 +739,26 @@
             .await
             .expect("the local side did not close the refused session")
         };
-        let (prepared, mut headers) = tokio::join!(manager.prepare_session(raw), remote_side);
+        let (prepared, headers) = tokio::join!(manager.prepare_session(raw), remote_side);
+        (prepared.is_some(), headers)
+    }
+    /// [`frames_until_close`] for a remote that sends a hello. The local side
+    /// answers it with its own first; the headers returned are those behind it.
+    #[cfg(test)]
+    async fn frames_after_hello(
+        manager: &ConnectionManager,
+        local: &DeviceKeypair,
+        remote: &DeviceKeypair,
+        remote_hello: Vec<u8>,
+    ) -> (bool, Vec<fed_core::frame::FedHeader>) {
+        let (prepared, mut headers) =
+            frames_until_close(manager, local, remote, remote_hello).await;
         assert!(
             matches!(headers.first(), Some(fed_core::frame::FedHeader::Hello(_))),
             "the local side's first frame is its hello: {headers:?}"
         );
         headers.remove(0);
-        (prepared.is_some(), headers)
+        (prepared, headers)
     }
     #[cfg(test)]
     fn assert_single_bye(headers: &[fed_core::frame::FedHeader], expected_code: &str) {
@@ -820,13 +834,15 @@
     }
     /// An authenticated non-hello first frame gets the protocol-violation bye
     /// before close; it cannot establish a session or authorize any data traffic.
+    /// The dialing side sends its hello only as the answer to one, so the bye
+    /// is its only frame.
     #[cfg(test)]
     #[tokio::test]
     async fn non_hello_first_frame_gets_a_protocol_violation_bye() {
         let remote = DeviceKeypair::generate().unwrap();
         let mut node = node("bye-protocol", None, &[(remote.public(), None)]);
         let manager = node.manager_for(remote.public());
-        let (prepared, headers) = frames_after_hello(
+        let (prepared, headers) = frames_until_close(
             &manager,
             &node.keypair,
             &remote,
@@ -849,6 +865,11 @@
         // the remote reads, which it never does after taking our hello.
         let (raw, mut b, mut remote_noise) = connect(&node.keypair, &remote, 64).await;
         let remote_side = async move {
+            // The accepting side's hello goes first.
+            remote_noise
+                .send_all(&mut b, &encode_frame(&over_bound_hello(), &[]).unwrap())
+                .await
+                .unwrap();
             let mut assembler =
                 fed_core::frame::FrameAssembler::new(DEFAULT_MAX_BODY_BYTES as usize);
             loop {
@@ -861,10 +882,6 @@
                     break;
                 }
             }
-            remote_noise
-                .send_all(&mut b, &encode_frame(&over_bound_hello(), &[]).unwrap())
-                .await
-                .unwrap();
             // Hand the open, unread pipe back so it outlives the refusal.
             (b, remote_noise)
         };

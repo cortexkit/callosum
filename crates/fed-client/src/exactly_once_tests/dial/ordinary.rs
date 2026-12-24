@@ -118,6 +118,15 @@ async fn leaf_dial_checks_admission_after_hello_before_catalog_or_install() {
     let peer = leaf_noise.peer_static();
     store.pin_peer(peer).unwrap();
     let script = async {
+        // The leaf has passed the check before the hellos and now waits for
+        // the computer's.
+        while store.state.lock().unwrap().removal_lookups == 0 {
+            tokio::task::yield_now().await;
+        }
+        store.state.lock().unwrap().pins.remove(&peer);
+        let hello =
+            encode_frame(&encode_hello(&serving_hello(), &Default::default()), &[]).unwrap();
+        server_noise.send_all(&mut remote, &hello).await.unwrap();
         let mut plaintext = Vec::new();
         assert!(
             server_noise
@@ -131,10 +140,6 @@ async fn leaf_dial_checks_admission_after_hello_before_catalog_or_install() {
             assembler.feed(&plaintext).unwrap()[0].header,
             FedHeader::Hello(_)
         ));
-        store.state.lock().unwrap().pins.remove(&peer);
-        let hello =
-            encode_frame(&encode_hello(&serving_hello(), &Default::default()), &[]).unwrap();
-        server_noise.send_all(&mut remote, &hello).await.unwrap();
     };
     let (opened, ()) = timeout(GUARD, async {
         tokio::join!(

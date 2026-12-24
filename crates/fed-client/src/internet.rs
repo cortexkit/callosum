@@ -69,5 +69,9 @@ pub(crate) async fn connect_websocket(
     config: Option<WebSocketConfig>,
 ) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), tungstenite::Error> {
     let connector = Connector::Rustls(client_config());
-    connect_async_tls_with_config(request, config, false, Some(connector)).await
+    // Send small packets at once. A device waits for the last bytes of a
+    // computer's hello before it sends its own (fed-wire §6), and over a relay
+    // those bytes cross this socket.
+    let disable_nagle = true;
+    connect_async_tls_with_config(request, config, disable_nagle, Some(connector)).await
 }

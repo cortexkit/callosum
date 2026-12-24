@@ -15,6 +15,7 @@
 use std::{collections::BTreeMap, error::Error, fmt};
 
 use serde_json::Value;
+use zeroize::Zeroize as _;
 
 use crate::{
     bridge::{valid_bridge_id, BRIDGE_REFUSAL_CODES, SESSION_KIND_LEAF_BRIDGE},
@@ -472,6 +473,33 @@ pub struct HelloHeader {
     /// fed-wire §3.9 optional `bridge_id`, exactly as received (see
     /// `machine_id`); read it through [`HelloHeader::bridge_id`].
     pub bridge_id: Option<Value>,
+    /// fed-wire §3.11 optional `link_kem`, exactly as received. What it must
+    /// hold depends on the sender's Noise role, so the hello exchange checks it.
+    pub link_kem: Option<HelloLinkKem>,
+}
+
+/// A received `link_kem` (fed-wire §3.11). It carries a secret of this one
+/// connection, so its text is wiped when this value is dropped and never
+/// appears in `Debug` output.
+#[derive(Clone, PartialEq)]
+pub struct HelloLinkKem(Value);
+
+impl HelloLinkKem {
+    pub(crate) fn value(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl fmt::Debug for HelloLinkKem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HelloLinkKem(..)")
+    }
+}
+
+impl Drop for HelloLinkKem {
+    fn drop(&mut self) {
+        strict_json::wipe(&mut self.0);
+    }
 }
 
 /// At most this many kinds in a `key_record` or a `key_record_seen` (fed-wire
@@ -1237,7 +1265,16 @@ pub fn parse_header(bytes: &[u8]) -> Result<FedHeader, HeaderError> {
 
 /// Share headers remain closed; only a mutually negotiated v2 session adds `framed`.
 pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeader, HeaderError> {
-    let doc = strict_json::parse(bytes).map_err(HeaderError::Json)?;
+    let mut doc = strict_json::parse(bytes).map_err(HeaderError::Json)?;
+    // Taken out before any check can fail, so that its text is wiped in every
+    // case. Only a hello has it: other types keep the member and judge it.
+    let link_kem = if doc["type"] == "hello" {
+        doc.as_object_mut()
+            .and_then(|obj| obj.remove("link_kem"))
+            .map(HelloLinkKem)
+    } else {
+        None
+    };
     let obj = doc.as_object().expect("strict parse guarantees an object");
 
     let type_name = require_str(obj, "type")?;
@@ -1287,6 +1324,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             hub: obj.get("hub").cloned(),
             session_kind: obj.get("session_kind").cloned(),
             bridge_id: obj.get("bridge_id").cloned(),
+            link_kem,
         }),
         "share_ready" | "share_call" | "share_result" => {
             parse_share_header(type_name, obj, share_v2)?
@@ -2075,6 +2113,8 @@ pub fn encode_frame(header_json: &[u8], body: &[u8]) -> Result<Vec<u8>, FrameEnc
 /// bytes completed. IO and timers live with the caller.
 pub struct FrameAssembler {
     hello_only: bool,
+    /// A hello-only assembler that also takes a `bye` as the first frame.
+    accept_bye: bool,
     share_v2: bool,
     pause_share: bool,
     max_body_bytes: usize,
@@ -2106,6 +2146,7 @@ impl FrameAssembler {
     pub fn new(max_body_bytes: usize) -> Self {
         Self {
             hello_only: false,
+            accept_bye: false,
             share_v2: false,
             pause_share: false,
             max_body_bytes,
@@ -2151,16 +2192,20 @@ impl FrameAssembler {
 
     /// An assembler for the hello exchange: it refuses any first frame that
     /// is not a hello, and stops after the hello so the bytes behind it are
-    /// left for the session (see [`feed_hello`](Self::feed_hello)).
-    pub(crate) fn hello_only() -> Self {
-        Self {
-            hello_only: true,
-            ..Self::new(0)
-        }
+    /// left for the session (see [`feed_hello`](Self::feed_hello)). With
+    /// `accept_bye` the first frame may also be a `bye`, which a dialing side
+    /// sends instead of its hello when it can't use the other one (fed-wire
+    /// §6). It wipes the header bytes it held, because a hello can carry a
+    /// secret (fed-wire §3.11).
+    pub(crate) fn hello_only(accept_bye: bool) -> Self {
+        let mut assembler = Self::new(0);
+        assembler.hello_only = true;
+        assembler.accept_bye = accept_bye;
+        assembler
     }
 
     /// Feed a hello-only assembler. Returns how many bytes it consumed and
-    /// the hello once it is complete. Bytes after the hello are not consumed:
+    /// the first frame once it is complete. Bytes after it are not consumed:
     /// a peer may send its first frames in the same Noise message as its
     /// hello (fed-wire §5: message boundaries carry no meaning), and those
     /// belong to the session that follows.
@@ -2323,6 +2368,12 @@ impl FrameAssembler {
                     self.length_filled = end;
                 }
                 AssemblerState::Header { header_len } => {
+                    if self.hello_only {
+                        // Growing in steps would leave unwiped copies behind.
+                        // The peer is authenticated and the header cap is small.
+                        self.header_buf
+                            .reserve_exact(*header_len - self.header_buf.len());
+                    }
                     reserve_for_received(&mut self.header_buf, *header_len, chunk.len());
                     self.header_buf.extend_from_slice(chunk);
                 }
@@ -2358,9 +2409,17 @@ impl FrameAssembler {
                 AssemblerState::Header { .. } => {
                     let parsed = parse_header_for_session(&self.header_buf, self.share_v2)
                         .map_err(FrameError::Header);
+                    if self.hello_only {
+                        self.header_buf.zeroize();
+                    }
                     self.header_buf.clear();
                     let header = parsed?;
-                    if self.hello_only && !matches!(header, FedHeader::Hello(_)) {
+                    let first_frame_allowed = match header {
+                        FedHeader::Hello(_) => true,
+                        FedHeader::Bye { .. } => self.accept_bye,
+                        _ => false,
+                    };
+                    if self.hello_only && !first_frame_allowed {
                         return Err(FrameError::Header(HeaderError::FieldRange {
                             field: "type",
                         }));
@@ -2436,6 +2495,14 @@ impl FrameAssembler {
             AssemblerState::Header { header_len } => *header_len,
             AssemblerState::Body { body_len, .. } => *body_len,
             AssemblerState::BodyPending { .. } => unreachable!(),
+        }
+    }
+}
+
+impl Drop for FrameAssembler {
+    fn drop(&mut self) {
+        if self.hello_only {
+            self.header_buf.zeroize();
         }
     }
 }
@@ -3393,6 +3460,7 @@ mod tests {
             hub: None,
             session_kind: None,
             bridge_id: None,
+            link_kem: None,
         };
         hello.validate_ranges().expect("baseline valid");
 

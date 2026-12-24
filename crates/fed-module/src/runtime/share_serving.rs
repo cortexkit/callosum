@@ -427,6 +427,7 @@ pub(super) async fn prepare(
     let replaced = context.share_slot.replace();
     let remote = raw.remote_endpoint;
     let v2 = fed_core::session::share_v2_negotiated(&ours.features, &negotiated.peer_features);
+    let quantum_safe = negotiated.quantum_safe;
     let (driver, handle, events) =
         SessionDriver::new(raw.stream, raw.noise, negotiated, ours.clone());
     let driver = driver
@@ -452,6 +453,7 @@ pub(super) async fn prepare(
                 admission,
                 budget,
                 v2,
+                quantum_safe,
                 ours.ledger_epoch,
                 handle.clone(),
                 events,
@@ -479,6 +481,7 @@ async fn serve(
     admission: Arc<PeerAdmission>,
     budget: Arc<ExecutionBudget>,
     v2: bool,
+    quantum_safe: bool,
     epoch: String,
     handle: SessionHandle,
     events: mpsc::Receiver<SessionEvent>,
@@ -500,6 +503,7 @@ async fn serve(
     tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
         name = %fed_core::pairing::display_safe(&peer.name),
         share_version = if v2 { 2_u64 } else { 1 }, address = %remote, call_budget = budget_calls,
+        is_quantum_safe = quantum_safe,
         "opened a share session with a peer");
     let started = Instant::now();
     let mut served: u64 = 0;

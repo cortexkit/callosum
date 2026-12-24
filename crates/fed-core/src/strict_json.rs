@@ -17,6 +17,7 @@ use std::{error::Error, fmt};
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
+use zeroize::Zeroize as _;
 
 /// fed-wire §5.0 nesting bound.
 pub const MAX_DEPTH: usize = 128;
@@ -32,17 +33,48 @@ pub fn parse(bytes: &[u8]) -> Result<Value, StrictJsonError> {
     // stock recursion limit rejects otherwise legal depth-128 documents.
     deserializer.disable_recursion_limit();
     let mut failure = None;
-    let value = StrictValue {
+    let mut value = StrictValue {
         depth: 0,
         failure: &mut failure,
     }
     .deserialize(&mut deserializer)
     .map_err(|e| classify(e, failure))?;
-    deserializer.end().map_err(|e| classify(e, None))?;
+    if let Err(error) = deserializer.end() {
+        wipe(&mut value);
+        return Err(classify(error, None));
+    }
     if !value.is_object() {
         return Err(StrictJsonError::TopLevelNotObject);
     }
     Ok(value)
+}
+
+/// Overwrite every string value in `value` before its memory is freed.
+pub(crate) fn wipe(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(members) => members.values_mut().for_each(wipe),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// An object under construction. If its document turns out to be malformed,
+/// the strings read so far are wiped: a hello can carry a secret (fed-wire
+/// §3.11), and a refused one must not leave it in freed memory.
+#[derive(Default)]
+struct PartialObject(serde_json::Map<String, Value>);
+
+impl PartialObject {
+    fn finish(mut self) -> Value {
+        Value::Object(std::mem::take(&mut self.0))
+    }
+}
+
+impl Drop for PartialObject {
+    fn drop(&mut self) {
+        self.0.values_mut().for_each(wipe);
+    }
 }
 
 // Preserve visitor failures separately because serde's custom error erases
@@ -148,9 +180,9 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
             *self.failure = Some(StrictJsonError::TooDeep);
             return Err(de::Error::custom(DEPTH_MARKER));
         }
-        let mut map = serde_json::Map::new();
+        let mut map = PartialObject::default();
         while let Some(key) = access.next_key::<String>()? {
-            if map.contains_key(&key) {
+            if map.0.contains_key(&key) {
                 *self.failure = Some(StrictJsonError::DuplicateKey { key: key.clone() });
                 return Err(de::Error::custom(format!("{DUPLICATE_KEY_MARKER} {key}")));
             }
@@ -158,9 +190,9 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
                 depth: self.depth + 1,
                 failure: &mut *self.failure,
             })?;
-            map.insert(key, value);
+            map.0.insert(key, value);
         }
-        Ok(Value::Object(map))
+        Ok(map.finish())
     }
 }
 

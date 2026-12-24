@@ -16,7 +16,8 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     session::{
         bye_header, call_header, catalog_header, effect_status_header, encode_hello,
-        exchange_hello, keepalive_header, HelloError, HelloParams, NegotiatedSession,
+        exchange_hello, exchange_share_hello, keepalive_header, HelloError, HelloParams,
+        NegotiatedSession,
     },
     transport::{initiate, NoiseSession, RecordReader, TransportError},
 };
@@ -136,6 +137,23 @@ impl ConformancePeer {
         .await
         .expect("timed out awaiting fed hello exchange")?;
         Ok(self.negotiated.insert(negotiated))
+    }
+
+    /// Open a share session as the current library does it.
+    pub(crate) async fn share_hello(&mut self) -> &NegotiatedSession {
+        let negotiated = tokio::time::timeout(
+            HANG_TIMEOUT,
+            exchange_share_hello(
+                &mut self.stream,
+                &mut self.noise,
+                &self.ours,
+                &Default::default(),
+            ),
+        )
+        .await
+        .expect("timed out awaiting fed share hello exchange")
+        .expect("share hello");
+        self.negotiated.insert(negotiated)
     }
 
     /// For a caller-authored hello, do not call exchange_hello: it would send a second hello.

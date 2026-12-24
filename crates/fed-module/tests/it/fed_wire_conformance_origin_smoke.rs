@@ -37,6 +37,7 @@ async fn origin_smoke_listening_role() {
         device_name: "scripted-peer".into(),
         features: vec![],
         connection_attempt_id: None,
+        quantum_safe_link: true,
     };
     // Binding before the daemon starts proves that its single address-bearing
     // peer entry, rather than an inbound connection, initiates this session.

@@ -108,9 +108,7 @@ pub(crate) struct TcpConnector;
 #[async_trait]
 impl DirectConnector for TcpConnector {
     async fn connect(&self, address: &str) -> io::Result<DirectStream> {
-        let stream = TcpStream::connect(address).await?;
-        let _ = stream.set_nodelay(true);
-        Ok(Box::new(stream))
+        Ok(Box::new(open_tcp(address).await?))
     }
 }
 
@@ -148,12 +146,27 @@ pub(crate) async fn connect_direct_socket(
     if !admitted.await {
         return Err(DialError::NotAdmitted);
     }
-    let stream = timeout(DIRECT_CANDIDATE_BUDGET, TcpStream::connect(address))
+    timeout(DIRECT_CANDIDATE_BUDGET, open_tcp(address))
         .await
         .map_err(|_| DialError::DirectTimeout)?
-        .map_err(DialError::Connect)?;
+        .map_err(DialError::Connect)
+}
+
+/// Every direct connection is opened here. It sends small packets at once, so
+/// that the end of a hello never waits for the other side's acknowledgement.
+async fn open_tcp(address: &str) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(address).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn direct_connections_send_small_packets_at_once() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let stream = open_tcp(&address).await.unwrap();
+    assert!(stream.nodelay().unwrap());
 }
 
 /// Acquire an outbound relay grant only while admission is current. Admission is

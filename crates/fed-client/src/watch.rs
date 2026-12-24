@@ -698,6 +698,7 @@ mod tests {
             ledger_epoch: "watch-test-epoch".into(),
             device_name: name.to_owned(),
             connection_attempt_id: None,
+            quantum_safe_link: true,
         };
         let (local_params, remote_params) = (params("local"), params("remote"));
         let (negotiated, peer_hello) = timeout(guard, async {

@@ -259,6 +259,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .map(str::to_owned)
             .to_vec(),
             connection_attempt_id: attempt_id,
+            quantum_safe_link: true,
         };
         let negotiated = exchange_admitted_hello(&mut stream, &mut noise, &ours, None, |_| {
             self.leaf_peer_admitted(peer)
@@ -272,6 +273,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
             return Err(LeafSessionError::Protocol);
         }
         let fingerprint = peer.fingerprint();
+        tracing::info!(target: "fed_client", peer_id = %fingerprint, is_quantum_safe = negotiated.quantum_safe,
+            "the hello with a computer is done");
         if let Some(announced) = negotiated.peer_announcement.machine_id.as_deref() {
             match self.peer_machine_id(peer).await {
                 Ok(Some(bound)) if hex::encode(bound) != announced => {

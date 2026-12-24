@@ -769,6 +769,7 @@ mod tests {
             device_name: name.to_string(),
             features: vec![FEATURE_EFFECTS_V1.to_string()],
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
 

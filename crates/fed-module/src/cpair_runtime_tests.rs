@@ -1022,6 +1022,7 @@ async fn first_ordinary_dial(computer: &Computer, remote: &DeviceKeypair) {
                 device_name: "Ordinary peer".into(),
                 features: Vec::new(),
                 connection_attempt_id: None,
+                quantum_safe_link: true,
             },
         )
         .await

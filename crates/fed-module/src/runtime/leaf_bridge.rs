@@ -413,6 +413,9 @@ fn bridge_hello_params(shared: &Shared) -> HelloParams {
         device_name: session_preparation::hostname(),
         features: vec![FEATURE_LEAF_BRIDGE_V1.to_string()],
         connection_attempt_id: None,
+        quantum_safe_link: shared
+            .link_limits()
+            .is_none_or(|limits| limits.quantum_safe_link),
     }
 }
 
@@ -479,6 +482,14 @@ fn peer_is_hub(hub: Option<&fed_core::frame::HubAnnouncement>, peer: PublicKey) 
     })
 }
 
+/// A bridge's session has no line of its own about its hellos, unlike an
+/// ordinary one, so note here what they settled.
+fn log_bridge_hello(peer: PublicKey, negotiated: &NegotiatedSession) {
+    tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
+        is_quantum_safe = negotiated.quantum_safe,
+        "the hellos of a leaf bridge with a peer are done");
+}
+
 /// Admit a bridge hello that arrived on an accepted or redeemed connection,
 /// after the hellos. With a `bridge_id`, the hub computer dialed on our
 /// request; without one, the peer asks this computer, as the hub, to carry
@@ -496,6 +507,7 @@ pub(super) async fn prepare(
     } = raw;
     let shared = Arc::clone(&context.shared);
     let peer = context.peer.public_key;
+    log_bridge_hello(peer, &negotiated);
     let offered = ours
         .features
         .iter()
@@ -833,10 +845,13 @@ pub(super) async fn on_request(
             Some(&bridge_id),
         )
         .await;
-        if let Err(error) = hello {
-            let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
-            send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
-            return;
+        match hello {
+            Ok(negotiated) => log_bridge_hello(peer.public_key, &negotiated),
+            Err(error) => {
+                let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
+                send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
+                return;
+            }
         }
         serve_hub_bridge(
             shared,
@@ -1074,9 +1089,13 @@ impl RendezvousRuntime {
                     None,
                 )
                 .await;
-                if let Err(error) = hello {
-                    let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
-                    return Err(LeafBridgeRefusal::Unavailable);
+                match hello {
+                    Ok(negotiated) => log_bridge_hello(peer.public_key, &negotiated),
+                    Err(error) => {
+                        let _ =
+                            send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
+                        return Err(LeafBridgeRefusal::Unavailable);
+                    }
                 }
                 (raw.stream, raw.noise)
             }

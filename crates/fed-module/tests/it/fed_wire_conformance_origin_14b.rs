@@ -34,6 +34,7 @@ fn hello(features: &[&str]) -> HelloParams {
         device_name: "scripted-peer".into(),
         features: features.iter().map(|s| (*s).into()).collect(),
         connection_attempt_id: None,
+        quantum_safe_link: true,
     }
 }
 

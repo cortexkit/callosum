@@ -448,7 +448,7 @@
     fn health_snapshot_exposes_closed_gate_and_poisoned_epoch() {
         let health = Arc::new(HealthState::default());
         let peer_key = DeviceKeypair::generate().unwrap().public();
-        health.set_established_for_peer(peer_key, "peer-a", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "peer-a", CarrierKind::Tcp, true);
         let authority = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_key,
             Arc::clone(&health),
@@ -634,10 +634,20 @@
         health.set_established("peer-a", CarrierKind::RelayWs);
         let snapshot = health.snapshot();
         assert_eq!(snapshot["peers"]["peer-a"]["carrier"], "relay");
+        assert_eq!(snapshot["peers"]["peer-a"]["quantum_safe"], true);
+
+        // The next session is with an older version of the same device.
+        let peer = HealthState::test_peer_key_from_name("peer-a");
+        health.set_established_for_peer(peer, "peer-a", CarrierKind::RelayWs, false);
+        assert_eq!(
+            health.snapshot()["peers"]["peer-a"]["quantum_safe"],
+            false
+        );
 
         health.set("peer-a", "closed:partition");
         let snapshot = health.snapshot();
         assert!(snapshot["peers"]["peer-a"].get("carrier").is_none());
+        assert!(snapshot["peers"]["peer-a"].get("quantum_safe").is_none());
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1063,7 +1073,7 @@
             entry.provenance = provenance;
             entry.device_class = Some(DeviceClass::Sim);
             shared.roster.publish(key, entry);
-            health.set_established_for_peer(key, "peer", CarrierKind::RelayWs);
+            health.set_established_for_peer(key, "peer", CarrierKind::RelayWs, true);
             health.subscription_opened_for_peer(key);
             let reply = inventory.devices_read().unwrap();
             let row = &reply["devices"][0];

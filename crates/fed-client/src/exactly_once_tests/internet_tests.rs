@@ -21,7 +21,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     ServerConfig, ServerConnection, StreamOwned,
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream};
 use x509_cert::{
     builder::{Builder, CertificateBuilder, Profile},
     der::{
@@ -196,6 +196,13 @@ async fn websocket(port: u16) -> Result<String, String> {
         .await
         .unwrap()
         .map_err(|error| format!("{error:?}"))?;
+    let MaybeTlsStream::Rustls(tls) = socket.get_ref() else {
+        panic!("wss:// connects with rustls")
+    };
+    assert!(
+        tls.get_ref().0.nodelay().unwrap(),
+        "the end of a hello must not wait for an acknowledgement"
+    );
     let message = tokio::time::timeout(HANG_GUARD, socket.next())
         .await
         .unwrap();

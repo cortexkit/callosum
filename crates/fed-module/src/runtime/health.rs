@@ -497,19 +497,25 @@ impl HealthState {
         peer_key: PublicKey,
         peer_name: &str,
         carrier: CarrierKind,
+        quantum_safe: bool,
     ) {
         self.set_with_deadline_for_peer(
             peer_key,
             peer_name,
             "established",
             None,
-            Some(carrier.health_label()),
+            Some((carrier.health_label(), quantum_safe)),
         );
     }
 
     #[cfg(test)]
     pub(super) fn set_established(&self, peer_name: &str, carrier: CarrierKind) {
-        self.set_established_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, carrier);
+        self.set_established_for_peer(
+            Self::test_peer_key_from_name(peer_name),
+            peer_name,
+            carrier,
+            true,
+        );
     }
 
     pub(crate) fn set_dormant_for_peer(
@@ -546,8 +552,9 @@ impl HealthState {
         peer_name: &str,
         tunnel: impl Into<String>,
         deadline_unix_ms: Option<u64>,
-        carrier: Option<&'static str>,
+        link: Option<(&'static str, bool)>,
     ) {
+        let (carrier, quantum_safe) = link.unzip();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let mut tunnel = TunnelState::from_label(tunnel.into());
         let computer = peers.get(&peer_key).is_some_and(|entry| entry.computer);
@@ -619,7 +626,11 @@ impl HealthState {
         // transition moves the time the state was entered.
         let since_unix_ms = peers
             .get(&peer_key)
-            .filter(|entry| entry.tunnel == tunnel && entry.carrier == carrier)
+            .filter(|entry| {
+                entry.tunnel == tunnel
+                    && entry.carrier == carrier
+                    && entry.quantum_safe == quantum_safe
+            })
             .map_or_else(unix_now_ms, |entry| entry.since_unix_ms);
         // A live session still has the name it learned when it started.
         // Its health updates must not overwrite a newer registry name.
@@ -646,6 +657,7 @@ impl HealthState {
                 authority_gate,
                 tunnel,
                 carrier,
+                quantum_safe,
                 since_unix_ms,
                 last_seen_unix_ms,
                 deadline_unix_ms,

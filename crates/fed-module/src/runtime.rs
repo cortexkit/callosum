@@ -685,6 +685,10 @@ pub struct PeerHealthEntry {
     /// `direct` for TCP sessions, `relay` for relay WebSocket sessions. Omitted while no session is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carrier: Option<&'static str>,
+    /// Whether the active session carried the second key exchange (fed-wire
+    /// §3.11). Omitted while no session is active.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantum_safe: Option<bool>,
     /// Unix ms of the last state transition.
     pub since_unix_ms: u64,
     /// Shared across tunnel transitions; the session driver writes without

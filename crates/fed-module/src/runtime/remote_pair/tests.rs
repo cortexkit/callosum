@@ -216,6 +216,7 @@ impl Rig {
             ledger_epoch: uuid::Uuid::new_v4().to_string(),
             device_name: name.into(),
             connection_attempt_id: None,
+            quantum_safe_link: true,
         };
         let (tp, cp) = (hello("target"), hello("confirmer"));
         let (tn, cn) = tokio::join!(
@@ -2193,6 +2194,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
         device_name: "app".into(),
         features: Vec::new(),
         connection_attempt_id: None,
+        quantum_safe_link: true,
     };
     exchange_hello(&mut stream, &mut noise, &hello)
         .await

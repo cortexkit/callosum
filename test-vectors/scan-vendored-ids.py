@@ -815,6 +815,41 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated echo-v1 vectors)",
         "source_path": "crates/fed-core/src/session_echo_tests.rs",
     },
+    "test-vectors/link-kem-v1/README.md": {
+        "sha256": "2a4a74d3c3e83dfdfca9dbd75382f38cfd74da0a159bda8bf647eb5c239f488e",
+        "source_repo": "callosum (production-generated link-kem-v1 vectors)",
+        "source_path": "test-vectors/link-kem-v1/README.md",
+    },
+    "test-vectors/link-kem-v1/SHA256SUMS": {
+        "sha256": "b7d104003637fd8d5b8ba7b8cb0c5d23f0c75f987455bc45c3bc3bf25d7a7600",
+        "source_repo": "callosum (production-generated link-kem-v1 vectors)",
+        "source_path": "test-vectors/link-kem-v1/SHA256SUMS",
+    },
+    "test-vectors/link-kem-v1/exchange.json": {
+        "sha256": "a48a71b5316540a557be02bf03ba2cb7367a0b47a32a9093a8b186e07b010e0c",
+        "source_repo": "callosum (production-generated link-kem-v1 vectors)",
+        "source_path": "crates/fed-core/src/session/link_kem_tests.rs",
+    },
+    "test-vectors/link-kem-v1/members.json": {
+        "sha256": "6bb00304e0248d5bb951b539927b5eb7c8e8ea7bea0cbb2ea149086730b3ee8e",
+        "source_repo": "callosum (production-generated link-kem-v1 vectors)",
+        "source_path": "crates/fed-core/src/session/link_kem_tests.rs",
+    },
+    "test-vectors/fed-pairing-v1.2/README.md": {
+        "sha256": "8f75afc308b5bc08336644d702a32388b2fc76fba1cc787c029c96936e940fd5",
+        "source_repo": "callosum (production-generated fed-pairing-v1.2 vectors)",
+        "source_path": "test-vectors/fed-pairing-v1.2/README.md",
+    },
+    "test-vectors/fed-pairing-v1.2/SHA256SUMS": {
+        "sha256": "3525edd64619b1116c6974c1234ba444a9677fb07635455c06c663a676ac4f24",
+        "source_repo": "callosum (production-generated fed-pairing-v1.2 vectors)",
+        "source_path": "test-vectors/fed-pairing-v1.2/SHA256SUMS",
+    },
+    "test-vectors/fed-pairing-v1.2/frames.json": {
+        "sha256": "da11b610dc2040132fa6c330f6c790c0eb0d8d4c39b416070af454777924c1d3",
+        "source_repo": "callosum (production-generated fed-pairing-v1.2 vectors)",
+        "source_path": "crates/fed-core/src/transport.rs:ordinary_session_pairing_frame_vectors",
+    },
     "test-vectors/effect-status-running-v1/README.md": {
         "sha256": "71755fb8fb22df117cd8edc908a5126bbb43c483fa723be1f41c079e2c4916d8",
         "source_repo": "callosum (production-generated effect-status-running-v1 vectors)",

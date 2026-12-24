@@ -471,7 +471,7 @@ fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
     health.set_gate_open_for_peer(peer, "computer");
     health.set_poisoned_epoch_for_peer(peer, "computer", Some("poisoned".into()));
     assert!(health.status().1);
-    health.set_established_for_peer(peer, "computer", CarrierKind::Tcp);
+    health.set_established_for_peer(peer, "computer", CarrierKind::Tcp, true);
     assert!(health.peer_snapshot(peer)["away_since_ms"].is_null());
     health.set_poisoned_epoch_for_peer(peer, "computer", None);
     health.set_gate_open_for_peer(peer, "computer");
@@ -485,7 +485,7 @@ fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
     );
     health.set_for_peer(peer, "computer", "dialing");
     assert!(health.status().1, "retry must not hide a session fault");
-    health.set_established_for_peer(peer, "computer", CarrierKind::Tcp);
+    health.set_established_for_peer(peer, "computer", CarrierKind::Tcp, true);
     assert_eq!(health.status(), (false, false));
 }
 

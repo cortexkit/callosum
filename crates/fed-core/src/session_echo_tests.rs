@@ -253,6 +253,7 @@ mod echo {
             peer_announcement: HelloAnnouncement::default(),
             peer_session_kind: SessionKind::Ordinary,
             peer_bridge_id: None,
+            quantum_safe: false,
         };
         assert!(negotiated.peer_supports_echo());
         for kind in [SessionKind::Share, SessionKind::LeafBridge] {
