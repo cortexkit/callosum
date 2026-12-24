@@ -402,6 +402,9 @@ pub struct HealthState {
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
+    /// Whether the saved request to join an account can't be read, which keeps this computer
+    /// off its account until the person cancels it.
+    saved_request_unreadable: AtomicBool,
     identity_error: std::sync::Mutex<Option<IdentityBoot>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     /// Why the listen address could not be opened at startup, when it could

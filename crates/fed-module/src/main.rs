@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use fed_module::pair_join;
+use fed_module::rdv_pending::SavedRequest;
 use fed_module::secret_ops;
 
 #[cfg(test)]
@@ -1078,8 +1079,13 @@ async fn run_module(
         allow_insecure_relay: developer_flags.insecure_relay,
         allow_insecure_enrollment: developer_flags.insecure_enrollment,
     });
-    let waiting_for_approval = secrets.boot_waiting_for_approval()?;
-    health.set_rendezvous(if waiting_for_approval {
+    let saved_request = secrets.boot_request()?;
+    let request_unreadable = saved_request == SavedRequest::Unreadable;
+    if request_unreadable {
+        tracing::error!(target: "callosum", "the saved request to join an account can't be read; the account connection stays off until ck callosum join cancel clears it");
+    }
+    health.set_saved_request_unreadable(request_unreadable);
+    health.set_rendezvous(if saved_request == SavedRequest::Waiting {
         RendezvousHealth::WaitingForApproval
     } else if profile.rendezvous.is_some() {
         RendezvousHealth::Unreachable
@@ -1087,7 +1093,7 @@ async fn run_module(
         RendezvousHealth::Disabled
     });
     health.set_rendezvous_credential_error(
-        profile.rendezvous.is_some() && !waiting_for_approval && secrets.token().is_err(),
+        profile.rendezvous.is_some() && !saved_request.holds_account() && secrets.token().is_err(),
     );
     let renewal = profile.rendezvous.as_ref().map(|config| {
         Arc::new(fed_module::rdv_renew::production(

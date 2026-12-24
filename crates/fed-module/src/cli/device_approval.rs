@@ -8,7 +8,7 @@ use fed_core::time::card_time_utc;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::io::BufRead as _;
-use std::{io::Read, time::Duration};
+use std::{io::Read, sync::Arc, time::Duration};
 
 #[derive(Debug)]
 pub(crate) enum Failure {
@@ -524,16 +524,33 @@ pub(super) fn withdraw(args: &[OsString]) -> Result<(), CliError> {
     super::secret_ops::run("withdraw", args)
 }
 
+async fn saved_request_is_unreadable(
+    context: &crate::secret_ops::Context,
+) -> Result<bool, CliError> {
+    use crate::rdv_pending::{saved_request, SavedRequest};
+
+    let secrets = Arc::clone(&context.secrets);
+    crate::blocking::run_blocking("read saved request", move || {
+        saved_request(&secrets, &secrets.keypair())
+    })
+    .await
+    .map_err(cli_error)?
+    .map(|request| request == SavedRequest::Unreadable)
+    .map_err(cli_error)
+}
+
 pub(crate) async fn daemon_withdraw(
     context: &crate::secret_ops::Context,
 ) -> Result<Value, CliError> {
     let client = super::enrollment::client(context.secrets.clone(), &context.device_key_path)
         .with_insecure_http(context.allow_insecure_enrollment);
-    let pending = client
-        .saved_pending()
-        .await
-        .map_err(super::enrollment::cli_error)?;
-    let withdrawn = if pending.is_some_and(|pending| pending.enrollment.is_computer_pair()) {
+    let is_pair = match client.saved_pending().await {
+        Ok(pending) => pending.is_some_and(|pending| pending.enrollment.is_computer_pair()),
+        // Nobody can tell what it is. `withdraw` ends it all the same.
+        Err(EnrollmentError::Invalid(_)) if saved_request_is_unreadable(context).await? => false,
+        Err(error) => return Err(super::enrollment::cli_error(error)),
+    };
+    let withdrawn = if is_pair {
         client.withdraw_pair().await
     } else {
         client.withdraw().await

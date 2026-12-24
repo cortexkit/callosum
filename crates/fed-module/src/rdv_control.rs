@@ -442,7 +442,12 @@ impl ControlCredentials for CallosumCredentials {
         self.0
             .secrets()
             .and_then(|secrets| {
-                crate::rdv_pending::waiting_for_approval(secrets.as_ref(), &self.0.keypair)
+                crate::rdv_pending::saved_request(secrets.as_ref(), &self.0.keypair)
+            })
+            .map(|request| {
+                let unreadable = request == crate::rdv_pending::SavedRequest::Unreadable;
+                self.0.health.set_saved_request_unreadable(unreadable);
+                request.holds_account()
             })
             .map_err(|error| ControlError::Store(crate::secret_source::client_store_error(error)))
     }
@@ -482,6 +487,10 @@ impl ControlHooks for CallosumControl<'_> {
     fn status(&self, status: ControlStatus) {
         self.shared.health.set_rendezvous(match status {
             ControlStatus::NotEnrolled => RendezvousHealth::NotEnrolled,
+            // Nobody can approve a request that this computer can't read.
+            ControlStatus::WaitingForApproval if self.shared.health.saved_request_unreadable() => {
+                RendezvousHealth::Unreachable
+            }
             ControlStatus::WaitingForApproval => RendezvousHealth::WaitingForApproval,
             ControlStatus::Connected => RendezvousHealth::Connected,
             ControlStatus::Unreachable => RendezvousHealth::Unreachable,

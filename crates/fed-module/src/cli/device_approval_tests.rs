@@ -3427,6 +3427,63 @@ mod join_flow {
         }
     }
 
+    /// A version that can't read what is saved about a join says how to end it, and both commands
+    /// end it. Nothing asks the cloud: the harness has no server.
+    #[tokio::test]
+    async fn a_saved_join_that_cannot_be_read_can_be_stopped() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        for command in [CANCEL, crate::secret_ops::WITHDRAW] {
+            let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+            let secrets = &h.context.secrets;
+            secrets.write_pending(br#"{"format":2}"#).unwrap();
+            for blocked in [MATERIAL, STATUS, crate::secret_ops::LOGIN] {
+                let params = if blocked == MATERIAL {
+                    material_params()
+                } else {
+                    json!({})
+                };
+                let (_, refusal) = call(&h, blocked, params).await.unwrap_err();
+                let message = refusal["message"].as_str().unwrap();
+                assert!(message.contains("run ck callosum join cancel"), "{message}");
+            }
+            let reply = call(&h, command, json!({})).await.unwrap();
+            if command == CANCEL {
+                assert_eq!(reply["cancelled"], true);
+            } else {
+                assert_eq!(reply["state"], "given_up");
+            }
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("couldn't be read"), "{note}");
+            assert!(secrets.read_pending().unwrap().is_none());
+            call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+    }
+
+    /// The same for what a join saves before the cloud knows of it.
+    #[tokio::test]
+    async fn a_join_attempt_that_cannot_be_read_can_be_stopped() {
+        let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+        let store = h.context.secrets.store();
+        let field = crate::pair_join::ATTEMPT_FIELD;
+        call(&h, MATERIAL, material_params()).await.unwrap();
+        let mut attempt = store.enrollment_field(field).unwrap().unwrap();
+        attempt["added_later"] = json!(true);
+        store.set_enrollment_field(field, &attempt).unwrap();
+        call(&h, MATERIAL, material_params())
+            .await
+            .expect("a member of a newer version is ignored");
+
+        store
+            .set_enrollment_field(field, &json!({"format": 2}))
+            .unwrap();
+        let (_, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+        assert_eq!(refusal["detail"]["reason"], "mismatch");
+        let reply = call(&h, CANCEL, json!({})).await.unwrap();
+        assert_eq!(reply, json!({"cancelled": true}));
+        call(&h, MATERIAL, material_params()).await.unwrap();
+    }
+
     /// Joining again after the account no longer has this computer.
     mod joining_again {
         use super::*;

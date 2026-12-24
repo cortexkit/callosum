@@ -11,8 +11,8 @@ use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
     rdv::{
         approval_wire::{
-            ActiveEnrollment, EnrollmentResult, EnrollmentStatus, EnrollmentSuccess,
-            EnrollmentView, PossessionChallenge, RefreshedToken,
+            saved_enrollment_view, ActiveEnrollment, EnrollmentResult, EnrollmentStatus,
+            EnrollmentSuccess, EnrollmentView, PossessionChallenge, RefreshedToken,
         },
         parse_challenge_body, prove_enroll_context, EnrollChallengeRequest, EnrollPopContext,
         EnrollRequest, MessageError,
@@ -70,7 +70,6 @@ pub trait EnrollmentStore: Send + Sync + 'static {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairJoinResult {
     pub enrollment_id: String,
     pub account: String,
@@ -184,11 +183,13 @@ pub enum EnrollmentOutcome {
 }
 
 /// A staged enrollment in the on-disk interchange format. This record contains
-/// a bearer secret; do not log it or use it as a public enrollment card.
+/// a bearer secret; do not log it or use it as a public enrollment card. Members
+/// that this version doesn't know are ignored, because a newer one may have
+/// saved them.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingEnrollment {
     /// Last validated view of the enrollment.
+    #[serde(deserialize_with = "saved_enrollment_view")]
     pub enrollment: EnrollmentView,
     /// Bearer scoped to the pending enrollment.
     pub enrollment_token: String,
@@ -262,9 +263,9 @@ pub enum TerminalReason {
     AccountDeletionPending,
     /// The service could not find a request matching the saved ID and token.
     NotFound,
-    /// The person withdrew the request, but how it stands at the service couldn't be read. This
-    /// device has given it up. The service may still hold it, or may have approved it, so the
-    /// person has to look at the list of devices on another device.
+    /// The person withdrew the request, but the saved request or how it stands at the service
+    /// couldn't be read. This device has given it up. The service may still hold it, or may have
+    /// approved it, so the person has to look at the list of devices on another device.
     Unconfirmed,
 }
 
@@ -689,10 +690,11 @@ impl EnrollmentClient {
 
     async fn withdraw_inner(&self, record_pair: bool) -> Result<(), EnrollmentError> {
         let _writer = self.writer.lock().await;
-        let mut pending = self
-            .pending()
-            .await?
-            .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
+        let mut pending = match self.pending().await {
+            // Its ID and its token can't be read, so the service can't be asked.
+            Err(EnrollmentError::Invalid(_)) => return self.give_up_unreadable().await,
+            pending => pending?.ok_or_else(|| invalid("no pending enrollment to withdraw"))?,
+        };
         self.owner_matches(&pending)?;
         let result = self.request_withdrawal(&mut pending, record_pair).await;
         let reason = match &result {
@@ -714,6 +716,29 @@ impl EnrollmentClient {
             }
         }
         result
+    }
+
+    async fn give_up_unreadable(&self) -> Result<(), EnrollmentError> {
+        let store = self.store.clone();
+        let push = self.push.clone();
+        self.storage(move || {
+            let public = store
+                .read_pending()
+                .map_err(EnrollmentError::Store)?
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|saved| Some(saved["push_seal_pubkey_hex"].as_str()?.to_owned()))
+                .filter(|public| PublicKey::from_hex(public).is_ok());
+            remove_pending(store.as_ref(), push.as_deref(), public.as_deref())
+        })
+        .await?;
+        Err(EnrollmentError::Terminal {
+            reason: TerminalReason::Unconfirmed,
+            message: "The saved request to join couldn't be read, so this device has given it up. \
+                      It may still be waiting at the account service or may have been approved. \
+                      Look at the list of devices on another device, and refuse or remove this \
+                      one there."
+                .into(),
+        })
     }
 
     async fn request_withdrawal(
@@ -915,7 +940,8 @@ impl EnrollmentClient {
                     })
             {
                 // A crash after recording the ending may have left its token or key behind.
-                remove_pending(store.as_ref(), push.as_deref(), &pending)?;
+                let public = pending.push_seal_pubkey_hex.as_deref();
+                remove_pending(store.as_ref(), push.as_deref(), public)?;
                 return Ok(None);
             }
             Ok(Some(pending))
@@ -955,7 +981,8 @@ impl EnrollmentClient {
                     .write_pair_join_result(&PairJoinResult::for_pending(&pending, reason))
                     .map_err(EnrollmentError::Store)?;
             }
-            remove_pending(store.as_ref(), push.as_deref(), &pending)
+            let public = pending.push_seal_pubkey_hex.as_deref();
+            remove_pending(store.as_ref(), push.as_deref(), public)
         })
         .await
     }
@@ -964,9 +991,9 @@ impl EnrollmentClient {
 fn remove_pending(
     store: &dyn EnrollmentStore,
     push: Option<&dyn PushSealProvider>,
-    pending: &PendingEnrollment,
+    public: Option<&str>,
 ) -> Result<(), EnrollmentError> {
-    if let (Some(push), Some(public)) = (push, pending.push_seal_pubkey_hex.as_deref()) {
+    if let (Some(push), Some(public)) = (push, public) {
         // A partially applied installation still owns its staged key.
         if store
             .read_transition()

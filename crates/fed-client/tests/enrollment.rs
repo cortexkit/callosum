@@ -9,7 +9,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::{
     enrollment::{
         enrollment_account, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-        PendingEnrollment, PushSealProvider, StartEnrollment, TerminalReason,
+        PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, StartEnrollment,
+        TerminalReason,
     },
     renewal::{
         CheckOutcome, HttpReply, RenewRequest, Renewal, RenewalClock, RenewalHttp, TransportFailure,
@@ -21,7 +22,7 @@ use fed_core::{
     rdv::{
         approval_wire::{
             fingerprint_code, ActiveEnrollment, EnrollmentStatus, EnrollmentSuccess,
-            EnrollmentView, PossessionChallenge,
+            EnrollmentView, PairMachine, PossessionChallenge, PredecessorView,
         },
         AccountSigningKeyPair, AccountSigningKeyPin, Candidate, CandidateKind, CandidateProvenance,
         ChallengeBody, DecimalString, RawSignedEnvelope, RegistryRow, RegistrySnapshot,
@@ -1356,6 +1357,84 @@ async fn withdraw_ends_a_request_whose_state_cannot_be_read() {
     .unwrap();
 }
 
+/// The ID and the token of such a request are gone, so the service can't be asked.
+#[tokio::test]
+async fn withdraw_ends_a_saved_request_that_cannot_be_read() {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let push = Arc::new(LimitedPush::new(1));
+    let store = Arc::new(Memory::default());
+    store.0.lock().unwrap().active = Some((token(&device, EXPIRY, "current"), pin()));
+    let client = staged_enrollment_client(store.clone(), device, push.clone());
+    for named in [true, false] {
+        let key = push.stage().unwrap().to_hex();
+        store.mark_enrollment_submission(&key).unwrap();
+        let saved = if named {
+            json!({"format": 2, "push_seal_pubkey_hex": key}).to_string()
+        } else {
+            "{\"enrollment\":".to_owned()
+        };
+        store.write_pending(saved.as_bytes()).unwrap();
+        assert!(matches!(
+            client.saved_pending().await,
+            Err(EnrollmentError::Invalid(_))
+        ));
+        let Err(EnrollmentError::Terminal { reason, message }) = client.withdraw().await else {
+            panic!("the request didn't end");
+        };
+        assert_eq!(reason, TerminalReason::Unconfirmed);
+        assert!(message.contains("may still be waiting"), "{message}");
+        assert!(client.saved_pending().await.unwrap().is_none());
+        assert_eq!(push.find_staged(&key).unwrap().is_none(), named);
+        assert_eq!(store.uncertain_enrollment_keys().unwrap().is_empty(), named);
+        push.discard_staged(&key).unwrap();
+        store.clear_enrollment_submission(&key).unwrap();
+    }
+}
+
+/// Going back to an older version must not make what the newer one saved unreadable. An answer of
+/// the service is read as strictly as before.
+#[test]
+fn members_added_by_a_newer_version_are_ignored_in_a_saved_request() {
+    let device = DeviceKeypair::generate().unwrap();
+    let mut enrollment = view(&device, false);
+    enrollment.predecessor = Some(PredecessorView {
+        device_id: "22".repeat(32),
+        approval_generation: "1".into(),
+        approval_fingerprint: "33".repeat(32),
+    });
+    enrollment.machine = Some(PairMachine {
+        key_id: "machine".into(),
+        ed25519_pubkey_hex: "44".repeat(32),
+    });
+    let mut saved = serde_json::to_value(PendingEnrollment {
+        enrollment: enrollment.clone(),
+        enrollment_token: "staged".into(),
+        enrollment_token_issued_at_ms: Some(NOW),
+        control_url: "http://127.0.0.1:9".into(),
+        push_seal_pubkey_hex: None,
+    })
+    .unwrap();
+    for place in [
+        "",
+        "/enrollment",
+        "/enrollment/predecessor",
+        "/enrollment/machine",
+    ] {
+        saved.pointer_mut(place).unwrap()["added_later"] = json!({"any": "thing"});
+    }
+    let read: PendingEnrollment = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(read.enrollment, enrollment);
+    assert_eq!(read.enrollment_token, "staged");
+    assert_eq!(read.enrollment_token_issued_at_ms, Some(NOW));
+    assert!(serde_json::from_value::<EnrollmentView>(saved["enrollment"].clone()).is_err());
+
+    let result: PairJoinResult = serde_json::from_value(
+        json!({"enrollment_id": ENROLLMENT, "account": ACCOUNT, "state": "active", "added_later": 1}),
+    )
+    .unwrap();
+    assert_eq!(result.state, PairJoinState::Active);
+}
+
 /// What only this answer had is no reason to give a request up without the service.
 #[tokio::test]
 async fn withdraw_keeps_a_request_that_the_service_cannot_answer_now() {
@@ -1884,6 +1963,26 @@ async fn enrollment_start_and_poll_recover_a_saved_install_first() {
         assert_eq!(state.active, Some((installed, pin())));
         assert!(state.transition.is_none());
     }
+}
+
+/// The sign-in was collected before the crash. A saved request that can't be read must not keep it
+/// from being installed, and stays for the person to cancel, because it may be another one.
+#[tokio::test]
+async fn an_unreadable_request_does_not_stop_a_saved_install() {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let installed = token(&device, EXPIRY, "recovered-token");
+    let store = Arc::new(Memory::default());
+    let journal = json!({
+        "credential": {"device_token": installed, "account_signing_key": pin()},
+        "pending_enrollment_id": ENROLLMENT,
+    });
+    store.0.lock().unwrap().transition = Some(serde_json::to_vec(&journal).unwrap());
+    store.write_pending(b"{}").unwrap();
+    let client = client(store.clone(), device, false);
+    client.recover().await.unwrap();
+    assert_eq!(store.renewal_token().unwrap(), installed);
+    assert!(store.0.lock().unwrap().transition.is_none());
+    assert_eq!(store.read_pending().unwrap().as_deref(), Some(&b"{}"[..]));
 }
 
 #[tokio::test]
