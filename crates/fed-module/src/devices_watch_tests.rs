@@ -304,6 +304,86 @@ async fn platform_and_pairing_changes_send_fresh_notices() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn account_joined_ms_is_watched_and_never_causes_notices_on_its_own() {
+    let inventory = FakeInventory::default();
+    *inventory.current.lock().unwrap() = json!({
+        "devices": [{"fingerprint": "aa", "device_class": "computer",
+            "account_joined_ms": 1735689605000_i64, "since_unix_ms": 1}],
+        "self": {"account_joined_ms": 1735689600000_i64},
+    });
+    let ended = CancellationToken::new();
+    let task = inventory.spawn(ended.clone());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        inventory.sent().len(),
+        1,
+        "the first notice is sent at once"
+    );
+
+    inventory.set(&["devices", "0", "since_unix_ms"], json!(2));
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        inventory.sent().len(),
+        1,
+        "a present join time does not change on its own and sends nothing"
+    );
+
+    inventory.set(
+        &["devices", "0", "account_joined_ms"],
+        json!(1735689610000_i64),
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        inventory.sent().len(),
+        2,
+        "a changed row join time notifies"
+    );
+    assert_eq!(
+        inventory.sent()[1].1["devices"][0]["account_joined_ms"],
+        json!(1735689610000_i64)
+    );
+
+    inventory.current.lock().unwrap()["devices"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("account_joined_ms");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(inventory.sent().len(), 3, "losing a row join time notifies");
+    assert!(inventory.sent()[2].1["devices"][0]
+        .get("account_joined_ms")
+        .is_none());
+
+    inventory.set(&["self", "account_joined_ms"], json!(1735689601000_i64));
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        inventory.sent().len(),
+        4,
+        "a changed self join time notifies"
+    );
+    assert_eq!(
+        inventory.sent()[3].1["self"]["account_joined_ms"],
+        json!(1735689601000_i64)
+    );
+
+    inventory.current.lock().unwrap()["self"]
+        .as_object_mut()
+        .unwrap()
+        .remove("account_joined_ms");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        inventory.sent().len(),
+        5,
+        "losing the self join time notifies"
+    );
+    assert!(inventory.sent()[4].1["self"]
+        .get("account_joined_ms")
+        .is_none());
+
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+}
+
+#[tokio::test(start_paused = true)]
 async fn changes_inside_one_interval_send_one_coalesced_notice() {
     let inventory = FakeInventory::default();
     *inventory.current.lock().unwrap() = json!({

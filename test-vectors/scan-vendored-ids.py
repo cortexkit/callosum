@@ -911,12 +911,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-core/src/session_bridge_tests.rs",
     },
     "test-vectors/hub-conflicts-v1/README.md": {
-        "sha256": "b705867a353ad2c68f8d5845c5b54ecc067594520bff44f5056984803377bea2",
+        "sha256": "0a31b5dc1a989fb8e4add46f6c164971783d92bf3df913ac8c65c02aec09cada",
         "source_repo": "callosum (hub-conflicts-v1 vectors)",
         "source_path": "test-vectors/hub-conflicts-v1/README.md",
     },
     "test-vectors/hub-conflicts-v1/SHA256SUMS": {
-        "sha256": "a7534abca74940caaa79920a624ca646256c32bf1cd56efaa01966455e1ffb97",
+        "sha256": "ae4118486f46a32b5ef92e1383abb66a34d81cef1c2b8e50b3bc65eb0ef0c0c1",
         "source_repo": "callosum (hub-conflicts-v1 vectors)",
         "source_path": "test-vectors/hub-conflicts-v1/SHA256SUMS",
     },
@@ -929,6 +929,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "sha256": "6d14658584375a08b58ba0434729d6a1098252db2ec4ca3f2f4fedb5e9d16102",
         "source_repo": "callosum (production-generated hub-conflicts-v1 vectors)",
         "source_path": "crates/fed-module/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
+    },
+    "test-vectors/hub-conflicts-v1/cases-v1.2.json": {
+        "sha256": "d77f72ab6efb1d5f84f5ec3a43df13c46cb8f1c6140dc5881baa259fff8a485c",
+        "source_repo": "callosum (production-generated hub-conflicts-v1 vectors)",
+        "source_path": "crates/fed-module/src/hub_tests.rs:hub_join_time_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-v1/README.md": {
         "sha256": "66748ab0128ca81805032c468c7d56180a0dbeabc5e2a3d49af9af250b6d2d92",

@@ -355,6 +355,375 @@ mod tests {
         assert_eq!(read()["account_name"], Value::Null);
     }
 
+    use super::fixture::InventoryFixture;
+    use crate::roster::{DeviceClass, LocalTrust, RosterEntry};
+    use fed_core::identity::PublicKey;
+
+    const OWN_ULID: &str = "01JGFJJZ00AAAAAAAAAAAAAAAA";
+    const OWN_JOINED_MS: u64 = 1_735_689_600_000;
+    const PEER_ULID: &str = "01JGFJK3W8AAAAAAAAAAAAAAAA";
+    const PEER_JOINED_MS: u64 = 1_735_689_605_000;
+    const REJOIN_ULID: &str = "01JGFJK8RGAAAAAAAAAAAAAAAA";
+    const REJOIN_JOINED_MS: u64 = 1_735_689_610_000;
+    const PHONE_ULID: &str = "01JGFJK0YGAAAAAAAAAAAAAAAA";
+    const CRED_ULID: &str = "01JGFJP0N0AAAAAAAAAAAAAAAA";
+    const CRED_JOINED_MS: u64 = 1_735_689_700_000;
+
+    fn registry_row(
+        key: PublicKey,
+        name: &str,
+        enrollment_id: &str,
+        generation: u64,
+    ) -> fed_core::rdv::RegistryRow {
+        fed_core::rdv::RegistryRow {
+            x25519_pubkey_hex: key.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: name.to_owned(),
+            platform: "macos".to_owned(),
+            capabilities: Vec::new(),
+            candidates: Vec::new(),
+            last_seen_ms: fed_core::rdv::DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: enrollment_id.to_owned(),
+            supersession_generation: (!enrollment_id.is_empty())
+                .then(|| fed_core::rdv::DecimalString::from(generation)),
+        }
+    }
+
+    fn platform_enrollment_id(path: &std::path::Path, key: PublicKey) -> Option<String> {
+        use rusqlite::OptionalExtension;
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT enrollment_id FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1",
+                [key.to_hex()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .unwrap()
+            .flatten()
+    }
+
+    fn roster_device(
+        f: &crate::runtime::qr_pairing_tests::Fixture,
+        fixture: &InventoryFixture,
+        key: PublicKey,
+        class: DeviceClass,
+    ) {
+        let entry = RosterEntry::local(LocalTrust::Verified, 1);
+        let entry = f.store.roster_upsert(key, entry).unwrap();
+        crate::store::roster_cli_set_class(
+            &f.path,
+            key,
+            entry.roster_version,
+            None,
+            class.as_str(),
+        )
+        .unwrap();
+        let entry = f.store.roster_entry(key).unwrap().unwrap();
+        fixture.runtime.publish_roster_entry_startup(key, entry);
+    }
+
+    fn device_row(reply: &Value, key: PublicKey) -> &Value {
+        reply["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["fingerprint"] == key.fingerprint())
+            .unwrap_or_else(|| panic!("device {} missing from reply", key.fingerprint()))
+    }
+
+    #[tokio::test]
+    async fn devices_read_sets_computer_join_times_only_from_current_list_rows() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own = f.local.public();
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
+        let fixture = InventoryFixture::with_store(
+            "devices-joined",
+            f.phone,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        let a = DeviceKeypair::generate().unwrap().public();
+        let b = DeviceKeypair::generate().unwrap().public();
+        let unlisted = DeviceKeypair::generate().unwrap().public();
+        let gone = DeviceKeypair::generate().unwrap().public();
+        let withdrawn = DeviceKeypair::generate().unwrap().public();
+        let bad_id = DeviceKeypair::generate().unwrap().public();
+        for key in [a, b, unlisted, gone, withdrawn, bad_id] {
+            roster_device(&f, &fixture, key, DeviceClass::Computer);
+        }
+        roster_device(&f, &fixture, f.phone, DeviceClass::Phone);
+
+        let rows = [
+            registry_row(own, "Desk", OWN_ULID, 1),
+            registry_row(a, "A", PEER_ULID, 1),
+            registry_row(b, "B", PEER_ULID, 1),
+            registry_row(f.phone, "Phone", PHONE_ULID, 1),
+            registry_row(gone, "Gone", PEER_ULID, 1),
+            registry_row(withdrawn, "Withdrawn", PEER_ULID, 1),
+            registry_row(bad_id, "Bad", "not-a-ulid", 1),
+        ];
+        assert!(
+            fixture
+                .runtime
+                .apply_registry_snapshot_bound(&rows, 1, Some(binding.clone()))
+                .await
+        );
+
+        let reply = fixture.runtime.devices_read().unwrap();
+        assert_eq!(
+            device_row(&reply, a)["account_joined_ms"],
+            json!(PEER_JOINED_MS)
+        );
+        // Own's list enrollment id is served on `self`, never from peer rows.
+        assert_eq!(reply["self"]["account_joined_ms"], json!(OWN_JOINED_MS));
+        assert_eq!(platform_enrollment_id(&f.path, own), None);
+        // A phone with a valid enrollment ULID is not a computer row.
+        assert!(
+            device_row(&reply, f.phone)
+                .get("account_joined_ms")
+                .is_none(),
+            "phones never carry account_joined_ms: {}",
+            device_row(&reply, f.phone)
+        );
+        assert!(device_row(&reply, unlisted)
+            .get("account_joined_ms")
+            .is_none());
+        assert!(device_row(&reply, bad_id)
+            .get("account_joined_ms")
+            .is_none());
+
+        // A list snapshot drops `gone`; a withdrawal delta removes `withdrawn`
+        // from the list but leaves its platform row's `enrollment_id` behind.
+        assert!(
+            fixture
+                .runtime
+                .apply_registry_snapshot_bound(
+                    &[
+                        registry_row(own, "Desk", OWN_ULID, 1),
+                        registry_row(a, "A", PEER_ULID, 1),
+                        registry_row(b, "B", REJOIN_ULID, 2),
+                        registry_row(f.phone, "Phone", PHONE_ULID, 1),
+                        registry_row(withdrawn, "Withdrawn", PEER_ULID, 1),
+                        registry_row(bad_id, "Bad", "not-a-ulid", 1),
+                    ],
+                    2,
+                    Some(binding.clone()),
+                )
+                .await
+        );
+        f.store
+            .rdv_withdraw_registry_peer_bound(withdrawn, Some(&binding))
+            .unwrap();
+        assert_eq!(
+            platform_enrollment_id(&f.path, withdrawn).as_deref(),
+            Some(PEER_ULID),
+            "the stale platform column is still populated after withdrawal"
+        );
+
+        let reply = fixture.runtime.devices_read().unwrap();
+        assert_eq!(
+            device_row(&reply, b)["account_joined_ms"],
+            json!(REJOIN_JOINED_MS),
+            "a computer that left and joined again has its new, later time"
+        );
+        assert_eq!(
+            device_row(&reply, a)["account_joined_ms"],
+            json!(PEER_JOINED_MS)
+        );
+        assert!(device_row(&reply, gone).get("account_joined_ms").is_none());
+        assert!(device_row(&reply, withdrawn)
+            .get("account_joined_ms")
+            .is_none());
+
+        // A stored list that isn't bound to a selected credential is not this
+        // computer's current account list.
+        f.store
+            .qr_select_credential(None, crate::qr_pairing::now_ms())
+            .unwrap();
+        let reply = fixture.runtime.devices_read().unwrap();
+        assert!(device_row(&reply, a).get("account_joined_ms").is_none());
+        assert!(reply["self"].get("account_joined_ms").is_none());
+    }
+
+    #[test]
+    fn self_join_time_prefers_own_list_row_then_active_credential_join_record() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own = f.local.public();
+        // The fixture's signed list names only the phone, not this computer.
+        let fixture = InventoryFixture::with_store(
+            "devices-joined-self",
+            f.phone,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        let read_self = || fixture.runtime.devices_read().unwrap()["self"].clone();
+        assert!(read_self().get("account_joined_ms").is_none());
+
+        f.store
+            .set_enrollment_field(
+                crate::pair_join::RESULT_FIELD,
+                &json!({"enrollment_id": CRED_ULID, "account": "account-a", "state": "active"}),
+            )
+            .unwrap();
+        assert_eq!(read_self()["account_joined_ms"], json!(CRED_JOINED_MS));
+
+        // Once the list names this computer, its row in the list wins.
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[
+                    (own, &[][..], Some(1), Some(OWN_ULID), false),
+                    (f.phone, &[][..], Some(1), Some(PHONE_ULID), false),
+                ],
+                1,
+                &[(f.phone, "ios")],
+                &[(own, "Desk"), (f.phone, "Phone")],
+                Some(&binding),
+                &[],
+                Some(own),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(read_self()["account_joined_ms"], json!(OWN_JOINED_MS));
+
+        // Own's row is in the list but its id is not a ULID: never fall back or
+        // substitute another number.
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[
+                    (own, &[][..], Some(2), Some("not-a-ulid"), false),
+                    (f.phone, &[][..], Some(1), Some(PHONE_ULID), false),
+                ],
+                2,
+                &[(f.phone, "ios")],
+                &[(own, "Desk"), (f.phone, "Phone")],
+                Some(&binding),
+                &[],
+                Some(own),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(read_self().get("account_joined_ms").is_none());
+
+        // Own leaves the list: fall back to the stored credential join record
+        // again, which must be active and belong to this credential's account.
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_retaining(
+                &[(f.phone, &[][..], Some(1), Some(PHONE_ULID), false)],
+                3,
+                &[(f.phone, "ios")],
+                &[(f.phone, "Phone")],
+                Some(&binding),
+                &[],
+                Some(own),
+                None,
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(read_self()["account_joined_ms"], json!(CRED_JOINED_MS));
+
+        for bad in [
+            json!({"enrollment_id": CRED_ULID, "account": "account-a", "state": "ended"}),
+            json!({"enrollment_id": CRED_ULID, "account": "other-account", "state": "active"}),
+            json!({"enrollment_id": "not-a-ulid", "account": "account-a", "state": "active"}),
+        ] {
+            f.store
+                .set_enrollment_field(crate::pair_join::RESULT_FIELD, &bad)
+                .unwrap();
+            assert!(
+                read_self().get("account_joined_ms").is_none(),
+                "{bad} must not supply a join time"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn devices_read_join_times_add_no_per_device_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own = f.local.public();
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
+        let fixture = InventoryFixture::with_store(
+            "devices-joined-batching",
+            f.phone,
+            Arc::clone(&f.store),
+            Arc::clone(&f.local),
+        );
+        let peers: Vec<PublicKey> = (0..6)
+            .map(|_| DeviceKeypair::generate().unwrap().public())
+            .collect();
+        for peer in &peers {
+            roster_device(&f, &fixture, *peer, DeviceClass::Computer);
+        }
+        let rows: Vec<_> = std::iter::once(registry_row(own, "Desk", OWN_ULID, 1))
+            .chain(
+                peers
+                    .iter()
+                    .map(|peer| registry_row(*peer, "Peer", PEER_ULID, 1)),
+            )
+            .collect();
+        assert!(
+            fixture
+                .runtime
+                .apply_registry_snapshot_bound(&rows, 1, Some(binding))
+                .await
+        );
+        // Warm the runtime's cached statements so their authorizer callbacks do
+        // not depend on whether an earlier read prepared them.
+        let _ = fixture.runtime.devices_read().unwrap();
+
+        let count = |listed_peers: &[PublicKey]| -> (usize, usize) {
+            let list_reads = Arc::new(AtomicUsize::new(0));
+            let supersession_reads = Arc::new(AtomicUsize::new(0));
+            f.store
+                .observe_sql_for_test({
+                    let list_reads = Arc::clone(&list_reads);
+                    let supersession_reads = Arc::clone(&supersession_reads);
+                    move |ctx| {
+                        if let rusqlite::hooks::AuthAction::Read { table_name, .. } = ctx.action {
+                            match table_name {
+                                "qr_account_devices" => {
+                                    list_reads.fetch_add(1, Ordering::Relaxed);
+                                }
+                                "rdv_supersession" => {
+                                    supersession_reads.fetch_add(1, Ordering::Relaxed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        rusqlite::hooks::Authorization::Allow
+                    }
+                })
+                .unwrap();
+            let reply = fixture.runtime.devices_read().unwrap();
+            for peer in listed_peers {
+                assert_eq!(
+                    device_row(&reply, *peer)["account_joined_ms"],
+                    json!(PEER_JOINED_MS)
+                );
+            }
+            assert_eq!(reply["self"]["account_joined_ms"], json!(OWN_JOINED_MS));
+            f.store
+                .observe_sql_for_test(|_| rusqlite::hooks::Authorization::Allow)
+                .unwrap();
+            (
+                list_reads.load(Ordering::Relaxed),
+                supersession_reads.load(Ordering::Relaxed),
+            )
+        };
+
+        let one = count(&peers[..1]);
+        let six = count(&peers);
+        assert!(one.0 > 0 && one.1 > 0, "list tables are read: {one:?}");
+        assert_eq!(one, six, "list reads must not grow with device count");
+    }
+
     fn identity_reply(outcome: HandlerOutcome) -> Value {
         match outcome {
             HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
