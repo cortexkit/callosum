@@ -599,6 +599,12 @@ impl ReexportHandler {
                 reply: reply_tx,
                 mutating,
                 written_on: Arc::clone(&written_on),
+                caller: mutation
+                    .as_ref()
+                    .map(|admission| running_change::WaitingCaller {
+                        cancelled: cancellation.clone(),
+                        lane: Arc::downgrade(&admission.lane),
+                    }),
             },
         );
         let _registration = OutboundRegistration {

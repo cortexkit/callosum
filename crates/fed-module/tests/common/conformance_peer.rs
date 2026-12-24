@@ -525,7 +525,9 @@ mod close_boundary_tests {
 // Keep the listening peer separate from the dialer test helper so the dialer's
 // single-stream and opt-in keepalive fixtures remain unchanged.
 use fed_core::frame::{CallFrameKind, EffectStatusKind};
-use fed_core::session::{call_frame_header, effect_status_result_header};
+use fed_core::session::{
+    call_frame_header, effect_status_result_header, effect_status_running_header,
+};
 use fed_core::transport::respond;
 use std::{
     collections::HashMap,
@@ -571,6 +573,8 @@ pub(crate) enum ServeAction {
         ledger_complete: bool,
         body: Option<Value>,
     },
+    /// The change has no outcome yet, because the peer still runs it.
+    EffectStillRuns,
     Delay(Duration, Box<ServeAction>),
     Silence,
     DropStream,
@@ -1019,6 +1023,9 @@ async fn serve_session(
                             (effect_status_result_header(&effect.incarnation, effect.seq, &hello.ledger_epoch,
                                 status, kind, body_omitted, ledger_complete),
                              body.map(|v| serde_json::to_vec(&v).unwrap()).unwrap_or_default()),
+                        ServeAction::EffectStillRuns =>
+                            (effect_status_running_header(&effect.incarnation, effect.seq, &hello.ledger_epoch),
+                             Vec::new()),
                         ServeAction::Delay(delay, later) => {
                             let tx = tx.clone();
                             delayed.spawn(async move {

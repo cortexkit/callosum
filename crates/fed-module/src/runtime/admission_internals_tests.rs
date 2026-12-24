@@ -49,6 +49,7 @@ async fn rotation_without_a_generation_preserves_unwritten_pure_calls() {
             reply: tx,
             mutating: false,
             written_on: Arc::new(std::sync::OnceLock::new()),
+            caller: None,
         },
     );
     session.link.complete_rotation().await;

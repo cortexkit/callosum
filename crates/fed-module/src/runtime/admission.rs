@@ -3232,7 +3232,7 @@ impl PeerAdmission {
                             facts,
                             guard,
                             _capacity: permit,
-                            _lane: lane_guard,
+                            lane: Arc::new(lane_guard),
                         });
                     }
                 }
@@ -3451,9 +3451,35 @@ impl PeerAdmission {
     }
 
     pub(super) fn obligations_clear(&self) -> bool {
-        self.lock_state().generations.values().all(|generation| {
-            generation.committing == 0 && generation.armed == 0 && generation.recovery_owned == 0
-        })
+        self.obligations_clear_except(&HashSet::new())
+    }
+
+    /// Whether nothing is owed but the changes in `kept_open`, which a recovery
+    /// left open because the peer still runs them.
+    pub(super) fn obligations_clear_except(&self, kept_open: &HashSet<EffectRef>) -> bool {
+        let state = self.lock_state();
+        let kept = state
+            .guards
+            .values()
+            .filter(|entry| {
+                entry.state == MutationGuardState::HandedOff
+                    && entry
+                        .effect
+                        .as_ref()
+                        .is_some_and(|effect| kept_open.contains(effect))
+            })
+            .count();
+        state
+            .generations
+            .values()
+            .all(|generation| generation.committing == 0 && generation.armed == 0)
+            && state
+                .generations
+                .values()
+                .fold(0_usize, |owned, generation| {
+                    owned.saturating_add(generation.recovery_owned)
+                })
+                == kept
     }
 
     pub(super) fn set_rotating(&self, link: &PeerLinkHandle, capacity: usize) {

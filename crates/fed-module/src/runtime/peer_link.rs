@@ -542,6 +542,7 @@ impl PeerLink {
             peer_fp: self.peer_fp.clone(),
             admission: Arc::clone(&self.admission),
             outbound: Arc::clone(&self.outbound),
+            kept_open: Arc::default(),
         }
     }
 

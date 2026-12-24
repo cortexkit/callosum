@@ -359,9 +359,10 @@ pub trait RecoveryWaiters: Send + Sync {
     /// The peer says that it is still working on this effect. `true` leaves the
     /// row unsettled without failing the recovery; the host then has to ask
     /// about it again after the recovery. `false` settles the row as ambiguous,
-    /// as if the peer had lost the effect.
-    fn keep_open(&self, _effect: &EffectRef) -> bool {
-        false
+    /// as if the peer had lost the effect. Not asked at a poisoned epoch where
+    /// this host opens no session, because it couldn't ask again there.
+    fn keep_open(&self, _effect: &EffectRef) -> impl std::future::Future<Output = bool> + Send {
+        std::future::ready(false)
     }
     /// Deliver a durably acknowledged settlement to its waiter, if still owned.
     fn deliver(
@@ -655,28 +656,33 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                 .fetch_max(held, std::sync::atomic::Ordering::Relaxed);
         }
         let mut left_out = Vec::new();
-        batch.retain(|(_, effect, answer)| {
-            let keep = match answer {
-                Ok(answer) if answer.ledger_epoch() != peer_ledger_epoch => false,
-                Ok(StatusQueryAnswer::Running { .. }) => context
-                    .owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.keep_open(effect)),
+        let mut settling = Vec::with_capacity(batch.len());
+        for (row, effect, answer) in batch {
+            let (mut keep, mut running) = (false, false);
+            match &answer {
+                Ok(answer) if answer.ledger_epoch() != peer_ledger_epoch => {}
+                Ok(StatusQueryAnswer::Running { .. }) => running = true,
                 Ok(StatusQueryAnswer::Recorded {
                     kind,
                     body_omitted: true,
                     ..
                 }) => {
                     left_out.push((effect.clone(), *kind));
-                    true
+                    keep = true;
                 }
-                _ => false,
-            };
-            if keep {
-                kept_open.insert(effect.clone());
+                _ => {}
             }
-            !keep
-        });
+            if running && (!poisoned || opens_poisoned) {
+                if let Some(owner) = context.owner.as_ref() {
+                    keep = owner.keep_open(&effect).await;
+                }
+            }
+            if keep {
+                kept_open.insert(effect);
+            } else {
+                settling.push((row, effect, answer));
+            }
+        }
         // These aren't asked about again on this session: the answer would be
         // the same.
         for (effect, kind) in left_out {
@@ -689,7 +695,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                     .await;
             }
         }
-        if batch.is_empty() {
+        if settling.is_empty() {
             continue;
         }
         let settlements = {
@@ -704,7 +710,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                         .settle_units
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-                settle_answers(store, &admission, &peer_fp, &peer_ledger_epoch, batch)
+                settle_answers(store, &admission, &peer_fp, &peer_ledger_epoch, settling)
             })
             .await
         };
@@ -1065,7 +1071,7 @@ pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
         admission,
         effect,
         permit,
-        false,
+        std::future::ready(false),
     )
     .await
     .unwrap_or(LiveReconcile::Fallback(ReconcileResult::Incomplete));
@@ -1078,11 +1084,11 @@ pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
 /// [`reconcile_live_effect`] without the publication of the watermark, for a
 /// host that lets go of its permit before that.
 ///
-/// With `keep_open`, a row whose effect the peer is still working on stays
-/// unsettled, and the result is `None`: ask again later. Without it, such a row
-/// settles as ambiguous, and there always is a result.
+/// `keep_open` is asked only if the peer is still working on the effect. If it
+/// says `true`, the row stays unsettled, and the result is `None`: ask again
+/// later. Otherwise such a row settles as ambiguous.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
+async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
     store: &Arc<S>,
     peer_fp: &str,
     peer_ledger_epoch: &str,
@@ -1091,17 +1097,16 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
     admission: Arc<A>,
     effect: EffectRef,
     permit: &RecoveryPermit,
-    keep_open: bool,
+    keep_open: impl std::future::Future<Output = bool>,
 ) -> Option<LiveReconcile> {
     let mut left_out = None;
-    let failure = match query_with_retries(handle, pending, permit, &effect, peer_ledger_epoch)
-        .await
-    {
-        Ok(StatusQueryAnswer::Running { ledger_epoch })
-            if keep_open && ledger_epoch == peer_ledger_epoch =>
-        {
-            return None;
-        }
+    let answer = query_with_retries(handle, pending, permit, &effect, peer_ledger_epoch).await;
+    let running = matches!(&answer, Ok(StatusQueryAnswer::Running { ledger_epoch })
+        if ledger_epoch == peer_ledger_epoch);
+    if running && keep_open.await {
+        return None;
+    }
+    let failure = match answer {
         Ok(StatusQueryAnswer::Recorded {
             ledger_epoch,
             kind,
@@ -1164,6 +1169,66 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
             Some(Ok(None)) | Some(Err(_)) | None => LiveReconcile::Fallback(failure),
         },
     )
+}
+
+/// Whether the peer was already asked about an effect on this session.
+pub enum Asked<C = ()> {
+    /// Not yet. The value is whatever counts the call as in flight on its
+    /// session. It is dropped when the peer says that the effect is still
+    /// running, because a session that rotates waits for all calls in flight.
+    NotYet(#[allow(dead_code)] C),
+    /// Yes, and the effect was still running.
+    JustNow,
+}
+
+/// What a host decides while [`follow_live_effect`] asks about an effect.
+pub trait LiveFollowUp: Send + Sync {
+    /// The peer is still working on the effect. `false` settles its row as
+    /// ambiguous, as [`RecoveryWaiters::keep_open`] does.
+    fn keep_open(&self) -> impl std::future::Future<Output = bool> + Send;
+    /// Wait before the next question. `false` leaves the row to the recovery of
+    /// the next session.
+    fn may_ask_again(&mut self) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// Ask on a live session about an effect, again and again as long as the peer
+/// is still working on it and the host keeps its row open. The answers are
+/// applied as in [`reconcile_live_effect`], under the same permit rules. The
+/// settled watermark is left to the caller; see [`advance_watermark`].
+#[allow(clippy::too_many_arguments)]
+pub async fn follow_live_effect<S: ClientStore, A: RecoveryAccounting, C: Send>(
+    store: &Arc<S>,
+    peer_fp: &str,
+    peer_ledger_epoch: &str,
+    handle: &SessionHandle,
+    pending: &PendingStatusQueries,
+    admission: &Arc<A>,
+    effect: &EffectRef,
+    permit: &RecoveryPermit,
+    mut asked: Asked<C>,
+    host: &mut impl LiveFollowUp,
+) -> LiveReconcile {
+    loop {
+        if matches!(asked, Asked::JustNow) && !host.may_ask_again().await {
+            return LiveReconcile::Fallback(ReconcileResult::SessionClosed);
+        }
+        let outcome = settle_live_effect(
+            store,
+            peer_fp,
+            peer_ledger_epoch,
+            handle,
+            pending,
+            Arc::clone(admission),
+            effect.clone(),
+            permit,
+            host.keep_open(),
+        )
+        .await;
+        match outcome {
+            Some(outcome) => return outcome,
+            None => asked = Asked::JustNow,
+        }
+    }
 }
 
 async fn query_with_retries(

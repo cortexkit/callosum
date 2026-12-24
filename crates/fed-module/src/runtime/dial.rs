@@ -2761,7 +2761,7 @@ impl ConnectionManager {
             admission_generation,
             authority_generation,
             local_membership_generation,
-            session_fence,
+            session_fence: session_fence.clone(),
             remote_pairing,
             pairing_counter: prepared.remote_pairing_generation,
             vault_hold: StdMutex::default(),
@@ -2844,9 +2844,11 @@ impl ConnectionManager {
             negotiated: negotiated.clone(),
         };
 
+        let recovery_owner = self.link.recovery_owner();
         let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
-                let recovery = self.recovery(&negotiated, Some(handle.clone()));
+                let recovery =
+                    self.recovery(&negotiated, Some(handle.clone()), recovery_owner.clone());
                 let recovery = self.recover_or_replace(&opened, recovery);
                 let waited = match activation_deadline {
                     Some(deadline) => tokio::time::timeout_at(deadline.into(), recovery).await,
@@ -2884,7 +2886,10 @@ impl ConnectionManager {
             // unsettled rows, recorded sentinel, or generation obligations. This
             // final scan preserves that clean-start invariant; wire reconciliation
             // and owner delivery must remain synchronous and finish before admission opens.
-            ActivationRecovery::Background => self.recovery(&negotiated, None).await,
+            ActivationRecovery::Background => {
+                self.recovery(&negotiated, None, recovery_owner.clone())
+                    .await
+            }
         };
         if reconciliation != ReconcileResult::Complete {
             let poisoned = self
@@ -2983,6 +2988,13 @@ impl ConnectionManager {
         }
         self.link.session.set_limits(limits);
         let _ = barrier_tx.send(());
+        self.link.follow_up_kept_open(
+            recovery_owner,
+            handle.clone(),
+            negotiated.peer_ledger_epoch.clone(),
+            admission_generation,
+            session_fence,
+        );
         self.runtime
             .shared
             .health
@@ -3032,6 +3044,7 @@ impl ConnectionManager {
         &self,
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
+        owner: RecoveryOwner,
     ) -> impl Future<Output = ReconcileResult> + Send + 'static {
         #[cfg(test)]
         let wait = match handle {
@@ -3068,7 +3081,7 @@ impl ConnectionManager {
                             handle,
                             Arc::clone(&link.pending_status),
                             RecoveryContext {
-                                owner: Some(link.recovery_owner()),
+                                owner: Some(owner.clone()),
                                 admission: Arc::clone(&link.admission),
                             },
                             &permit,
@@ -3089,9 +3102,12 @@ impl ConnectionManager {
             }
             // The final scan is protected by the recovery lock, so activation cannot
             // observe Complete while a durable row or generation obligation remains.
-            // Only a row whose outcome is longer than this session allows stays: a
-            // connection without that one answer is better than none.
+            // Two kinds of rows may stay. The outcome of the one is longer than this
+            // session allows, and a connection without that one answer is better
+            // than none. The peer still runs the other, and its caller waits; it is
+            // asked about again once the session is open.
             let left_out = permit.left_out();
+            let kept_open = owner.kept_open_effects();
             let store = Arc::clone(&link.shared.store);
             let admission = Arc::clone(&link.admission);
             let scan_peer_fp = peer_fp.clone();
@@ -3105,12 +3121,13 @@ impl ConnectionManager {
                     .send_log_unsettled_for_peer(&scan_peer_fp)
                     .map(|rows| {
                         let settled = rows.iter().all(|row| {
-                            left_out.contains(&EffectRef {
+                            let effect = EffectRef {
                                 incarnation: row.incarnation.clone(),
                                 seq: row.seq,
-                            })
+                            };
+                            left_out.contains(&effect) || kept_open.contains(&effect)
                         });
-                        settled && admission.obligations_clear()
+                        settled && admission.obligations_clear_except(&kept_open)
                     })
             })
             .await;

@@ -1528,6 +1528,7 @@
                     reply: tx,
                     mutating,
                     written_on: stamp,
+                    caller: None,
                 },
             );
             replies.push((effect, rx));
@@ -1647,12 +1648,14 @@
                 reply: reply_tx,
                 mutating: true,
                 written_on: Arc::new(std::sync::OnceLock::new()),
+                caller: None,
             },
         );
         let owner_a = RecoveryOwner {
             peer_fp: "peer-a".to_string(),
             admission: Arc::clone(&admission_a),
             outbound: Arc::clone(&outbound_b),
+            kept_open: Arc::default(),
         };
 
         // Matching effect IDs cannot cross peer identity when recovery delivers settlement.
@@ -1684,6 +1687,7 @@
             peer_fp: harness.peer_fp.clone(),
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
+            kept_open: Arc::default(),
         };
         let permit = RecoveryPermit::acquire(Arc::new(Mutex::new(()))).await;
         assert_eq!(
@@ -1744,6 +1748,7 @@
                 reply: reply_tx,
                 mutating: true,
                 written_on: Arc::new(std::sync::OnceLock::new()),
+                caller: None,
             },
         );
         harness.admission.close("test session loss");
@@ -1751,6 +1756,7 @@
             peer_fp: harness.peer_fp.clone(),
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
+            kept_open: Arc::default(),
         };
         let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),
