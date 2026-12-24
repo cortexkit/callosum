@@ -43,6 +43,9 @@ needs no question. Everything under "Ask first" does.
    include them:
    `cargo test --locked -p fed-module --test it -- guards launch_nonce source_scan`.
    `cargo test --locked -p fed-module --lib -- logger_name_tests source_tree_has_no doctor_manifest_is_fresh poisoned_locks raw_network_write`.
+   Add `fed_cli` to the first list when you change a command, its help, or a table
+   that a trust backup carries (`TRUST_TABLES`): those tests start the real
+   program and aren't part of the library's.
 3. **A failure that looks unrelated:** rerun that one test by name, and on the base
    commit if you need to show it predates you. Never rerun a suite to check.
 4. **For a bug fix, show the new test failing once without the fix.** Say how.
