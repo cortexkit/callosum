@@ -125,6 +125,8 @@ Enroll this computer. Connected Devices must be running. Use --account-file to s
         ("login", _) => ("login", " (--token <token> | --token-file <file>) --account-key-id <key-label> --account-key-pubkey <hex>
 
 Import or repair an existing device token. Connected Devices must be running.
+Take the account key only from a computer of yours that is signed in, never from a message or a
+website.
 
   --token <token>                  Supply the device token directly.
   --token-file <file>              Read the device token from an owner-only file.

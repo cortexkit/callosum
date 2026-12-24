@@ -482,6 +482,19 @@ impl DaemonOps {
     }
 }
 
+/// The code and the message to print. An unproven account key has a code of its
+/// own in `detail.reason`, which says more than the operation's general one.
+pub(crate) fn coded_refusal(body: subc_protocol::ErrorBody) -> (String, String) {
+    let unproven = crate::signing_keys::UNPROVEN;
+    let reason = body.detail.as_ref().map(|detail| &detail["reason"]);
+    let code = if reason.is_some_and(|reason| reason == unproven) {
+        unproven.into()
+    } else {
+        body.code
+    };
+    (code, body.message)
+}
+
 pub(super) fn call_error(error: subc_client_rs::CallError) -> subc_protocol::ErrorBody {
     match error {
         subc_client_rs::CallError::Module(body) => body,
@@ -493,7 +506,7 @@ impl PairOps for DaemonOps {
     async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
         self.call_management(method, params)
             .await
-            .map_err(|body| (body.code, body.message))
+            .map_err(coded_refusal)
     }
 
     async fn watch(

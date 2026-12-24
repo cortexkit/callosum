@@ -202,6 +202,8 @@ pub(crate) enum RefusalReason {
     Ended,
     /// The account presents another signing key than the one this computer knows.
     AccountKeyMismatch,
+    /// The account's signing key isn't proven to come from CortexKit.
+    AccountKeyUnproven,
     /// The join was approved, so it can't be stopped here any more.
     AlreadyActive,
 }
@@ -215,8 +217,8 @@ enum JoinError {
 }
 
 use RefusalReason::{
-    AccountKeyMismatch, AlreadyActive, AlreadyJoined, AlreadyWaiting, Ended, InvalidRequest,
-    Mismatch, NoMachineKey, NoMaterial,
+    AccountKeyMismatch, AccountKeyUnproven, AlreadyActive, AlreadyJoined, AlreadyWaiting, Ended,
+    InvalidRequest, Mismatch, NoMachineKey, NoMaterial,
 };
 
 fn refused(reason: RefusalReason, message: impl Into<String>) -> JoinError {
@@ -390,8 +392,7 @@ fn push(context: &Context) -> PushSealVault {
 }
 
 fn client(context: &Context) -> cortexkit_fed_client::enrollment::EnrollmentClient {
-    crate::cli::enrollment::client(context.secrets.clone(), &context.device_key_path)
-        .with_insecure_http(context.allow_insecure_enrollment)
+    context.enrollment_client()
 }
 
 async fn blocking<T: Send + 'static>(
@@ -881,6 +882,12 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
                 &enrollment_id,
             ))
         }
+        // The join stays saved, so the person can try again from another network.
+        Err(EnrollmentError::AccountKeyUnproven(_)) => Err(refused_enrollment(
+            AccountKeyUnproven,
+            crate::signing_keys::UNPROVEN_MESSAGE,
+            &enrollment_id,
+        )),
         // Anything else leaves the join saved, so the next round may pass.
         Err(error) => Err(unavailable(error)),
     }

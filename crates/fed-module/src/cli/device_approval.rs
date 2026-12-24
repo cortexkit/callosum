@@ -543,8 +543,7 @@ async fn saved_request_is_unreadable(
 pub(crate) async fn daemon_withdraw(
     context: &crate::secret_ops::Context,
 ) -> Result<Value, CliError> {
-    let client = super::enrollment::client(context.secrets.clone(), &context.device_key_path)
-        .with_insecure_http(context.allow_insecure_enrollment);
+    let client = context.enrollment_client();
     let is_pair = match client.saved_pending().await {
         Ok(pending) => pending.is_some_and(|pending| pending.enrollment.is_computer_pair()),
         // Nobody can tell what it is. `withdraw` ends it all the same.

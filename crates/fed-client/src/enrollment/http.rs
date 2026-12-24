@@ -1,5 +1,8 @@
 use fed_core::rdv::{
-    approval_wire::{parse_enrollment_success, EnrollmentSuccess},
+    approval_wire::{
+        parse_certified_enrollment, parse_enrollment_success, CertifiedEnrollment,
+        ACCOUNT_KEY_HEADER,
+    },
     EnrollRequest, MessageError, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES, MAX_REGISTRY_DEVICES,
     MAX_RELAY_CANDIDATES,
 };
@@ -40,6 +43,7 @@ pub(super) struct Reply<T> {
 pub(super) struct Http {
     client: Client,
     base: Url,
+    ask_for_certificate: bool,
 }
 
 #[derive(Debug)]
@@ -104,12 +108,20 @@ impl Http {
         }
         Ok(Self {
             base,
+            ask_for_certificate: false,
             client: http_client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(invalid)?,
         })
+    }
+
+    /// Whether each request whose answer can have the account's signing key also
+    /// asks for that key's certificate. The service sends it only then.
+    pub(super) fn asking_for_certificate(mut self, ask: bool) -> Self {
+        self.ask_for_certificate = ask;
+        self
     }
 
     /// Submit the proofs. The service answers the same request in the same way,
@@ -119,7 +131,18 @@ impl Http {
         bearer: &str,
         dev_secret: Option<&str>,
         request: &EnrollRequest,
-    ) -> Result<(EnrollmentSuccess, u64), StartFailure> {
+    ) -> Result<(CertifiedEnrollment, u64), StartFailure> {
+        let parse: fn(&[u8]) -> Result<CertifiedEnrollment, MessageError> =
+            if self.ask_for_certificate {
+                parse_certified_enrollment
+            } else {
+                |raw| {
+                    parse_enrollment_success(raw).map(|reply| CertifiedEnrollment {
+                        reply,
+                        certificate: None,
+                    })
+                }
+            };
         let give_up = Instant::now() + LOST_ANSWER_LIMIT;
         let mut pause = Duration::from_secs(1);
         let mut repeats = false;
@@ -130,7 +153,7 @@ impl Http {
                     bearer,
                     dev_secret,
                     request,
-                    parse_enrollment_success,
+                    parse,
                     "enrollment",
                 )
                 .await;
@@ -168,6 +191,10 @@ impl Http {
         if let Some(secret) = dev_secret {
             request = request.header("x-dev-enroll-secret", secret);
         }
+        let is_enroll = stage == "enrollment";
+        if is_enroll && self.ask_for_certificate {
+            request = request.header(ACCOUNT_KEY_HEADER, "1");
+        }
         let response = request
             .send()
             .await
@@ -177,7 +204,7 @@ impl Http {
             return Err(EnrollmentError::AppTooOld.into());
         }
         let retry = retry_after(&response);
-        let limit = if status.is_success() && stage == "enrollment" {
+        let limit = if status.is_success() && is_enroll {
             MAX_ACTIVE_REPLY_BODY
         } else {
             MAX_REPLY_BODY
@@ -187,7 +214,6 @@ impl Http {
         // account-do-approval.ts repair path can install even after a 429
         // backlog_capacity. An auth_failed 401 proves nothing about an
         // earlier POST on the same challenge.
-        let is_enroll = stage == "enrollment";
         let early_cleanup = if is_enroll && status.as_u16() == 400 {
             RefusedKeyCleanup::Always
         } else {
@@ -249,10 +275,14 @@ impl Http {
         body: Option<&Value>,
     ) -> Result<Reply<T>, EnrollmentError> {
         let url = self.base.join(path).map_err(invalid)?;
-        let request = match body {
+        let collects = body.is_some() && path.ends_with("/collect");
+        let mut request = match body {
             Some(body) => self.client.post(url).json(body),
             None => self.client.get(url),
         };
+        if collects && self.ask_for_certificate {
+            request = request.header(ACCOUNT_KEY_HEADER, "1");
+        }
         let response = request
             .bearer_auth(bearer)
             .send()
@@ -263,7 +293,7 @@ impl Http {
         if status == StatusCode::UPGRADE_REQUIRED {
             return Err(EnrollmentError::AppTooOld);
         }
-        let limit = if status.is_success() && body.is_some() && path.ends_with("/collect") {
+        let limit = if status.is_success() && collects {
             MAX_ACTIVE_REPLY_BODY
         } else {
             MAX_REPLY_BODY

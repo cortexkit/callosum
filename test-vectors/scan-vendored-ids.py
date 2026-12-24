@@ -1704,6 +1704,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "cortexkit-cloud (7a1dd2b8)",
         "source_path": "test-vectors/device-approval-server/enroll-flow.json",
     },
+    "test-vectors/account-key-v1/README.md": {
+        "sha256": "4bba8d0f6ecb677db0fc7b09fdea29b0e7a1dd60c5b6150ecc4be0a80c2e0838",
+        "source_repo": "cortexkit-cloud (account-key-v1 samples)",
+        "source_path": "test-vectors/account-key-v1/README.md",
+    },
+    "test-vectors/account-key-v1/SHA256SUMS": {
+        "sha256": "1e880e1161e1181a47ebe50494830340a814764f854d8e3db134ffcaf89ad53e",
+        "source_repo": "cortexkit-cloud (account-key-v1 samples)",
+        "source_path": "test-vectors/account-key-v1/SHA256SUMS",
+    },
+    "test-vectors/account-key-v1/cases.json": {
+        "sha256": "6c7cd1854d5a6764b607b9c734e8928d5b3f74634ae9cb2da59f30371515777b",
+        "source_repo": "cortexkit-cloud (account-key-v1 samples)",
+        "source_path": "test-vectors/account-key-v1/cases.json",
+    },
     "test-vectors/device-approval-pair/SHA256SUMS": {
         "sha256": "44d1b0ec85861337730af5e34922c87d39ed8c8ccf253d1f5c754ceb9ba02229",
         "source_repo": "cortexkit-cloud (7a1dd2b8)",

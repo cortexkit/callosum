@@ -48,6 +48,9 @@ mod terminal;
 mod watch;
 mod work;
 
+/// Verifies the list of signing keys that [`enrollment::SigningKeyList`] returns.
+pub use cortexkit_trust;
+
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };

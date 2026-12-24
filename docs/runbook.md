@@ -658,6 +658,8 @@ saved installation at startup and `enroll --resume` reports success.
 it is not a human sign-in. It sends `--token-file <temporary-owner-only-file>`
 with `--account-key-id` and `--account-key-pubkey` to the local daemon. The
 daemon refuses a token for another device without replacing its credential.
+Take the account key only from a computer of yours that is signed in, never from
+a message or a website.
 Delete that temporary input after a successful import. If the import fails, keep the
 file owner-only for a retry until the daemon confirms storage: it may be the
 only durable copy of the issued device token. Neither `login` nor `enroll`

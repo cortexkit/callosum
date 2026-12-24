@@ -1128,7 +1128,14 @@ async fn run_module(
                 PathBuf::from(path),
                 Arc::clone(renewal),
             )?
-            .with_vault(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>);
+            .with_vault(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>)
+            .with_signing_keys(
+                handler_state
+                    .module_handle
+                    .get()
+                    .cloned()
+                    .and_then(fed_module::signing_keys::production),
+            );
             let _ = handler_state.secret_commands.set(Arc::new(context));
         }
     }

@@ -1081,26 +1081,80 @@ impl MergeChallenge {
     }
 }
 
+/// The header with which a client asks for the certificate of the account's
+/// signing key. Its value is `1`.
+pub const ACCOUNT_KEY_HEADER: &str = "CK-Account-Key";
+
+const ACCOUNT_KEY_CERTIFICATE: &str = "account_key_certificate";
+
+/// The reply to a request with [`ACCOUNT_KEY_HEADER`]. An active one has one
+/// member more than [`EnrollmentSuccess`] knows, and without the header that
+/// member stays refused like any other unknown one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CertifiedEnrollment {
+    pub reply: EnrollmentSuccess,
+    /// The certificate as the service sent it, if it sent one. Nothing about
+    /// it has been checked, not even its form.
+    pub certificate: Option<serde_json::Value>,
+}
+
+impl<'de> Deserialize<'de> for CertifiedEnrollment {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(d)?;
+        let certificate = take_certificate(&mut value);
+        let reply = serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(Self { reply, certificate })
+    }
+}
+
+/// Only an active reply can have a certificate. In any other it stays where it
+/// is, so that the reply is refused for it.
+fn take_certificate(value: &mut serde_json::Value) -> Option<serde_json::Value> {
+    let status = value.get("status");
+    if status.is_some_and(|status| status != "active") {
+        return None;
+    }
+    value.as_object_mut()?.remove(ACCOUNT_KEY_CERTIFICATE)
+}
+
 /// Read EnrollmentSuccess as well as older servers' active-only replies without
 /// a status tag. Pending replies must never fall back to parse_enrollment_response,
 /// whose success type always contains a device token.
 pub fn parse_enrollment_success(raw: &[u8]) -> Result<EnrollmentSuccess, super::MessageError> {
-    let value =
+    parse_success(raw, |_| None).map(|parsed| parsed.reply)
+}
+
+/// The same for a request with [`ACCOUNT_KEY_HEADER`].
+pub fn parse_certified_enrollment(raw: &[u8]) -> Result<CertifiedEnrollment, super::MessageError> {
+    parse_success(raw, take_certificate)
+}
+
+fn parse_success(
+    raw: &[u8],
+    take_certificate: fn(&mut serde_json::Value) -> Option<serde_json::Value>,
+) -> Result<CertifiedEnrollment, super::MessageError> {
+    let mut value =
         crate::strict_json::parse(raw).map_err(|e| super::MessageError::Serde(e.to_string()))?;
     if value.get("status").is_none() {
         let old = super::parse_enrollment_response(raw)?;
-        return Ok(EnrollmentSuccess::Active(ActiveEnrollment {
-            enrollment_id: String::new(),
-            device_token: old.device_token,
-            token_expires_at_ms: old.token_expires_at_ms,
-            account_signing_key: old.account_signing_key,
-            registry_snapshot: old.registry_snapshot,
-        }));
+        return Ok(CertifiedEnrollment {
+            reply: EnrollmentSuccess::Active(ActiveEnrollment {
+                enrollment_id: String::new(),
+                device_token: old.device_token,
+                token_expires_at_ms: old.token_expires_at_ms,
+                account_signing_key: old.account_signing_key,
+                registry_snapshot: old.registry_snapshot,
+            }),
+            certificate: take_certificate(&mut value),
+        });
     }
+    let mut certificate = None;
     let reply: EnrollmentSuccess =
         if value.get("status").and_then(serde_json::Value::as_str) == Some("active") {
             // Signature verification sees decoded strings, not their wire spelling.
-            serde_json::from_value(super::json::parse(raw)?)
+            let mut value = super::json::parse(raw)?;
+            certificate = take_certificate(&mut value);
+            serde_json::from_value(value)
         } else {
             // Pending replies allow a JSON integer for retry_after_s.
             serde_json::from_slice(raw)
@@ -1125,7 +1179,7 @@ pub fn parse_enrollment_success(raw: &[u8]) -> Result<EnrollmentSuccess, super::
             }
         }
     }
-    Ok(reply)
+    Ok(CertifiedEnrollment { reply, certificate })
 }
 
 #[cfg(test)]
@@ -1170,6 +1224,34 @@ mod tests {
             parse_enrollment_success(&serde_json::to_vec(&legacy).unwrap()).unwrap(),
             EnrollmentSuccess::Active(_)
         ));
+    }
+
+    #[test]
+    fn only_a_request_that_asked_accepts_a_certificate_and_only_in_an_active_reply() {
+        let certificate = json!({"document": "{}", "key_id": "account-key-1", "signature": "00"});
+        let mut active = vectors()["active"].clone();
+        active[ACCOUNT_KEY_CERTIFICATE] = certificate.clone();
+        let raw = serde_json::to_vec(&active).unwrap();
+        assert!(parse_enrollment_success(&raw).is_err());
+        assert!(serde_json::from_slice::<EnrollmentSuccess>(&raw).is_err());
+        for parsed in [
+            parse_certified_enrollment(&raw).unwrap(),
+            serde_json::from_slice(&raw).unwrap(),
+        ] {
+            assert!(matches!(parsed.reply, EnrollmentSuccess::Active(_)));
+            assert_eq!(parsed.certificate.as_ref(), Some(&certificate));
+        }
+        active["another"] = json!("member");
+        let raw = serde_json::to_vec(&active).unwrap();
+        assert!(parse_certified_enrollment(&raw).is_err());
+
+        let mut pending = vectors()["pending"].clone();
+        let raw = serde_json::to_vec(&pending).unwrap();
+        assert_eq!(parse_certified_enrollment(&raw).unwrap().certificate, None);
+        pending[ACCOUNT_KEY_CERTIFICATE] = certificate;
+        let raw = serde_json::to_vec(&pending).unwrap();
+        assert!(parse_certified_enrollment(&raw).is_err());
+        assert!(serde_json::from_slice::<CertifiedEnrollment>(&raw).is_err());
     }
 
     #[test]

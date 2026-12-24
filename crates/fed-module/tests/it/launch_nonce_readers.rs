@@ -45,9 +45,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// One shipped source file: its path, its production lines (comments and
 /// `#[cfg(test)]` items blanked, original line numbers), and the raw text.
-struct Source {
-    path: PathBuf,
-    lines: Vec<(usize, String)>,
+pub struct Source {
+    pub path: PathBuf,
+    pub lines: Vec<(usize, String)>,
     raw: String,
 }
 
@@ -60,7 +60,7 @@ fn production_lines(raw: &str) -> Vec<(usize, String)> {
 }
 
 /// Every shipped `.rs` file under a workspace crate's `src/`.
-fn production_sources() -> Vec<Source> {
+pub fn production_sources() -> Vec<Source> {
     let mut files = Vec::new();
     for crate_dir in std::fs::read_dir(workspace_crates_dir()).expect("readable crates/") {
         let src = crate_dir.expect("readable crate entry").path().join("src");

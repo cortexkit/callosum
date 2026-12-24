@@ -16,6 +16,8 @@ async-trait = "0.1"
 base64 = { workspace = true }
 blake3 = { workspace = true }
 cortexkit-tls = { workspace = true }
+cortexkit-trust = { workspace = true }
+ed25519-dalek = { workspace = true }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.15.0" }
 futures-util = { workspace = true }
 hex = { workspace = true }

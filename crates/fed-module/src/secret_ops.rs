@@ -11,7 +11,10 @@ use crate::{
     rdv_renew::Renewal,
     secret_source::{SecretSource, SignedOut},
 };
-use cortexkit_fed_client::renewal::{CheckedCredential, CredentialStanding};
+use cortexkit_fed_client::{
+    enrollment::{EnrollmentClient, SigningKeyList},
+    renewal::{CheckedCredential, CredentialStanding},
+};
 
 pub const ENROLL: &str = "callosum.enroll";
 pub const LOGIN: &str = "callosum.login";
@@ -61,6 +64,7 @@ struct EmptyParams {}
 
 enum OperationError {
     Failed(String),
+    AccountKeyUnproven,
     DeviceTokenKeyMismatch,
 }
 
@@ -80,6 +84,7 @@ pub struct Context {
     /// joins an account (`pair_join`). Absent until the daemon's vault route is set.
     pub(crate) vault: Option<Arc<dyn crate::subc::LocalManagementCall>>,
     pub(crate) join_poll_floor: std::sync::Mutex<Option<crate::pair_join::PollFloor>>,
+    pub(crate) signing_keys: Option<Arc<dyn SigningKeyList>>,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
     // operations so one invocation cannot publish or delete another's journal.
@@ -121,6 +126,7 @@ impl Context {
             store_path,
             vault: None,
             join_poll_floor: Default::default(),
+            signing_keys: None,
             renewal,
             writer: Default::default(),
         })
@@ -129,6 +135,22 @@ impl Context {
     pub fn with_vault(mut self, vault: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
         self.vault = Some(vault);
         self
+    }
+
+    /// With a list, a join has to prove the account's key.
+    pub fn with_signing_keys(mut self, keys: Option<Arc<dyn SigningKeyList>>) -> Self {
+        self.signing_keys = keys;
+        self
+    }
+
+    pub(crate) fn enrollment_client(&self) -> EnrollmentClient {
+        let client =
+            crate::cli::enrollment::client(Arc::clone(&self.secrets), &self.device_key_path)
+                .with_insecure_http(self.allow_insecure_enrollment);
+        match &self.signing_keys {
+            Some(keys) => client.with_signing_keys(Arc::clone(keys)),
+            None => client,
+        }
     }
 
     /// Ask the service once about the current credential.
@@ -237,10 +259,7 @@ impl Context {
         let context = Arc::clone(self);
         let operation = operation.to_owned();
         let result = match operation.as_str() {
-            ENROLL | WITHDRAW => Ok(context
-                .run_enrollment_operation(&operation, params)
-                .await
-                .map_err(OperationError::from)),
+            ENROLL | WITHDRAW => Ok(context.run_enrollment_operation(&operation, params).await),
             _ => {
                 crate::blocking::run_blocking("local secret operation", move || {
                     context.execute(&operation, params)
@@ -267,6 +286,11 @@ impl Context {
                 HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))
             }
             Ok(Err(OperationError::Failed(message))) => error("fed_operation_failed", &message),
+            Ok(Err(OperationError::AccountKeyUnproven)) => HandlerOutcome::ErrorWithDetail {
+                code: "fed_operation_failed".into(),
+                message: crate::signing_keys::UNPROVEN_MESSAGE.into(),
+                detail: json!({"reason": crate::signing_keys::UNPROVEN}),
+            },
             Ok(Err(OperationError::DeviceTokenKeyMismatch)) => error(
                 "fed_device_token_key_mismatch",
                 "device token does not belong to this computer",
@@ -282,7 +306,7 @@ impl Context {
         &self,
         operation: &str,
         params: Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, OperationError> {
         let decode =
             |error: serde_json::Error| format!("invalid local operation parameters: {error}");
         let result = if operation == ENROLL {
@@ -292,7 +316,13 @@ impl Context {
             let _: EmptyParams = serde_json::from_value(params).map_err(decode)?;
             crate::cli::device_approval::daemon_withdraw(self).await
         };
-        result.map_err(|error| error.to_string())
+        result.map_err(|error| {
+            if error.is_account_key_unproven() {
+                OperationError::AccountKeyUnproven
+            } else {
+                OperationError::Failed(error.to_string())
+            }
+        })
     }
 
     fn execute(&self, operation: &str, params: Value) -> Result<Value, OperationError> {

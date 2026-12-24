@@ -1,5 +1,6 @@
 //! Staged rendezvous enrollment for devices with or without a push-seal key.
 
+mod account_key;
 mod http;
 #[cfg(test)]
 pub(crate) use http::classify_deletion_refusal;
@@ -11,8 +12,9 @@ use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
     rdv::{
         approval_wire::{
-            saved_enrollment_view, ActiveEnrollment, EnrollmentResult, EnrollmentStatus,
-            EnrollmentSuccess, EnrollmentView, PossessionChallenge, RefreshedToken,
+            saved_enrollment_view, ActiveEnrollment, CertifiedEnrollment, EnrollmentResult,
+            EnrollmentStatus, EnrollmentSuccess, EnrollmentView, PossessionChallenge,
+            RefreshedToken,
         },
         parse_challenge_body, prove_enroll_context, EnrollChallengeRequest, EnrollPopContext,
         EnrollRequest, MessageError,
@@ -24,6 +26,7 @@ use serde_json::json;
 use crate::{work::Work, CoordinatorError, CredentialStore, StoreError};
 use http::{control_base, Http};
 
+pub use account_key::{SigningKeyList, UnprovenReason};
 pub use install::enrollment_account;
 
 /// Synchronous custody of secret-bearing enrollment records. These bytes must
@@ -335,6 +338,12 @@ pub enum EnrollmentError {
         /// Key identifier presented by the service.
         presented: String,
     },
+    /// The account's signing key isn't proven to come from CortexKit
+    /// (`account_key_unproven`), see [`EnrollmentClient::with_signing_keys`].
+    /// Somebody may be reading along on this network. Nothing of the reply was
+    /// saved. What was saved for joining stays, so the person can try again, for
+    /// example from another network.
+    AccountKeyUnproven(UnprovenReason),
 }
 
 impl std::fmt::Display for EnrollmentError {
@@ -382,6 +391,11 @@ impl std::fmt::Display for EnrollmentError {
                 f,
                 "account_key_mismatch: pinned {current:?}, received {presented:?}"
             ),
+            Self::AccountKeyUnproven(reason) => write!(
+                f,
+                "this device couldn't check that the answer really came from CortexKit, so \
+                 nothing was saved (account_key_unproven: {reason})"
+            ),
         }
     }
 }
@@ -410,6 +424,7 @@ pub struct EnrollmentClient {
     identity: Arc<dyn IdentityProvider>,
     signer: Arc<dyn CloudSigner>,
     allow_insecure_http: bool,
+    signing_keys: Option<Arc<dyn SigningKeyList>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     writer: Arc<tokio::sync::Mutex<()>>,
     work: Arc<Work>,
@@ -438,6 +453,7 @@ impl EnrollmentClient {
             identity,
             signer,
             allow_insecure_http: false,
+            signing_keys: None,
             clock: Arc::new(fed_core::time::now_ms),
             writer: Default::default(),
             work: Arc::new(Work::default()),
@@ -449,6 +465,19 @@ impl EnrollmentClient {
     pub fn with_insecure_http(mut self, allow: bool) -> Self {
         self.allow_insecure_http = allow;
         self
+    }
+
+    /// Join an account only if its signing key is proven with a key of this
+    /// list. Otherwise the join fails with [`EnrollmentError::AccountKeyUnproven`].
+    /// Without a list, the device believes the key that the connection delivers.
+    pub fn with_signing_keys(mut self, keys: Arc<dyn SigningKeyList>) -> Self {
+        self.signing_keys = Some(keys);
+        self
+    }
+
+    fn http(&self, control_url: &str) -> Result<Http, EnrollmentError> {
+        let http = Http::new(control_url, self.allow_insecure_http)?;
+        Ok(http.asking_for_certificate(self.signing_keys.is_some()))
     }
 
     /// Start a new enrollment or install an immediate active response. Recover
@@ -464,7 +493,7 @@ impl EnrollmentClient {
         if self.pending().await?.is_some() {
             return Err(invalid("a pending enrollment already exists"));
         }
-        let http = Http::new(&params.control_url, self.allow_insecure_http)?;
+        let http = self.http(&params.control_url)?;
         let ed25519 = self
             .signer
             .public_key()
@@ -628,7 +657,9 @@ impl EnrollmentClient {
                 return Err(failure.error);
             }
         };
-        match response {
+        // If the key isn't proven, the sealing key and its submission mark stay
+        // as after a lost reply: the service repeats its answer to the next try.
+        match self.proven(response, &params.account_id).await? {
             EnrollmentSuccess::Active(active) => {
                 self.install_active(&writer, active, &params.account_id, push_key, None)
                     .await
@@ -788,7 +819,7 @@ impl EnrollmentClient {
         pending: &mut PendingEnrollment,
         record_pair: bool,
     ) -> Result<(), EnrollmentError> {
-        let http = Http::new(&pending.control_url, self.allow_insecure_http).map_err(give_up)?;
+        let http = self.http(&pending.control_url).map_err(give_up)?;
         self.read_status(
             &http,
             pending,
@@ -922,7 +953,7 @@ impl EnrollmentClient {
         if !expected.is_computer_pair() {
             return Ok(());
         }
-        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
+        let http = self.http(&pending.control_url)?;
         let path = format!("v1/device/enrollments/{}", expected.enrollment_id);
         // Check the handed-over bearer without refreshing it or updating any
         // existing pending record. A corrected handoff must remain possible.
@@ -1095,6 +1126,7 @@ pub mod test_probes {
         Http::new(base, true)?
             .enroll(bearer, None, body)
             .await
+            .map(|(answer, retry)| (answer.reply, retry))
             .map_err(|failure| failure.error)
     }
 }
@@ -1234,7 +1266,7 @@ impl EnrollmentClient {
         mut errors: u32,
     ) -> Result<Poll, EnrollmentError> {
         self.owner_matches(pending)?;
-        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
+        let http = self.http(&pending.control_url)?;
         match self.poll_status(&http, pending).await {
             Ok(step) => Ok(step),
             Err(error) => match retry_delay(&error, &mut errors) {
@@ -1285,8 +1317,16 @@ impl EnrollmentClient {
         // `activation_pending` until it is installed, which retries as waiting.
         let ready = pending.enrollment.access_ready || pending.enrollment.roster == "pair";
         if pending.enrollment.state == "active" && ready {
-            let active = self.possession(http, pending, "collect", "collect").await?;
-            let EnrollmentSuccess::Active(active) = active else {
+            let collected = if self.signing_keys.is_some() {
+                self.possession(http, pending, "collect", "collect").await?
+            } else {
+                CertifiedEnrollment {
+                    reply: self.possession(http, pending, "collect", "collect").await?,
+                    certificate: None,
+                }
+            };
+            let account = &pending.enrollment.account;
+            let EnrollmentSuccess::Active(active) = self.proven(collected, account).await? else {
                 return Err(invalid(
                     "collect returned pending instead of an active credential",
                 ));
