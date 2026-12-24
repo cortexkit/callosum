@@ -69,6 +69,9 @@ pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 /// and change one there (the `manage.*` operations). The vault refuses each
 /// `manage.*` change unless the phone's route carries `build_class:
 /// production`, the release-build proof from App Attest (fed-wire §3.6.1).
+/// `push.secrets_read` gives a phone its own secrets for opening alerts, and
+/// only a session with the second key exchange may carry it
+/// ([`QUANTUM_SAFE_VAULT_OPERATION`]).
 pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.home",
     "secret.phone_keys_register",
@@ -92,6 +95,7 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "manage.clear_condition",
     "manage.revoke_grant",
     "manage.sync_resolve",
+    "push.secrets_read",
 ];
 
 /// The part of [`PHONE_VAULT_OPERATIONS`] that phones may call but desktop apps
@@ -109,7 +113,14 @@ pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &[
     "manage.clear_condition",
     "manage.revoke_grant",
     "manage.sync_resolve",
+    "push.secrets_read",
 ];
+
+/// The vault operation whose reply must stay closed to somebody who records the
+/// session and breaks X25519 later. It is refused with
+/// `fed_link_not_quantum_safe` on a session without the second key exchange
+/// (fed-wire §3.11).
+pub const QUANTUM_SAFE_VAULT_OPERATION: &str = "push.secrets_read";
 
 /// The operations that a phone's share sheet may call without an access list:
 /// send a photo or a link into a chat. The rule has three more parts: the
@@ -2074,7 +2085,7 @@ impl Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn phone_vault_operations_are_exactly_the_twenty_two_management_names() {
+    fn phone_vault_operations_are_exactly_the_listed_management_names() {
         assert_eq!(
             PHONE_VAULT_OPERATIONS,
             &[
@@ -2100,6 +2111,7 @@ mod tests {
                 "manage.clear_condition",
                 "manage.revoke_grant",
                 "manage.sync_resolve",
+                "push.secrets_read",
             ]
         );
     }

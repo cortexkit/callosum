@@ -1292,9 +1292,9 @@ up. When the sender stops listing a key, the phone stops acknowledging it but
 keeps that key and its secret for **seven more days** to open alerts in flight.
 
 The phone does not call `push.secrets_read` without the quantum-safe exchange
-of fed-wire §3.11. The refusal `fed_link_not_quantum_safe` comes with the
-quantum-safe link: Connected Devices refuses the operation before it reaches
-the vault when the session did not do that exchange.
+of fed-wire §3.11. If the session did not do that exchange, Connected Devices
+refuses the operation with `fed_link_not_quantum_safe` before it reaches the
+vault.
 
 To seal in v3, the sender calls `credential.seal` for a `kem:mac-push:*` key
 with `phone: {"fingerprint": "<32 lowercase hex>", "psk_id": "<16 lowercase

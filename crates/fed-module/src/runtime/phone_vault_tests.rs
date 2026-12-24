@@ -116,7 +116,8 @@ impl VaultPeer {
             false,
             u64::MAX,
             out,
-        );
+        )
+        .with_quantum_safe_link(true);
         (
             Self {
                 harness,
@@ -385,6 +386,32 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
     peer.cleanup();
 }
 
+/// A phone's secrets for alerts must stay closed to somebody who records the
+/// session and breaks X25519 later, so they only cross a session with the
+/// second key exchange. Nothing else on the vault's list depends on it.
+#[tokio::test]
+async fn alert_secrets_cross_only_a_quantum_safe_session() {
+    let mut peer = VaultPeer::new(Some(DeviceClass::Phone), true).await;
+    let secrets = fed_core::profile::QUANTUM_SAFE_VAULT_OPERATION;
+    peer.forwarder = peer.forwarder.with_quantum_safe_link(false);
+    let refused = peer.call(1, secrets).await;
+    let body: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(refused.kind, "error");
+    assert_eq!(body["code"], "fed_link_not_quantum_safe");
+    assert!(body.get("detail").is_none(), "{body}");
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    assert_eq!(peer.call(2, "secret.home").await.body, b"vault reply");
+
+    peer.forwarder = peer.forwarder.with_quantum_safe_link(true);
+    assert_eq!(peer.call(3, secrets).await.body, b"vault reply");
+    peer.cleanup();
+
+    // A desktop app never gets them, whatever its session did.
+    let mut app = VaultPeer::new(Some(DeviceClass::App), true).await;
+    assert_refused(&app.call(1, secrets).await);
+    app.cleanup();
+}
+
 async fn vault_peer_with_hold(
     class: DeviceClass,
     exposed: bool,
@@ -433,7 +460,8 @@ async fn vault_peer_with_hold(
         Some(Arc::clone(&peer.harness.admission)),
         crate::forwarder::test_catalog_watch(),
         tx,
-    );
+    )
+    .with_quantum_safe_link(true);
     peer.output = rx;
     (peer, events)
 }

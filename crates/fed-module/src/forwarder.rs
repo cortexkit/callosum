@@ -86,6 +86,9 @@ const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
 /// pairing, telling the person what allows it without naming an app.
 const VAULT_HOLD_MESSAGE: &str =
     "this device was added through another computer and may not use the vault here until a person at this computer allows it";
+const FED_LINK_NOT_QUANTUM_SAFE: &str = "fed_link_not_quantum_safe";
+const LINK_NOT_QUANTUM_SAFE_MESSAGE: &str =
+    "this connection isn't quantum-safe, so the secrets for alerts can't be sent over it";
 /// The refusal for a target module that is not running. It proves the call
 /// never reached the module, so the caller may retry it.
 const FED_TARGET_UNAVAILABLE: &str = "fed_target_unavailable";
@@ -1376,6 +1379,10 @@ pub struct Forwarder<D> {
     execution_budget: Arc<ExecutionBudget>,
     ledger_dispatch_max: Duration,
     effects_v1: bool,
+    /// Whether this session's hellos carried the second key exchange. False
+    /// until the session says otherwise, so an operation that needs it fails
+    /// closed.
+    quantum_safe: bool,
     peer_max_body_bytes: u64,
     /// Live receiver from `Shared::catalog_tx`. Each call borrows the latest
     /// local daemon catalog rather than trusting the peer's possibly stale snapshot.
@@ -1433,18 +1440,22 @@ impl PreAdmissionRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FinalStartRefusalReason {
     VaultHold,
+    LinkNotQuantumSafe,
 }
 
 impl FinalStartRefusalReason {
-    fn wire_name(self) -> &'static str {
+    /// The value of `detail.reason`, if the code doesn't already say it all.
+    fn wire_name(self) -> Option<&'static str> {
         match self {
-            Self::VaultHold => "vault_hold",
+            Self::VaultHold => Some("vault_hold"),
+            Self::LinkNotQuantumSafe => None,
         }
     }
 
     fn message(self) -> &'static str {
         match self {
             Self::VaultHold => VAULT_HOLD_MESSAGE,
+            Self::LinkNotQuantumSafe => LINK_NOT_QUANTUM_SAFE_MESSAGE,
         }
     }
 }
@@ -1468,6 +1479,13 @@ impl FinalStartRefusal {
         Self {
             code: "fed_not_exposed",
             reason: Some(FinalStartRefusalReason::VaultHold),
+        }
+    }
+
+    fn link_not_quantum_safe() -> Self {
+        Self {
+            code: FED_LINK_NOT_QUANTUM_SAFE,
+            reason: Some(FinalStartRefusalReason::LinkNotQuantumSafe),
         }
     }
 }
@@ -1653,6 +1671,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             execution_budget,
             ledger_dispatch_max,
             effects_v1,
+            quantum_safe: false,
             peer_max_body_bytes,
             local_catalog_rx,
             out,
@@ -1674,6 +1693,12 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// gauge the daemon waits on.
     pub(crate) fn with_serving_drain(mut self, drain: Arc<ServingDrain>) -> Self {
         self.drain = drain;
+        self
+    }
+
+    /// Whether the session's hellos carried the second key exchange.
+    pub(crate) fn with_quantum_safe_link(mut self, quantum_safe: bool) -> Self {
+        self.quantum_safe = quantum_safe;
         self
     }
 
@@ -1766,6 +1791,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let _ = wait.entered.send(());
                 let _ = wait.release.await;
             }
+        }
+        if surface == CallSurfaceKind::Management
+            && name == fed_core::profile::QUANTUM_SAFE_VAULT_OPERATION
+            && !self.quantum_safe
+        {
+            return Err(FinalStartRefusal::link_not_quantum_safe());
         }
         if surface == CallSurfaceKind::Management
             && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
@@ -4116,12 +4147,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             code,
             "refused a call from a peer");
         let frame = OutboundCallFrame::error(&call.effect, code, message);
+        let reason = reason.and_then(FinalStartRefusalReason::wire_name);
         let frame = match reason {
             Some(reason) => OutboundCallFrame {
                 body: serde_json::to_vec(&serde_json::json!({
                     "code": code,
                     "message": message,
-                    "detail": { "reason": reason.wire_name() },
+                    "detail": { "reason": reason },
                 }))
                 .expect("error body serialization cannot fail"),
                 ..frame
@@ -4133,7 +4165,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let mut detail: Value =
                     serde_json::from_str(&AuditEvent::refusal_detail(code, payload_len))
                         .expect("refusal audit detail is a JSON object");
-                detail["reason"] = serde_json::Value::from(reason.wire_name());
+                detail["reason"] = serde_json::Value::from(reason);
                 detail.to_string()
             }
             None => AuditEvent::refusal_detail(code, payload_len),

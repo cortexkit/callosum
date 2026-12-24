@@ -1348,14 +1348,14 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Consumed services and the vault approver exception.** Modules callosum consumes
 (`claustrum`) may expose static management operations to current roster computers,
-except for these twenty-two management operations for roster phones and apps:
+except for these management operations for roster phones and apps:
 `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
 `secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`,
 `secret.revoke_grant`, `manifest.approve`, `access.approve`,
 `recovery.passkey_seal_phone`, `connect.describe`, `key.deposit`,
 `connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
 `manage.set_plan`, `manage.set_charge_basis`, `manage.clear_condition`,
-`manage.revoke_grant`, and `manage.sync_resolve`. Phones
+`manage.revoke_grant`, `manage.sync_resolve`, and `push.secrets_read`. Phones
 deposit sealed secrets and post signed approvals straight to the vault, ask any
 vault which computer holds the account's secrets, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
@@ -1363,7 +1363,10 @@ seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add
 a key typed on the phone (add only: never read, replace or delete), and, from
 the Sign-ins and keys page, list a computer's sign-ins and keys and change one
-there. The last eleven, from `connect.describe` on, are for phones only; apps
+there. With `push.secrets_read` a phone reads its own secrets for opening alerts
+(push-wire §7.3). It is refused with `fed_link_not_quantum_safe`, before the vault
+sees it, on a session whose hellos didn't carry the second key exchange (§3.11).
+The operations from `connect.describe` on are for phones only; apps
 never get them. The vault itself refuses each `manage.*` change unless the
 phone's route carries `build_class: production` (release-build proof, §3.6.1).
 Each operation must still appear in the peer's effective exposure, and each call
@@ -1595,6 +1598,7 @@ Body: the loopback frame body, verbatim (opaque). When `body_omitted:true`, `bod
     - Effect ledger (`effects-v1`): `fed_seq_fenced`, `fed_outcome_expired`, `fed_ledger_full`, `fed_effects_unsupported` and `fed_peer_away`. The last two are origin-local and never on the wire; `fed_peer_away` is not-sent-class and carries `{machine, away_since_ms}` detail (§7.3). Also `fed_dispatch_ambiguous`, a control-class advisory: the serving side emits it for a ledgered effect whose local dispatch outcome cannot be proven (a lost loopback response, dispatch-task death, or an ambiguous late join). The ledger row stays `admitted` and is never settled with a fabricated outcome, so `fed_internal` is reserved for failures that provably happened before execution. Bye code: `fed_feature_downgrade`.
     - Share sessions (`share-v1`, §3.7, §8.10): `fed_share_clock`, `fed_share_expired_id`, `fed_share_id_conflict` and `fed_share_outcome_withheld`, carried only by `share_result`. Bye codes: `fed_share_replaced`, `fed_share_expired`, `fed_share_done`, `fed_share_unsupported_transport` and `fed_share_unavailable`.
     - Framed calls (`framed-calls-v1`, §8.3): `fed_payload_not_accepted` and `fed_payload_too_large`.
+    - The second key exchange (§3.11): `fed_link_not_quantum_safe`, for a query whose answer may only cross a session that ran it. Only `push.secrets_read` of the vault gets it, and only paired phones may call that (§8.3). It proves non-execution.
     - Computer pairing (§3.8): bye code `fed_pairing_failed`, alongside §3.6's `fed_pairing_declined` and `fed_pairing_expired`.
     - Leaf bridges (§3.9): bye and `bridge_refused` code `fed_bridge_unavailable`, sent only on a leaf bridge or in `bridge_refused`, which also carries `fed_busy`.
     - Remote pairing (§3.10): `remote_pair_refused` codes `fed_pairing_declined`, `fed_pairing_expired`, `fed_pairing_busy`, `fed_target_unavailable`, `fed_not_paired`, `fed_not_allowed`, `fed_not_account_device` and `fed_class_not_allowed`. Remote ceremony `bye` codes are `fed_pairing_failed`, `fed_pairing_declined`, `fed_pairing_expired` and `fed_class_not_allowed`.

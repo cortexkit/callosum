@@ -1026,7 +1026,8 @@ impl PeerSession {
             catalog_rx.clone(),
             fwd_out_tx,
         )
-        .with_serving_drain(Arc::clone(self.shared.health.serving_drain()));
+        .with_serving_drain(Arc::clone(self.shared.health.serving_drain()))
+        .with_quantum_safe_link(self.negotiated.quantum_safe);
         #[cfg(test)]
         let forwarder =
             forwarder.with_output_attempt_order(Arc::clone(&self.forwarder_output_attempt_order));

@@ -327,14 +327,14 @@ its access comes from a declaration, the hand-made list, or both. A short
 count summary ends the listing. Use this to retire hand grants that
 declarations now cover. Add `--json` to print the read reply unchanged.
 
-Consumed services stay unexposable, with one exception: twenty-two `claustrum`
+Consumed services stay unexposable, with one exception: these `claustrum`
 management operations, `secret.home`, `secret.phone_keys_register`,
 `secret.deposit_keys`, `secret.deposit`, `secret.approve`, `secret.list`,
 `secret.delete`, `secret.revoke_grant`, `manifest.approve`, `access.approve`,
 `recovery.passkey_seal_phone`, `connect.describe`, `key.deposit`,
 `connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
 `manage.set_plan`, `manage.set_charge_basis`, `manage.clear_condition`,
-`manage.revoke_grant` and `manage.sync_resolve`. With them,
+`manage.revoke_grant`, `manage.sync_resolve` and `push.secrets_read`. With them,
 phones deposit sealed secrets and post signed approvals straight to the vault,
 ask any vault which computer holds the secrets, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
