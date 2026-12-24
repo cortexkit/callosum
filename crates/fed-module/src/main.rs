@@ -463,6 +463,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Reads machine ids, fingerprints and display names of this computer and its paired computers.".into()),
                     kind: ManagementOperationKind::Query,
                 },
+                ManagementOperation {
+                    name: fed_module::DEVICE_NAMES_OPERATION.into(),
+                    description: Some("Reads display names and classes of paired devices for given fingerprints; reserved:cingulate only, local only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
                 fleet_operation(fleet_carrier::KEYBOOK_READ, "Read the local fleet record key book.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::KEYBOOK_WATCH, "Watch the local fleet record key book.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::REPORT, "Queue the issuing guard's answer for a fleet record.", ManagementOperationKind::Mutate),
@@ -2183,6 +2188,9 @@ impl ModuleHandler for FedModuleHandler {
                     },
                 )
                 .await
+            }
+            fed_module::DEVICE_NAMES_OPERATION => {
+                fed_module::device_names::handle_value(store, caller.as_ref(), &request.value).await
             }
             fleet_carrier::KEYBOOK_READ
             | fleet_carrier::KEYBOOK_WATCH
@@ -4081,6 +4089,19 @@ mod tests {
             operations
                 .iter()
                 .find(|op| op["name"] == DEVICES_READ_OPERATION)
+                .unwrap()["kind"],
+            "query"
+        );
+    }
+
+    #[test]
+    fn device_names_manifest_is_query() {
+        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        let operations = wire["provides"][0]["operations"].as_array().unwrap();
+        assert_eq!(
+            operations
+                .iter()
+                .find(|op| op["name"] == fed_module::DEVICE_NAMES_OPERATION)
                 .unwrap()["kind"],
             "query"
         );

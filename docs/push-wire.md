@@ -1302,6 +1302,38 @@ again. Both are omitted while Callosum is still starting its peer connections.
 Other callers' replies are unchanged.
 See `test-vectors/computers-read-v1.3/` for samples.
 
+## Paired device names by fingerprint: `callosum.device_names`
+
+This local-only query accepts only the daemon-stamped `reserved:cingulate`
+principal. Every other caller, including a direct caller and an unstamped
+caller, receives `fed_not_authorized` before `params` are read; `principal` or
+any other member in request JSON cannot supply or change the caller. It is
+never federated, even when a peer expose list names it.
+
+`params` must be an object whose only member is `fingerprints`, an array of 1
+to 100 strings, each exactly 32 lowercase hexadecimal characters. Duplicate
+fingerprints are allowed and still yield one entry each. Missing `params`,
+`params` that is not an object, a missing or extra member, an empty array or
+more than 100 elements, non-string elements, and any string of another length
+or containing uppercase or non-hexadecimal characters return `fed_bad_request`.
+
+The reply is
+`{"names":{"<32 lowercase hex>":{"name":"Ada's iPhone","class":"phone"}}}`
+with one entry for each requested fingerprint that is a paired device on this
+computer now and has a name. A fingerprint without a paired device now (never
+paired, unpaired, unverified or suspended, or tombstoned) is left out, and a
+paired device without a name is left out; a left-out fingerprint is never a
+`null` value. `class` is `phone`, `app`, `computer`, `sim`, or `unknown` for a
+paired device with no declared class. `name` is the stored device name that
+`callosum.devices_read` serves for that device, filtered for display with
+`display_safe`. It is omitted when the filtered name is empty or blank, or when
+it equals the fingerprint: the reply never falls back to naming a device with
+its fingerprint.
+
+The store is read once on the blocking pool in one snapshot. A failed store
+read or a failed blocking task returns `fed_target_unavailable`. There is no
+watch. See `test-vectors/device-names-v1/` for samples.
+
 ## Local enrollment and credential operations
 
 `callosum.enroll`, `callosum.login`, `callosum.device_remove`,
@@ -3431,6 +3463,7 @@ it.
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller | Never federated |
+| `callosum.device_names` | `reserved:cingulate` | Never federated |
 | `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
@@ -4732,3 +4765,4 @@ the test-vector set that publishes them.
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
 | `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |
+| `device-names-v1` | Added `callosum.device_names`, a local-only query for `reserved:cingulate` that returns the display-filtered names and classes of paired devices for 1 to 100 fingerprints. |

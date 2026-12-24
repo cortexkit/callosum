@@ -191,6 +191,15 @@ fn inventory_or_log(
     }
 }
 
+/// Filter a stored paired-device name for display: strip invisible or
+/// disguising characters, and treat a blank result or a bare fingerprint as
+/// no name at all. `devices_read` serves the stored names that its callers
+/// filter this way; `computers_read` and `device_names` apply it directly.
+pub(crate) fn paired_display_name(name: &str, fingerprint: &str) -> Option<String> {
+    let name = fed_core::pairing::display_safe(name);
+    (!name.trim().is_empty() && name != fingerprint).then_some(name)
+}
+
 #[cfg(test)]
 #[path = "devices_read_lookup_log_tests.rs"]
 mod lookup_log_tests;
@@ -671,8 +680,32 @@ pub(crate) mod fixture {
             store: Arc<FedStore>,
             keypair: Arc<DeviceKeypair>,
         ) -> Self {
+            Self::with_named_peers(tag, &[(peer, name)], store, keypair)
+        }
+
+        pub(crate) fn with_named_peers(
+            tag: &str,
+            peers: &[(PublicKey, &str)],
+            store: Arc<FedStore>,
+            keypair: Arc<DeviceKeypair>,
+        ) -> Self {
             let root = std::env::temp_dir().join(format!("{tag}-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&root).unwrap();
+            let profile_peers: Vec<_> = peers
+                .iter()
+                .enumerate()
+                .map(|(index, (peer, name))| {
+                    serde_json::json!({
+                        "name": name,
+                        "public_key_hex": peer.to_hex(),
+                        "expose_profile": "mobile",
+                        "bind_identity": {
+                            "project_root": ".",
+                            "session": format!("test-{index}"),
+                        }
+                    })
+                })
+                .collect();
             let profile_raw = serde_json::json!({
                 "device_key_path": "/tmp/key",
                 "expose_profiles": {
@@ -682,12 +715,7 @@ pub(crate) mod fixture {
                         {"module": "remote", "tool": "write"}
                     ]}
                 },
-                "peers": [{
-                    "name": name,
-                    "public_key_hex": peer.to_hex(),
-                    "expose_profile": "mobile",
-                    "bind_identity": {"project_root": ".", "session": "test"}
-                }]
+                "peers": profile_peers
             })
             .to_string();
             let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();

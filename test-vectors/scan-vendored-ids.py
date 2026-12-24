@@ -995,6 +995,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated presence-marks-v1 vectors)",
         "source_path": "crates/fed-module/src/presence_tests.rs:presence_marks_vectors_match_production",
     },
+    "test-vectors/device-names-v1/README.md": {
+        "sha256": "fd2316405562592cd0ff2c893f1741996e0d278e35d962ba1a42e31cce469b17",
+        "source_repo": "callosum (device-names-v1 vectors)",
+        "source_path": "test-vectors/device-names-v1/README.md",
+    },
+    "test-vectors/device-names-v1/SHA256SUMS": {
+        "sha256": "b56a2d986e1b65d89098c003ffad2372cf09333cbb2bc9b1320f01ef7be4888c",
+        "source_repo": "callosum (device-names-v1 vectors)",
+        "source_path": "test-vectors/device-names-v1/SHA256SUMS",
+    },
+    "test-vectors/device-names-v1/cases.json": {
+        "sha256": "7428a5ab22b389270a43aa5708c2e4e39046f615eede7f652d7c7a83a1908da6",
+        "source_repo": "callosum (production-generated device-names-v1 vectors)",
+        "source_path": "crates/fed-module/src/device_names_tests.rs:device_names_vectors_match_production",
+    },
     "test-vectors/presence-review-vectors-v1.0/README.md": {
         "sha256": "a7c12ff77151a97712d8fc62509a9eb585d39b5ce7570e8fb7ce926171e57622",
         "source_repo": "callosum (presence-review-vectors-v1.0)",

@@ -23,6 +23,8 @@ pub mod leaf_bridge;
 
 /// Local management inventory for the operator's Devices and Home screens.
 pub const DEVICES_READ_OPERATION: &str = "callosum.devices_read";
+/// Local management query mapping paired device fingerprints to their names and classes.
+pub const DEVICE_NAMES_OPERATION: &str = "callosum.device_names";
 /// The same inventory as a watch: a full snapshot at once, then a fresh one
 /// whenever device status changes.
 pub const DEVICES_WATCH_OPERATION: &str = "callosum.devices_watch";
@@ -92,6 +94,7 @@ pub mod cpair_runtime;
 mod device_access;
 pub mod device_approvals;
 mod device_name;
+pub mod device_names;
 pub mod devices_read;
 #[cfg(test)]
 #[path = "../tests/support/hybrid_tls.rs"]

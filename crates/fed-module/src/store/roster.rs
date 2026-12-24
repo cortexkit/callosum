@@ -87,6 +87,14 @@ fn paired_devices_snapshot_conn(
     Ok(devices)
 }
 
+/// One paired peer's key, declared class and stored display name, read from a
+/// single store snapshot.
+pub(crate) struct PairedDeviceNameRow {
+    pub(crate) key: PublicKey,
+    pub(crate) class: Option<DeviceClass>,
+    pub(crate) name: Option<String>,
+}
+
 impl FedStore {
     /// Publish only observations of the still-verified computer incarnation.
     /// The version check prevents an in-flight catalog resurrecting revoked data.
@@ -520,6 +528,29 @@ impl FedStore {
             }
             tx.commit()?;
             Ok(computers)
+        })
+    }
+
+    /// Read key, class and stored display name of every paired peer now on one
+    /// store snapshot: effectively verified on the roster and not tombstoned.
+    /// A caller that matches names against a device list must not combine a
+    /// retired roster row from one moment with a name from a later one.
+    pub(crate) fn paired_device_name_rows(&self) -> Result<Vec<PairedDeviceNameRow>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut rows = Vec::new();
+            for (key, entry) in roster_entries_conn(&tx)? {
+                if !entry.effective_verified() || rdv_is_tombstoned_conn(&tx, &key.to_hex())? {
+                    continue;
+                }
+                rows.push(PairedDeviceNameRow {
+                    key,
+                    class: entry.device_class,
+                    name: super::paired_devices::paired_device_name_conn(&tx, key)?,
+                });
+            }
+            tx.commit()?;
+            Ok(rows)
         })
     }
 
