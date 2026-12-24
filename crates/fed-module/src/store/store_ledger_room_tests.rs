@@ -366,6 +366,58 @@ fn changes_of_an_earlier_start_of_the_app_go_first() {
     assert_counters_match(&store, &[INC, OLDER]);
 }
 
+/// An app whose store can come back from a backup uses a new incarnation at every
+/// start. What it leaves here must not grow with the starts, except for the one
+/// entry that keeps an old change from running again.
+#[test]
+fn a_new_incarnation_at_every_start_leaves_only_its_expired_floor() {
+    let store = Opened::new("room-many-starts");
+    let start = |n: u64| format!("00000000-0000-4000-8000-{n:012x}");
+    const STARTS: u64 = 40;
+    let grace = 1_000;
+    for n in 1..=STARTS {
+        // The session notes the incarnation, and confirms what came before.
+        store
+            .ledger_note_incarnation_generation(PHONE, &start(n), 3)
+            .unwrap();
+        if n > 1 {
+            confirm_up_to(&store, &start(n - 1), n - 1);
+        }
+        assert_eq!(
+            admit(&store, &change(&start(n), n), &ROWS),
+            LedgerAdmitDecision::Admit
+        );
+        store
+            .ledger_record(PHONE, &change(&start(n), n), "response", b"{}", false, 0)
+            .unwrap();
+        store.ledger_prune_due(PHONE, grace, grace).unwrap();
+    }
+    let count = |table: &str| {
+        store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .unwrap()
+    };
+    assert!(count("dedup_ledger") <= 3, "{}", count("dedup_ledger"));
+    assert!(count("ledger_incarnation_generation") <= 3);
+    assert_eq!(count("ledger_meta"), STARTS as i64);
+    // The next one goes when it is due, although only it still has a row.
+    confirm_up_to(&store, &start(STARTS), STARTS);
+    assert_eq!(
+        store.ledger_retention_delay_ms(PHONE, 0, grace).unwrap(),
+        Some(0)
+    );
+    // The first change can't run a second time.
+    assert_eq!(
+        admit(&store, &change(&start(1), 1), &ROWS),
+        LedgerAdmitDecision::Expired
+    );
+}
+
 fn phone_key(store: &FedStore) -> PublicKey {
     store.ledger_test_peer_key(PHONE).unwrap()
 }

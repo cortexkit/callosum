@@ -16,7 +16,7 @@ use fed_core::{
 use rusqlite::Connection;
 
 use super::{
-    sqlite::{delete_record, from_sql, save_computer, save_record, SqliteStore},
+    sqlite::{delete_record, from_sql, save_computer, save_record, Backup, SqliteStore},
     TestFiles,
 };
 use crate::{
@@ -30,6 +30,15 @@ use crate::{
 /// One way to break a store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
+    IncarnationComesBack,
+    EarlierChangesNotListed,
+    EarlierChangesRenamed,
+    EarlierNotReported,
+    EarlierPassesOpen,
+    EarlierOldestFirst,
+    EarlierWithPresent,
+    WatermarkOfEarlier,
+
     IdentityChanges,
     IdentityWithoutDashes,
     EmptyLedgerEpoch,
@@ -107,6 +116,7 @@ pub(super) enum Fault {
 #[derive(Default)]
 struct Memory {
     opened: usize,
+    first_incarnation: String,
     /// Fingerprints of the computers with changes.
     computers: BTreeSet<String>,
     accounts: BTreeSet<String>,
@@ -128,9 +138,9 @@ pub(super) struct BrokenFiles {
 }
 
 impl BrokenFiles {
-    pub(super) fn new(fault: Fault) -> Self {
+    pub(super) fn new(fault: Fault, backup: Backup) -> Self {
         Self {
-            files: TestFiles::prepared(),
+            files: TestFiles::prepared(backup),
             fault,
             memory: Arc::default(),
         }
@@ -149,9 +159,14 @@ impl StoreFiles for BrokenFiles {
         // Every rule runs against every broken store, and nobody cuts the
         // power here, so these stores needn't wait for the disk.
         store.sql("PRAGMA synchronous = OFF");
+        if self.fault == Fault::IdentityWithoutDashes {
+            store.sql("UPDATE identity SET incarnation = replace(incarnation, '-', '')");
+        }
         let mut memory = store.memory();
         memory.opened += 1;
-        if memory.opened > 1 {
+        if memory.opened == 1 {
+            memory.first_incarnation = store.inner.local_identity().unwrap().incarnation;
+        } else {
             let forgotten = |keys: Vec<PublicKey>| {
                 keys.iter()
                     .map(|key| {
@@ -163,6 +178,10 @@ impl StoreFiles for BrokenFiles {
                     .collect::<String>()
             };
             let after_reopen = match self.fault {
+                Fault::IncarnationComesBack if memory.opened == 4 => format!(
+                    "UPDATE identity SET incarnation = '{}'",
+                    memory.first_incarnation
+                ),
                 Fault::IdentityChanges => {
                     "UPDATE identity SET ledger_epoch = ledger_epoch || '+'".into()
                 }
@@ -276,10 +295,8 @@ impl BrokenStore {
 impl ClientStore for BrokenStore {
     fn local_identity(&self) -> Stored<StoreIdentity> {
         let mut identity = self.inner.local_identity()?;
-        match self.fault {
-            Fault::IdentityWithoutDashes => identity.incarnation.retain(|c| c != '-'),
-            Fault::EmptyLedgerEpoch => identity.ledger_epoch.clear(),
-            _ => {}
+        if self.has(Fault::EmptyLedgerEpoch) {
+            identity.ledger_epoch.clear();
         }
         Ok(identity)
     }
@@ -335,6 +352,16 @@ impl ClientStore for BrokenStore {
                         incarnation: incarnation.clone(),
                         seq,
                     })?);
+                }
+            }
+            Fault::EarlierChangesNotListed => {
+                let present = self.inner.local_identity()?.incarnation;
+                rows.retain(|row| row.incarnation == present);
+            }
+            Fault::EarlierChangesRenamed => {
+                let present = self.inner.local_identity()?.incarnation;
+                for row in &mut rows {
+                    row.incarnation.clone_from(&present);
                 }
             }
             Fault::ListedForEveryComputer => {
@@ -410,7 +437,35 @@ impl ClientStore for BrokenStore {
         if self.has(Fault::WatermarkPassesOpen) {
             return Ok(self.highest(peer, "<> 'open'"));
         }
-        self.inner.settled_watermark(peer)
+        let watermark = self.inner.settled_watermark(peer)?;
+        if watermark.is_none() && self.has(Fault::WatermarkOfEarlier) {
+            return Ok(self.inner.earlier_watermarks(peer)?.into_iter().next());
+        }
+        Ok(watermark)
+    }
+
+    fn earlier_watermarks(&self, peer: &str) -> Stored<Vec<EffectRef>> {
+        let mut earlier = self.inner.earlier_watermarks(peer)?;
+        match self.fault {
+            Fault::EarlierNotReported => earlier.clear(),
+            Fault::EarlierOldestFirst => earlier.reverse(),
+            Fault::EarlierWithPresent => earlier.extend(self.inner.settled_watermark(peer)?),
+            Fault::EarlierPassesOpen => {
+                for effect in &mut earlier {
+                    effect.seq = self.with(|db| {
+                        db.query_row(
+                            "SELECT max(sequence) AS sequence FROM changes
+                             WHERE incarnation = ?1 AND state <> 'open'",
+                            [&effect.incarnation],
+                            |row| from_sql(row, "sequence"),
+                        )
+                        .unwrap()
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(earlier)
     }
 
     fn is_pinned(&self, peer: PublicKey) -> Stored<bool> {

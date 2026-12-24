@@ -4,7 +4,10 @@ use std::error::Error;
 use std::fmt;
 
 use fed_core::{
-    cpair::MachineId, frame::EffectRef, identity::PublicKey, rdv::AccountSigningKeyPin,
+    cpair::MachineId,
+    frame::{EffectRef, MAX_CONFIRMED_RANGES},
+    identity::PublicKey,
+    rdv::AccountSigningKeyPin,
 };
 use sha2::{Digest, Sha256};
 
@@ -182,15 +185,41 @@ pub enum UnrecordedSettlement {
 /// crash in between. Tell the person first about changes whose outcome is
 /// still open; nobody can find it out afterwards.
 ///
+/// # Can your store come back from a backup?
+///
+/// A computer remembers the outcome of a change under the device key, the
+/// incarnation and the number of the change. If a person brings an older copy
+/// of the store back, the app gives out numbers that it had used after the
+/// copy was made. Under the same incarnation, a computer then takes a new change
+/// for the old one with that number: it doesn't run it, and answers with the old
+/// outcome. The person reads "deleted", and nothing was deleted. A store can't
+/// see that it is an older copy, so decide which of the two forms yours has:
+///
+/// - **It can come back.** The files lie where a backup, a system restore, a
+///   synchronised folder or a person who copies a folder reaches them, together
+///   with the device key or while the key stays on the device. This is the normal
+///   case on a desktop computer, and what to choose if you aren't sure. Such a
+///   store makes a new incarnation each time it is opened, and saves it before
+///   [`Self::local_identity`] returns it. Open changes keep the incarnation that
+///   their rows hold. The store also implements [`Self::earlier_watermarks`]:
+///   without it the computer keeps every change of an earlier start, until it
+///   refuses all new ones. Test it with `store_tests!(RestorableClientStore, …)`.
+/// - **It never comes back.** The system keeps the files out of every backup and
+///   every move to a new device, and nobody else can reach them: on iOS a file
+///   with `isExcludedFromBackup`, on Android a file that both sections of the
+///   data extraction rules exclude. Such a store may keep one incarnation for
+///   good. Test it with `store_tests!(ClientStore, …)`.
+///
 /// # What a store may forget
 ///
 /// - The body of an outcome, one hour after it was settled, if no earlier
 ///   change for the same computer is still open.
 /// - The whole row under the same condition, except two for each computer: the
 ///   highest recorded change of each ledger epoch, which
-///   [`Self::recorded_sentinel`] needs, and the highest settled change, which
-///   [`Self::settled_watermark`] needs. Epochs other than the newest can go
-///   after 30 days.
+///   [`Self::recorded_sentinel`] needs, and the highest settled change of each
+///   incarnation, which [`Self::settled_watermark`] and
+///   [`Self::earlier_watermarks`] need. Epochs other than the newest can go
+///   after 30 days, and incarnations before the newest 65 at once.
 /// - Never an open change or a poisoned epoch.
 ///
 /// A device's clock can jump, so measure the hour so that a jump can't shorten
@@ -201,13 +230,19 @@ pub enum UnrecordedSettlement {
 pub trait ClientStore: Send + Sync + 'static {
     /// Read the persisted incarnation and local ledger epoch together. If the
     /// store is new, both values must be durable before they are returned.
+    ///
+    /// The values stay the same while the store is open. Whether they are the
+    /// same after a reopen depends on the store; see "Can your store come back
+    /// from a backup?" above.
     fn local_identity(&self) -> Result<StoreIdentity, StoreError>;
 
     /// Allocate a unique, increasing sequence in the local incarnation. The
     /// allocation is durable before success, even if no intent uses it.
     ///
     /// Gaps are fine, so a store may durably reserve a block of numbers and
-    /// give them out from memory. After a reopen it goes on behind the block.
+    /// give them out from memory. After a reopen it goes on behind the block,
+    /// also if the incarnation is a new one, because [`Self::unsettled`] sorts
+    /// the changes of all incarnations by number.
     ///
     /// The library saves the intent of a change before it takes the number of the
     /// next change. A number alone says nothing, because reads take numbers, too,
@@ -269,11 +304,25 @@ pub trait ClientStore: Send + Sync + 'static {
     /// not be reported as unpoisoned.
     fn is_epoch_poisoned(&self, peer: &str, epoch: &str) -> Result<bool, StoreError>;
 
-    /// Read the highest durably settled effect before the first unsettled one.
+    /// Read the highest durably settled effect before the first unsettled one,
+    /// among those of the incarnation that [`Self::local_identity`] gives.
     /// Go by the saved rows alone, never by the numbers that were given out.
     /// The client fences publication when the connected epoch is poisoned;
     /// callers must not advertise an unfenced value to such a session.
     fn settled_watermark(&self, peer: &str) -> Result<Option<EffectRef>, StoreError>;
+
+    /// The same for each earlier incarnation of this store that has one, the
+    /// newest incarnation first. The library uses at most 64.
+    ///
+    /// The computer keeps a change until it hears that its outcome is settled
+    /// here. The last ones before the app ended are often not reported any more,
+    /// so the library tells the computer again at the start of each connection.
+    ///
+    /// A store that keeps one incarnation for good has nothing to return, which
+    /// is what the default does.
+    fn earlier_watermarks(&self, _peer: &str) -> Result<Vec<EffectRef>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// Read the durable pin for an authenticated static key. Lookup failure is
     /// not a negative result and must refuse admission. When the account removes
@@ -310,4 +359,19 @@ pub fn read_epoch_watermark<S: ClientStore>(
         return Ok(None);
     }
     Ok(watermark)
+}
+
+/// Read the settled prefixes of earlier incarnations under the same condition as
+/// [`read_epoch_watermark`], the newest ones and no more than one frame carries.
+pub(crate) fn read_earlier_watermarks<S: ClientStore>(
+    store: &S,
+    peer: &str,
+    epoch: &str,
+) -> Result<Vec<EffectRef>, StoreError> {
+    let mut watermarks = store.earlier_watermarks(peer)?;
+    watermarks.truncate(MAX_CONFIRMED_RANGES);
+    if store.is_epoch_poisoned(peer, epoch)? {
+        return Ok(Vec::new());
+    }
+    Ok(watermarks)
 }

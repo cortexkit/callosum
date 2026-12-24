@@ -11,9 +11,11 @@ use std::{
     },
 };
 
-use crate::{store_rules::StoreFiles, CredentialStore};
+use fed_core::frame::EffectRef;
+
+use crate::{store_rules::StoreFiles, ClientStore, CredentialStore};
 use broken::{BrokenFiles, Fault};
-use sqlite::SqliteStore;
+use sqlite::{Backup, SqliteStore};
 
 mod broken;
 mod sqlite;
@@ -21,11 +23,12 @@ mod sqlite;
 /// A new folder with one store file, deleted at the end of the test.
 struct TestFiles {
     folder: PathBuf,
+    backup: Backup,
     opened: Mutex<Weak<SqliteStore>>,
 }
 
 impl TestFiles {
-    fn new() -> Self {
+    fn new(backup: Backup) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let folder = std::env::temp_dir().join(format!(
             "fed-client-store-{}-{}",
@@ -35,20 +38,21 @@ impl TestFiles {
         std::fs::create_dir(&folder).unwrap();
         Self {
             folder,
+            backup,
             opened: Mutex::default(),
         }
     }
 
     /// Files whose tables are there already, which saves most of the time of a
     /// test that needs thousands of stores.
-    fn prepared() -> Self {
+    fn prepared(backup: Backup) -> Self {
         static EMPTY_STORE: OnceLock<Vec<u8>> = OnceLock::new();
         let empty = EMPTY_STORE.get_or_init(|| {
-            let files = Self::new();
+            let files = Self::new(Backup::Never);
             drop(files.open());
             std::fs::read(files.path()).unwrap()
         });
-        let files = Self::new();
+        let files = Self::new(backup);
         std::fs::write(files.path(), empty).unwrap();
         files
     }
@@ -67,7 +71,7 @@ impl StoreFiles for TestFiles {
             opened.upgrade().is_none(),
             "the store was opened again before its connection was closed"
         );
-        let store = Arc::new(SqliteStore::open(&self.path()).unwrap());
+        let store = Arc::new(SqliteStore::open(&self.path(), self.backup).unwrap());
         *opened = Arc::downgrade(&store);
         store
     }
@@ -79,29 +83,47 @@ impl Drop for TestFiles {
     }
 }
 
-crate::store_tests!(ClientStore, TestFiles::new());
-crate::store_tests!(RegistryStore, TestFiles::new());
-crate::store_tests!(RemotePairingStore, TestFiles::new());
-crate::store_tests!(CredentialStore, TestFiles::new());
+crate::store_tests!(ClientStore, TestFiles::new(Backup::Never));
+crate::store_tests!(RegistryStore, TestFiles::new(Backup::Never));
+crate::store_tests!(RemotePairingStore, TestFiles::new(Backup::Never));
+crate::store_tests!(CredentialStore, TestFiles::new(Backup::Never));
+
+mod restorable {
+    use super::*;
+
+    crate::store_tests!(RestorableClientStore, TestFiles::new(Backup::Possible));
+}
 
 struct Case {
     rule: &'static str,
+    /// The kind of store that has this rule.
+    backup: Backup,
     run: fn(&BrokenFiles),
-    /// The faults that this rule must see. Every other rule must miss them.
+    /// The faults that this rule must see. Every other rule of the same kind of
+    /// store must miss them.
     faults: &'static [Fault],
 }
 
 fn cases() -> Vec<Case> {
     macro_rules! cases {
-        ($($rule:ident: $($fault:ident),+;)*) => {
+        ($backup:ident: $($rule:ident: $($fault:ident),+;)*) => {
             vec![$(Case {
                 rule: stringify!($rule),
+                backup: Backup::$backup,
                 run: crate::store_rules::$rule::<BrokenFiles>,
                 faults: &[$(Fault::$fault),+],
             }),*]
         };
     }
-    cases! {
+    let mut cases = cases! { Possible:
+        the_incarnation_is_a_new_one_after_every_reopen: IncarnationComesBack;
+        a_change_of_an_earlier_open_stays_open_under_its_own_identity:
+            EarlierChangesNotListed, EarlierChangesRenamed;
+        earlier_watermarks_report_every_earlier_incarnation:
+            EarlierNotReported, EarlierPassesOpen, EarlierOldestFirst, EarlierWithPresent,
+            WatermarkOfEarlier;
+    };
+    cases.extend(cases! { Never:
         the_identity_stays_the_same_after_a_reopen: IdentityChanges;
         the_identity_has_the_form_that_computers_accept: IdentityWithoutDashes, EmptyLedgerEpoch;
         a_sequence_number_is_never_given_twice: SequenceNotSaved;
@@ -161,12 +183,13 @@ fn cases() -> Vec<Case> {
         a_renewal_with_the_wrong_old_token_changes_nothing: AnyTokenRenewed;
         a_renewal_keeps_the_account: RenewalDropsAccount;
         a_new_sign_in_wins_over_an_earlier_renewal: RenewalBeatsSignIn;
-    }
+    });
+    cases
 }
 
 /// How the rule failed on a store with this fault, if it did.
 fn failure(case: &Case, fault: Fault) -> Option<String> {
-    let files = BrokenFiles::new(fault);
+    let files = BrokenFiles::new(fault, case.backup);
     let panic = catch_unwind(AssertUnwindSafe(|| (case.run)(&files))).err()?;
     let message = panic
         .downcast::<String>()
@@ -177,14 +200,18 @@ fn failure(case: &Case, fault: Fault) -> Option<String> {
 #[test]
 fn each_broken_store_fails_the_test_of_its_rule_and_no_other() {
     let cases = cases();
-    let faults: Vec<_> = cases.iter().flat_map(|case| case.faults).collect();
+    let faults: Vec<_> = cases
+        .iter()
+        .flat_map(|case| case.faults.iter().map(|fault| (*fault, case.backup)))
+        .collect();
     let next = AtomicUsize::new(0);
     let wrong = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                while let Some(&&fault) = faults.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    for case in &cases {
+                while let Some(&(fault, backup)) = faults.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    for case in cases.iter().filter(|case| case.backup == backup) {
                         let failure = failure(case, fault);
                         let seen = failure.as_ref().is_some_and(|message| {
                             message.starts_with(&format!("store rule broken: {}\n", case.rule))
@@ -244,7 +271,7 @@ fn a_renewal_that_could_not_be_written_is_saved_later_unless_someone_signed_in()
     use fed_core::rdv::AccountSigningKeyPin;
 
     for signed_in_again in [false, true] {
-        let files = TestFiles::new();
+        let files = TestFiles::new(Backup::Never);
         let store = files.open();
         // {"account_id":"example"}
         let token = |seal: &str| format!("eyJhY2NvdW50X2lkIjoiZXhhbXBsZSJ9.{seal}");
@@ -269,5 +296,41 @@ fn a_renewal_that_could_not_be_written_is_saved_later_unless_someone_signed_in()
         store.persist_renewal().unwrap();
         drop(store);
         assert_eq!(files.open().renewal_token().unwrap(), expected);
+    }
+}
+
+/// The person restores the app's files, and with them the same device key, from
+/// yesterday's backup. The app then gives out numbers that it had used after the
+/// backup. The computer knows those changes by incarnation and number, so a new
+/// change must never look like one of them.
+#[test]
+fn a_restored_store_never_makes_a_change_that_it_made_before() {
+    let files = TestFiles::new(Backup::Possible);
+    let peer = crate::PeerEpoch {
+        fingerprint: "computer".into(),
+        incarnation: "incarnation".into(),
+        ledger_epoch: "epoch".into(),
+    };
+    let change = |store: &SqliteStore| {
+        let effect = EffectRef {
+            incarnation: store.local_identity().unwrap().incarnation,
+            seq: store.next_sequence().unwrap(),
+        };
+        store
+            .record_intent(&peer, &effect, "module", "change")
+            .unwrap();
+        (effect.incarnation, effect.seq)
+    };
+    let mut made: BTreeSet<_> = (0..3).map(|_| change(&files.open())).collect();
+    let backup = std::fs::read(files.path()).unwrap();
+    for _ in 0..3 {
+        let store = files.open();
+        made.extend((0..3).map(|_| change(&store)));
+    }
+    std::fs::write(files.path(), backup).unwrap();
+    let store = files.open();
+    for _ in 0..12 {
+        let effect = change(&store);
+        assert!(made.insert(effect.clone()), "{effect:?} was made before");
     }
 }

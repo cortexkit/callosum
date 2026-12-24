@@ -590,6 +590,74 @@ fn retention_probes_seek_reachable_age_without_scanning_recent_history() {
         .unwrap();
 }
 
+/// An app can use a new incarnation at every start, and `ledger_meta` keeps an
+/// entry for each. Retention plans its next wake after every change, so none of
+/// its queries may read the entries that have no rows left.
+#[test]
+fn retention_costs_nothing_for_past_starts_without_rows() {
+    let store = FedStore::open(&descriptor(&temp_dir("retention-past-starts"))).unwrap();
+    let effect = EffectRef {
+        incarnation: "zz-present".into(),
+        seq: 1,
+    };
+    store
+        .ledger_admit_typed("peer", &effect, 8, 100, 1000, 0, None, &mut || true)
+        .unwrap();
+    store
+        .ledger_record("peer", &effect, "response", b"one", false, 0)
+        .unwrap();
+    store
+        .ledger_note_confirmed_watermark("peer", &effect)
+        .unwrap();
+    let steps = || {
+        let issued = capture_sql(&store, || {
+            assert_eq!(
+                store.ledger_retention_delay_ms("peer", 0, 10).unwrap(),
+                Some(10)
+            );
+            store
+                .store
+                .with_conn(|conn| {
+                    assert!(has_eligible_retention_rows(conn, "peer", 10, 10)?);
+                    assert_eq!(
+                        eligible_retention_candidates(conn, "peer", 10, 10)?.len(),
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        });
+        let queries: Vec<_> = issued
+            .iter()
+            .filter(|sql| sql.contains("ledger_meta"))
+            .collect();
+        assert_eq!(queries.len(), 3, "{queries:?}");
+        let bindings: [&[&dyn rusqlite::ToSql]; 3] = [
+            &[&"peer"],
+            &[&"peer", &10_i64, &10_i64],
+            &[&"peer", &-1_i64],
+        ];
+        store
+            .store
+            .with_conn(|conn| {
+                Ok([0, 1, 2]
+                    .map(|query| rows_and_steps_bound(conn, queries[query], bindings[query]).1))
+            })
+            .unwrap()
+    };
+    let one_start = steps();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+                 INSERT INTO ledger_meta SELECT 'peer', 'past-' || i, i, i, i, 100 FROM n;",
+            )
+        })
+        .unwrap();
+    assert_eq!(steps(), one_start, "steps of the three queries");
+}
+
 #[test]
 fn retention_prunes_exactly_eligible_out_of_order_completions() {
     use fed_core::frame::ConfirmedRange;

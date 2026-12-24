@@ -61,7 +61,8 @@ pub(super) fn is_response(state: &Option<SendLogState>, expected: &[u8]) -> bool
 }
 
 /// [`ClientStore::local_identity`] gives the same values for the whole life of
-/// the files, also on the first open.
+/// the files, also on the first open. For a store that never comes back from a
+/// backup; see [`ClientStore`].
 pub fn the_identity_stays_the_same_after_a_reopen<F>(files: &F)
 where
     F: StoreFiles<Store: ClientStore>,
@@ -76,6 +77,126 @@ where
     rule.check(first == second, || {
         format!("it gave {first:?}, and after a reopen {second:?}.")
     });
+}
+
+/// [`ClientStore::local_identity`] gives a new incarnation after each open, and
+/// the same one while the store is open. For a store that can come back from a
+/// backup; see [`ClientStore`].
+pub fn the_incarnation_is_a_new_one_after_every_reopen<F>(files: &F)
+where
+    F: StoreFiles<Store: ClientStore>,
+{
+    let rule = Rule {
+        name: "the_incarnation_is_a_new_one_after_every_reopen",
+        text: "local_identity gives a new incarnation after every open, saves it before it \
+               returns it, and gives the same one until the store is closed. Under an \
+               incarnation from a backup, a computer takes a new change for an old one with the \
+               same number, and answers that it ran.",
+    };
+    let mut given = BTreeSet::new();
+    for _ in 0..4 {
+        let store = files.open();
+        let first = rule.ok("local_identity", store.local_identity());
+        let second = rule.ok("local_identity", store.local_identity());
+        rule.check(first == second, || {
+            format!("one open store gave {first:?} and then {second:?}.")
+        });
+        rule.check(given.insert(first.incarnation.clone()), || {
+            format!("after a reopen it gave {} again.", first.incarnation)
+        });
+    }
+}
+
+/// A change keeps its incarnation when the store gets a new one, and is still
+/// open. For a store that can come back from a backup; see [`ClientStore`].
+pub fn a_change_of_an_earlier_open_stays_open_under_its_own_identity<F>(files: &F)
+where
+    F: StoreFiles<Store: ClientStore>,
+{
+    let rule = Rule {
+        name: "a_change_of_an_earlier_open_stays_open_under_its_own_identity",
+        text: "a new incarnation changes nothing about the rows that are there. unsettled and \
+               has_unsettled also report the open changes of earlier incarnations, each with \
+               the incarnation in which it was made, because the library still has to ask what \
+               became of them.",
+    };
+    let [computer, _] = computers();
+    let first = intent(&rule, &*files.open(), &computer);
+    let second = intent(&rule, &*files.open(), &computer);
+    let store = files.open();
+    let expected = [&first, &second].map(|effect| (effect.incarnation.clone(), effect.seq));
+    let listed: Vec<_> = rule
+        .ok("unsettled", store.unsettled(&computer.fingerprint))
+        .into_iter()
+        .map(|row| (row.incarnation, row.seq))
+        .collect();
+    rule.check(listed == expected, || {
+        format!("the open changes are {expected:?}, and it listed {listed:?}.")
+    });
+    record(&rule, &*store, &second, b"done");
+    let open = rule.ok("has_unsettled", store.has_unsettled(&computer.fingerprint));
+    rule.check(open, || {
+        "has_unsettled missed the open change of an earlier incarnation.".into()
+    });
+}
+
+/// [`ClientStore::earlier_watermarks`] reports what earlier opens have settled.
+/// For a store that can come back from a backup; see [`ClientStore`].
+pub fn earlier_watermarks_report_every_earlier_incarnation<F>(files: &F)
+where
+    F: StoreFiles<Store: ClientStore>,
+{
+    let rule = Rule {
+        name: "earlier_watermarks_report_every_earlier_incarnation",
+        text: "earlier_watermarks gives, for each earlier incarnation with settled changes for \
+               this computer, the last one before the first open change of that incarnation, the \
+               newest incarnation first. settled_watermark speaks about the present incarnation \
+               only. The computer keeps what is missing here, until it is full and refuses every \
+               new change.",
+    };
+    let [computer, other] = computers();
+    let store = files.open();
+    let oldest: Vec<_> = (0..3).map(|_| intent(&rule, &*store, &computer)).collect();
+    let others = intent(&rule, &*store, &other);
+    record(&rule, &*store, &others, b"done");
+    record(&rule, &*store, &oldest[0], b"done");
+    record(&rule, &*store, &oldest[2], b"done");
+    drop(store);
+    let store = files.open();
+    let older: Vec<_> = (0..2).map(|_| intent(&rule, &*store, &computer)).collect();
+    settle(&rule, &*store, &older[0], UnrecordedSettlement::NotSent);
+    settle(&rule, &*store, &older[1], UnrecordedSettlement::Ambiguous);
+    drop(store);
+    let store = files.open();
+    let watermark = |expected: Option<&EffectRef>, when: &str| {
+        let given = rule.ok(
+            "settled_watermark",
+            store.settled_watermark(&computer.fingerprint),
+        );
+        rule.check(given.as_ref() == expected, || {
+            format!("{when}, settled_watermark is {expected:?}, and it gave {given:?}.")
+        });
+    };
+    watermark(None, "without a change since the store was opened");
+    let present = intent(&rule, &*store, &computer);
+    record(&rule, &*store, &present, b"done");
+    watermark(Some(&present), "after one change");
+
+    let ask = |expected: [&EffectRef; 2], when: &str| {
+        let given = rule.ok(
+            "earlier_watermarks",
+            store.earlier_watermarks(&computer.fingerprint),
+        );
+        rule.check(given.iter().eq(expected), || {
+            format!("{when}, they are {expected:?}, and it gave {given:?}.")
+        });
+    };
+    ask(
+        [&older[1], &oldest[0]],
+        "with the second change of the first open still open",
+    );
+    settle(&rule, &*store, &oldest[1], UnrecordedSettlement::Ambiguous);
+    ask([&older[1], &oldest[2]], "with every change settled");
 }
 
 /// [`ClientStore::local_identity`] has the form that every computer demands.

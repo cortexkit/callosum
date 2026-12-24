@@ -115,9 +115,17 @@ one test for each rule that can be checked from outside. Turn it on in
 to test:
 
 ```rust,ignore
-cortexkit_fed_client::store_tests!(ClientStore, MyStoreFiles::new());
+cortexkit_fed_client::store_tests!(RestorableClientStore, MyStoreFiles::new());
 cortexkit_fed_client::store_tests!(RegistryStore, MyStoreFiles::new());
 ```
+
+`RestorableClientStore` is for a store that a backup, a synchronised folder or a
+copy can bring back, which is the normal case on a desktop computer. It makes a
+new incarnation at every open. Without that, a computer takes a new change of the
+restored app for an old one: the app reports that it ran, and nothing happened. Use
+`ClientStore` instead only if the system keeps your files out of every backup, as a
+phone app can arrange. The documentation of the trait `ClientStore` says how to
+tell.
 
 The module's documentation has a full example, and lists the rules that these
 tests can't check.

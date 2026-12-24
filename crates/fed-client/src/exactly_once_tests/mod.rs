@@ -48,6 +48,8 @@ mod check_now;
 mod contradiction;
 #[path = "dial/ordinary.rs"]
 mod dial_ordinary;
+#[path = "earlier_starts.rs"]
+mod earlier_starts;
 #[path = "late_changes.rs"]
 mod late_changes;
 #[path = "qr_pairing.rs"]
@@ -99,6 +101,8 @@ struct State {
     reenrolled: HashMap<PublicKey, u64>,
     tombstone_lookup_failed: bool,
     pairing: HashMap<PublicKey, cortexkit_fed_client::remote_pairing::PairingRecord>,
+    /// What earlier incarnations of this store have settled, for any computer.
+    earlier: Vec<EffectRef>,
     /// Each number that was given out and each change that was saved.
     journal: Vec<(Step, u64)>,
 }
@@ -373,6 +377,10 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
                 .poisoned
                 .contains(&(peer.into(), epoch.into())))
         })
+    }
+
+    fn earlier_watermarks(&self, _peer: &str) -> Result<Vec<EffectRef>, StoreError> {
+        Ok(self.state.lock().unwrap().earlier.clone())
     }
 
     fn settled_watermark(&self, peer: &str) -> Result<Option<EffectRef>, StoreError> {

@@ -1133,6 +1133,16 @@ impl FedStore {
                 )?;
             }
             usage.superseded_through_generation = prior_generation.max(generation);
+            // An app can use a new incarnation at every start. Without rows, an
+            // earlier one has nothing to count, and if it is ever used again,
+            // its session notes it again.
+            conn.execute(
+                "DELETE FROM ledger_incarnation_generation AS known
+                  WHERE peer_fp = ?1 AND incarnation != ?2 AND NOT EXISTS (
+                      SELECT 1 FROM dedup_ledger AS d
+                       WHERE d.peer_fp = known.peer_fp AND d.incarnation = known.incarnation)",
+                rusqlite::params![peer_fp, incarnation],
+            )?;
 
             // An incarnation without a generation counts, as in
             // `incarnation_is_quota_exempt`.
@@ -1348,6 +1358,9 @@ impl FedStore {
 
     /// Delay in connected time, not wall time. This only plans a wake: the
     /// pruning transaction still rechecks the confirmation and age bounds.
+    ///
+    /// It runs after every change, and `ledger_meta` keeps an entry for every
+    /// past start of an app, so it reads only those that still have rows.
     pub(crate) fn ledger_retention_delay_ms(
         &self,
         peer_fp: &str,
@@ -1358,19 +1371,29 @@ impl FedStore {
             return Ok(Some(0));
         }
         self.store.with_conn(|conn| {
-            let mut query = conn.prepare_cached(
-                "SELECT m.reachable_time_ms,
+            let mut query = conn.prepare_cached(counted_sql(
+                "WITH RECURSIVE retained(incarnation) AS (
+                     SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                     UNION ALL
+                     SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                             WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                     FROM retained WHERE incarnation IS NOT NULL
+                 )
+                 SELECT m.reachable_time_ms,
                         MIN(COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms))
-                 FROM ledger_meta m JOIN dedup_ledger d
+                 FROM retained
+                 CROSS JOIN ledger_meta m
+                   ON m.peer_fp = ?1 AND m.incarnation = retained.incarnation
+                 CROSS JOIN dedup_ledger d
                    ON d.peer_fp = m.peer_fp AND d.incarnation = m.incarnation
-                 WHERE m.peer_fp = ?1 AND (
+                 WHERE (
                      (m.confirmed_watermark_seq >= d.seq AND d.state IN ('recorded','admitted','not_dispatched'))
                      OR (d.seq > m.confirmed_watermark_seq AND d.state IN ('recorded','not_dispatched')
                          AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges r
                             WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
                               AND d.seq BETWEEN r.from_seq AND r.to_seq)))
                  GROUP BY m.incarnation",
-            )?;
+            ))?;
             let mut delays = query.query_map([peer_fp], |row| {
                 let sampled: u64 = sql_unsigned(row, 0)?;
                 let stamp: u64 = sql_unsigned(row, 1)?;
@@ -1889,6 +1912,15 @@ pub(super) fn has_eligible_retention_rows(
         counted_sql(
             "SELECT EXISTS(
              SELECT 1 FROM ledger_meta AS m WHERE m.peer_fp = ?1
+              AND m.incarnation IN (
+                  WITH RECURSIVE retained(incarnation) AS (
+                      SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                      UNION ALL
+                      SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                              WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                      FROM retained WHERE incarnation IS NOT NULL
+                  )
+                  SELECT incarnation FROM retained)
               AND (m.confirmed_watermark_seq != -1 OR EXISTS (
                   SELECT 1 FROM ledger_confirmed_ranges AS r
                    WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation))
@@ -1926,14 +1958,22 @@ pub(super) fn eligible_retention_candidates(
 ) -> rusqlite::Result<Vec<RetentionCandidate>> {
     let metas = {
         let mut statement = conn.prepare_cached(counted_sql(
-            "SELECT incarnation, high_water_seq, expired_floor_seq,
-                    confirmed_watermark_seq, reachable_time_ms
-             FROM ledger_meta
-             WHERE peer_fp = ?1 AND (confirmed_watermark_seq != ?2
+            "WITH RECURSIVE retained(incarnation) AS (
+                 SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+                 UNION ALL
+                 SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                         WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+                 FROM retained WHERE incarnation IS NOT NULL
+             )
+             SELECT m.incarnation, m.high_water_seq, m.expired_floor_seq,
+                    m.confirmed_watermark_seq, m.reachable_time_ms
+             FROM retained
+             CROSS JOIN ledger_meta AS m
+               ON m.peer_fp = ?1 AND m.incarnation = retained.incarnation
+             WHERE m.confirmed_watermark_seq != ?2
                 OR EXISTS (SELECT 1 FROM ledger_confirmed_ranges AS r
-                           WHERE r.peer_fp = ledger_meta.peer_fp
-                             AND r.incarnation = ledger_meta.incarnation))
-             ORDER BY incarnation ASC",
+                           WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation)
+             ORDER BY m.incarnation ASC",
         ))?;
         let metas = statement
             .query_map(rusqlite::params![peer_fp, NONE_SEQ], |row| {
