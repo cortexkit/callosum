@@ -502,60 +502,132 @@ async fn a_refused_list_moves_no_device() {
     computer.finish();
 }
 
-/// A device's change record has a limit, but the changes of an app that was
-/// installed anew since don't count towards it. How often the device has joined
-/// the account tells which those are. Another account counts that from 1 again,
-/// and the changes made there still have to count.
+const RECORD_LIMIT: u64 = 4;
+const EARLIER: &str = "0f0a1c5e-4a3b-4f0e-9d1c-2b7a8c9d0e1f";
+const PRESENT: &str = "e5243ff8-6d3d-4a9e-9d3a-2f6e9a1d4b42";
+const LATER: &str = "1777d7c4-4245-476a-b5b0-658f375c8df6";
+
+fn change(incarnation: &str, seq: u64) -> EffectRef {
+    EffectRef {
+        incarnation: incarnation.into(),
+        seq,
+    }
+}
+
+impl Computer {
+    /// An app connects with this incarnation of its store.
+    fn connected(&self, peer: PublicKey, incarnation: &str) {
+        self.shared
+            .store
+            .ledger_note_attested_incarnation(&peer.fingerprint(), peer, incarnation)
+            .unwrap();
+    }
+
+    /// Whether this computer starts the change.
+    fn takes(&self, peer: PublicKey, change: &EffectRef) -> bool {
+        let store = &self.shared.store;
+        let fingerprint = peer.fingerprint();
+        let limit = RECORD_LIMIT;
+        store
+            .ledger_admit_typed(
+                &fingerprint,
+                change,
+                10,
+                limit,
+                1 << 20,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap()
+            .committed
+    }
+
+    /// How many new changes of this incarnation it takes until it refuses one.
+    fn takes_until_full(&self, peer: PublicKey, incarnation: &str, from: u64) -> usize {
+        let changes = (from..=from + 2 * RECORD_LIMIT).map(|seq| change(incarnation, seq));
+        changes.take_while(|it| self.takes(peer, it)).count()
+    }
+
+    fn ends(&self, peer: PublicKey, change: &EffectRef) {
+        let store = &self.shared.store;
+        store
+            .ledger_record(&peer.fingerprint(), change, "response", b"done", false, 0)
+            .unwrap();
+    }
+}
+
+/// How often a device joined an account tells which of its app's changes count
+/// towards the limit of its change record: those of an installation that is gone
+/// don't. Another account counts that from 1 again, and the two numbers say
+/// nothing about each other. This device had no such changes.
 #[tokio::test]
 async fn the_limit_of_a_devices_change_record_holds_after_an_account_change() {
-    const LIMIT: u64 = 3;
     let computer = Computer::new("account-change-record");
     let (peer, _runtime) = computer.paired();
-    let fingerprint = peer.fingerprint();
-    let store = &computer.shared.store;
-    // How many changes of this start of the app are taken before one is refused.
-    let taken = |incarnation: &str| {
-        store
-            .ledger_note_attested_incarnation(&fingerprint, peer, incarnation)
-            .unwrap();
-        (1..=LIMIT + 5)
-            .take_while(|seq| {
-                let effect = EffectRef {
-                    incarnation: incarnation.into(),
-                    seq: *seq,
-                };
-                store
-                    .ledger_admit_typed(
-                        &fingerprint,
-                        &effect,
-                        10,
-                        LIMIT,
-                        u64::MAX,
-                        0,
-                        None,
-                        &mut || true,
-                    )
-                    .unwrap()
-                    .committed
-            })
-            .count() as u64
-    };
     let first = computer.sign_in(FIRST);
-    assert!(
-        computer
-            .list(&[row(peer, "in-first", 5, OLD_ADDRESS)], &first)
-            .await
-    );
-    assert_eq!(taken("0f0a1c5e-4a3b-4f0e-9d1c-2b7a8c9d0e1f"), LIMIT);
+    let joined = row(peer, "in-first", 5, OLD_ADDRESS);
+    assert!(computer.list(&[joined], &first).await);
+    computer.connected(peer, EARLIER);
+    for seq in 1..=2 {
+        assert!(computer.takes(peer, &change(EARLIER, seq)));
+    }
 
     let second = computer.sign_in(SECOND);
-    assert!(
-        computer
-            .list(&[row(peer, "in-second", 1, NEW_ADDRESS)], &second)
-            .await
-    );
-    // The app has a new store, so its earlier changes may stop counting. The
-    // new ones still have to reach the limit.
-    assert!(taken("e5243ff8-6d3d-4a9e-9d3a-2f6e9a1d4b42") <= LIMIT);
+    let joined = row(peer, "in-second", 1, NEW_ADDRESS);
+    assert!(computer.list(&[joined], &second).await);
+    computer.connected(peer, PRESENT);
+    // The two from before go on counting.
+    assert_eq!(computer.takes_until_full(peer, PRESENT, 3), 2);
+    computer.finish();
+}
+
+/// Nobody will confirm the changes of an installation that is gone. If they
+/// counted again after the account change, they could lock the device out.
+#[tokio::test]
+async fn changes_that_no_longer_counted_do_not_count_after_an_account_change() {
+    let computer = Computer::new("account-change-stopped");
+    let (peer, _runtime) = computer.paired();
+    let first = computer.sign_in(FIRST);
+    let joined = row(peer, "in-first", 2, OLD_ADDRESS);
+    assert!(computer.list(&[joined], &first).await);
+    computer.connected(peer, EARLIER);
+    assert_eq!(computer.takes_until_full(peer, EARLIER, 1), 4);
+    for seq in 1..=3 {
+        computer.ends(peer, &change(EARLIER, seq));
+    }
+
+    // The device joins again with a new installation. One change of the old one
+    // still runs.
+    let joined = row(peer, "in-first-again", 5, OLD_ADDRESS);
+    assert!(computer.list(&[joined], &first).await);
+    computer.connected(peer, PRESENT);
+    assert!(computer.takes(peer, &change(PRESENT, 11)));
+
+    let second = computer.sign_in(SECOND);
+    let joined = row(peer, "in-second", 1, NEW_ADDRESS);
+    assert!(computer.list(&[joined], &second).await);
+    computer.connected(peer, LATER);
+    let room = RECORD_LIMIT as usize - 1;
+    assert_eq!(computer.takes_until_full(peer, LATER, 21), room);
+
+    // The one that still ran ends, and the counters stay right.
+    let usage = || {
+        let store = &computer.shared.store;
+        store.ledger_quota_usage(&peer.fingerprint()).unwrap()
+    };
+    let before = usage();
+    computer.ends(peer, &change(EARLIER, 4));
+    assert_eq!(usage(), before);
+    // A repeated change of the old installation still doesn't run.
+    for seq in 1..=4 {
+        assert!(!computer.takes(peer, &change(EARLIER, seq)));
+    }
+
+    // The same on the way back to the first account.
+    let first = computer.sign_in(FIRST);
+    let joined = row(peer, "in-first-later", 9, OLD_ADDRESS);
+    assert!(computer.list(&[joined], &first).await);
+    assert_eq!(usage(), before);
     computer.finish();
 }

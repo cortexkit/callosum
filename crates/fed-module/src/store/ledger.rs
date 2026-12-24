@@ -2434,6 +2434,51 @@ pub(super) fn ledger_incarnation_generations(
     Ok(mappings)
 }
 
+/// Let go of the enrollment numbers that a former account counted for this
+/// device, in the transaction that moves the device to another account. Numbers
+/// of two accounts are never compared.
+///
+/// An incarnation that counted towards the limits goes on counting, because one
+/// without a number always does. One that had stopped keeps the number 0. Every
+/// account counts from 1, so it stays stopped: nobody will confirm its rows, and
+/// a record full of them would lock the device out. If the device uses it again
+/// all the same, it gets a number of the new account and counts again, as in
+/// [`FedStore::ledger_note_incarnation_generation`].
+///
+/// The same rows count as before, so the counters stay right as they are, also
+/// for changes that are still running.
+pub(super) fn forget_enrollment_numbers_conn(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+) -> rusqlite::Result<()> {
+    let usage = query_usage_row(conn, peer_fp)?;
+    let newest = usage.map_or(0, |usage| usage.superseded_through_generation);
+    let mut any_stopped = false;
+    for (incarnation, generation) in ledger_incarnation_generations(conn, peer_fp)? {
+        let stopped = generation < newest;
+        any_stopped |= stopped;
+        conn.execute(
+            if stopped {
+                "UPDATE ledger_incarnation_generation SET attested_generation = '0'
+                  WHERE peer_fp = ?1 AND incarnation = ?2"
+            } else {
+                "DELETE FROM ledger_incarnation_generation
+                  WHERE peer_fp = ?1 AND incarnation = ?2"
+            },
+            rusqlite::params![peer_fp, incarnation],
+        )?;
+    }
+    if let Some(usage) = usage {
+        let superseded_through_generation = u64::from(any_stopped);
+        let usage = LedgerUsageRow {
+            superseded_through_generation,
+            ..usage
+        };
+        update_usage_row(conn, peer_fp, usage)?;
+    }
+    Ok(())
+}
+
 pub(super) fn ledger_usage_for_incarnation(
     conn: &rusqlite::Connection,
     peer_fp: &str,

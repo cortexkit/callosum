@@ -231,6 +231,9 @@ fn forget_tx(tx: &rusqlite::Transaction<'_>, peer_hex: &str) -> rusqlite::Result
             [peer_hex],
         )?;
     }
+    let peer = PublicKey::from_hex(peer_hex)
+        .map_err(|error| domain_error(StoreDomain::Rendezvous, &error.to_string()))?;
+    super::ledger::forget_enrollment_numbers_conn(tx, &peer.fingerprint())?;
     forget_removals_tx(tx, peer_hex)?;
     super::consent_key::voucher_after(tx, peer_hex, before)
 }
