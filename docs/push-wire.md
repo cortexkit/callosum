@@ -1225,7 +1225,8 @@ has received an ack naming a newer public key, and for **at least seven days**
 after replacing it. There is no upper limit: a computer that has been offline
 can still seal with the last key it noted. The minimum covers alerts still held
 by the delivery services. This is separate from the seven days for retired
-sender keys (§7.3).
+sender keys (§7.3). Both periods are at least as long as an alert's `ttl` (§4.3b),
+and must grow with it.
 
 For each phone, the sender chooses from the keys the vault currently serves,
 newest first:
