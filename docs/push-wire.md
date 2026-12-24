@@ -2316,16 +2316,15 @@ The nullable `identity_error` metric carries only two fixed safe strings:
   operations until its identity loads. Health is Degraded during this wait.
 - `vault_upgrade_required`: claustrum answered module-secret calls with
   `unknown_method`, meaning that vault version doesn't support module secrets.
-  Callosum leaves the legacy profile and secret files unchanged. Health is
-  Failing and no federation or management operations are available. Update
-  Credential Vault and restart Connected Devices.
+  Health is Failing and no federation or management operations are available.
+  Update Credential Vault and restart Connected Devices.
 
 The metric is `null` after vault-backed identity startup succeeds. It never
 contains a path, key, token, vault error text or version taken from a response.
 Consumers must not use it for authorization; older builds omit it. Missing items
 are not evidence that the vault is old: a successful module-secret list is
-required before any put, and a recorded public identity with neither a vault
-identity nor an import file refuses startup rather than silently replacing it.
+required before any put, and a recorded public identity with no vault identity
+refuses startup rather than silently replacing it.
 
 ## Local access change setting
 

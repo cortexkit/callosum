@@ -224,9 +224,8 @@
             // Pairing grants validate the live ceremony and consume it in the
             // same transaction as the roster change.
             "roster_cli_compare_and_grant_tx".to_string(),
-            // One-shot legacy migration. A durable marker row stops it running
-            // twice, and it mints only for peers the operator had already
-            // marked verified in their own profile.
+            // Seeds verified devices for test rigs. Its cfg gate keeps it out
+            // of every deployed build, so nothing can call it there.
             "migrate_profile_verified_conn".to_string(),
         ];
         expected.sort();
@@ -248,7 +247,6 @@
             "roster_cli_compare_and_grant",
             "roster_cli_compare_and_grant_tx",
             "migrate_profile_verified",
-            "commit_legacy_device_import",
             "roster_cli_set_class",
             "roster_set_attestation",
             "roster_set_attestation_conn",
@@ -1006,7 +1004,7 @@
     }
     #[cfg(test)]
     #[test]
-    fn profile_verified_migration_is_idempotent_and_only_mints_true_rows() {
+    fn profile_verified_seed_applies_once_and_only_mints_true_rows() {
         let dir = temp_dir("roster-profile-migration");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let verified = DeviceKeypair::generate().unwrap().public();

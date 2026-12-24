@@ -887,7 +887,6 @@ reasons, separated by `;`. The reasons are:
   served until it does. Check that Credential Vault is running.
 - **Update the Credential Vault: Connected Devices needs a newer version to
   start** (failing). Update Credential Vault and restart Connected Devices.
-  The upgrade has not changed the old configuration or identity files.
 - **No paired device can be reached** (failing). No device is connected, and at
   least one paired device is unavailable, which is explained below. A device
   that's only asleep, closed or switched off never causes this.
@@ -928,12 +927,10 @@ reasons, separated by `;`. The reasons are:
   address, then restart Connected Devices.
 - **Using default settings until your settings are approved.** Connected
   Devices is running with its built-in settings. Review and approve the
-  settings in desktop Settings. If the upgrade lists settings from the
-  previous configuration, enter those values there first.
+  settings in desktop Settings.
 - **Connected Devices settings were refused by the CortexKit service.** If the first
-  settings delivery was refused, Connected Devices serves only health and
-  doesn't import the old configuration or identity files. Check the reported
-  error, then restart Connected Devices.
+  settings delivery was refused, Connected Devices serves only health. Check
+  the reported error, then restart Connected Devices.
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Another device is connected, but these can't be used until something
   changes. A device is unavailable when its membership is suspended, or when it

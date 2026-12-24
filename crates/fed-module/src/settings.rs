@@ -340,7 +340,7 @@ impl Default for Settings {
     }
 }
 
-pub(crate) fn valid_listen_address(address: &str) -> bool {
+fn valid_listen_address(address: &str) -> bool {
     address.is_empty() || address.parse::<std::net::SocketAddr>().is_ok()
 }
 
@@ -977,6 +977,112 @@ mod tests {
         let refusal = serde_json::to_string(&reply.refusals[0]).unwrap();
         assert!(refusal.contains("value_invalid"), "{refusal}");
         assert!(refusal.contains("/devices/calls_at_once"), "{refusal}");
+    }
+
+    #[test]
+    fn settings_review_accepts_only_an_ip_address_with_a_port_to_listen_on() {
+        let review = |address: &str| {
+            let body = json!({"network":{"listen_address":address}}).to_string();
+            let request = ConfigReviewRequest::new(
+                1,
+                vec![ConfigLayerSnapshot::file(
+                    MODULE,
+                    ConfigLayer::User,
+                    "/settings/callosum.jsonc",
+                    Some(body.into_bytes()),
+                )],
+                None,
+            );
+            super::review(MODULE, &request, DeveloperFlags::default())
+        };
+        let refused = review("localhost:7841");
+        assert_eq!(refused.refusals.len(), 1);
+        let reply = serde_json::to_string(&refused.refusals[0]).unwrap();
+        assert!(reply.contains("IP address with a port"), "{reply}");
+        for address in ["", "127.0.0.1:7841", "[::1]:7841"] {
+            assert!(review(address).refusals.is_empty(), "{address}");
+        }
+    }
+
+    /// A change in the settings folder waits for the person's approval, so a
+    /// program that wrote there by itself would ask about something nobody
+    /// did. Only `user_file` may look the folder up, its path may only go to
+    /// the declaration and the read fallback, and this file writes nothing.
+    #[test]
+    fn production_code_never_writes_below_the_settings_folder() {
+        const WRITES: &[&str] = &[
+            "OpenOptions",
+            "AtomicFile",
+            "File::create",
+            "fs::write",
+            "write_all",
+            "hard_link",
+            "rename(",
+            "copy(",
+            "create_dir",
+            "symlink",
+        ];
+        fn scan(dir: &Path, found: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    scan(&path, found);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if !name.ends_with(".rs") || name.contains("test") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                let code =
+                    crate::source_scan::code(&crate::source_scan_context::production_text(&source));
+                let statements = code
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.contains("user_file") || line.contains("config_home"));
+                found.extend(statements.map(|line| (name.clone(), line.to_owned())));
+            }
+        }
+        let mut found = Vec::new();
+        scan(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        found.sort();
+        let uses = |file: &str| {
+            found
+                .iter()
+                .filter(|(name, _)| name == file)
+                .map(|(_, line)| line.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            uses("main.rs"),
+            [
+                ".fallback(&settings.module_id, &settings.user_file)",
+                "Some(fed_module::settings::declaration(&settings.user_file))",
+                "user_file: PathBuf,",
+                "user_file: fed_module::settings::user_file()?,",
+            ]
+        );
+        assert_eq!(
+            uses("settings.rs"),
+            [
+                "let home = PathBuf::from(cortexkit_store_types::resolve_config_home());",
+                "pub fn user_file() -> Result<PathBuf, String> {",
+            ]
+        );
+        assert_eq!(found.len(), 6, "no other file may use the path: {found:?}");
+
+        let settings = crate::source_scan::code(&crate::source_scan_context::production_text(
+            include_str!("settings.rs"),
+        ));
+        for write in WRITES {
+            assert!(
+                !settings.contains(write),
+                "settings.rs must not use {write}"
+            );
+        }
     }
 
     #[test]

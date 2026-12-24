@@ -1863,7 +1863,6 @@ fn export_trust_with_data_home(data_home: &Path, store_path: &Path, output_path:
     let output = cli_command()
         .env("XDG_DATA_HOME", data_home)
         .env("FED_STORE_PATH", store_path)
-        .env_remove("FED_PROFILE")
         .args(["trust", "export", output_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -3294,10 +3293,9 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     assert!(!after_stdout.contains(&retired_peer_hex));
     assert!(after_stdout.contains(&configured_peer_hex));
 
-    // A legacy profile location no longer influences the paired-device column.
+    // The paired-device column comes from the store alone, not from the home folder.
     let unavailable = cli_command()
         .env("FED_STORE_PATH", &store_path)
-        .env("FED_PROFILE", temp.path.join("not-used.json"))
         .env("HOME", temp.path.join("empty-home"))
         .args(["roster", "list"])
         .output()

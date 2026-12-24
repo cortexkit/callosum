@@ -120,7 +120,6 @@ pub mod pairing_qr;
 pub mod peer_keys;
 pub mod presence;
 mod presence_statement;
-pub mod profile_import;
 mod qr_pairing;
 pub mod rdv_control;
 pub mod rdv_relay;
@@ -248,8 +247,8 @@ mod logger_name_tests {
             "secret-source",
         ),
         (
-            "secret_source/import.rs",
-            include_str!("secret_source/import.rs"),
+            "secret_source/startup.rs",
+            include_str!("secret_source/startup.rs"),
             "secret-source",
         ),
         (

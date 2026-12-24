@@ -168,7 +168,7 @@ impl Store {
             json!({"name":name,"version":version,"created":created})
         };
         // Commit before replying: restarting the whole daemon must retain the
-        // imported identity even though its legacy import file has been deleted.
+        // identity, which exists nowhere else.
         if self.persist(&candidate).is_err() {
             return error("storage_unavailable", "transient");
         }
