@@ -119,9 +119,11 @@ jobs:
 
       # Pinned to a commit of the action's `stable` branch. A commit pin does
       # not name a toolchain the way the branch name did, so it is passed in.
+      # The version is fixed, here and in release.yml, so that a new Rust with
+      # stricter lints doesn't fail tests or a release on the day it comes out.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       - name: Record Rust compiler version
@@ -213,7 +215,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable-${{ matrix.rust_target }}
+          toolchain: 1.100.1-${{ matrix.rust_target }}
 
       - name: Require a native runner and toolchain
         shell: bash
@@ -274,7 +276,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable-${{ matrix.rust_target }}
+          toolchain: 1.100.1-${{ matrix.rust_target }}
           components: clippy
 
       - name: Require a native runner and toolchain
