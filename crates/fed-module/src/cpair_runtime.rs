@@ -8,7 +8,7 @@
 //!
 //! Both roles run [`run_session`] once their handshake is done. The acceptor
 //! gets there from the ordinary listener (or a relay grant) through
-//! [`try_accept`], which follows the §3.8 responder order; the dialer gets
+//! [`try_accept_trial`], which follows the §3.8 responder order; the dialer gets
 //! there from [`dial_loop`], which tries the target's direct addresses and the
 //! relay beside each other until one attempt owns the window.
 
@@ -1181,38 +1181,6 @@ pub(crate) struct CpairAccepted {
     via: Via,
 }
 
-/// The §3.8 responder order for a message 1 that both §3.6 trials refused.
-/// `None` means zero bytes: nothing was written to `stream`.
-///
-/// 1. The whole of message 1 is processed under the computer pairing
-///    prologue, from a fresh Noise state.
-/// 2. and 3. In one store transaction: the open window, in the acceptor
-///    role, must name exactly that initiator key, which must not be this
-///    computer's own and must still be a live device of the signed account
-///    list; then a provisional hold is taken, at most one per window.
-/// 4. Only then is message 2 sent.
-///
-/// `admitted` is the listener's failed-trial limiter verdict for this
-/// source: the trial runs either way, so a refusal costs the same work, but
-/// a limited source never gets a hold or message 2.
-///
-/// A hold that is taken but not handed back to the caller (a failure, or
-/// this future being dropped mid-way) is released at once on a best-effort
-/// basis, and in any case lapses in the store at its own deadline.
-pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    message1: &[u8; MESSAGE_1_LEN],
-    local: &Arc<DeviceKeypair>,
-    hub: &CpairHub,
-    accepted_at: Instant,
-    admitted: bool,
-) -> Option<(NoiseSession, CpairAccepted)> {
-    match try_accept_trial(stream, message1, local, hub, accepted_at, admitted).await {
-        CpairTrial::Accepted(accepted) => Some(*accepted),
-        CpairTrial::RefusedAccountDevice | CpairTrial::Refused => None,
-    }
-}
-
 /// How [`try_accept_trial`] ended.
 pub(crate) enum CpairTrial {
     /// Message 2 was sent and the window is held for this session.
@@ -1229,7 +1197,23 @@ pub(crate) enum CpairTrial {
     Refused,
 }
 
-/// [`try_accept`], saying why a message 1 was refused.
+/// The §3.8 responder order for a message 1 that both §3.6 trials refused.
+///
+/// 1. The whole of message 1 is processed under the computer pairing
+///    prologue, from a fresh Noise state.
+/// 2. and 3. In one store transaction: the open window, in the acceptor
+///    role, must name exactly that initiator key, which must not be this
+///    computer's own and must still be a live device of the signed account
+///    list; then a provisional hold is taken, at most one per window.
+/// 4. Only then is message 2 sent.
+///
+/// `admitted` is the listener's failed-trial limiter verdict for this
+/// source: the trial runs either way, so a refusal costs the same work, but
+/// a limited source never gets a hold or message 2.
+///
+/// A hold that is taken but not handed back to the caller (a failure, or
+/// this future being dropped mid-way) is released at once on a best-effort
+/// basis, and in any case lapses in the store at its own deadline.
 pub(crate) async fn try_accept_trial<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     message1: &[u8; MESSAGE_1_LEN],

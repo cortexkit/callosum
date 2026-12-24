@@ -295,6 +295,21 @@ async fn pair() -> (Computer, Computer) {
     (a, b)
 }
 
+/// [`try_accept_trial`] for a test that only asks whether the window was held.
+async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    message1: &[u8; MESSAGE_1_LEN],
+    local: &Arc<DeviceKeypair>,
+    hub: &CpairHub,
+    accepted_at: Instant,
+    admitted: bool,
+) -> Option<(NoiseSession, CpairAccepted)> {
+    match try_accept_trial(stream, message1, local, hub, accepted_at, admitted).await {
+        CpairTrial::Accepted(accepted) => Some(*accepted),
+        CpairTrial::RefusedAccountDevice | CpairTrial::Refused => None,
+    }
+}
+
 async fn send_record(stream: &mut TcpStream, bytes: &[u8]) {
     let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
     framed.extend_from_slice(bytes);
