@@ -1436,6 +1436,48 @@ fn members_added_by_a_newer_version_are_ignored_in_a_saved_request() {
     assert_eq!(result.state, PairJoinState::Active);
 }
 
+/// Audit finding, fails today: a computer joins with two halves, and the vault's half can be in
+/// already. The service then refuses every withdrawal of the other half, so the same answer comes
+/// at every try. The request must not stay in the way, or the person must hear what helps.
+#[tokio::test]
+async fn audit2_withdraw_ends_or_explains_a_join_whose_other_half_is_in() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, store, mut approved) = pending_poll_fixture(&listener);
+        approved.state = "active".into();
+        approved.state_version = "2".into();
+        let peer = tokio::spawn(async move {
+            let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+            let challenge = possession_challenge(&approved, "withdraw");
+            reply_enrollment_status(&listener, approved).await;
+            exchange(
+                &listener,
+                &format!("POST {path}/proof/challenge HTTP/1.1"),
+                "staged",
+                challenge,
+            )
+            .await;
+            exchange_status(
+                &listener,
+                &format!("POST {path}/cancel HTTP/1.1"),
+                "staged",
+                "409 Conflict",
+                json!({"error":"enrollment_already_active"}),
+            )
+            .await;
+        });
+        let result = client.withdraw_pair().await;
+        peer.await.unwrap();
+        let blocks = store.read_pending().unwrap().is_some();
+        assert!(
+            !blocks || !format!("{result:?}").contains("Refusal"),
+            "the request still blocks every other one, and the person hears only {result:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 /// What only this answer had is no reason to give a request up without the service.
 #[tokio::test]
 async fn withdraw_keeps_a_request_that_the_service_cannot_answer_now() {

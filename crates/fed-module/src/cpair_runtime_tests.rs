@@ -2792,3 +2792,89 @@ async fn an_unpaired_phone_can_be_added_again_through_another_computer() {
     crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
     assert!(known(&computer), "the account still lists the phone");
 }
+
+impl Computer {
+    /// A signed device list whose row of `peer` has the mark of a device that was removed and
+    /// joined again. The account keeps that mark for good. A computer that joined later sees only
+    /// the mark: the removal was sent to the computers that were in the account at that time.
+    async fn observe_a_mark_of_an_old_rejoin(&self, peer: PublicKey, platform: &str) {
+        use fed_core::rdv::{DecimalString, RegistryRow};
+        let row = |key: PublicKey, name: &str, platform: &str, rejoined: bool| RegistryRow {
+            x25519_pubkey_hex: key.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: name.into(),
+            platform: platform.into(),
+            capabilities: if platform == "linux" {
+                vec![fed_core::rdv::FED_SERVE_CAPABILITY.into()]
+            } else {
+                Vec::new()
+            },
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(4_102_444_700_000),
+            online: true,
+            reenrolled_after_tombstone: rejoined,
+            enrollment_id: format!("enrollment-{name}"),
+            supersession_generation: Some(DecimalString::from(5)),
+        };
+        let binding = self.store.qr_account_binding().unwrap();
+        assert!(
+            self.runtime
+                .apply_registry_snapshot_retaining(
+                    &[
+                        row(self.key(), "own", "linux", false),
+                        row(peer, "peer", platform, true)
+                    ],
+                    2,
+                    binding,
+                    &Default::default(),
+                )
+                .await
+        );
+    }
+}
+
+/// Audit finding, fails today: a computer is unpaired and paired again at once, as the texts tell
+/// a person to do. It once was removed from the account and joined again, before this computer
+/// was there. The new pairing must outlive the next message about it from the account.
+#[tokio::test]
+async fn audit2_a_computer_paired_right_after_an_unpair_stays_paired() {
+    let (a, b) = pair().await;
+    a.observe_a_mark_of_an_old_rejoin(b.key(), "linux").await;
+    pair_computers(&a, &b).await;
+    a.observe_a_mark_of_an_old_rejoin(b.key(), "linux").await;
+    assert_eq!(
+        a.roster(b.key()).unwrap().0,
+        "local_verified",
+        "the first pairing stays, so the list by itself is no reason to end one"
+    );
+    for (computer, peer) in [(&a, &b), (&b, &a)] {
+        crate::cli::unpair::unpair(&computer.store_path, &peer.key().fingerprint()).unwrap();
+        assert_eq!(computer.offered(peer.key()), "available");
+    }
+    pair_computers(&a, &b).await;
+    assert_eq!(a.roster(b.key()).unwrap().0, "local_verified");
+    a.observe_a_mark_of_an_old_rejoin(b.key(), "linux").await;
+    assert_eq!(
+        a.roster(b.key()).unwrap().0,
+        "local_verified",
+        "the pairing that the person just confirmed is gone"
+    );
+}
+
+/// Audit finding, fails today: the same for a phone and its QR code.
+#[tokio::test]
+async fn audit2_a_phone_paired_right_after_an_unpair_stays_paired() {
+    let (computer, phone) = computer_with_phone().await;
+    computer.observe_a_mark_of_an_old_rejoin(phone, "ios").await;
+    assert!(pair_by_qr(&computer, "phone").await);
+    computer.observe_a_mark_of_an_old_rejoin(phone, "ios").await;
+    assert_eq!(computer.roster(phone).unwrap().0, "local_verified");
+    crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
+    assert!(pair_by_qr(&computer, "phone").await);
+    computer.observe_a_mark_of_an_old_rejoin(phone, "ios").await;
+    assert_eq!(
+        computer.roster(phone).unwrap().0,
+        "local_verified",
+        "the pairing that the person just confirmed is gone"
+    );
+}
