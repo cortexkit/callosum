@@ -902,7 +902,7 @@ async fn confirm_refusal_exchanges() -> serde_json::Map<String, Value> {
 #[tokio::test]
 async fn desktop_approver_exchange_vectors_match_production() {
     let mut samples = crate::runtime::desktop_peer_exchanges().await;
-    samples["tag"] = json!("desktop-approver-v2.1");
+    samples["tag"] = json!("desktop-approver-v2.6");
     samples["approval_key_confirm"] = confirm_exchanges().await;
     samples["vault_hold"] = crate::runtime::desktop_held_vault_exchanges().await;
     let mut generated = serde_json::to_string_pretty(&samples).unwrap();
@@ -910,12 +910,9 @@ async fn desktop_approver_exchange_vectors_match_production() {
     if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_EXCHANGE_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
-        assert_eq!(
-            crate::local_approval_key::tests::published_with_current_app_name(
-                "desktop-approver-v2.1"
-            ),
-            generated
-        );
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/desktop-approver-v2.6/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
     }
 }
 

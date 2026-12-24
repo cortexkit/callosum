@@ -3127,7 +3127,9 @@ new device's side of the ceremony.
   support the prompt, `clear: true` is the typed confirmation. A remotely
   paired phone or app starts held, except for the first app after a pairing that
   [allowed it](#what-allow_remote_pairing-allows); a QR-paired device does not. While held, the vault
-  actions are omitted from its catalog and refuse with `fed_not_exposed`.
+  actions are omitted from its catalog and refuse with `fed_not_exposed`, carrying
+  `detail: {"reason": "vault_hold"}` when this computer read the hold as set (older
+  computers send no `detail`, so callers must not require it).
 
 T chooses the initial permission group from its stored `phone` or `app`
 assignment, if any, set with `ck callosum remote-pair set-profile`. With no
