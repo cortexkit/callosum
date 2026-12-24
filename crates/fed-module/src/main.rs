@@ -377,6 +377,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // Alerts sealed as version 3 are accepted. The sender uses version 3
         // only if this is announced.
         "push-seal/v3".into(),
+        // Fleet denies and their lifts are signed, delivered and published.
+        "fleet-deny/v1".into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
     ];
@@ -475,6 +477,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 fleet_operation(fleet_carrier::KEYBOOK_WATCH, "Watch the local fleet record key book.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::REPORT, "Queue the issuing guard's answer for a fleet record.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::REVOKE_SIGN, "Queue the issuing guard's local fleet revoke.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::DENY_SIGN, "Queue the issuing guard's local fleet deny.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::RESYNC, "Request full fleet record redelivery to the caller.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::STATUS, "Read fleet record status.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::STATUS_WATCH, "Watch fleet record status.", ManagementOperationKind::Query),
@@ -2210,6 +2213,7 @@ impl ModuleHandler for FedModuleHandler {
             | fleet_carrier::KEYBOOK_WATCH
             | fleet_carrier::REPORT
             | fleet_carrier::REVOKE_SIGN
+            | fleet_carrier::DENY_SIGN
             | fleet_carrier::RESYNC
             | fleet_carrier::STATUS
             | fleet_carrier::STATUS_WATCH => {
@@ -4011,6 +4015,7 @@ mod tests {
             "doctor/v1",
             "signature-list/v1",
             "push-seal/v3",
+            "fleet-deny/v1",
             "presence-request/v1",
             "presence-request-any/v1",
             "presence-request-review/v1",

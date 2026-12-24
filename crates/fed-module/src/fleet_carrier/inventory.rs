@@ -17,7 +17,7 @@ use subc_protocol::fleet_settings::FleetDeliverRecord;
 
 use super::{
     keybook::FleetKeyBook,
-    protocol::{decode_record, prefilter, Decision, Meta, CLOCK_SKEW_MS, PERMISSIONS},
+    protocol::{decode_record, lacks_deny, prefilter, Decision, Meta, CLOCK_SKEW_MS, PERMISSIONS},
     settings::{self, SettingDelivery, SettingsSweep},
     BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
 };
@@ -68,9 +68,9 @@ impl Slot {
     }
 }
 
-/// Every container of one fleet's record bucket, by key. A grant or revoke key
-/// can hold several, because a broken copy written over a genuine record must
-/// not hide it. A setting key holds only its latest value.
+/// Every container of one fleet's record bucket, by key. A setting key holds
+/// only its latest value. Every other key can hold several, because a broken
+/// copy written over a genuine record must not hide it.
 #[derive(Default)]
 pub(super) struct Inventory {
     /// The latest cut to use this inventory.
@@ -139,9 +139,9 @@ impl Inventory {
     pub(super) fn apply(&mut self, entry: BucketEntry) {
         let setting = entry.key.starts_with("setting.");
         let Some(bytes) = entry.bytes else {
-            // A grant or revoke stays valid when its key is deleted, but a
-            // refused container is of no more use. Keeping those would let
-            // anyone who can write the hub grow this map.
+            // Only a setting ends when its key is deleted. Other records stay
+            // valid, but a refused container is of no more use. Keeping those
+            // would let anyone who can write the hub grow this map.
             if let Some(slots) = self.slots.get_mut(&entry.key) {
                 slots.retain(|slot| !setting && !slot.rejected());
                 if slots.is_empty() {
@@ -198,7 +198,8 @@ impl Inventory {
 pub(super) struct Sweep {
     /// Guards that must not be told they are caught up yet.
     pub blocked: BTreeSet<String>,
-    /// Revokes first, so a removed permission never waits behind grants.
+    /// Revokes, denies and lifts first, so that nothing that ends or forbids a
+    /// permission waits behind grants.
     pub deliveries: Vec<Delivery>,
     pub settings: SettingsSweep,
     pub next_check: Duration,
@@ -211,7 +212,22 @@ pub(super) struct Delivery {
     pub guard: Guard,
     pub bytes: Vec<u8>,
     pub record: Vec<u8>,
-    revoke: bool,
+    kind: Kind,
+    /// For a lift, the containers of the denies it names, as far as they are
+    /// here. The lift is due again once one of them is handed over.
+    pub lifted: Vec<String>,
+}
+
+impl Delivery {
+    /// A deny goes before the lifts, so that they find it.
+    fn order(&self) -> u8 {
+        match self.kind {
+            Kind::Revoke => 0,
+            Kind::Deny => 1,
+            Kind::DenyLift => 2,
+            _ => 3,
+        }
+    }
 }
 
 impl FleetCarrier {
@@ -253,6 +269,7 @@ impl FleetCarrier {
             .store
             .fleet_marks(&lease.id)
             .map_err(|error| error.to_string())?;
+        let mut denies = BTreeMap::new();
         for (key, slots) in &inventory.slots {
             for slot in slots {
                 let checked = slot.checked.as_ref().expect("every slot was checked");
@@ -279,21 +296,34 @@ impl FleetCarrier {
                     continue;
                 }
                 let guard = guards.get(&record.issuer);
-                let revoke = record.kind == Kind::Revoke;
                 if checked.outcome != "deliver" {
+                    // A held lift holds up nobody. Without it a deny stays in
+                    // force, which is safe, and a lift signed after its phone
+                    // was removed is held for good.
                     let held = matches!(checked.outcome, "signer_unknown" | "issued_in_future");
-                    if held && (revoke || (slot.in_cut && record.kind == Kind::Setting)) {
+                    let blocks = match record.kind {
+                        Kind::Revoke | Kind::Deny => true,
+                        Kind::Setting => slot.in_cut,
+                        _ => false,
+                    };
+                    if held && blocks {
                         sweep.blocked.insert(record.issuer.clone());
                     }
                     continue;
                 }
-                let answered = guard.is_some_and(|guard| {
-                    marks
-                        .answered_by(&record.id, &record.digest)
-                        .is_some_and(|spawn| spawn == guard.token())
-                });
-                if !answered && slot.in_cut && matches!(record.kind, Kind::Revoke | Kind::Setting) {
+                let (id, digest) = (&record.id, &record.digest);
+                let token = guard.map(Guard::token);
+                let by_guard = |spawn: Option<&str>| spawn.is_some() && spawn == token.as_deref();
+                let answered = by_guard(marks.answered_by(id, digest));
+                // A deny for other computers never comes here, though its lift
+                // can. Waiting for it would hold up the guard for good.
+                let looked_for_deny =
+                    record.kind == Kind::DenyLift && by_guard(marks.lacking_deny(id, digest));
+                if slot.in_cut && record.kind != Kind::Grant && !answered && !looked_for_deny {
                     sweep.blocked.insert(record.issuer.clone());
+                }
+                if record.kind == Kind::Deny {
+                    denies.insert((id.clone(), digest.clone()), slot.hash.clone());
                 }
                 let Some(guard) =
                     guard.filter(|guard| guard.ready && guard.kinds.contains(&record.kind))
@@ -306,12 +336,22 @@ impl FleetCarrier {
                         guard: guard.clone(),
                         bytes: slot.bytes.clone(),
                         record: record.canonical.clone(),
-                        revoke,
+                        kind: record.kind,
+                        lifted: Vec::new(),
                     });
                 }
             }
         }
-        sweep.deliveries.sort_by_key(|delivery| !delivery.revoke);
+        for delivery in &mut sweep.deliveries {
+            if let Ok(Record::DenyLift(lift)) = Record::decode(&delivery.record) {
+                delivery.lifted = lift
+                    .lifts
+                    .into_iter()
+                    .filter_map(|deny| denies.get(&(deny.deny_id, deny.deny_digest)).cloned())
+                    .collect();
+            }
+        }
+        sweep.deliveries.sort_by_key(Delivery::order);
         Ok(sweep)
     }
 
@@ -492,8 +532,20 @@ impl FleetCarrier {
     }
 }
 
-/// Whether a stored answer settles its record. A guard that is still waiting
-/// has not decided anything yet.
-pub(crate) fn settles(answer: &[u8]) -> bool {
-    matches!(Record::decode(answer), Ok(Record::Result(result)) if result.state != State::Waiting)
+/// What a stored answer says about its record.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Settled,
+    /// The guard looked at a lift and doesn't have its deny.
+    LacksDeny,
+    /// The guard is still waiting and has not decided anything yet.
+    Open,
+}
+
+pub(crate) fn read_answer(answer: &[u8]) -> Answer {
+    match Record::decode(answer) {
+        Ok(Record::Result(result)) if result.state != State::Waiting => Answer::Settled,
+        Ok(Record::Result(result)) if lacks_deny(&result) => Answer::LacksDeny,
+        _ => Answer::Open,
+    }
 }

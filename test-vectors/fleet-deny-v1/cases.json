@@ -1,0 +1,647 @@
+{
+  "catch_up": [
+    {
+      "caller": "reserved:callosum",
+      "name": "deliver_deny",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE1IiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS92MSIsInBheWxvYWRfZGlnZXN0IjoiZmZiYzJkZmM0MDI3ODIzMjVkYTcxMTMyMTAwZTc0ZmY1MTFkMTU4NWRkODBlNGVhMTk2ZWQ0YmNhY2UzZmVmMiJ9LCJzaWduZXIiOnsia2V5IjoiZGV2aWNlIiwiZmluZ2VycHJpbnQiOiI1NTBiYWVjMmUwMDlkOGM0YmE5MzgzMDY2MDVlOWM1NTY1N2Q2MTNlMTNlZTI1ZTIwODczNmM5MDU2N2I2ZDg4In0sInNpZ25hdHVyZSI6Ik1FWUNJUUR5UDhhSk5jNU5fenlhX0ttZERsRmFOZjBrS2ZYVDAtel9DYmhNX1l1cXhRSWhBSkZuQ1NYYW8xM3ludDM3TmVXYzBVY1h0Yk1MY01RMVl1VG1CaEo2SkN2ayIsInBheWxvYWQiOiJleUptYVhoMGRYSmxJanAwY25WbGZRIn0"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "deliver_lift",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDE2IiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAxLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS1saWZ0L3YxIiwibGlmdHMiOlt7ImRlbnlfZGlnZXN0IjoiODc1YTg0MTdjYmJhMjZiMjAyYzQzOWNlZGM3NWYwNTgwYTcyYmQ0MzFiYTdlZDNkMDcxNzkxN2M4MDI0NTllNyIsImRlbnlfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxNSJ9XX0sInNpZ25lciI6eyJrZXkiOiJkZXZpY2UiLCJmaW5nZXJwcmludCI6IjU1MGJhZWMyZTAwOWQ4YzRiYTkzODMwNjYwNWU5YzU1NjU3ZDYxM2UxM2VlMjVlMjA4NzM2YzkwNTY3YjZkODgifSwic2lnbmF0dXJlIjoiTUVVQ0lRRG1ZS0Y3ZkxQbGxJNnNjNjRzMnRCNGFHRjVjUHg2dmNxeW10QTIyQmJIUFFJZ0M3c0poZVVJZjNKSTJwMG5wOThNajhaMzRBeXl4bU1rMkI0c2I4LThLTE0ifQ"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "deliver_grant",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjpbIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhIl0sImRlbGl2ZXJfdW50aWxfbXMiOjE3MDAwMDAwNjAwMDAsImZsZWV0X2lkIjoiZml4dHVyZS1mbGVldCIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMTQiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsImlzc3VlciI6InBsZXh1cyIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiZmZiYzJkZmM0MDI3ODIzMjVkYTcxMTMyMTAwZTc0ZmY1MTFkMTU4NWRkODBlNGVhMTk2ZWQ0YmNhY2UzZmVmMiJ9LCJzaWduZXIiOnsia2V5IjoiZGV2aWNlIiwiZmluZ2VycHJpbnQiOiI1NTBiYWVjMmUwMDlkOGM0YmE5MzgzMDY2MDVlOWM1NTY1N2Q2MTNlMTNlZTI1ZTIwODczNmM5MDU2N2I2ZDg4In0sInNpZ25hdHVyZSI6Ik1FUUNJQktmU0NFN3ZuaDYwdkxLREtkbm9Kd012SDlvVkVPWTBhX1BzdjZla0VWS0FpQnlLUEtyMnBoVE9xckpubHRjaVVFaWV4bmVISDRWMUQ4Ry1nSFRlNmxpc2ciLCJwYXlsb2FkIjoiZXlKbWFYaDBkWEpsSWpwMGNuVmxmUSJ9"
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "report_deny_removed",
+      "reply": {
+        "queued": true
+      },
+      "request": {
+        "method": "callosum.fleet_result_report",
+        "params": {
+          "record_digest": "875a8417cbba26b202c439cedc75f0580a72bd431ba7ed3d0717917c802459e7",
+          "record_id": "00000000000000000000000000000015",
+          "seq": 1,
+          "state": "removed"
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "report_lift_applied",
+      "reply": {
+        "queued": true
+      },
+      "request": {
+        "method": "callosum.fleet_result_report",
+        "params": {
+          "record_digest": "77ebfe7e0b8269019772a74302b690b7d326b4e0c7fe4163138e55164696f55a",
+          "record_id": "00000000000000000000000000000016",
+          "seq": 1,
+          "state": "applied"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "caught_up",
+      "reply": {},
+      "request": {
+        "method": "fleet.records_caught_up",
+        "params": {
+          "fleet_id": "fixture-fleet",
+          "through": 3
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "status_deny_removed",
+      "reply": {
+        "records": [
+          {
+            "digest": "875a8417cbba26b202c439cedc75f0580a72bd431ba7ed3d0717917c802459e7",
+            "id": "00000000000000000000000000000015",
+            "kind": "fleet-deny/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "result_at_ms": 1700000000012,
+                "revision": 1,
+                "state": "removed"
+              }
+            ],
+            "targets_complete": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "875a8417cbba26b202c439cedc75f0580a72bd431ba7ed3d0717917c802459e7",
+              "id": "00000000000000000000000000000015"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "status_lift_applied",
+      "reply": {
+        "records": [
+          {
+            "digest": "77ebfe7e0b8269019772a74302b690b7d326b4e0c7fe4163138e55164696f55a",
+            "id": "00000000000000000000000000000016",
+            "kind": "fleet-deny-lift/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "result_at_ms": 1700000000012,
+                "revision": 1,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "77ebfe7e0b8269019772a74302b690b7d326b4e0c7fe4163138e55164696f55a",
+              "id": "00000000000000000000000000000016"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "hub_without_data": [
+    {
+      "bucket_keys": [
+        "deny.00000000000000000000000000000029",
+        "lift.0000000000000000000000000000002a"
+      ],
+      "caller": "reserved:callosum",
+      "name": "records_held",
+      "reply": {
+        "containers_b64url": [
+          "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDI5IiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS92MSIsInBheWxvYWRfZGlnZXN0IjoiZmZiYzJkZmM0MDI3ODIzMjVkYTcxMTMyMTAwZTc0ZmY1MTFkMTU4NWRkODBlNGVhMTk2ZWQ0YmNhY2UzZmVmMiJ9LCJzaWduZXIiOnsia2V5IjoiZGV2aWNlIiwiZmluZ2VycHJpbnQiOiI1NTBiYWVjMmUwMDlkOGM0YmE5MzgzMDY2MDVlOWM1NTY1N2Q2MTNlMTNlZTI1ZTIwODczNmM5MDU2N2I2ZDg4In0sInNpZ25hdHVyZSI6Ik1FWUNJUUNjM29VOWZtRWtqUlBBbl8wc0RwUjJ4TmV3TkFmS19YdUVfaWtGTWpkUC1nSWhBSzY1NjA3ek5iOVYzSUNsX0k1YmtndFByUm1lRk1OenhDT2lLUWJ6clBnUiIsInBheWxvYWQiOiJleUptYVhoMGRYSmxJanAwY25WbGZRIn0",
+          "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDJhIiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAxLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS1saWZ0L3YxIiwibGlmdHMiOlt7ImRlbnlfZGlnZXN0IjoiNWQ0ZmY0NDYzYTQyY2JmNGQ5MzRkZWI5Yzg1ZjU0N2MwOTY2YWU5NWI4YThiY2E2NTFhOWE1NWI0ZGFiNDY5NiIsImRlbnlfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyOSJ9XX0sInNpZ25lciI6eyJrZXkiOiJkZXZpY2UiLCJmaW5nZXJwcmludCI6IjU1MGJhZWMyZTAwOWQ4YzRiYTkzODMwNjYwNWU5YzU1NjU3ZDYxM2UxM2VlMjVlMjA4NzM2YzkwNTY3YjZkODgifSwic2lnbmF0dXJlIjoiTUVZQ0lRRDR0RF9SY3RBdmw1N2RUcHh2UXFweVZZb1lkN1JHd3V3UXo5YkRSaTJmOXdJaEFLYlRXTnVzekota1BaOERwSkFPWVVCVWtWaTBpMHEtZkc3NVdOZ011R0l0In0"
+        ]
+      },
+      "request": {
+        "method": "fleet.records_held",
+        "params": {}
+      }
+    }
+  ],
+  "lift_first": [
+    {
+      "caller": "reserved:callosum",
+      "name": "deliver_lift_without_deny",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAxLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS1saWZ0L3YxIiwibGlmdHMiOlt7ImRlbnlfZGlnZXN0IjoiMjE0MzdlZjI4YjJiM2JlNDdmN2EwNmZjMDViMzMyNmRmODdmZTdlYzE5OWMyZmJiMGJhZmQ0MTYzMjJkZGNlZSIsImRlbnlfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxZiJ9XX0sInNpZ25lciI6eyJrZXkiOiJkZXZpY2UiLCJmaW5nZXJwcmludCI6IjU1MGJhZWMyZTAwOWQ4YzRiYTkzODMwNjYwNWU5YzU1NjU3ZDYxM2UxM2VlMjVlMjA4NzM2YzkwNTY3YjZkODgifSwic2lnbmF0dXJlIjoiTUVZQ0lRREszcThzcWZkQ0JnTHVITy1vT21OMUZKMTJqN2FHM3JOaUlKTkVpYlhqNGdJaEFMR2xQODVEd1ppdTZnV1NWSC12OWVqOHhMeXY4MktySWhsWktsbVlOdHJpIn0"
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "report_lift_waiting",
+      "reply": {
+        "queued": true
+      },
+      "request": {
+        "method": "callosum.fleet_result_report",
+        "params": {
+          "reason": "deny_unknown",
+          "record_digest": "e5e86d8c6040b511d92bd84fd57ec4647fc075d60eb4fcde7e73c304d47296d4",
+          "record_id": "00000000000000000000000000000020",
+          "seq": 1,
+          "state": "waiting"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "caught_up_without_deny",
+      "reply": {},
+      "request": {
+        "method": "fleet.records_caught_up",
+        "params": {
+          "fleet_id": "fixture-fleet",
+          "through": 1
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "status_lift_waiting",
+      "reply": {
+        "records": [
+          {
+            "digest": "e5e86d8c6040b511d92bd84fd57ec4647fc075d60eb4fcde7e73c304d47296d4",
+            "id": "00000000000000000000000000000020",
+            "kind": "fleet-deny-lift/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "reason": "deny_unknown",
+                "result_at_ms": 1700000000012,
+                "revision": 1,
+                "state": "waiting"
+              }
+            ],
+            "targets_complete": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "e5e86d8c6040b511d92bd84fd57ec4647fc075d60eb4fcde7e73c304d47296d4",
+              "id": "00000000000000000000000000000020"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "sign_deny",
+      "reply": {
+        "queued": true,
+        "record_id": "0000000000000000000000000000001f"
+      },
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "0000000000000000000000000000001f",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "deliver_own_deny",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDFmIiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS92MSIsInBheWxvYWRfZGlnZXN0IjoiZmZiYzJkZmM0MDI3ODIzMjVkYTcxMTMyMTAwZTc0ZmY1MTFkMTU4NWRkODBlNGVhMTk2ZWQ0YmNhY2UzZmVmMiJ9LCJzaWduZXIiOnsia2V5IjoiY29tcHV0ZXIiLCJib3hfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSJ9LCJzaWduYXR1cmUiOiJnTEhvMDNWdkRCV1cyOUZrLXN0Z3VRV2Q0RmxLWUtfajJEcF9Wbjg1MXlwUHhMQjJxZ0M2MG81cXRpZDg1Wl9ITVBOaDdSX041dG5sTDU1dzRpT01EZyIsInBheWxvYWQiOiJleUptYVhoMGRYSmxJanAwY25WbGZRIn0"
+        }
+      }
+    },
+    {
+      "caller": "reserved:callosum",
+      "name": "deliver_lift_after_deny",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIwIiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAxLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtZGVueS1saWZ0L3YxIiwibGlmdHMiOlt7ImRlbnlfZGlnZXN0IjoiMjE0MzdlZjI4YjJiM2JlNDdmN2EwNmZjMDViMzMyNmRmODdmZTdlYzE5OWMyZmJiMGJhZmQ0MTYzMjJkZGNlZSIsImRlbnlfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxZiJ9XX0sInNpZ25lciI6eyJrZXkiOiJkZXZpY2UiLCJmaW5nZXJwcmludCI6IjU1MGJhZWMyZTAwOWQ4YzRiYTkzODMwNjYwNWU5YzU1NjU3ZDYxM2UxM2VlMjVlMjA4NzM2YzkwNTY3YjZkODgifSwic2lnbmF0dXJlIjoiTUVZQ0lRREszcThzcWZkQ0JnTHVITy1vT21OMUZKMTJqN2FHM3JOaUlKTkVpYlhqNGdJaEFMR2xQODVEd1ppdTZnV1NWSC12OWVqOHhMeXY4MktySWhsWktsbVlOdHJpIn0"
+        }
+      }
+    }
+  ],
+  "sign": [
+    {
+      "caller": "reserved:plexus",
+      "name": "fleet_accepted",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000001"
+      },
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000001",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "self_accepted",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000002"
+      },
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": [
+              "0000000000000000000000000000000a"
+            ],
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000002",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "replay_same",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000001"
+      },
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000001",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "record_id_in_use"
+      },
+      "name": "other_record_same_id",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000001",
+            "issued_at_ms": 1700000000001,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "issuer_mismatch"
+      },
+      "name": "wrong_issuer",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000003",
+            "issued_at_ms": 1700000000000,
+            "issuer": "other-guard",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "not_addressed"
+      },
+      "name": "wrong_scope",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": [
+              "0000000000000000000000000000000b"
+            ],
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000004",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "issued_in_future"
+      },
+      "name": "future_time",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000005",
+            "issued_at_ms": 4000000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "kind_unexpected"
+      },
+      "name": "lift_refused",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000006",
+            "issued_at_ms": 1700000000001,
+            "issuer": "plexus",
+            "kind": "fleet-deny-lift/v1",
+            "lifts": [
+              {
+                "deny_digest": "d542011441226bc3f070f60952d665552e5e58250e14c8e03c0cdd72ebd8af23",
+                "deny_id": "00000000000000000000000000000001"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "payload_digest_mismatch"
+      },
+      "name": "payload_other_digest",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjpmYWxzZX0",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000007",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "payload_not_canonical"
+      },
+      "name": "payload_not_canonical",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyAiZml4dHVyZSI6IHRydWUgfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000007",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:unknown-module",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "unknown_caller",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000008",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "status_queued",
+      "reply": {
+        "records": [
+          {
+            "digest": "d542011441226bc3f070f60952d665552e5e58250e14c8e03c0cdd72ebd8af23",
+            "id": "00000000000000000000000000000001",
+            "kind": "fleet-deny/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "queued"
+              }
+            ],
+            "targets_complete": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "d542011441226bc3f070f60952d665552e5e58250e14c8e03c0cdd72ebd8af23",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "status_never_signed",
+      "reply": {
+        "records": [
+          {
+            "digest": "d542011441226bc3f070f60952d665552e5e58250e14c8e03c0cdd72ebd8af23",
+            "id": "00000000000000000000000000000001",
+            "kind": "fleet-deny/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "reason": "deny_not_requested",
+                "state": "refused"
+              }
+            ],
+            "targets_complete": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "d542011441226bc3f070f60952d665552e5e58250e14c8e03c0cdd72ebd8af23",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "detail": {
+          "reason": "deny_not_requested"
+        },
+        "message": "the vault doesn't sign this record"
+      },
+      "name": "replay_never_signed",
+      "request": {
+        "method": "callosum.fleet_deny_sign",
+        "params": {
+          "payload_b64url": "eyJmaXh0dXJlIjp0cnVlfQ",
+          "record": {
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000001",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-deny/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    }
+  ],
+  "version": "fleet-deny-v1"
+}

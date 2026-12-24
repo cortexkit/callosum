@@ -1,7 +1,8 @@
 use std::{collections::BTreeSet, sync::Arc};
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fleet_records::{
-    fingerprint,
+    bucket_key, fingerprint,
     result::{ResultRecord, State},
     Record,
 };
@@ -11,46 +12,71 @@ use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 
 use super::{
-    protocol::{check_revoke, decode_held, id_hex, Meta},
+    protocol::{check_deny, check_revoke, decode_held, fits_kind, id_hex, Meta},
     status::StatusRequest,
     FleetCarrier, FleetLease, Guard, APPROVALS_MODULE, CALL_TIMEOUT,
 };
-use crate::{blocking::run_blocking, store::FleetReportWrite};
+use crate::{
+    blocking::run_blocking,
+    store::{FleetDenyWrite, FleetReportWrite, QueuedDeny},
+};
 
 pub const KEYBOOK_READ: &str = "callosum.fleet_keybook_read";
 pub const KEYBOOK_WATCH: &str = "callosum.fleet_keybook_watch";
 pub const REPORT: &str = "callosum.fleet_result_report";
 pub const REVOKE_SIGN: &str = "callosum.fleet_revoke_sign";
+pub const DENY_SIGN: &str = "callosum.fleet_deny_sign";
 pub const RESYNC: &str = "callosum.fleet_resync";
 pub const STATUS: &str = "callosum.fleet_record_status";
 pub const STATUS_WATCH: &str = "callosum.fleet_record_status_watch";
 
 #[derive(Debug)]
-pub(super) struct Error(&'static str, pub String);
+pub(super) struct Error {
+    code: &'static str,
+    pub message: String,
+    /// Sent as `detail.reason`.
+    reason: Option<String>,
+}
 impl Error {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            reason: None,
+        }
+    }
     pub(super) fn not_ready() -> Self {
-        Self("fed_not_ready", "the current fleet is unavailable".into())
+        Self::new("fed_not_ready", "the current fleet is unavailable")
     }
     pub(super) fn denied() -> Self {
-        Self(
+        Self::new(
             "fed_not_authorized",
-            "the caller is not authorized for this fleet operation".into(),
+            "the caller is not authorized for this fleet operation",
         )
     }
     pub(super) fn bad(message: impl Into<String>) -> Self {
-        Self("fed_bad_request", message.into())
+        Self::new("fed_bad_request", message)
+    }
+    /// The vault has said that it will never sign this record.
+    fn never_signed(reason: String) -> Self {
+        Self {
+            reason: Some(reason),
+            ..Self::bad("the vault doesn't sign this record")
+        }
     }
     pub(super) fn backend(error: impl std::fmt::Display) -> Self {
         tracing::warn!(target: "runtime", %error, "fleet records lookup or write failed");
-        Self(
-            "fed_not_ready",
-            "fleet records are temporarily unavailable".into(),
-        )
+        Self::new("fed_not_ready", "fleet records are temporarily unavailable")
     }
     fn outcome(self) -> HandlerOutcome {
-        HandlerOutcome::Error {
-            code: self.0.into(),
-            message: self.1,
+        let (code, message) = (self.code.into(), self.message);
+        match self.reason {
+            Some(reason) => HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail: json!({"reason":reason}),
+            },
+            None => HandlerOutcome::Error { code, message },
         }
     }
 }
@@ -63,6 +89,13 @@ struct Empty {}
 #[serde(deny_unknown_fields)]
 struct RevokeRequest {
     record: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyRequest {
+    record: Box<RawValue>,
+    payload_b64url: String,
 }
 
 #[derive(Deserialize)]
@@ -213,7 +246,11 @@ async fn handle_request(
             .await
             .map_err(Error::backend)??;
             carrier.signal();
-            carrier.queued_revoke();
+            carrier.queued_record();
+            Ok(Some(json!({"queued":true,"record_id":id})))
+        }
+        DENY_SIGN => {
+            let id = carrier.queue_deny(lease, guard, params(request)?).await?;
             Ok(Some(json!({"queued":true,"record_id":id})))
         }
         RESYNC => {
@@ -291,6 +328,60 @@ impl FleetCarrier {
         Ok(book)
     }
 
+    /// Keep a guard's deny until it is signed and published. Returns its id.
+    async fn queue_deny(
+        self: &Arc<Self>,
+        lease: FleetLease,
+        guard: Guard,
+        request: DenyRequest,
+    ) -> Result<String, Error> {
+        let payload = URL_SAFE_NO_PAD
+            .decode(&request.payload_b64url)
+            .map_err(|_| Error::bad("payload_b64url is not unpadded base64url"))?;
+        let (record, id) = check_deny(
+            &request.record,
+            &payload,
+            &guard.module,
+            &self.machine,
+            &lease.id,
+            fed_core::time::now_ms(),
+        )
+        .map_err(Error::bad)?;
+        let bytes = record
+            .canonical_bytes()
+            .map_err(|error| Error::bad(error.code()))?;
+        let key = bucket_key(&record).map_err(|error| Error::bad(error.to_string()))?;
+        let (carrier, deny_id) = (self.clone(), id.clone());
+        let queued = run_blocking("queue fleet deny", move || {
+            carrier.with_live(&lease, &guard, || {
+                carrier
+                    .store
+                    .fleet_queue_deny(FleetDenyWrite {
+                        fleet: &lease.id,
+                        id: &deny_id,
+                        digest: &fingerprint(&bytes),
+                        issuer: &guard.module,
+                        record: &bytes,
+                        payload: &payload,
+                        lost_by_hub: carrier.hub_lacks(&key) == Some(true),
+                    })
+                    .map_err(Error::backend)
+            })
+        })
+        .await
+        .map_err(Error::backend)??;
+        match queued {
+            QueuedDeny::Added => {
+                self.signal();
+                self.queued_record();
+            }
+            QueuedDeny::Known => {}
+            QueuedDeny::NeverSigned(code) => return Err(Error::never_signed(code)),
+            QueuedDeny::IdTaken => return Err(Error::bad("record_id_in_use")),
+        }
+        Ok(id)
+    }
+
     /// Whether `guard` is still the registered spawn of its module.
     pub(super) fn is_live(&self, guard: &Guard) -> bool {
         self.guards.borrow().get(&guard.module) == Some(guard)
@@ -358,6 +449,10 @@ impl FleetCarrier {
             };
             found.ok_or_else(Error::denied)?
         };
+        let kind = Record::decode(&record).map_err(Error::backend)?.kind();
+        if !fits_kind(&answer, kind) {
+            return Err(Error::bad("record_invalid"));
+        }
         let carrier = self.clone();
         let lease = lease.clone();
         let guard = guard.clone();

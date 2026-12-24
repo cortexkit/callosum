@@ -139,6 +139,7 @@ const PEER_ACCOUNT_SCHEMA: u32 = 105;
 const GONE_DEVICE_SCHEMA: u32 = 106;
 const WAITING_CARD_SCHEMA: u32 = 107;
 const TAP_KEY_SCHEMA: u32 = 108;
+const FLEET_DENY_SCHEMA: u32 = 109;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -2426,7 +2427,8 @@ use send_log::*;
 
 mod fleet_carrier;
 pub(crate) use fleet_carrier::{
-    FleetPublication, FleetRecordKeys, FleetReportWrite, SeenFleetContainer,
+    FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetReportWrite, QueuedDeny,
+    SeenFleetContainer,
 };
 mod trust;
 #[cfg(test)]

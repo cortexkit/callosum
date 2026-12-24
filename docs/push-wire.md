@@ -3668,6 +3668,7 @@ it.
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module or reserved:cingulate | Never federated |
 | `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_revoke_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
+| `callosum.fleet_deny_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_resync` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_record_status` | reserved:cingulate or direct caller | Never federated |
 | `callosum.fleet_record_status_watch` | reserved:cingulate or direct caller | Never federated |
@@ -4712,18 +4713,40 @@ must deduplicate because broker deduplication has a bounded window.
 ## Fleet permission records: guard contract
 
 Declare `{"fleet-guard/v1":{"kinds":[...]}}` in your manifest's `role_declarations`.
-Use the signed kind names `fleet-grant/v1`, `fleet-revoke/v1` and `fleet-setting/v1`
-for the kinds you handle. Connected Devices uses the live, nonce-verified module
+Use the signed kind names `fleet-grant/v1`, `fleet-revoke/v1`, `fleet-deny/v1`,
+`fleet-deny-lift/v1` and `fleet-setting/v1` for the kinds you handle. Connected Devices uses the live, nonce-verified module
 registration. Your module id must match the record's `issuer`.
 
-Verify each container with `cortexkit-fleet-records` 0.2.2 or later. Earlier versions
-refuse the grants of a card whose device signed all of them at once
-(`signature-list/v1`). Connected Devices passes both forms on unchanged. It
+Verify each container with `cortexkit-fleet-records` 0.2.3 or later. Earlier versions
+refuse denies and lifts, and versions before 0.2.2 also refuse the grants of a card
+whose device signed all of them at once (`signature-list/v1`). Connected Devices passes both forms on unchanged. It
 pre-filters for delivery but does not decide which permissions to apply. Check
 that `issuer` and a setting's `subject.guard` name your module. Persist the
 effect, exact container bytes, whether the record has been applied before, and
 the obligation to report in one transaction. Keep enforcement history,
 including removals and replacements, in your own store.
+
+### Records on the hub
+
+Each record has one key in the hub's `fleet-records` bucket:
+
+| Key | Record | Signed by |
+| --- | --- | --- |
+| `grant.<id>` | A permission. | a device |
+| `revoke.<id>` | Ends permissions. | a device or a computer |
+| `deny.<id>` | A "Don't allow": forbids what its payload describes, on the computers it names. | a device or a computer |
+| `lift.<id>` | Ends 1 to 64 denies, each of them whole. | a device |
+| `setting.<subject>` | A setting. A newer one replaces it. | a device |
+
+Connected Devices never deletes a record. A deny has no expiry, so it and its lift stay
+for good, as a revoke does, and a computer that was off for a month gets all of them.
+A deny signed by a computer still counts after that computer has left. A lift signed by
+a device that was removed later still counts, too; one signed at or after the removal
+doesn't.
+
+A Connected Devices that carries denies and lifts has `fleet-deny/v1` in its manifest's
+`capabilities.provides`. An older one doesn't deliver either
+kind until it is updated.
 
 ### Operations your guard serves
 
@@ -4731,9 +4754,24 @@ Admit only `reserved:callosum` on your local management surface:
 
 | Operation and parameters | Result |
 | --- | --- |
-| `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. Revokes come before grants. If a call goes unanswered, your deliveries pause for 5 seconds, doubling to 10 minutes while that lasts. |
-| `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, preserving the original container bytes. |
-| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes and settings addressed here, and until no revoke issued in your name is held for an unknown signer. Another guard's records don't hold yours up. If the bucket is unreachable, keep restored fleet grants suspended. |
+| `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. Revokes, denies and lifts come before grants, and a deny before its lift. A lift comes even if its deny isn't here yet, and again with the deny when that arrives. If a call goes unanswered, your deliveries pause for 5 seconds, doubling to 10 minutes while that lasts. |
+| `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, denies and lifts, preserving the original container bytes. Connected Devices puts back the ones that a hub has lost. |
+| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes, denies, lifts and settings addressed here, and until no revoke or deny issued in your name is held for an unknown signer. Lifts have two exceptions, described below. Another guard's records don't hold yours up. If the bucket is unreachable, keep restored fleet grants suspended. |
+
+A lift holds up "caught up" less than a revoke or a deny does:
+
+- `waiting` with `deny_unknown` counts as your answer to a lift. The deny may name only
+  other computers, and then it never comes here.
+- A lift that Connected Devices holds back (`signer_unknown`, `issued_in_future`) doesn't
+  count. A lift signed after its device was removed is held for good.
+
+The reason for the difference: without a lift the deny stays in force, so going on is
+safe. Without a revoke or a deny, something could be allowed that the person has
+forbidden. "Caught up" therefore doesn't mean that every lift has taken effect. Until it
+has, `callosum.fleet_record_status` shows it as `waiting`.
+
+A guard that doesn't declare `fleet-deny/v1` or `fleet-deny-lift/v1` isn't sent records of
+that kind. It isn't told that it is caught up while there is one for it here.
 
 ### Operations your guard calls
 
@@ -4766,8 +4804,8 @@ wrapper.
   again or removed from the account. While the account doesn't list a paired device,
   its key has `registered_at_ms: 0`, too. When the account lists it again under the
   same enrollment, the key counts from that moment.
-  Give both timestamps to the crate: removed device keys still verify revokes,
-  but do not authorize new grants or settings. Computer keys are the paired
+  Give both timestamps to the crate: removed device keys still verify revokes, denies
+  and the lifts signed before the removal, but do not authorize new grants or settings. Computer keys are the paired
   computers' announced fleet-record keys and this computer's own vault-backed
   announcement, when available. The process also keeps earlier versions it
   has seen for this computer and for each peer's unchanged pairing and machine
@@ -4776,8 +4814,8 @@ wrapper.
   so records signed before a rotation still verify after a restart. The rows also
   hold the last 16 fleet-record keys that each paired computer announced here,
   after it is unpaired, paired again or removed from the group too: its
-  removals stay on the hub for good and must still verify. The crate accepts a
-  computer's signature on a revoke only. Don't check results with these rows,
+  revokes and denies stay on the hub for good and must still verify. The crate accepts a
+  computer's signature on a revoke or a deny only. Don't check results with these rows,
   because a result from a computer that has left doesn't count.
   `callosum.fleet_keybook_watch {}`
   sends the same bare object initially and again whenever the book changes.
@@ -4787,7 +4825,7 @@ wrapper.
   replies `{"queued": true}` after recording the answer and queuing it for publication.
   Only the issuer may report, for an exact id and digest delivered to it or
   held locally (a record returned by its `fleet.records_held`, or a local revoke
-  already queued). Increase `seq` per record within your guard spawn.
+  or deny already queued). Increase `seq` per record within your guard spawn.
   The first report from a new spawn starts a new counter; within that spawn,
   reports at or below the last accepted `seq` are acknowledged without replacing
   the answer. Connected Devices owns the signed result's `revision`, which is
@@ -4795,7 +4833,7 @@ wrapper.
   resumes above the revision stored in the bucket. Repeating an answer, as after
   a restart, publishes nothing and keeps the time it was first given.
   Use the crate's result states and field rules. `waiting` requires
-  `signer_unknown` or `guard_unavailable`; `refused` can carry a reason;
+  `signer_unknown`, `guard_unavailable` or, for a lift only, `deny_unknown`; `refused` can carry a reason;
   `superseded` can carry `generation_conflict` and/or the winning setting id.
   Other states omit both optional fields. `queued` does not mean published.
 - `callosum.fleet_revoke_sign {record}` takes only the canonical revoke record
@@ -4809,6 +4847,25 @@ wrapper.
   Persist the person's confirmed intent with the local removal and retry the
   exact same record after a lost reply. If fleet identity is unavailable, the
   call refuses with retryable `fed_not_ready`.
+- `callosum.fleet_deny_sign {record, payload_b64url}` is the same for a deny. `record` is
+  the canonical `fleet-deny/v1` object, with the rules above for its issuer, fleet,
+  scope and time. `payload_b64url` is the payload as unpadded base64url: canonical JSON
+  (RFC 8785) of at most 64 KiB, whose SHA-256 is the record's `payload_digest`.
+  `{"queued": true, "record_id": "<record id>"}` means that both are durable. Connected
+  Devices has the vault sign the record, tries again until that works, and publishes it.
+  The same call after a lost reply changes nothing. Write the deny in your own store
+  first, so that it counts here in the meantime. A lift can't be signed here: a device
+  signs it, and Approvals puts it on the hub, as it does with a grant.
+  A record that can't be taken is refused with `fed_bad_request`. The message is
+  `kind_unexpected`, `issuer_mismatch`, `fleet_mismatch`, `not_addressed`,
+  `issued_in_future`, `payload_not_canonical`, `payload_digest_mismatch`,
+  `payload_too_large`, `record_id_in_use` (another record has this id) or a sentence.
+  If the vault has said that it will never sign this record, each later call with it
+  gets `fed_bad_request` with the vault's code in `detail.reason`:
+  `deny_not_requested` or `deny_not_addressed`. The deny then counts only where your
+  guard keeps it. After any other refusal by the vault Connected Devices tries again,
+  so the record stays queued. A vault that doesn't know denies yet, for example, signs
+  them after its update.
 - `callosum.fleet_resync {}` replies `{}` and requests full redelivery, including
   grants already answered. Use it after a store restore or loss. Connected
   Devices accepts `seq` from the start again and takes a fresh snapshot of the
@@ -4851,12 +4908,16 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 
 | State | Meaning |
 | --- | --- |
-| `queued` | The local revoke or answer is durable but not yet published. |
+| `queued` | The local revoke, deny or answer is durable but not yet published. |
 | `pending` | There is no local guard answer yet. |
-| `waiting` | A prerequisite is missing: `signer_unknown` or `guard_unavailable`. |
+| `waiting` | A prerequisite is missing: `signer_unknown`, `guard_unavailable` or, for a lift, `deny_unknown` (the computer doesn't have the deny, so the lift has had no effect there). |
 | `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
 | `unverifiable` | No authenticated fleet-record key is available: `reason: "not_paired"` for an unpaired computer, or `"key_unknown"` for a paired computer that has not announced a key. |
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
+| `refused` with `reason` `deny_not_requested` or `deny_not_addressed`, without `result_at_ms` and `revision` | The vault will never sign this deny, so no other computer gets it. Only this computer's row can say so, and only for a deny of its own that isn't signed. It replaces the guard's answer. |
+
+`refused` can carry any `reason`, so show one that you don't know as a plain refusal.
+Treat a `state` that you don't know as one without an answer.
 
 `callosum.fleet_record_status_watch` takes the same parameters and sends the
 same bare status object initially and on change. Both status operations are local
@@ -5016,3 +5077,4 @@ the test-vector set that publishes them.
 | Phone-acknowledged sealing keys | The phone supplies its own sealing key in `push.sender_key_ack`; the service's key is used only for older apps without an acknowledged key (§2, §7.2). Clarified that authenticated payload text is for display, not for taking action on an item (§6). |
 | `push-targets-v2` | Added `complete` beside `targets`. An unreadable removal state still withholds the phone and now makes the list incomplete, whether the read fails before or after the hosted lookups. |
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
+| `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |

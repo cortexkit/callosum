@@ -19,6 +19,10 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "deny_samples_tests.rs"]
+mod deny_samples_tests;
+#[path = "deny_tests.rs"]
+mod deny_tests;
 #[path = "departed_tests.rs"]
 mod departed_tests;
 #[path = "lanes_tests.rs"]
@@ -180,6 +184,8 @@ fn check_wire_vectors(vectors: &Value) -> usize {
             GRANT => records::Kind::Grant,
             SETTING => records::Kind::Setting,
             REVOKE => records::Kind::Revoke,
+            DENY => records::Kind::Deny,
+            LIFT => records::Kind::DenyLift,
             _ => records::Kind::Result,
         });
         let ctx = Context {
@@ -502,7 +508,7 @@ impl Fixture {
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),
             queued: watch::Sender::new(0),
-            queued_revokes: watch::Sender::new(0),
+            queued_records: watch::Sender::new(0),
             sweeps: 0.into(),
             checks: 0.into(),
             changed: watch::Sender::new(0),
@@ -594,7 +600,9 @@ impl FleetSigner for MemorySigner {
         };
         let input =
             match Record::decode(record).map_err(|error| SignError::Refused(error.to_string()))? {
-                parsed @ Record::Revoke(_) => records::signing_input(&parsed, &signer),
+                parsed @ (Record::Revoke(_) | Record::Deny(_)) => {
+                    records::signing_input(&parsed, &signer)
+                }
                 Record::Result(_) => record.to_vec(),
                 _ => return Err(SignError::Refused("not a computer-signed record".into())),
             };
@@ -1044,7 +1052,7 @@ fn fleet_carrier_switch_fences_old_work_but_read_failure_changes_nothing() {
     assert!(!old.cancelled.is_cancelled());
     assert!(carrier
         .store
-        .fleet_local_revoke(FLEET, id, &digest)
+        .fleet_local_record(FLEET, id, &digest)
         .unwrap()
         .is_some());
     assert!(carrier.set_fleet(Ok(Some("new-fleet".into()))));
@@ -1055,7 +1063,7 @@ fn fleet_carrier_switch_fences_old_work_but_read_failure_changes_nothing() {
         .is_err());
     assert!(carrier
         .store
-        .fleet_local_revoke(FLEET, id, &digest)
+        .fleet_local_record(FLEET, id, &digest)
         .unwrap()
         .is_none());
 }

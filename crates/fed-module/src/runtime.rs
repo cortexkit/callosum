@@ -2836,6 +2836,8 @@ source_files!(
     ],
     tests: [
         "fleet_carrier/departed_tests.rs",
+        "fleet_carrier/deny_tests.rs",
+        "fleet_carrier/deny_samples_tests.rs",
         "fleet_carrier/membership_tests.rs",
         "fleet_carrier/status_vectors_tests.rs",
         "fleet_carrier/publish_tests.rs",

@@ -19,12 +19,12 @@ use super::{
 
 const GRANT_ID: &str = "00000000000000000000000000000001";
 
-fn signed_by_computer(record: &Record, key: &SigningKey) -> BucketEntry {
+pub(super) fn signed_by_computer(record: &Record, key: &SigningKey) -> BucketEntry {
     let signer = Signer::Computer {
         box_id: OTHER.into(),
     };
     let signature = key.sign(&records::signing_input(record, &signer));
-    let payload = (record.kind() != Kind::Revoke).then_some(PAYLOAD);
+    let payload = (!matches!(record.kind(), Kind::Revoke | Kind::DenyLift)).then_some(PAYLOAD);
     BucketEntry {
         key: records::bucket_key(record).unwrap(),
         revision: 1,
@@ -36,7 +36,7 @@ fn signed_by_computer(record: &Record, key: &SigningKey) -> BucketEntry {
 
 /// Run the carrier over a hub that already holds `entry`, and expect the guard
 /// to receive it and then to hear that it has caught up.
-async fn assert_delivered_and_caught_up(
+pub(super) async fn assert_delivered_and_caught_up(
     fixture: &mut Fixture,
     record: &Record,
     entry: &BucketEntry,

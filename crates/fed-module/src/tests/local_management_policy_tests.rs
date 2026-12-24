@@ -83,6 +83,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "nonce-verified `fleet-guard/v1` module",
         ),
         (
+            "callosum.fleet_deny_sign",
+            "nonce-verified `fleet-guard/v1` module",
+        ),
+        (
             "callosum.fleet_resync",
             "nonce-verified `fleet-guard/v1` module",
         ),
@@ -318,6 +322,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fleet_carrier::KEYBOOK_WATCH" => "callosum.fleet_keybook_watch",
                 "fleet_carrier::REPORT" => "callosum.fleet_result_report",
                 "fleet_carrier::REVOKE_SIGN" => "callosum.fleet_revoke_sign",
+                "fleet_carrier::DENY_SIGN" => "callosum.fleet_deny_sign",
                 "fleet_carrier::RESYNC" => "callosum.fleet_resync",
                 "fleet_carrier::STATUS" => "callosum.fleet_record_status",
                 "fleet_carrier::STATUS_WATCH" => "callosum.fleet_record_status_watch",
