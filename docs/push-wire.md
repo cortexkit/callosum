@@ -1761,9 +1761,11 @@ that aren't paired with each other:
 
 | `state` | Members | Meaning |
 | --- | --- | --- |
-| `not_paired` | | They aren't paired, and no introduction runs. Offer `callosum.introduce` |
+| `not_paired` | | They aren't paired, and no introduction runs |
 | `waiting` | `waiting_for`, `on` | This computer introduces them to each other |
-| `refused` | `reason`, `on` | The last introduction ended without a pairing. `on` refused, with a `reason` of fed-wire §3.12. A person can start another one with `callosum.introduce` |
+| `refused` | `reason`, `on` | The last introduction ended without a pairing. `on` refused, with a `reason` of fed-wire §3.12 |
+
+For `not_paired` and `refused`, offer the person `callosum.introduce`.
 
 | `waiting_for` | What `on` still needs |
 | --- | --- |
@@ -3219,11 +3221,17 @@ new device's side of the ceremony.
   permission for the paired computer. All switches are booleans. A missing
   `computer` leaves that one unchanged. Enabling
   any of them requires local enrollment confirmation; disabling alone does not. The
+  question names what is newly allowed, and then what follows from it:
+  `May "<name>" (<4 hex> <4 hex>) add new phones, desktops and computers to this computer? Desktops can then confirm things here, and computers share like ones you pair by hand.`
+  With new desktops but no computers the second sentence is
+  `Desktops can then confirm things here.`, with new computers but no desktops
+  `Computers then share like ones you pair by hand.`, and with phones alone there is
+  none. A long name is shortened with an ellipsis. For a computer without a name the
   question is
   `May the computer with key <8 hex> confirm new <phones and desktops|phones|desktops> for this computer?`,
   followed by ` The desktops can then confirm things here.` when `app` is turned on
   and by ` And add other computers? They share like one you pair by hand.` when
-  `computer` is turned on too. For `computer` alone it is
+  `computer` is turned on too, or for `computer` alone
   `May the computer with key <8 hex> add other computers here? They share like one you pair by hand.` A
   missing confirmation, here and for `callosum.vault_hold_clear`, is refused as in
   [Why a confirmation is missing](#why-a-confirmation-is-missing). A
@@ -3240,6 +3248,8 @@ new device's side of the ceremony.
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
   phone or app's hold and replies `{}`. The question is
+  `Allow "<name>" (<4 hex> <4 hex>) to use sign-ins and keys here?`, or for a device
+  without a name
   `Allow the device with key <8 hex> to use sign-ins and keys here?`. A Locked-level refusal
   (`operator_presence_unavailable` with reason `app_only`) is
   `fed_operator_app_only`:

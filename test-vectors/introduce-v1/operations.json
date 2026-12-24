@@ -1251,7 +1251,7 @@
     },
     {
       "name": "permission_set_with_computers",
-      "question": "May the computer with key 80b46baa confirm new phones and desktops for this computer? The desktops can then confirm things here. And add other computers? They share like one you pair by hand.",
+      "question": "May \"server\" (80b4 6baa) add new phones, desktops and computers to this computer? Desktops can then confirm things here, and computers share like ones you pair by hand.",
       "reply": {},
       "request": {
         "method": "callosum.remote_pairing_permission_set",

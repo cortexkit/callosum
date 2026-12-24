@@ -282,3 +282,54 @@ fn remote_pairing_refusal_maps_app_only_to_the_app_sentence() {
         "declines keep their code"
     );
 }
+
+#[test]
+fn questions_name_the_device_and_only_what_is_new() {
+    let key = "80b46baa117fd1cda07a7a0f1e07e5a5";
+    let may = |phone, app, computer| RemotePairPermission {
+        phone,
+        app,
+        computer,
+    };
+    let none = may(false, false, false);
+    for (before, after, expected) in [
+        (none, may(true, true, true), "add new phones, desktops and computers to this computer? Desktops can then confirm things here, and computers share like ones you pair by hand."),
+        (none, may(true, true, false), "add new phones and desktops to this computer? Desktops can then confirm things here."),
+        (none, may(true, false, true), "add new phones and computers to this computer? Computers then share like ones you pair by hand."),
+        (none, may(true, false, false), "add new phones to this computer?"),
+        // What it may do already isn't asked again.
+        (may(true, true, false), may(true, true, true), "add new computers to this computer? Computers then share like ones you pair by hand."),
+        (may(true, false, true), may(true, true, true), "add new desktops to this computer? Desktops can then confirm things here."),
+    ] {
+        assert_eq!(
+            permission_question(Some("server"), key, before, after),
+            format!("May \"server\" (80b4 6baa) {expected}")
+        );
+    }
+    assert_eq!(
+        vault_hold_question(Some("Studio"), key),
+        "Allow \"Studio\" (80b4 6baa) to use sign-ins and keys here?"
+    );
+
+    // A long name is shortened, and nothing else.
+    let long = "s".repeat(300);
+    for question in [
+        permission_question(Some(&long), key, none, may(true, true, true)),
+        vault_hold_question(Some(&long), key),
+    ] {
+        assert_eq!(
+            question.chars().count(),
+            crate::trust_confirmation::MAX_PROMPT_CHARS
+        );
+        assert!(question.contains("s…\" (80b4 6baa) "), "{question}");
+    }
+
+    assert_eq!(
+        permission_question(None, key, none, may(true, true, true)),
+        "May the computer with key 80b46baa confirm new phones and desktops for this computer? The desktops can then confirm things here. And add other computers? They share like one you pair by hand."
+    );
+    assert_eq!(
+        vault_hold_question(None, key),
+        "Allow the device with key 80b46baa to use sign-ins and keys here?"
+    );
+}
