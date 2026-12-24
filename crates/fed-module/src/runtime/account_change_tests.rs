@@ -501,3 +501,61 @@ async fn a_refused_list_moves_no_device() {
     drop(runtime);
     computer.finish();
 }
+
+/// A device's change record has a limit, but the changes of an app that was
+/// installed anew since don't count towards it. How often the device has joined
+/// the account tells which those are. Another account counts that from 1 again,
+/// and the changes made there still have to count.
+#[tokio::test]
+async fn the_limit_of_a_devices_change_record_holds_after_an_account_change() {
+    const LIMIT: u64 = 3;
+    let computer = Computer::new("account-change-record");
+    let (peer, _runtime) = computer.paired();
+    let fingerprint = peer.fingerprint();
+    let store = &computer.shared.store;
+    // How many changes of this start of the app are taken before one is refused.
+    let taken = |incarnation: &str| {
+        store
+            .ledger_note_attested_incarnation(&fingerprint, peer, incarnation)
+            .unwrap();
+        (1..=LIMIT + 5)
+            .take_while(|seq| {
+                let effect = EffectRef {
+                    incarnation: incarnation.into(),
+                    seq: *seq,
+                };
+                store
+                    .ledger_admit_typed(
+                        &fingerprint,
+                        &effect,
+                        10,
+                        LIMIT,
+                        u64::MAX,
+                        0,
+                        None,
+                        &mut || true,
+                    )
+                    .unwrap()
+                    .committed
+            })
+            .count() as u64
+    };
+    let first = computer.sign_in(FIRST);
+    assert!(
+        computer
+            .list(&[row(peer, "in-first", 5, OLD_ADDRESS)], &first)
+            .await
+    );
+    assert_eq!(taken("0f0a1c5e-4a3b-4f0e-9d1c-2b7a8c9d0e1f"), LIMIT);
+
+    let second = computer.sign_in(SECOND);
+    assert!(
+        computer
+            .list(&[row(peer, "in-second", 1, NEW_ADDRESS)], &second)
+            .await
+    );
+    // The app has a new store, so its earlier changes may stop counting. The
+    // new ones still have to reach the limit.
+    assert!(taken("e5243ff8-6d3d-4a9e-9d3a-2f6e9a1d4b42") <= LIMIT);
+    computer.finish();
+}

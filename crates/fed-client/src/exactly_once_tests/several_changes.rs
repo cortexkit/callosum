@@ -589,3 +589,76 @@ async fn a_read_whose_answer_was_left_out_says_so() {
     let error = reading.await.unwrap().0.unwrap_err();
     assert_eq!(unknown_cause(&error), UnknownCause::AnswerLeftOut);
 }
+
+impl Pair {
+    /// Nothing but keepalives comes from the app for this long.
+    async fn is_quiet_for(&mut self, time: Duration) {
+        let frame = timeout(time, self.computer.next_frame()).await;
+        assert!(frame.is_err(), "the computer got {frame:?}");
+    }
+}
+
+/// A computer keeps every change until the device confirms it, and refuses all
+/// new ones once it holds 4,096. So an app that sends something every few
+/// seconds, such as the pieces of an upload, has to confirm its changes, too.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_is_never_quiet_for_long_still_confirms_its_changes() {
+    let mut pair = Pair::new().await;
+    for _ in 0..200 {
+        let (change, effect) = pair.out(named("upload")).await;
+        pair.answered(change, &effect).await;
+        pair.is_quiet_for(secs(5)).await;
+    }
+    assert!(
+        !pair.computer.confirmed.is_empty(),
+        "200 changes are settled, and the computer heard of none of them in 1,000 seconds"
+    );
+}
+
+/// The same for an app that is open for a few seconds each time. Its store keeps
+/// the same incarnation after a restart, as `ClientStore` allows for a phone, so
+/// no change here belongs to an earlier start.
+#[tokio::test(start_paused = true)]
+async fn an_app_that_is_open_for_seconds_only_still_confirms_its_changes() {
+    let mut pair = Pair::new().await;
+    let mut confirmed = Vec::new();
+    for _ in 0..20 {
+        let (change, effect) = pair.out(named("a")).await;
+        pair.answered(change, &effect).await;
+        pair.is_quiet_for(secs(10)).await;
+        confirmed.append(&mut pair.computer.confirmed);
+        let opening = pair.reconnect().await;
+        // The library checks that the computer still has the newest change.
+        pair.computer.asked_about(&effect).await;
+        pair.computer.send(&recorded(&effect), b"done").await;
+        pair.catalogs += 1;
+        pair.session = pair.computer.opened(opening, pair.catalogs).await;
+    }
+    assert!(
+        !confirmed.is_empty(),
+        "the computer heard of none of 20 settled changes on 20 connections of 10 seconds"
+    );
+}
+
+/// An app may lower the largest answer that it takes, for example in an update
+/// for devices with little memory. An open change whose recorded outcome is
+/// larger can't be settled then, but the app must still be able to connect.
+#[tokio::test(start_paused = true)]
+async fn an_outcome_that_no_longer_fits_does_not_keep_the_app_from_connecting() {
+    let mut pair = Pair::new().await;
+    let (_change, effect) = pair.out(named("a")).await;
+    let opening = pair.reconnect().await;
+    pair.computer.asked_about(&effect).await;
+    let too_long = effect_status_result_header(
+        &effect.incarnation,
+        effect.seq,
+        EPOCH,
+        EffectStatusKind::Recorded,
+        Some(CallFrameKind::Response),
+        true,
+        true,
+    );
+    pair.computer.send(&too_long, b"").await;
+    let opened = opening.await.unwrap();
+    assert!(opened.is_ok(), "{:?}", opened.err());
+}
