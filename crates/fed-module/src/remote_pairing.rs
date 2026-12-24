@@ -441,7 +441,7 @@ where
                 _ => return error("fed_not_ready"),
             };
             let summary = format!(
-                "Allow the device with key {} to use this computer's vault actions?",
+                "Allow the device with key {} to use sign-ins and keys here?",
                 &params.fingerprint[..8]
             );
             let answer = crate::sharing::direct_confirmation(tokio::select! {

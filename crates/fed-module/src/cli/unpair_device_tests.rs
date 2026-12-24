@@ -267,9 +267,9 @@ async fn unpair_json_prints_object_and_does_not_replace_yes() {
     let parsed: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(
         parsed,
-        serde_json::json!({"fingerprint": MAC_FP, "name": "Office Mac"})
+        serde_json::json!({"fingerprint": MAC_FP, "name": "Office Mac", "added_devices": []})
     );
-    assert_eq!(parsed.as_object().unwrap().len(), 2);
+    assert_eq!(parsed.as_object().unwrap().len(), 3);
 
     // Without a terminal, --json alone still refuses and names --yes.
     let ops = FakeOps::new(standard_devices());
@@ -286,7 +286,7 @@ async fn unpair_json_prints_object_and_does_not_replace_yes() {
     let parsed: Value = serde_json::from_str(&output).unwrap();
     assert_eq!(
         parsed,
-        serde_json::json!({"fingerprint": PHONE_FP, "name": "Pocket"})
+        serde_json::json!({"fingerprint": PHONE_FP, "name": "Pocket", "added_devices": []})
     );
 }
 
@@ -317,7 +317,7 @@ async fn unpair_fed_not_paired_ends_well_and_other_refusals_fail() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(&output).unwrap(),
-        serde_json::json!({"fingerprint": MAC_FP, "name": "Office Mac"})
+        serde_json::json!({"fingerprint": MAC_FP, "name": "Office Mac", "added_devices": []})
     );
 
     let ops = FakeOps::new(standard_devices())
@@ -361,7 +361,7 @@ async fn unpair_filters_control_and_disguising_characters_from_names_everywhere(
     result.unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&output).unwrap(),
-        serde_json::json!({"fingerprint": PHONE_FP, "name": expected_name})
+        serde_json::json!({"fingerprint": PHONE_FP, "name": expected_name, "added_devices": []})
     );
 
     // Ambiguous-choice errors also pass device names through display_safe.
@@ -409,4 +409,87 @@ fn unpair_argument_parsing_accepts_yes_in_either_position_and_refuses_extras() {
     ] {
         assert!(parse_args(&bad).is_err(), "{bad:?}");
     }
+}
+
+const ADDED_PHONE_FP: &str = "55555555555555555555555555555555";
+
+/// A lost laptop, the Alfonso on it and a phone that it added, and devices that
+/// it has nothing to do with.
+fn devices_with_added_ones() -> Value {
+    serde_json::json!([
+        {"fingerprint": MAC_FP, "name": "Lost laptop", "device_class": "computer", "trust": "verified",
+         "remote_pairing": {"confirm_classes": ["phone", "app"],
+                            "confirmed_devices": [APP_FP, ADDED_PHONE_FP, SIM_FP]}},
+        {"fingerprint": APP_FP, "name": "Alfonso on laptop", "device_class": "app", "trust": "verified"},
+        {"fingerprint": PHONE_FP, "name": "Pocket", "device_class": "phone", "trust": "verified"},
+        {"fingerprint": ADDED_PHONE_FP, "name": "Phone", "device_class": "phone", "trust": "verified"},
+        // Removed from the account since, so it doesn't stay paired.
+        {"fingerprint": SIM_FP, "name": "Old phone", "device_class": "phone", "trust": "tombstoned"},
+    ])
+}
+
+const ADDED_NOTICE: &str = "It added Alfonso on laptop and Phone here. They stay paired. If you no longer trust them, unpair them too: ck callosum unpair <name>\n";
+
+/// The devices that a computer added stay paired when it is unpaired, so the
+/// person reads their names before answering.
+#[tokio::test]
+async fn unpairing_a_computer_names_the_devices_that_it_added() {
+    let ops = FakeOps::new(devices_with_added_ones());
+    let (result, output, notices) =
+        run_case(&ops, "Lost laptop", false, false, true, "yes\n").await;
+    result.unwrap();
+    assert!(
+        notices.ends_with(&format!("{ADDED_NOTICE}Type yes to unpair: ")),
+        "{notices}"
+    );
+    assert!(output.starts_with("Unpaired Lost laptop."), "{output}");
+    assert_eq!(
+        ops.calls().len(),
+        2,
+        "only the named device is unpaired: {:?}",
+        ops.calls()
+    );
+
+    // One device reads as one.
+    let mut devices = devices_with_added_ones();
+    devices[0]["remote_pairing"]["confirmed_devices"] = serde_json::json!([APP_FP]);
+    let ops = FakeOps::new(devices);
+    let (result, _, notices) = run_case(&ops, "Lost laptop", false, false, true, "yes\n").await;
+    result.unwrap();
+    assert!(
+        notices.contains("It added Alfonso on laptop here. That device stays paired. If you no longer trust it, unpair it too: ck callosum unpair <name>\n"),
+        "{notices}"
+    );
+
+    // Nothing is said where nothing stays.
+    let ops = FakeOps::new(devices_with_added_ones());
+    let (result, _, notices) = run_case(&ops, "Pocket", false, false, true, "yes\n").await;
+    result.unwrap();
+    assert!(!notices.contains("It added"), "{notices}");
+}
+
+/// Without a question the names still reach the person, on standard error, and
+/// a program finds them in the reply.
+#[tokio::test]
+async fn unpairing_without_a_question_still_names_the_added_devices() {
+    let ops = FakeOps::new(devices_with_added_ones());
+    let (result, output, notices) = run_case(&ops, "Lost laptop", true, false, false, "").await;
+    result.unwrap();
+    assert_eq!(notices, ADDED_NOTICE);
+    assert!(!output.contains("It added"), "{output}");
+
+    let ops = FakeOps::new(devices_with_added_ones());
+    let (result, output, notices) = run_case(&ops, "Lost laptop", true, true, false, "").await;
+    result.unwrap();
+    assert_eq!(notices, ADDED_NOTICE);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap(),
+        serde_json::json!({
+            "fingerprint": MAC_FP, "name": "Lost laptop",
+            "added_devices": [
+                {"name": "Alfonso on laptop", "kind": "app", "fingerprint": APP_FP},
+                {"name": "Phone", "kind": "phone", "fingerprint": ADDED_PHONE_FP},
+            ],
+        })
+    );
 }

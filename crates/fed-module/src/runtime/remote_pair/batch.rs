@@ -96,8 +96,8 @@ impl Selection {
     /// doesn't say so here, so an app's text must be true in both cases.
     fn vault_note(&self) -> &'static str {
         match self.class {
-            wire::Class::Phone => "Each still confirms its vault actions.",
-            wire::Class::App => "Each may still confirm its vault actions.",
+            wire::Class::Phone => "Each still has to confirm sign-ins and keys.",
+            wire::Class::App => "Each may still have to confirm sign-ins and keys.",
         }
     }
 

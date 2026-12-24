@@ -182,6 +182,20 @@ impl QrWindow {
         }
     }
 
+    /// Whether the device may use the vault and answer this computer's questions
+    /// after this pairing, without being asked for again. A simulator never may.
+    /// An Android phone whose proof was refused may not either, and
+    /// [`Self::release_build_suffix`] already tells the person why.
+    pub(crate) fn may_approve(&self) -> bool {
+        match self.class.as_str() {
+            "app" => true,
+            "phone" => self.android_proof.as_ref().is_none_or(|proof| {
+                matches!(proof.state, ProofState::Accepted | ProofState::Waiting)
+            }),
+            _ => false,
+        }
+    }
+
     pub(crate) fn release_build_suffix(&self) -> &'static str {
         if let Some(proof) = self
             .android_proof

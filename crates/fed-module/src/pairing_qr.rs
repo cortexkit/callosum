@@ -243,6 +243,10 @@ fn safe_label(label: &str) -> String {
     fed_core::pairing::display_safe(label)
 }
 
+/// What a yes also allows a phone or a desktop app, in the words of the question
+/// that pairs two computers.
+const MAY_APPROVE: &str = " It can then use sign-ins and keys and confirm things here.";
+
 /// The operator's question for an attest-only window, which names the
 /// already-paired phone `key`. The computer's operator confirmation prompt shows it as is.
 pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
@@ -267,9 +271,9 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
                 &fingerprint[..4],
                 &fingerprint[4..8],
                 if waiting {
-                    " It can approve once Google's list of withdrawn keys is loaded."
+                    " It can use sign-ins and keys and confirm things here once Google's list of withdrawn keys is loaded."
                 } else {
-                    ""
+                    MAY_APPROVE
                 }
             )
         },
@@ -702,24 +706,35 @@ impl PairingQr {
         let summary = if row.attest_target.is_some() {
             attest_prompt(&row, key)
         } else {
-            let access = match row.group.as_deref() {
-                Some(group) => format!("with \"{}\" access", display_safe(group)),
-                None if row.class == "sim" => "with no operations shared".to_owned(),
-                None => "with the actions its modules declare".to_owned(),
+            let device = if row.class == "app" {
+                "an app"
+            } else {
+                &format!("a {}", row.class)
             };
-            // The device name is shortened if the prompt would exceed the
-            // daemon's limit; the key and the access stay whole.
+            // A yes allows this without any further question, whatever group
+            // the device gets.
+            let also = if row.may_approve() { MAY_APPROVE } else { "" };
+            // If the prompt would exceed the daemon's limit, the longer of the
+            // two names is shortened; the key and what the device may do stay
+            // whole.
             confirmation::fit_prompt(
-                &[&display_safe(
-                    row.name.as_deref().unwrap_or("(no name from the registry)"),
-                )],
+                &[
+                    &display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
+                    &display_safe(row.group.as_deref().unwrap_or_default()),
+                ],
                 |names| {
+                    let access = if row.group.is_some() {
+                        &format!("with \"{}\" access", names[1])
+                    } else if row.class == "sim" {
+                        "with no operations shared"
+                    } else {
+                        "with the actions its modules declare"
+                    };
                     format!(
-                        "Pair \"{}\" (key {} {}) as a {} {access}{}?",
+                        "Pair \"{}\" (key {} {}) as {device} {access}{}?{also}",
                         names[0],
                         &fingerprint[..4],
                         &fingerprint[4..8],
-                        row.class,
                         row.release_build_suffix()
                     )
                 },
@@ -1435,8 +1450,96 @@ mod tests {
             )),
             "{summary}"
         );
-        assert!(summary.contains("with \"mobile\" access"), "{summary}");
+        assert!(
+            summary.ends_with("with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
+            "{summary}"
+        );
         assert!(summary.starts_with("Pair \"nnnnnnnn"), "{summary}");
+    }
+
+    /// A phone or a desktop app paired by QR code may use this computer's
+    /// sign-ins and keys and confirm things here, without any further question.
+    /// The one question says so, like the question that pairs two computers. A
+    /// simulator gets neither.
+    #[tokio::test]
+    async fn the_qr_question_names_sign_ins_and_confirming() {
+        for (class, group, expected) in [
+            ("phone", Some("mobile"), "as a phone with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
+            ("phone", None, "as a phone with the actions its modules declare? It can then use sign-ins and keys and confirm things here."),
+            ("app", Some("mobile"), "as an app with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
+            ("sim", Some("mobile"), "as a sim with \"mobile\" access?"),
+        ] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = pending(&f);
+            set_class_and_group(&f, id, class, group);
+            let summary = asked(&service, id).await;
+            assert!(summary.ends_with(expected), "{summary}");
+        }
+    }
+
+    /// With the longest names that the store takes and the longest addition
+    /// about the phone's proof, the question still fits and says everything
+    /// except the full names.
+    #[tokio::test]
+    async fn the_qr_question_fits_with_the_longest_names_and_addition() {
+        use crate::android_proof::tests::passed;
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        assert!(f
+            .store
+            .qr_record_android_proof(id, &passed(now_ms()), now_ms())
+            .unwrap());
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET device_name = ?1 WHERE id = ?2",
+                rusqlite::params!["n".repeat(256), id],
+            )
+            .unwrap();
+        for group in [Some("g".repeat(128)), None] {
+            set_class_and_group(&f, id, "phone", group.as_deref());
+            let summary = asked(&service, id).await;
+            assert_eq!(summary.chars().count(), 200, "{summary}");
+            assert!(summary.starts_with("Pair \"nnnnnnnnnn"), "{summary}");
+            assert!(
+                summary.ends_with(" (it can't approve until Google's key list is loaded)? It can then use sign-ins and keys and confirm things here."),
+                "{summary}"
+            );
+            if group.is_some() {
+                assert!(summary.contains(" with \"gggggggggg"), "{summary}");
+            }
+        }
+    }
+
+    fn set_class_and_group(f: &Fixture, id: i64, class: &str, group: Option<&str>) {
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET device_class = ?1, expose_group = ?2 WHERE id = ?3",
+                // A window without a group stores an empty name.
+                rusqlite::params![class, group.unwrap_or_default(), id],
+            )
+            .unwrap();
+    }
+
+    /// The question that a confirmation asks. The person declines it, so the
+    /// window stays open.
+    async fn asked(service: &Arc<PairingQr>, id: i64) -> String {
+        let shown = std::sync::Mutex::new(None);
+        let outcome = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |summary| {
+                    *shown.lock().unwrap() = Some(summary);
+                    std::future::ready(Err(OperatorConfirmError::Declined))
+                },
+            )
+            .await;
+        assert_eq!(code(outcome), "fed_operator_confirmation_refused");
+        shown.into_inner().unwrap().unwrap()
     }
 
     /// Start a watch on `id`; its notices arrive on the returned channel.
@@ -1513,7 +1616,7 @@ mod tests {
                     state: ProofState::Accepted,
                     ..passed(now_ms())
                 },
-                " (release build verified)?",
+                " (release build verified)? It can then use sign-ins and keys and confirm things here.",
                 json!({"state": "accepted"}),
             ),
             (
@@ -1633,9 +1736,9 @@ mod tests {
     #[tokio::test]
     async fn qr_attestation_touch_id_prompt_only_marks_release_phones() {
         for (class, proof, suffix) in [
-            ("phone", false, ""),
-            ("phone", true, " (release build verified)"),
-            ("sim", true, ""),
+            ("phone", false, "? It can then use sign-ins and keys and confirm things here."),
+            ("phone", true, " (release build verified)? It can then use sign-ins and keys and confirm things here."),
+            ("sim", true, "?"),
         ] {
             let f = Fixture::new();
             let service = setup(&f);
@@ -1660,7 +1763,7 @@ mod tests {
             }
             let fingerprint = f.phone.fingerprint();
             let expected = format!(
-                "Pair \"Test phone\" (key {} {}) as a {class} with \"mobile\" access{suffix}?",
+                "Pair \"Test phone\" (key {} {}) as a {class} with \"mobile\" access{suffix}",
                 &fingerprint[..4],
                 &fingerprint[4..8]
             );
@@ -1714,7 +1817,7 @@ mod tests {
             .unwrap();
         let key = f.phone.fingerprint();
         let expected = format!(
-            "Record a verified release build for \"iPhone[31m\" (key {} {})?",
+            "Record a verified release build for \"iPhone[31m\" (key {} {})? It can then use sign-ins and keys and confirm things here.",
             &key[..4],
             &key[4..8]
         );
@@ -2106,7 +2209,7 @@ mod tests {
                 assert!(detail["summary"]
                     .as_str()
                     .unwrap()
-                    .contains("with \"mobile\" access"));
+                    .contains("with \"mobile\" access? It can then use sign-ins and keys and confirm things here."));
                 detail["confirm"].clone()
             }
             other => panic!("expected typed confirmation, got {other:?}"),
@@ -2421,7 +2524,7 @@ mod tests {
                             assert_eq!(
                                 summary,
                                 format!(
-                                    "Pair \"iPhone[31m\" (key {} {}) as a phone with \"mobile[31m\" access?",
+                                    "Pair \"iPhone[31m\" (key {} {}) as a phone with \"mobile[31m\" access? It can then use sign-ins and keys and confirm things here.",
                                     &key[..4],
                                     &key[4..8]
                                 )

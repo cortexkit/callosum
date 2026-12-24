@@ -29,6 +29,19 @@ const SWEEP_SLACK_MS: u64 = 5_000;
 /// this computer could use it (see [`FedStore::cpair_mark_grant_withdrawn`]).
 pub const GRANT_WITHDRAWN: &str = "grant_withdrawn";
 
+/// The `end_detail` of a window that failed because another device paired here
+/// has the other computer's machine id: usually the same computer under its old
+/// key, or a copy of it.
+pub const MACHINE_ALREADY_PAIRED: &str = "machine_already_paired";
+
+/// The paired device that stood in the way of a pairing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct OldDevice {
+    /// Safe to print.
+    pub name: String,
+    pub fingerprint: String,
+}
+
 /// The states a window can be in. Only the first four are active; at most one
 /// active window exists at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,10 +113,14 @@ pub struct CpairWindow {
     pub peer_machine_id: Option<String>,
     /// How an ended window ended, in the watch's words: the `failed` reason
     /// (`commit_mismatch`, `protocol`, `device_changed`, `confirm_failed`,
-    /// `peer_failed`, `interrupted`), who declined or let it expire (`here`,
-    /// `peer`), or for a granted window how the local operator confirmed
-    /// (`prompt`, `typed`).
+    /// `peer_failed`, `interrupted`, `machine_already_paired`), who declined or
+    /// let it expire (`here`, `peer`), or for a granted window how the local
+    /// operator confirmed (`prompt`, `typed`).
     pub end_detail: Option<String>,
+    /// For a window that ended as `machine_already_paired`, the device that has
+    /// the machine id, while it is still paired here. Read with the window, not
+    /// stored in it.
+    pub old_device: Option<OldDevice>,
 }
 
 /// Why a window could not be opened. Nothing changed in the store.
@@ -179,7 +196,31 @@ fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
         peer_machine_id: row.get(15)?,
         end_detail: row.get(16)?,
         hold_expires_at_ms: sql_optional_unsigned(row, 17)?,
+        old_device: None,
     })
+}
+
+/// The device that [`CpairWindow::old_device`] names.
+fn old_device(
+    conn: &rusqlite::Connection,
+    window: &CpairWindow,
+) -> rusqlite::Result<Option<OldDevice>> {
+    let Some(machine_id) = window
+        .peer_machine_id
+        .as_deref()
+        .filter(|_| window.end_detail.as_deref() == Some(MACHINE_ALREADY_PAIRED))
+    else {
+        return Ok(None);
+    };
+    let Some(holder) = machine_id_holder(conn, &window.target.to_hex(), machine_id)? else {
+        return Ok(None);
+    };
+    let holder = PublicKey::from_hex(&holder).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let name = super::paired_devices::paired_device_name_conn(conn, holder)?;
+    Ok(Some(OldDevice {
+        name: super::paired_devices::computer_display_name(holder, name.as_deref().unwrap_or("")),
+        fingerprint: holder.fingerprint(),
+    }))
 }
 
 fn cpair_window_conn(
@@ -195,7 +236,12 @@ fn cpair_window_conn(
         [id],
         cpair_row,
     )
-    .optional()
+    .optional()?
+    .map(|mut window| {
+        window.old_device = old_device(conn, &window)?;
+        Ok(window)
+    })
+    .transpose()
 }
 
 fn cpair_active_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Option<CpairWindow>> {
@@ -699,6 +745,28 @@ impl FedStore {
         Ok(ended)
     }
 
+    /// A window's five minutes are over, measured by elapsed time and not by the
+    /// clock: end it if no attempt owns it yet. Returns whether it has ended,
+    /// now or before.
+    pub(crate) fn cpair_lifetime_over(&self, id: i64, now: u64) -> Result<bool, StoreError> {
+        let (ended_now, over) = with_write_transaction(self, |tx| {
+            let Some(row) = cpair_window_conn(tx, id)? else {
+                return Ok((false, false));
+            };
+            if matches!(row.state, CpairState::Open | CpairState::Held) {
+                return Ok((
+                    end_window(tx, &row, CpairState::Expired, "here", now)?,
+                    true,
+                ));
+            }
+            Ok((false, !row.state.is_active()))
+        })?;
+        if ended_now {
+            self.management_signals.diagnostics_changed();
+        }
+        Ok(over)
+    }
+
     /// `callosum.pairing_cancel` for a computer window. `None` when no window
     /// has that id; otherwise whether an active window was ended.
     pub fn cpair_cancel(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {
@@ -750,7 +818,8 @@ impl FedStore {
     /// `computer`, with the machine id from this session's transcript, and
     /// the window is granted, recording `confirmed_with` (`prompt` or
     /// `typed`). Any refusal ends the window and writes nothing to the roster:
-    /// `expired` past the deadline, `failed {device_changed}` otherwise. The
+    /// `expired` past the deadline, `failed {machine_already_paired}` if another
+    /// row has the machine id, `failed {device_changed}` otherwise. The
     /// refusal's text is for logs; read the window for how it ended.
     ///
     /// `allow_remote_pairing` lets the other computer add phones and apps here.
@@ -866,8 +935,15 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "interrupted", now)?;
                 return Ok(Err("the computer is already paired"));
             }
-            refuse_machine_id_clone_tx(tx, &hex, peer_machine_id)
-                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+            if machine_id_holder(tx, &hex, peer_machine_id.as_str())?.is_some() {
+                // Kept so that reading the window finds the old device.
+                tx.execute(
+                    "UPDATE cpair_windows SET peer_machine_id = ?2 WHERE id = ?1",
+                    rusqlite::params![id, peer_machine_id.as_str()],
+                )?;
+                end_window(tx, &row, CpairState::Failed, MACHINE_ALREADY_PAIRED, now)?;
+                return Ok(Err("another paired device has the computer's machine id"));
+            }
             let granted = roster_cli_compare_and_grant_tx(
                 tx,
                 &hex,
@@ -897,7 +973,15 @@ impl FedStore {
                         bind_session: String::new(),
                         permission_group: None,
                     },
-                )?;
+                )
+                .map_err(|error| match error {
+                    rusqlite::Error::SqliteFailure(..) => error,
+                    // Any other error can quote the names or keys of paired
+                    // devices, and the caller logs the text.
+                    _ => rusqlite::Error::InvalidParameterName(
+                        "the saved paired devices can't take the new one".into(),
+                    ),
+                })?;
             }
             if allow_remote_pairing {
                 let before = super::consent_key::voucher_before(tx, &hex)?;

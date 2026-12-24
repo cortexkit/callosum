@@ -1106,3 +1106,74 @@ fn after_a_restart_the_first_app_starts_with_the_vault_hold() {
     );
     assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
 }
+
+/// An app is paired in its own right. Unpairing the computer that added it
+/// takes neither its access nor its place among the devices that answer this
+/// computer's questions. That is why unpairing a computer names these devices.
+#[test]
+fn an_added_app_stays_paired_and_is_still_asked_after_its_computer_is_unpaired() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    assert!(!rig.held_after_adding(rig.laptop, rig.apps[0]));
+    // The laptop vouches for the app's approval key, and the app offers to
+    // answer the questions of this computer.
+    let key = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let key = crate::approval_public_key::ApprovalKey::parse(
+        key.verifying_key().to_encoded_point(false).as_bytes(),
+    )
+    .unwrap();
+    let generation = |peer| {
+        rig.store
+            .paired_device_snapshot(peer)
+            .unwrap()
+            .unwrap()
+            .ceremony_counter
+    };
+    let vouched = rig.store.approval_key_vouch(
+        rig.laptop,
+        generation(rig.laptop),
+        [3; 16],
+        *rig.apps[0].as_bytes(),
+        Some(&key),
+        || true,
+    );
+    assert!(matches!(
+        vouched,
+        Ok(Some(fed_core::approval_key::Outcome::Stored { .. }))
+    ));
+    assert!(rig
+        .store
+        .presence_set_opt_in(rig.apps[0], generation(rig.apps[0]), true, None)
+        .unwrap());
+
+    rdv_cli_unpair_device(&rig.path, rig.laptop).unwrap();
+    assert!(rig.store.roster_entry(rig.laptop).unwrap().is_none());
+    // The app is still one of the devices that a question is sent to, although
+    // the computer that vouched for its key is gone. The settings that it signs
+    // for every computer are stricter: they no longer count.
+    let asked = rig.store.presence_candidates(None).unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!((asked[0].peer, asked[0].opted_in), (rig.apps[0], true));
+    let status = rig
+        .store
+        .consent_key_status_with_fleet(rig.apps[0], generation(rig.apps[0]))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!status.fleet.fleet_records);
+    let app = rig.store.roster_entry(rig.apps[0]).unwrap().unwrap();
+    assert!(app.effective_verified());
+    assert!(rig
+        .store
+        .remote_pair_vault_hold(rig.apps[0])
+        .unwrap()
+        .is_none());
+    // Afterwards nothing leads from the unpaired computer to its app any more,
+    // so the names have to come before.
+    assert!(rig
+        .store
+        .devices_metadata_many(&[rig.apps[0], rig.phone, rig.other])
+        .unwrap()
+        .iter()
+        .all(|device| device.confirmed_devices.is_empty()));
+}

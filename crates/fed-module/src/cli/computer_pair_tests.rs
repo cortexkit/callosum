@@ -693,6 +693,52 @@ async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
     }
 }
 
+/// A computer that is still paired here under its old key: the person reads
+/// which device to unpair, and how. The other computer says where to look.
+#[tokio::test]
+async fn pair_computer_names_the_old_device_and_the_other_computer_points_here() {
+    const OLD: &str = "9f72ea0cf49536e3c66c787f705186df";
+    for (last, expected) in [
+        (
+            serde_json::json!({"state": "failed", "reason": "machine_already_paired",
+                "old_device": {"name": "Old box", "fingerprint": OLD}}),
+            format!("Not paired: Build box is still paired here under its old key, as \"Old box\". Unpair that first: ck callosum unpair {OLD}. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n"),
+        ),
+        (
+            serde_json::json!({"state": "failed", "reason": "machine_already_paired"}),
+            "Not paired: Build box was still paired here under its old key. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n".to_owned(),
+        ),
+        (
+            serde_json::json!({"state": "failed", "reason": "peer_failed"}),
+            "Not paired: Build box couldn't finish the pairing, or the connection to it was lost. See there for the reason. If Build box reports that it paired, unpair this computer there first. Then start again on both computers.\n".to_owned(),
+        ),
+        (
+            serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
+            "Build box hasn't confirmed that it paired too: if it reports that pairing failed, unpair Build box here first (in the desktop app: Computers, then Unpair) and do what Build box says. Then start again on both computers.\n".to_owned(),
+        ),
+    ] {
+        let ops = FakeOps::new(vec![
+            serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
+            last,
+        ]);
+        let (sender, answers) = tokio::sync::mpsc::channel(4);
+        sender.send("y\n".to_string()).await.unwrap();
+        sender.send("y\n".to_string()).await.unwrap();
+        let mut output = Vec::new();
+        pair_computer(
+            &ops,
+            "Build box",
+            None,
+            &mut TypedLines::Channel(answers),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.ends_with(&expected), "{output}");
+    }
+}
+
 /// The success line says what the new computer can already use: the
 /// automatic shares pairing turned on, by their labels. Only with none does
 /// it say the computer can't use anything yet.

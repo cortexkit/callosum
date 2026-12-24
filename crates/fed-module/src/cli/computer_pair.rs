@@ -295,7 +295,7 @@ pub(crate) async fn pair_computer(
                 writeln!(output, "Paired with {name} on this computer. {access}").map_err(io)?;
                 writeln!(
                     output,
-                    "{name} hasn't confirmed that it paired too: if it reports that pairing failed, unpair {name} here first (in the desktop app: Computers, then Unpair), then start again on both computers."
+                    "{name} hasn't confirmed that it paired too: if it reports that pairing failed, unpair {name} here first (in the desktop app: Computers, then Unpair) and do what {name} says. Then start again on both computers."
                 )
                 .map_err(io)?;
                 return Ok(true);
@@ -313,6 +313,32 @@ pub(crate) async fn pair_computer(
                 writeln!(
                     output,
                     "Not paired: the pairing expired. Start again on both computers."
+                )
+                .map_err(io)?;
+                return Ok(false);
+            }
+            "failed" if event["reason"] == crate::store::MACHINE_ALREADY_PAIRED => {
+                let first = match event["old_device"].as_object() {
+                    Some(old) => format!(
+                        "{name} is still paired here under its old key, as \"{}\". Unpair that first: ck callosum unpair {}.",
+                        fed_core::pairing::display_safe(old["name"].as_str().unwrap_or_default()),
+                        old["fingerprint"].as_str().unwrap_or_default(),
+                    ),
+                    None => format!("{name} was still paired here under its old key."),
+                };
+                writeln!(
+                    output,
+                    "Not paired: {first} If {name} reports that it paired, unpair this computer there too. Then start again on both computers.",
+                )
+                .map_err(io)?;
+                return Ok(false);
+            }
+            // The other computer gave up, or the connection to it was lost.
+            // Only it knows more.
+            "failed" if event["reason"] == "peer_failed" => {
+                writeln!(
+                    output,
+                    "Not paired: {name} couldn't finish the pairing, or the connection to it was lost. See there for the reason. If {name} reports that it paired, unpair this computer there first. Then start again on both computers.",
                 )
                 .map_err(io)?;
                 return Ok(false);

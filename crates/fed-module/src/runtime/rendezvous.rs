@@ -1382,8 +1382,9 @@ impl RendezvousRuntime {
         admission.lock_state().static_expose = peer.expose.clone().into();
         admission.lock_state().share_operations = peer.share_operations.clone().into();
         let roster_entry = match self.shared.store.roster_entry(peer.public_key) {
-            Ok(Some(entry)) => Some(entry),
-            Ok(None) => self.shared.roster.entry(peer.public_key),
+            // Without a stored row the device isn't trusted. Memory may still
+            // hold the row of a device that another process has just unpaired.
+            Ok(entry) => entry,
             Err(error) => {
                 tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(), %error,
                     "roster lookup during peer creation failed; refusing peer");
@@ -1563,7 +1564,7 @@ impl RendezvousRuntime {
             tracing::error!(target: "runtime",
                 device_id = %self.shared.keypair.public().fingerprint(),
                 enrollment_id = %record.enrollment_id,
-                "LOCAL DEVICE KEY IS TOMBSTONED: starting with federation refused. This key can never be un-fenced. To serve again, mint a NEW key (`ck callosum keygen`), enroll it, and repoint device_key_path -- re-enrolling this key file will not clear the fence.");
+                "This computer was removed from its account, so it refuses every other device. Run ck account login to add it again. If this line comes back at the next start, its key can't be used any more: make a new one with ck callosum keygen, enroll with it and set device_key_path to it.");
         }
     }
 
@@ -4554,14 +4555,16 @@ impl RendezvousRuntime {
                 // SUCCESS said nothing. A self-tombstone hard-fences local
                 // membership monotonically (`hard_fenced |= ...`), is durable, and
                 // is replayed on every boot, so the node stops admitting sessions
-                // permanently. No code path clears it -- recovery is re-enrolling a
-                // fresh device key, which is correct for a key reported
-                // compromised but is not something an operator can guess from
-                // silence. Peers simply stop connecting, which reads as a network
-                // fault from both ends.
+                // permanently. The account service doesn't send a computer its
+                // own removal; a removed computer is signed out instead, and
+                // signing in again is all it needs. If the record arrives all
+                // the same, no code path clears it, and only a fresh device key
+                // helps. The line therefore names both, in this order. An
+                // operator can't guess it from silence: peers simply stop
+                // connecting, which reads as a network fault from both ends.
                 tracing::error!(target: "runtime", device_id = %pubkey.fingerprint(),
                     enrollment_id = %record.enrollment_id,
-                    "LOCAL DEVICE KEY TOMBSTONED: this daemon will refuse all federation sessions from now on, including after restart. Nothing clears a self-tombstone. Recovery is a NEW device key: `ck callosum keygen` to a fresh path, `ck callosum enroll --key <that path>`, then point device_key_path at it. Re-enrolling the same key file will not help -- enroll loads the existing key rather than minting one.");
+                    "This computer was removed from its account, so it refuses every other device from now on. Run ck account login to add it again. If this line comes back at the next start, its key can't be used any more: make a new one with ck callosum keygen, enroll with it and set device_key_path to it.");
                 true
             }
             Err(error) => {
