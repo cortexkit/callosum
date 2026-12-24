@@ -1273,7 +1273,7 @@ mod tests {
     #[test]
     fn push_submit_sealed_v3_5_vectors_match_production() {
         let mut cases = sealed_version_vectors(sealed_v3_cases());
-        // The samples of earlier versions stay without the reason.
+        // The published samples for versions 1 and 2 have no reason and don't change.
         for refusal in cases.iter_mut().filter_map(|case| case.get_mut("refusal")) {
             let message = refusal["message"].as_str().unwrap().to_owned();
             if let HandlerOutcome::ErrorWithDetail { detail, .. } = bad(message) {

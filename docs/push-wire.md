@@ -4614,8 +4614,8 @@ pairing. It goes through only if all of this is true:
 - This computer is still its own hub by its very first choice.
 - No other computer has joined it.
 
-Callosum can't tell whether this computer has something of its own. A caller sends
-`after_pairing` only if it has checked that there is nothing.
+Callosum can't tell whether this computer has a Fonso, project or workspace of its
+own. A caller sends `after_pairing` only if it has checked that there is none.
 
 `{"self":true,"after_pairing":true}` steps back to this computer. It goes through
 only if this computer has just joined the other one in this way, the other one
@@ -5170,8 +5170,8 @@ the frame's version. Callosum checks only the frame's version byte and decoded
 length; it never opens the frame, and forwards `sealed_payload_base64` unchanged.
 Go by `detail.reason`, not by the sentence. A newer Callosum may take a version
 that this one refuses, so a sender can keep the alert and submit it again later.
-Every other `fed_bad_request` stays the same on a repeat. Earlier Callosum
-versions send the sentence without `detail`.
+Every other `fed_bad_request` is final: the same request gets it again. Earlier
+Callosum versions send the sentence without `detail`.
 Version 1 is refused with the same code and message as every unknown version,
 regardless of its length. The HTTP JSON contains the six common fields, with
 the target renamed `x25519_pubkey_hex`, and the unchanged `expires_at_ms`
