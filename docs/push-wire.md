@@ -2719,10 +2719,10 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v11/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v12/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
-`{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
+`{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state","online"?,"last_seen_ms"?}],"automatic_shares":[{"module","share","label","description"?}]}`.
 The rows are the account registry names the `ck callosum pair` picker lists,
 limited to computer platforms (`macos`, `windows`, `linux`), without this
 computer's own key, ordered by name. `name` passes through
@@ -2738,6 +2738,23 @@ is `available` until it is paired again; its roster row stays as it is until the
 list for its selected credential. Other params receive `fed_bad_request`; a
 store failure receives `fed_target_unavailable`.
 
+Two optional members of a row say whether that computer is connected to the
+account service, so that a person can tell a computer that will answer from an
+old entry. They are for display only and decide nothing: `state` and the list
+itself don't depend on them.
+
+- `online` (boolean) is what the newest signed row or change for this computer
+  said, on this computer's present connection to the account service.
+- `last_seen_ms` (integer, unix milliseconds) comes from the same row, and only
+  with `online: false`. It is never 0: if the service has never seen the
+  computer, or its number is above 2^53 - 1, the member is absent and
+  `online: false` stands alone.
+
+**Absent `online` means "not known", never "not connected".** Both members are
+absent from every row while this computer has no established connection to the
+account service, and from a row that the service hasn't named on this connection.
+A reader must not guess a state then.
+
 `automatic_shares` lists what computer pairing turns on by itself right now, in
 each module's own words. It is the same for every candidate. Only switches
 declared in the live catalog appear, ordered by module and then share. Each row
@@ -2748,8 +2765,10 @@ An automatic share turns anything on only while its module declares it.
 `callosum.pairing_candidates_watch` is the same query with `delivery: "watch"`
 and `{}` params. The first notice is exactly the read's full snapshot; later
 notices are fresh full snapshots only when their body changes, at most once per
-second. Committed signed-registry, roster and tombstone changes and live catalog
-declaration changes wake the watch; it does not periodically reread the candidate
+second. A new `last_seen_ms` alone sends no notice; the next notice carries it.
+Committed signed-registry, roster and tombstone changes, live catalog
+declaration changes, a computer's changed `online` and the end of the connection
+to the account service wake the watch; it does not periodically reread the candidate
 list. To notice CLI writes from another process, an open watch additionally
 compares SQLite `data_version`
 every 10 seconds on the blocking pool, rereading only when that revision moves.
@@ -4568,3 +4587,4 @@ the test-vector set that publishes them.
 | Reasons for a missing confirmation | `detail.reason` can be `account_without_password` as well ([Why a confirmation is missing](#why-a-confirmation-is-missing)). Such a refusal had `unavailable` before. |
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
+| `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |

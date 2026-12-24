@@ -91,6 +91,7 @@ fn watch_snapshots(
         snapshots(
             updates,
             |snapshot| visible_approval_snapshot(snapshot, &accounts),
+            PartialEq::ne,
             move |body| {
                 let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
                 async move { delivered }
@@ -427,6 +428,7 @@ async fn snapshots_are_throttled_coalesced_and_never_repeated() {
         snapshots(
             rx,
             std::convert::identity,
+            PartialEq::ne,
             move |body| {
                 out.send((
                     Instant::now(),
@@ -484,6 +486,7 @@ fn start_candidates(
     tokio::task::JoinHandle<HandlerOutcome>,
 ) {
     let changes = f.store.management_signals.candidates.subscribe();
+    let online = f.store.management_signals.account_online.subscribe();
     let probe = f.store.external_revision(LOCAL_BACKSTOP);
     let (tx, rx) = mpsc::unbounded_channel();
     let ended = CancellationToken::new();
@@ -492,6 +495,7 @@ fn start_candidates(
         candidates(
             &pairing,
             changes,
+            online,
             probe,
             move |body| {
                 let delivered = tx.send(serde_json::from_slice(&body).unwrap()).is_ok();
@@ -510,10 +514,11 @@ async fn candidate_watch_reads_on_shared_revision_but_not_while_it_is_unchanged(
 
     tokio::time::pause();
     let (signal, changes) = watch::channel(0);
+    let (_online, online) = watch::channel(Default::default());
     let (version, external) = watch::channel(0);
     let (snapshots, _notices) = watch::channel(None);
     let snapshots_read = Cell::new(0);
-    let updates = candidate_updates(changes, external, &snapshots, || {
+    let updates = candidate_updates(changes, online, external, &snapshots, || {
         snapshots_read.set(snapshots_read.get() + 1);
         ready(HandlerOutcome::Response(b"{}".to_vec()))
     });
@@ -552,12 +557,13 @@ async fn candidate_watch_reads_on_shared_revision_but_not_while_it_is_unchanged(
 async fn candidate_watch_folds_a_burst_of_pairing_signals_into_two_reads() {
     use std::future::ready;
     let (signal, changes) = watch::channel(0u64);
+    let (_online, online) = watch::channel(Default::default());
     let (_version, external) = watch::channel(0u64);
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
     let updates = tokio::spawn(async move {
         let (snapshots, _notices) = watch::channel(None);
-        candidate_updates(changes, external, &snapshots, move || {
+        candidate_updates(changes, online, external, &snapshots, move || {
             counted.fetch_add(1, Ordering::SeqCst);
             ready(HandlerOutcome::Response(b"{}".to_vec()))
         })

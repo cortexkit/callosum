@@ -27,6 +27,7 @@ pub(crate) const LOCAL_BACKSTOP: Duration = Duration::from_secs(10);
 #[derive(Default)]
 pub struct Signals {
     candidates: watch::Sender<u64>,
+    pub(crate) account_online: crate::account_online::AccountOnline,
     automatic_shares: watch::Sender<Vec<crate::sharing::AutomaticShareDisplay>>,
     approvals: watch::Sender<u64>,
     join_ack_outbox: watch::Sender<u64>,
@@ -343,6 +344,7 @@ where
             candidates(
                 pairing,
                 runtime.management_signals().subscribe_pairing(),
+                runtime.management_signals().account_online.subscribe(),
                 runtime.external_store_revision(LOCAL_BACKSTOP),
                 emit,
                 ended,
@@ -369,6 +371,7 @@ where
             snapshots(
                 subscription.snapshots.clone(),
                 |snapshot| subscription.visible(snapshot),
+                PartialEq::ne,
                 emit,
                 ended,
             )
@@ -385,10 +388,29 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
     }
 }
 
-/// Send only changed full snapshots, folding updates inside the notice interval.
+/// Whether two candidate lists differ in more than when a device was last
+/// seen. That time moves on by itself and is worth no notice of its own; the
+/// next notice carries the new one.
+fn candidates_differ(a: &Value, b: &Value) -> bool {
+    let without_last_seen = |list: &Value| {
+        let mut list = list.clone();
+        for device in list["devices"].as_array_mut().into_iter().flatten() {
+            if let Some(device) = device.as_object_mut() {
+                device.remove("last_seen_ms");
+            }
+        }
+        list
+    };
+    without_last_seen(a) != without_last_seen(b)
+}
+
+/// Send only changed full snapshots, folding updates inside the notice
+/// interval. `differ` says whether a snapshot is a change from the last one
+/// sent.
 async fn snapshots<T, E, EF>(
     mut updates: watch::Receiver<Option<T>>,
     visible: impl Fn(Option<T>) -> Option<Value>,
+    differ: impl Fn(&Value, &Value) -> bool,
     mut emit: E,
     ended: impl Future<Output = ()>,
 ) -> HandlerOutcome
@@ -398,17 +420,21 @@ where
     EF: Future<Output = bool>,
 {
     tokio::pin!(ended);
+    let changed = |current: &Option<Value>, last: &Option<Value>| match (current, last) {
+        (Some(current), Some(last)) => differ(current, last),
+        (current, last) => current.is_some() != last.is_some(),
+    };
     let mut last = None;
     let mut next = Instant::now();
     loop {
         let snapshot = updates.borrow_and_update().clone();
         let snapshot = visible(snapshot);
-        if snapshot.is_some() && snapshot != last {
+        if snapshot.is_some() && changed(&snapshot, &last) {
             tokio::select! { biased; () = &mut ended => return HandlerOutcome::Streamed, () = tokio::time::sleep_until(next) => {} }
             // Read after the wait so several changes become one current snapshot.
             let current = updates.borrow_and_update().clone();
             let current = visible(current);
-            if current != last {
+            if changed(&current, &last) {
                 if let Some(ref snapshot) = current {
                     let body =
                         serde_json::to_vec(snapshot).expect("management snapshot serializes");
@@ -432,6 +458,7 @@ where
 async fn candidates<E, EF>(
     pairing: &Arc<computer_pairing::LocalPairing>,
     changes: watch::Receiver<u64>,
+    online: watch::Receiver<crate::account_online::Reports>,
     probe: Arc<ExternalRevision>,
     emit: E,
     ended: impl Future<Output = ()>,
@@ -441,17 +468,18 @@ where
     EF: Future<Output = bool>,
 {
     let (snapshots_tx, snapshots_rx) = watch::channel(None);
-    let refresh = candidate_updates(changes, probe.changes(), &snapshots_tx, || async {
+    let refresh = candidate_updates(changes, online, probe.changes(), &snapshots_tx, || async {
         computer_pairing::candidates(Some(pairing), &json!({"params":{}})).await
     });
     tokio::select! {
         outcome = refresh => outcome,
-        outcome = snapshots(snapshots_rx, std::convert::identity, emit, ended) => outcome,
+        outcome = snapshots(snapshots_rx, std::convert::identity, candidates_differ, emit, ended) => outcome,
     }
 }
 
 async fn candidate_updates<Snapshot>(
     mut changes: watch::Receiver<u64>,
+    mut online: watch::Receiver<crate::account_online::Reports>,
     mut external: watch::Receiver<u64>,
     snapshots: &watch::Sender<Option<Value>>,
     read_snapshot: impl Fn() -> Snapshot,
@@ -467,6 +495,7 @@ where
             tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL).await;
         }
         changes.borrow_and_update();
+        online.borrow_and_update();
         external.borrow_and_update();
         let snapshot = read_snapshot().await;
         last_read = Some(Instant::now());
@@ -479,6 +508,7 @@ where
         }
         let changed = tokio::select! {
             changed = changes.changed() => changed,
+            changed = online.changed() => changed,
             changed = external.changed() => changed,
         };
         if changed.is_err() {
