@@ -319,8 +319,9 @@ it by group); add the operation to regular exposure first.
 `ck setup` makes a lone computer its own hub without asking. After that,
 changing or clearing the hub asks for your approval. If two computers already
 run different hubs when they pair, neither switches by itself. Pick the hub to
-keep and run `ck callosum hub set` on the computer that must switch. To move a
-hub's data to another computer, use `ck hub move`.
+keep and run `ck hub join <name or fingerprint>` on the computer that must
+switch. It shows what comes along before you confirm. To move a hub's data to
+another computer, use `ck hub move`.
 
 ### Approve a new device joining your account
 

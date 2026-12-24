@@ -805,6 +805,8 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
 
 /// Three lines if the paired computer chose another hub than this one: which hub
 /// it chose, how to switch this computer to it, and how to keep this one's hub.
+/// The service's `ck hub join` shows what the switch means for the shared data
+/// first; `ck callosum hub set` only changes the choice.
 fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3]> {
     let devices = hub_choices(inventory);
     let device = devices
@@ -838,7 +840,7 @@ fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3
             theirs
         };
         let argument = format!("'{}'", argument.replace('\'', "'\\''"));
-        format!("To switch this computer, run: ck callosum hub set {argument}")
+        format!("To switch this computer, run: ck hub join {argument}")
     } else {
         format!("To switch this computer, pair with {safe_name} first.")
     };
@@ -846,7 +848,7 @@ fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option<[String; 3
         format!("Hub conflict: {computer} chose {safe_name} ({theirs})."),
         switch,
         // The other computer's display names may differ, but fingerprints do not.
-        format!("To keep this computer's hub, run on {computer}: ck callosum hub set {ours}"),
+        format!("To keep this computer's hub, run on {computer}: ck hub join {ours}"),
     ])
 }
 
