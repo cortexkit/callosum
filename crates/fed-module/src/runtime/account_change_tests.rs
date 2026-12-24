@@ -502,38 +502,56 @@ async fn a_refused_list_moves_no_device() {
     computer.finish();
 }
 
-/// Audit finding, fails today: the account removes a device while this computer isn't in the
-/// account itself. The service tells only the devices that are in it then, so when this computer
-/// is back, only the device list shows that the other one is gone.
+/// The account removes a device that is paired here, and the removal itself never reaches this
+/// computer. Only the next device list shows that the device is gone.
+async fn a_missed_removal_ends_trust(label: &str, away: impl AsyncFnOnce(&Computer)) {
+    let computer = Computer::new(label);
+    let (peer, runtime) = computer.paired();
+    let first = computer.sign_in(FIRST);
+    assert!(
+        computer
+            .list(&[row(peer, "in-first", 40, OLD_ADDRESS)], &first)
+            .await
+    );
+    assert!(computer.trusted(peer) && runtime.admission.new_session_allowed());
+    away(&computer).await;
+    let first = computer.sign_in(FIRST);
+    assert!(computer.list(&[], &first).await);
+    assert!(
+        !(computer.trusted(peer) && runtime.admission.new_session_allowed()),
+        "the removed device can still connect"
+    );
+    drop(runtime);
+    computer.finish();
+}
+
+/// Audit finding, fails today: this computer had been removed from the account as well. The
+/// service sends a removal only to the devices that are in the account at that time.
 #[tokio::test]
-async fn audit2_a_device_removed_while_this_computer_was_out_is_not_trusted() {
-    for was_in_another_account in [false, true] {
-        let computer = Computer::new("audit2-missed-removal");
-        let (peer, runtime) = computer.paired();
-        let first = computer.sign_in(FIRST);
-        assert!(
-            computer
-                .list(&[row(peer, "in-first", 40, OLD_ADDRESS)], &first)
-                .await
-        );
-        if was_in_another_account {
-            let second = computer.sign_in(SECOND);
-            assert!(computer.list(&[], &second).await);
-        } else {
-            computer
-                .shared
-                .store
-                .record_removed_computer(FIRST.0, unix_now_ms())
-                .unwrap();
-        }
-        // The person removes the other device from the first account here.
-        let first = computer.sign_in(FIRST);
-        assert!(computer.list(&[], &first).await);
-        assert!(
-            !(computer.trusted(peer) && runtime.admission.new_session_allowed()),
-            "the removed device can still connect; in another account: {was_in_another_account}"
-        );
-        drop(runtime);
-        computer.finish();
-    }
+async fn audit2_a_device_removed_while_this_computer_was_removed_is_not_trusted() {
+    a_missed_removal_ends_trust("audit2-was-removed", async |computer| {
+        computer
+            .shared
+            .store
+            .record_removed_computer(FIRST.0, unix_now_ms())
+            .unwrap();
+    })
+    .await;
+}
+
+/// Audit finding, fails today: this computer was in another account meanwhile.
+#[tokio::test]
+async fn audit2_a_device_removed_while_this_computer_was_in_another_account_is_not_trusted() {
+    a_missed_removal_ends_trust("audit2-was-elsewhere", async |computer| {
+        let second = computer.sign_in(SECOND);
+        assert!(computer.list(&[], &second).await);
+    })
+    .await;
+}
+
+/// Audit finding, fails today: this computer was off for more than 90 days. The service keeps an
+/// undelivered removal no longer than that.
+#[tokio::test]
+async fn audit2_a_device_removed_while_this_computer_was_off_for_months_is_not_trusted() {
+    a_missed_removal_ends_trust("audit2-was-off", async |_| {}).await;
 }
