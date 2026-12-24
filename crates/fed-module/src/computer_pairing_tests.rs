@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v10";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v11";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1212,6 +1212,52 @@ async fn ceremony_cases() -> Vec<Case> {
     cases
 }
 
+/// The candidates while this computer is connected to the account service, and
+/// after that connection has ended.
+async fn account_online_cases() -> Vec<Case> {
+    let f = Fixture::new();
+    synced_registry(&f);
+    let pairing = LocalPairing::from_store(f.path.clone(), Arc::clone(&f.store), f.local.public());
+    let row = |device: PublicKey, online, last_seen_ms: u64| fed_core::rdv::RegistryRow {
+        x25519_pubkey_hex: device.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: String::new(),
+        platform: String::new(),
+        capabilities: Vec::new(),
+        candidates: Vec::new(),
+        last_seen_ms: last_seen_ms.into(),
+        online,
+        reenrolled_after_tombstone: false,
+        enrollment_id: String::new(),
+        supersession_generation: None,
+    };
+    let online = &f.store.management_signals.account_online;
+    online.replace(
+        f.store.qr_account_binding().unwrap().as_deref(),
+        &[
+            row(available(), true, 1_790_000_000_000),
+            row(paired(), false, 1_789_000_000_000),
+            row(pending(), false, 0),
+        ],
+    );
+    let connected = run(
+        "candidates_account_connected",
+        &pairing,
+        &direct(),
+        candidates_request(),
+    )
+    .await;
+    online.clear();
+    let ended = run(
+        "candidates_account_not_connected",
+        &pairing,
+        &direct(),
+        candidates_request(),
+    )
+    .await;
+    vec![connected, ended]
+}
+
 /// A safety level that never changes.
 struct SameLevel;
 
@@ -1730,11 +1776,12 @@ async fn generated_cases() -> String {
         .await,
     );
     cases.extend(alfonso_cases().await);
+    cases.extend(account_online_cases().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v10",
+            version: "computer-pairing-ops-v11",
             cases,
         })
         .unwrap()
@@ -1810,21 +1857,25 @@ async fn vectors_match_production() {
     )
     .unwrap();
     let v5 = v5["cases"].as_array().unwrap();
-    let v9: Value = serde_json::from_slice(
-        &std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test-vectors/computer-pairing-ops-v9/cases.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let v9 = v9["cases"].as_array().unwrap();
+    let published = |version: &str| {
+        let path = format!("../../test-vectors/computer-pairing-ops-{version}/cases.json");
+        let bytes = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)).unwrap();
+        let document: Value = serde_json::from_slice(&bytes).unwrap();
+        document["cases"].as_array().unwrap().clone()
+    };
+    let (v9, v10) = (published("v9"), published("v10"));
     assert_eq!(v9.len(), v5.len() + 2);
-    assert_eq!(cases.len(), v9.len() + 11);
+    assert_eq!(v10.len(), v9.len() + 11);
     assert_eq!(
-        cases[..v9.len()],
+        v10[..v9.len()],
         v9[..],
         "v10 only adds cases to the end of v9"
+    );
+    assert_eq!(cases.len(), v10.len() + 2);
+    assert_eq!(
+        cases[..v10.len()],
+        v10[..],
+        "v11 only adds cases to the end of v10"
     );
     for (now, before) in cases.iter().zip(v5) {
         let mut previous_shape = now.clone();
@@ -1873,16 +1924,25 @@ async fn vectors_match_production() {
 
 #[test]
 fn vector_checksums() {
-    let manifest = std::fs::read_to_string(vector_path("SHA256SUMS")).unwrap();
+    for version in ["v10", "v11"] {
+        check_vector_checksums(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../test-vectors/computer-pairing-ops-{version}")),
+        );
+    }
+}
+
+fn check_vector_checksums(dir: &Path) {
+    let manifest = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     let mut named = Vec::new();
     for line in manifest.lines() {
         let (digest, name) = line.split_once("  ").expect("sha256sum line format");
-        let content = std::fs::read(vector_path(name)).unwrap();
+        let content = std::fs::read(dir.join(name)).unwrap();
         assert_eq!(hex::encode(Sha256::digest(&content)), digest, "{name}");
         named.push(name.to_string());
     }
     named.sort_unstable();
-    let mut on_disk: Vec<_> = std::fs::read_dir(vector_path(""))
+    let mut on_disk: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .filter(|name| name != "SHA256SUMS")

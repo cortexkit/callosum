@@ -5,6 +5,10 @@ mod devices_read_lan_order {
     include!("../rdv_control_devices_read_tests.rs");
 }
 
+mod account_online {
+    include!("../rdv_control_account_online_tests.rs");
+}
+
 mod snapshot_retention {
     include!("../rdv_snapshot_retention_tests.rs");
 }
