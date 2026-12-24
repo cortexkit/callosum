@@ -772,8 +772,10 @@ or when the computer kept nothing of the request, the person signs in again: a n
 challenge and registration with the same three keys and platform answers with the
 computer's own request, if that one still waits or is active, with fresh tokens for
 both halves and without a second approval. `enroll_conflict` remains when one of the
-three keys differs, when an account key was used up by a removal, or when the
-Connected Devices half has renewed its token since.
+three keys differs, or when the Connected Devices half has renewed its token since.
+409 `key_retired` means that the account machine key was in use before, in this or
+another account, and isn't live anywhere now, for example after a removal: the
+computer has to make a new one.
 
 A pair view has `roster: "pair"`, the Connected Devices X25519 public key as
 `device_id`, both Connected Devices public keys, and
@@ -1303,7 +1305,7 @@ online, plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone` and
   one `registry_delta` per device per 10 s window: later updates replace the
   pending one in place, and the window flushes at its end.
 - `generation` (a decimal string) increments with each accepted candidate-set
-  write. Deltas carry the full new candidate set.
+  write; §5.6 has the exception. Deltas carry the full new candidate set.
 - The device cap is 50 per account (`enroll_limit`). Registry reads exist only
   as signed snapshots and deltas over the WS.
 
@@ -1469,7 +1471,11 @@ public IP in `lan_candidates` is rejected `bad_request`. The DO records the
 device's `public_candidates` as `self_reported`, always includes the `relay`
 candidate, and assigns generation, observed_at and expires. Candidates expire
 after 24 h without refresh. The DO immediately sends the signed canonical row to
-the sender.
+the sender. If the addresses are the stored ones and less than 12 of their 24
+hours have passed, the DO writes nothing: the sender still gets its row, but
+`generation`, `observed_at_ms` and `expires_at_ms` stay as they were. A device
+that sends its addresses again at least every 12 hours therefore never loses
+them.
 
 **The DO does not stamp an observed public candidate from the WS source IP and
 `listen_port`.** `observed_ip:listen_port` is right only for a listener sitting
@@ -2061,8 +2067,8 @@ Redemption runs independently of the peer's manager serve path, so a missing
 `relay_ready` cannot delay accepted TCP hellos, further grants, controls, or
 activation. A completed relay leg competes with any live leg under the ordinary
 duplicate-session arbitration, which does not depend on the carrier (§10); the
-loser receives `fed_duplicate_session`. Session health is not a reason to
-refuse a grant. Callosum permits at most two pending grant redemptions per
+loser receives `fed_duplicate_session`, and an older leg on which the opener no
+longer answers gives way. Session health is not a reason to refuse a grant. Callosum permits at most two pending grant redemptions per
 peer, with one in-flight redemption per pipe. Excess or duplicate grants are
 refused with a logged reason rather than queued. Removal, revocation and
 shutdown cancel pending redemptions; dormancy keeps its original hard
@@ -2235,12 +2241,14 @@ is plain and unsigned, because it carries no account state. Codes:
 `not_initiator`, `duplicate_rejected`, `enroll_conflict`, `enroll_limit`,
 `bad_request`, `internal`.
 
-A `candidate_update` is refused only with `bad_request`. The same
+A malformed `candidate_update` is refused with `bad_request`. The same
 advertisement would be refused again, so the client ends the control
 session and reconnects, and repeated refusals reach its health surface.
-Should a server answer one with `rate_limited` or `internal`, the client
-keeps the session and resends its current advertisement after
-`retry_after_ms`.
+A device may change its addresses 30 times at once, and then 120 times an
+hour. A change beyond that is refused with `rate_limited`, always with
+`retry_after_ms`, and the session stays open. After `rate_limited` or
+`internal`, the client keeps the session and sends its current advertisement
+again after `retry_after_ms`.
 
 ### 8.2 Authority table
 
@@ -2273,6 +2281,7 @@ Everything else from a device is `bad_request` or `4008`.
 | 4009 | frame cap exceeded |
 | 4010 | pressure: relay capacity policy, partition-equivalent (§7.2) |
 | 4011 | the account was deleted (control and relay; §3.3, §5.8) |
+| 4012 | the device sent more than 600 messages in one minute (control). The service has processed the messages up to that point, and counts anew on each connection. The client connects again as after a lost connection and sends what is still open |
 | 426 (HTTP) | no common subprotocol version (control upgrade), or a retired HTTP endpoint ("Versioning") |
 
 ## 10. Companion changes to fed-wire
@@ -2284,13 +2293,15 @@ device-to-device protocol. They are specified in fed-wire and summarized here.
    per dial attempt. The session arbitration order below replaces any
    wall-clock or "newer" notion:
    1. A rekey replacement per fed-wire §3.5 always wins.
-   2. For two live non-rekey sessions to the same peer static where both
+   2. An older session on which the peer no longer answers gives way to the
+      new one (fed-wire §2.1).
+   3. For two live non-rekey sessions to the same peer static where both
       carried attempt ids, both sides keep the session whose attempt id is
       lexicographically lower. This is deterministic, independent of the
       carrier, and computed identically on both ends. They close the other
       session with `bye {code:"fed_duplicate_session"}` before any re-hello
       or re-export effects.
-   3. Without attempt ids, fed-wire §2.1's lower-initiator rule applies
+   4. Without attempt ids, fed-wire §2.1's lower-initiator rule applies
       unchanged.
 
    A joiner MUST NOT emit re-hello or re-export side effects for a session it

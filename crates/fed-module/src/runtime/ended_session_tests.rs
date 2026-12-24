@@ -329,6 +329,7 @@ async fn an_answer_about_a_change_that_is_being_saved_stays_true_on_the_next_ses
             ActivePeerSession {
                 candidate: candidate("b"),
                 handle: harness.handle.clone(),
+                last_heard: just_heard(),
                 task,
                 notices: mpsc::channel(1).1,
                 carrier: CarrierKind::Tcp,

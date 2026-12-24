@@ -1646,7 +1646,8 @@
             result,
             LedgerAdmitResult {
                 decision: LedgerAdmitDecision::LedgerFull {
-                    reservation_driven: true
+                    reservation_driven: true,
+                    lasting: false,
                 },
                 committed: false,
             }
@@ -1718,7 +1719,8 @@
                 .filter(|result| matches!(
                     result.decision,
                     LedgerAdmitDecision::LedgerFull {
-                        reservation_driven: true
+                        reservation_driven: true,
+                        lasting: false,
                     }
                 ))
                 .count(),

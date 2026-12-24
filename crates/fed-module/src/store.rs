@@ -1543,8 +1543,13 @@ pub enum LedgerAdmitDecision {
     /// The store shows the device as removed (unpaired, retired or
     /// tombstoned); nothing was admitted.
     PeerRemoved,
+    /// A limit is reached, and nothing the device has confirmed is left to
+    /// delete.
     LedgerFull {
         reservation_driven: bool,
+        /// Also full once every change under way has finished, so only
+        /// confirmations or a higher limit help.
+        lasting: bool,
     },
     Busy,
 }
@@ -2467,6 +2472,7 @@ source_files!(
         "store/device_access.rs",
         "store/store_import_gate_tests.rs",
         "store/store_ledger_read_tests.rs",
+        "store/store_ledger_room_tests.rs",
         "store/store_registry_cleanup_tests.rs",
         "store/store_retention_tests.rs",
         "store/store_schema_index_tests.rs",

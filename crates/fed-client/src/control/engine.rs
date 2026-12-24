@@ -1455,7 +1455,6 @@ where
                 }
             } else if refusal.of_type == "candidate_update" {
                 if !candidate_update_refusal_is_transient(&refusal.code) {
-                    // The rendezvous refuses a candidate_update only with
                     // `bad_request` (rdv-wire.md section 8.1): the same
                     // advertisement would be refused again, so the session
                     // restarts, and repeated refusals mark the rendezvous

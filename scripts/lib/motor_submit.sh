@@ -66,7 +66,10 @@ motor_submit() (
     printf -v run '%q ' "$@"
     # Stream gate progress, then print the full per-suite logs, not only the
     # failed-log tails in the summary. Keep build output outside read-only siblings.
+    # With full debug information, one compiler process of the tests needs almost
+    # 12 GB of memory; line tables are enough for a backtrace.
     printf -v command 'set -o pipefail;
+export CARGO_PROFILE_DEV_DEBUG=line-tables-only;
 export CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 SUBCONSCIOUS_ROOT=%q CALLOSUM_SUBC_TARGET_DIR="$PWD/target/subc";
 mkdir -p target || exit 1;
 rustc --version; cargo --version;
