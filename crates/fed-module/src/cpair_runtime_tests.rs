@@ -428,6 +428,7 @@ fn shorten_hold(hub: &CpairHub, deadline: Duration) {
 fn failed(reason: &str) -> WatchState {
     WatchState::Failed {
         reason: reason.into(),
+        old_device: None,
     }
 }
 
@@ -1169,9 +1170,7 @@ async fn cpair_withdrawn_grant_is_reported_failed_to_local_watchers() {
         recv_terminal(&mut peer).await,
         CpairFrame::Bye(ByeCode::Failed)
     );
-    let withdrawn = WatchState::Failed {
-        reason: "grant_withdrawn".into(),
-    };
+    let withdrawn = failed("grant_withdrawn");
     let status = tokio::time::timeout(
         Duration::from_secs(30),
         watch.wait_for(WatchState::is_terminal),
@@ -1453,8 +1452,8 @@ impl Computer {
     }
 }
 
-/// Both operators confirm; returns once both computers report the pairing.
-async fn pair_computers(a: &Computer, b: &Computer) {
+/// Both operators confirm. Returns the windows of `a` and `b`.
+async fn confirm_on_both(a: &Computer, b: &Computer) -> (i64, i64) {
     *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
     a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
     // The operations a person uses, so every check in front of the store runs too.
@@ -1469,6 +1468,12 @@ async fn pair_computers(a: &Computer, b: &Computer) {
             subc_client_rs::HandlerOutcome::Response(_)
         ));
     }
+    (id_a, id_b)
+}
+
+/// Both operators confirm; returns once both computers report the pairing.
+async fn pair_computers(a: &Computer, b: &Computer) {
+    let (id_a, id_b) = confirm_on_both(a, b).await;
     for (computer, id) in [(a, id_a), (b, id_b)] {
         let state = computer.wait_status(id, WatchState::is_terminal).await;
         assert!(matches!(state, WatchState::Paired { .. }), "{state:?}");
@@ -2632,18 +2637,44 @@ async fn a_computer_with_a_new_key_names_its_old_device_and_pairs_once_that_is_g
     };
     let new_key = again.public();
     let a2 = Computer::new(again, &[(b.key(), "Computer B")], 0xaa).await;
-    let binding = b.store.qr_account_binding().unwrap().unwrap();
-    let devices = [(b.key(), "This computer"), (new_key, "Computer A again")];
-    b.store
-        .rdv_apply_authoritative_registry_snapshot_bound(
-            &devices.map(|(key, _)| (key, &[][..], None, None, false)),
-            3,
-            &devices.map(|(key, _)| (key, "linux")),
-            &devices,
-            Some(&binding),
-            &[],
-        )
-        .unwrap();
+    b.observe_account(&[(new_key, "Computer A again", "linux")])
+        .await;
+
+    let (id_a, id_b) = confirm_on_both(&a2, &b).await;
+    let ended = b.wait_status(id_b, WatchState::is_terminal).await;
+    let expected = WatchState::Failed {
+        reason: crate::store::MACHINE_ALREADY_PAIRED.into(),
+        old_device: Some(crate::store::OldDevice {
+            name: "Computer A".into(),
+            fingerprint: a.key().fingerprint(),
+        }),
+    };
+    assert_eq!(ended, expected);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ended.to_bytes()).unwrap(),
+        serde_json::json!({
+            "state": "failed", "reason": "machine_already_paired",
+            "old_device": {"name": "Computer A", "fingerprint": a.key().fingerprint()},
+        })
+    );
+    assert_eq!(b.roster(a.key()).unwrap().0, "local_verified");
+    assert!(b.roster(new_key).is_none());
+    // The same after a restart, and without the device once it's gone.
+    let (_, hub) = b.restart();
+    assert_eq!(*hub.watch(id_b).unwrap().unwrap().borrow(), expected);
+    // The other computer has saved its half and hears of no failure, as its
+    // text says.
+    assert!(matches!(
+        a2.wait_status(id_a, WatchState::is_terminal).await,
+        WatchState::Paired { .. }
+    ));
+
+    crate::cli::unpair::unpair(&b.store_path, &a.key().fingerprint()).unwrap();
+    assert_eq!(
+        *b.restart().1.watch(id_b).unwrap().unwrap().borrow(),
+        failed("machine_already_paired")
+    );
+    crate::cli::unpair::unpair(&a2.store_path, &b.key().fingerprint()).unwrap();
     pair_computers(&a2, &b).await;
 }
 

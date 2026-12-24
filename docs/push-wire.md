@@ -2701,7 +2701,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v10/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v11/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -2793,7 +2793,7 @@ each change, and ends after a terminal state. An unknown id receives
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
-| `failed` (terminal) | `reason` | See below |
+| `failed` (terminal) | `reason`, `old_device` (only with `machine_already_paired`) | See below |
 
 `reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
 under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
@@ -2803,9 +2803,19 @@ broke or timed out), `peer_failed` (the other computer's
 `fed_pairing_failed`, or the connection dropped mid-exchange),
 `interrupted` (the window was owned or consumed when this computer restarted
 or shut down, or a local store write failed after the claim; nothing reopens
-it) and `grant_withdrawn` (the local grant committed, but the other computer
+it), `grant_withdrawn` (the local grant committed, but the other computer
 was unpaired, removed from the account or retired before its admission took effect; the
-other computer is sent `fed_pairing_failed`).
+other computer is sent `fed_pairing_failed`) and `machine_already_paired`.
+
+`machine_already_paired` means that another device paired here has the other
+computer's machine id. That is usually the same computer under its old key, for
+example after it was set up again. `old_device: {name, fingerprint}` is that
+device; it is missing once the device is unpaired. Nothing here can tell an old
+key from a second computer that was copied from the first, so callosum never
+removes the old device itself: the person unpairs it and starts again. The other
+computer is sent `fed_pairing_failed`. It has usually saved its own half by then
+and shows `paired`; otherwise it shows `peer_failed`. In both cases its half has
+to be unpaired too before the next attempt.
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
 "match": <boolean>, "allow_remote_pairing": <optional boolean>, "app": <optional object>}` and replies
@@ -4503,3 +4513,4 @@ the test-vector set that publishes them.
 | `android-proof-v1.1` | Added `session_proven` to the reply of `callosum.own_proof_read`: whether the session that asks is proven. The other samples of `android-proof-v1` are unchanged. |
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |
+| `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |

@@ -507,28 +507,39 @@ pub(super) fn pairing_roster_repair(
     Ok(())
 }
 
-/// Refuse a ceremony that would bind a machine id another roster row holds.
+/// The key of another roster row that holds this machine id. A ceremony must
+/// not bind the id a second time.
 ///
 /// Every row counts, whatever its provenance: a `Local(Pending)` or revoked
 /// row still holds its id, and the repair for a stale row is to retire it.
 /// Two live keys claiming one id is either a clone (one `adopt` run on two
 /// machines; the repair is a new machine id on one of them) or a re-key whose
-/// old row was never retired. The refusal is an error, so the transaction
-/// rolls back and the ceremony writes nothing. The unique index would also
-/// refuse, but only with a raw constraint message.
-pub(super) fn refuse_machine_id_clone_tx(
+/// old row was never retired. Nothing here tells the two apart, so the old row
+/// is never removed without the person. The unique index would also refuse, but
+/// only with a raw constraint message.
+pub(super) fn machine_id_holder(
+    conn: &rusqlite::Connection,
+    peer_pubkey_hex: &str,
+    machine_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT peer_pubkey_hex FROM roster
+         WHERE peer_machine_id = ?1 AND peer_pubkey_hex != ?2",
+        rusqlite::params![machine_id, peer_pubkey_hex],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+/// Refuse a ceremony whose machine id another row holds. The refusal is an
+/// error, so the transaction rolls back and the ceremony writes nothing.
+#[cfg(test)]
+fn refuse_machine_id_clone_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,
     machine_id: &MachineId,
 ) -> Result<(), StoreError> {
-    let holder: Option<String> = transaction
-        .query_row(
-            "SELECT peer_pubkey_hex FROM roster
-             WHERE peer_machine_id = ?1 AND peer_pubkey_hex != ?2",
-            rusqlite::params![machine_id.as_str(), peer_pubkey_hex],
-            |row| row.get(0),
-        )
-        .optional()
+    let holder = machine_id_holder(transaction, peer_pubkey_hex, machine_id.as_str())
         .map_err(|error| StoreError::Backend(format!("read machine id holder: {error}")))?;
     match holder {
         None => Ok(()),

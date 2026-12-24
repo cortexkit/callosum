@@ -1089,9 +1089,9 @@ and the peer receives `fed_suspended`.
 
 1. Unpair the old device with `ck callosum unpair <name or fingerprint>`
    (add `--yes` without a terminal). Unpairing removes the device from this
-   computer's device settings and retires its roster row together. If its
-   machine ID is still bound to an old roster row afterwards, retire that
-   row before pairing the new computer.
+   computer's device settings and retires its roster row together. If the
+   pairing then still fails with `machine_already_paired`, it names the device
+   that has the machine ID: unpair that one too.
 2. Pair the new device: use `ck callosum pair --computer <name or fingerprint>`
    for another computer, or `ck callosum pair --qr --class phone`
    for a phone, with `--group <group>` if it had a permission group. Compare what both devices show and approve the pairing through
