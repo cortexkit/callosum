@@ -2270,6 +2270,7 @@ Everything else from a device is `bad_request` or `4008`.
 | 4004 | grant side consumed, pipe retired, or pipe uninitialized |
 | 4005 | peer side closed (relay) |
 | 4008 | protocol violation: seq replay, authority violation, schema |
+| 4008 `message_rate` | the device sent more than 600 messages in one minute on this control connection. The count starts anew with each connection, and the messages before the close count. A client reconnects as after a lost connection, with a growing wait |
 | 4009 | frame cap exceeded |
 | 4010 | pressure: relay capacity policy, partition-equivalent (§7.2) |
 | 4011 | the account was deleted (control and relay; §3.3, §5.8) |
