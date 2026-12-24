@@ -1687,24 +1687,47 @@ pub(super) fn delete_peer_projections_conn(
     conn: &rusqlite::Transaction<'_>,
     peer_hex: &str,
 ) -> rusqlite::Result<()> {
-    for table in [
-        "fed_exposure",
-        "peer_sharing",
-        "cpair_peer_evidence",
-        "rdv_registry_platform",
-        "rdv_registry_approval_keys",
-    ]
-    .into_iter()
-    .chain(super::device_access::PAIRING_TABLES.iter().copied())
+    for table in ["fed_exposure", "peer_sharing", "cpair_peer_evidence"]
+        .into_iter()
+        .chain(super::device_access::PAIRING_TABLES.iter().copied())
     {
-        if table_exists(conn, table)? {
-            conn.execute(
-                &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
-                [peer_hex],
-            )?;
+        delete_peer_rows(conn, table, peer_hex)?;
+    }
+    // These two hold what the account says about the device, not what was
+    // decided on this computer. While the account still lists the device, they
+    // stay: without them it could be neither offered nor paired again until the
+    // account service happens to send its row the next time.
+    if !account_lists(conn, peer_hex)? {
+        for table in ["rdv_registry_platform", "rdv_registry_approval_keys"] {
+            delete_peer_rows(conn, table, peer_hex)?;
         }
     }
     super::consent_key::delete_peer_keys(conn, peer_hex, None, sql_integer(now_unix_ms())?)
+}
+
+/// Delete the peer's rows. A store from before the table has none.
+fn delete_peer_rows(
+    conn: &rusqlite::Connection,
+    table: &str,
+    peer_hex: &str,
+) -> rusqlite::Result<()> {
+    if table_exists(conn, table)? {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE peer_pubkey_hex = ?1"),
+            [peer_hex],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether the account's signed device list, as saved here, has the device.
+fn account_lists(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
+    Ok(table_exists(conn, "qr_account_devices")?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM qr_account_devices WHERE peer_pubkey_hex = ?1)",
+            [peer_hex],
+            |row| row.get(0),
+        )?)
 }
 
 pub(super) fn roster_entry_conn(

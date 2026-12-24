@@ -2602,33 +2602,63 @@ async fn audit_a_computer_with_a_new_key_and_its_old_machine_id_pairs() {
 /// Unpairing a computer and pairing it again, with nothing else in
 /// between, as the texts of `ck callosum pair --computer` tell a person to do.
 #[tokio::test]
-async fn audit_an_unpaired_computer_is_offered_again_at_once() {
+async fn an_unpaired_computer_is_offered_and_pairs_again_at_once() {
     let (a, b) = pair().await;
     pair_computers(&a, &b).await;
-    let open = serde_json::json!({"method": crate::UNPAIR_OPERATION, "params": {"fingerprint": b.key().fingerprint()}});
-    let reply = crate::computer_pairing::handle_value(
-        Some(&a.pairing()),
-        Some(&subc_protocol::Principal::Direct),
-        &open,
-    )
-    .await;
-    assert!(matches!(reply, subc_client_rs::HandlerOutcome::Response(_)));
-    let listed = crate::store::rdv_cli_pairing_candidates(&a.store_path, a.key())
-        .unwrap()
-        .devices
-        .into_iter()
-        .find(|device| device.public_key == b.key())
-        .map(|device| device.state.as_str().to_owned());
-    assert_eq!(
-        (listed.as_deref(), a.hub.open(b.key()).is_ok()),
-        (Some("available"), true)
-    );
+    for (computer, peer) in [(&a, &b), (&b, &a)] {
+        let request = serde_json::json!({
+            "method": crate::UNPAIR_OPERATION,
+            "params": {"fingerprint": peer.key().fingerprint()},
+        });
+        let reply = crate::computer_pairing::handle_value(
+            Some(&computer.pairing()),
+            Some(&subc_protocol::Principal::Direct),
+            &request,
+        )
+        .await;
+        assert!(matches!(reply, subc_client_rs::HandlerOutcome::Response(_)));
+        assert!(computer.roster(peer.key()).is_none());
+        assert_eq!(computer.offered(peer.key()), "available");
+    }
+    pair_computers(&a, &b).await;
+}
+
+/// What the account says about a device outlives an unpair only as long as the
+/// account has the device.
+#[tokio::test]
+async fn an_unpaired_computer_is_forgotten_when_the_account_removes_it() {
+    for by_snapshot in [true, false] {
+        let (a, b) = pair().await;
+        let account = [(b.key(), "Computer B", "linux")];
+        a.observe_account(&account).await;
+        pair_computers(&a, &b).await;
+        let saved = || -> i64 {
+            rusqlite::Connection::open(&a.store_path)
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1)
+                          + (SELECT COUNT(*) FROM rdv_registry_approval_keys WHERE peer_pubkey_hex = ?1)",
+                    [b.key().to_hex()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(saved(), 2);
+        crate::cli::unpair::unpair(&a.store_path, &b.key().fingerprint()).unwrap();
+        assert_eq!(saved(), 2, "the account still lists it");
+        if by_snapshot {
+            a.observe_account(&[]).await;
+        } else {
+            a.store.rdv_withdraw_registry_peer(b.key()).unwrap();
+        }
+        assert_eq!(saved(), 0, "by snapshot: {by_snapshot}");
+    }
 }
 
 /// A phone that is unpaired here can be added again through another
 /// computer without waiting for the next connection to the account service.
 #[tokio::test]
-async fn audit_an_unpaired_phone_can_be_added_again_through_another_computer() {
+async fn an_unpaired_phone_can_be_added_again_through_another_computer() {
     let (computer, phone) = computer_with_phone().await;
     computer
         .observe_account(&[(phone, "Test phone", "ios")])

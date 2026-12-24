@@ -2746,9 +2746,9 @@ ever reaches a local caller: `callosum.unpair` is never federated, so it never
 passes through the federation relay's reserved `fed_*` error handling. A
 storage failure receives
 `fed_target_unavailable`; its message says whether the profile entry was
-already removed, and calling unpair again finishes the retirement. Retiring the
-row also drops the peer's registry name until the next registry sync, so the
-computer can be missing from `pairing_candidates_read` until then.
+already removed, and calling unpair again finishes the retirement. What the
+account says about the device stays, so an unpaired computer that is still in the
+account is at once `available` in `pairing_candidates_read`.
 
 ## Local computer pairing ceremony: `callosum.pairing_computer_open`, `pairing_computer_watch`, `pairing_computer_confirm`, `pairing_cancel`
 
