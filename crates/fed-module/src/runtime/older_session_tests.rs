@@ -6,7 +6,7 @@ use super::{restart_goodbye_tests::Instance, *};
 use cortexkit_fed_client::{ClientCoordinator, ClientStore, LeafDialConfig, LinkStatus};
 use fed_app_stdio::MemoryStore;
 use fed_core::{session::FEATURE_ECHO_V1, time::SleepClock};
-use std::{net::SocketAddr, sync::atomic::AtomicUsize};
+use std::{future::Future, net::SocketAddr, sync::atomic::AtomicUsize};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -387,6 +387,9 @@ async fn two_computers_are_connected_again_soon_after_one_changed_its_network() 
     );
 }
 
+const LOWER: &str = "0000000000000000000000000000000a";
+const HIGHER: &str = "0000000000000000000000000000000b";
+
 /// The two ends of an established connection that `id` names.
 async fn connection(id: &str) -> [PreparedSession; 2] {
     let keys = [(); 2].map(|()| Arc::new(DeviceKeypair::generate().unwrap()));
@@ -464,6 +467,67 @@ impl Computer {
             .await;
     }
 
+    /// Get `connection`, and then each other one whose hello is finished, as the
+    /// manager's own loop does.
+    async fn gets_first(&mut self, connection: PreparedSession) {
+        self.gets(connection).await;
+        while let Some(joined) = self.manager.preparations.join_next_with_id().await {
+            if let Some(connection) = self.manager.finish_preparation(joined) {
+                self.gets(connection).await;
+            }
+        }
+    }
+
+    /// The hello of `connection` finishes while the manager does something else.
+    fn finishes(&mut self, connection: impl Future<Output = PreparedSession> + Send + 'static) {
+        let hello = async move { Some(connection.await) };
+        self.manager.preparations.spawn(hello);
+    }
+
+    /// The name of the other computer in this one's store.
+    fn peer(&self) -> String {
+        self.manager.peer().public_key.fingerprint()
+    }
+
+    /// This computer sent `other` its change `seq` and doesn't know the outcome.
+    fn has_open_change(&self, other: &Computer, seq: u64) -> EffectRef {
+        let store = &self.harness.store;
+        let effect = EffectRef {
+            incarnation: store.incarnation().to_string(),
+            seq,
+        };
+        let epoch = other.harness.store.ledger_epoch();
+        store
+            .send_log_intent(&self.peer(), INC_B, epoch, &effect, "remote", "mutate")
+            .unwrap();
+        effect
+    }
+
+    /// This computer ran `effect` for the other one and recorded `outcome`.
+    fn ran(&self, effect: &EffectRef, outcome: &[u8]) {
+        let (store, peer) = (&self.harness.store, self.peer());
+        store
+            .ledger_admit_typed(&peer, effect, 1 << 24, 4096, 1 << 30, 0, None, &mut || true)
+            .unwrap();
+        store
+            .ledger_record(&peer, effect, "response", outcome, false, 0)
+            .unwrap();
+    }
+
+    /// What this computer knows about its own change.
+    fn knows(&self, effect: &EffectRef) -> (String, Option<Vec<u8>>) {
+        let row = self.harness.store.send_log_get(effect).unwrap().unwrap();
+        (row.state, row.outcome_body)
+    }
+
+    async fn end(mut self) {
+        if let Some(active) = self.active.take() {
+            active.handle.fence();
+            let _ = active.task.await;
+        }
+        self.harness.cleanup();
+    }
+
     fn kept(&self) -> Option<&str> {
         self.active
             .as_ref()?
@@ -473,13 +537,194 @@ impl Computer {
     }
 }
 
+/// As [`connection`], between these two computers: each hello names the ledger
+/// that then answers.
+async fn connection_between(dialer: &Computer, other: &Computer, id: &str) -> [PreparedSession; 2] {
+    let [mut near, mut far] = connection(id).await;
+    near.negotiated.peer_ledger_epoch = other.harness.store.ledger_epoch().into();
+    far.negotiated.peer_ledger_epoch = dialer.harness.store.ledger_epoch().into();
+    [near, far]
+}
+
+/// The other end of a connection, where the test plays the peer.
+struct PlayedEnd {
+    end: PreparedSession,
+    records: RecordReader,
+    frames: FrameAssembler,
+    arrived: VecDeque<FedFrame>,
+}
+
+impl PlayedEnd {
+    fn new(end: PreparedSession) -> Self {
+        Self {
+            end,
+            records: RecordReader::new(),
+            frames: FrameAssembler::new(1 << 20),
+            arrived: VecDeque::new(),
+        }
+    }
+
+    /// The next frame that isn't a keepalive.
+    async fn next(&mut self) -> FedHeader {
+        loop {
+            while let Some(frame) = self.arrived.pop_front() {
+                if !matches!(frame.header, FedHeader::Keepalive { .. }) {
+                    return frame.header;
+                }
+            }
+            let mut bytes = Vec::new();
+            let (noise, stream) = (&mut self.end.noise, &mut self.end.stream);
+            timeout(secs(5), self.records.recv_chunk(noise, stream, &mut bytes))
+                .await
+                .expect("nothing arrived")
+                .expect("the connection ended");
+            self.arrived.extend(self.frames.feed(&bytes).unwrap());
+        }
+    }
+
+    async fn is_asked_about(&mut self, effect: &EffectRef) {
+        let asked = self.next().await;
+        assert!(
+            matches!(&asked, FedHeader::EffectStatus { effect: about } if about == effect),
+            "{asked:?}"
+        );
+    }
+
+    async fn is_refused_as_duplicate(&mut self) {
+        let last = self.next().await;
+        assert!(
+            matches!(&last, FedHeader::Bye { code, .. } if code == DUPLICATE_SESSION_BYE),
+            "{last:?}"
+        );
+    }
+
+    async fn answers(&mut self, effect: &EffectRef, epoch: &str, outcome: &[u8]) {
+        let header = fed_core::session::effect_status_result_header(
+            &effect.incarnation,
+            effect.seq,
+            epoch,
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            false,
+            true,
+        );
+        let frame = fed_core::frame::encode_frame(&header, outcome).unwrap();
+        self.end
+            .noise
+            .send_chunk(&mut self.end.stream, &frame)
+            .await
+            .unwrap();
+    }
+}
+
+/// Each computer has sent the other one a change whose outcome it doesn't know
+/// yet, so each asks about it first on the connection that it dialed. The first
+/// one's change ran, and the second one's never arrived.
+#[tokio::test(start_paused = true)]
+async fn two_computers_with_open_changes_that_dial_at_once_keep_the_same_connection() {
+    for (dialed_by_first, dialed_by_second) in [(LOWER, HIGHER), (HIGHER, LOWER)] {
+        let (mut first, mut second) = (Computer::new().await, Computer::new().await);
+        let ran = first.has_open_change(&second, 1);
+        second.ran(&ran, b"done");
+        let lost = second.has_open_change(&first, 1);
+        let [near, far] = connection_between(&first, &second, dialed_by_first).await;
+        let [other_near, other_far] = connection_between(&second, &first, dialed_by_second).await;
+        first.finishes(async { other_far });
+        second.finishes(async { far });
+
+        let start = tokio::time::Instant::now();
+        tokio::join!(first.gets_first(near), second.gets_first(other_near));
+        assert!(start.elapsed() < secs(1), "{:?}", start.elapsed());
+        assert_eq!((first.kept(), second.kept()), (Some(LOWER), Some(LOWER)));
+        assert_eq!(
+            first.knows(&ran),
+            ("recorded".into(), Some(b"done".to_vec()))
+        );
+        assert_eq!(second.knows(&lost), ("not_sent".into(), None));
+        for computer in [first, second] {
+            computer.end().await;
+        }
+    }
+}
+
+/// The connection on which the computer already asked about two changes loses.
+/// The questions say nothing then, and the winner gets them again.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_on_the_losing_connection_settles_nothing() {
+    let (mut computer, mut other) = (Computer::new().await, Computer::new().await);
+    let ran = computer.has_open_change(&other, 1);
+    other.ran(&ran, b"done");
+    let lost = computer.has_open_change(&other, 2);
+    let [loser, loser_far] = connection_between(&computer, &other, HIGHER).await;
+    let [winner_far, winner] = connection_between(&other, &computer, LOWER).await;
+    let (finish, finished) = oneshot::channel();
+    computer.finishes(async { finished.await.unwrap() });
+
+    let start = tokio::time::Instant::now();
+    tokio::join!(computer.gets(loser), async {
+        let mut loser_far = PlayedEnd::new(loser_far);
+        loser_far.is_asked_about(&ran).await;
+        loser_far.is_asked_about(&lost).await;
+        assert!(finish.send(winner).is_ok());
+        loser_far.is_refused_as_duplicate().await;
+    });
+    assert!(start.elapsed() < secs(1), "{:?}", start.elapsed());
+    assert_eq!(computer.kept(), None);
+    for effect in [&ran, &lost] {
+        assert_eq!(computer.knows(effect), ("intent".into(), None));
+    }
+
+    let waiting = computer.manager.preparations.join_next_with_id().await;
+    let winner = computer.manager.finish_preparation(waiting.unwrap());
+    tokio::join!(computer.gets(winner.unwrap()), other.gets(winner_far));
+    assert_eq!((computer.kept(), other.kept()), (Some(LOWER), Some(LOWER)));
+    assert_eq!(
+        computer.knows(&ran),
+        ("recorded".into(), Some(b"done".to_vec()))
+    );
+    assert_eq!(computer.knows(&lost), ("not_sent".into(), None));
+    for computer in [computer, other] {
+        computer.end().await;
+    }
+}
+
+/// The peer answers only after its second connection was refused, so the
+/// refusal can't have waited for the recovery, and the one question that was
+/// asked is enough.
+#[tokio::test(start_paused = true)]
+async fn a_second_connection_that_loses_leaves_the_recovery_alone() {
+    let (mut computer, other) = (Computer::new().await, Computer::new().await);
+    let open = computer.has_open_change(&other, 1);
+    let epoch = other.harness.store.ledger_epoch().to_owned();
+    let [winner, winner_far] = connection_between(&computer, &other, LOWER).await;
+    let [loser_far, loser] = connection_between(&other, &computer, HIGHER).await;
+    let (finish, finished) = oneshot::channel();
+    computer.finishes(async { finished.await.unwrap() });
+    let (mut winner_far, mut loser_far) = (PlayedEnd::new(winner_far), PlayedEnd::new(loser_far));
+
+    tokio::join!(computer.gets(winner), async {
+        winner_far.is_asked_about(&open).await;
+        assert!(finish.send(loser).is_ok());
+        loser_far.is_refused_as_duplicate().await;
+        winner_far.answers(&open, &epoch, b"done").await;
+    });
+    assert_eq!(computer.kept(), Some(LOWER));
+    assert_eq!(
+        computer.knows(&open),
+        ("recorded".into(), Some(b"done".to_vec()))
+    );
+    assert!(computer.manager.preparations.is_empty());
+    assert!(timeout(secs(1), winner_far.next()).await.is_err());
+    for computer in [computer, other] {
+        computer.end().await;
+    }
+}
+
 /// Each computer gets the other's connection while its own waits at the other
 /// end for the same choice. Nobody would answer there. If each took that for
 /// silence, each would keep a different one and cut off the other's.
 #[tokio::test(start_paused = true)]
 async fn two_computers_that_choose_at_the_same_moment_keep_the_same_connection() {
-    const LOWER: &str = "0000000000000000000000000000000a";
-    const HIGHER: &str = "0000000000000000000000000000000b";
     for (dialed_by_first, dialed_by_second) in [(LOWER, HIGHER), (HIGHER, LOWER)] {
         let (mut first, mut second) = (Computer::new().await, Computer::new().await);
         let [near, far] = connection(dialed_by_first).await;
