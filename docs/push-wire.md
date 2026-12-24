@@ -3681,7 +3681,7 @@ them is part of the plan's digest.
 | --- | --- |
 | `waits` | `true`: the card has no deadline, and the request stays open until a person has answered or the card is gone. Without it, or with `false`, the card ends after five minutes and every end without an approval is `declined`. |
 | `replaces` | Only with `waits`: the `plan_digest` of the earlier waiting request whose place this one takes. The daemon sends no CANCEL for that one; it's answered `expired` once the new card is there. |
-| `field_texts`, `field_directions` | With or without `waits`: two lists, each with one entry for every entry of `plan.changeset.fields` in the same order, which say each change in words. Connected Devices doesn't read them and passes each on as a member of the same name beside `config_plan` in the filing, if Approvals provides `config-plan-texts/v1`. A list with another number of entries or with more than 32 KiB, or a value that isn't a list, is left out. The card is filed all the same. |
+| `field_texts`, `field_directions` | With or without `waits`: two lists, each with one entry for every entry of `plan.changeset.fields` in the same order, which say each change in words. Connected Devices doesn't read them and passes each on as a member of the same name beside `config_plan` in the filing, if Approvals provides `config-plan-texts/v1`. Each entry names its setting with `module_id`, `path` and `project_id`. A list that doesn't match the plan's settings row by row, a list with more than 32 KiB, or a value that isn't a list is left out. The card is filed all the same. |
 
 A waiting request is answered with one of these:
 

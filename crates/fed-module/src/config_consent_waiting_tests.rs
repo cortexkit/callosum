@@ -1145,8 +1145,19 @@ async fn an_approvals_that_is_away_ends_no_waiting_request() {
 
 #[tokio::test]
 async fn display_texts_go_beside_the_plan_only_when_approvals_takes_them() {
-    let texts = json!([{"name": "Enabled", "old": "Off", "new": "On"}]);
-    let directions = json!(["looser"]);
+    let setting = serde_json::to_value(&request().plan.changeset.fields[0]).unwrap();
+    let row = |member: &str, value: &str| {
+        json!([{
+            "module_id": setting["module_id"],
+            "path": setting["path"],
+            "project_id": setting["project_id"],
+            member: value,
+        }])
+    };
+    let texts = row("title", "Enabled");
+    let directions = row("direction", "loosens");
+    let mut other = texts.clone();
+    other[0]["path"] = json!("/another_setting");
     let long = json!(["x".repeat(MAX_TEXTS_LEN)]);
     for waits in [false, true] {
         for (supported, sent_texts, sent_directions, filed) in [
@@ -1155,6 +1166,7 @@ async fn display_texts_go_beside_the_plan_only_when_approvals_takes_them() {
             (true, &long, &directions, [false, true]),
             (true, &json!({"a": 1}), &directions, [false, true]),
             (true, &texts, &json!([]), [true, false]),
+            (true, &other, &directions, [false, true]),
         ] {
             let fixture = Fixture::new();
             fixture.approvals.support.lock().unwrap().texts = supported;

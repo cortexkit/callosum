@@ -85,21 +85,26 @@ impl RequestExtras {
         })
     }
 
-    /// Put the display texts beside the plan if this Approvals takes them. Each
-    /// has one entry for every changed setting; Approvals would refuse the
-    /// filing for a list of another length, so such a list is left out.
-    pub(super) fn add_texts(
-        &self,
-        filing: &mut Value,
-        request: &ConsentRequest,
-        support: ConfigPlanSupport,
-    ) {
+    /// Put the display texts beside the plan if this Approvals takes them. Row by
+    /// row they belong to the plan's changed settings. Approvals refuses a filing
+    /// with a row for another setting, because the person would read one change
+    /// and sign another. So such a list is left out, and the card still comes.
+    pub(super) fn add_texts(&self, filing: &mut Value, support: ConfigPlanSupport) {
         if !support.texts {
             return;
         }
-        let settings = request.plan.changeset.fields.len();
+        let Some(changes) = filing["config_plan"]["changes"].as_array().cloned() else {
+            return;
+        };
+        let same_setting = |(row, change): (&Value, &Value)| {
+            ["module_id", "path", "project_id"]
+                .iter()
+                .all(|member| row[*member] == change[*member])
+        };
         for (member, texts) in &self.texts {
-            if texts.as_array().is_some_and(|list| list.len() == settings) {
+            if texts.as_array().is_some_and(|rows| {
+                rows.len() == changes.len() && rows.iter().zip(&changes).all(same_setting)
+            }) {
                 filing[*member] = texts.clone();
             }
         }
@@ -594,13 +599,14 @@ impl ConsentHandler {
             };
             let settled = tokio::select! {
                 biased;
-                () = cancel.cancelled() => Settled::Cancelled,
-                () = turn.replaced.cancelled() => {
-                    tracing::info!(target: "consent",
-                        "a newer request took the place of a waiting settings approval");
-                    return expired(request);
-                }
-                settled = self.follow_card(&binding.elicitation_id, &binding, None) => settled,
+                () = cancel.cancelled() => Some(Settled::Cancelled),
+                () = turn.replaced.cancelled() => None,
+                settled = self.follow_card(&binding.elicitation_id, &binding, None) => Some(settled),
+            };
+            let Some(settled) = settled else {
+                tracing::info!(target: "consent",
+                    "a newer request took the place of a waiting settings approval");
+                return expired(request);
             };
             let decision = match settled {
                 Settled::Approved => ConsentDecision::Approved,
@@ -725,7 +731,7 @@ impl ConsentHandler {
                 }
             })?;
         params["dedup_key"] = json!(card.dedup_key);
-        extras.add_texts(&mut params, request, support);
+        extras.add_texts(&mut params, support);
         if !repeated {
             if !cards.save(&card).await {
                 return Err(ConsentReply::unavailable(

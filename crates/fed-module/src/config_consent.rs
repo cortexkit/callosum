@@ -501,7 +501,7 @@ impl ConsentHandler {
         // Approvals returns the pending card for a repeated key. The key is
         // separate from the correlation, which only the binding may carry.
         params["dedup_key"] = json!(hex::encode(rand::random::<[u8; 16]>()));
-        extras.add_texts(&mut params, &request, support);
+        extras.add_texts(&mut params, support);
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
         let mut filed = self.file_card(&params).await;
