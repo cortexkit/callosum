@@ -1814,7 +1814,8 @@ rule**: a `connect_request` from the lexicographically higher pubkey of the
 pair is refused `not_initiator`. A sends `{type:"connect_request", seq,
 to:"<pubkey hex>", offer_nonce:"<16B hex>"}`. The DO checks the rate limits
 (10 per minute per source, 30 per minute per target), that the target exists,
-and that it is not tombstoned. It then sends B a **signed** offer:
+and that it is not tombstoned. `relay_open` has limits of its own (§6.6). It
+then sends B a **signed** offer:
 
 ```jsonc
 {
@@ -1841,6 +1842,10 @@ but are never the authority.
 - Otherwise the target answers `{type:"connect_accept", seq, offer_nonce,
   candidates:[…]}`. There is no `to` field: the DO resolves the offer by
   `(offer_nonce, proven sender)`, and a claimed addressee would violate R6.
+
+A computer sends `connect_request` only to the devices that it has paired.
+Asking every device of the account would use up its own limit and that of the
+targets, for offers that nobody reads.
 
 An unverified peer cannot open a regular rendezvous session. The retired
 per-peer manual pairing windows cannot be created by supported clients. Phone
@@ -2109,9 +2114,11 @@ capability; it is not an admission or trust failure.
 ### 6.6 `relay_open` → `relay_grant`
 
 The opener sends `{type:"relay_open", seq, to:"<pubkey>", nonce:"<16B hex>"}`.
-It is rate-limited like `connect_request`. The DO enforces the sender's
-initiator authority (the same rule as §6.5) and checks that the target is
-enrolled, not tombstoned and online. An offline target is refused
+It has rate limits of its own: 10 per minute per source and 30 per minute per
+target. `connect_request` doesn't count against them, because somebody waits
+for a relay, and address requests are background work. The DO enforces the
+sender's initiator authority (the same rule as §6.5) and checks that the target
+is enrolled, not tombstoned and online. An offline target is refused
 `target_offline`, because relay pipes need both sides live. The DO
 **initializes the RelayDO pipe record first** (§7.5), then delivers a grant to
 each side:
@@ -2697,5 +2704,5 @@ escapes.
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
-| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). A full account refuses a device with 409 `enroll_limit` or, for a computer pair, `key_limit` (§3.6). |
+| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). A full account refuses a device with 409 `enroll_limit` or, for a computer pair, `key_limit` (§3.6). `relay_open` got rate limits of its own (§6.6), and a computer sends `connect_request` only to paired devices (§6.2). |
 | r7 | The service proves an account's signing key at the enrollment: `account_key_certificate` behind the header `CK-Account-Key: 1`, and the client's checks (§2.2, §3.3). |

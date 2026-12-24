@@ -190,6 +190,14 @@ pub trait ControlHooks: Send + Sync {
         false
     }
 
+    /// Whether this peer is paired, so that asking it for its addresses makes
+    /// sense. An unpaired peer drops the request, and the service allows a
+    /// device only ten requests a minute. Read from memory, without waiting:
+    /// the answer grants nothing.
+    fn asks_for_candidates(&self, _peer: PublicKey) -> bool {
+        true
+    }
+
     /// Whether a deferred candidate handoff has room in its destination queue.
     fn live_candidates_send_ready(&self, _peer: PublicKey) -> bool {
         false
@@ -1140,9 +1148,11 @@ where
                 }
                 _ = sleep_until(state.retry_not_before.unwrap_or_else(Instant::now)),
                     if state.retry_not_before.is_some() && !state.connect_retries.is_empty() => {
+                    state.set_unpaired_retries_aside(|peer| client.host.asks_for_candidates(peer));
                     send_next_connect_retry(ws, local_pubkey, &mut state).await?;
                 }
                 _ = heartbeat_tick.tick() => {
+                    state.ask_newly_paired(|peer| client.host.asks_for_candidates(peer));
                     // Read only already-buffered frames, with a fixed budget so
                     // continuous input cannot starve heartbeat adjudication.
                     for _ in 0..32 {
@@ -1932,7 +1942,12 @@ where
         && !state.requested.contains_key(&pubkey)
         && !state.connect_retry_set.contains(&pubkey)
     {
-        send_connect_request(ws, state, pubkey).await?;
+        if host.asks_for_candidates(pubkey) {
+            state.unasked_peers.remove(&pubkey);
+            send_connect_request(ws, state, pubkey).await?;
+        } else {
+            state.unasked_peers.insert(pubkey);
+        }
     }
     Ok(())
 }

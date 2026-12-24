@@ -742,6 +742,10 @@ impl ControlHooks for CallosumControl<'_> {
         allowed
     }
 
+    fn asks_for_candidates(&self, peer: PublicKey) -> bool {
+        self.runtime.effective_verified(peer) == Some(true)
+    }
+
     fn live_candidates_send_ready(&self, peer: PublicKey) -> bool {
         self.runtime.live_candidates_send_ready(peer)
     }

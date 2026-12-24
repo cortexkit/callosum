@@ -39,6 +39,10 @@ pub struct SessionState {
     pub retry_not_before: Option<Instant>,
     pub last_retry_sent_at: Option<Instant>,
     pub authoritative_peers: HashSet<PublicKey>,
+    /// Peers that this device would ask for their addresses if they were
+    /// paired. They ignore a request from an unpaired device, and each request
+    /// counts against the sender's limit at the service.
+    pub unasked_peers: HashSet<PublicKey>,
     pub server_cursor: ServerCursor,
     pub pending_candidates: HashMap<PublicKey, PendingCandidates>,
     /// Devices whose rows the parser cut from the registry snapshot being
@@ -267,6 +271,37 @@ impl SessionState {
         self.clear_connect_state(peer);
         self.unanswered_requests.remove(&peer);
         self.pending_candidates.remove(&peer);
+        self.unasked_peers.remove(&peer);
+    }
+
+    /// Take the peers that aren't paired any more out of the retry queue.
+    pub fn set_unpaired_retries_aside(&mut self, paired: impl Fn(PublicKey) -> bool) {
+        let unpaired = self
+            .connect_retries
+            .iter()
+            .copied()
+            .filter(|peer| !paired(*peer))
+            .collect::<Vec<_>>();
+        for peer in unpaired {
+            self.clear_connect_state(peer);
+            self.unanswered_requests.remove(&peer);
+            self.unasked_peers.insert(peer);
+        }
+    }
+
+    /// Queue a request to each peer that has been paired since its registry
+    /// row came in.
+    pub fn ask_newly_paired(&mut self, paired: impl Fn(PublicKey) -> bool) {
+        let newly_paired = self
+            .unasked_peers
+            .iter()
+            .copied()
+            .filter(|peer| paired(*peer))
+            .collect::<Vec<_>>();
+        for peer in newly_paired {
+            self.unasked_peers.remove(&peer);
+            self.enqueue_connect_retry(peer, Instant::now(), false);
+        }
     }
 
     pub fn enqueue_connect_retry(&mut self, peer: PublicKey, due: Instant, front: bool) {

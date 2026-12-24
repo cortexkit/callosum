@@ -2674,6 +2674,20 @@ fn initiator_peers(local: PublicKey, count: usize) -> Vec<PublicKey> {
     peers
 }
 
+/// Pair this computer with these devices.
+fn pair_devices(shared: &Shared, runtime: &RendezvousRuntime, peers: &[PublicKey]) {
+    for peer in peers {
+        let entry = shared
+            .store
+            .roster_commit(
+                *peer,
+                crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+            )
+            .unwrap();
+        runtime.publish_roster_entry_startup(*peer, entry);
+    }
+}
+
 fn sent_connect_requests(sink: &RecordingSink) -> Vec<ConnectRequest> {
     sink.sent
         .iter()
@@ -5693,12 +5707,83 @@ async fn updated_registry_delta_discovers_an_unknown_peer() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// The service allows ten requests a minute for each device. A computer that
+/// asked every device of a large account left nothing for the ones it needs.
+#[tokio::test(start_paused = true)]
+async fn only_paired_devices_are_asked_for_their_addresses() {
+    let (root, shared, runtime) = test_runtime("connect-request-paired-only");
+    let account_key = AccountSigningKeyPair::from_seed("account-key-test", [27; 32]);
+    let local = shared.keypair.public();
+    let peers = initiator_peers(local, 3);
+    let [paired, paired_later, unpaired] = peers[..] else {
+        unreachable!()
+    };
+    pair_devices(&shared, &runtime, &[paired]);
+    let host = CallosumControl {
+        shared: &shared,
+        runtime: &runtime,
+    };
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    let asked = |sink: &RecordingSink| {
+        sent_connect_requests(sink)
+            .into_iter()
+            .map(|request| request.to)
+            .collect::<Vec<_>>()
+    };
+
+    deliver_signed_value(
+        &runtime,
+        &shared,
+        &account_key,
+        &mut state,
+        &mut sink,
+        serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(1),
+            devices: peers
+                .iter()
+                .map(|peer| registry_row(*peer, Vec::new()))
+                .collect(),
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(asked(&sink), [paired.to_hex()]);
+    assert_eq!(
+        state.unasked_peers,
+        HashSet::from([paired_later, unpaired])
+    );
+
+    // The heartbeat of the control session looks again.
+    pair_devices(&shared, &runtime, &[paired_later]);
+    state.ask_newly_paired(|peer| host.asks_for_candidates(peer));
+    send_next_connect_retry(&mut sink, local, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(asked(&sink), [paired.to_hex(), paired_later.to_hex()]);
+    assert_eq!(state.unasked_peers, HashSet::from([unpaired]));
+
+    // A device that is unpaired while its retry waits isn't asked again.
+    state.clear_requested_peer(paired);
+    state.enqueue_connect_retry(paired, Instant::now(), false);
+    state.set_unpaired_retries_aside(|peer| peer != paired);
+    assert!(state.connect_retries.is_empty() && state.retry_not_before.is_none());
+    assert_eq!(state.unasked_peers, HashSet::from([paired, unpaired]));
+
+    shared.shutdown.cancel();
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
+
 #[tokio::test(start_paused = true)]
 async fn rate_limited_eleventh_connect_request_retries_with_fresh_identity_after_pace() {
     let (root, shared, runtime) = test_runtime("connect-retry-eleventh");
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [21; 32]);
     let local = shared.keypair.public();
     let peers = initiator_peers(local, 11);
+    pair_devices(&shared, &runtime, &peers);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
@@ -5810,6 +5895,7 @@ async fn rate_limited_connect_retry_batch_drains_fifo_without_rebursting() {
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [22; 32]);
     let local = shared.keypair.public();
     let peers = initiator_peers(local, 5);
+    pair_devices(&shared, &runtime, &peers);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
@@ -5893,6 +5979,7 @@ async fn queued_retry_blocks_registry_resend_and_revalidates_before_send() {
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [24; 32]);
     let local = shared.keypair.public();
     let peer = initiator_peers(local, 1)[0];
+    pair_devices(&shared, &runtime, &[peer]);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
@@ -5991,6 +6078,7 @@ async fn stale_connect_refusal_cannot_clear_a_newer_request_for_the_peer() {
     let (root, shared, runtime) = test_runtime("connect-retry-stale-refusal");
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [23; 32]);
     let peer = initiator_peers(shared.keypair.public(), 1)[0];
+    pair_devices(&shared, &runtime, &[peer]);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
@@ -6078,6 +6166,7 @@ async fn silent_offer_expiry_retries_once_and_accept_clears_connect_state() {
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [25; 32]);
     let local = shared.keypair.public();
     let peer = initiator_peers(local, 1)[0];
+    pair_devices(&shared, &runtime, &[peer]);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
@@ -6248,6 +6337,7 @@ async fn refusal_and_requested_ttl_expiry_commute_without_rebursting() {
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [26; 32]);
     let local = shared.keypair.public();
     let peers = initiator_peers(local, 3);
+    pair_devices(&shared, &runtime, &peers);
     let mut state = SessionState::new();
     let mut sink = RecordingSink::default();
 
