@@ -65,6 +65,7 @@ fn control() -> ControlClient { ControlClient::new("Client::builder()") }
 fn http() { reqwest::blocking::Client::builder(); }
 fn socket() { connect_async_with_config(request, None, false); }
 fn tls() { rustls::ClientConfig::builder_with_provider(provider); }
+fn tunnel() { client_async_tls_with_config(request, stream, None, None); }
 #[cfg(test)]
 mod tests {
     fn http() { reqwest::Client::new(); }
@@ -77,6 +78,7 @@ mod tests {
             (5, "Client::builder("),
             (6, "connect_async"),
             (7, "ClientConfig::builder"),
+            (8, "client_async_tls"),
         ]
     );
 
@@ -106,7 +108,7 @@ mod tests {
     }
 
     // The real module shows that the scan sees what it looks for.
-    for builder in ["Client::builder(", "connect_async"] {
+    for builder in ["Client::builder(", "client_async_tls"] {
         assert!(
             at_home.iter().any(|(_, found)| *found == builder),
             "{HOME} has no {builder}"

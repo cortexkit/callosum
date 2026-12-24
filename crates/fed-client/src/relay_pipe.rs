@@ -1,6 +1,9 @@
 //! Opening the data carrier shared by ordinary and pairing relay sessions.
 
-use crate::{control::RelayGrantTicket, internet::connect_websocket};
+use crate::{
+    control::RelayGrantTicket,
+    internet::{connect_websocket, InternetWebSocket},
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
@@ -12,15 +15,12 @@ use fed_core::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
-use tokio::{net::TcpStream, time::Instant};
-use tokio_tungstenite::{
-    tungstenite::{
-        client::IntoClientRequest,
-        http::{header::AUTHORIZATION, Uri},
-        protocol::WebSocketConfig,
-        Message,
-    },
-    MaybeTlsStream, WebSocketStream,
+use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::{header::AUTHORIZATION, Uri},
+    protocol::WebSocketConfig,
+    Message,
 };
 
 // High-latency routes need more than a single 3 s round trip; grant expiry
@@ -30,7 +30,7 @@ pub const RELAY_POP_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_READY_TIMEOUT_CAP: Duration = Duration::from_secs(60);
 const RELAY_MAX_WS_RECORD_SIZE: usize = MAX_NOISE_MESSAGE + 4;
 
-pub(crate) type RelayWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(crate) type RelayWebSocket = InternetWebSocket;
 /// A duplex Noise record carrier on a rendezvous relay websocket.
 pub type RelayCarrier = WsCarrier<RelayWebSocket>;
 
@@ -360,9 +360,11 @@ pub async fn connect_relay_carrier_with_ready_deadline(
             .map_err(|e| RelayDialError::BadGrant(format!("bad pipe token header: {e}")))?,
     );
 
+    let connect_deadline =
+        setup_stage_deadline(ready_deadline, Instant::now(), RELAY_CONNECT_TIMEOUT);
     let (mut ws, _) = tokio::time::timeout_at(
-        setup_stage_deadline(ready_deadline, Instant::now(), RELAY_CONNECT_TIMEOUT),
-        connect_websocket(request, Some(relay_websocket_config())),
+        connect_deadline,
+        connect_websocket(request, Some(relay_websocket_config()), connect_deadline),
     )
     .await
     .map_err(|_| RelayDialError::WebSocket("connect timeout".to_string()))?

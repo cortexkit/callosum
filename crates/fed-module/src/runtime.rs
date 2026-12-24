@@ -591,6 +591,9 @@ struct IdentityAlerts {
 pub enum RendezvousHealth {
     Connected,
     Unreachable,
+    /// Seen as unreachable in metrics, with a specific reason in the summary.
+    #[serde(skip)]
+    ProxyFault(cortexkit_fed_client::internet::Fault),
     Disabled,
     Refused,
     #[serde(rename = "not_enrolled")]

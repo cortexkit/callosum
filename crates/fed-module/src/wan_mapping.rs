@@ -326,7 +326,8 @@ impl BlockingHook {
 
 /// Uses a fresh interface-bound HTTPS connection for both address echo and
 /// reachability-probe requests, keeping Cloudflare's observed caller address on
-/// the same path as the mapping under test.
+/// the same path as the mapping under test. An Internet proxy would report its
+/// own address instead of this computer's, so the connection must be direct.
 pub(crate) struct RendezvousAddressEcho<B = NativeSocketDeviceBinder> {
     url: reqwest::Url,
     secrets: Arc<crate::secret_source::SecretSource>,

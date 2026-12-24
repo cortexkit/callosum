@@ -361,6 +361,11 @@ refuse it with `ck callosum devices cancel removal <id>` (or
 - When a link drops, the computer reconnects by itself, waiting from 1 second
   up to 60 seconds between attempts.
 
+Connected Devices uses your computer's proxy to reach your CortexKit account;
+devices on the same network connect directly without it. It doesn't run proxy
+setup scripts (PAC). Run `ck health callosum` to see if the proxy is why
+Connected Devices can't reach your account.
+
 ### When it starts using your local network
 
 Until you pair a device, nobody needs to find or reach this computer directly,

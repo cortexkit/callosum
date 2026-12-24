@@ -10,14 +10,26 @@
 //! devices, signatures, a pinned server or this computer's own service: whoever
 //! administers the computer can add to its list.
 
-use std::sync::{Arc, LazyLock};
+use std::{
+    error::Error,
+    fmt,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
+use cortexkit_tls::proxy::{self, ConnectOptions, ProxyError, ProxyStream};
+pub use cortexkit_tls::Fault;
 use rustls::ClientConfig;
-use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_tungstenite::{
-    connect_async_tls_with_config,
+    client_async_tls_with_config,
     tungstenite::{
-        self, client::IntoClientRequest, handshake::client::Response, protocol::WebSocketConfig,
+        self,
+        client::uri_mode,
+        error::UrlError,
+        handshake::client::{Request, Response},
+        protocol::WebSocketConfig,
+        stream::Mode,
     },
     Connector, MaybeTlsStream, WebSocketStream,
 };
@@ -49,25 +61,103 @@ fn http_config() -> ClientConfig {
     config
 }
 
+fn http_proxy() -> reqwest::Proxy {
+    // Installing a custom proxy also turns off reqwest's own proxy discovery.
+    // Loopback stays direct, so a cleartext request to a service on this
+    // computer never leaves it through a proxy.
+    reqwest::Proxy::custom(|url| {
+        let proxy = proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)?;
+        Some(proxy.url())
+    })
+}
+
 /// An HTTP client for the internet. The caller sets the timeout and the rules
-/// for redirects and proxies.
+/// for redirects.
 pub fn http_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().use_preconfigured_tls(http_config())
+    reqwest::Client::builder()
+        .use_preconfigured_tls(http_config())
+        .proxy(http_proxy())
 }
 
 /// [`http_client_builder`] for a thread without an async runtime.
 #[cfg(feature = "daemon-host")]
 pub fn blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
-    reqwest::blocking::Client::builder().use_preconfigured_tls(http_config())
+    reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(http_config())
+        .proxy(http_proxy())
 }
 
-/// Opens a WebSocket. The caller sets the timeout.
-// The connect functions of `tokio-tungstenite` return the same large error.
-#[allow(clippy::result_large_err)]
+pub(crate) type InternetWebSocket = WebSocketStream<MaybeTlsStream<ProxyStream>>;
+
+#[derive(Debug)]
+pub(crate) enum WebSocketConnectError {
+    Transport(ProxyError),
+    Handshake(Box<tungstenite::Error>),
+}
+
+impl fmt::Display for WebSocketConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) if error.proxy().is_some() => f.write_str(proxy_failure(error)),
+            Self::Transport(error) => fmt::Display::fmt(error, f),
+            Self::Handshake(error) => fmt::Display::fmt(error, f),
+        }
+    }
+}
+
+/// Safe text for callers that turn a connection error into a message.
+pub(crate) fn proxy_failure(error: &ProxyError) -> &'static str {
+    match cortexkit_tls::fault(error) {
+        Fault::ProxyUnreachable => "the network proxy didn't answer or couldn't be reached",
+        Fault::ProxyRefused => "the network proxy refused the connection",
+        Fault::ProxyWantsSignIn => "the network proxy wants a sign-in",
+        _ => "the network proxy could not connect to the server",
+    }
+}
+
+impl Error for WebSocketConnectError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(match self {
+            Self::Transport(error) => error,
+            Self::Handshake(error) => error.as_ref(),
+        })
+    }
+}
+
+// Let a silent proxy return its own error before the whole-call timeout fires.
+const PROXY_DEADLINE_MARGIN: Duration = Duration::from_secs(1);
+
+/// Opens a WebSocket. The caller enforces the deadline around the whole call.
 pub(crate) async fn connect_websocket(
-    request: impl IntoClientRequest + Unpin,
+    request: Request,
     config: Option<WebSocketConfig>,
-) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, Response), tungstenite::Error> {
-    let connector = Connector::Rustls(client_config());
-    connect_async_tls_with_config(request, config, false, Some(connector)).await
+    deadline: Instant,
+) -> Result<(InternetWebSocket, Response), WebSocketConnectError> {
+    let handshake_error = |error| WebSocketConnectError::Handshake(Box::new(error));
+    let uri = request.uri();
+    let mode = uri_mode(uri).map_err(handshake_error)?;
+    let host = uri
+        .host()
+        .ok_or_else(|| handshake_error(UrlError::NoHostName.into()))?;
+    let port = uri.port_u16().unwrap_or(match mode {
+        Mode::Plain => 80,
+        Mode::Tls => 443,
+    });
+    let scheme = match mode {
+        Mode::Plain => "ws",
+        Mode::Tls => "wss",
+    };
+    let tls = client_config();
+    let margin = PROXY_DEADLINE_MARGIN.min(deadline.saturating_duration_since(Instant::now()) / 2);
+    // Dropping this attempt closes its socket; the library's shared settings
+    // read may continue after cancellation, but waits for it are capped at three seconds.
+    let stream = ConnectOptions::new()
+        .deadline((deadline - margin).into_std())
+        .proxy_tls(tls.crypto_provider().clone())
+        .connect(scheme, host, port)
+        .await
+        .map_err(WebSocketConnectError::Transport)?;
+    client_async_tls_with_config(request, stream, config, Some(Connector::Rustls(tls)))
+        .await
+        .map_err(handshake_error)
 }

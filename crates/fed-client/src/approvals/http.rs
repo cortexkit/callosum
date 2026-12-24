@@ -256,9 +256,8 @@ pub(super) struct Http {
 
 impl Http {
     pub(super) fn new(config: &RendezvousConfig) -> Result<Self, ApprovalError> {
-        let base =
-            device_route_url(&config.control_url, "/").ok_or(ApprovalError::InvalidControlUrl)?;
-        let mut builder = http_client_builder()
+        device_route_url(&config.control_url, "/").ok_or(ApprovalError::InvalidControlUrl)?;
+        let builder = http_client_builder()
             .timeout(REQUEST_LIMIT)
             .redirect(reqwest::redirect::Policy::none())
             // A signed request that got no answer is sent once more. It needs a new connection
@@ -266,11 +265,6 @@ impl Http {
             // both would share the same dead one.
             .http1_only()
             .retry(reqwest::retry::never());
-        if base.scheme() == "http" {
-            // Without TLS the address is this machine's own; a proxy could carry the token
-            // off it.
-            builder = builder.no_proxy();
-        }
         Ok(Self {
             client: builder.build().map_err(|_| ApprovalError::Transport)?,
             control_url: config.control_url.clone(),

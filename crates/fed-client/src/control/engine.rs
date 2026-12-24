@@ -1,8 +1,12 @@
 use super::*;
 use crate::{
-    account_deletion::ACCOUNT_DELETION_CAPABILITY, approvals::DEVICE_APPROVAL_CAPABILITY,
-    capabilities::update_device_capabilities, internet::connect_websocket, work::Work,
+    account_deletion::ACCOUNT_DELETION_CAPABILITY,
+    approvals::DEVICE_APPROVAL_CAPABILITY,
+    capabilities::update_device_capabilities,
+    internet::{connect_websocket, WebSocketConnectError},
+    work::Work,
 };
+use cortexkit_tls::Fault;
 use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::{CandidateKind, MAX_REGISTRY_CAPABILITIES};
 use fed_core::time::{now_ms as unix_now_ms, LastHeard, SleepClock, SystemSleepClock};
@@ -58,6 +62,8 @@ pub enum ControlStatus {
     Connected,
     /// The control socket is not connected.
     Unreachable,
+    /// The proxy prevented two or more consecutive connections.
+    ProxyFault(Fault),
     /// The service or local credential repeatedly refused a connection.
     Refused,
     /// This library and the service share no version of their protocol. The
@@ -66,6 +72,46 @@ pub enum ControlStatus {
     NoCommonVersion(OlderSide),
     /// The pinned signing key did not match; the loop stopped.
     AccountKeyMismatch,
+}
+
+#[derive(Default)]
+struct ProxyFaults {
+    previous: Option<Fault>,
+    reported: Option<Fault>,
+}
+
+impl ProxyFaults {
+    /// A single failed proxy connection can happen when the network changes.
+    /// Show the cause after two attempts, until an attempt ends another way.
+    fn observe(&mut self, fault: Option<Fault>) -> Option<Fault> {
+        let report = fault.filter(|_| self.previous.is_some());
+        self.previous = fault;
+        self.reported = report;
+        report
+    }
+}
+
+#[cfg(test)]
+mod proxy_fault_tests {
+    use super::*;
+
+    #[test]
+    fn two_consecutive_proxy_faults_are_needed_and_any_other_outcome_resets_them() {
+        let mut faults = ProxyFaults::default();
+        assert_eq!(faults.observe(Some(Fault::ProxyUnreachable)), None);
+        assert_eq!(faults.observe(None), None);
+        assert_eq!(faults.observe(Some(Fault::ProxyUnreachable)), None);
+        assert_eq!(
+            faults.observe(Some(Fault::ProxyWantsSignIn)),
+            Some(Fault::ProxyWantsSignIn)
+        );
+        assert_eq!(
+            faults.observe(Some(Fault::ProxyRefused)),
+            Some(Fault::ProxyRefused)
+        );
+        assert_eq!(faults.observe(None), None);
+        assert_eq!(faults.observe(Some(Fault::ProxyRefused)), None);
+    }
 }
 
 /// Integration callbacks for a single control engine. The engine owns all
@@ -368,6 +414,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         {
             let mut backoff = CONTROL_BACKOFF_INITIAL;
             let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
+            let mut proxy_faults = ProxyFaults::default();
             let mut reconnect_failures = fed_core::time::FailureLogThrottle::default();
             let mut enrollment_changes = self.credentials.enrollment_changes();
             let mut not_enrolled = false;
@@ -393,6 +440,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         renewal_enabled.send_replace(false);
                         self.host.status(ControlStatus::WaitingForApproval);
                         deterministic_refusal.reset();
+                        proxy_faults = ProxyFaults::default();
                         // The timer is a fallback for writers outside this
                         // process. Rearming after each read cannot build a
                         // backlog of ticks while the credential store is slow.
@@ -415,6 +463,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         self.host.status(ControlStatus::NotEnrolled);
                     }
                     deterministic_refusal.reset();
+                    proxy_faults = ProxyFaults::default();
                     backoff = CONTROL_BACKOFF_INITIAL;
                     if let Some(changes) = &mut enrollment_changes {
                         tokio::select! {
@@ -440,6 +489,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                     reconnect_failures: Some(&mut reconnect_failures),
                                     enrollment_changes: enrollment_changes.as_mut(),
                                     credential_replaced: &mut credential_replaced,
+                                    reported_proxy_fault: proxy_faults.reported.is_some(),
                                 },
                             )
                             .await;
@@ -461,6 +511,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     renewal_enabled.send_replace(false);
                     backoff = CONTROL_BACKOFF_INITIAL;
                     deterministic_refusal.reset();
+                    proxy_faults = ProxyFaults::default();
                     continue;
                 }
                 backoff = backoff_after_session(
@@ -468,6 +519,21 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     outcome.is_ok(),
                     healthy_since.map_or(Duration::ZERO, |since| since.elapsed()),
                 );
+                let fault = match &outcome {
+                    Err(error @ ControlError::Proxy(_)) => Some(cortexkit_tls::fault(error)),
+                    _ => None,
+                };
+                let classified = fault.filter(|fault| {
+                    matches!(
+                        fault,
+                        Fault::ProxyUnreachable | Fault::ProxyRefused | Fault::ProxyWantsSignIn
+                    )
+                });
+                let last_report = proxy_faults.reported;
+                let report = proxy_faults.observe(classified);
+                if let Some(fault) = report.filter(|fault| Some(*fault) != last_report) {
+                    tracing::warn!(target: "rdv-control", proxy_code = fault.as_str(), "the network proxy blocked the connection to the CortexKit account service");
+                }
                 match outcome {
                     Ok(()) => {
                         deterministic_refusal.reset();
@@ -498,7 +564,11 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                             self.host.credential_error(true);
                         }
                         let refused = deterministic_refusal.observe(&error);
-                        if let Some(repeated_failures) = reconnect_failures.failed(Instant::now()) {
+                        if let Some(repeated_failures) = classified
+                            .is_none()
+                            .then(|| reconnect_failures.failed(Instant::now()))
+                            .flatten()
+                        {
                             if refused {
                                 tracing::error!(target: "rdv-control", repeated_failures, %error, "rendezvous control websocket refused");
                             } else {
@@ -510,7 +580,9 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                 ControlStatus::NoCommonVersion(older)
                             }
                             _ if refused => ControlStatus::Refused,
-                            _ => ControlStatus::Unreachable,
+                            _ => {
+                                report.map_or(ControlStatus::Unreachable, ControlStatus::ProxyFault)
+                            }
                         });
                     }
                 }
@@ -597,6 +669,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
                 reconnect_failures: None,
                 enrollment_changes: enrollment_changes.as_mut(),
                 credential_replaced: &mut false,
+                reported_proxy_fault: false,
             },
         )
         .await
@@ -650,11 +723,30 @@ impl<H: ControlHooks> ControlClient<'_, H> {
             })?,
         );
 
-        let (mut ws, response) =
-            tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect_websocket(request, None))
-                .await
-                .map_err(|_| ControlError::Protocol("connect timeout".to_string()))?
-                .map_err(control_connect_error)?;
+        let connect_deadline = Instant::now() + CONTROL_CONNECT_TIMEOUT;
+        let connected = tokio::time::timeout_at(
+            connect_deadline,
+            connect_websocket(request, None, connect_deadline),
+        )
+        .await
+        .map_err(|_| ControlError::Protocol("connect timeout".to_string()))
+        .and_then(|result| {
+            result.map_err(|error| match error {
+                WebSocketConnectError::Handshake(error) => control_connect_error(*error),
+                WebSocketConnectError::Transport(error) if error.proxy().is_some() => {
+                    ControlError::Proxy(error)
+                }
+                WebSocketConnectError::Transport(error) => {
+                    ControlError::Protocol(format!("websocket connect: {error}"))
+                }
+            })
+        });
+        // The proxy is no longer the obstacle even if the account handshake
+        // takes longer or ultimately fails for another reason.
+        if progress.reported_proxy_fault && !matches!(connected, Err(ControlError::Proxy(_))) {
+            self.host.status(ControlStatus::Unreachable);
+        }
+        let (mut ws, response) = connected?;
         if !negotiated_rdv_subprotocol(response.headers().get(SEC_WEBSOCKET_PROTOCOL)) {
             return Err(ControlError::Protocol(
                 "rendezvous server did not negotiate rdv-v1".to_string(),
@@ -873,6 +965,7 @@ struct SessionProgress<'a> {
     reconnect_failures: Option<&'a mut fed_core::time::FailureLogThrottle>,
     enrollment_changes: Option<&'a mut watch::Receiver<()>>,
     credential_replaced: &'a mut bool,
+    reported_proxy_fault: bool,
 }
 
 impl SessionProgress<'_> {
@@ -965,6 +1058,7 @@ where
             reconnect_failures: None,
             enrollment_changes: None,
             credential_replaced: &mut false,
+            reported_proxy_fault: false,
         },
     )
     .await

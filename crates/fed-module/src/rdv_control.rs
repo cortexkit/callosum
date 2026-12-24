@@ -508,6 +508,7 @@ impl ControlHooks for CallosumControl<'_> {
             ControlStatus::WaitingForApproval => RendezvousHealth::WaitingForApproval,
             ControlStatus::Connected => RendezvousHealth::Connected,
             ControlStatus::Unreachable => RendezvousHealth::Unreachable,
+            ControlStatus::ProxyFault(fault) => RendezvousHealth::ProxyFault(fault),
             ControlStatus::Refused | ControlStatus::NoCommonVersion(_) => RendezvousHealth::Refused,
             ControlStatus::AccountKeyMismatch => RendezvousHealth::AccountKeyMismatch,
         });

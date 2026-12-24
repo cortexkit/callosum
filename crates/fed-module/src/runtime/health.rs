@@ -1487,7 +1487,10 @@ impl HealthState {
                 RendezvousHealth::DeviceRemoved => Some("device_removed"),
                 _ => None,
             },
-            "rendezvous": rendezvous,
+            "rendezvous": match rendezvous {
+                RendezvousHealth::ProxyFault(_) => RendezvousHealth::Unreachable,
+                status => status,
+            },
             "rendezvous_credential_error": rendezvous_credential_error,
             "bus": matches!(bus, BusPublishHealth::NotSetUp).then_some("not_set_up"),
             "bus_unreachable": bus_unreachable,
@@ -1597,6 +1600,19 @@ impl HealthState {
             .is_some_and(|store| store.audit_rows_unrecorded());
         const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
         let rendezvous_failure = total == 0 && rendezvous_down;
+        let rendezvous_reason = match rendezvous {
+            RendezvousHealth::Refused if !rendezvous_failure => Some(RENDEZVOUS_REFUSED),
+            RendezvousHealth::ProxyFault(fault) => {
+                use cortexkit_fed_client::internet::Fault;
+                match fault {
+                    Fault::ProxyUnreachable => Some("can't reach your CortexKit account: the network's proxy doesn't answer"),
+                    Fault::ProxyRefused => Some("can't reach your CortexKit account: the network's proxy refused the connection"),
+                    Fault::ProxyWantsSignIn => Some("can't reach your CortexKit account: the network's proxy wants a sign-in"),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let failing = if rendezvous == RendezvousHealth::AccountKeyMismatch {
             Some("the account signing key does not match the saved key")
         } else if !available && down > 0 {
@@ -1641,8 +1657,7 @@ impl HealthState {
                     "a paired device last saw newer keys for this computer",
                 )),
                 bus_unreachable,
-                (rendezvous_down && !rendezvous_failure)
-                    .then_some(Cow::Borrowed(RENDEZVOUS_REFUSED)),
+                rendezvous_reason.map(Cow::Borrowed),
                 policy_down.then_some(Cow::Borrowed(
                     "could not read or apply saved device sharing settings",
                 )),

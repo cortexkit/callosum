@@ -76,15 +76,12 @@ pub async fn update_device_capabilities(
 ) -> Result<(), CapabilitiesError> {
     validate_capabilities(capabilities).map_err(|_| CapabilitiesError::BadRequest)?;
     let url = capabilities_url(&config.control_url)?;
-    let mut builder = http_client_builder()
+    let client = http_client_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never());
-    if url.scheme() == "http" {
-        // Cleartext bearers are only for loopback; a proxy could forward them off-host.
-        builder = builder.no_proxy();
-    }
-    let client = builder.build().map_err(|_| CapabilitiesError::Transport)?;
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| CapabilitiesError::Transport)?;
     #[derive(Serialize)]
     struct Update<'a> {
         capabilities: &'a [String],
