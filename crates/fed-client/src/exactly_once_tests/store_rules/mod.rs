@@ -137,6 +137,11 @@ fn cases() -> Vec<Case> {
             LateRemovalKeepsKey, LateRemovalRemoves;
         a_removal_keeps_the_record_of_changes:
             RemovalDeletesChanges, RemovalSettlesChanges, RemovalDeletesPoisons;
+        a_removal_ends_when_another_account_names_the_computer: AccountsCompared;
+        an_account_change_ends_no_other_removal:
+            AccountChangeLiftsAll, AccountChangeLiftsFinal, FinalRemovalLifted;
+        a_removal_counts_in_every_account:
+            AccountsCompared, OldGenerationCounts, OldLineageCounts;
 
         a_pairing_record_is_there_after_a_reopen: RecordLost;
         a_new_start_replaces_the_previous_record: ReceiptBlocksStart;

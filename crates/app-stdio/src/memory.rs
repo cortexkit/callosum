@@ -55,6 +55,8 @@ struct State {
     tombstones: HashMap<PublicKey, BTreeMap<u64, Option<u64>>>,
     /// The highest lineage number of a new enrollment after a removal.
     reenrolled: HashMap<PublicKey, u64>,
+    /// The account binding under which a computer's two numbers above came.
+    counted_by: HashMap<PublicKey, String>,
     registry: HashMap<(String, PublicKey), RegistryRow>,
     /// Account bindings whose device list has arrived at least once.
     listed_accounts: HashSet<String>,
@@ -68,6 +70,7 @@ struct State {
 impl State {
     fn write_row(&mut self, account: &str, row: RegistryRow) -> Result<(), StoreError> {
         let peer = row_key(&row.x25519_pubkey_hex)?;
+        self.count_for(account, peer);
         if let (true, Some(lineage)) =
             (row.reenrolled_after_tombstone, &row.supersession_generation)
         {
@@ -91,19 +94,34 @@ impl State {
         })
     }
 
+    /// Every account counts from 1. Forget what another one counted for this
+    /// computer, except a removal without a lineage number, which is final.
+    fn count_for(&mut self, account: &str, peer: PublicKey) {
+        let before = self.counted_by.insert(peer, account.to_owned());
+        if before.is_none_or(|before| before == account) {
+            return;
+        }
+        self.reenrolled.remove(&peer);
+        if let Some(removals) = self.tombstones.get_mut(&peer) {
+            removals.retain(|_, lineage| lineage.is_none());
+        }
+    }
+
     /// Take a removal in. It ends the saved pairing for good, but not the
     /// record of changes: one that is still open may have run.
-    fn remove(&mut self, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
+    fn remove(&mut self, account: &str, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
         let peer = row_key(&record.x25519_pubkey_hex)?;
         let lineage = record
             .supersession_generation
             .as_ref()
             .map(number)
             .transpose()?;
+        let generation = number(&record.generation)?;
+        self.count_for(account, peer);
         let removals = self.tombstones.entry(peer).or_default();
         // The service sends a removal again until it is acknowledged. The
         // person may have paired again since the first time.
-        let Entry::Vacant(new) = removals.entry(number(&record.generation)?) else {
+        let Entry::Vacant(new) = removals.entry(generation) else {
             return Ok(());
         };
         new.insert(lineage);
@@ -193,7 +211,7 @@ impl MemoryStore {
                 state.registry.remove(&(account.to_owned(), peer));
             }
             RegistryUpdateView::Delta { row, .. } => state.write_row(account, row)?,
-            RegistryUpdateView::Tombstone(record) => state.remove(&record)?,
+            RegistryUpdateView::Tombstone(record) => state.remove(account, &record)?,
         }
         Ok(())
     }

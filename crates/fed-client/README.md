@@ -131,6 +131,11 @@ again, the person pairs again. If your own device was removed
 (`TerminalReason::DeviceRemoved`), your app forgets all its saved computers
 before the device joins again.
 
+Each account counts its removals itself. If your app keeps its store when the
+person changes the account, a removal ends when the new account names that
+computer. The documentation of `apply_registry` says what to save for that, and
+`store_rules` tests it.
+
 ## Remote pairing in 0.7.0
 
 Single-computer pairing still uses `RemotePairing::start` and `PairingHooks`.

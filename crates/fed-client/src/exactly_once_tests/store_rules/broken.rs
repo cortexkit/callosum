@@ -73,6 +73,11 @@ pub(super) enum Fault {
     RemovalDeletesChanges,
     RemovalSettlesChanges,
     RemovalDeletesPoisons,
+    AccountsCompared,
+    AccountChangeLiftsAll,
+    AccountChangeLiftsFinal,
+    OldGenerationCounts,
+    OldLineageCounts,
 
     RecordLost,
     ReceiptBlocksStart,
@@ -115,6 +120,8 @@ struct Memory {
     granted: BTreeMap<PublicKey, Option<MachineId>>,
     removals: i64,
     late_removals: BTreeSet<PublicKey>,
+    /// Computers and the generations of their removals, of any account.
+    generations: BTreeSet<(String, String)>,
     rows: HashSet<PublicKey>,
     sequence: Option<(ThreadId, u64)>,
     /// The old and the new token of the last renewal.
@@ -450,6 +457,26 @@ fn row_key(row: &RegistryRow) -> PublicKey {
 }
 
 impl BrokenStore {
+    fn break_account_change(&self, account: &str, first_of_another_account: bool) {
+        match self.fault {
+            Fault::AccountsCompared => {
+                self.sql(&format!("UPDATE counted_by SET account = '{account}'"));
+            }
+            // The numbers belong to the new account then, as if it had counted them.
+            Fault::OldLineageCounts => self.sql(&format!(
+                "UPDATE counted_by SET account = '{account}'
+                 WHERE key IN (SELECT key FROM reenrolled)"
+            )),
+            Fault::AccountChangeLiftsAll if first_of_another_account => {
+                self.sql("DELETE FROM removals WHERE lineage IS NOT NULL");
+            }
+            Fault::AccountChangeLiftsFinal if first_of_another_account => {
+                self.sql("DELETE FROM removals WHERE lineage IS NULL");
+            }
+            _ => {}
+        }
+    }
+
     fn break_row(&self, row: &mut RegistryRow) -> Stored<()> {
         let key = row_key(row);
         self.memory().rows.insert(key);
@@ -479,7 +506,11 @@ impl RegistryStore for BrokenStore {
         local_key: PublicKey,
         update: RegistryUpdate,
     ) -> Stored<()> {
-        self.memory().accounts.insert(account.into());
+        let first_of_another_account = {
+            let accounts = &mut self.memory().accounts;
+            accounts.insert(account.into()) && accounts.len() > 1
+        };
+        self.break_account_change(account, first_of_another_account);
         let mut update = update.into_view();
         let mut removed = None;
         match &mut update {
@@ -500,6 +531,14 @@ impl RegistryStore for BrokenStore {
                 self.break_row(row)?;
             }
             RegistryUpdateView::Tombstone(record) => {
+                let generation = (
+                    record.x25519_pubkey_hex.clone(),
+                    record.generation.as_str().to_owned(),
+                );
+                let used = !self.memory().generations.insert(generation);
+                if used && self.has(Fault::OldGenerationCounts) {
+                    return Ok(());
+                }
                 if self.has(Fault::FinalRemovalLifted) {
                     record
                         .supersession_generation
