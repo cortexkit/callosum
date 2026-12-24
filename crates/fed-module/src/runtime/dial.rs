@@ -3,6 +3,7 @@ use cortexkit_fed_client::dial::{
     connect_direct_candidate, request_admitted_relay_grant, DialError,
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};
+use std::{future::Future, pin::Pin};
 
 const DIRECT_DIAL_STAGGER: Duration = Duration::from_millis(300);
 const MAX_IN_FLIGHT_DIRECT_DIALS: usize = 3;
@@ -224,6 +225,35 @@ const REPLACED_GOODBYE_WAIT: Duration = Duration::from_secs(2);
 /// A new session's clock: the peer's hello has just arrived.
 pub(super) fn just_heard() -> Arc<LastHeard> {
     Arc::new(LastHeard::new(Arc::new(SystemSleepClock)))
+}
+
+/// How the wait for the recovery on a session ended.
+enum RecoveryWait {
+    Ended(ReconcileResult),
+    /// The peer's other connection takes the session's place. The recovery was
+    /// cut off, so it says nothing about the changes that it asked about.
+    Replaced(Box<PreparedSession>),
+}
+
+/// Do `work` while `recovery` goes on, and note in `ended` if it ends meanwhile.
+async fn alongside<T>(
+    mut recovery: Pin<&mut impl Future<Output = ReconcileResult>>,
+    ended: &mut Option<ReconcileResult>,
+    work: impl Future<Output = T>,
+) -> T {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result = recovery.as_mut(), if ended.is_none() => *ended = Some(result),
+            done = &mut work => return done,
+        }
+    }
+}
+
+/// Which of two sessions with one peer stays: the older `session` is the first.
+fn session_winner(session: &ActivePeerSession, prepared: &PreparedSession) -> SessionWinner {
+    choose_session_winner(&session.candidate, &prepared.candidate).unwrap_or(SessionWinner::First)
 }
 
 fn session_end(ended: Result<CloseReason, tokio::task::JoinError>) -> CloseReason {
@@ -806,19 +836,6 @@ impl ConnectionManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
             Some(TestStageWait { entered, release });
-    }
-
-    #[cfg(test)]
-    async fn wait_before_recovery(&self) {
-        let wait = self
-            .before_recovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(wait) = wait {
-            let _ = wait.entered.send(());
-            let _ = wait.release.await;
-        }
     }
 
     #[cfg(test)]
@@ -2348,20 +2365,10 @@ impl ConnectionManager {
         if !self.prepared_admitted(&mut prepared).await {
             return;
         }
-        let mut retire = false;
-        // A session whose peer is gone takes no part in the choice either
-        // (fed-wire §2.1): a phone that left its Wi-Fi comes back on a new
-        // connection long before the old one runs into its silence limit.
-        if let Some(session) = active.as_ref() {
-            if !session.handle.is_closed() && !self.still_answers(session).await {
-                tracing::info!(target: "runtime",
-                    peer_id = %self.peer().public_key.fingerprint(), name = %self.peer().name,
-                    carrier = ?session.carrier,
-                    "the older session with a peer no longer answers; the new one takes its place");
-                session.handle.close_stale();
-                retire = true;
-            }
-        }
+        let retire = match active.as_ref() {
+            Some(session) => self.cut_if_silent(session).await,
+            None => false,
+        };
         // The slot is cleared only when this loop observes the session task's
         // end, but the peer sees the close earlier: the driver has already
         // written its bye or dropped the socket. A peer that redials the moment
@@ -2431,21 +2438,8 @@ impl ConnectionManager {
             return;
         };
 
-        let winner = choose_session_winner(&active_session.candidate, &prepared.candidate)
-            .unwrap_or(SessionWinner::First);
-        match winner {
-            SessionWinner::First => {
-                log_undelivered_bye(
-                    &self.peer().name,
-                    send_bye_bounded(
-                        &mut prepared.stream,
-                        &mut prepared.noise,
-                        DUPLICATE_SESSION_BYE,
-                        "duplicate session lost deterministic arbitration",
-                    )
-                    .await,
-                );
-            }
+        match session_winner(active_session, &prepared) {
+            SessionWinner::First => self.refuse_duplicate(&mut prepared).await,
             SessionWinner::Second => {
                 let active_session = self
                     .take_active_session(active)
@@ -2461,6 +2455,95 @@ impl ConnectionManager {
                 }
             }
         }
+    }
+
+    /// Cut `session` off if its peer no longer answers there, and say whether
+    /// that was so. A session whose peer is gone takes no part in the choice
+    /// between two sessions (fed-wire §2.1): a phone that left its Wi-Fi comes
+    /// back on a new connection long before the old one runs into its silence
+    /// limit.
+    async fn cut_if_silent(&self, session: &ActivePeerSession) -> bool {
+        if session.handle.is_closed() || self.still_answers(session).await {
+            return false;
+        }
+        tracing::info!(target: "runtime",
+            peer_id = %self.peer().public_key.fingerprint(), name = %self.peer().name,
+            carrier = ?session.carrier,
+            "the older session with a peer no longer answers; the new one takes its place");
+        session.handle.close_stale();
+        true
+    }
+
+    /// Tell the peer that its older session stays and `prepared` doesn't.
+    async fn refuse_duplicate(&self, prepared: &mut PreparedSession) {
+        log_undelivered_bye(
+            &self.peer().name,
+            send_bye_bounded(
+                &mut prepared.stream,
+                &mut prepared.noise,
+                DUPLICATE_SESSION_BYE,
+                "duplicate session lost deterministic arbitration",
+            )
+            .await,
+        );
+    }
+
+    /// Wait for `recovery`, which asks the peer about open changes on `session`,
+    /// and choose meanwhile between `session` and the peer's other connections.
+    ///
+    /// Two computers that dial each other at the same moment can each be here
+    /// with the connection that it dialed itself. A connection answers only once
+    /// its computer has taken it, so without a choice each would wait for an
+    /// answer until its time is up.
+    async fn recover_or_replace(
+        &mut self,
+        session: &ActivePeerSession,
+        recovery: impl Future<Output = ReconcileResult>,
+    ) -> RecoveryWait {
+        tokio::pin!(recovery);
+        loop {
+            let joined = tokio::select! {
+                biased;
+                result = &mut recovery => return RecoveryWait::Ended(result),
+                Some(joined) = self.preparations.join_next_with_id() => joined,
+            };
+            let Some(mut prepared) = self.finish_preparation(joined) else {
+                continue;
+            };
+            let mut ended = None;
+            let admitted = self.prepared_admitted(&mut prepared);
+            if alongside(recovery.as_mut(), &mut ended, admitted).await {
+                let silent = self.cut_if_silent(session);
+                let silent = alongside(recovery.as_mut(), &mut ended, silent).await;
+                if let Some(result) = ended {
+                    // Nothing waits any more, so the choice is made as usual,
+                    // with the session that comes of this recovery or without.
+                    self.keep_for_next_turn(prepared);
+                    return RecoveryWait::Ended(result);
+                }
+                if silent
+                    || session.handle.is_closed()
+                    || session_winner(session, &prepared) == SessionWinner::Second
+                {
+                    return RecoveryWait::Replaced(Box::new(prepared));
+                }
+                let refusal = self.refuse_duplicate(&mut prepared);
+                alongside(recovery.as_mut(), &mut ended, refusal).await;
+            }
+            if let Some(result) = ended {
+                return RecoveryWait::Ended(result);
+            }
+        }
+    }
+
+    /// Put a finished hello back where the manager's loop takes it. Before that
+    /// the loop handles waiting commands and checks that the peer may still
+    /// connect, and whatever cancels pending hellos cancels this one, too.
+    fn keep_for_next_turn(&mut self, prepared: PreparedSession) {
+        self.preparations.spawn(async move { Some(prepared) });
+        #[cfg(test)]
+        self.test_preparation_count
+            .store(self.preparations.len(), Ordering::SeqCst);
     }
 
     async fn activate_prepared(&mut self, prepared: PreparedSession) -> Option<ActivePeerSession> {
@@ -2527,13 +2610,16 @@ impl ConnectionManager {
         .unwrap_or(true)
     }
 
+    /// Open `prepared` as the session with the peer, after the recovery that it
+    /// needs. `None` also means that another connection of the peer won during
+    /// the recovery; it then waits among the preparations.
     pub(super) async fn activate_prepared_with_recovery(
         &mut self,
         prepared: PreparedSession,
         recovery: ActivationRecovery,
         activation_deadline: Option<Instant>,
     ) -> Option<ActivePeerSession> {
-        let peer = self.peer();
+        let peer = Arc::clone(&self.runtime.peer);
         let peer_fp = peer.public_key.fingerprint();
         let negotiated = prepared.negotiated.clone();
         let local_max_in_flight = prepared.ours.max_in_flight as usize;
@@ -2542,7 +2628,7 @@ impl ConnectionManager {
         let session_peer = limits.map_or_else(
             || Arc::clone(&self.runtime.peer),
             |limits| {
-                let mut session_peer = peer.clone();
+                let mut session_peer = Peer::clone(&peer);
                 limits.update_peer(&mut session_peer);
                 Arc::new(session_peer)
             },
@@ -2748,37 +2834,57 @@ impl ConnectionManager {
             reason
         });
 
+        let opened = ActivePeerSession {
+            candidate,
+            handle: handle.clone(),
+            last_heard,
+            task,
+            notices,
+            carrier,
+            negotiated: negotiated.clone(),
+        };
+
         let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
-                let recovery =
-                    self.synchronous_recovery_barrier(&peer_fp, &negotiated, handle.clone());
-                match activation_deadline {
-                    Some(deadline) => {
-                        match tokio::time::timeout_at(deadline.into(), recovery).await {
-                            Ok(result) => result,
-                            Err(_) => {
-                                self.finish_failed_activation(
-                                    task,
-                                    &handle,
-                                    "fed_recovery_incomplete",
-                                    "session recovery deadline elapsed",
-                                )
-                                .await;
-                                driver_abort.abort();
-                                return None;
-                            }
-                        }
+                let recovery = self.recovery(&negotiated, Some(handle.clone()));
+                let recovery = self.recover_or_replace(&opened, recovery);
+                let waited = match activation_deadline {
+                    Some(deadline) => tokio::time::timeout_at(deadline.into(), recovery).await,
+                    None => Ok(recovery.await),
+                };
+                match waited {
+                    Ok(RecoveryWait::Ended(result)) => result,
+                    Ok(RecoveryWait::Replaced(winner)) => {
+                        // As for an established session, the winner may answer
+                        // the peer only after this session's task has ended.
+                        self.close_replaced(
+                            opened,
+                            DUPLICATE_SESSION_BYE,
+                            "recovering session lost duplicate arbitration",
+                        )
+                        .await;
+                        driver_abort.abort();
+                        self.keep_for_next_turn(*winner);
+                        return None;
                     }
-                    None => recovery.await,
+                    Err(_) => {
+                        self.finish_failed_activation(
+                            opened.task,
+                            &handle,
+                            "fed_recovery_incomplete",
+                            "session recovery deadline elapsed",
+                        )
+                        .await;
+                        driver_abort.abort();
+                        return None;
+                    }
                 }
             }
             // Background is selected only for a fresh authority with no durable
             // unsettled rows, recorded sentinel, or generation obligations. This
             // final scan preserves that clean-start invariant; wire reconciliation
             // and owner delivery must remain synchronous and finish before admission opens.
-            ActivationRecovery::Background => {
-                self.recovery_barrier(&peer_fp, &negotiated, None).await
-            }
+            ActivationRecovery::Background => self.recovery(&negotiated, None).await,
         };
         if reconciliation != ReconcileResult::Complete {
             let poisoned = self
@@ -2792,7 +2898,7 @@ impl ConnectionManager {
                 poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
             );
             self.finish_failed_activation(
-                task,
+                opened.task,
                 &handle,
                 "fed_recovery_incomplete",
                 "session recovery incomplete",
@@ -2851,7 +2957,7 @@ impl ConnectionManager {
         }
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             self.finish_failed_activation(
-                task,
+                opened.task,
                 &handle,
                 "fed_recovery_incomplete",
                 "session activation deadline elapsed",
@@ -2866,7 +2972,7 @@ impl ConnectionManager {
             .await
         {
             self.finish_failed_activation(
-                task,
+                opened.task,
                 &handle,
                 "fed_admission_fenced",
                 "session activation was fenced",
@@ -2885,15 +2991,7 @@ impl ConnectionManager {
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);
         self.has_connected_before = true;
-        Some(ActivePeerSession {
-            candidate,
-            handle,
-            last_heard,
-            task,
-            notices,
-            carrier,
-            negotiated,
-        })
+        Some(opened)
     }
 
     async fn finish_failed_activation(
@@ -2927,101 +3025,109 @@ impl ConnectionManager {
         self.link.admission.close(gate_reason);
     }
 
-    async fn synchronous_recovery_barrier(
+    /// The recovery on a new session, before it opens. It doesn't borrow the
+    /// manager, which takes other connections meanwhile. Without `handle` it
+    /// asks the peer nothing.
+    fn recovery(
         &self,
-        peer_fp: &str,
-        negotiated: &NegotiatedSession,
-        handle: SessionHandle,
-    ) -> ReconcileResult {
-        #[cfg(test)]
-        self.wait_before_recovery().await;
-        self.recovery_barrier(peer_fp, negotiated, Some(handle))
-            .await
-    }
-
-    async fn recovery_barrier(
-        &self,
-        peer_fp: &str,
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
-    ) -> ReconcileResult {
-        let permit = RecoveryPermit::acquire_with_poison(
-            Arc::clone(&self.link.recovery_lock),
-            Arc::clone(&self.link.recovery_poison),
-        )
-        .await;
-        let result = if negotiated.peer_supports_effects() {
-            match handle {
-                Some(handle) => {
-                    reconcile_peer(
-                        Arc::clone(&self.runtime.shared.store),
-                        peer_fp.to_string(),
-                        negotiated.peer_ledger_epoch.clone(),
-                        handle,
-                        Arc::clone(&self.link.pending_status),
-                        RecoveryContext {
-                            owner: Some(self.link.recovery_owner()),
-                            admission: Arc::clone(&self.link.admission),
-                        },
-                        &permit,
-                    )
-                    .await
-                }
-                None => ReconcileResult::Complete,
-            }
-        } else {
-            ReconcileResult::Complete
+    ) -> impl Future<Output = ReconcileResult> + Send + 'static {
+        #[cfg(test)]
+        let wait = match handle {
+            Some(_) => self
+                .before_recovery
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take(),
+            None => None,
         };
-        match result {
-            ReconcileResult::Complete => {}
-            // Between computers, a poisoned epoch keeps the session closed until
-            // the other computer presents a new one.
-            ReconcileResult::CompletePoisoned => return ReconcileResult::Incomplete,
-            ReconcileResult::Incomplete | ReconcileResult::SessionClosed => return result,
-        }
-        // The final scan is protected by the recovery lock, so activation cannot
-        // observe Complete while a durable row or generation obligation remains.
-        // Only a row whose outcome is longer than this session allows stays: a
-        // connection without that one answer is better than none.
-        let left_out = permit.left_out();
-        let store = Arc::clone(&self.runtime.shared.store);
-        let peer_fp = peer_fp.to_owned();
-        let admission = Arc::clone(&self.link.admission);
         #[cfg(test)]
         let before_scan = self.before_final_activation_scan.lock().unwrap().take();
-        let scan_peer_fp = peer_fp.clone();
-        let scan = run_blocking("recovery activation scan", move || {
+        let link = Arc::clone(&self.link);
+        let peer_fp = self.peer().public_key.fingerprint();
+        let negotiated = negotiated.clone();
+        async move {
             #[cfg(test)]
-            if let Some(hook) = before_scan {
-                hook();
+            if let Some(wait) = wait {
+                let _ = wait.entered.send(());
+                let _ = wait.release.await;
             }
-            let _permit = permit;
-            store
-                .send_log_unsettled_for_peer(&scan_peer_fp)
-                .map(|rows| {
-                    let settled = rows.iter().all(|row| {
-                        left_out.contains(&EffectRef {
-                            incarnation: row.incarnation.clone(),
-                            seq: row.seq,
-                        })
-                    });
-                    settled && admission.obligations_clear()
-                })
-        })
-        .await;
-        match scan {
-            Ok(Ok(true)) => ReconcileResult::Complete,
-            // A failed scan task (logged by `run_blocking`) proves nothing, so
-            // activation stays refused.
-            Ok(Ok(false)) | Err(_) => ReconcileResult::Incomplete,
-            Ok(Err(error)) => {
-                // Activation reports only `fed_recovery_incomplete` to the
-                // peer, so the store error is logged here or nowhere. It is
-                // logged on the calling task, not the blocking thread, so it
-                // keeps the caller's tracing context.
-                tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
-                    "final unsettled send-log scan before activation failed");
-                ReconcileResult::Incomplete
+            let permit = RecoveryPermit::acquire_with_poison(
+                Arc::clone(&link.recovery_lock),
+                Arc::clone(&link.recovery_poison),
+            )
+            .await;
+            let result = if negotiated.peer_supports_effects() {
+                match handle {
+                    Some(handle) => {
+                        reconcile_peer(
+                            Arc::clone(&link.shared.store),
+                            peer_fp.clone(),
+                            negotiated.peer_ledger_epoch.clone(),
+                            handle,
+                            Arc::clone(&link.pending_status),
+                            RecoveryContext {
+                                owner: Some(link.recovery_owner()),
+                                admission: Arc::clone(&link.admission),
+                            },
+                            &permit,
+                        )
+                        .await
+                    }
+                    None => ReconcileResult::Complete,
+                }
+            } else {
+                ReconcileResult::Complete
+            };
+            match result {
+                ReconcileResult::Complete => {}
+                // Between computers, a poisoned epoch keeps the session closed until
+                // the other computer presents a new one.
+                ReconcileResult::CompletePoisoned => return ReconcileResult::Incomplete,
+                ReconcileResult::Incomplete | ReconcileResult::SessionClosed => return result,
+            }
+            // The final scan is protected by the recovery lock, so activation cannot
+            // observe Complete while a durable row or generation obligation remains.
+            // Only a row whose outcome is longer than this session allows stays: a
+            // connection without that one answer is better than none.
+            let left_out = permit.left_out();
+            let store = Arc::clone(&link.shared.store);
+            let admission = Arc::clone(&link.admission);
+            let scan_peer_fp = peer_fp.clone();
+            let scan = run_blocking("recovery activation scan", move || {
+                #[cfg(test)]
+                if let Some(hook) = before_scan {
+                    hook();
+                }
+                let _permit = permit;
+                store
+                    .send_log_unsettled_for_peer(&scan_peer_fp)
+                    .map(|rows| {
+                        let settled = rows.iter().all(|row| {
+                            left_out.contains(&EffectRef {
+                                incarnation: row.incarnation.clone(),
+                                seq: row.seq,
+                            })
+                        });
+                        settled && admission.obligations_clear()
+                    })
+            })
+            .await;
+            match scan {
+                Ok(Ok(true)) => ReconcileResult::Complete,
+                // A failed scan task (logged by `run_blocking`) proves nothing, so
+                // activation stays refused.
+                Ok(Ok(false)) | Err(_) => ReconcileResult::Incomplete,
+                Ok(Err(error)) => {
+                    // Activation reports only `fed_recovery_incomplete` to the
+                    // peer, so the store error is logged here or nowhere. It is
+                    // logged on the calling task, not the blocking thread, so it
+                    // keeps the caller's tracing context.
+                    tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                        "final unsettled send-log scan before activation failed");
+                    ReconcileResult::Incomplete
+                }
             }
         }
     }
