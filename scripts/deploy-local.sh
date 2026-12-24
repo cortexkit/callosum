@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Deploy the local master build of ck-callosum to this machine's daemon.
+# Deploy ck-callosum to this machine's daemon, from a release package or from
+# local master.
 #
 # The binary is signed with the Apple Development team identity, hardened
 # runtime and no entitlements. Hardened runtime is what stops another
@@ -13,12 +14,21 @@
 # or more than one. The flags are checked
 # on the PLACED binary, never on a staged copy, because re-signing at placement
 # is the step that would strip them. After the restart, the script checks the
-# running process: healthy, the build it reports is HEAD, the image it runs is
-# the placed file, and a debugger attach is refused.
+# running process: healthy, the build it reports is the expected commit, the
+# image it runs is the placed file, and a debugger attach is refused.
 #
-# Usage: scripts/deploy-local.sh
-# Requires a clean tree on local master so provenance names a committed build.
-# Unpushed commits are allowed: observe the deployed change before full gates.
+# Usage: scripts/deploy-local.sh --package <ck-callosum-darwin-arm64.zip>
+#        scripts/deploy-local.sh
+#
+# With --package, nothing is compiled here: the program comes from a package of
+# the release workflow, with its .sha256 beside it, and is only signed again
+# with the local identity. Prefer it, because a release build takes several
+# minutes on all cores. The checkout may be in any state; the program names its
+# own commit, which must be on origin.
+#
+# Without it, the script builds HEAD and requires a clean tree on local master,
+# so provenance names a committed build. Unpushed commits are allowed: observe
+# the deployed change before full gates.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,6 +46,7 @@ dev_origin_lib="${repo_root}/../subconscious/scripts/fleet/lib/dev_origin_record
 candidate=""
 staged=""
 debug_output=""
+unpacked=""
 changed=false
 # Set only on the last line. macOS's /bin/bash 3.2 exits with status 0, even
 # inside the EXIT trap, when `set -u` trips on an unbound name, so cleanup
@@ -120,6 +131,7 @@ cleanup() {
   fi
   [ -z "$staged" ] || rm -f "$staged"
   [ -z "$debug_output" ] || rm -f "$debug_output"
+  [ -z "$unpacked" ] || rm -rf "$unpacked"
   exit "$status"
 }
 trap cleanup EXIT
@@ -140,6 +152,12 @@ dev_origin_record() {
   python3 -B "$dev_origin_lib" callosum "$1" "$2"
 }
 
+package=""
+case "$#:${1:-}" in
+  0:) ;;
+  2:--package) package="$2" ;;
+  *) fail "usage: deploy-local.sh [--package <ck-callosum-darwin-arm64.zip>]" ;;
+esac
 [ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
 
 sign_identity="${CK_CALLOSUM_SIGN_IDENTITY:-}"
@@ -149,19 +167,40 @@ if [ -z "$sign_identity" ]; then
   [ "$count" = "1" ] || fail "expected exactly one Apple Development signing identity in the keychain, found ${count}; set CK_CALLOSUM_SIGN_IDENTITY"
   sign_identity="$identities"
 fi
-[ -z "$(git status --porcelain)" ] || fail "working tree is not clean"
-[ "$(git symbolic-ref --quiet --short HEAD)" = master ] || fail "deploy only from local master (not a task branch or detached HEAD)"
-git fetch -q origin
-head="$(git rev-parse HEAD)"
-ahead="$(git rev-list --count origin/master..HEAD)"
-if [ "$ahead" -gt 0 ]; then
-  echo "deploy-local: WARNING: deployed commit ${head:0:7} isn't pushed yet (ahead of origin/master)" >&2
-fi
+if [ -n "$package" ]; then
+  (cd "$(dirname "$package")" && shasum -a 256 -c "$(basename "$package").sha256" >/dev/null) \
+    || fail "the package doesn't match its .sha256 file, or that file is missing"
+  unpacked="$(mktemp -d "${TMPDIR:-/tmp}/deploy-local-package.XXXXXX")"
+  unzip -q "$package" ck-callosum -d "$unpacked" || fail "the package has no ck-callosum"
+  release_bin="${unpacked}/ck-callosum"
+  codesign --verify --strict "$release_bin" || fail "the packaged program's signature isn't valid"
+  head="$("$release_bin" --manifest | python3 -c '
+import json, re, sys
+commit = json.load(sys.stdin)["provenance"]["build_git_sha"]
+assert re.fullmatch("[0-9a-f]{40}", commit)
+print(commit)
+')" || fail "the packaged program doesn't name its commit"
+  git fetch -q origin
+  [ -n "$(git for-each-ref --contains "$head" refs/remotes/origin/)" ] \
+    || fail "the package's commit ${head:0:7} is on no origin branch"
+  echo "deploy-local: taking ${head:0:7} from the package"
+else
+  [ -z "$(git status --porcelain)" ] || fail "working tree is not clean"
+  [ "$(git symbolic-ref --quiet --short HEAD)" = master ] || fail "deploy only from local master (not a task branch or detached HEAD)"
+  git fetch -q origin
+  head="$(git rev-parse HEAD)"
+  ahead="$(git rev-list --count origin/master..HEAD)"
+  if [ "$ahead" -gt 0 ]; then
+    echo "deploy-local: WARNING: deployed commit ${head:0:7} isn't pushed yet (ahead of origin/master)" >&2
+  fi
 
-echo "deploy-local: building ${head:0:7}"
-# Shares release-build.sh so local deploys remap build-machine paths out of the
-# binary and pass the same binary checks as the release.
-bash scripts/release-build.sh
+  echo "deploy-local: building ${head:0:7}"
+  # Shares release-build.sh so local deploys remap build-machine paths out of the
+  # binary and pass the same binary checks as the release.
+  bash scripts/release-build.sh
+  # cargo honours CARGO_TARGET_DIR, so read the binary from the same place.
+  release_bin="${CARGO_TARGET_DIR:-target}/release/ck-callosum"
+fi
 
 # The existing executable has no manifest CLI. Bind its supported schema to a
 # private snapshot only when provenance says the running image matches it.
@@ -184,9 +223,6 @@ print(s)
     chmod 600 "$candidate/schema"
   fi
 fi
-
-# cargo honours CARGO_TARGET_DIR, so read the binary from the same place.
-release_bin="${CARGO_TARGET_DIR:-target}/release/ck-callosum"
 
 # A release build strips debug info, but if the strip step fails (for example
 # when a rustc wrapper loses DYLD_* across a SIP-protected exec and

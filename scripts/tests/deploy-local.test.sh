@@ -18,7 +18,7 @@ case "$name" in
   uname) echo Darwin ;;
   git)
     case "$1" in
-      status) [ "$CK_TEST_CASE" != dirty ] || echo ' M tracked-file' ;;
+      status) [[ "$CK_TEST_CASE" != dirty && "$CK_TEST_CASE" != package* ]] || echo ' M tracked-file' ;;
       symbolic-ref)
         case "$CK_TEST_CASE" in
           task_branch) echo task/example ;;
@@ -30,6 +30,7 @@ case "$name" in
         if [ "$CK_TEST_CASE" = ahead ]; then echo 1; else echo 0; fi ;;
       rev-parse) printf '%040d\n' 1 ;;
       for-each-ref)
+        [ "$CK_TEST_CASE" != package_unpublished ] || exit 0
         # `ahead` is on no origin branch; origin/HEAD alone must not count.
         echo refs/remotes/origin/HEAD
         [ "$CK_TEST_CASE" = ahead ] || echo refs/remotes/origin/master ;;
@@ -53,6 +54,7 @@ BIN
   nm) : ;;
   lldb) exit 1 ;;
   codesign)
+    [ "$CK_TEST_CASE$1" != package_unsigned--verify ] || exit 1
     case "$*" in *-dv*) printf 'flags=0x10000(runtime)\nIdentifier=ck-callosum\nTeamIdentifier=TEST\n' >&2 ;; esac ;;
   sleep) : ;;
   ck)
@@ -96,7 +98,7 @@ PY
         if [ "$CK_TEST_CASE" = flaky_reads ] && [ ! -e "$CK_TEST_DIR/status-failed-once" ]; then
           touch "$CK_TEST_DIR/status-failed-once"; exit 1
         fi
-        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads ]]; then
+        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads || "$CK_TEST_CASE" = package ]]; then
           printf 'callosum — running, healthy\n  pid 123 · started\n'
         else printf 'callosum — running, degraded\n  pid 123 · started\n'; fi ;;
     esac ;;
@@ -149,10 +151,29 @@ if [ -z "${CK_TEST_ENV_ONCE:-}" ]; then
 fi
 ENV
   else : >"$CK_TEST_DIR/env"; fi
-  local status=0
+  local status=0 arguments=()
+  case "$1" in package*)
+    # The checkout itself is unfit for a build: a package must not care.
+    local package="$CK_TEST_DIR/packages/ck-callosum-darwin-arm64.zip"
+    mkdir -p "$CK_TEST_DIR/packages/content"
+    cat >"$CK_TEST_DIR/packages/content/ck-callosum" <<'BIN'
+#!/bin/sh
+# packaged binary
+printf '{"provenance":{"build_git_sha":"%040d"}}\n' 1
+BIN
+    chmod 755 "$CK_TEST_DIR/packages/content/ck-callosum"
+    (cd "$CK_TEST_DIR/packages/content" && "$real_python" -c '
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as package:
+    package.write("ck-callosum")
+' "$package")
+    (cd "$CK_TEST_DIR/packages" && shasum -a 256 "$(basename "$package")" >"$package.sha256")
+    if [ "$1" = package_changed ]; then printf 'x' >>"$package"; fi
+    arguments=(--package "$package") ;;
+  esac
   HOME="$CK_TEST_DIR/home" XDG_DATA_HOME="$CK_TEST_DIR/home/.local/share" \
     CK_CALLOSUM_SIGN_IDENTITY=TEST BASH_ENV="$CK_TEST_DIR/env" \
-    PATH="$scratch/bin:$PATH" bash "$repo/scripts/deploy-local.sh" >"$CK_TEST_DIR/output" 2>&1 || status=$?
+    PATH="$scratch/bin:$PATH" bash "$repo/scripts/deploy-local.sh" ${arguments[@]+"${arguments[@]}"} >"$CK_TEST_DIR/output" 2>&1 || status=$?
   if [ -e "$CK_TEST_DIR/attacker-path" ]; then rm -f "$(<"$CK_TEST_DIR/attacker-path")"; fi
   local test_name
   case "$1" in
@@ -180,6 +201,19 @@ ENV
       elif [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:\nrestart')" ] \
         || ! grep -q 'on no origin branch' "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: an unpublished commit kept or wrote a development placement record"; failed=1; return
+      fi ;;
+    package)
+      test_name=deploy_local_places_a_package_without_building
+      if [ "$status" != 0 ] || [ -e "$repo/target" ] \
+        || ! grep -q 'packaged binary' "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" \
+        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:%040d\nrestart' 1)" ]; then
+        echo "FAIL $test_name: the packaged program wasn't placed, or something was built"; failed=1; return
+      fi ;;
+    package_*)
+      test_name="deploy_local_refuses_$1"
+      if [ "$status" = 0 ] || [ -e "$CK_TEST_DIR/lifecycle" ] \
+        || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ]; then
+        echo "FAIL $test_name: an unfit package was placed"; failed=1; return
       fi ;;
     flaky_reads)
       test_name=deploy_local_tolerates_failed_informational_reads
@@ -244,5 +278,9 @@ run_case dirty 7
 run_case task_branch 7
 run_case detached 7
 run_case missing_origin 7
+run_case package 7
+run_case package_changed 7
+run_case package_unsigned 7
+run_case package_unpublished 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 16 mocked tests passed'
+echo 'deploy-local: 20 mocked tests passed'

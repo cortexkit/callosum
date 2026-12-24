@@ -240,11 +240,24 @@ working tree and resolves the base before submitting the job. Session,
 call-path, store/schema and test-harness changes also select the daemon
 end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
 
-To deploy on macOS, commit on local `master`, then run
-`scripts/deploy-local.sh` from a clean tree on that branch. Unpushed commits
-are allowed, so you can observe a change before the full gates; the script
-warns when the deployed commit is not pushed yet. The script builds the release
-binary locally and places a copy, not a symlink into `target/`, in
+To deploy on macOS, take the program that the release workflow built:
+
+```sh
+scripts/deploy-local.sh --package <folder>/ck-callosum-darwin-arm64.zip
+```
+
+The `.sha256` file has to lie beside the package, and the commit that the
+program names has to be on `origin`. Nothing is compiled on your computer, which
+matters: a release build occupies all cores for several minutes. The state of
+your checkout doesn't matter either.
+
+To deploy a commit that has no package yet, commit on local `master`, then run
+`scripts/deploy-local.sh` without arguments from a clean tree on that branch.
+Unpushed commits are allowed, so you can observe a change before the full gates;
+the script warns when the deployed commit is not pushed yet, and builds the
+release binary locally.
+
+Either way, the script places a copy, not a symlink into `target/`, in
 `~/.local/share/cortexkit/bin`. It signs the copy with an Apple Development
 identity, hardened runtime and no entitlements. Hardened runtime stops another
 process of the same user from attaching a debugger and reading the launch nonce
@@ -253,7 +266,7 @@ Local Network access for router discovery and mDNS, across rebuilds. Set
 `CK_CALLOSUM_SIGN_IDENTITY` to choose the identity; otherwise the script uses
 the keychain's Apple Development identity and refuses if there is none or more
 than one. The script checks the signing flags on the placed file, restarts the
-module, and then checks the running process: it is healthy, reports `HEAD` as
+module, and then checks the running process: it is healthy, reports the expected commit as
 its build, runs the placed file, and refuses a debugger attach. There is no
 Linux or Windows deploy script. Watch `ck module status callosum` and
 `ck --json provenance callosum`, and exercise the phone call path. The script
