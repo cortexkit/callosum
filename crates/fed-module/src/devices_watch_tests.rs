@@ -686,19 +686,8 @@ async fn open_watches_share_one_inventory_reader() {
     );
 }
 
-/// The published samples of `self.local_network`: the production reply while
-/// macOS refuses the local network, and after it was allowed. A watch sends
-/// the same bodies, so it has no samples of its own.
-#[tokio::test]
-async fn devices_local_network_vectors_match_production() {
-    async fn sample(fixture: &InventoryFixture, notice: Vec<u8>) -> Value {
-        assert_eq!(notice, devices_read_reply(fixture).await);
-        let mut reply: Value = serde_json::from_slice(&notice).unwrap();
-        // Startup records the real time. Keep the published samples fixed.
-        reply["devices"][0]["since_unix_ms"] = json!(1795876000000_i64);
-        reply
-    }
-
+/// A computer with one paired phone and fixed keys.
+fn local_network_fixture() -> InventoryFixture {
     let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
     let mut seed = InventoryFixture::new("devices-local-network", peer);
     let mut key_bytes = [0x21; 65];
@@ -713,8 +702,64 @@ async fn devices_local_network_vectors_match_production() {
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
     entry.device_class = Some(DeviceClass::Phone);
     fixture.runtime.publish_roster_entry_startup(peer, entry);
+    fixture
+        .shared
+        .health
+        .set_for_peer(peer, "phone", "awaiting_dial");
+    fixture
+}
+
+fn local_network_sample(reply: &[u8]) -> Value {
+    let mut reply: Value = serde_json::from_slice(reply).unwrap();
+    // Startup records the real time. Keep the published samples fixed.
+    reply["devices"][0]["since_unix_ms"] = json!(1795876000000_i64);
+    reply
+}
+
+/// The published sample of `self.local_network_name`: the refusal while the
+/// program runs in an app, whose name macOS shows in its settings.
+#[tokio::test]
+async fn devices_local_network_name_vectors_match_production() {
+    let fixture = local_network_fixture();
+    let health = &fixture.shared.health;
+    health.set_app_name_for_test("Connected Devices");
+    let allowed = local_network_sample(&devices_read_reply(&fixture).await);
+    assert!(allowed["self"].get("local_network_name").is_none());
+    health.set_local_network_refused(true);
+    let refused = local_network_sample(&devices_read_reply(&fixture).await);
+    let mut expected = allowed;
+    expected["self"]["local_network"] = json!("refused");
+    expected["self"]["local_network_name"] = json!("Connected Devices");
+    assert_eq!(refused, expected, "only the two members come");
+
+    let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+    let cases = json!({"cases": [
+        {"name": "refused_as_app", "request": request, "reply": refused},
+    ]});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("DEVICES_LOCAL_NETWORK_NAME_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/devices-local-network-v1.1/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
+/// The published samples of `self.local_network`: the production reply while
+/// macOS refuses the local network, and after it was allowed. A watch sends
+/// the same bodies, so it has no samples of its own.
+#[tokio::test]
+async fn devices_local_network_vectors_match_production() {
+    async fn sample(fixture: &InventoryFixture, notice: Vec<u8>) -> Value {
+        assert_eq!(notice, devices_read_reply(fixture).await);
+        local_network_sample(&notice)
+    }
+
+    let fixture = local_network_fixture();
     let health = Arc::clone(&fixture.shared.health);
-    health.set_for_peer(peer, "phone", "awaiting_dial");
     let healthy = health.status();
 
     health.set_local_network_refused(true);

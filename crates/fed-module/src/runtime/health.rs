@@ -43,6 +43,7 @@ impl Default for HealthState {
                 None,
             )),
             local_network_refused: AtomicBool::new(false),
+            app_name: std::sync::OnceLock::new(),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
@@ -1149,6 +1150,20 @@ impl HealthState {
 
     pub(super) fn local_network_refused(&self) -> bool {
         self.local_network_refused.load(Ordering::Relaxed)
+    }
+
+    /// The name under which macOS lists this process in its settings, if it
+    /// runs in an app. A plain program is listed under its file name.
+    pub(super) fn app_name(&self) -> Option<&str> {
+        self.app_name
+            .get_or_init(super::own_computer::own_app_name)
+            .as_deref()
+    }
+
+    /// Must come before the first [`Self::app_name`].
+    #[cfg(test)]
+    pub(crate) fn set_app_name_for_test(&self, name: &str) {
+        self.app_name.set(Some(name.to_owned())).unwrap();
     }
 
     pub(super) fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {

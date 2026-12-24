@@ -1972,6 +1972,11 @@ member is optional and never has another value:
 - It is always absent on Windows and Linux, which have no such state that
   Callosum could read today.
 
+`self.local_network_name` stands beside it when Callosum runs in a macOS app: the
+name under which the person finds it in that list of the settings, such as
+`"Connected Devices"`. It never comes without `self.local_network`. Without it,
+Callosum is a plain program and stands there as `ck-callosum`.
+
 Callosum finds out by sending an empty DNS query header (12 zero bytes) to
 `224.0.0.251:5353`, every 30 seconds while the answer is unknown or refused and
 every ten minutes after a send that worked. It sends this only while the mDNS
@@ -2401,7 +2406,8 @@ snapshot when a device appears or leaves, or when any device's `trust`,
 `pairing` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
 changed since the last notice. When a conflict ends, the next snapshot omits
 its `hub_conflict` member. When macOS's refusal of the local network appears or
-ends, the next snapshot adds or omits `self.local_network`. Changes to only
+ends, the next snapshot adds or omits `self.local_network` and its
+`self.local_network_name`. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
 least one second apart, so changes inside that second arrive as one
@@ -5111,3 +5117,4 @@ the test-vector set that publishes them.
 | `push-targets-v2` | Added `complete` beside `targets`. An unreadable removal state still withholds the phone and now makes the list incomplete, whether the read fails before or after the hosted lookups. |
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
+| `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |

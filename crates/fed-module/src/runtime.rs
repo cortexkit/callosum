@@ -423,6 +423,9 @@ pub struct HealthState {
     /// list shows it. Phones still connect and the relay still works, so it
     /// never degrades health and the health report leaves it out.
     local_network_refused: AtomicBool,
+    /// The name of the macOS app that this process runs in, read when the
+    /// refusal is first shown.
+    app_name: std::sync::OnceLock<Option<String>>,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,

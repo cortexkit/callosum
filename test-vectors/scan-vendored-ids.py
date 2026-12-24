@@ -825,6 +825,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated devices-local-network-v1 vectors)",
         "source_path": "crates/fed-module/src/devices_watch_tests.rs:devices_local_network_vectors_match_production",
     },
+    "test-vectors/devices-local-network-v1.1/README.md": {
+        "sha256": "69b4d4e6ffbf1d82acf5d4f36b92eec36923d66f4cd05860547b2176e3f979f0",
+        "source_repo": "callosum (devices-local-network-v1.1 vectors)",
+        "source_path": "test-vectors/devices-local-network-v1.1/README.md",
+    },
+    "test-vectors/devices-local-network-v1.1/SHA256SUMS": {
+        "sha256": "7be3086873e3f0fb26854db52055811cf2cd34050f6f4d8db19e265f1516368f",
+        "source_repo": "callosum (devices-local-network-v1.1 vectors)",
+        "source_path": "test-vectors/devices-local-network-v1.1/SHA256SUMS",
+    },
+    "test-vectors/devices-local-network-v1.1/cases.json": {
+        "sha256": "8e2f0f7a8ddf98f35e3882e1f206c82fbe075b013a11f49a73d3b2e1861aeacd",
+        "source_repo": "callosum (production-generated devices-local-network-v1.1 vectors)",
+        "source_path": "crates/fed-module/src/devices_watch_tests.rs:devices_local_network_name_vectors_match_production",
+    },
     "test-vectors/identity-read-v1/README.md": {
         "sha256": "e6784e590af88457aace6ee7e22f63f025485bae5400c9a0fd58a2337608b7ce",
         "source_repo": "callosum (production-generated identity-read-v1 vectors)",
