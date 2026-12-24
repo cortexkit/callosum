@@ -37,6 +37,12 @@ pub use management::{
 pub(crate) use membership::ENTORHINAL_MODULE;
 
 const ROLE: &str = "fleet-guard/v1";
+/// The capability of a module that tells the second keys of devices, which sign
+/// without asking the person, from the first ones.
+const TAP_CAPABILITY: &str = "fleet-guard-tap/v1";
+/// Reads the key book, too, to check signed answers on its cards. It needn't be
+/// a guard for that.
+const APPROVALS_MODULE: &str = "cingulate";
 const GRANT: &str = "fleet-grant/v1";
 const REVOKE: &str = "fleet-revoke/v1";
 const SETTING: &str = "fleet-setting/v1";
@@ -48,6 +54,8 @@ pub struct Guard {
     pub pin: RouteTargetPin,
     kinds: Vec<Kind>,
     ready: bool,
+    /// Whether the key book for this guard has the second keys of devices.
+    takes_taps: bool,
 }
 
 impl Guard {
@@ -58,14 +66,28 @@ impl Guard {
 
 pub type Guards = BTreeMap<String, Guard>;
 
+fn is_live_entry(entry: &CatalogEntry) -> bool {
+    entry.nonce_verified && matches!(entry.state, None | Some(CatalogState::Running))
+}
+
+fn takes_taps(entry: &CatalogEntry) -> bool {
+    entry
+        .capabilities
+        .as_ref()
+        .is_some_and(|caps| caps.provides.iter().any(|name| name == TAP_CAPABILITY))
+}
+
+pub(crate) fn approvals_takes_taps(entries: &[CatalogEntry]) -> bool {
+    entries.iter().any(|entry| {
+        entry.module_id == APPROVALS_MODULE && is_live_entry(entry) && takes_taps(entry)
+    })
+}
+
 pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
     entries
         .iter()
         .filter_map(|entry| {
-            if !entry.nonce_verified
-                || !matches!(entry.state, None | Some(CatalogState::Running))
-                || !fed_core::profile::valid_identifier(&entry.module_id)
-            {
+            if !is_live_entry(entry) || !fed_core::profile::valid_identifier(&entry.module_id) {
                 return None;
             }
             let declaration = entry.role_declarations.get(ROLE)?;
@@ -91,6 +113,7 @@ pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
                     module,
                     kinds,
                     ready: entry.ready,
+                    takes_taps: takes_taps(entry),
                     pin: RouteTargetPin {
                         incarnation: entry.incarnation.clone()?,
                         spawn: entry.spawn?,
@@ -274,12 +297,24 @@ struct FleetLease {
     cancelled: CancellationToken,
 }
 
+#[derive(Default)]
+struct Fence {
+    /// Counts the fleets so far.
+    generation: u64,
+    /// The vault's last answer: the fleet that this computer is in, or
+    /// `Some(None)` for none. `None` until the vault has answered. The lease
+    /// can't say this: it also is absent before the first answer and while the
+    /// store still holds the rows of another fleet.
+    answer: Option<Option<String>>,
+}
+
 pub struct FleetCarrier {
     store: Arc<FedStore>,
     machine: String,
     report_time: fn() -> u64,
     runtime: Option<Arc<RendezvousRuntime>>,
     guards: watch::Receiver<Guards>,
+    approvals_takes_taps: watch::Receiver<bool>,
     caller: Arc<dyn GuardCaller>,
     settings_daemon: Option<Arc<dyn settings::SettingsDaemon>>,
     identity: Arc<dyn FleetIdentity>,
@@ -293,10 +328,10 @@ pub struct FleetCarrier {
     /// The fleet this computer is in, for readers. Only [`Self::set_fleet`]
     /// changes it, with `fence` held.
     current: watch::Sender<Option<FleetLease>>,
-    /// Orders fleet changes against store writes made for a fleet. It counts
-    /// the fleets so far, and is held across those writes, so only blocking
-    /// threads take it.
-    fence: Mutex<u64>,
+    /// Orders fleet changes against store writes made for a fleet, and against
+    /// reads that name the fleet. It is held across those writes, so only
+    /// blocking threads take it.
+    fence: Mutex<Fence>,
     keybook: Mutex<keybook::ComputerHistory>,
     results: Mutex<status::Results>,
     /// The record each guard is being handed right now, by module.
@@ -323,11 +358,13 @@ pub struct FleetCarrier {
 }
 
 impl FleetCarrier {
+    #[allow(clippy::too_many_arguments)]
     pub fn connected(
         store: Arc<FedStore>,
         machine: String,
         runtime: Arc<RendezvousRuntime>,
         guards: watch::Receiver<Guards>,
+        approvals_takes_taps: watch::Receiver<bool>,
         dispatch: Arc<ConsumerDispatchShared>,
         entorhinal_catalog: watch::Receiver<Option<Value>>,
         daemon: subc_client_rs::ModuleHandle,
@@ -342,6 +379,7 @@ impl FleetCarrier {
             report_time: fed_core::time::now_ms,
             runtime: Some(runtime),
             guards,
+            approvals_takes_taps,
             caller: dispatch.clone(),
             settings_daemon: Some(Arc::new(daemon)),
             identity: dispatch.clone(),

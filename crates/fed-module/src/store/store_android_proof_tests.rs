@@ -13,6 +13,7 @@ use crate::{
     android_proof::{
         tests::{
             kept_certificates, list_json, passed, refused, APPROVAL_SERIAL, OTHER_SERIAL, SERIAL,
+            TAP_SERIAL,
         },
         CheckedProof, ProofState,
     },
@@ -592,7 +593,13 @@ fn an_android_phones_approval_key_goes_with_its_accepted_proof() {
     ];
     for (name, change) in ways {
         let f = android_phone_with_key();
+        assert!(matches!(
+            register_tap(&f, Some(TAP_SERIAL)),
+            TapKeyRegistration::Stored { .. }
+        ));
+        assert!(tap(&f).0);
         change(&f);
+        assert_eq!(tap(&f), (false, true), "{name}: the second key goes, too");
         assert_eq!(offered(&f), None, "{name}");
         let left: i64 = db(&f)
             .query_row("SELECT count(*) FROM consent_keys", [], |row| row.get(0))
@@ -652,6 +659,89 @@ fn an_approval_key_goes_when_one_of_its_own_certificates_is_listed() {
             .android_install_list(&list_json(&[OTHER_SERIAL]), now_ms())
             .unwrap();
         assert_eq!(offered(&f), None, "{name}");
+    }
+}
+
+const TAP: u8 = 0x71;
+
+fn register_tap(f: &Fixture, own_serial: Option<&str>) -> TapKeyRegistration {
+    f.store
+        .tap_key_register(
+            f.phone,
+            counter(&f.store, f.phone),
+            &crate::tap_key::fixture::signed(1, TAP),
+            own_serial.map(kept_certificates).as_ref(),
+            now_ms,
+        )
+        .unwrap()
+}
+
+/// Whether the phone's second key counts, and whether its end is recorded.
+fn tap(f: &Fixture) -> (bool, bool) {
+    let id = crate::approval_public_key::key_fingerprint(&approval_key(TAP));
+    let keys = f.store.fleet_keys().unwrap().tap_devices;
+    keys.get(&id).map_or((false, false), |key| {
+        assert_eq!(key.public_key, approval_key(TAP));
+        (key.registered_at_ms > 0, key.removed_after.is_some())
+    })
+}
+
+/// Google's list can name a certificate of the second key's own chain. Then
+/// that key ends alone.
+#[test]
+fn a_second_key_goes_alone_when_one_of_its_own_certificates_is_listed() {
+    let install: fn(&Fixture) = |f| {
+        f.store
+            .android_install_list(&list_json(&[TAP_SERIAL]), now_ms())
+            .unwrap();
+    };
+    let review: fn(&Fixture) = |f| {
+        list_now(f, TAP_SERIAL);
+        f.store.android_upkeep(now_ms()).unwrap();
+    };
+    for (name, listing) in [("a new list", install), ("the next review", review)] {
+        let f = android_phone_with_key();
+        assert_eq!(
+            register_tap(&f, None),
+            TapKeyRegistration::Refused(TapKeyRefusal::CertificatesMissing)
+        );
+        assert!(matches!(
+            register_tap(&f, Some(TAP_SERIAL)),
+            TapKeyRegistration::Stored { .. }
+        ));
+        let mut signal = f.store.management_signals.subscribe_pairing();
+        signal.borrow_and_update();
+        listing(&f);
+        assert!(
+            signal.has_changed().unwrap(),
+            "{name}: the watchers hear it"
+        );
+        assert_eq!(tap(&f), (false, true), "{name}");
+        assert_eq!(
+            offered(&f),
+            Some(approval_key(1)),
+            "{name}: the first stays"
+        );
+        assert_state(&f, Some(ProofState::Accepted));
+        assert_eq!(
+            register_tap(&f, Some(TAP_SERIAL)),
+            TapKeyRegistration::Refused(TapKeyRefusal::Revoked),
+            "{name}"
+        );
+        // The entry disappears again: nothing comes back by itself, but the
+        // phone may bring the key once more.
+        f.store
+            .android_install_list(&list_json(&[OTHER_SERIAL]), now_ms())
+            .unwrap();
+        assert_eq!(tap(&f), (false, true), "{name}");
+        assert!(matches!(
+            register_tap(&f, Some(TAP_SERIAL)),
+            TapKeyRegistration::Stored {
+                state: ConsentKeyRegistration::Registered,
+                ..
+            }
+        ));
+        assert_eq!(tap(&f), (true, true), "{name}");
     }
 }
 

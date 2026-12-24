@@ -768,7 +768,12 @@ async fn a_withdrawn_phones_declared_call_and_watch_reach_the_module_without_the
     let adapter = reviewed_connector_entry();
     let (catalog, server, _, _) = phone_catalog_script_modules(vec![
         (None, 1, vec![adapter.clone()], Duration::ZERO),
-        (Some(CONNECTOR_MODULE), 1, vec![adapter.clone()], Duration::ZERO),
+        (
+            Some(CONNECTOR_MODULE),
+            1,
+            vec![adapter.clone()],
+            Duration::ZERO,
+        ),
     ])
     .await;
     let (dispatch, mut daemon) = scripted_daemon::start_pin_capable("withdrawn", false).await;
@@ -1238,7 +1243,9 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
         ])),
         Some(DeviceClass::App) => Some(serde_json::json!([
             {"name": crate::consent_key::STATUS_OPERATION, "kind": "query"},
-            {"name": crate::consent_key::REMOVE_OPERATION, "kind": "mutate"}
+            {"name": crate::consent_key::REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::tap_key::REGISTER, "kind": "mutate"},
+            {"name": crate::tap_key::STATUS, "kind": "query"}
         ])),
         _ => None,
     };

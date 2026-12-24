@@ -13,7 +13,7 @@ use crate::{
     approval_public_key::{key_fingerprint, ApprovalKey, RSA_SPKI_LEN},
     blocking::run_blocking,
     sharing::error,
-    store::{FedStore, LocalApprovalKey},
+    store::{FedStore, LocalApprovalKey, LocalKeyRegistration},
     trust_confirmation,
 };
 
@@ -205,13 +205,14 @@ where
     }
     let live = route.clone();
     match run_blocking("local approval key register", move || {
-        store.local_approval_key_register(current, key, now_ms, || live.is_live())
+        store.local_approval_key_write(current, key, now_ms, || live.is_live())
     })
     .await
     {
-        Ok(Ok(Some(row))) => response(status(Some(&row))),
-        Ok(Ok(None)) if !route.is_live() => cancelled(),
-        Ok(Ok(None)) => trust_confirmation::stale(),
+        Ok(Ok(LocalKeyRegistration::Stored(row))) => response(status(Some(&row))),
+        Ok(Ok(LocalKeyRegistration::SecondKey)) => second_key(),
+        Ok(Ok(LocalKeyRegistration::Stale)) if !route.is_live() => cancelled(),
+        Ok(Ok(LocalKeyRegistration::Stale)) => trust_confirmation::stale(),
         _ => unavailable(),
     }
 }
@@ -248,6 +249,14 @@ fn bad_key() -> HandlerOutcome {
     error(
         "fed_bad_request",
         "expected an uncompressed P-256 or canonical RSA-2048 approval key in unpadded base64url",
+    )
+}
+
+/// A second key signs without asking, so it can't become an approval key.
+pub(crate) fn second_key() -> HandlerOutcome {
+    error(
+        "fed_bad_request",
+        "this key is or was the second key of a device, which can't approve anything here",
     )
 }
 

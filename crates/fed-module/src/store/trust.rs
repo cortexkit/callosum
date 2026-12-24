@@ -393,6 +393,7 @@ pub(super) fn remove_paired_device_tables(document: &mut TrustDocument) {
         "remote_pair_groups",
         "fleet_record_keys_seen",
         "rdv_peer_accounts",
+        "tap_key_removals",
     ] {
         document.tables.remove(table);
     }
@@ -423,6 +424,7 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
         // An older document doesn't say which account its removals and counters belong to. The
         // next start gives them to the account that the document names.
         .filter(move |spec| schema >= PEER_ACCOUNT_SCHEMA || spec.name != "rdv_peer_accounts")
+        .filter(move |spec| schema >= TAP_KEY_SCHEMA || spec.name != "tap_key_removals")
         .chain(
             (APPROVAL_KEY_REMOVALS_SCHEMA..FLEET_CARRIER_SCHEMA)
                 .contains(&schema)

@@ -2201,4 +2201,42 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    // A device's second key, which signs without asking the person. It is in the
+    // row of the first key, so that it ends with it whichever writer ran, and the
+    // trigger ends it when another first key takes the row over. The writers
+    // record the removal, in a table of its own: nothing that reads the history
+    // of first keys can take a second key for one.
+    Migration {
+        version: TAP_KEY_SCHEMA,
+        statements: "
+            ALTER TABLE consent_keys ADD COLUMN tap_public_key BLOB
+                CHECK (tap_public_key IS NULL
+                    OR (typeof(tap_public_key) = 'blob' AND length(tap_public_key) = 65));
+            ALTER TABLE consent_keys ADD COLUMN tap_registered_ms INTEGER
+                CHECK ((tap_registered_ms IS NULL) = (tap_public_key IS NULL)
+                    AND (tap_registered_ms IS NULL OR tap_registered_ms >= 0));
+            ALTER TABLE consent_keys ADD COLUMN tap_android_serials TEXT
+                CHECK (tap_android_serials IS NULL
+                    OR (tap_public_key IS NOT NULL AND json_valid(tap_android_serials)));
+            ALTER TABLE consent_keys ADD COLUMN tap_android_security_level TEXT
+                CHECK ((tap_android_security_level IS NULL) = (tap_android_serials IS NULL)
+                    AND (tap_android_security_level IS NULL OR tap_android_security_level IN
+                        ('trusted_environment', 'strong_box')));
+            CREATE TRIGGER tap_key_first_replaced AFTER UPDATE OF public_key ON consent_keys
+            WHEN OLD.public_key IS NOT NEW.public_key AND NEW.tap_public_key IS NOT NULL
+            BEGIN
+                UPDATE consent_keys SET tap_public_key = NULL, tap_registered_ms = NULL,
+                    tap_android_serials = NULL, tap_android_security_level = NULL
+                    WHERE peer_pubkey_hex = NEW.peer_pubkey_hex AND pairing_id = NEW.pairing_id;
+            END;
+            CREATE TABLE tap_key_removals (
+                fingerprint TEXT NOT NULL PRIMARY KEY
+                    CHECK (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*'),
+                removed_ms INTEGER NOT NULL
+                    CHECK (typeof(removed_ms) = 'integer' AND removed_ms >= 0),
+                public_key BLOB CHECK (public_key IS NULL
+                    OR (typeof(public_key) = 'blob' AND length(public_key) = 65))
+            );
+        ",
+    },
 ];

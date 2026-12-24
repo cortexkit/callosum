@@ -33,6 +33,8 @@ mod settings_samples_tests;
 mod settings_tests;
 #[path = "status_vectors_tests.rs"]
 mod status_vectors_tests;
+#[path = "tap_devices_tests.rs"]
+mod tap_devices_tests;
 
 fn vectors() -> Value {
     serde_json::from_str(records::vectors::VECTORS_JSON).unwrap()
@@ -123,6 +125,45 @@ fn fleet_carrier_guard_registry_uses_live_nonce_verified_spawns() {
     );
     assert_eq!(guards["running"].pin.spawn, 2);
     assert_eq!(guards["running"].kinds, vec![Kind::Revoke]);
+}
+
+#[test]
+fn a_reader_gets_second_keys_only_if_its_live_registration_provides_the_capability() {
+    let entry = |module: &str, provides: &[&str]| {
+        let declaration = json!({"kinds":[GRANT]});
+        let mut entry = CatalogEntry::new(module, vec![], vec![])
+            .with_nonce_verified(true)
+            .with_role_declarations(BTreeMap::from([(
+                ROLE.into(),
+                declaration.as_object().unwrap().clone(),
+            )]));
+        entry.state = Some(CatalogState::Running);
+        entry.incarnation = Some("daemon".into());
+        entry.spawn = Some(1);
+        entry.capabilities =
+            Some(serde_json::from_value(json!({"provides": provides, "requires": []})).unwrap());
+        entry
+    };
+    let guards = guard_registry(&[
+        entry("with", &["other/v1", "fleet-guard-tap/v1"]),
+        entry("without", &["fleet-guard-tap/v2"]),
+    ]);
+    assert!(guards["with"].takes_taps);
+    assert!(!guards["without"].takes_taps);
+
+    let mut approvals = entry("cingulate", &["fleet-guard-tap/v1"]);
+    approvals.role_declarations.clear();
+    assert!(guard_registry(std::slice::from_ref(&approvals)).is_empty());
+    assert!(approvals_takes_taps(std::slice::from_ref(&approvals)));
+    assert!(!approvals_takes_taps(&[entry(
+        "with",
+        &["fleet-guard-tap/v1"]
+    )]));
+    approvals.nonce_verified = false;
+    assert!(!approvals_takes_taps(std::slice::from_ref(&approvals)));
+    approvals.nonce_verified = true;
+    approvals.state = Some(CatalogState::Restarting);
+    assert!(!approvals_takes_taps(&[approvals]));
 }
 
 /// Compares the pre-filter's decision for every published container with what the
@@ -323,7 +364,7 @@ async fn fleet_carrier_management_replies_and_watch_notices_are_bare_objects() {
         .await;
     let (_, revoke, canonical) = record_vector("revoke_ed25519");
     let id = Meta::from_record(&revoke).unwrap().id;
-    let book = json!({"devices":[],"computers":[]});
+    let book = json!({"devices":[],"computers":[],"fleet_id":FLEET,"box_id":SELF});
     let status = json!({"records":[]});
     for (method, params, expected) in [
         (KEYBOOK_READ, json!({}), book.clone()),
@@ -395,6 +436,7 @@ struct Fixture {
     carrier: Arc<FleetCarrier>,
     bucket: Arc<MemoryBucket>,
     guards: watch::Sender<Guards>,
+    approvals_takes_taps: watch::Sender<bool>,
     calls: mpsc::UnboundedReceiver<(String, Value)>,
     _dir: TestDir,
 }
@@ -430,7 +472,9 @@ impl Fixture {
             },
             kinds: PERMISSIONS.to_vec(),
             ready: true,
+            takes_taps: false,
         };
+        let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
         let bucket = Arc::new(MemoryBucket::new());
         let carrier = Arc::new(FleetCarrier {
@@ -439,6 +483,7 @@ impl Fixture {
             report_time: fed_core::time::now_ms,
             runtime: None,
             guards: receiver,
+            approvals_takes_taps: approvals_receiver,
             caller: Arc::new(FakeGuard(sender)),
             settings_daemon: None,
             identity: Arc::new(FakeIdentity(fleet.into())),
@@ -469,6 +514,7 @@ impl Fixture {
             carrier,
             bucket,
             guards,
+            approvals_takes_taps,
             calls,
             _dir: dir,
         }

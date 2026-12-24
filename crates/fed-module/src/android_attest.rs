@@ -83,6 +83,9 @@ pub(crate) enum KeyProfile {
     /// computers months later, always in a session that also carries a fresh
     /// release proof.
     Approval,
+    /// Signs everyday lasting permissions without asking. The phone shows this
+    /// chain months later as well, so the validity period doesn't count either.
+    Tap,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -193,11 +196,14 @@ impl Refusal {
 }
 
 impl AndroidAttestError {
-    /// The reason for an approval key. Beside those of a release proof it may
-    /// fail to ask the person before every single use.
+    /// The reason for an approval key or a second key. Beside those of a
+    /// release proof, the former may fail to ask the person before every single
+    /// use, and the latter may ask although it must not.
     pub(crate) fn approval_refusal(self) -> &'static str {
         match self {
-            Self::AuthNotRequired | Self::AuthTimeout | Self::UserAuthType => "person_check",
+            Self::AuthRequired | Self::AuthNotRequired | Self::AuthTimeout | Self::UserAuthType => {
+                "person_check"
+            }
             _ => self.refusal().as_str(),
         }
     }
@@ -373,7 +379,7 @@ fn check_key_description(
         return Err(Error::Origin);
     }
     match profile {
-        KeyProfile::ReleaseProof => {
+        KeyProfile::ReleaseProof | KeyProfile::Tap => {
             if !hardware.flag(tag::NO_AUTH_REQUIRED)? {
                 return Err(Error::AuthRequired);
             }

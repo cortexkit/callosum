@@ -748,6 +748,28 @@ fn the_release_proof_key_signs_without_asking() {
     );
 }
 
+/// The hardware itself says so: a statement of the system isn't enough. The
+/// chain is shown months later, so its validity period doesn't count.
+#[test]
+fn the_second_key_signs_without_asking() {
+    Case::tap().verify().unwrap();
+    changed(Case::tap(), |case| case.now += 10 * 365 * 24 * 60 * 60).unwrap();
+    refused(
+        Case::tap(),
+        |case| {
+            let nobody = remove(&mut case.key().hardware, 503);
+            put(&mut case.key().software, 503, nobody);
+        },
+        AuthRequired,
+    );
+    refused(
+        Case::approval(),
+        |case| case.profile = KeyProfile::Tap,
+        AuthRequired,
+    );
+    assert_eq!(AuthRequired.approval_refusal(), "person_check");
+}
+
 #[test]
 fn the_approval_key_asks_for_the_person_each_time() {
     for kinds in 1..=3 {

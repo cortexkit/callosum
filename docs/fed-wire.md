@@ -1313,7 +1313,10 @@ before dispatch. All three are admitted
 for a verified roster `phone` whose current session's release-build proof
 verified (§3.6.1; routes carry `build_class: production`). A verified roster
 `app` can call status, remove, and the presence watch and answer (push-wire.md), without
-build proof, but cannot register directly. The presence request status query
+build proof, but cannot register directly. The operations of a device's second key,
+`callosum.tap_key_register` (kind `mutate`) and `callosum.tap_key_status` (kind
+`query`), are admitted and offered like the status read, so an app can call both.
+The presence request status query
 is offered alongside the presence answer. It is served only by the computer
 holding the request, on the approving device's own session, and is never
 forwarded or re-exported. Without a current approval key that matches the
@@ -1425,6 +1428,16 @@ statement bytes. Phones only use P-256.
 A malformed key or params answers the module error `consent_key_invalid`; a store
 failure, or a phone with no roster row, answers `consent_key_unavailable`. Both
 change nothing.
+
+**The second key.** A device with an approval key can register one more key that
+signs without asking the person, for everyday lasting permissions only. No check
+in this section accepts it. `callosum.tap_key_register {"statement", "signature"}`
+carries a statement that the approval key signed, and
+`callosum.tap_key_status {}` reads the registration; push-wire.md ("A second key
+that signs without asking") has both. An Android phone adds the second key's
+`chain`, whose attestation challenge is `SHA-256("cktap-attest-v1" || k)` with the
+`k` of the approval key. The second key ends in the transaction that ends the
+approval key, and is never part of a trust export either.
 
 **Framed management calls get the same discipline.** For a `call` with `framed: true` the serving side, before any admission state exists, checks in this order:
 1. **Surface.** A framed call off the management surface (`surface:"tool"`) → `fed_payload_not_accepted`, before the body is read. Subscriptions cannot be framed. Share calls permit `framed: true` only under `share-v2` (§3.7, §8.10); any other `framed` member in a share header is a header-schema violation.
@@ -2653,3 +2666,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | A silent older session | An established session on which the peer no longer answers gives way to a new one at once, instead of taking part in the choice by attempt id (§2.1), and the goodbye of a replaced session gets 2 seconds (§3.5). The ids are random, so a phone that had changed its network was refused about every second time, for up to a minute, and always while a long answer to it was under way. No message changes. |
 | Apps whose store can come back | Extended the rule of a fresh effect incarnation at each start to apps whose store a backup can bring back, and let phones whose store never is in a backup keep one (§8.8). Asked an app with earlier incarnations to confirm what they settled in one keepalive at the start of a session. No new wire vocabulary. |
 | `presence-marks-v1` | Added the one-sided announcement that a computer accepts `marks: true` on `callosum.presence_watch` (§6). push-wire.md describes the member. No frame changes. |
+| `tap-key-v1` | Added `callosum.tap_key_register` and `callosum.tap_key_status` for a device's second key, which signs without asking the person (§8.3), and the attestation challenge for that key of an Android phone. push-wire.md describes the operations. No frame changes. |

@@ -19,7 +19,8 @@ fn sample() -> Sample {
         .join("../../test-vectors/app-attest-v1/sample-323.json");
     let doc: serde_json::Value =
         serde_json::from_slice(&std::fs::read(path).expect("sample vector is readable")).unwrap();
-    let decode = |value: &serde_json::Value| URL_SAFE_NO_PAD.decode(value.as_str().unwrap()).unwrap();
+    let decode =
+        |value: &serde_json::Value| URL_SAFE_NO_PAD.decode(value.as_str().unwrap()).unwrap();
     let handshake_hash: [u8; 32] = {
         use sha2::Digest;
         sha2::Sha256::digest(b"ck-attest-vector-h-v1").into()
@@ -38,7 +39,12 @@ fn sample() -> Sample {
     Sample {
         handshake_hash,
         key,
-        assertions: doc["assertions"].as_array().unwrap().iter().map(decode).collect(),
+        assertions: doc["assertions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect(),
     }
 }
 
@@ -53,7 +59,10 @@ fn roster_entry(version: u64, class: Option<DeviceClass>) -> RosterEntry {
 fn enroll(harness: &Harness, class: Option<DeviceClass>, key: Option<&AttestedKey>) {
     let entry = roster_entry(2, class);
     assert!(harness.admission.publish_roster_entry(entry.clone()));
-    harness.store.roster_upsert(harness.peer_public, entry).unwrap();
+    harness
+        .store
+        .roster_upsert(harness.peer_public, entry)
+        .unwrap();
     assert!(harness
         .store
         .roster_set_attestation(harness.peer_public, key)
@@ -99,7 +108,11 @@ async fn deliver_assertion(
         )
         .await
         .is_none());
-    assert_eq!(state, PeerSessionState::Active, "an assertion never ends the session");
+    assert_eq!(
+        state,
+        PeerSessionState::Active,
+        "an assertion never ends the session"
+    );
 }
 
 fn stored_counter(harness: &Harness) -> Option<u32> {
@@ -117,19 +130,44 @@ async fn real_sample_assertion_marks_its_session_and_a_replay_on_a_later_session
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
 
-    let (session, forwarder, retention, mut outputs) = new_session(&mut harness, sample.handshake_hash);
-    assert!(!session.release_build.load(Ordering::Acquire), "a session starts unverified");
-    deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
+    let (session, forwarder, retention, mut outputs) =
+        new_session(&mut harness, sample.handshake_hash);
+    assert!(
+        !session.release_build.load(Ordering::Acquire),
+        "a session starts unverified"
+    );
+    deliver_assertion(
+        &session,
+        &forwarder,
+        &retention,
+        &mut outputs,
+        &sample.assertions[0],
+    )
+    .await;
     assert!(session.release_build.load(Ordering::Acquire));
     assert_eq!(stored_counter(&harness), Some(1));
     forwarder.shutdown();
     drop(session);
 
     // A later session replaying the same assertion (counter 1, now stored).
-    let (later, forwarder, retention, mut outputs) = new_session(&mut harness, sample.handshake_hash);
-    assert!(!later.release_build.load(Ordering::Acquire), "a new session starts unverified");
-    deliver_assertion(&later, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
-    assert!(!later.release_build.load(Ordering::Acquire), "a replayed assertion is refused");
+    let (later, forwarder, retention, mut outputs) =
+        new_session(&mut harness, sample.handshake_hash);
+    assert!(
+        !later.release_build.load(Ordering::Acquire),
+        "a new session starts unverified"
+    );
+    deliver_assertion(
+        &later,
+        &forwarder,
+        &retention,
+        &mut outputs,
+        &sample.assertions[0],
+    )
+    .await;
+    assert!(
+        !later.release_build.load(Ordering::Acquire),
+        "a replayed assertion is refused"
+    );
     assert_eq!(stored_counter(&harness), Some(1));
     forwarder.shutdown();
     drop(later);
@@ -142,7 +180,14 @@ async fn assertion_bound_to_another_handshake_does_not_mark_the_session() {
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
     let (session, forwarder, retention, mut outputs) = new_session(&mut harness, [9; 32]);
-    deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
+    deliver_assertion(
+        &session,
+        &forwarder,
+        &retention,
+        &mut outputs,
+        &sample.assertions[0],
+    )
+    .await;
     assert!(!session.release_build.load(Ordering::Acquire));
     assert_eq!(stored_counter(&harness), Some(0));
     forwarder.shutdown();
@@ -153,14 +198,30 @@ async fn assertion_bound_to_another_handshake_does_not_mark_the_session() {
 #[tokio::test]
 async fn ineligible_devices_ignore_the_assertion() {
     let sample = sample();
-    for class in [Some(DeviceClass::Sim), Some(DeviceClass::App), Some(DeviceClass::Computer), None] {
+    for class in [
+        Some(DeviceClass::Sim),
+        Some(DeviceClass::App),
+        Some(DeviceClass::Computer),
+        None,
+    ] {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         enroll(&harness, class, Some(&sample.key));
         let (session, forwarder, retention, mut outputs) =
             new_session(&mut harness, sample.handshake_hash);
-        deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
+        deliver_assertion(
+            &session,
+            &forwarder,
+            &retention,
+            &mut outputs,
+            &sample.assertions[0],
+        )
+        .await;
         assert!(!session.release_build.load(Ordering::Acquire), "{class:?}");
-        assert_eq!(stored_counter(&harness), Some(0), "{class:?} must not be checked at all");
+        assert_eq!(
+            stored_counter(&harness),
+            Some(0),
+            "{class:?} must not be checked at all"
+        );
         forwarder.shutdown();
         drop(session);
         harness.cleanup();
@@ -168,11 +229,27 @@ async fn ineligible_devices_ignore_the_assertion() {
 
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     enroll(&harness, Some(DeviceClass::Phone), None);
-    let (session, forwarder, retention, mut outputs) = new_session(&mut harness, sample.handshake_hash);
-    deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
-    assert!(!session.release_build.load(Ordering::Acquire), "a phone without a stored key");
+    let (session, forwarder, retention, mut outputs) =
+        new_session(&mut harness, sample.handshake_hash);
+    deliver_assertion(
+        &session,
+        &forwarder,
+        &retention,
+        &mut outputs,
+        &sample.assertions[0],
+    )
+    .await;
+    assert!(
+        !session.release_build.load(Ordering::Acquire),
+        "a phone without a stored key"
+    );
     assert_eq!(
-        harness.store.roster_attestation(harness.peer_public).unwrap().unwrap().public_key,
+        harness
+            .store
+            .roster_attestation(harness.peer_public)
+            .unwrap()
+            .unwrap()
+            .public_key,
         None
     );
     forwarder.shutdown();
@@ -185,7 +262,8 @@ async fn key_replaced_between_verification_and_counter_update_leaves_the_session
     let sample = sample();
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
-    let (session, forwarder, retention, mut outputs) = new_session(&mut harness, sample.handshake_hash);
+    let (session, forwarder, retention, mut outputs) =
+        new_session(&mut harness, sample.handshake_hash);
     let replacement = AttestedKey {
         public_key: [4; 65],
         ..sample.key.clone()
@@ -197,7 +275,14 @@ async fn key_replaced_between_verification_and_counter_update_leaves_the_session
         // A re-enrollment lands after the signature check passed.
         assert!(store.roster_set_attestation(peer, Some(&replaced)).unwrap());
     }));
-    deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
+    deliver_assertion(
+        &session,
+        &forwarder,
+        &retention,
+        &mut outputs,
+        &sample.assertions[0],
+    )
+    .await;
     assert!(
         session.before_attest_counter_cas.lock().unwrap().is_none(),
         "the replacement ran between verification and the counter update"
@@ -223,7 +308,9 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     shared.roster.publish(key, entry.clone());
     manager.link.admission.publish_roster_entry(entry.clone());
     store.roster_upsert(key, entry).unwrap();
-    assert!(store.roster_set_attestation(key, Some(&sample.key)).unwrap());
+    assert!(store
+        .roster_set_attestation(key, Some(&sample.key))
+        .unwrap());
     let release_build = || inventory.devices_read().unwrap()["devices"][0]["release_build"].clone();
     assert_eq!(release_build(), serde_json::json!(false));
 
@@ -232,14 +319,21 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
         .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
         .await
         .unwrap();
-    assert_eq!(release_build(), serde_json::json!(false), "unverified until the assertion");
+    assert_eq!(
+        release_build(),
+        serde_json::json!(false),
+        "unverified until the assertion"
+    );
     let header = serde_json::to_vec(&serde_json::json!({
         "type": "session_assertion",
         "assertion": URL_SAFE_NO_PAD.encode(&sample.assertions[0]),
     }))
     .unwrap();
     let frame = fed_core::frame::encode_frame(&header, &[]).unwrap();
-    wire.noise.send_chunk(&mut wire.stream, &frame).await.unwrap();
+    wire.noise
+        .send_chunk(&mut wire.stream, &frame)
+        .await
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {
         while release_build() != serde_json::json!(true) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -247,11 +341,22 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     })
     .await
     .expect("the verified session must show as a release build");
-    assert_eq!(store.roster_attestation(key).unwrap().unwrap().counter, Some(1));
+    assert_eq!(
+        store.roster_attestation(key).unwrap().unwrap().counter,
+        Some(1)
+    );
 
-    shared.roster.publish(key, roster_entry(3, Some(DeviceClass::App)));
-    assert_eq!(release_build(), serde_json::json!(false), "an app never carries a release mark");
-    shared.roster.publish(key, roster_entry(4, Some(DeviceClass::Phone)));
+    shared
+        .roster
+        .publish(key, roster_entry(3, Some(DeviceClass::App)));
+    assert_eq!(
+        release_build(),
+        serde_json::json!(false),
+        "an app never carries a release mark"
+    );
+    shared
+        .roster
+        .publish(key, roster_entry(4, Some(DeviceClass::Phone)));
     assert_eq!(release_build(), serde_json::json!(true));
 
     // The mark belongs to that session and ends with it.
@@ -281,7 +386,9 @@ async fn an_android_session_proof_earns_nothing_for_an_app_attest_key() {
     shared.roster.publish(key, entry.clone());
     manager.link.admission.publish_roster_entry(entry.clone());
     store.roster_upsert(key, entry).unwrap();
-    assert!(store.roster_set_attestation(key, Some(&sample.key)).unwrap());
+    assert!(store
+        .roster_set_attestation(key, Some(&sample.key))
+        .unwrap());
     manager.test_handshake_hash = Some(sample.handshake_hash);
     let active = manager
         .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
@@ -296,12 +403,18 @@ async fn an_android_session_proof_earns_nothing_for_an_app_attest_key() {
     };
     for proof in [android, app_attest] {
         let frame = proof.frame().unwrap();
-        wire.noise.send_chunk(&mut wire.stream, &frame).await.unwrap();
+        wire.noise
+            .send_chunk(&mut wire.stream, &frame)
+            .await
+            .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let release_build = || inventory.devices_read().unwrap()["devices"][0]["release_build"].clone();
     assert_eq!(release_build(), serde_json::json!(false));
-    assert_eq!(store.roster_attestation(key).unwrap().unwrap().counter, Some(0));
+    assert_eq!(
+        store.roster_attestation(key).unwrap().unwrap().counter,
+        Some(0)
+    );
     assert!(!active.task.is_finished(), "the session goes on");
 
     active.task.abort();
@@ -321,7 +434,8 @@ async fn an_android_session_proof_earns_nothing_for_an_app_attest_key() {
 async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_switch_operations() {
     use crate::consent_key::{REGISTER_OPERATION, REMOVE_OPERATION, STATUS_OPERATION};
     let sample = sample();
-    let mut harness = Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
     enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
     let (session, forwarder, retention, mut outputs) =
         new_session(&mut harness, sample.handshake_hash);
@@ -350,7 +464,14 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
     let woken = admission.catalog_authority_changed.notified();
     tokio::pin!(woken);
     woken.as_mut().enable();
-    deliver_assertion(&session, &forwarder, &retention, &mut outputs, &sample.assertions[0]).await;
+    deliver_assertion(
+        &session,
+        &forwarder,
+        &retention,
+        &mut outputs,
+        &sample.assertions[0],
+    )
+    .await;
     assert!(session.release_build.load(Ordering::Acquire));
     assert!(
         futures_util::FutureExt::now_or_never(woken.as_mut()).is_some(),
@@ -364,6 +485,8 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::tap_key::REGISTER, "kind": "mutate"},
+            {"name": crate::tap_key::STATUS, "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
             {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
             {"name": "callosum.own_proof_read", "kind": "query"},

@@ -101,10 +101,15 @@ impl FleetCarrier {
                 return false;
             }
         };
-        let mut generation = self.fence.lock().unwrap_or_else(|p| p.into_inner());
+        let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
+        let is_news = fence.answer.as_ref() != Some(&current);
+        fence.answer = Some(current.clone());
         let old = self.active();
         let unchanged = old.as_ref().map(|old| &old.id) == current.as_ref();
         if unchanged && old.is_some() {
+            if is_news {
+                self.signal();
+            }
             return true;
         }
         if let Some(old) = old {
@@ -115,15 +120,17 @@ impl FleetCarrier {
         if let Err(error) = &fenced {
             tracing::warn!(target: "runtime", %error, "could not clear the old fleet's rows");
         } else {
-            *generation = generation.wrapping_add(1);
+            fence.generation = fence.generation.wrapping_add(1);
             self.current.send_replace(current.map(|id| FleetLease {
                 id,
-                generation: *generation,
+                generation: fence.generation,
                 cancelled: CancellationToken::new(),
             }));
         }
         if !unchanged {
             self.recut();
+        }
+        if !unchanged || is_news {
             self.signal();
         }
         fenced.is_ok()

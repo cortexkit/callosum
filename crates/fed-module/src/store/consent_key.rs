@@ -13,6 +13,10 @@
 //! the key, too. So whoever reads a phone's key need not look at the proof. The
 //! local desktop's approval key lives here too, but is not associated with a
 //! pairing.
+//! The device's second key (`tap_key`), which signs without asking the person,
+//! is in columns of the same row, so nothing can end the first key and leave the
+//! second one. Every read of an approval key names `public_key` and can't meet
+//! the second key by accident.
 //! Explicit removals survive a restore separately from the active keys.
 
 use super::*;
@@ -24,8 +28,8 @@ use fed_core::approval_key::{Outcome, Refusal, State};
 
 // Every paired-device owner is a 32-byte static key encoded as hex. A non-hex
 // owner cannot match any roster or device address, including our own static key.
-const LOCAL_DESKTOP_OWNER: &str = "local-desktop";
-const LOCAL_DESKTOP_SLOT: &str = "self";
+pub(super) const LOCAL_DESKTOP_OWNER: &str = "local-desktop";
+pub(super) const LOCAL_DESKTOP_SLOT: &str = "self";
 const SELF_REGISTERED: &str = "self";
 const VOUCHED: &str = "vouched";
 
@@ -124,7 +128,11 @@ pub(crate) struct KeyCertificates {
 }
 
 impl KeyCertificates {
-    fn level_name(&self) -> rusqlite::Result<&'static str> {
+    pub(super) fn serials_json(&self) -> rusqlite::Result<String> {
+        serde_json::to_string(&self.serials).map_err(|_| rusqlite::Error::InvalidQuery)
+    }
+
+    pub(super) fn level_name(&self) -> rusqlite::Result<&'static str> {
         match self.security_level {
             SecurityLevel::TrustedEnvironment => Ok("trusted_environment"),
             SecurityLevel::StrongBox => Ok("strong_box"),
@@ -148,6 +156,18 @@ pub(crate) enum PhoneKeyRegistration {
     /// No usable copy of Google's list to compare the certificates with.
     NoKeyList,
     Revoked,
+    /// The key is or was a device's second key, which asks nobody.
+    SecondKey,
+}
+
+/// How the registration of this computer's own approval key ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LocalKeyRegistration {
+    Stored(LocalApprovalKey),
+    /// The caller's route closed, or another key was there than it expected.
+    Stale,
+    /// The key is or was a device's second key, which asks nobody.
+    SecondKey,
 }
 
 /// Why an Android phone lost its approval key.
@@ -182,7 +202,7 @@ pub(crate) fn pairing_id(incarnation: &str, ceremony_counter: u64) -> String {
     format!("{incarnation}:{ceremony_counter}")
 }
 
-fn eligible_pairing_counter(
+pub(super) fn eligible_pairing_counter(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     admits: impl FnOnce(DeviceClass) -> bool,
@@ -217,29 +237,65 @@ pub(super) fn read_key(
     .optional()
 }
 
-struct RegisteredKey {
-    bytes: Vec<u8>,
+/// The public keys in one row. A removal is recorded for the row, so whoever
+/// ends the first key can't leave out the second one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct HeldKeys {
+    pub(super) first: Vec<u8>,
+    pub(super) tap: Option<Vec<u8>>,
+}
+
+impl HeldKeys {
+    /// The columns to select for [`Self::read`]. A command can run on a store
+    /// from before the second key existed.
+    fn columns(conn: &rusqlite::Connection) -> rusqlite::Result<&'static str> {
+        let has_tap: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('consent_keys') WHERE name = 'tap_public_key')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(if has_tap {
+            "public_key, tap_public_key"
+        } else {
+            "public_key, NULL"
+        })
+    }
+
+    /// Read them from the first two columns of a row.
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            first: row.get(0)?,
+            tap: row.get(1)?,
+        })
+    }
+}
+
+pub(super) struct RegisteredKey {
+    pub(super) keys: HeldKeys,
     source: String,
     vouched_by: Option<String>,
     fleet_since_ms: Option<u64>,
 }
 
-fn read_registration(
+pub(super) fn read_registration(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     pairing: &str,
 ) -> rusqlite::Result<Option<RegisteredKey>> {
+    let columns = HeldKeys::columns(conn)?;
     conn.query_row(
-        "SELECT public_key, source, vouched_by, fleet_since_ms FROM consent_keys
-         WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+        &format!(
+            "SELECT {columns}, source, vouched_by, fleet_since_ms FROM consent_keys
+             WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2"
+        ),
         rusqlite::params![peer_hex, pairing],
         |row| {
             Ok(RegisteredKey {
-                bytes: row.get(0)?,
-                source: row.get(1)?,
-                vouched_by: row.get(2)?,
+                keys: HeldKeys::read(row)?,
+                source: row.get(2)?,
+                vouched_by: row.get(3)?,
                 fleet_since_ms: row
-                    .get::<_, Option<i64>>(3)?
+                    .get::<_, Option<i64>>(4)?
                     .map(|ms| nonnegative_i64(ms, "fleet_since_ms"))
                     .transpose()?,
             })
@@ -262,7 +318,7 @@ pub(super) fn voucher_can_confirm(
     Ok(super::remote_pair::permission_conn(conn, hex, generation)?.app)
 }
 
-fn fleet_records_conn(
+pub(super) fn fleet_records_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     key: &RegisteredKey,
@@ -286,7 +342,7 @@ pub(super) fn read_key_identity(
     let Some(row) = read_registration(conn, peer_hex, pairing)? else {
         return Ok(None);
     };
-    let Some(key) = ApprovalKey::parse(&row.bytes) else {
+    let Some(key) = ApprovalKey::parse(&row.keys.first) else {
         return Err(rusqlite::Error::FromSqlConversionFailure(
             0,
             rusqlite::types::Type::Blob,
@@ -383,6 +439,8 @@ pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<ApprovalKey>,
         .transpose()
 }
 
+/// `None`, and nothing written, for a key that is or was a second key here:
+/// what it signed or signs must never pass for the person's own yes.
 fn write_key(
     tx: &rusqlite::Transaction<'_>,
     peer_hex: &str,
@@ -390,7 +448,10 @@ fn write_key(
     public_key: &[u8],
     vouched_by: Option<&str>,
     now_ms: i64,
-) -> rusqlite::Result<ConsentKeyRegistration> {
+) -> rusqlite::Result<Option<ConsentKeyRegistration>> {
+    if super::tap_key::is_or_was_tap(tx, public_key)? {
+        return Ok(None);
+    }
     delete_peer_keys(tx, peer_hex, Some(pairing), now_ms)?;
     let source = if vouched_by.is_some() {
         VOUCHED
@@ -399,7 +460,7 @@ fn write_key(
     };
     let existing = read_registration(tx, peer_hex, pairing)?;
     if let Some(old) = &existing {
-        if old.bytes == public_key && old.source == source {
+        if old.keys.first == public_key && old.source == source {
             if old.vouched_by.as_deref() != vouched_by {
                 // A fresh vouch is already authorized. If the previous
                 // voucher could still vouch, eligibility never stopped.
@@ -411,15 +472,13 @@ fn write_key(
                         rusqlite::params![peer_hex, pairing, vouched_by, fleet_restart_ms(tx, public_key, now_ms)?])?;
                 }
             }
-            return Ok(ConsentKeyRegistration::AlreadyRegistered);
+            return Ok(Some(ConsentKeyRegistration::AlreadyRegistered));
         }
-        if old.bytes != public_key {
-            record_removal(
-                tx,
-                &old.bytes,
-                now_ms,
-                fleet_records_conn(tx, peer_hex, old)?,
-            )?;
+        if old.keys.first != public_key {
+            // The write below clears the columns of the second key: a trigger
+            // does it whenever `public_key` changes.
+            let eligible = fleet_records_conn(tx, peer_hex, old)?;
+            record_removal(tx, &old.keys, now_ms, eligible)?;
         }
     }
     // A device keeps its key, so the same one comes back after a new pairing.
@@ -440,19 +499,26 @@ fn write_key(
             fleet_since_ms
         ],
     )?;
-    Ok(if existing.is_some() {
+    Ok(Some(if existing.is_some() {
         ConsentKeyRegistration::Replaced
     } else {
         ConsentKeyRegistration::Registered
-    })
+    }))
 }
 
+/// Record that the keys of a row ended, or stopped counting. `eligible` says
+/// whether the first key counted until now; the second one counts only while
+/// the first one does.
 fn record_removal(
     tx: &rusqlite::Transaction<'_>,
-    key: &[u8],
+    keys: &HeldKeys,
     now_ms: i64,
     eligible: bool,
 ) -> rusqlite::Result<()> {
+    if let Some(tap) = &keys.tap {
+        super::tap_key::record_removal(tx, tap, now_ms, eligible)?;
+    }
+    let key = keys.first.as_slice();
     let fingerprint = crate::approval_public_key::key_fingerprint(key);
     if removal_key_column(tx)? {
         tx.execute(
@@ -527,17 +593,21 @@ pub(super) fn voucher_after(
         return Ok(());
     }
     let now = sql_integer(now_unix_ms())?;
-    let mut keys = tx.prepare("SELECT public_key FROM consent_keys WHERE vouched_by = ?1")?;
+    let columns = HeldKeys::columns(tx)?;
+    let mut keys = tx.prepare(&format!(
+        "SELECT {columns} FROM consent_keys WHERE vouched_by = ?1"
+    ))?;
     let keys = keys
-        .query_map([hex], |row| row.get::<_, Vec<u8>>(0))?
+        .query_map([hex], HeldKeys::read)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for key in keys {
+    for keys in keys {
         if after {
+            let key = keys.first;
             let since = fleet_restart_ms(tx, &key, now)?;
             tx.execute("UPDATE consent_keys SET fleet_since_ms = ?3 WHERE vouched_by = ?1 AND public_key = ?2",
                 rusqlite::params![hex, key, since])?;
         } else {
-            record_removal(tx, &key, now, true)?;
+            record_removal(tx, &keys, now, true)?;
         }
     }
     Ok(())
@@ -591,7 +661,7 @@ pub(super) fn keys_ending_with_trust_reset(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     next: Provenance,
-) -> rusqlite::Result<Option<std::collections::BTreeSet<Vec<u8>>>> {
+) -> rusqlite::Result<Option<std::collections::BTreeSet<HeldKeys>>> {
     if next != Provenance::Local(LocalTrust::Pending) {
         return Ok(None);
     }
@@ -615,7 +685,7 @@ pub(super) fn keys_ending_with_trust_reset(
 pub(super) fn end_keys(
     tx: &rusqlite::Transaction<'_>,
     peer_hex: &str,
-    ending: Option<std::collections::BTreeSet<Vec<u8>>>,
+    ending: Option<std::collections::BTreeSet<HeldKeys>>,
 ) -> rusqlite::Result<()> {
     let Some(eligible) = ending else {
         return Ok(());
@@ -634,7 +704,7 @@ pub(super) fn end_keys(
 /// recorded the key's removal without the key. Only its fingerprint is left
 /// there, so what that key signed can't be verified any more.
 pub(super) fn delete_keys_of_ended_pairings(store: &SqliteStore) -> Result<(), StoreError> {
-    type Ended = Vec<(String, std::collections::BTreeSet<Vec<u8>>)>;
+    type Ended = Vec<(String, std::collections::BTreeSet<HeldKeys>)>;
     fn ended(conn: &rusqlite::Connection) -> rusqlite::Result<Ended> {
         let owners = conn
             .prepare(
@@ -676,7 +746,7 @@ pub(super) fn delete_keys_of_ended_pairings(store: &SqliteStore) -> Result<(), S
 fn keys_of_ended_pairing(
     conn: &rusqlite::Connection,
     peer_hex: &str,
-) -> rusqlite::Result<Option<std::collections::BTreeSet<Vec<u8>>>> {
+) -> rusqlite::Result<Option<std::collections::BTreeSet<HeldKeys>>> {
     let entry = super::roster::roster_entry_conn(conn, peer_hex)?;
     let is_pending = entry
         .as_ref()
@@ -688,11 +758,12 @@ fn keys_of_ended_pairing(
     if entry.is_some_and(|entry| {
         entry.device_class == Some(DeviceClass::Phone) && (is_pending || entry.effective_verified())
     }) {
-        let mut own = conn.prepare(
-            "SELECT public_key FROM consent_keys
-             WHERE peer_pubkey_hex = ?1 AND source = ?2 AND vouched_by IS NULL",
-        )?;
-        for key in own.query_map([peer_hex, SELF_REGISTERED], |row| row.get(0))? {
+        let columns = HeldKeys::columns(conn)?;
+        let mut own = conn.prepare(&format!(
+            "SELECT {columns} FROM consent_keys
+             WHERE peer_pubkey_hex = ?1 AND source = ?2 AND vouched_by IS NULL"
+        ))?;
+        for key in own.query_map([peer_hex, SELF_REGISTERED], HeldKeys::read)? {
             keys.insert(key?);
         }
     }
@@ -710,13 +781,19 @@ fn remove_key(
         .map(|row| fleet_records_conn(tx, peer_hex, &row))
         .transpose()?
         .unwrap_or(false);
-    let removed: Option<Vec<u8>> = tx.query_row(
-        "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 RETURNING public_key",
-        rusqlite::params![peer_hex, pairing],
-        |row| row.get(0),
-    ).optional()?;
-    if let Some(key) = removed {
-        record_removal(tx, &key, now_ms, eligible)?;
+    let columns = HeldKeys::columns(tx)?;
+    let removed = tx
+        .query_row(
+            &format!(
+                "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2
+                 RETURNING {columns}"
+            ),
+            rusqlite::params![peer_hex, pairing],
+            HeldKeys::read,
+        )
+        .optional()?;
+    if let Some(keys) = removed {
+        record_removal(tx, &keys, now_ms, eligible)?;
         Ok(true)
     } else {
         Ok(false)
@@ -732,9 +809,8 @@ fn keep_certificates(
     certificates: Option<&KeyCertificates>,
 ) -> rusqlite::Result<()> {
     let serials = certificates
-        .map(|kept| serde_json::to_string(&kept.serials))
-        .transpose()
-        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        .map(KeyCertificates::serials_json)
+        .transpose()?;
     let level = certificates.map(KeyCertificates::level_name).transpose()?;
     tx.execute(
         "UPDATE consent_keys SET android_serials = ?3, android_security_level = ?4
@@ -861,7 +937,7 @@ pub(super) fn drop_listed_key(
 /// apps that a computer vouched for, when it's that computer that was gone.
 pub(super) struct StandingChange {
     voucher: Option<bool>,
-    counted: std::collections::BTreeSet<Vec<u8>>,
+    counted: std::collections::BTreeSet<HeldKeys>,
 }
 
 impl StandingChange {
@@ -883,12 +959,12 @@ impl StandingChange {
         voucher_after(tx, peer_hex, self.voucher)?;
         let now = sql_integer(now_unix_ms())?;
         if gone {
-            for key in &self.counted {
-                record_removal(tx, key, now, true)?;
+            for keys in &self.counted {
+                record_removal(tx, keys, now, true)?;
             }
             return Ok(());
         }
-        for key in eligible_keys_before_removal(tx, peer_hex)? {
+        for HeldKeys { first: key, .. } in eligible_keys_before_removal(tx, peer_hex)? {
             tx.execute(
                 "UPDATE consent_keys SET fleet_since_ms = ?3
                  WHERE peer_pubkey_hex = ?1 AND public_key = ?2",
@@ -914,7 +990,7 @@ pub(super) fn delete_peer_keys(
 pub(super) fn eligible_keys_before_removal(
     conn: &rusqlite::Connection,
     peer_hex: &str,
-) -> rusqlite::Result<std::collections::BTreeSet<Vec<u8>>> {
+) -> rusqlite::Result<std::collections::BTreeSet<HeldKeys>> {
     let mut keys = std::collections::BTreeSet::new();
     if removal_key_column(conn)? {
         let mut query =
@@ -926,7 +1002,7 @@ pub(super) fn eligible_keys_before_removal(
                 // the removal. The key is kept then, which is safe, because a
                 // removed key verifies only what takes permissions away.
                 if fleet_records_conn(conn, peer_hex, &row).unwrap_or(true) {
-                    keys.insert(row.bytes);
+                    keys.insert(row.keys);
                 }
             }
         }
@@ -939,17 +1015,18 @@ pub(super) fn delete_peer_keys_with_eligibility(
     peer_hex: &str,
     keep_pairing: Option<&str>,
     now_ms: i64,
-    eligible: &std::collections::BTreeSet<Vec<u8>>,
+    eligible: &std::collections::BTreeSet<HeldKeys>,
 ) -> rusqlite::Result<()> {
     if !table_exists(tx, "consent_keys")? {
         return Ok(());
     }
-    let keys: Vec<Vec<u8>> = {
-        let mut delete = tx.prepare(
+    let columns = HeldKeys::columns(tx)?;
+    let keys: Vec<HeldKeys> = {
+        let mut delete = tx.prepare(&format!(
             "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1
-             AND (?2 IS NULL OR pairing_id != ?2) RETURNING public_key",
-        )?;
-        let rows = delete.query_map(rusqlite::params![peer_hex, keep_pairing], |row| row.get(0))?;
+             AND (?2 IS NULL OR pairing_id != ?2) RETURNING {columns}"
+        ))?;
+        let rows = delete.query_map(rusqlite::params![peer_hex, keep_pairing], HeldKeys::read)?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     if !keys.is_empty() && table_exists(tx, "approval_key_removals")? {
@@ -960,45 +1037,113 @@ pub(super) fn delete_peer_keys_with_eligibility(
     Ok(())
 }
 
+/// The device keys that signed fleet records are checked against. A key is in
+/// one of the two at most: neither registration takes a key of the other kind.
+#[derive(Debug, Default)]
+pub(crate) struct FleetKeys {
+    /// First keys. Each of their signatures asked the person.
+    pub(crate) devices: std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>,
+    /// Second keys, which asked nobody.
+    pub(crate) tap_devices: std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>,
+}
+
+/// One kind of keys while [`FedStore::fleet_keys`] collects them. It starts with
+/// those that ended.
+struct EndedKeys {
+    keys: std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>,
+    removed_at: std::collections::BTreeMap<String, u64>,
+}
+
+impl EndedKeys {
+    fn read(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Self> {
+        use cortexkit_fleet_records::{fingerprint, DeviceKey};
+        let mut ended = Self {
+            keys: Default::default(),
+            removed_at: Default::default(),
+        };
+        let mut removals = conn.prepare(&format!(
+            "SELECT public_key, fingerprint, removed_ms FROM {table}"
+        ))?;
+        let mut rows = removals.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(1)?;
+            let removed_after = nonnegative_i64(row.get(2)?, "removed_ms")?;
+            if let Some(public_key) = row.get::<_, Option<Vec<u8>>>(0)? {
+                // A trust import must not bind bytes to a different fingerprint.
+                if fingerprint(&public_key) == id && ApprovalKey::parse(&public_key).is_some() {
+                    let key = DeviceKey {
+                        public_key,
+                        registered_at_ms: 0,
+                        removed_after: Some(removed_after),
+                    };
+                    ended.keys.insert(id.clone(), key);
+                }
+            }
+            ended.removed_at.insert(id, removed_after);
+        }
+        Ok(ended)
+    }
+
+    /// Add a key that counts now. A key in two rows counts from the later start.
+    fn add_current(&mut self, public_key: Vec<u8>, registered_at_ms: u64) {
+        let id = cortexkit_fleet_records::fingerprint(&public_key);
+        if self
+            .keys
+            .get(&id)
+            .is_none_or(|key| key.registered_at_ms <= registered_at_ms)
+        {
+            let key = cortexkit_fleet_records::DeviceKey {
+                public_key,
+                registered_at_ms,
+                removed_after: self.removed_at.get(&id).copied(),
+            };
+            self.keys.insert(id, key);
+        }
+    }
+}
+
 impl FedStore {
+    #[cfg(test)]
     pub(crate) fn fleet_device_keys(
         &self,
     ) -> Result<std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>, StoreError>
     {
-        use cortexkit_fleet_records::{fingerprint, DeviceKey};
+        self.fleet_keys().map(|keys| keys.devices)
+    }
+
+    pub(crate) fn fleet_keys(&self) -> Result<FleetKeys, StoreError> {
+        use cortexkit_fleet_records::fingerprint;
         self.store.with_read(|conn| {
-            let mut keys = std::collections::BTreeMap::new();
-            let mut removals = conn.prepare("SELECT public_key, fingerprint, removed_ms FROM approval_key_removals")?;
-            let mut rows = removals.query([])?;
-            let mut removed_at = std::collections::BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(1)?;
-                let removed_after = nonnegative_i64(row.get(2)?, "removed_ms")?;
-                if let Some(public_key) = row.get::<_, Option<Vec<u8>>>(0)? {
-                    // A trust import must not bind bytes to a different fingerprint.
-                    if fingerprint(&public_key) == id && ApprovalKey::parse(&public_key).is_some() {
-                        keys.insert(id.clone(), DeviceKey { public_key, registered_at_ms: 0, removed_after: Some(removed_after) });
-                    }
-                }
-                removed_at.insert(id, removed_after);
-            }
-            let mut registrations = conn.prepare("SELECT peer_pubkey_hex, pairing_id FROM consent_keys ORDER BY peer_pubkey_hex, pairing_id")?;
+            let mut devices = EndedKeys::read(conn, "approval_key_removals")?;
+            let mut taps = EndedKeys::read(conn, "tap_key_removals")?;
+            let mut registrations = conn.prepare("SELECT peer_pubkey_hex, pairing_id, tap_public_key, tap_registered_ms FROM consent_keys ORDER BY peer_pubkey_hex, pairing_id")?;
             let mut rows = registrations.query([])?;
             while let Some(row) = rows.next()? {
                 let peer: String = row.get(0)?;
                 let pairing: String = row.get(1)?;
-                if let Some(row) = read_key_identity(conn, &peer, &pairing)? {
-                    if let Some(registered_at_ms) = row.fleet.fleet_since_ms {
-                        let public_key = row.key.as_bytes().to_vec();
-                        let fingerprint = fingerprint(&public_key);
-                        if keys.get(&fingerprint).is_none_or(|key| key.registered_at_ms <= registered_at_ms) {
-                            let removed_after = removed_at.get(&fingerprint).copied();
-                            keys.insert(fingerprint, DeviceKey { public_key, registered_at_ms, removed_after });
-                        }
-                    }
+                let Some(first) = read_key_identity(conn, &peer, &pairing)? else {
+                    continue;
+                };
+                let Some(first_since_ms) = first.fleet.fleet_since_ms else {
+                    continue;
+                };
+                devices.add_current(first.key.as_bytes().to_vec(), first_since_ms);
+                if let Some(tap) = row.get::<_, Option<Vec<u8>>>(2)? {
+                    let registered_ms = nonnegative_i64(row.get(3)?, "tap_registered_ms")?;
+                    // The first key can stop counting and count again without a
+                    // new registration, and the second one with it. Its removal
+                    // was recorded then, and what it signed before stays void.
+                    let after_removal = taps
+                        .removed_at
+                        .get(&fingerprint(&tap))
+                        .map_or(0, |removed| removed.saturating_add(1));
+                    taps.add_current(tap, registered_ms.max(first_since_ms).max(after_removal));
                 }
             }
-            Ok(keys)
+            Ok(FleetKeys {
+                devices: devices.keys,
+                tap_devices: taps.keys,
+            })
         })
     }
 
@@ -1019,6 +1164,9 @@ impl FedStore {
         self.store.with_conn(read_local_key)
     }
 
+    /// [`Self::local_approval_key_write`] for tests that store a proper key:
+    /// `None` if nothing was stored.
+    #[cfg(test)]
     pub(crate) fn local_approval_key_register(
         &self,
         expected: Option<LocalApprovalKey>,
@@ -1026,12 +1174,26 @@ impl FedStore {
         now_ms: impl FnOnce() -> u64,
         live: impl Fn() -> bool,
     ) -> Result<Option<LocalApprovalKey>, StoreError> {
+        let written = self.local_approval_key_write(expected, key, now_ms, live)?;
+        Ok(match written {
+            LocalKeyRegistration::Stored(row) => Some(row),
+            LocalKeyRegistration::Stale | LocalKeyRegistration::SecondKey => None,
+        })
+    }
+
+    pub(crate) fn local_approval_key_write(
+        &self,
+        expected: Option<LocalApprovalKey>,
+        key: ApprovalKey,
+        now_ms: impl FnOnce() -> u64,
+        live: impl Fn() -> bool,
+    ) -> Result<LocalKeyRegistration, StoreError> {
         let saved = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             // A confirmation is for the state the caller saw, not a key that
             // another request removed or installed while the prompt was open.
             if !live() || read_local_key(&tx)? != expected {
-                return Ok(None);
+                return Ok((LocalKeyRegistration::Stale, false));
             }
             let now_ms = now_ms();
             let state = write_key(
@@ -1042,30 +1204,26 @@ impl FedStore {
                 None,
                 sql_integer(now_ms)?,
             )?;
-            let saved = if state == ConsentKeyRegistration::AlreadyRegistered {
-                expected
-            } else {
-                Some(LocalApprovalKey {
-                    key,
-                    registered_ms: now_ms,
-                })
+            let Some(state) = state else {
+                return Ok((LocalKeyRegistration::SecondKey, false));
             };
+            let changed = state != ConsentKeyRegistration::AlreadyRegistered;
+            // Without a change, the row is the one that was compared above.
+            let row = expected.filter(|_| !changed).unwrap_or(LocalApprovalKey {
+                key,
+                registered_ms: now_ms,
+            });
             if !live() {
-                return Ok(None);
+                return Ok((LocalKeyRegistration::Stale, false));
             }
             tx.commit()?;
-            Ok(saved.map(|row| (row, state)))
+            Ok((LocalKeyRegistration::Stored(row), changed))
         })?;
-        if matches!(
-            saved,
-            Some((
-                _,
-                ConsentKeyRegistration::Registered | ConsentKeyRegistration::Replaced
-            ))
-        ) {
+        let (written, changed) = saved;
+        if changed {
             self.management_signals.pairing_changed();
         }
-        Ok(saved.map(|(row, _)| row))
+        Ok(written)
     }
 
     /// Remove the key, or only the one with the fingerprint `only`.
@@ -1158,6 +1316,9 @@ impl FedStore {
                 None,
                 sql_integer(now)?,
             )?;
+            let Some(outcome) = outcome else {
+                return Ok(PhoneKeyRegistration::SecondKey);
+            };
             if outcome != ConsentKeyRegistration::AlreadyRegistered {
                 keep_certificates(&transaction, &peer_hex, &pairing, certificates)?;
             }
@@ -1233,8 +1394,10 @@ impl FedStore {
                     (Some(counter), Some(key)) => {
                         let pairing_id = pairing_id(self.incarnation(), counter);
                         let bytes = key.as_bytes();
-                        let state = write_key(&tx, &device_hex, &pairing_id, bytes, Some(&confirmer.to_hex()), sql_integer(now)?)?.into();
-                        Outcome::Stored { state, fingerprint: fingerprint(bytes), pairing_id }
+                        match write_key(&tx, &device_hex, &pairing_id, bytes, Some(&confirmer.to_hex()), sql_integer(now)?)? {
+                            Some(state) => Outcome::Stored { state: state.into(), fingerprint: fingerprint(bytes), pairing_id },
+                            None => Outcome::Refused(Refusal::BadKey),
+                        }
                     }
                 }
             };

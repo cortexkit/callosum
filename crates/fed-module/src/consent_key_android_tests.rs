@@ -16,7 +16,7 @@ type Change = fn(&mut Case);
 
 /// A phone whose Android proof is accepted, on a computer with a fresh copy of
 /// Google's list.
-fn android(tag: &str) -> Fixture {
+pub(super) fn android(tag: &str) -> Fixture {
     let fixture = Fixture::new(tag);
     trust_test_chains(&fixture.store);
     list(&fixture, 0, OTHER_SERIAL);
@@ -27,13 +27,13 @@ fn android(tag: &str) -> Fixture {
     fixture
 }
 
-fn list(fixture: &Fixture, age_ms: u64, serial: &str) {
+pub(super) fn list(fixture: &Fixture, age_ms: u64, serial: &str) {
     fixture
         .store
         .android_put_list_for_test(now_ms() - age_ms, &[serial]);
 }
 
-fn with_chain(key: &[u8], chain: &[Vec<u8>]) -> Value {
+pub(super) fn with_chain(key: &[u8], chain: &[Vec<u8>]) -> Value {
     let mut request = register(key);
     request["params"]["chain"] = chain
         .iter()
@@ -43,12 +43,12 @@ fn with_chain(key: &[u8], chain: &[Vec<u8>]) -> Value {
 }
 
 /// What the genuine app sends for the key of `seed`, after `change`.
-fn request(fixture: &Fixture, seed: u8, change: impl FnOnce(&mut Case)) -> Value {
+pub(super) fn request(fixture: &Fixture, seed: u8, change: impl FnOnce(&mut Case)) -> Value {
     let chain = approval_chain_with(fixture.phone, seed, change);
     with_chain(&public_key(seed), &chain)
 }
 
-fn stored(fixture: &Fixture) -> Option<Vec<u8>> {
+pub(super) fn stored(fixture: &Fixture) -> Option<Vec<u8>> {
     let pairing = fixture.store.android_key_pairing(fixture.phone).unwrap()?;
     let key = fixture.store.consent_key(fixture.phone, &pairing).unwrap();
     key.map(|key| key.as_bytes().to_vec())

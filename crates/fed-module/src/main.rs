@@ -720,6 +720,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Removes this computer's approval key that the vault kept; vault only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
+                ManagementOperation {
+                    name: fed_module::tap_key::LOCAL_REGISTER.into(),
+                    description: Some("Registers the trusted desktop's second key, which signs without asking; its approval key signs for it.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::tap_key::LOCAL_STATUS.into(),
+                    description: Some("Reads the status of the trusted desktop's second key.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
@@ -1291,6 +1301,7 @@ async fn run_module(
             machine_id.as_str().into(),
             rendezvous_runtime.clone(),
             shared.catalog.fleet_guards(),
+            shared.catalog.approvals_takes_taps(),
             shared.dispatch.clone(),
             shared.catalog.entorhinal_registration(),
             handle.clone(),
@@ -2501,6 +2512,15 @@ impl ModuleHandler for FedModuleHandler {
             }
             fed_module::vault_approval_key::REGISTER | fed_module::vault_approval_key::REMOVE => {
                 fed_module::vault_approval_key::handle(store, caller.as_ref(), &request.value).await
+            }
+            fed_module::tap_key::LOCAL_REGISTER | fed_module::tap_key::LOCAL_STATUS => {
+                fed_module::tap_key::handle(
+                    store,
+                    app_route,
+                    ctx.cancellation_token(),
+                    &request.value,
+                )
+                .await
             }
             REMOTE_PAIRING_OPEN_OPERATION
             | REMOTE_PAIRING_WATCH_OPERATION
@@ -4768,6 +4788,16 @@ mod tests {
                 json!({"method": fed_module::consent_key::REMOVE_OPERATION, "params": {}}),
                 "fed_bad_request",
             ),
+            (
+                direct,
+                json!({"method": fed_module::tap_key::REGISTER, "params": {}}),
+                "fed_bad_request",
+            ),
+            (
+                app,
+                json!({"method": fed_module::tap_key::STATUS, "params": {}}),
+                "fed_bad_request",
+            ),
             // A refused remote-providers call is logged like every other.
             (
                 direct,
@@ -4798,6 +4828,8 @@ mod tests {
                 "direct",
                 "fed_bad_request",
             ),
+            (fed_module::tap_key::REGISTER, "direct", "fed_bad_request"),
+            (fed_module::tap_key::STATUS, "direct", "fed_bad_request"),
             (
                 REMOTE_PROVIDERS_READ_OPERATION,
                 "direct",
@@ -4884,6 +4916,8 @@ mod tests {
             fed_module::local_approval_key::REGISTER,
             fed_module::local_approval_key::STATUS,
             fed_module::local_approval_key::REMOVE,
+            fed_module::tap_key::LOCAL_REGISTER,
+            fed_module::tap_key::LOCAL_STATUS,
         ] {
             calls.push((direct, body(method, json!({})), "fed_operator_app_only"));
             expected.push((method, "direct", "fed_operator_app_only"));
@@ -4891,6 +4925,7 @@ mod tests {
         for method in [
             fed_module::local_approval_key::STATUS,
             fed_module::local_approval_key::REMOVE,
+            fed_module::tap_key::LOCAL_STATUS,
         ] {
             calls.push((app, body(method, json!({})), "response"));
             expected.push((method, "direct", "response"));

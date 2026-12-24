@@ -191,6 +191,7 @@ fn a_restore_keeps_what_the_account_said_about_a_device() {
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut older: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     older.schema_version = GONE_DEVICE_SCHEMA - 1;
+    older.tables.remove("tap_key_removals");
     for row in older.tables.get_mut("roster").unwrap() {
         row.remove("gone_from_account");
     }
