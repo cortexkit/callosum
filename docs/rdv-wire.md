@@ -772,8 +772,9 @@ or when the computer kept nothing of the request, the person signs in again: a n
 challenge and registration with the same three keys and platform answers with the
 computer's own request, if that one still waits or is active, with fresh tokens for
 both halves and without a second approval. `enroll_conflict` remains when one of the
-three keys differs, when an account key was used up by a removal, or when the
-Connected Devices half has renewed its token since.
+three keys differs, or when the Connected Devices half has renewed its token since.
+409 `key_retired` means that the account machine key was in use before and isn't
+live anywhere now, for example after a removal: the computer has to make a new one.
 
 A pair view has `roster: "pair"`, the Connected Devices X25519 public key as
 `device_id`, both Connected Devices public keys, and
@@ -1303,7 +1304,7 @@ online, plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone` and
   one `registry_delta` per device per 10 s window: later updates replace the
   pending one in place, and the window flushes at its end.
 - `generation` (a decimal string) increments with each accepted candidate-set
-  write. Deltas carry the full new candidate set.
+  write; §5.6 has the exception. Deltas carry the full new candidate set.
 - The device cap is 50 per account (`enroll_limit`). Registry reads exist only
   as signed snapshots and deltas over the WS.
 
@@ -1469,7 +1470,11 @@ public IP in `lan_candidates` is rejected `bad_request`. The DO records the
 device's `public_candidates` as `self_reported`, always includes the `relay`
 candidate, and assigns generation, observed_at and expires. Candidates expire
 after 24 h without refresh. The DO immediately sends the signed canonical row to
-the sender.
+the sender. If the addresses are the stored ones and less than 12 of their 24
+hours have passed, the DO writes nothing: the sender still gets its row, but
+`generation`, `observed_at_ms` and `expires_at_ms` stay as they were. A device
+that sends its addresses again at least every 12 hours therefore never loses
+them.
 
 **The DO does not stamp an observed public candidate from the WS source IP and
 `listen_port`.** `observed_ip:listen_port` is right only for a listener sitting
@@ -2238,8 +2243,8 @@ is plain and unsigned, because it carries no account state. Codes:
 A malformed `candidate_update` is refused with `bad_request`. The same
 advertisement would be refused again, so the client ends the control
 session and reconnects, and repeated refusals reach its health surface.
-A device may change its addresses 30 times at once, and then once every 30
-seconds. A change beyond that is refused with `rate_limited`, always with
+A device may change its addresses 30 times at once, and then 120 times an
+hour. A change beyond that is refused with `rate_limited`, always with
 `retry_after_ms`, and the session stays open. After `rate_limited` or
 `internal`, the client keeps the session and sends its current advertisement
 again after `retry_after_ms`.
@@ -2272,10 +2277,10 @@ Everything else from a device is `bad_request` or `4008`.
 | 4004 | grant side consumed, pipe retired, or pipe uninitialized |
 | 4005 | peer side closed (relay) |
 | 4008 | protocol violation: seq replay, authority violation, schema |
-| 4008 `message_rate` | the device sent more than 600 messages in one minute on this control connection. The count starts anew with each connection, and the messages before the close count. A client reconnects as after a lost connection, with a growing wait |
 | 4009 | frame cap exceeded |
 | 4010 | pressure: relay capacity policy, partition-equivalent (§7.2) |
 | 4011 | the account was deleted (control and relay; §3.3, §5.8) |
+| 4012 | the device sent more than 600 messages in one minute (control). The service has processed the messages up to that point, and counts anew on each connection. The client connects again as after a lost connection and sends what is still open |
 | 426 (HTTP) | no common subprotocol version (control upgrade), or a retired HTTP endpoint ("Versioning") |
 
 ## 10. Companion changes to fed-wire
