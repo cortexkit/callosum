@@ -65,6 +65,16 @@ impl Fixture {
         fixture
     }
 
+    /// Change the registry before anything uses it. The store points back at it,
+    /// which would keep it from being changed in place.
+    fn configure(&mut self, change: impl FnOnce(&mut PresenceRegistry)) {
+        let store = Arc::clone(&self.registry.store);
+        let proofs = store.management_signals.android_proofs();
+        proofs.connect_presence(std::sync::Weak::new());
+        change(Arc::get_mut(&mut self.registry).unwrap());
+        proofs.connect_presence(Arc::downgrade(&self.registry));
+    }
+
     fn pair(&self, phone: PublicKey) {
         let path = self.root.join("store.db");
         rdv_cli_begin_pairing_ceremony_for_machine(&path, phone, i64::MAX as u64, None).unwrap();
@@ -745,7 +755,7 @@ async fn a_command_can_read_whether_a_paired_device_could_approve() {
 #[tokio::test]
 async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
     let mut g = AnyFixture::new();
-    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let phone = g.f.phone;
     let remembered = || {
         g.f.registry
@@ -795,7 +805,7 @@ async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
 #[tokio::test]
 async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
     let mut g = AnyFixture::new();
-    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let plain = g.watch(g.f.phone, false).await;
     assert_eq!(
         plain.relay_queue_bytes(),
@@ -855,9 +865,10 @@ async fn presence_review_device_vectors_match_production() {
     static NOW: AtomicU64 = AtomicU64::new(REVIEW_TEST_NOW);
     let mut g = AnyFixture::new();
     g.vouch_p256();
-    let registry = Arc::get_mut(&mut g.f.registry).unwrap();
-    registry.now_ms = || NOW.load(Ordering::Relaxed);
-    registry.request_ref_key = [0x6a; 32];
+    g.f.configure(|registry| {
+        registry.now_ms = || NOW.load(Ordering::Relaxed);
+        registry.request_ref_key = [0x6a; 32];
+    });
 
     let phone = g.f.phone;
     let mut app_watch = review_watch(&g, g.app, REVIEW_TEST_CAP).await;
@@ -1338,9 +1349,10 @@ impl AlertCalls {
             waiting_reply,
             waiting_dropped: Arc::clone(&waiting_dropped),
         });
-        let registry = Arc::get_mut(&mut g.f.registry).unwrap();
-        registry.alert_client = Some(Arc::downgrade(&client));
-        registry.alert_slots = Arc::new(tokio::sync::Semaphore::new(cap));
+        g.f.configure(|registry| {
+            registry.alert_client = Some(Arc::downgrade(&client));
+            registry.alert_slots = Arc::new(tokio::sync::Semaphore::new(cap));
+        });
         Self {
             _client: client,
             calls,
@@ -1461,8 +1473,11 @@ async fn presence_alert_requests_match_prefrontal_samples() {
     let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
     let mut request = g.daemon_request(80, "Stu\u{7}dio");
     request.expires_at_ms = 1800000290123;
-    let registry = Arc::get_mut(&mut g.f.registry).unwrap();
-    registry.computer = "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800".into();
+    g.f.configure(|registry| {
+        registry.computer =
+            "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800".into();
+    });
+    let registry = &g.f.registry;
     // The sample supplies the phone fingerprint and opaque reference. The hold
     // tests check how Connected Devices obtains both values from a real pairing.
     let alert = registry
@@ -1835,7 +1850,7 @@ async fn presence_hold_vectors_match_production() {
     let mut g = AnyFixture::new();
     // The production reference uses a process secret. Use a public fixture key
     // for the vector so the bytes do not depend on which test process ran it.
-    Arc::get_mut(&mut g.f.registry).unwrap().request_ref_key = [0x42; 32];
+    g.f.configure(|registry| registry.request_ref_key = [0x42); 32];
     let ineligible = any_reply(g.start(60, CancellationToken::new())).await.reply;
     assert_eq!(ineligible, unavailable("not_connected"));
 
@@ -2025,7 +2040,7 @@ async fn presence_sdk_wire_validates_requests_and_replies_on_original_correlatio
 
     let mut g = AnyFixture::new();
     g.vouch_p256();
-    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let mut phone = g.watch(g.f.phone, true).await;
     let mut app = g.watch(g.app, true).await;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -3284,7 +3299,7 @@ async fn presence_any_answer_sent_before_the_watch_closes_still_counts() {
 #[tokio::test]
 async fn presence_review_answer_sent_before_the_watch_closes_still_counts() {
     let mut g = AnyFixture::new();
-    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
     let task = start_review(
         &g,
@@ -3486,7 +3501,7 @@ fn presence_rows(f: &Fixture) -> Vec<Option<String>> {
 async fn presence_requests_during_a_drain_are_refused_without_an_alert() {
     let mut g = AnyFixture::new();
     let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
-    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     // The phone opted in to everything and is away, so each shared request
     // would be held and alerted for.
     let options = watch_params(
@@ -3730,7 +3745,7 @@ async fn presence_no_late_alert_during_a_drain() {
 async fn presence_alert_follows_a_lost_connection_during_a_review() {
     let mut g = AnyFixture::new();
     let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
-    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
     let cancel = CancellationToken::new();
     let task = start_review(&g, review_request(160, None, None), cancel.clone());
