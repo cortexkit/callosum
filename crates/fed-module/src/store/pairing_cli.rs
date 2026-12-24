@@ -671,18 +671,26 @@ fn retire_roster_entry(
                     .map_err(|error| {
                         StoreError::Backend(format!("delete retired roster row: {error}"))
                     })?;
-                // The row says up to which removal a newer enrollment replaced
-                // the device's older one. If the account ever removed this
-                // device, that is one half of the answer to "is it removed?";
-                // the tombstone, which always stays, is the other half. Without
-                // the row, a device that joined the account again would count
-                // as removed from now on. For any other device it means nothing
-                // after the pairing.
+                // The row holds the device's present enrollment in the account,
+                // and up to which removal it replaced an older one. If the
+                // account ever removed this device, that is one half of the
+                // answer to "is it removed?"; the tombstone, which always stays,
+                // is the other half. Without the row, a device that joined the
+                // account again would count as removed from now on.
+                //
+                // While the account lists the device, the row stays as well. A
+                // new pairing notes the enrollment at its start, and the grant
+                // compares it. If the row came back only with the next message
+                // of the account, that message would refuse a pairing that is
+                // running, or end one that was just made.
+                let listed = super::roster::account_lists(&transaction, peer_pubkey_hex).map_err(
+                    |error| StoreError::Backend(format!("read the account's devices: {error}")),
+                )?;
                 transaction
                     .execute(
-                        "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1
+                        "DELETE FROM rdv_supersession WHERE peer_pubkey_hex = ?1 AND NOT ?2
                          AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = ?1)",
-                        rusqlite::params![peer_pubkey_hex],
+                        rusqlite::params![peer_pubkey_hex, listed],
                     )
                     .map_err(|error| {
                         StoreError::Backend(format!("delete retired supersession row: {error}"))
@@ -1059,6 +1067,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
 /// supersedes a local tombstone. This is the CLI's re-pair-required surface.
 /// A device that was removed in another account has no tombstone here any more.
 /// It is found by the device class that was declared when it was paired.
+/// A device that is neither saved here nor has a class was never paired here, or
+/// was unpaired since, so there is nothing to repair.
 ///
 /// Each candidate is judged by [`rdv_is_tombstoned_conn`], the same predicate
 /// admission uses, so the answer includes its summary and revision checks.
@@ -1069,21 +1079,27 @@ pub fn roster_cli_reenrolled_pending(path: &Path) -> Result<Vec<ReenrolledPendin
     let snapshot = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(|error| StoreError::Backend(format!("begin re-enrolled device read: {error}")))?;
+    // Before the daemon's first start with this version, a store can still lack
+    // the table.
+    let saved = if table_exists(&snapshot, "paired_devices")
+        .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?
+    {
+        "EXISTS (SELECT 1 FROM paired_devices d WHERE d.public_key_hex = r.peer_pubkey_hex)"
+    } else {
+        "0"
+    };
     let peers = {
         let mut statement = snapshot
-            .prepare(
+            .prepare(&format!(
                 "SELECT r.peer_pubkey_hex
                  FROM roster r
                  JOIN rdv_supersession s ON s.peer_pubkey_hex = r.peer_pubkey_hex
                  WHERE r.provenance = 'local_pending'
                    AND r.reenrollment_enrollment_id = s.reenrollment_enrollment_id
                    AND r.reenrollment_enrollment_id != ''
-                   AND (r.device_class IS NOT NULL OR EXISTS (
-                       SELECT 1 FROM rdv_tombstones t
-                        WHERE t.x25519_pubkey_hex = r.peer_pubkey_hex
-                   ))
+                   AND (r.device_class IS NOT NULL OR {saved})
                  ORDER BY r.peer_pubkey_hex",
-            )
+            ))
             .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;
         let peers = statement
             .query_map([], |row| row.get::<_, String>(0))

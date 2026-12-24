@@ -2061,7 +2061,8 @@ the grant doesn't say what the pipe is for. The target decides. It redeems the
 grant of a device it trusts for an ordinary session, and the grant of any other
 device only while a pairing that may admit that device is waiting for it: a
 computer pairing (fed-wire §3.8), a remote pairing or its status (fed-wire §3.10),
-or a QR pairing, for which a window must be open and unclaimed (fed-wire §3.6).
+or a QR pairing, for which a window must be open and unclaimed and the target's
+device list must have the opener (fed-wire §3.6).
 Otherwise it refuses: it never connects to the pipe and tells nobody. So an opener
 that pairs MUST limit how long it waits for `relay_ready`; for a QR pairing that is
 at most 15 s from the grant.

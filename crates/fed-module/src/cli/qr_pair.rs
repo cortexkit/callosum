@@ -224,6 +224,9 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                 Some("foreign_attempt") => eprintln!("{}", CONSUMED),
                 Some("claimed") => {
                     println!("{}", claimed_line(&notice));
+                    if let Some(line) = already_paired_line(&notice) {
+                        println!("{line}");
+                    }
                     return answer_claim(
                         watch.events(),
                         read_operator_line,
@@ -301,6 +304,33 @@ fn claimed_line(notice: &Value) -> String {
     }
 }
 
+/// What the person should know before typing the words for a device that is
+/// paired here already.
+fn already_paired_line(notice: &Value) -> Option<String> {
+    (notice["already_paired"] == true).then(|| {
+        let name = notice["device_name"].as_str().unwrap_or_default();
+        let name = if name.trim().is_empty() {
+            "This device"
+        } else {
+            name
+        };
+        format!("{name} is already paired here. Pairing it again starts afresh: what you had changed about its access is forgotten.")
+    })
+}
+
+/// What to say when the words were right and still nothing was granted. The
+/// reasons are those of `callosum.pairing_qr_confirm`.
+fn refused_sentence(reason: &str) -> &'static str {
+    match reason {
+        "device_not_available" => "The words were right, but the device isn't in your account any more, or its trust was ended here while you were pairing it. No change made. If it belongs to you, check that it's signed in to your account, and run the command again for a new code.",
+        "device_changed" => "The words were right, but the device changed here or in your account while you were pairing it. No change made. Run the command again for a new code.",
+        "paired_otherwise" => "The words were right, but the device is already paired here in another way, for example as a computer. No change made. To pair it by code, unpair it first with ck callosum unpair <name>, and run the command again for a new code.",
+        "not_a_verified_phone" => "The words were right, but the device isn't a verified phone here any more. No change made. Pair it again with ck callosum pair --qr --class phone.",
+        "no_proof" => "The words were right, but no valid proof of a release build came from the phone. No change made. Run the command again for a new code.",
+        _ => "The words were right, but the device couldn't be paired. No change made. Run the command again for a new code.",
+    }
+}
+
 /// Open the window and show its code, unless the confirmation at the end can't
 /// be asked of anyone. `prompt` and `another_device` are what
 /// [`verify_you::check`] needs to know.
@@ -370,9 +400,12 @@ where
                     (Some("granted"), proof) => Ok(proof),
                     // The words were right: the phone's proof was refused.
                     (Some("mismatch"), Some(proof)) => Err(CliError::new(EXIT_FAILURE, proof)),
-                    (Some("mismatch"), None) => Err(failure(
-                        "words did not match or pairing was declined; no change made",
-                    )),
+                    (Some("mismatch"), None) => Err(match reply["reason"].as_str() {
+                        Some(reason) => CliError::new(EXIT_FAILURE, refused_sentence(reason)),
+                        None => {
+                            failure("words did not match or pairing was declined; no change made")
+                        }
+                    }),
                     _ => Err(failure("unexpected confirmation response")),
                 };
             }
@@ -528,6 +561,56 @@ mod tests {
         ] {
             assert_eq!(claimed_line(&notice(name, source)), line);
         }
+    }
+
+    #[test]
+    fn a_paired_device_is_announced_before_the_words() {
+        let notice = |name, paired| serde_json::json!({"state": "claimed", "device_name": name, "already_paired": paired});
+        const REST: &str = "is already paired here. Pairing it again starts afresh: what you had changed about its access is forgotten.";
+        for (name, shown) in [
+            (Some("Phone"), "Phone"),
+            (Some(" "), "This device"),
+            (None, "This device"),
+        ] {
+            assert_eq!(
+                already_paired_line(&notice(name, true)).unwrap(),
+                format!("{shown} {REST}")
+            );
+            assert_eq!(already_paired_line(&notice(name, false)), None);
+        }
+        assert_eq!(
+            already_paired_line(&serde_json::json!({"state": "claimed", "device_name": "Phone"})),
+            None
+        );
+    }
+
+    /// Right words that granted nothing are never called wrong.
+    #[tokio::test]
+    async fn every_reason_for_a_refusal_has_its_own_sentence() {
+        use crate::store::QrRefusal;
+        let mut sentences = std::collections::HashSet::new();
+        for refusal in [
+            QrRefusal::NotAvailable,
+            QrRefusal::DeviceChanged,
+            QrRefusal::PairedOtherwise,
+            QrRefusal::NotVerifiedPhone,
+            QrRefusal::NoProof,
+        ] {
+            let reason = refusal.reason().unwrap();
+            let (result, _, _) = answer_with(vec![Ok(
+                serde_json::json!({"result": "mismatch", "reason": reason}),
+            )])
+            .await;
+            let sentence = result.unwrap_err().to_string();
+            assert!(
+                sentence.starts_with("The words were right, but "),
+                "{sentence}"
+            );
+            assert!(sentence.contains("No change made."), "{sentence}");
+            assert_ne!(sentence, refused_sentence("a reason of a newer version"));
+            assert!(sentences.insert(sentence), "{reason}");
+        }
+        assert_eq!(QrRefusal::WrongWords.reason(), None);
     }
 
     /// Runs the terminal's side of a claimed window against scripted replies.

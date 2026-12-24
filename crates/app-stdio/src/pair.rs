@@ -133,7 +133,7 @@ fn ending(result: &QrPairingResult) -> Fault {
     let (code, message) = match result {
         QrPairingResult::Declined => (
             "declined",
-            "somebody declined on the computer or typed other words",
+            "somebody declined on the computer or typed other words, or the computer couldn't pair this device; the computer says which",
         ),
         QrPairingResult::Expired => (
             "expired",

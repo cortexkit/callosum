@@ -49,8 +49,10 @@ use subc_protocol::MachineId;
 
 #[path = "store/pairing.rs"]
 mod pairing;
+#[cfg(test)]
+pub(crate) use pairing::QrRefusal;
 pub use pairing::*;
-pub(crate) use pairing::{qr_cli_confirm_managed, qr_cli_open_managed};
+pub(crate) use pairing::{qr_cli_confirm_managed, qr_cli_open_managed, QrConfirmation};
 
 #[path = "store/cpair.rs"]
 mod cpair;

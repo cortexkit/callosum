@@ -860,6 +860,17 @@ impl FirstAppRig {
         device: PublicKey,
         cancelled: bool,
     ) -> Result<(), RefusalCode> {
+        self.try_add_while(computer, device, cancelled, || {})
+    }
+
+    /// [`Self::try_add`], with `meanwhile` between the start and the grant.
+    fn try_add_while(
+        &self,
+        computer: PublicKey,
+        device: PublicKey,
+        cancelled: bool,
+        meanwhile: impl FnOnce(),
+    ) -> Result<(), RefusalCode> {
         self.windows.set(self.windows.get() + 1);
         let class = if device == self.phone {
             Class::Phone
@@ -902,6 +913,7 @@ impl FirstAppRig {
         if cancelled {
             cancel.cancel();
         }
+        meanwhile();
         let outcome = self
             .store
             .remote_pair_grant(RemotePairGrant {
@@ -1105,6 +1117,51 @@ fn after_a_restart_the_first_app_starts_with_the_vault_hold() {
             .app
     );
     assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+}
+
+/// A phone is unpaired and added again at once. The account's message that the
+/// phone is online arrives before the grant. It says nothing new, so the pairing
+/// succeeds.
+#[test]
+fn an_unpaired_phone_is_added_again_although_its_account_row_arrives_meanwhile() {
+    use fed_core::rdv::{DecimalString, RegistryRow};
+    let rig = FirstAppRig::new();
+    let binding = rig.store.qr_account_binding().unwrap().unwrap();
+    let row = RegistryRow {
+        x25519_pubkey_hex: rig.phone.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "Phone".into(),
+        platform: "ios".into(),
+        capabilities: Vec::new(),
+        candidates: Vec::new(),
+        last_seen_ms: DecimalString::from(1),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: "enrollment-1".into(),
+        supersession_generation: Some(DecimalString::from(1)),
+    };
+    let online = || {
+        rig.store
+            .rdv_apply_authoritative_registry_row_bound(
+                (rig.phone, &[][..], Some(1), Some("enrollment-1"), false),
+                2,
+                Some("ios"),
+                Some("Phone"),
+                Some(&binding),
+                Some(&row.ed25519_pubkey_hex),
+                Some(&row),
+            )
+            .unwrap();
+    };
+    online();
+    rig.pair(rig.laptop, "prompt", true);
+    assert_eq!(rig.try_add(rig.laptop, rig.phone, false), Ok(()));
+    rdv_cli_unpair_device(&rig.path, rig.phone).unwrap();
+    assert!(rig.store.roster_entry(rig.phone).unwrap().is_none());
+    assert_eq!(
+        rig.try_add_while(rig.laptop, rig.phone, false, online),
+        Ok(())
+    );
 }
 
 /// An app is paired in its own right. Unpairing the computer that added it

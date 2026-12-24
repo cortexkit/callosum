@@ -69,6 +69,11 @@ that the person types on the computer. After the computer has granted, it asks
 the app whether the computer accepted the words, and only a yes saves the
 computer's key and returns `Paired`.
 
+If the app never got the grant, or the person said no by mistake, only the
+computer has the pairing. Pairing again with a new code repairs that: the computer
+replaces the pairing it has. The same works for a computer that the app has saved;
+the result is then `Proved`, and the computer ends the open session.
+
 Give `QrPairing::relay` the same account connection and signer as
 `LeafDialConfig::relay`. The pairing then also works when no address of the
 computer can be reached, for example from mobile data to a rented server. Both

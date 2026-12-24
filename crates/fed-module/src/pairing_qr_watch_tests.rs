@@ -18,6 +18,7 @@ fn window() -> QrWindow {
         attest_public_key: None,
         attest_target: None,
         android_proof: None,
+        already_paired: false,
     }
 }
 
@@ -259,12 +260,12 @@ fn versioned_path(version: &str, name: &str) -> PathBuf {
 }
 
 fn generated_vectors() -> String {
-    vectors(false)
+    vectors(1)
 }
 
-/// The cases of `pairing-qr-watch`, and with `relay` those that v2 adds: a
-/// device that came over the account's relay.
-fn vectors(relay: bool) -> String {
+/// The cases of `pairing-qr-watch`. Version 2 adds a device that came over the
+/// account's relay, and version 3 one that is paired here already.
+fn vectors(version: u8) -> String {
     let mut cases = Vec::new();
     let mut add = |id: &str, row: &QrWindow, sources: Vec<String>| {
         let notices = Notices::default().update(row, sources);
@@ -290,11 +291,16 @@ fn vectors(relay: bool) -> String {
     row.name = Some("iPhone".into());
     row.source = Some("[2001:db8::8]:49153".into());
     add("claimed_ipv6", &row, vec![]);
-    if relay {
+    if version >= 2 {
         row.source = Some("relay".into());
         add("claimed_relay", &row, vec![]);
         row.state = "claimed".into();
         add("foreign_attempt_relay", &row, vec!["relay".into()]);
+    }
+    if version >= 3 {
+        let mut row = window();
+        row.already_paired = true;
+        add("claimed_already_paired", &row, vec![]);
     }
     format!(
         "{}\n",
@@ -314,32 +320,43 @@ fn vectors_match_production_builder() {
     assert_eq!(doc["cases"].as_array().unwrap().len(), 10);
 }
 
-#[test]
-fn v2_vectors_match_production_builder() {
-    let generated = vectors(true);
+fn committed(version: &str) -> String {
+    std::fs::read_to_string(versioned_path(version, "events.json"))
+        .unwrap()
+        .replace("\r\n", "\n")
+}
+
+/// Compares `version` with the production builder. It keeps every case of
+/// `before` and adds `more`.
+fn check_later_vectors(version: &str, generated: &str, before: &str, more: usize) {
     if let Some(output) = std::env::var_os("PAIRING_QR_WATCH_VECTOR_OUTPUT") {
         std::fs::create_dir_all(&output).unwrap();
-        std::fs::write(PathBuf::from(output).join("events.json"), &generated).unwrap();
+        std::fs::write(PathBuf::from(output).join("events.json"), generated).unwrap();
         return;
     }
-    let read = |version| {
-        std::fs::read_to_string(versioned_path(version, "events.json"))
-            .unwrap()
-            .replace("\r\n", "\n")
-    };
-    assert_eq!(read("pairing-qr-watch-v2"), generated);
+    assert_eq!(committed(version), generated);
     let cases = |text: &str| {
         let document: Value = serde_json::from_str(text).unwrap();
         document["cases"].as_array().unwrap().clone()
     };
-    let (v1, v2) = (cases(&read("pairing-qr-watch")), cases(&generated));
-    assert_eq!(v2[..v1.len()], v1, "v2 only adds cases");
-    assert_eq!(v2.len(), v1.len() + 2);
+    let (old, new) = (cases(&committed(before)), cases(generated));
+    assert_eq!(new[..old.len()], old, "{version} only adds cases");
+    assert_eq!(new.len(), old.len() + more);
+}
+
+#[test]
+fn v2_vectors_match_production_builder() {
+    check_later_vectors("pairing-qr-watch-v2", &vectors(2), "pairing-qr-watch", 2);
+}
+
+#[test]
+fn v3_vectors_match_production_builder() {
+    check_later_vectors("pairing-qr-watch-v3", &vectors(3), "pairing-qr-watch-v2", 1);
 }
 
 #[test]
 fn vector_checksums() {
-    for version in ["pairing-qr-watch", "pairing-qr-watch-v2"] {
+    for version in ["pairing-qr-watch", "pairing-qr-watch-v2", "pairing-qr-watch-v3"] {
         check_vector_checksums(version);
     }
 }

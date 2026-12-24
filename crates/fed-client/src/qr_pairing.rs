@@ -119,12 +119,14 @@ pub enum QrPairingResult {
     /// The computer granted, the person confirmed it, and its key is saved.
     Paired(PairedComputer),
     /// The computer was already paired and granted again. This happens with a
-    /// code that a computer shows only to get this app's proof. Nothing new was
-    /// saved. A session that is already open doesn't have the new proof, so
-    /// connect again.
+    /// code that a computer shows only to get this app's proof, and when the
+    /// person pairs this device a second time. Nothing new was saved. A session
+    /// that is already open doesn't have the new proof, and after a second
+    /// pairing the computer ends it, so connect again.
     Proved(PairedComputer),
     /// The computer granted, but the person didn't confirm that it accepted the
-    /// words. Nothing was saved. The code may be a fake.
+    /// words. Nothing was saved. The code may be a fake. If it wasn't, the
+    /// computer lists this device as paired, and pairing again repairs that.
     NotConfirmed,
     /// The code's computer isn't in this account's device list, or doesn't
     /// accept devices. It wasn't dialed.
@@ -132,7 +134,9 @@ pub enum QrPairingResult {
     /// This device has no list of its account's devices yet, so it can't check
     /// the code. Nothing was dialed. Connect to the account and try again.
     NotReady,
-    /// Somebody declined on the computer, or typed other words.
+    /// Somebody declined on the computer, or typed other words. Or the words
+    /// were right and the computer couldn't pair this device, for example because
+    /// it left the account meanwhile. Only the computer says which it was.
     Declined,
     /// The code is too old, a newer one replaced it, or nobody typed the words
     /// in time. The phone's clock decides whether a scanned code is too old.
@@ -165,7 +169,8 @@ pub enum QrPairingFailure {
     /// The computer sent something that isn't allowed in a pairing.
     Protocol,
     /// The device list couldn't be read, or the computer's key couldn't be
-    /// saved after a grant. Pairing again repairs the second.
+    /// saved after a grant. Pairing again repairs the second: the computer lists
+    /// this device as paired by then, and a new pairing replaces that one.
     Store,
     /// The app's own key couldn't be used.
     Identity(ProviderError),

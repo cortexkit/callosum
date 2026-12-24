@@ -217,7 +217,8 @@ fn reenrollment_listing_reports_an_unreadable_key_without_hiding_the_others() {
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let mut peers = [peer_key(), peer_key()];
     peers.sort_by_key(|peer| peer.to_hex());
-    for peer in peers {
+    let never_paired = peer_key();
+    for peer in [peers[0], peers[1], never_paired] {
         let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
         pending.reenrollment_enrollment_id = Some("enrollment-a".into());
         store.roster_commit(peer, pending).unwrap();
@@ -236,6 +237,14 @@ fn reenrollment_listing_reports_an_unreadable_key_without_hiding_the_others() {
     }
     drop(store);
     let [good, bad] = peers;
+    for paired_before in peers {
+        raw(&path)
+            .execute(
+                "UPDATE roster SET device_class = 'phone' WHERE peer_pubkey_hex = ?1",
+                [paired_before.to_hex()],
+            )
+            .unwrap();
+    }
     // Larger than any u64, so this key's watermark cannot be validated.
     raw(&path)
         .execute(
@@ -247,7 +256,11 @@ fn reenrollment_listing_reports_an_unreadable_key_without_hiding_the_others() {
 
     let listed = roster_cli_reenrolled_pending(&path).unwrap();
 
-    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert_eq!(
+        listed.len(),
+        2,
+        "nothing to repair for a device that was never paired: {listed:?}"
+    );
     assert_eq!(
         listed[0],
         ReenrolledPending::RepairRequired {

@@ -675,19 +675,9 @@ pub(crate) fn record_failed_trial(store: Arc<FedStore>, counter: Option<(i64, i6
     ));
 }
 
-/// Whether the open window is one that `device` may claim over a relay pipe.
-/// `paired` says that this computer already trusts the device. Such a device
-/// has nothing to pair, so only an attest-only window that names it counts;
-/// otherwise its pipe could use up a window meant for a new phone.
-pub(crate) fn admits_relay_device(window: &QrWindow, device: PublicKey, paired: bool) -> bool {
-    match window.attest_target {
-        Some(target) => target == device,
-        None => !paired,
-    }
-}
-
 /// Try message 1 of a relay pipe as a QR pairing. `device` is the device that
-/// the pipe's grant names; see [`admits_relay_device`] for `paired`.
+/// the pipe's grant names. `paired` says that message 1 was already tried as an
+/// ordinary one, because this computer trusts the device.
 #[allow(clippy::too_many_arguments)] // The same inputs as a direct connection, and the grant's device.
 pub(crate) async fn accept_over_relay<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -712,7 +702,7 @@ pub(crate) async fn accept_over_relay<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let source = Source::Relay(device);
     let (trial, handshake) = window_trial(message1, local, &store, source, limits, |window| {
-        admits_relay_device(window, device, paired)
+        window.attest_target.is_none_or(|target| target == device)
     })
     .await?;
     let Some(handshake) = handshake else {

@@ -550,6 +550,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated pairing-qr-watch-v2 vectors)",
         "source_path": "test-vectors/pairing-qr-watch-v2/events.json",
     },
+    "test-vectors/pairing-qr-watch-v3/README.md": {
+        "sha256": "9fdd4e1eacd301473abb4b80384f4eaebfd8e8d9d3573f4db04ae596fda892b8",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v3/README.md",
+    },
+    "test-vectors/pairing-qr-watch-v3/SHA256SUMS": {
+        "sha256": "2ee5f4db7d5148360ac9c9f1086c3c254e16d1e116be8a6b325393bdd818f6c5",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v3/SHA256SUMS",
+    },
+    "test-vectors/pairing-qr-watch-v3/events.json": {
+        "sha256": "1c81eb2f2785f81df5d7ab90cf003d557c6a5c343cec624db954e697ffd40155",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v3/events.json",
+    },
     "test-vectors/fed-pairing-relay-v1/README.md": {
         "sha256": "4ed2ab33f7d98234e5d53557eb9f2db474ef9f50bf40214e7811b59d12e7c9ed",
         "source_repo": "callosum (production-generated fed-pairing-relay-v1 vectors)",

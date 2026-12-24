@@ -1564,7 +1564,7 @@ impl RendezvousRuntime {
             tracing::error!(target: "runtime",
                 device_id = %self.shared.keypair.public().fingerprint(),
                 enrollment_id = %record.enrollment_id,
-                "This computer was removed from its account, so it refuses every other device. Run ck account login to add it again. If this line comes back at the next start, its key can't be used any more: make a new one with ck callosum keygen, enroll with it and set device_key_path to it.");
+                "This computer was removed from its account, so it refuses every other device. Run ck account login to add it again.");
         }
     }
 
@@ -1749,6 +1749,14 @@ impl RendezvousRuntime {
         let mut devices = Vec::new();
         for (key, entry) in entries {
             if key == self.shared.keypair.public() {
+                continue;
+            }
+            // A device that the account once removed and took in again gets such
+            // a row although it was never paired here, or was unpaired since.
+            if entry.provenance == Provenance::Local(LocalTrust::Pending)
+                && entry.device_class.is_none()
+                && !paired_names.contains_key(&key)
+            {
                 continue;
             }
             let fingerprint = key.fingerprint();
@@ -4570,12 +4578,12 @@ impl RendezvousRuntime {
                 // own removal; a removed computer is signed out instead, and
                 // signing in again is all it needs. If the record arrives all
                 // the same, no code path clears it, and only a fresh device key
-                // helps. The line therefore names both, in this order. An
-                // operator can't guess it from silence: peers simply stop
-                // connecting, which reads as a network fault from both ends.
+                // helps. No command makes one, so the line doesn't say that. An
+                // operator can't guess the removal from silence: peers simply
+                // stop connecting, which reads as a network fault from both ends.
                 tracing::error!(target: "runtime", device_id = %pubkey.fingerprint(),
                     enrollment_id = %record.enrollment_id,
-                    "This computer was removed from its account, so it refuses every other device from now on. Run ck account login to add it again. If this line comes back at the next start, its key can't be used any more: make a new one with ck callosum keygen, enroll with it and set device_key_path to it.");
+                    "This computer was removed from its account, so it refuses every other device from now on. Run ck account login to add it again.");
                 true
             }
             Err(error) => {
