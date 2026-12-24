@@ -1058,7 +1058,7 @@
             );
             let peer = DeviceKeypair::generate().unwrap().public();
             registry
-                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer, false)
+                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer, None, false)
                 .await;
             let (control, name) = {
                 let peers = registry.peers.lock().unwrap();
@@ -1112,7 +1112,7 @@
         );
         let peer = DeviceKeypair::generate().unwrap().public();
         registry
-            .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer, false)
+            .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer, None, false)
             .await;
         let old = Arc::clone(&registry.peers.lock().unwrap().get(&peer).unwrap().admission);
         let (entered, waiting) = oneshot::channel();
@@ -1126,7 +1126,7 @@
         let readd_registry = registry.clone();
         let readd = tokio::spawn(async move {
             readd_registry
-                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer, false)
+                .notify_registry_row_with_pubkey(&snapshot_registry_row(peer), peer, None, false)
                 .await;
         });
         for _ in 0..3 {

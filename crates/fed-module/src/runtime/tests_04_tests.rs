@@ -1293,6 +1293,7 @@
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_notified_online: None,
                 last_scope_registry_facts: None,
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
@@ -1442,6 +1443,7 @@
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_notified_online: None,
                 last_scope_registry_facts: None,
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },

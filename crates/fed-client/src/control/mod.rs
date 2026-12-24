@@ -47,6 +47,7 @@ use crate::renewal::{CheckOutcome, Renewal, TerminalReason, Withdrawal};
 mod check;
 pub(crate) mod engine;
 mod error;
+mod peer_online;
 mod registry;
 mod relay;
 mod signaling;
@@ -73,6 +74,8 @@ pub use wire::decode_device_token_account_id;
 
 use check::{CheckGate, ANSWER_STALENESS, CHECK_WAIT};
 use error::*;
+use peer_online::PeerOnline;
+pub(crate) use peer_online::Seen;
 use relay::*;
 use signaling::*;
 use state::*;

@@ -27,7 +27,11 @@ fn idle_peer(registry: &RendezvousRuntime, origin: PeerOrigin) -> (PublicKey, Pe
 
 fn fill_control_queue(registry: &RendezvousRuntime, key: PublicKey) {
     let control = registry.peers.lock().unwrap()[&key].control.clone();
-    while control.tx.try_send(PeerControl::CandidatesRefreshed).is_ok() {}
+    while control
+        .tx
+        .try_send(PeerControl::CandidatesRefreshed)
+        .is_ok()
+    {}
 }
 
 #[tokio::test]
@@ -312,4 +316,118 @@ async fn a_key_stuck_withdrawing_does_not_stall_the_next_registry_row() {
 
     drop((stuck_runtime, other_runtime, registry));
     finish(root, shared);
+}
+
+fn drain_control(runtime: &mut PeerRuntime) -> Vec<PeerControl> {
+    std::iter::from_fn(|| runtime.control_rx.try_recv().ok()).collect()
+}
+
+/// A device list replaces all known rows before any dialer hears of them, so
+/// the dialer's own last row decides whether the peer has just come online.
+#[tokio::test]
+async fn only_a_known_offline_peer_comes_online() {
+    let (root, shared, registry) = test_registry("came-online-transitions");
+    let (key, mut runtime) = idle_peer(&registry, PeerOrigin::RendezvousDiscovered);
+    let mut row = snapshot_registry_row(key);
+    row.candidates = vec![Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::SelfReported,
+        addr: Some("8.8.8.9:7841".into()),
+        generation: 1.into(),
+        observed_at_ms: 10.into(),
+        expires_at_ms: 100_000.into(),
+    }];
+    let came_online = |commands: Vec<PeerControl>| {
+        commands
+            .iter()
+            .filter(|command| matches!(command, PeerControl::CameOnline))
+            .count()
+    };
+
+    let mut seq = 0;
+    for (online, expected) in [(true, 0), (true, 0), (false, 0), (false, 0), (true, 1)] {
+        row.online = online;
+        seq += 1;
+        assert!(registry.apply_registry_snapshot(&[row.clone()], seq).await);
+        registry.notify_registry_row(&row).await;
+        assert_eq!(
+            came_online(drain_control(&mut runtime)),
+            expected,
+            "row {seq}"
+        );
+    }
+
+    // Without any address that may be dialed there is nothing to wake for.
+    for online in [false, true] {
+        row.online = online;
+        row.candidates.clear();
+        registry.notify_registry_row(&row).await;
+    }
+    assert_eq!(came_online(drain_control(&mut runtime)), 0);
+    drop((runtime, registry));
+    finish(root, shared);
+}
+
+/// The address of a configured peer isn't in its row.
+#[tokio::test]
+async fn a_configured_peer_without_listed_addresses_is_woken_too() {
+    let (root, shared, registry) = test_registry("came-online-configured");
+    let (key, mut runtime) = idle_peer(&registry, PeerOrigin::StaticProfile);
+    let mut row = snapshot_registry_row(key);
+    row.online = false;
+    registry.notify_registry_row(&row).await;
+    drain_control(&mut runtime);
+    row.online = true;
+    registry.notify_registry_row(&row).await;
+    assert!(matches!(
+        drain_control(&mut runtime)[..],
+        [PeerControl::CameOnline]
+    ));
+    drop((runtime, registry));
+    finish(root, shared);
+}
+
+#[tokio::test]
+async fn an_open_session_is_left_alone_when_its_peer_comes_online() {
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+    let peer = Arc::clone(&session.peer);
+    let shared = Arc::clone(&session.shared);
+    let task = harness.spawn_production_session(session, events);
+    let (control_tx, control_rx) = mpsc::channel(4);
+    let registry = snapshot_runtime_for_test(
+        Arc::clone(&shared),
+        &peer,
+        Arc::clone(&harness.admission),
+        control_tx,
+    );
+    let (mut manager, mut active) = snapshot_manager_for_test(
+        PeerRuntime {
+            shared,
+            peer: Arc::clone(&peer),
+            origin: PeerOrigin::StaticProfile,
+            admission: Arc::clone(&harness.admission),
+            mutating_lane: Arc::clone(&harness.lane),
+            accepted_rx: mpsc::channel(1).1,
+            control_rx,
+        },
+        harness.handle.clone(),
+        harness.negotiated.clone(),
+        task,
+    );
+    let mut row = snapshot_registry_row(peer.public_key);
+    for online in [false, true] {
+        row.online = online;
+        registry.notify_registry_row(&row).await;
+    }
+    let commands = drain_control(&mut manager.runtime);
+    assert!(matches!(commands.last(), Some(PeerControl::CameOnline)));
+    for command in commands {
+        manager.apply_control(command, &mut active, &mut None).await;
+    }
+    let session = active.as_ref().expect("the session stays");
+    assert!(!session.handle.is_closed() && !session.task.is_finished());
+    assert!(!manager.came_online, "nothing waits for the peer");
+    drop(active.take().unwrap().task);
+    harness.cleanup();
 }

@@ -2625,7 +2625,12 @@ async fn own_registry_name_follows_snapshot_delta_and_withdrawal_without_becomin
 
     inventory
         .runtime
-        .apply_registry_row_bound(&row, 6, state.qr_binding.clone(), true)
+        .apply_registry_row_bound(
+            &row,
+            6,
+            state.qr_binding.clone(),
+            Some(RegistryChange::Updated),
+        )
         .await
         .unwrap();
     assert_eq!(name(), "Renamed Mac");
@@ -2635,7 +2640,12 @@ async fn own_registry_name_follows_snapshot_delta_and_withdrawal_without_becomin
 
     inventory
         .runtime
-        .apply_registry_row_bound(&row, 7, state.qr_binding.clone(), true)
+        .apply_registry_row_bound(
+            &row,
+            7,
+            state.qr_binding.clone(),
+            Some(RegistryChange::Updated),
+        )
         .await
         .unwrap();
     f.change_account("account-b", "22");

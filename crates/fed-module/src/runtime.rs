@@ -60,7 +60,7 @@ use fed_core::{
     rdv::{
         choose_session_winner, lower_pubkey_initiates, Candidate, CandidateKind,
         CandidateProvenance, DecimalString, DialPlan, EpochPushClaims, EpochPushReason,
-        LocalTombstoneRecord, RegistryRow, SessionCandidate, SessionWinner,
+        LocalTombstoneRecord, RegistryChange, RegistryRow, SessionCandidate, SessionWinner,
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
@@ -816,6 +816,10 @@ enum PeerControl {
     /// usable candidate needs to wake; this is not a reason to interrupt a dial
     /// or shorten an existing backoff.
     RegistryLifetimesRefreshed,
+    /// The account service says that the peer has come online, at the addresses
+    /// it had before. Ends a pause between two failed dials and resets the
+    /// backoff. A running dial goes on; if it fails, no pause follows it.
+    CameOnline,
     /// An authoritative registry snapshot withdrew rendezvous state for this
     /// peer. Static profile configuration remains, but live sessions must close.
     SnapshotWithdrawn,
@@ -909,6 +913,9 @@ struct RendezvousPeerEntry {
     /// The last row used for this runtime's dial notification. A bulk snapshot
     /// replaces the authoritative rows before notifying any peer.
     last_notified_candidates: Option<Vec<Candidate>>,
+    /// Whether that same row said that the peer is online. `None` until this
+    /// runtime has been notified of a row.
+    last_notified_online: Option<bool>,
     /// The registry facts last sent to scope reconciliation. Snapshots can
     /// replace the cached row before its notification compares them.
     last_scope_registry_facts: Option<rendezvous::RegistryScopeFacts>,
@@ -1893,6 +1900,9 @@ struct ConnectionManager {
     /// Keep them excluded until the dial sweep ends so a failed hello cannot
     /// repeatedly send the manager back to the same endpoint.
     attempted_dial_endpoints: Vec<(DirectCandidateKind, Option<String>)>,
+    /// The peer came online after the present dial sweep began. If the sweep
+    /// fails, the next one starts without a pause.
+    came_online: bool,
     local_subnets: watch::Receiver<Vec<fed_core::rdv::PrivateSubnet>>,
     #[cfg(test)]
     test_preparation_count: Arc<std::sync::atomic::AtomicUsize>,

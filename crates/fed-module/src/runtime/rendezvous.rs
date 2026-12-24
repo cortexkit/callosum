@@ -197,6 +197,17 @@ pub(super) enum TombstoneOutcome {
     Cleared,
 }
 
+/// Whether a row says that its peer has just come online. `before` is the
+/// `online` of the row that the peer's dialer was last told of. It isn't read
+/// from `registry_rows`, which a snapshot replaces before it tells any dialer.
+///
+/// The service can also announce a peer that is still listed as online. When
+/// the service restarts, all its connections break without an "offline", and
+/// this computer may be back before the peer.
+fn came_online(before: Option<bool>, now: bool, change: Option<RegistryChange>) -> bool {
+    (before == Some(false) && now) || change == Some(RegistryChange::Online)
+}
+
 pub(super) fn is_unpaired_discovered_peer(
     origin: PeerOrigin,
     stored_entry: Option<&RosterEntry>,
@@ -1445,6 +1456,7 @@ impl RendezvousRuntime {
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_notified_online: None,
                 last_scope_registry_facts: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
@@ -1962,17 +1974,20 @@ impl RendezvousRuntime {
         row: &RegistryRow,
         authoritative_server_seq: u64,
     ) -> Result<(), StoreError> {
-        self.apply_registry_row_bound(row, authoritative_server_seq, None, false)
+        self.apply_registry_row_bound(row, authoritative_server_seq, None, None)
             .await
     }
 
+    /// `change` is what the account service calls the change that brought the
+    /// row, if a single change did.
     pub(crate) async fn apply_registry_row_bound(
         &self,
         row: &RegistryRow,
         authoritative_server_seq: u64,
         binding: Option<String>,
-        follow_name: bool,
+        change: Option<RegistryChange>,
     ) -> Result<(), StoreError> {
+        let follow_name = change == Some(RegistryChange::Updated);
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             tracing::warn!(target: "runtime", detail = %row.x25519_pubkey_hex,
                 "rendezvous registry row with invalid X25519 key ignored");
@@ -2062,7 +2077,7 @@ impl RendezvousRuntime {
         if let Some(entry) = &reset {
             self.reconcile_exposure_for_roster(pubkey, entry).await;
         }
-        self.notify_registry_row_with_pubkey(row, pubkey, standing_changed)
+        self.notify_registry_row_with_pubkey(row, pubkey, change, standing_changed)
             .await;
         Ok(())
     }
@@ -2076,7 +2091,7 @@ impl RendezvousRuntime {
         if pubkey == self.shared.keypair.public() {
             return;
         }
-        self.notify_registry_row_with_pubkey(row, pubkey, false)
+        self.notify_registry_row_with_pubkey(row, pubkey, None, false)
             .await;
     }
 
@@ -2087,6 +2102,7 @@ impl RendezvousRuntime {
         &self,
         row: &RegistryRow,
         pubkey: PublicKey,
+        change: Option<RegistryChange>,
         standing_changed: bool,
     ) {
         let _lifecycle = loop {
@@ -2136,6 +2152,13 @@ impl RendezvousRuntime {
                     entry
                         .last_notified_candidates
                         .replace(row.candidates.clone()),
+                    came_online(
+                        entry.last_notified_online.replace(row.online),
+                        row.online,
+                        change,
+                    ),
+                    // A configured address can be dialed without being listed.
+                    entry.origin == PeerOrigin::StaticProfile,
                     scope_facts_changed || standing_changed,
                 )
             });
@@ -2143,13 +2166,19 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some((control, previous, rescan)) = existing_control {
+        if let Some((control, previous, came_online, configured, rescan)) = existing_control {
             // Never wait for queue room: one busy peer must not hold up the
             // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
-            if let Some(command) =
-                self.registry_candidate_wake(pubkey, previous.as_deref(), &row.candidates)
-            {
+            let wake = self.registry_candidate_wake(pubkey, previous.as_deref(), &row.candidates);
+            let wake = match wake {
+                Some(PeerControl::RegistryLifetimesRefreshed) if came_online => {
+                    Some(PeerControl::CameOnline)
+                }
+                None if came_online && configured => Some(PeerControl::CameOnline),
+                wake => wake,
+            };
+            if let Some(command) = wake {
                 #[cfg(test)]
                 self.run_before_candidate_refresh_hook();
                 control.try_send(command);
@@ -2226,6 +2255,7 @@ impl RendezvousRuntime {
             .get_mut(&pubkey)
         {
             entry.last_notified_candidates = Some(row.candidates.clone());
+            entry.last_notified_online = Some(row.online);
             entry.last_scope_registry_facts = Some(RegistryScopeFacts::of(row));
         }
         self.spawn_peer_runtime(runtime);
@@ -2640,6 +2670,7 @@ impl RendezvousRuntime {
                         .map(|(pubkey, entry)| {
                             entry.hub_live_candidates.clear();
                             entry.last_notified_candidates = None;
+                            entry.last_notified_online = None;
                             entry.last_scope_registry_facts = None;
                             if entry.origin == PeerOrigin::RendezvousDiscovered {
                                 entry.withdrawing = true;

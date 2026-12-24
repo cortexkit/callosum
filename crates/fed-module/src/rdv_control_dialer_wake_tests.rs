@@ -143,6 +143,19 @@ impl Waiting {
         assert!(request.response.send(Err(refusal)).is_ok());
     }
 
+    /// Fail five times in a row, and stop one second into the pause after that.
+    /// The pauses are about 1, 2, 4, 8 and 16 seconds long, so it lasts for at
+    /// least 11 more.
+    async fn long_pause(&mut self) {
+        let mut waits = Vec::new();
+        while waits.len() < 5 || waits[waits.len() - 1] < Duration::from_secs(6) {
+            let (request, waited) = self.asks().await;
+            Self::refuse(request);
+            waits.push(waited);
+        }
+        self.asks_nothing(Duration::from_secs(1)).await;
+    }
+
     async fn asks_nothing(&mut self, time: Duration) {
         assert!(
             tokio::time::timeout(time, self.requests.recv())
@@ -150,6 +163,19 @@ impl Waiting {
                 .is_err(),
             "the pause ended early"
         );
+    }
+
+    /// The dialer asks now, and if that fails, again after the shortest pause.
+    async fn starts_over(&mut self, why: &str) {
+        let (request, waited) = self.asks().await;
+        assert!(waited < Duration::from_millis(100), "{why}: {waited:?}");
+        Self::refuse(request);
+        let (request, waited) = self.asks().await;
+        assert!(
+            (Duration::from_millis(750)..Duration::from_millis(1300)).contains(&waited),
+            "{why}: {waited:?}"
+        );
+        Self::refuse(request);
     }
 
     fn tunnel(&self) -> String {
@@ -259,4 +285,56 @@ async fn a_row_that_clears_a_tombstone_wakes_the_dialer() {
         );
         waiting.end();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_comes_online_is_dialed_without_waiting_out_the_pause() {
+    let mut waiting = Waiting::new("came-online", false).await;
+    // The service may call it an update.
+    for change in [RegistryChange::Online, RegistryChange::Updated] {
+        waiting.long_pause().await;
+        waiting.change(change, true).await;
+        waiting.starts_over(&format!("{change:?}")).await;
+        waiting.change(RegistryChange::Offline, false).await;
+    }
+    // The other computer came back while this one had no connection to the
+    // service, so its next device list says it.
+    waiting.long_pause().await;
+    waiting.list(true).await;
+    waiting.starts_over("device list").await;
+    // The service restarted, and this computer was back first: the peer is
+    // still listed as online when the service announces it.
+    waiting.long_pause().await;
+    waiting.change(RegistryChange::Online, true).await;
+    waiting.starts_over("announced again").await;
+    waiting.end();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_was_online_before_does_not_end_the_pause() {
+    let mut waiting = Waiting::new("was-online", true).await;
+    waiting.long_pause().await;
+    waiting.change(RegistryChange::Updated, true).await;
+    waiting.list(true).await;
+    waiting.change(RegistryChange::Offline, false).await;
+    waiting.asks_nothing(Duration::from_secs(8)).await;
+    waiting.end();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_comes_online_during_a_dial_does_not_restart_it() {
+    let mut waiting = Waiting::new("came-online-during-dial", false).await;
+    waiting.long_pause().await;
+    let (request, _) = waiting.asks().await;
+    waiting.change(RegistryChange::Online, true).await;
+    waiting.asks_nothing(Duration::from_secs(1)).await;
+    assert!(
+        !request.response.is_closed(),
+        "the running dial was dropped"
+    );
+    // It asked before the peer was there. When it fails, the next one follows
+    // at once, and only one.
+    Waiting::refuse(request);
+    waiting.starts_over("after the dial").await;
+    waiting.end();
 }

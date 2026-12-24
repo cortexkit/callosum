@@ -331,6 +331,17 @@ impl RelayControlHandle {
         self.check.wait_connected().await;
     }
 
+    /// What is known now about this peer being online.
+    pub(crate) fn look_at(&self, peer: &PublicKey) -> Seen {
+        self.check.peers.look(peer)
+    }
+
+    /// Wait until the account service says that the peer has come online after
+    /// `seen`. A hint to dial now, and nothing more.
+    pub(crate) async fn came_online(&self, peer: PublicKey, seen: Seen) {
+        self.check.peers.came_online(peer, seen).await;
+    }
+
     async fn request(
         &self,
         peer: PublicKey,
@@ -357,6 +368,18 @@ impl RelayControlReceiver {
     #[cfg(test)]
     pub(crate) fn mark_connected(&self) {
         self.check.connected();
+    }
+
+    /// Stand in for an engine that got a row for this peer.
+    #[cfg(test)]
+    pub(crate) fn report_peer(&self, peer: PublicKey, online: bool) {
+        self.check.peers.update(peer, online, false);
+    }
+
+    /// Stand in for an engine whose account connection ended.
+    #[cfg(test)]
+    pub(crate) fn mark_disconnected(&self) {
+        self.check.disconnected();
     }
 
     #[cfg(any(test, feature = "test-probes"))]

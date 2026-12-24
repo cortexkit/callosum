@@ -5,7 +5,9 @@ use super::{
     racing::{modern_hello, Rig, Site},
     *,
 };
-use cortexkit_fed_client::{LeafDialConfig, LinkCheck, ReconnectingSession};
+use cortexkit_fed_client::{
+    control::RelayControlReceiver, LeafDialConfig, LinkCheck, ReconnectingSession,
+};
 use fed_core::time::SleepClock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
@@ -418,4 +420,96 @@ async fn the_account_connection_does_not_disturb_a_link_that_has_no_use_for_it()
     requests.mark_connected();
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(rounds_after(&rig, start).is_empty());
+}
+
+/// A device whose account connection is up and says that the computer is
+/// offline. Every round lasts 5 seconds, until the relay is given up.
+fn away() -> (Rig, RelayControlReceiver, PublicKey) {
+    let mut rig = Rig::new(&[("home", Site::Refused)]);
+    let requests = rig.with_relay();
+    let computer = rig.computer.public();
+    requests.mark_connected();
+    requests.report_peer(computer, false);
+    (rig, requests, computer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_dials_as_soon_as_its_computer_comes_online() {
+    let (rig, requests, computer) = away();
+    let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    wait_out_six_rounds(&rig).await;
+
+    // Nothing of this says that the computer has come online.
+    let other = DeviceKeypair::generate().unwrap().public();
+    requests.report_peer(other, false);
+    requests.report_peer(other, true);
+    requests.report_peer(computer, false);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(rig.net.opened.lock().unwrap().len(), 6);
+
+    let start = Instant::now();
+    requests.report_peer(computer, true);
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    // The pause after the first round is a short one again.
+    let rounds = rounds_after(&rig, start);
+    assert!(rounds[0] < 50, "{rounds:?}");
+    assert!((5800..6300).contains(&rounds[1]), "{rounds:?}");
+
+    // It is still online. That ends no further pause.
+    wait_out_a_long_pause(&rig).await;
+    let start = Instant::now();
+    requests.report_peer(computer, true);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(rounds_after(&rig, start).is_empty());
+}
+
+/// Let rounds fail until a pause of at least 12 seconds has begun.
+async fn wait_out_a_long_pause(rig: &Rig) {
+    let last = || rig.net.opened.lock().unwrap().last().unwrap().1;
+    loop {
+        let before = last();
+        while last() == before {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if last() - before > Duration::from_secs(5 + 6) {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_dials_again_at_once_if_its_computer_came_online_during_the_round() {
+    let (rig, requests, computer) = away();
+    let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    wait_out_six_rounds(&rig).await;
+    while rig.net.opened.lock().unwrap().len() == 6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let start = rig.net.opened.lock().unwrap().last().unwrap().1;
+    // The round began when the computer was still offline.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    requests.report_peer(computer, true);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    // The round isn't cut short, and only one follows without a pause.
+    let rounds = rounds_after(&rig, start);
+    assert_eq!(rounds.len(), 3, "{rounds:?}");
+    assert!((5000..5100).contains(&rounds[1]), "{rounds:?}");
+    assert!((10_800..11_300).contains(&rounds[2]), "{rounds:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_notices_a_computer_that_came_back_while_the_account_connection_was_down() {
+    let (rig, requests, computer) = away();
+    let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    wait_out_six_rounds(&rig).await;
+    requests.mark_disconnected();
+    requests.mark_connected();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(rig.net.opened.lock().unwrap().len(), 6);
+    let start = Instant::now();
+    requests.report_peer(computer, true);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rounds = rounds_after(&rig, start);
+    assert!(matches!(rounds[..], [0..50]), "{rounds:?}");
 }

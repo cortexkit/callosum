@@ -18,8 +18,8 @@ use fed_core::{
     profile::RendezvousConfig,
     rdv::{
         canonical_json, AccountSigningKeyPair, AccountSigningKeyPin, ClientMessage, DecimalString,
-        HelloChallenge, RegistryChange, RegistryRow, RegistrySnapshot, ServerMessage,
-        SignedEnvelope, SignedPayload, Tombstone,
+        HelloChallenge, RegistryChange, RegistryDelta, RegistryRow, RegistrySnapshot,
+        ServerMessage, SignedEnvelope, SignedPayload, Tombstone,
     },
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
@@ -533,7 +533,7 @@ impl CloudScript {
         ws
     }
 
-    fn row(&self) -> RegistryRow {
+    pub(super) fn row(&self) -> RegistryRow {
         RegistryRow {
             x25519_pubkey_hex: self.peer.public().to_hex(),
             ed25519_pubkey_hex: "a3".repeat(32),

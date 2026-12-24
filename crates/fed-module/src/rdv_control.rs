@@ -617,7 +617,7 @@ impl ControlHooks for CallosumControl<'_> {
                             &row,
                             server_seq,
                             binding.map(str::to_owned),
-                            matches!(change, RegistryChange::Updated),
+                            Some(change),
                         )
                         .await
                         .map_err(|error| {
