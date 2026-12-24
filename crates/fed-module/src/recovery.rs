@@ -211,6 +211,9 @@ mod tests {
             keepalive_ms: u64,
         ) -> Self {
             let alice = DeviceKeypair::generate().unwrap();
+            // The answers of a computer that isn't paired are recorded without
+            // their bodies.
+            store.pair_device_for_test(bob.public()).unwrap();
             let peer_fp = bob.public().fingerprint();
             let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
             let bob_pub = bob.public();

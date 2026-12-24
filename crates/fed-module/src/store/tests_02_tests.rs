@@ -76,6 +76,10 @@
         include!("store_ledger_room_tests.rs");
     }
     #[cfg(test)]
+    mod forget_answers {
+        include!("forget_answers_tests.rs");
+    }
+    #[cfg(test)]
     mod registry_and_pairing_cleanup {
         include!("store_registry_cleanup_tests.rs");
     }
