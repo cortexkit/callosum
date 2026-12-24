@@ -484,15 +484,26 @@ fn phone_surface_names(entry: &CatalogEntry) -> BTreeSet<(PhoneOperationSurface,
 fn add_reviewed_phone_operations(entry: &CatalogEntry, declarations: &mut PhoneOperations) {
     use subc_protocol::manifest::OperationDelivery;
 
-    // The adapter runs third-party MCP servers, so it cannot offer these reads
-    // in its own declarations. Only a spawn verified by the daemon may use this list.
+    // These modules run third-party programs, so the daemon wouldn't take their
+    // own declarations. Only a spawn verified by the daemon may use this list.
+    if !entry.nonce_verified {
+        return;
+    }
+    const QUERY: ManagementOperationKind = ManagementOperationKind::Query;
+    const MUTATE: ManagementOperationKind = ManagementOperationKind::Mutate;
     let reviewed = match entry.module_id.as_str() {
-        "mcp-stdio-adapter" if entry.nonce_verified => {
-            [("connectors.list", "unary"), ("connectors.watch", "watch")]
-        }
+        "mcp-stdio-adapter" => [
+            ("connectors.list", "unary", QUERY),
+            ("connectors.watch", "watch", QUERY),
+        ],
+        // A phone may install one of the tested harnesses, but not remove it.
+        "thalamus-harness" => [
+            ("harness.status", "unary", QUERY),
+            ("harness.install", "unary", MUTATE),
+        ],
         _ => return,
     };
-    for (name, expected_delivery) in reviewed {
+    for (name, expected_delivery, expected_kind) in reviewed {
         let delivery = entry
             .operation_delivery
             .get(name)
@@ -511,9 +522,7 @@ fn add_reviewed_phone_operations(entry: &CatalogEntry, declarations: &mut PhoneO
             .flatten()
             .filter(|op| op.name == name)
             .map(|op| &op.kind);
-        if kinds.next() == Some(&ManagementOperationKind::Query)
-            && kinds.all(|kind| *kind == ManagementOperationKind::Query)
-        {
+        if kinds.next() == Some(&expected_kind) && kinds.all(|kind| *kind == expected_kind) {
             declarations
                 .entry((PhoneOperationSurface::Management, name.to_owned()))
                 .or_default()
@@ -7194,6 +7203,66 @@ pub(crate) mod tests {
         }
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         server.await.unwrap();
+    }
+
+    /// A phone may install a tested harness and see which ones are there.
+    /// Everything else of that module stays closed to it.
+    #[test]
+    fn reviewed_harness_declarations_follow_live_catalog() {
+        let mut running = CatalogEntry::new(
+            "thalamus-harness",
+            vec![ProviderRole::ManagementSurface {
+                operations: [
+                    ("harness.status", ManagementOperationKind::Query),
+                    ("harness.install", ManagementOperationKind::Mutate),
+                    ("harness.remove", ManagementOperationKind::Mutate),
+                ]
+                .into_iter()
+                .map(|(name, kind)| ManagementOperation {
+                    name: name.into(),
+                    description: None,
+                    kind,
+                })
+                .collect(),
+                config_schema: json!({}),
+                observability: vec![],
+                identity_scope: vec![],
+                concurrency: Concurrency::ModuleManaged,
+            }],
+            vec![],
+        )
+        .with_nonce_verified(true);
+        running.incarnation = Some("daemon-incarnation".into());
+        running.spawn = Some(7);
+        running.effective_declarations_digest =
+            Some("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into());
+        let mut unverified = running.clone();
+        unverified.nonce_verified = false;
+        let mut install_as_query = running.clone();
+        let ProviderRole::ManagementSurface { operations, .. } = &mut install_as_query.roles[0]
+        else {
+            unreachable!();
+        };
+        operations[1].kind = ManagementOperationKind::Query;
+
+        for (entry, expected) in [
+            (&running, &["harness.install", "harness.status"][..]),
+            (&unverified, &[][..]),
+            (&install_as_query, &["harness.status"][..]),
+        ] {
+            let mut declarations = PhoneOperations::new();
+            add_reviewed_phone_operations(entry, &mut declarations);
+            assert_eq!(
+                declarations,
+                expected
+                    .iter()
+                    .map(|name| (
+                        (PhoneOperationSurface::Management, (*name).to_owned()),
+                        operation_for([PhoneAudience::Phone]),
+                    ))
+                    .collect(),
+            );
+        }
     }
 
     pub(crate) fn phone_catalog_filtered(mut entry: CatalogEntry) -> CatalogEntry {

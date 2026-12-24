@@ -2006,10 +2006,17 @@ spawn that declares it does not host third-party code; otherwise it uses the
 approved set. Duplicate entries combine their audiences.
 
 A reviewed list built into Callosum supplies declarations for modules that
-cannot declare these operations themselves. Its only entry is `mcp-stdio-adapter`:
-the `connectors.list` management query lists local MCP servers without their
-commands, environment or secrets, and the `connectors.watch` management watch
-notifies the phone of changes. These operations are offered only to paired
+cannot declare these operations themselves, because they run third-party
+programs:
+
+| Module | Operation | Kind | What it does |
+| --- | --- | --- | --- |
+| `mcp-stdio-adapter` | `connectors.list` | query | lists local MCP servers without their commands, environment or secrets |
+| `mcp-stdio-adapter` | `connectors.watch` | watch | notifies the phone of changes |
+| `thalamus-harness` | `harness.status` | query | lists the third-party harnesses that are installed |
+| `thalamus-harness` | `harness.install` | mutate | installs a version that CortexKit has tested and signed; the module asks for the person's confirmation |
+
+These operations are offered only to paired
 phones whose current session proved a release build, and only when the daemon
 has verified the spawn for that exact module and its catalog lists the operations
 with the expected kinds and delivery. Each has a per-device off switch and uses
@@ -4669,3 +4676,4 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
+| Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
