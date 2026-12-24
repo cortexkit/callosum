@@ -1103,7 +1103,7 @@ mod tests {
             &format!("ws://{}/v1/ws", listener.local_addr().unwrap()),
             &root,
         );
-        reader.client = reqwest::Client::builder()
+        reader.client = cortexkit_fed_client::internet::http_client_builder()
             .timeout(Duration::from_millis(100))
             .build()
             .unwrap();

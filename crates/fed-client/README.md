@@ -11,17 +11,17 @@ on [`cortexkit-fed-core`](https://crates.io/crates/cortexkit-fed-core).
 
 ## TLS setup
 
-At startup, before creating any TLS clients, the application must install the
-AWS-LC rustls provider as its process default. Use rustls 0.23 with the
-`aws-lc-rs` and `prefer-post-quantum` features and add this line to `main`:
+Your app has nothing to set up. Cloud and relay connections bring the AWS-LC
+rustls provider along. They prefer the X25519MLKEM768 hybrid key exchange and
+still offer X25519 for older servers. The library neither needs nor changes the
+default provider of your process.
 
-```rust
-let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-```
-
-This makes cloud and relay connections prefer the X25519MLKEM768 hybrid key
-exchange while still offering X25519 for older servers. The library does not
-install or replace the application's process default.
+These connections also accept the computer's own certificate list, because some
+antivirus programs and company networks open encrypted connections and close them
+again with a certificate of their own. The library reads that list only when its
+built-in list doesn't know the issuer. The check can then hold the thread of the
+handshake for up to 3 seconds, once. So don't run the library on the thread that
+draws your app.
 
 ## Showing whether the computer is there
 

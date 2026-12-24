@@ -15,6 +15,7 @@ exclude = ["tests/", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/*_tests/"]
 async-trait = "0.1"
 base64 = { workspace = true }
 blake3 = { workspace = true }
+cortexkit-tls = { workspace = true }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core", version = "0.15.0" }
 futures-util = { workspace = true }
 hex = { workspace = true }
@@ -36,11 +37,16 @@ tracing = "0.1"
 p256 = { workspace = true }
 rusqlite = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+# These two make the certificates for the tests of connections to the internet.
+sha2 = { workspace = true, features = ["oid"] }
+x509-cert = { workspace = true, features = ["builder"] }
 
 [features]
 # Trusted host only. Exposes raw relay setup and registry writes that skip the
 # leaf client's checks on which peers are paired, revoked or allowed to relay.
-daemon-host = []
+# Also exposes the module `internet`, so that the host's own connections to the
+# internet use the same settings as those of this library.
+daemon-host = ["reqwest/blocking"]
 # The function `own_networks`, for apps on macOS, Windows and Linux.
 own-networks = ["dep:if-addrs"]
 # The tests that an app's own store must pass (module `store_rules`). For the

@@ -17,7 +17,6 @@ async-trait = "0.1"
 cortexkit-fed-client = { path = "../fed-client", features = ["own-networks"] }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 futures-util = { workspace = true }
-rustls = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-std"] }
 tokio-util = { workspace = true, features = ["rt"] }

@@ -91,6 +91,11 @@ devices (see "Approve a new device joining your account"). To resume an
 interrupted enrollment, run `ck callosum enroll --resume`. To give up on it,
 run `ck callosum withdraw`.
 
+The computer needs an internet connection that reaches the CortexKit cloud over
+HTTPS. It also works behind an antivirus program or a company network that
+inspects encrypted connections, if that program's or network's certificate is on
+the computer's own certificate list.
+
 ### Pair a phone with a QR code
 
 On the computer, run:

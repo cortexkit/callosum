@@ -720,6 +720,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cortexkit-fed-core",
+ "cortexkit-tls",
  "futures-util",
  "hex",
  "if-addrs",
@@ -735,6 +736,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+ "x509-cert",
 ]
 
 [[package]]
@@ -858,6 +860,19 @@ dependencies = [
  "sha2",
  "subc-os",
  "tokio",
+]
+
+[[package]]
+name = "cortexkit-tls"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb8ca04837b02394e2692eb281e1c3dab499b1b224d1692bab501483947f9123"
+dependencies = [
+ "rustls",
+ "rustls-native-certs",
+ "tracing",
+ "webpki-root-certs",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -1157,7 +1172,6 @@ dependencies = [
  "cortexkit-fed-core",
  "futures-util",
  "hex",
- "rustls",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -1232,7 +1246,6 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "uuid",
- "webpki-roots 1.0.8",
  "winnet",
  "x509-cert",
 ]
@@ -1648,7 +1661,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots 1.0.8",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2507,7 +2520,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "webpki-roots 1.0.8",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -3734,19 +3747,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "webpki-root-certs"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
 name = "webpki-roots"
 version = "0.26.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
 dependencies = [
- "webpki-roots 1.0.8",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
 name = "webpki-roots"
-version = "1.0.8"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf85cb06032201fa7c6f829d7db5a7e5aa45bcc0655327713065f6f0576731bf"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -4090,6 +4112,8 @@ checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
 dependencies = [
  "const-oid",
  "der",
+ "sha1",
+ "signature",
  "spki",
  "tls_codec",
 ]

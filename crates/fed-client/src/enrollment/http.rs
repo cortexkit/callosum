@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::time::{sleep, Instant};
 
 use super::{invalid, EnrollmentError, TerminalReason};
+use crate::internet::http_client_builder;
 
 const MAX_REPLY_BODY: usize = 64 * 1024;
 /// How long to repeat an enrollment whose answer was lost.
@@ -103,7 +104,7 @@ impl Http {
         }
         Ok(Self {
             base,
-            client: Client::builder()
+            client: http_client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -399,7 +400,6 @@ mod tests {
 
     #[test]
     fn enrollment_http_requires_an_explicit_development_opt_in() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         assert!(Http::new("http://127.0.0.1", false).is_err());
         assert!(Http::new("http://127.0.0.1", true).is_ok());
         assert!(Http::new("ftp://127.0.0.1", true).is_err());
@@ -407,7 +407,6 @@ mod tests {
     }
 
     async fn with_reply(status: &str, body: String) -> Http {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http = Http::new(&format!("http://{}", listener.local_addr().unwrap()), true).unwrap();
         let header =

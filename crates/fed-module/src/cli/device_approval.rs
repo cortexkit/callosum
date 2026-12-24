@@ -3,6 +3,7 @@
 
 use super::*;
 use cortexkit_fed_client::enrollment::{EnrollmentError, TerminalReason};
+use cortexkit_fed_client::internet::blocking_http_client_builder;
 use fed_core::rdv::{approval_wire::*, device_approval::Transcript};
 use fed_core::time::card_time_utc;
 use serde::de::DeserializeOwned;
@@ -52,7 +53,7 @@ impl Http {
     pub(crate) fn new(base: &str) -> Result<Self, Failure> {
         Ok(Self {
             base: parse_control_base(base).map_err(invalid)?,
-            client: Client::builder()
+            client: blocking_http_client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

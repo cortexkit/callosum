@@ -211,7 +211,6 @@ mod tests {
 
     #[tokio::test]
     async fn rename_matches_pinned_cloud_name_put_requests_and_replies() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let exchanges: Vec<RecordedExchange> = serde_json::from_str(include_str!(
             "../../../test-vectors/device-name-put-v1/name-put-replies.json"
         ))

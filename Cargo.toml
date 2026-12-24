@@ -41,6 +41,9 @@ cortexkit-bus-client = "=0.7.3"
 # data dir. `store-paths` derives that dir through cortexkit-store-types, the
 # same crate declared above, so the lock carries one copy of it.
 cortexkit-log = { version = "0.3", features = ["store-paths"] }
+# The certificate check for connections to the internet: the built-in list first,
+# then the computer's own.
+cortexkit-tls = "0.1.0"
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

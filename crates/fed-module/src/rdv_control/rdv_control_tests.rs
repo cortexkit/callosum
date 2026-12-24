@@ -281,7 +281,6 @@ use super::*;
 
 #[tokio::test]
 async fn advertiser_refresh_cancellation_interrupts_mute_soap_request() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/control", listener.local_addr().unwrap());
     let shutdown = CancellationToken::new();
@@ -297,7 +296,9 @@ async fn advertiser_refresh_cancellation_interrupts_mute_soap_request() {
     let cancellation = shutdown.clone();
     let task = tokio::spawn(async move {
         advertiser_refresh(&cancellation, async {
-            let _ = reqwest::Client::new()
+            let _ = cortexkit_fed_client::internet::http_client_builder()
+                .build()
+                .unwrap()
                 .post(url)
                 .body("<SOAP request />")
                 .send()
@@ -375,7 +376,6 @@ async fn mock_device_update_server(
 ) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let response_body = response_body.to_owned();
@@ -519,7 +519,6 @@ async fn rename_ops_vector_bytes() -> String {
             .as_str()
             .unwrap()
     };
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut cases = Vec::new();
     for (id, name, status, reply) in [
         (
@@ -819,7 +818,6 @@ async fn rename_classifies_cloud_status_and_preserves_a_well_formed_refusal() {
 
 #[tokio::test]
 async fn capabilities_request_prefers_hybrid_tls_with_x25519_fallback() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let control_url = format!("wss://{}/v1/ws", listener.local_addr().unwrap());
     let request = announce_capabilities(
@@ -4570,7 +4568,6 @@ async fn pong_within_staleness_window_keeps_session_alive() {
 async fn stale_pong_reconnects_through_the_existing_control_client_loop() {
     use rusqlite::hooks::{AuthAction, Authorization};
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let account_key = AccountSigningKeyPair::from_seed("account-key-test", [29; 32]);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (root, shared, runtime) =

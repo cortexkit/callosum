@@ -16,7 +16,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{header, Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rand::Rng;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::time::{timeout, Instant};
@@ -364,16 +364,11 @@ where
         }
         url.set_query(None);
         url.set_fragment(None);
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
         Ok(Self {
             url,
             secrets,
             binder,
-            tls_config: Arc::new(tls_config),
+            tls_config: cortexkit_fed_client::internet::client_config(),
             #[cfg(test)]
             blocking_hook: BlockingHook::default(),
         })

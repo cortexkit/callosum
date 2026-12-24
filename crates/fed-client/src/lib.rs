@@ -3,7 +3,8 @@
 //!
 //! `daemon-host` is for trusted hosts only; it exposes raw relay setup and
 //! registry transactions that skip the leaf client's checks on which peers are
-//! paired, revoked or allowed to open a relay.
+//! paired, revoked or allowed to open a relay. It also exposes `internet`, the
+//! settings for connections to the internet.
 //!
 //! `own-networks` is for apps on computers; it adds `own_networks`, which
 //! reads the networks that the computer is in.
@@ -21,6 +22,10 @@ mod coordinator;
 /// Shared dial and hello mechanisms for hosts that own their session driver.
 pub mod dial;
 pub mod enrollment;
+#[cfg(feature = "daemon-host")]
+pub mod internet;
+#[cfg(not(feature = "daemon-host"))]
+mod internet;
 mod leaf_dialer;
 mod leaf_session;
 mod link_check;

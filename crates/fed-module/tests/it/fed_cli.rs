@@ -3352,7 +3352,6 @@ fn daemon_enroll(
     std::sync::Arc<fed_module::secret_source::SecretSource>,
     subc_client_rs::HandlerOutcome,
 ) {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let data = credential.with_extension("daemon-state");
     std::fs::create_dir_all(&data).unwrap();
     let store =

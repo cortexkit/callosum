@@ -153,7 +153,6 @@ fn main() -> ExitCode {
         return fed_module::doctor::run(&args.collect::<Vec<_>>());
     }
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // This one binary plays both roles by argv. subc supervises it with
     // `--subc <connection-file>` (serve mode); any other invocation is the
     // operator CLI (`ck-callosum <cmd>` directly, or transparently via the `ck callosum`
@@ -166,6 +165,12 @@ fn main() -> ExitCode {
     if parse_subc_arg().is_none() {
         return cli::run_from_env();
     }
+
+    // Our own connections bring their provider along. This is for `async-nats`,
+    // which connects to the message bus on this computer: if the bus ever asks
+    // for TLS, it uses the default of the process, and without one it panics,
+    // because two providers are compiled in.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Serve mode only. The CLI installs no logger at all: its stdout and
     // stderr are the operator's output, and a logger there would interleave
@@ -3007,7 +3012,7 @@ impl PushDeviceReader {
         // own answer, and following a push submission would resend it or let
         // the redirect target's outcome replace whether the first endpoint
         // already dispatched the push.
-        let client = Client::builder()
+        let client = cortexkit_fed_client::internet::http_client_builder()
             .timeout(PUSH_DEVICE_READ_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -5942,7 +5947,6 @@ mod tests {
     }
 
     pub(super) fn test_secret_source(path: &Path) -> Arc<fed_module::secret_source::SecretSource> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         fed_module::secret_source::SecretSource::for_test(
             path,
             Arc::new(DeviceKeypair::generate().unwrap()),

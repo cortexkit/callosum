@@ -3,10 +3,10 @@
 use std::{fmt, time::Duration};
 
 use fed_core::{profile::RendezvousConfig, rdv::validate_capabilities};
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::Serialize;
 
-use crate::{control::ControlError, renewal::TerminalReason};
+use crate::{control::ControlError, internet::http_client_builder, renewal::TerminalReason};
 
 // The route tests run a raw local HTTP stub, so they live with the other
 // stub-server tests in the test-only directory the network-write scan skips.
@@ -76,7 +76,7 @@ pub async fn update_device_capabilities(
 ) -> Result<(), CapabilitiesError> {
     validate_capabilities(capabilities).map_err(|_| CapabilitiesError::BadRequest)?;
     let url = capabilities_url(&config.control_url)?;
-    let mut builder = Client::builder()
+    let mut builder = http_client_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never());

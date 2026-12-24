@@ -82,7 +82,6 @@ fn self_snapshot(cloud: &CloudScript, capabilities: &[&str]) -> ServerMessage {
 
 #[tokio::test]
 async fn control_announces_approval_notices_only_with_the_hook_and_in_one_request() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     for (approvals, deletions, current, expected) in [
         (false, false, vec!["a-route"], None),
         (true, false, vec!["device-approval-v1"], None),

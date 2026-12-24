@@ -49,7 +49,6 @@ struct Setup {
 
 impl Setup {
     async fn new(tag: &str) -> Self {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let account_key = AccountSigningKeyPair::from_seed("account-key-test", [41; 32]);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();

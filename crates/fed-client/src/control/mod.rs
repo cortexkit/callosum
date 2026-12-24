@@ -31,14 +31,11 @@ use tokio::{
     sync::watch,
     time::{sleep, sleep_until, Instant},
 };
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{
-        client::IntoClientRequest,
-        http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
-        protocol::frame::coding::CloseCode,
-        Message,
-    },
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
+    protocol::frame::coding::CloseCode,
+    Message,
 };
 use tokio_util::sync::CancellationToken;
 

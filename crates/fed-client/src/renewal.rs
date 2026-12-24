@@ -729,7 +729,7 @@ impl Renewal {
         signer: Arc<dyn CloudSigner>,
         control_url: &str,
     ) -> Self {
-        let client = reqwest::Client::builder()
+        let client = crate::internet::http_client_builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build();

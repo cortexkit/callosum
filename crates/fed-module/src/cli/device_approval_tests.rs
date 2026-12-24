@@ -209,7 +209,6 @@ struct Server {
 }
 impl Server {
     fn new(steps: Vec<Step>) -> Self {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -2609,7 +2608,6 @@ mod join_flow {
         machine: Option<String>,
         device: Arc<DeviceKeypair>,
     ) -> Harness {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = Dir::new();
         let source = dir.source_with(device.clone());
         let context = crate::secret_ops::Context::new(

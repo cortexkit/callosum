@@ -23,9 +23,6 @@
 //! [`ApprovalClient::remove_this_device`] takes the device itself off the account, for an app's
 //! "Sign out". It needs no card and no valid device token, and it also works for a device that
 //! has no approval key.
-//!
-//! The process must have a default `rustls` crypto provider before a client is created, as for
-//! every other HTTP client of this library.
 
 mod error;
 mod http;

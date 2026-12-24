@@ -1,6 +1,6 @@
 //! Opening the data carrier shared by ordinary and pairing relay sessions.
 
-use crate::control::RelayGrantTicket;
+use crate::{control::RelayGrantTicket, internet::connect_websocket};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
@@ -14,7 +14,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpStream, time::Instant};
 use tokio_tungstenite::{
-    connect_async_with_config,
     tungstenite::{
         client::IntoClientRequest,
         http::{header::AUTHORIZATION, Uri},
@@ -363,7 +362,7 @@ pub async fn connect_relay_carrier_with_ready_deadline(
 
     let (mut ws, _) = tokio::time::timeout_at(
         setup_stage_deadline(ready_deadline, Instant::now(), RELAY_CONNECT_TIMEOUT),
-        connect_async_with_config(request, Some(relay_websocket_config()), false),
+        connect_websocket(request, Some(relay_websocket_config())),
     )
     .await
     .map_err(|_| RelayDialError::WebSocket("connect timeout".to_string()))?
@@ -570,7 +569,6 @@ mod tests {
 
     #[tokio::test]
     async fn relay_prefers_hybrid_tls_with_x25519_fallback() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("wss://{}", listener.local_addr().unwrap());
         let pipe_id = "01JTESTREAYZPJPE0000000000";
