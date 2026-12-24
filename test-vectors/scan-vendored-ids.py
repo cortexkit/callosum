@@ -1145,29 +1145,29 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated config-consent-v5 vectors)",
         "source_path": "test-vectors/config-consent-v4/statements.json",
     },
-    "test-vectors/config-plan-files-v1-pretag/file-moved-between-folders.json": {
+    "test-vectors/config-plan-files-v1/file-moved-between-folders.json": {
         "sha256": "9d9814381666c4d693a65aca953413874cf82686a2940710da272f310fcdefe1",
-        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_repo": "cingulate (tag config-plan-files-v1.1)",
         "source_path": "test-vectors/config-plan-files-v1/file-moved-between-folders.json",
     },
-    "test-vectors/config-plan-files-v1-pretag/files-only.json": {
+    "test-vectors/config-plan-files-v1/files-only.json": {
         "sha256": "e9d72fd586bcdb22f2aca3bae0f730e2744367906bab96b7614a288321c444be",
-        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_repo": "cingulate (tag config-plan-files-v1.1)",
         "source_path": "test-vectors/config-plan-files-v1/files-only.json",
     },
-    "test-vectors/config-plan-files-v1-pretag/phone-approve.json": {
+    "test-vectors/config-plan-files-v1/phone-approve.json": {
         "sha256": "3c9ff6be199d8b93f728b724e6717a334c96f645e2877905a90e75e6b64f2956",
-        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_repo": "cingulate (tag config-plan-files-v1.1)",
         "source_path": "test-vectors/config-plan-files-v1/phone-approve.json",
     },
-    "test-vectors/config-plan-files-v1-pretag/refused-filings.json": {
+    "test-vectors/config-plan-files-v1/refused-filings.json": {
         "sha256": "5adae87bf38c535290eec6e060092821b8432ccb631aa37ee1f76afeb14cabfe",
-        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_repo": "cingulate (tag config-plan-files-v1.1)",
         "source_path": "test-vectors/config-plan-files-v1/refused-filings.json",
     },
-    "test-vectors/config-plan-files-v1-pretag/replaces-unreadable-settings-only.json": {
+    "test-vectors/config-plan-files-v1/replaces-unreadable-settings-only.json": {
         "sha256": "9d51f643d8280285151ad0775bc797f77eed15ec842ad70d28ebc257a17a4505",
-        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_repo": "cingulate (tag config-plan-files-v1.1)",
         "source_path": "test-vectors/config-plan-files-v1/replaces-unreadable-settings-only.json",
     },
     "test-vectors/config-plan-v3/README.md": {
@@ -3015,7 +3015,7 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {"upload"},
     # Cingulate's settings-file samples name a second invented module.
     **{
-        f"test-vectors/config-plan-files-v1-pretag/{name}.json": {"another-module"}
+        f"test-vectors/config-plan-files-v1/{name}.json": {"another-module"}
         for name in ("files-only", "phone-approve", "refused-filings")
     },
     # The core service lists its own settings under the module id `daemon`.

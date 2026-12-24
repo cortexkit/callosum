@@ -3317,7 +3317,7 @@ fn plan_facts_match_approvals_own_samples() {
         "file-moved-between-folders",
         "replaces-unreadable-settings-only",
     ] {
-        let sample = vector(&format!("config-plan-files-v1-pretag/{name}.json"));
+        let sample = vector(&format!("config-plan-files-v1/{name}.json"));
         let mut plan = sample["filing"]["params"]["config_plan"].clone();
         // Approvals accepts a path here, but the daemon's plan has none to send.
         if let Some(replaced) = plan.get_mut("replaces_unreadable_settings") {
@@ -3376,7 +3376,7 @@ fn a_filing_that_approvals_refuses_is_never_made() {
         ("replaces-unreadable-settings-513-byte-message", NoCard),
         ("other-sections-not-shown", Valid),
     ];
-    let samples = vector("config-plan-files-v1-pretag/refused-filings.json");
+    let samples = vector("config-plan-files-v1/refused-filings.json");
     let samples = samples["filings"].as_array().unwrap();
     assert_eq!(samples.len(), expected.len());
     for (sample, (name, expected)) in samples.iter().zip(expected) {
