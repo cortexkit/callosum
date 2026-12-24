@@ -5449,8 +5449,8 @@ async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
         "an uncommitted row must not advance the supersession watermark"
     );
     assert!(
-        failed_sink.sent.is_empty(),
-        "an uncommitted row must not send connect_request"
+        failed_sink.sent.is_empty() && failed_state.unasked_peers.is_empty(),
+        "an uncommitted row must not get as far as asking for addresses"
     );
 
     let mut replay_state = SessionState::new();
@@ -5481,16 +5481,12 @@ async fn failed_authoritative_delta_forces_reconnect_and_snapshot_replay() {
         2
     );
     assert_eq!(replay_state.server_cursor.expected_next, Some(2));
+    assert!(replay_sink.sent.is_empty());
     assert_eq!(
-        replay_sink.sent.len(),
-        1,
-        "replay may now request a connection"
+        replay_state.unasked_peers,
+        HashSet::from([peer]),
+        "the replayed row is handled to the end; its device isn't paired, so it isn't asked"
     );
-    let bytes = message_bytes(replay_sink.sent.pop().unwrap()).unwrap();
-    assert!(matches!(
-        parse_client_message(&bytes).unwrap(),
-        ClientMessage::ConnectRequest(_)
-    ));
 
     shared.shutdown.cancel();
     drop(runtime);
@@ -7132,15 +7128,10 @@ async fn snapshot_before_backlog_tombstone_resets_empty_history_before_signaling
             .superseded_through_generation,
         5
     );
-    assert!(sink.sent.iter().any(|message| {
-        let Message::Text(text) = message else {
-            return false;
-        };
-        matches!(
-            parse_client_message(text.as_bytes()),
-            Ok(ClientMessage::ConnectRequest(_))
-        )
-    }));
+    // The device joined again and has to be paired again before it is asked for
+    // its addresses.
+    assert!(sent_connect_requests(&sink).is_empty());
+    assert_eq!(state.unasked_peers, HashSet::from([peer]));
 
     deliver_payload(
         &runtime,
