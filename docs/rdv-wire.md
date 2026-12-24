@@ -773,8 +773,9 @@ challenge and registration with the same three keys and platform answers with th
 computer's own request, if that one still waits or is active, with fresh tokens for
 both halves and without a second approval. `enroll_conflict` remains when one of the
 three keys differs, or when the Connected Devices half has renewed its token since.
-409 `key_retired` means that the account machine key was in use before and isn't
-live anywhere now, for example after a removal: the computer has to make a new one.
+409 `key_retired` means that the account machine key was in use before, in this or
+another account, and isn't live anywhere now, for example after a removal: the
+computer has to make a new one.
 
 A pair view has `roster: "pair"`, the Connected Devices X25519 public key as
 `device_id`, both Connected Devices public keys, and
