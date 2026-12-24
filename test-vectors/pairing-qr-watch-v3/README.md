@@ -16,13 +16,21 @@ Nothing changes until the pairing is confirmed.
 The other reader rules of `pairing-qr-watch` and `pairing-qr-watch-v2` apply
 unchanged.
 
-The cases come from the production watch projection and serializer. Generate a
-copy in an output directory from the repository root:
+`confirm.json` has the replies of `callosum.pairing_qr_confirm` for a new pairing
+and for a window that only asks for a proof. With a `reason`, the words were right
+and still nothing was granted, so say why and offer a new code. Without one, the
+words were wrong. Treat a `reason` that you don't know like the others: the words
+were right, but the device couldn't be paired. For a phone with an Android proof,
+the reply can have the member `proof` as well; `docs/push-wire.md` describes it
+under "Confirm".
+
+The cases come from the production watch projection and serializer. Generate
+copies in an output directory from the repository root:
 
 ```sh
-PAIRING_QR_WATCH_VECTOR_OUTPUT="$PWD/vector-output" cargo test --locked -p fed-module --lib pairing_qr::tests::watch_events::v3_vectors_match_production_builder -- --exact
+PAIRING_QR_WATCH_VECTOR_OUTPUT="$PWD/vector-output" cargo test --locked -p fed-module --lib pairing_qr::tests::watch_events::v3_
 ```
 
-Without the environment variable, the same test compares the committed file
+Without the environment variable, the same tests compare the committed files
 byte for byte. `SHA256SUMS` and `scan-vendored-ids.py` pin the published files.
 Publish changed samples as a new version instead of editing these.

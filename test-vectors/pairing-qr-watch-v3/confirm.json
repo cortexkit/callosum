@@ -1,0 +1,32 @@
+{
+  "cases": [
+    {
+      "id": "granted",
+      "reply_json": "{\"result\":\"granted\"}"
+    },
+    {
+      "id": "wrong_words",
+      "reply_json": "{\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "device_not_available",
+      "reply_json": "{\"reason\":\"device_not_available\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "device_changed",
+      "reply_json": "{\"reason\":\"device_changed\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "paired_otherwise",
+      "reply_json": "{\"reason\":\"paired_otherwise\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "not_a_verified_phone",
+      "reply_json": "{\"reason\":\"not_a_verified_phone\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "no_proof",
+      "reply_json": "{\"reason\":\"no_proof\",\"result\":\"mismatch\"}"
+    }
+  ]
+}

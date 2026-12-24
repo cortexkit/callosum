@@ -2722,6 +2722,7 @@ use fed_core::{session::exchange_hello_announcing, transport::initiate};
 #[cfg(test)]
 use session_preparation::*;
 
+mod device_reads;
 pub(crate) mod device_removed;
 mod subscriptions;
 use subscriptions::*;
@@ -2759,6 +2760,7 @@ source_files!(
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
         "runtime/away.rs",
+        "runtime/device_reads.rs",
         "runtime/device_removed.rs",
         "runtime/catalog.rs",
         "runtime/federated.rs",

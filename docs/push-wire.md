@@ -2603,7 +2603,7 @@ declined, but the reply has one member more, `reason`:
 | `not_a_verified_phone` | An attest-only window whose phone isn't a verified phone here any more |
 | `no_proof` | An attest-only window to which no valid proof came. A refused Android proof has `proof` instead |
 
-`{"result":"mismatch","reason":"device_changed"}` is an example. Without `reason`
+`test-vectors/pairing-qr-watch-v3/confirm.json` has each of these replies. Without `reason`
 and `proof`, the words were wrong or blank. Never call the words wrong when one of
 the two is there, and treat an unknown `reason` as "the device couldn't be paired".
 A pairing with a phone, a simulator or a desktop app that is still there is no

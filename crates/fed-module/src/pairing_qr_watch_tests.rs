@@ -354,6 +354,44 @@ fn v3_vectors_match_production_builder() {
     check_later_vectors("pairing-qr-watch-v3", &vectors(3), "pairing-qr-watch-v2", 1);
 }
 
+/// How `callosum.pairing_qr_confirm` ends for a new pairing: with a yes, with
+/// wrong words, and with right words that granted nothing.
+#[test]
+fn v3_confirmation_replies_match_production_builder() {
+    use crate::store::QrRefusal;
+    let mut cases = Vec::new();
+    let mut add = |id: &str, result, refusal: Option<QrRefusal>| {
+        let reason = refusal.and_then(QrRefusal::reason);
+        let HandlerOutcome::Response(body) = result_response(result, None, reason) else {
+            panic!("{id} is a reply");
+        };
+        cases.push(json!({"id": id, "reply_json": String::from_utf8(body).unwrap()}));
+    };
+    add("granted", "granted", None);
+    add("wrong_words", "mismatch", Some(QrRefusal::WrongWords));
+    for refusal in [
+        QrRefusal::NotAvailable,
+        QrRefusal::DeviceChanged,
+        QrRefusal::PairedOtherwise,
+        QrRefusal::NotVerifiedPhone,
+        QrRefusal::NoProof,
+    ] {
+        add(refusal.reason().unwrap(), "mismatch", Some(refusal));
+    }
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"cases": cases})).unwrap()
+    );
+    if let Some(output) = std::env::var_os("PAIRING_QR_WATCH_VECTOR_OUTPUT") {
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(PathBuf::from(output).join("confirm.json"), generated).unwrap();
+        return;
+    }
+    let committed =
+        std::fs::read_to_string(versioned_path("pairing-qr-watch-v3", "confirm.json")).unwrap();
+    assert_eq!(committed.replace("\r\n", "\n"), generated);
+}
+
 #[test]
 fn vector_checksums() {
     for version in ["pairing-qr-watch", "pairing-qr-watch-v2", "pairing-qr-watch-v3"] {
