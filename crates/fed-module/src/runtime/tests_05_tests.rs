@@ -847,6 +847,7 @@
                 initiator_pubkey,
             },
             handle: handle.clone(),
+            last_heard: just_heard(),
             task: tokio::spawn(std::future::pending()),
             notices: mpsc::channel(1).1,
             carrier: CarrierKind::Tcp,
@@ -1137,6 +1138,7 @@
             ActivePeerSession {
                 candidate: candidate.clone(),
                 handle,
+                last_heard: just_heard(),
                 task,
                 notices: mpsc::channel(1).1,
                 carrier: CarrierKind::Tcp,
@@ -1325,6 +1327,7 @@
         ActivePeerSession {
             candidate,
             handle,
+            last_heard: just_heard(),
             task: close_task(driver, events),
             notices: mpsc::channel(1).1,
             carrier: CarrierKind::Tcp,

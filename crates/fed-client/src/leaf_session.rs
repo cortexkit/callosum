@@ -3,7 +3,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use fed_core::{
-    frame::FedHeader,
+    frame::{ConfirmedRange, EffectRef, FedHeader},
     identity::PublicKey,
     profile::{
         DEFAULT_KEEPALIVE_MS, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_IN_FLIGHT,
@@ -11,10 +11,10 @@ use fed_core::{
     },
     rdv::DRAIN_SETTLE_BUDGET_MS,
     session::{
-        catalog_header, send_standalone_frame_bounded, CloseReason, HelloError, HelloParams,
-        NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent, SessionHandle,
-        FEATURE_ECHO_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_FRAMED_CALLS_V1,
-        FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        catalog_header, keepalive_header_with_confirmations, send_standalone_frame_bounded,
+        CloseReason, HelloError, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
+        SessionEvent, SessionHandle, FEATURE_ECHO_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
+        FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
     time::LastHeard,
@@ -37,10 +37,40 @@ use crate::{
     read_epoch_watermark,
     renewal::TerminalReason,
     route_status_reply,
+    store::read_earlier_watermarks,
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, OriginCallError, OriginSession,
     PendingStatusQueries,
 };
+
+/// Tell the computer what this device had settled before it was started, so that
+/// the computer can forget it. A failure means that the session is over, and
+/// the next one says it again.
+async fn confirm_earlier(
+    handle: &SessionHandle,
+    negotiated: &NegotiatedSession,
+    watermarks: Vec<EffectRef>,
+) {
+    // All at once in one frame: an app may be open for a few seconds only.
+    if negotiated.peer_supports_effects_v2() {
+        let ranges: Vec<_> = watermarks
+            .iter()
+            .map(|settled| ConfirmedRange {
+                incarnation: settled.incarnation.clone(),
+                from: 0,
+                to: settled.seq,
+            })
+            .collect();
+        let frame = OutboundFrame {
+            header_json: keepalive_header_with_confirmations(None, &ranges),
+            body: Vec::new(),
+        };
+        let _ = timeout(QUEUE_TIMEOUT, handle.send(frame)).await;
+    }
+    // And one by one on later keepalives. Only a watermark lets the computer
+    // forget a change whose outcome it lost itself, in a crash.
+    let _ = timeout(QUEUE_TIMEOUT, handle.set_prior_watermarks(watermarks)).await;
+}
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
 #[derive(Debug)]
@@ -347,14 +377,23 @@ impl<S: ClientStore> ClientCoordinator<S> {
             // recorded call) has finished, even if no rows settled.
             match self
                 .store_call(move |store| {
-                    read_epoch_watermark(store, &peer.fingerprint, &peer.ledger_epoch)
+                    let (peer, epoch) = (&peer.fingerprint, &peer.ledger_epoch);
+                    Ok((
+                        read_epoch_watermark(store, peer, epoch)?,
+                        read_earlier_watermarks(store, peer, epoch)?,
+                    ))
                 })
                 .await
             {
-                Ok(Some(watermark)) => {
-                    let _ = timeout(QUEUE_TIMEOUT, session.handle.set_watermark(watermark)).await;
+                Ok((watermark, earlier)) => {
+                    if !earlier.is_empty() {
+                        confirm_earlier(&session.handle, &negotiated, earlier).await;
+                    }
+                    if let Some(watermark) = watermark {
+                        let _ =
+                            timeout(QUEUE_TIMEOUT, session.handle.set_watermark(watermark)).await;
+                    }
                 }
-                Ok(None) => {}
                 Err(error) => {
                     tracing::error!(target: "fed_client", %error, "leaf session watermark load failed")
                 }

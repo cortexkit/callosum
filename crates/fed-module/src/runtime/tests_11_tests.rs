@@ -1275,6 +1275,10 @@
         let serving_health = serving.health.snapshot();
         let capacity = &serving_health["peers"]["peer"]["ledger_capacity"];
         assert_eq!(capacity["reservation_full_observed"], true);
+        assert_eq!(
+            capacity["refuses_changes"], false,
+            "the change under way gives its reservation back when it finishes"
+        );
         assert!(capacity["warnings"]
             .as_array()
             .unwrap()

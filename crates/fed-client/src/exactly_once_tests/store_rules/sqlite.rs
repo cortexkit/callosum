@@ -112,8 +112,16 @@ pub(super) struct SqliteStore {
     unsaved_renewal: Mutex<Option<(String, String)>>,
 }
 
+/// Whether a backup can bring older files of the store back; see [`ClientStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Backup {
+    /// The files are kept out of every backup, so one incarnation is enough.
+    Never,
+    Possible,
+}
+
 impl SqliteStore {
-    pub(super) fn open(path: &Path) -> Stored<Self> {
+    pub(super) fn open(path: &Path, backup: Backup) -> Stored<Self> {
         let mut connection = Connection::open(path).map_err(failed)?;
         // FULL makes each commit wait until the disk really has the data. With
         // less, a power cut could take back a change that this store has
@@ -133,6 +141,15 @@ impl SqliteStore {
                 [random_uuid(), random_uuid()],
             )
             .map_err(failed)?;
+        // The file may be an older copy of itself. Under a new incarnation, the
+        // numbers that this app used after the copy was made can't come back.
+        // The two counters go on, and the rows in `changes` keep the incarnation
+        // that they have.
+        if backup == Backup::Possible {
+            setup
+                .execute("UPDATE identity SET incarnation = ?1", [random_uuid()])
+                .map_err(failed)?;
+        }
         setup.commit().map_err(failed)?;
         Ok(Self {
             connection: Mutex::new(connection),
@@ -428,9 +445,11 @@ impl ClientStore for SqliteStore {
         self.read(|db| {
             db.query_row(
                 "SELECT incarnation, sequence FROM changes AS settled
-                 WHERE computer = ?1 AND NOT EXISTS (
+                 WHERE computer = ?1 AND incarnation = (SELECT incarnation FROM identity)
+                   AND NOT EXISTS (
                      SELECT 1 FROM changes AS earlier
                      WHERE earlier.computer = settled.computer
+                       AND earlier.incarnation = settled.incarnation
                        AND earlier.sequence <= settled.sequence
                        AND earlier.state = 'open')
                  ORDER BY sequence DESC LIMIT 1",
@@ -438,6 +457,26 @@ impl ClientStore for SqliteStore {
                 effect_ref,
             )
             .optional()
+        })
+    }
+
+    fn earlier_watermarks(&self, peer: &str) -> Stored<Vec<EffectRef>> {
+        // The numbers go on over a new incarnation, so the incarnation with the
+        // highest one is the newest.
+        self.read(|db| {
+            db.prepare(
+                "SELECT incarnation, max(sequence) AS sequence FROM changes AS settled
+                 WHERE computer = ?1 AND incarnation != (SELECT incarnation FROM identity)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM changes AS earlier
+                     WHERE earlier.computer = settled.computer
+                       AND earlier.incarnation = settled.incarnation
+                       AND earlier.sequence <= settled.sequence
+                       AND earlier.state = 'open')
+                 GROUP BY incarnation ORDER BY sequence DESC LIMIT 64",
+            )?
+            .query_map([peer], effect_ref)?
+            .collect()
         })
     }
 

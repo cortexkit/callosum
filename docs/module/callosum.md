@@ -717,7 +717,9 @@ twice.
 
 ### `/devices/change_records_max`
 
-Default: `4096`; maximum: `1000000`. Caps change records retained per device.
+Default: `4096`; maximum: `1000000`. Caps change records retained per device. At
+this limit or the next one, the oldest records of changes whose results the
+device has confirmed are deleted early.
 
 ### `/devices/change_records_max_mb`
 

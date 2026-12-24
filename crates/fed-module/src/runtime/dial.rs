@@ -209,6 +209,29 @@ impl CandidateSet {
     }
 }
 
+/// How long the older of two sessions with a peer has to answer an echo request
+/// before the new one takes its place. The new one waits meanwhile, and a peer
+/// allows at least 10 seconds for its first answer there.
+const OLDER_ECHO_WAIT: Duration = Duration::from_secs(2);
+
+/// An older session without `echo-v1` counts as answering if a frame came from
+/// the peer within this time. A peer sends one every 15 seconds.
+const HEARD_LATELY: Duration = Duration::from_secs(20);
+
+/// How long the goodbye of a replaced session may hold up the new one.
+const REPLACED_GOODBYE_WAIT: Duration = Duration::from_secs(2);
+
+/// A new session's clock: the peer's hello has just arrived.
+pub(super) fn just_heard() -> Arc<LastHeard> {
+    Arc::new(LastHeard::new(Arc::new(SystemSleepClock)))
+}
+
+fn session_end(ended: Result<CloseReason, tokio::task::JoinError>) -> CloseReason {
+    ended.unwrap_or_else(|error| CloseReason::Transport {
+        what: format!("session task failed: {error}"),
+    })
+}
+
 /// Reachability-scoped dial permission (design v2.1 §5.4). A device may dial a
 /// peer's discovered PUBLIC or LAN candidate regardless of pubkey order; only
 /// relay establishment is reserved for the lower-pubkey (preferred) initiator,
@@ -2289,6 +2312,20 @@ impl ConnectionManager {
         if !self.prepared_admitted(&mut prepared).await {
             return;
         }
+        let mut retire = false;
+        // A session whose peer is gone takes no part in the choice either
+        // (fed-wire §2.1): a phone that left its Wi-Fi comes back on a new
+        // connection long before the old one runs into its silence limit.
+        if let Some(session) = active.as_ref() {
+            if !session.handle.is_closed() && !self.still_answers(session).await {
+                tracing::info!(target: "runtime",
+                    peer_id = %self.peer().public_key.fingerprint(), name = %self.peer().name,
+                    carrier = ?session.carrier,
+                    "the older session with a peer no longer answers; the new one takes its place");
+                session.handle.close_stale();
+                retire = true;
+            }
+        }
         // The slot is cleared only when this loop observes the session task's
         // end, but the peer sees the close earlier: the driver has already
         // written its bye or dropped the socket. A peer that redials the moment
@@ -2297,13 +2334,14 @@ impl ConnectionManager {
         // another frame, so it does not take part in arbitration: retire it
         // through the ordinary close path and admit the new session.
         let mut retired_retained = None;
-        if active
-            .as_ref()
-            .is_some_and(|session| session.handle.is_closed())
+        if retire
+            || active
+                .as_ref()
+                .is_some_and(|session| session.handle.is_closed())
         {
             let closed = self
                 .take_active_session(active)
-                .expect("closed session was checked above");
+                .expect("the session to retire was checked above");
             let carrier = closed.carrier;
             let reason = closed
                 .task
@@ -2379,7 +2417,7 @@ impl ConnectionManager {
                 const REASON: &str = "active session lost duplicate arbitration";
                 let carrier = active_session.carrier;
                 let reason = self
-                    .close_gracefully(active_session, DUPLICATE_SESSION_BYE, REASON)
+                    .close_replaced(active_session, DUPLICATE_SESSION_BYE, REASON)
                     .await;
                 self.after_session_close(&reason, carrier).await;
                 if let Some(session) = self.activate_prepared(prepared).await {
@@ -2497,6 +2535,8 @@ impl ConnectionManager {
                 .health
                 .last_seen_observer_for_peer(peer.public_key, &peer.name),
         );
+        let last_heard = just_heard();
+        driver.observe_last_heard(Arc::clone(&last_heard));
         let rotate = driver.rekey_trigger();
         let poisoned = self
             .runtime
@@ -2810,6 +2850,7 @@ impl ConnectionManager {
         Some(ActivePeerSession {
             candidate,
             handle,
+            last_heard,
             task,
             notices,
             carrier,
@@ -3338,14 +3379,52 @@ impl ConnectionManager {
     ) -> CloseReason {
         self.link.admission.close_session_admission(reason);
         say_goodbye(&active.handle, code, &self.runtime.shared.health).await;
-        let closed = active
-            .task
-            .await
-            .unwrap_or_else(|e| CloseReason::Transport {
-                what: format!("session task failed: {e}"),
-            });
+        let closed = session_end(active.task.await);
         self.link.admission.close(reason);
         closed
+    }
+
+    /// As [`Self::close_gracefully`], for a session that a waiting one replaces:
+    /// the goodbye gets [`REPLACED_GOODBYE_WAIT`]. It goes behind the frame
+    /// that is being written, which can take as long as the peer may be silent.
+    pub(super) async fn close_replaced(
+        &self,
+        mut active: ActivePeerSession,
+        code: &str,
+        reason: &str,
+    ) -> CloseReason {
+        self.link.admission.close_session_admission(reason);
+        let goodbye = async {
+            say_goodbye(&active.handle, code, &self.runtime.shared.health).await;
+            (&mut active.task).await
+        };
+        let ended = match tokio::time::timeout(REPLACED_GOODBYE_WAIT, goodbye).await {
+            Ok(ended) => ended,
+            Err(_) => {
+                active.handle.fence();
+                active.task.await
+            }
+        };
+        self.link.admission.close(reason);
+        session_end(ended)
+    }
+
+    /// Whether the peer still answers on `session`, the older of two
+    /// established ones.
+    pub(super) async fn still_answers(&self, session: &ActivePeerSession) -> bool {
+        let heard_lately = session.last_heard.age() <= HEARD_LATELY;
+        // Two computers that dial each other at the same moment both have to
+        // choose. Until the other one has chosen `session`, nothing reads or
+        // answers there. Each would take its own older session for dead and keep
+        // the newer one, and those are two different ones.
+        if self.link.admission.is_computer() && !session.last_heard.was_heard() && heard_lately {
+            return true;
+        }
+        match session.handle.echo(OLDER_ECHO_WAIT, OLDER_ECHO_WAIT).await {
+            Ok(()) => true,
+            Err(EchoError::Unsupported | EchoError::Replaced) => heard_lately,
+            Err(EchoError::Unanswered | EchoError::Closed) => false,
+        }
     }
 
     /// Wait out the backoff after a failed dial. Ends early with a connection

@@ -2067,8 +2067,8 @@ Redemption runs independently of the peer's manager serve path, so a missing
 `relay_ready` cannot delay accepted TCP hellos, further grants, controls, or
 activation. A completed relay leg competes with any live leg under the ordinary
 duplicate-session arbitration, which does not depend on the carrier (§10); the
-loser receives `fed_duplicate_session`. Session health is not a reason to
-refuse a grant. Callosum permits at most two pending grant redemptions per
+loser receives `fed_duplicate_session`, and an older leg on which the opener no
+longer answers gives way. Session health is not a reason to refuse a grant. Callosum permits at most two pending grant redemptions per
 peer, with one in-flight redemption per pipe. Excess or duplicate grants are
 refused with a logged reason rather than queued. Removal, revocation and
 shutdown cancel pending redemptions; dormancy keeps its original hard
@@ -2293,13 +2293,15 @@ device-to-device protocol. They are specified in fed-wire and summarized here.
    per dial attempt. The session arbitration order below replaces any
    wall-clock or "newer" notion:
    1. A rekey replacement per fed-wire §3.5 always wins.
-   2. For two live non-rekey sessions to the same peer static where both
+   2. An older session on which the peer no longer answers gives way to the
+      new one (fed-wire §2.1).
+   3. For two live non-rekey sessions to the same peer static where both
       carried attempt ids, both sides keep the session whose attempt id is
       lexicographically lower. This is deterministic, independent of the
       carrier, and computed identically on both ends. They close the other
       session with `bye {code:"fed_duplicate_session"}` before any re-hello
       or re-export effects.
-   3. Without attempt ids, fed-wire §2.1's lower-initiator rule applies
+   4. Without attempt ids, fed-wire §2.1's lower-initiator rule applies
       unchanged.
 
    A joiner MUST NOT emit re-hello or re-export side effects for a session it

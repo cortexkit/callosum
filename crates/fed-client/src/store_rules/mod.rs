@@ -32,6 +32,7 @@
 //!     Files(tempfile::tempdir().unwrap())
 //! }
 //!
+//! // `RestorableClientStore` if a backup can bring the files back; see `ClientStore`.
 //! cortexkit_fed_client::store_tests!(ClientStore, files());
 //! cortexkit_fed_client::store_tests!(RegistryStore, files());
 //! cortexkit_fed_client::store_tests!(RemotePairingStore, files());
@@ -58,6 +59,8 @@
 //!   from [`credential_pin_digest`](crate::credential_pin_digest) is checked
 //!   before a token is used.
 //! - `renewal_blocked` is true while a started enrollment is waiting.
+//! - A store that is tested as `ClientStore` and not as `RestorableClientStore`
+//!   really is out of reach of every backup.
 //! - The store starts empty when the device gets a new key, and it forgets only
 //!   what [`ClientStore`] allows.
 
@@ -141,17 +144,33 @@ fn new_key() -> PublicKey {
 /// Make one `#[test]` of each rule for one kind of store.
 ///
 /// The first argument is the trait: `ClientStore`, `RegistryStore`,
-/// `RemotePairingStore` or `CredentialStore`. The second is an expression that
+/// `RemotePairingStore` or `CredentialStore`. A [`ClientStore`](crate::ClientStore)
+/// that a backup can bring back is `RestorableClientStore` instead; the trait's
+/// documentation says how to tell. The second is an expression that
 /// gives a new [`StoreFiles`](crate::store_rules::StoreFiles); it is evaluated
 /// once per test. The tests of `RemotePairingStore` also need `RegistryStore`
 /// on the same store, because a removal by the account ends a pairing.
 ///
-/// The test names differ between the four, so all can stand in one module.
+/// The test names differ between the four traits, so all can stand in one
+/// module.
 #[macro_export]
 macro_rules! store_tests {
     (ClientStore, $files:expr) => {
         $crate::store_tests! { @each $files;
             the_identity_stays_the_same_after_a_reopen,
+        }
+        $crate::store_tests! { @any_client_store $files }
+    };
+    (RestorableClientStore, $files:expr) => {
+        $crate::store_tests! { @each $files;
+            the_incarnation_is_a_new_one_after_every_reopen,
+            a_change_of_an_earlier_open_stays_open_under_its_own_identity,
+            earlier_watermarks_report_every_earlier_incarnation,
+        }
+        $crate::store_tests! { @any_client_store $files }
+    };
+    (@any_client_store $files:expr) => {
+        $crate::store_tests! { @each $files;
             the_identity_has_the_form_that_computers_accept,
             a_sequence_number_is_never_given_twice,
             threads_never_get_the_same_sequence_number,
