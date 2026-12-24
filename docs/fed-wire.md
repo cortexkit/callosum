@@ -878,6 +878,154 @@ array contains more than 16 entries or repeats a key, and the two accept
 arrays share the same 16-entry limit. These operation objects are not §3.10
 control or ceremony frame headers.
 
+### 3.12 Introductions between computers
+
+A computer A that is paired with two computers B and C can introduce them to
+each other, so that nobody has to compare a code for that pair. A is the
+**introducer**. Everything in this section holds for B and C alike.
+
+"Paired" in this section means a pairing that works now: made here and not by an
+organization, verified, class `computer`, not removed, not gone from the account,
+not ended because one of the two joined the account again, and not held after a
+restore.
+
+**What each side trusts.** B takes A's word for two things only: that this static
+key belongs to a computer that is paired on A, and that computer's machine id. A
+passes on the values that were bound at its own pairing, never ones that it read
+from the account's device list. B checks the rest against its own signed device
+list: the key is a live, approved device of the account, its record lists
+`fed-serve` with the platform `macos`, `windows` or `linux`, and it isn't B. The
+name that B shows comes from that list or B's own data. A sends none. The account
+service can't introduce anybody. Whoever controls A and can also bring a device
+onto the account can get it paired where A has the permission below.
+
+**The permission.** The remote pairing permission (§3.10) has a third class,
+`computer`, beside `phone` and `app`. It's kept per direction, and unpairing or
+pairing again clears it. Only a yes to a question that names computers sets it; a
+permission for phones or apps never includes it. B accepts an introduction
+without a question only while A has this permission on B and B has no mark (below)
+for the introduced computer. Otherwise B asks its person. An introduced computer
+gets no permission of its own.
+
+**When A introduces.** After a pairing by code (§3.8) with a computer X, A creates
+one introduction of X with each other computer that is paired on A. An
+introduction never causes another one. Otherwise A introduces only when a person
+asks for it; it never does so because it notices that two older computers aren't
+paired. A pair has at most one live introduction, and at most one automatic one
+per pair of pairing generations. An introduction is stored on A, lives 30 days,
+and ends when either computer is unpaired on A or removed from the account.
+
+**Frames.** They travel on the ordinary session between two paired computers, and
+only if both hellos list `introduce-v1` (§6). None has a body. All headers are
+closed, strict JSON (§5.0). From any other peer, or on any other session, they're
+a protocol violation (§12).
+
+```json
+{"type":"computer_links","computers":["<32 hex>"]}
+{"type":"introduce_open","introduction_id":"<32 hex>","device_key":"<64 hex>","machine_id":"<32 hex>"}
+{"type":"introduce_state","introduction_id":"<32 hex>","state":"waiting","reason":"person"}
+{"type":"introduce_commit","introduction_id":"<32 hex>"}
+{"type":"introduce_cancel","introduction_id":"<32 hex>"}
+```
+
+`introduction_id` is 16 fresh random bytes and is never used again. The receiver
+keys everything by A's key, A's pairing generation there, and the id. A frame
+counts only for the peer and the generation of the session on which it came.
+
+| `state` | `reason` | Meaning |
+| --- | --- | --- |
+| `waiting` | `account`: the computer isn't in this side's device list yet. `person`: this side's person has to answer. `surface`: nobody can be asked now | Not decided. A keeps the introduction open |
+| `accepted` | none | This side agrees. It gives nothing yet |
+| `paired` | none | The pairing stands here, by this introduction or from before |
+| `refused` | `declined`, `no_answer`, `machine_already_paired`, `removed`, `changed`, `ended`, `unknown`, `too_many` | Final for this id |
+
+`reason` is there exactly for `waiting` and `refused`.
+
+| `refused` with | Meaning |
+| --- | --- |
+| `declined` | The person said no |
+| `no_answer` | The question ran out |
+| `machine_already_paired` | Another pairing that works has this machine id |
+| `removed` | The computer was removed from the account or is known there as something other than a computer |
+| `changed` | The computer isn't the one that was introduced any more: its enrollment changed, the id came with another key or machine id, or its first hello named another machine id |
+| `ended` | The introducer took it back, isn't paired there any more, or lost the permission on which the acceptance rested |
+| `unknown` | Nothing is stored for this id |
+| `too_many` | This introducer has too many introductions there: 50 undecided or 500 in 30 days |
+
+1. **Open.** A sends `introduce_open` to each side when it's connected. The side
+   stores the introduction and reports its state.
+2. **Repeat.** A sends the same open again after each reconnect, and every 10
+   minutes while the side is `waiting`. This asks for the state: the side reports
+   the present one, asks nobody again, and extends no deadline. A side also
+   reports by itself when its state changes.
+3. **Commit.** When each side is `accepted` or `paired`, at least one is
+   `accepted`, and both have reported it on their present sessions, A stores that
+   it commits. It then sends `introduce_commit` to every side that isn't `paired`,
+   without waiting for the other one's answer. While a side is away, A sends no
+   commit, because a commit to one alone would leave half a pairing. A repeats the
+   commit after each reconnect until that side reports `paired` or `refused`.
+4. **Grant.** Only the commit leads to the grant. A handshake of the introduced key
+   never does: a message 1 can be replayed (§3.8), and before the grant that key
+   gets zero bytes.
+5. **End.** If one side refuses, A cancels the other. If both report `paired`, the
+   introduction is done. If one is `paired` and the other `refused`, A stops.
+
+An ended introduction stays ended. A late open, commit or cancel is answered with
+its final state while the row is kept (30 days from the open), and with `unknown`
+afterwards. There's one change after `paired`: a side that ended the pairing
+because of the machine id reports `refused` with `changed`. A takes that in, and
+neither opens nor commits again by itself.
+
+**The grant** is one transaction under the lock of the roster retirement journal,
+as for the other ways to pair. It checks again that:
+
+- the introduction is stored as `accepted`, for this A at this generation, and is
+  at most 30 days old;
+- A is paired there now, and either still has the permission or this side's person
+  said yes to this very introduction;
+- the introduced computer is still in the signed device list as above, with the
+  enrollment, supersession and roster version stored when it was first found
+  there. So neither a person's yes nor an acceptance outlives a removal, a rejoin,
+  an unpairing or a new pairing of that computer;
+- the key isn't removed, and no other pairing that works has the machine id. A row
+  that is removed, or gone from the account, is replaced as in a pairing by code.
+
+It then writes what a pairing by code writes: the roster row with the class
+`computer`, the display name, the automatic shares and the audit row. It also
+records who introduced the computer. For a computer that is paired there already
+it changes nothing and reports `paired`. A share that this side's person had
+switched off for that computer stays off.
+
+**The machine id is proven at the first session.** The first authenticated
+ordinary hello of the introduced computer MUST carry the machine id that A named.
+Otherwise the receiver ends the pairing before it sends a catalog or serves a
+share, says so in its log and audit, and reports `refused` with `changed` to A.
+Until then it serves that computer no other kind of session.
+
+**The mark.** Unpairing a computer by hand, or a no to the question, leaves a mark
+for its key on that side. A marked computer is never accepted without a question,
+whoever introduces it. Pairing it by code, or a yes to the question, clears the
+mark. If the marks can't be read, every introduction asks. Unpairing also ends
+every stored introduction of that computer, in the transaction that deletes the
+roster row. Marks are part of a trust export. Stored introductions aren't, and an
+import drops those that are there.
+
+**Asking.** The question names both computers and the introducer, all from this
+side's own data. There's one question per introduction, and at most five per
+introducer and hour; further ones stay `waiting` with `person`. A no is
+`declined`, and no answer is `no_answer`. After either, only a person's new request
+on A leads to another question. A question that a restart cut off counts as not
+asked.
+
+**`computer_links`** goes both ways after the hello and after each change. It lists
+the fingerprints (§4) of the computers with which the sender is paired, sorted,
+without repeats, at most 50. It's for the person's page only: it never grants,
+starts or ends anything.
+
+A choice of different message hubs doesn't hold up an introduction. The samples are
+in [`test-vectors/introduce-v1`](../test-vectors/introduce-v1/README.md), and
+push-wire.md describes the local operations.
+
 ## 4. Peer identity and fingerprints
 
 - Peer identity = the 32-byte X25519 static public key. Display names are cosmetic.
@@ -963,6 +1111,11 @@ Protocol-defined integer fields in fed headers/bodies MUST be non-negative integ
 | `remote_pair_refused` | T → C, ordinary computer session | none | typed open or window failure (§3.10; requires `remote-pair-v1`) |
 | `approval_key_vouch` | A → B, ordinary computer session | none | A vouches for a desktop app approval key (§3.10; requires `approval-key-v1`) |
 | `approval_key_result` | B → A, ordinary computer session | none | recorded key or refusal (§3.10; requires `approval-key-v1`) |
+| `computer_links` | both, ordinary computer session | none | the computers with which the sender is paired (§3.12; requires `introduce-v1`) |
+| `introduce_open` | introducer → introduced, ordinary computer session | none | introduce a computer, or ask for the present state (§3.12; requires `introduce-v1`) |
+| `introduce_state` | introduced → introducer, ordinary computer session | none | this side's state of one introduction (§3.12; requires `introduce-v1`) |
+| `introduce_commit` | introducer → introduced, ordinary computer session | none | both sides agree: write the pairing (§3.12; requires `introduce-v1`) |
+| `introduce_cancel` | introducer → introduced, ordinary computer session | none | the introduction is taken back (§3.12; requires `introduce-v1`) |
 | `remote_pair_window` | T → D, remote ceremony only | none | the authenticated window binding before the commitment (§3.10) |
 | `remote_pair_match` | D → T, remote ceremony only | none | D's codes-match answer (§3.10) |
 | `remote_pair_status` | D → T, remote status only | none | request the saved result for one attempt (§3.10) |
@@ -1039,6 +1192,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   - **`remote-pair-v1`**: this computer understands the §3.10 C↔T control frames. List it only in ordinary hellos to peers whose roster class is `computer`. Both hellos must list it before either side sends any remote-pairing control frame. It does not itself give permission to confirm.
   - **`approval-key-v1`**: this computer understands desktop approval-key vouches and results (§3.10). List it only in ordinary hellos to current verified roster computers. Both hellos must list it; negotiation alone does not grant permission to vouch.
   - **`approval-key-rsa-v1`**: this computer accepts the RSA-2048 SPKI key form in desktop approval-key vouches (§3.10). List it alongside `approval-key-v1`; both hellos must offer both features to send RSA vouches.
+  - **`introduce-v1`**: this computer understands the frames with which a computer introduces two of its paired computers to each other (§3.12). List it only in ordinary hellos to current verified roster computers. Both hellos must list it. Negotiation alone gives no permission to introduce.
   - **`framed-calls-v1`**: the peer understands framed management calls: a `call` with `framed: true` whose body is the §8.1 length-prefixed JSON head followed by raw payload bytes (§8.3), and the catalog's operation `payload` declarations (§7.1). It is negotiated only when both hellos list `framed-calls-v1` and `mgmt-v1` (only management operations accept payloads), the same both-sides rule as `subscribe-v1`. An origin (a phone) sends a framed call only on a session where it is negotiated; receiving one on any other session is a §12 protocol violation, closed before anything is admitted or dispatched. On a session without it the serving side shows no `payload` declarations, so the catalog bytes are exactly those of a module that declares none. Callosum lists it in every hello as a serving side; it never originates framed calls.
   - **`echo-v1`**: this side answers echo requests on keepalives (§9). Negotiated only when both hellos list it, and only on ordinary sessions. A share session, a leaf bridge and a pairing session never use it, whatever their hellos list. Without it, both sides ignore the `echo` and `echoed` members like any unknown member.
 
@@ -2348,6 +2502,11 @@ and claim scopes share the same limits, eviction, and carrier rules (§8.11).
 | remote-pairing T-initiated relay delay | 3 s after open | start only if no direct message 1 authenticated | T (§3.10) |
 | remote-pairing D↔T header | 1024 bytes; up to 16 KiB only for the optional phone attestation | body length always zero | D and T (§3.10) |
 | remote-pairing confirmer name | 80 Unicode scalar values | display-safe only | D and T (§3.10) |
+| introductions | 1 live per pair; 30 days from their start | deleted afterwards | introducer (§3.12) |
+| introductions received | 50 undecided and 500 rows per introducer; 30 days from the open | further opens get `refused` with `too_many` | introduced (§3.12) |
+| introduction repeat | every 10 minutes while the side is `waiting`, and after each reconnect | | introducer (§3.12) |
+| introduction questions | 5 per introducer per rolling 3600 s | further ones stay `waiting` with `person` | introduced (§3.12) |
+| `computer_links` | 50 fingerprints | a longer list is a violation | both (§3.12) |
 | `BRIDGE_FIRST_BYTES_WAIT` | 15 s after `bridge_ready` | the first record carrying leaf bytes | hub computer (§3.9) |
 | `BRIDGE_LEAF_CONNECT` | 5 s after the leaf's first bytes | the hub computer's TCP connect to its leaf port | hub computer (§3.9) |
 | `BRIDGE_READY_WAIT` | 10 s after the hellos | how long the bridging computer waits for `bridge_ready` | bridging computer (§3.9) |
@@ -2369,6 +2528,7 @@ Post-auth resource protection is primarily per-peer and typed (`fed_busy`, `fed_
 - `share-v2` adds one closed-header member, `share_call.framed: true`, and replaces only the share session's call, byte and lifetime limits. Both hellos MUST list it; neither an ordinary `framed-calls-v1` negotiation nor a later restart gate enables it. A fallback v1 session retains its original wire and limits. The published share-v1 vectors are unchanged.
 - Leaf bridges are a computer-only feature, `leaf-bridge-v1`, with one new `session_kind` value, one optional hello field (`bridge_id`) and three closed types. A peer that does not list the feature sees nothing new: it never receives a bridge hello or a bridge frame, and it would refuse an unknown `session_kind` with `fed_limits_unsupported`. Bridge vocabulary evolves by a new feature.
 - The remote pairing control frames are gated on `remote-pair-v1`. The two D↔T purposes are separate Noise prologues, not hello session kinds. The optional local confirm-permission answer changes no §3.8 wire bytes.
+- Introductions are a computer-only feature, `introduce-v1`, with five closed types and no change to an existing message or to §3.8. Between a peer without it and any other computer nothing happens, and a person pairs that computer by hand. New vocabulary for introductions needs a new feature.
 - Share sessions are a feature, `share-v1`, with one optional hello field (`session_kind`) and three new types that are legal only on a share session. A peer that never sends `session_kind` sees nothing new. Like the subscription headers, the share headers are closed (§5.1), and on a share session even an unknown type is a violation, so share vocabulary evolves by a new feature. Error codes stay an open set: a phone keeps an unknown `fed_` code and treats it as unknown unless it carries `never_ran`.
 - Subscriptions are a feature, `subscribe-v1`, with six new types and no change to any existing message; a peer that doesn't negotiate it sees nothing new. The six subscription headers are closed (§5.1), so subscription vocabulary evolves by a new feature, not by additive header fields. Their open values, the refusal `code` and the end `reason`, are the exception: a receiver keeps an unknown one rather than rejecting it.
 - `mgmt-v1` and `effects-v1` were the first features added this way. They arrived as features with new fields and types, and changed no earlier message. A peer without them that receives a hello listing them sees two unknown feature strings and ignores them; a peer with them that receives a hello lacking them never emits their vocabulary. **Companion conformance vector:** a `call` with no `surface` field MUST be accepted by a serving side as `surface:"tool"`; a `call` with an unknown `surface` value MUST produce the typed `fed_bad_call` refusal, never a deserialization failure and never a session close.
@@ -2406,6 +2566,8 @@ For leaf bridges (§3.9), these are also violations: a hello with `session_kind:
 Under `share-v2`, a `share_call` past `SHARE_V2_CALLS_MAX` or `SHARE_V2_BYTES_MAX` is a violation, checked with the one-outstanding rule at its declared body length. `framed: false`, a non-boolean `framed`, or any `framed` on a v1 share session is a header-schema violation. Framing/head failures inside an admitted-size body are `fed_bad_call`, not violations. Exhausting the per-peer share byte reservation is backpressure, not a violation.
 
 `pair_commit`, `pair_nonce`, `pair_reveal` and `pair_confirm` on an ordinary or share session are protocol violations, whatever was negotiated (§3.8). `pair_confirm` is only for computer pairing. The first three are also used on a remote ceremony with a different closed schema (§3.10). A computer pairing session has no ordinary close codes: §3.8's strictness ends the attempt with `bye {code:"fed_pairing_failed"}` instead.
+
+The five introduction types (§3.12) are protocol violations outside an ordinary session between two current verified computers that negotiated `introduce-v1`. A missing or extra member, a `reason` that its `state` doesn't have, an id, key or fingerprint that isn't lowercase hex of its exact length, a `computer_links` list that isn't sorted, has a repeat or is too long, or a body is a violation even there.
 
 The seven §3.10 C↔T control types are protocol violations outside a feature-negotiated ordinary computer session, and their wrong direction, excess or missing members, invalid fields, or bodies are violations even there. A §3.10 D↔T-only type on any other session (including a status request on a ceremony) is a violation. On the standalone D↔T purposes, their closed vocabulary, order, direction and member rules apply, including the first-frame window binding on a ceremony and the one request/one answer limit on status. A ceremony violation ends the attempt without a grant; a status violation closes without a pin. Neither purpose uses ordinary-session close codes. The optional phone attestation handling is the exception described in §3.10.
 
@@ -2653,3 +2815,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | A silent older session | An established session on which the peer no longer answers gives way to a new one at once, instead of taking part in the choice by attempt id (§2.1), and the goodbye of a replaced session gets 2 seconds (§3.5). The ids are random, so a phone that had changed its network was refused about every second time, for up to a minute, and always while a long answer to it was under way. No message changes. |
 | Apps whose store can come back | Extended the rule of a fresh effect incarnation at each start to apps whose store a backup can bring back, and let phones whose store never is in a backup keep one (§8.8). Asked an app with earlier incarnations to confirm what they settled in one keepalive at the start of a session. No new wire vocabulary. |
 | `presence-marks-v1` | Added the one-sided announcement that a computer accepts `marks: true` on `callosum.presence_watch` (§6). push-wire.md describes the member. No frame changes. |
+| `introduce-v1` | Added introductions (§3.12): a computer that two others trust pairs them with each other without another code. Five closed frames on ordinary sessions between computers (§5.1, §6), and the class `computer` of the remote pairing permission (§3.10). The §3.8 wire is unchanged. A computer without this change takes no part. |

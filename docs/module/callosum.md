@@ -145,11 +145,11 @@ comparison code and lists what the other computer can use here once it's paired.
 Then it asks `Do they match? [y/n]:`. Answer `y` only if the code matches the one
 on the other computer.
 
-The command then asks whether the other computer may also add your phones and
-Alfonso to this computer:
+The command then asks whether the other computer may also add your phones,
+Alfonso and your other computers to this computer:
 
 ```text
-Let "Ada's laptop" also add your phones and Alfonso to this computer?
+Let "Ada's laptop" also add your phones, Alfonso and your other computers to this computer?
 You need this to use this computer from Alfonso there, and to confirm things for it. [y/n]:
 ```
 
@@ -167,6 +167,43 @@ computer: `claustrum/vault`, `ckbus/hub`, `entorhinal/hub-move`,
 `engram/backup-join`. A switch only grants access while its module offers it.
 Backup and Restore uses `engram/backup-join` to let the paired computer ask to
 join the backup and check the request status. Every other switch starts off.
+
+### Pair a new computer with all your computers
+
+Pair a new computer with one of yours, as above. The two then pair it with your
+other computers by themselves, and you don't compare another code. If you pair
+your laptop with "studio", and studio is also paired with "server" and "mini",
+the laptop is paired with those two as well:
+
+- studio tells server and the laptop about each other. Each checks for itself that
+  the other one is a computer on your CortexKit account.
+- **If you allowed studio to add other computers on server**, server accepts without
+  asking you. You're asked about that when you pair two computers. To allow it
+  later, run `ck callosum remote-pair allow studio --class computer` on server.
+- **Otherwise server asks you once**, on its own screen and on every phone and
+  Alfonso that is paired with it. If you say no, or unpair the laptop on server
+  later, studio can't bring it back without asking you.
+- **A computer that is switched off** is paired when it's on again, within 30 days.
+
+The laptop can then use the same things on server as after a pairing by hand, and you
+can turn each sharing switch off. It may not add anything to server until you
+allow that there. Server shows a notice that names the laptop and studio.
+
+**If two older computers aren't paired with each other**, Connected Devices doesn't
+change that by itself. On a computer that is paired with both, run:
+
+```sh
+ck callosum introduce <computer> <computer>
+```
+
+All three computers need a version of Connected Devices that can do this. With an
+older one nothing happens until you update it. You can always pair two computers by
+hand instead.
+
+**What to know about safety:** somebody who controls studio and can also sign in to
+your account could pair a computer of theirs where you allowed studio to add
+computers. If you no longer trust a computer, unpair it on each of the others. The
+command names the computers that came through it, so that you can unpair them too.
 
 ### Use a server without a screen from Alfonso on your laptop
 
@@ -201,7 +238,8 @@ the one in front of you. The two computers must already be paired.
 
 1. On the target, allow the computer in front of you to add devices:
    `ck callosum remote-pair allow <computer> --classes phone,app`. Use just
-   `phone` or `app` to allow one type. `--off` takes the permission away.
+   `phone` or `app` to allow one type. Without `--classes` it may add phones,
+   Alfonso and your other computers. `--off` takes the permission away.
 2. On the computer in front of you, run `ck callosum remote-pair devices` to
    list devices you can add. Then run
    `ck callosum remote-pair add <target computer> <device>`.
@@ -246,8 +284,9 @@ the one in front of you. The two computers must already be paired.
   is required without a terminal. `--json` prints
   `{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
   given.
-  If the computer had added phones or Alfonso here, these stay paired: they keep
-  their access and can still confirm things here. The command names them before
+  If the computer had added phones, Alfonso or other computers here, these stay
+  paired: they keep their access, and phones and Alfonso can still confirm things
+  here. The command names them before
   it asks, and `--json` lists them in `added_devices`. If you no longer trust
   them, for example because the laptop is lost, unpair each of them too.
   Unpairing doesn't ask you to verify it's you. It removes the device from
@@ -802,7 +841,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   paired phone runs a verified release build, with your approval.
 - `ck callosum pair --computer <name or fingerprint> [--allow | --no-allow]`:
   pairs two computers in your account. The flags answer in advance whether the
-  other computer may add your phones and Alfonso to this one.
+  other computer may add your phones, Alfonso and your other computers to this one.
+  At the end it says which of this computer's other computers are paired with the
+  new one now, and which are off.
 - `ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>]`:
   records an unverified device by public key. This does not grant trust or access.
 - `ck callosum peer set-profile --peer <name> --profile <group>`:
@@ -814,8 +855,11 @@ You can also run each command as `ck-callosum <command>`, for example when
   adds an entry to a permission group, or removes one. `add` creates a group
   if it doesn't exist. The CortexKit service asks before adding access for verified
   devices. Removing the last entry leaves the group empty.
-- `ck callosum remote-pair allow <computer> (--classes phone,app | --off)`:
-  lets a paired computer add phones or desktop apps to this one, or stops it.
+- `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --off]`:
+  lets a paired computer add phones, desktop apps and your other computers to this
+  one, or only the classes you name. `--off` stops it.
+- `ck callosum introduce <computer> <computer>`: pairs two computers with each
+  other that are both paired with this one, without codes.
 - `ck callosum remote-pair devices`: lists the phones and desktop apps you can
   add to another computer and the groups used for remote pairings to this one.
 - `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear)`:
@@ -833,8 +877,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   and is required without a terminal. `--json` prints
   `{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
   given. It doesn't ask you to verify it's you, and the device stays in your
-  account. Phones and desktop apps that an unpaired computer had added stay
-  paired; the command names them.
+  account. Phones, desktop apps and computers that an unpaired computer had added
+  stay paired; the command names them.
 - `ck callosum hub show`: shows the message hub and any conflict.
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
 - `ck callosum hub clear`: stops using a message hub.
