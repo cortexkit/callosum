@@ -68,11 +68,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.account_read", "any local caller"),
         (
             "callosum.fleet_keybook_read",
-            "nonce-verified `fleet-guard/v1` module or reserved:cingulate",
+            "nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal",
         ),
         (
             "callosum.fleet_keybook_watch",
-            "nonce-verified `fleet-guard/v1` module or reserved:cingulate",
+            "nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal",
         ),
         (
             "callosum.fleet_result_report",
