@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     account_deletion::ACCOUNT_DELETION_CAPABILITY, approvals::DEVICE_APPROVAL_CAPABILITY,
-    capabilities::update_device_capabilities, work::Work,
+    capabilities::update_device_capabilities, internet::connect_websocket, work::Work,
 };
 use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::{CandidateKind, MAX_REGISTRY_CAPABILITIES};
@@ -651,7 +651,7 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         );
 
         let (mut ws, response) =
-            tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect_async(request))
+            tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect_websocket(request, None))
                 .await
                 .map_err(|_| ControlError::Protocol("connect timeout".to_string()))?
                 .map_err(control_connect_error)?;

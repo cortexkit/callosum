@@ -15,7 +15,9 @@ use serde_json::Value;
 use tokio::time::{sleep, Instant};
 
 use super::{ApprovalError, Refusal, RemovalChallenge, RemovalResult, RemovalView};
-use crate::{capabilities::device_route_url, renewal::TerminalReason};
+use crate::{
+    capabilities::device_route_url, internet::http_client_builder, renewal::TerminalReason,
+};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 /// How long a signed request waits for its first answer. The repeat has to fit into the rest of
@@ -256,7 +258,7 @@ impl Http {
     pub(super) fn new(config: &RendezvousConfig) -> Result<Self, ApprovalError> {
         let base =
             device_route_url(&config.control_url, "/").ok_or(ApprovalError::InvalidControlUrl)?;
-        let mut builder = Client::builder()
+        let mut builder = http_client_builder()
             .timeout(REQUEST_LIMIT)
             .redirect(reqwest::redirect::Policy::none())
             // A signed request that got no answer is sent once more. It needs a new connection

@@ -29,6 +29,7 @@ mod fed_wire_conformance_smoke;
 mod fed_wire_conformance_surface;
 mod federated_scopes;
 mod fleet_share_relay;
+mod internet_tls_guards;
 mod launch_nonce_readers;
 mod ledger_confirmations;
 mod n1_structural_guards;

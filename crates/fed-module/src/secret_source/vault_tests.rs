@@ -265,7 +265,6 @@ async fn boot_replays_active_enrollment_and_clears_the_wait_before_serving() {
     use fed_core::rdv::approval_wire::{fingerprint_code, EnrollmentSuccess};
     use subc_client_rs::HandlerOutcome;
 
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let h = Harness::new();
     let staged = fed_core::identity::PushSealKeypair::generate();
     let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("recovered", [8; 32]).pin();

@@ -15,6 +15,7 @@ pub use fed_core::rdv::{
     AccountDeletionAck, AccountDeletionPending, AccountDeletionResolved,
 };
 
+use crate::internet::http_client_builder;
 pub use crate::renewal::TerminalReason;
 
 /// Include this `intent` in the app's sign-in start request.
@@ -142,7 +143,7 @@ impl AccountDeletionClient {
     /// Construct a client that never forwards these credentials on redirects.
     pub fn new() -> Result<Self, DeletionError> {
         Ok(Self {
-            http: Client::builder()
+            http: http_client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())

@@ -47,7 +47,6 @@ fn self_snapshot(cloud: &CloudScript, seq: u64, capabilities: &[&str]) -> Server
 
 #[tokio::test]
 async fn control_account_deletion_advertises_once_without_blocking_and_cancels_on_shutdown() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cloud = CloudScript::new().await;
     let stop = CancellationToken::new();
     let (_relay, mut requests) = relay_control_channel();
@@ -97,7 +96,6 @@ async fn control_account_deletion_advertises_once_without_blocking_and_cancels_o
 
 #[tokio::test]
 async fn control_account_deletion_skips_the_put_when_disabled_present_or_full() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     for (opt_in, capabilities) in [
         (false, vec![]),
         (true, vec!["account-deletion-v1", "future-route-v2"]),

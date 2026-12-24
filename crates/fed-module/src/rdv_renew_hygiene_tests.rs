@@ -149,9 +149,8 @@ async fn transport_failures_are_reported_by_kind() {
 }
 
 fn native(timeout: Duration) -> impl RenewalHttp {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     probes::native_http(
-        reqwest::Client::builder()
+        cortexkit_fed_client::internet::http_client_builder()
             .no_proxy()
             .timeout(timeout)
             .build()
@@ -287,9 +286,11 @@ async fn renewal_and_control_read_device_tokens_alike() {
 async fn renewal_without_an_http_client_stops_instead_of_panicking() {
     let mark = crate::rdv_control::install_test_logger();
     let mut h = Harness::new(-1);
-    h.renewal = isolated_renewal(with_client(h.secrets.clone(),
-"wss://rdv.example/v1/ws",
-Err::<reqwest::Client, _>("no TLS backend")));
+    h.renewal = isolated_renewal(with_client(
+        h.secrets.clone(),
+        "wss://rdv.example/v1/ws",
+        Err::<reqwest::Client, _>("no TLS backend"),
+    ));
     assert_eq!(
         h.renewal.check(true).await,
         CheckOutcome::Terminal,
@@ -305,9 +306,11 @@ Err::<reqwest::Client, _>("no TLS backend")));
         .count();
     assert_eq!(errors, 1, "one ERROR must name the missing HTTP client");
 
-    let built = with_client(h.secrets.clone(),
-"wss://rdv.example/v1/ws",
-Ok::<_, ()>(reqwest::Client::new()));
+    let built = with_client(
+        h.secrets.clone(),
+        "wss://rdv.example/v1/ws",
+        cortexkit_fed_client::internet::http_client_builder().build(),
+    );
     assert_eq!(
         probes::base(&built),
         Some("https://rdv.example/v1/device/token/renew")

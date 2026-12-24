@@ -32,7 +32,6 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
 }
 
 fn config(listener: &TcpListener) -> RendezvousConfig {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let address = listener.local_addr().unwrap();
     RendezvousConfig {
         control_url: format!("ws://{address}/v1/ws?discard=yes#fragment"),

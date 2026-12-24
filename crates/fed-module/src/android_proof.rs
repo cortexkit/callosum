@@ -271,7 +271,7 @@ pub(crate) struct HttpKeyList {
 impl HttpKeyList {
     pub(crate) fn new(url: &str, timeout: Duration) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            client: reqwest::Client::builder()
+            client: cortexkit_fed_client::internet::http_client_builder()
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,

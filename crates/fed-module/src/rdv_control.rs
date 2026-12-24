@@ -960,7 +960,7 @@ pub(crate) fn device_update_url(control_url: &str, path: &str) -> Result<reqwest
 }
 
 pub(crate) fn device_update_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    cortexkit_fed_client::internet::http_client_builder()
         .timeout(CAPABILITIES_UPDATE_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

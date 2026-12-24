@@ -461,8 +461,6 @@ async fn serve_list(answer: Answer) -> (String, Arc<AtomicUsize>, Arc<Mutex<Stri
 async fn fetch_over_http(answer: Answer, timeout: Duration) -> (Result<(), String>, usize, String) {
     let fixture = Fixture::new();
     let (url, count, last) = serve_list(answer).await;
-    // The daemon does this at its start.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     proofs(&fixture.store).install_source(Arc::new(HttpKeyList::new(&url, timeout).unwrap()));
     tokio::time::timeout(HANG_GUARD, refresh(&fixture.store, false))
         .await

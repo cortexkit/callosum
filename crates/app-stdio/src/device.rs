@@ -33,9 +33,6 @@ pub struct Device {
 impl Device {
     /// A device with this key and empty storage.
     pub fn new(identity: DeviceKeypair) -> Self {
-        // The library leaves the choice of TLS provider to the program. If
-        // the process has one already, that one stays.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let identity = Arc::new(identity);
         let store = Arc::new(MemoryStore::new());
         let engine = Arc::new(ClientCoordinator::new(store.clone()));
