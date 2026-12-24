@@ -21,6 +21,7 @@ async fn pending_pure_call(
             reply,
             mutating: false,
             written_on,
+            caller: None,
         },
     );
     (effect, receiver)
@@ -162,6 +163,7 @@ async fn dormant_close_settles_only_pure_calls_written_on_the_lost_session() {
                 reply,
                 mutating,
                 written_on,
+                caller: None,
             },
         );
         receivers.push((effect, receiver));

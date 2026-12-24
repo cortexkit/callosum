@@ -1724,7 +1724,7 @@ struct MutationAdmission {
     facts: SessionFacts,
     guard: MutationGuard,
     _capacity: tokio::sync::OwnedSemaphorePermit,
-    _lane: tokio::sync::OwnedMutexGuard<()>,
+    lane: running_change::LaneHold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2113,6 +2113,8 @@ struct OutboundEffect {
     reply: oneshot::Sender<OutboundReply>,
     mutating: bool,
     written_on: Arc<std::sync::OnceLock<u64>>,
+    /// Who waits for the answer to a change. `None` for a pure call.
+    caller: Option<running_change::WaitingCaller>,
 }
 
 struct OutboundTerminal {
@@ -2134,6 +2136,8 @@ pub(crate) struct RecoveryOwner {
     peer_fp: String,
     admission: Arc<PeerAdmission>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
+    /// The rows that this owner's recovery left open. Shared by its clones.
+    kept_open: Arc<StdMutex<Vec<running_change::KeptOpen>>>,
 }
 
 impl RecoveryAccounting for PeerAdmission {
@@ -2161,6 +2165,10 @@ impl RecoveryWaiters for RecoveryOwner {
 
     fn poison_epoch(&self, epoch: &str) {
         Self::poison_epoch(self, epoch);
+    }
+
+    async fn keep_open(&self, effect: &EffectRef) -> bool {
+        Self::keep_open(self, effect).await
     }
 
     async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
@@ -2532,6 +2540,10 @@ pub(crate) mod tests {
         include!("runtime/older_session_tests.rs");
     }
 
+    mod running_change_tests {
+        include!("runtime/running_change_tests.rs");
+    }
+
     mod change_confirmation_tests {
         include!("runtime/change_confirmation_tests.rs");
     }
@@ -2716,6 +2728,7 @@ mod grants;
 pub(crate) use grant_publication::{GrantPublication, GrantPublisher};
 pub(crate) use grants::GrantLease;
 
+mod running_change;
 mod session_preparation;
 #[cfg(test)]
 use fed_core::{session::exchange_hello_announcing, transport::initiate};
@@ -2800,6 +2813,7 @@ source_files!(
         "runtime/rendezvous.rs",
         "runtime/account_change.rs",
         "runtime/roster_upkeep.rs",
+        "runtime/running_change.rs",
         "runtime/sent_offer.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
@@ -2857,6 +2871,7 @@ source_files!(
         "runtime/pure_call_session_loss_tests.rs",
         "runtime/pure_call_terminal_tests.rs",
         "runtime/local_caller_outcomes_tests.rs",
+        "runtime/running_change_tests.rs",
         "runtime/push_targets_tests_01_tests.rs",
         "runtime/qr_client_pairing_tests.rs",
         "runtime/qr_pairing_integrity_tests.rs",

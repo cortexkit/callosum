@@ -1860,6 +1860,7 @@
                 peer_fp: harness.peer_fp.clone(),
                 admission: Arc::clone(&harness.admission),
                 outbound: Arc::clone(&harness.outbound),
+                kept_open: Arc::default(),
             };
             let admission = Arc::clone(&harness.admission);
             async move {

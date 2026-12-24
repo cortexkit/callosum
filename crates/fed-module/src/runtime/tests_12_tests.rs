@@ -1033,12 +1033,14 @@
                 reply: reply_tx,
                 mutating: true,
                 written_on: Arc::new(std::sync::OnceLock::new()),
+                caller: None,
             },
         );
         let owner = RecoveryOwner {
             peer_fp: harness.peer_fp.clone(),
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
+            kept_open: Arc::default(),
         };
         assert_eq!(owner.effects(), vec![effect.clone()]);
         assert_eq!(

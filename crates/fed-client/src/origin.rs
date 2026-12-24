@@ -29,7 +29,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::{Asked, CatalogLease, OriginMutation, QUEUE_TIMEOUT, SHUTDOWN_BYE},
+    coordinator::{CatalogLease, OriginMutation, QUEUE_TIMEOUT, SHUTDOWN_BYE},
+    recovery::Asked,
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, MutationVerdict, OperationKind,
     OriginSession, PendingStatusQueries, RecoverySettlement, RecoveryWaiters, Terminal,
@@ -937,7 +938,7 @@ impl<O: RecoveryWaiters> RecoveryWaiters for SessionWaiters<O> {
         true
     }
 
-    fn keep_open(&self, effect: &EffectRef) -> bool {
+    async fn keep_open(&self, effect: &EffectRef) -> bool {
         self.still_running.lock().is_ok_and(|mut running| {
             running.push(effect.clone());
             true

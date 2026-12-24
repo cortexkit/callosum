@@ -59,10 +59,11 @@ pub use origin::{
 #[cfg(feature = "own-networks")]
 pub use own_networks::own_networks;
 pub use recovery::{
-    pending_status_queries, reconcile_live_effect, reconcile_peer, route_status_reply,
-    LiveReconcile, PendingStatusQueries, ReconcileResult, RecoveryAccounting, RecoveryContext,
-    RecoveryPermit, RecoveryPoisonLatch, RecoverySettlement, RecoveryWaiters, StatusQueryAnswer,
-    EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+    advance_watermark, follow_live_effect, pending_status_queries, reconcile_live_effect,
+    reconcile_peer, route_status_reply, Asked, LiveFollowUp, LiveReconcile, PendingStatusQueries,
+    ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoveryPoisonLatch,
+    RecoverySettlement, RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
+    EFFECT_STATUS_RATE_PER_SECOND,
 };
 #[cfg(feature = "daemon-host")]
 pub use relay_pipe::{initiate_relay_noise, open_relay_pipe};

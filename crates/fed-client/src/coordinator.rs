@@ -37,8 +37,9 @@ use crate::{
     nonsettling_terminal,
     origin::{ChangeOrder, OriginWire, RecoveryReplies, SessionWaiters},
     recovery::{
-        reconcile_peer, settle_live_effect, EffectStatusQueryPacer, LiveReconcile,
-        PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit, RecoverySettlement,
+        follow_live_effect, reconcile_peer, Asked, EffectStatusQueryPacer, LiveFollowUp,
+        LiveReconcile, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
+        RecoverySettlement,
     },
     work::Work,
     ClientStore, LedgeredTerminalDisposition, MutationVerdict, PeerEpoch, SettlementTransition,
@@ -1064,16 +1065,6 @@ impl<S> Drop for ClientCoordinator<S> {
     }
 }
 
-/// Whether the computer was already asked about a change on this session.
-pub(crate) enum Asked<C = ()> {
-    /// Not yet. The call still counts as out on its session, for which this
-    /// holds its registration. It ends when the computer says that the change is
-    /// still running, because a session that rotates waits for all its calls.
-    NotYet(#[allow(dead_code)] C),
-    /// Yes, and the change was still running.
-    JustNow,
-}
-
 #[derive(PartialEq)]
 enum MutationPhase {
     Unwritten,
@@ -1253,7 +1244,7 @@ impl<S: ClientStore> OriginMutation<S> {
     /// Settle this mutation on its live session after a terminal that left the
     /// outcome uncertain (see [`crate::settles_on_live_session`]), with the
     /// `effect_status` request and settlement rules reconnect recovery uses
-    /// ([`settle_live_effect`]). This mutation keeps its place meanwhile, which
+    /// ([`follow_live_effect`]). This mutation keeps its place meanwhile, which
     /// keeps the recovery of another session out. As long as the computer says
     /// that it is still working on the change, this asks again.
     ///
@@ -1262,7 +1253,7 @@ impl<S: ClientStore> OriginMutation<S> {
     pub(crate) async fn reconcile_live(
         self,
         pending: &PendingStatusQueries,
-        mut asked: Asked<impl Send>,
+        asked: Asked<impl Send>,
     ) -> Result<RecoverySettlement, Box<Self>> {
         if self.phase != MutationPhase::Queued {
             return Err(Box::new(self));
@@ -1272,41 +1263,36 @@ impl<S: ClientStore> OriginMutation<S> {
             Arc::clone(&self.work),
             Arc::clone(&self.place.session.lane.pacer),
         );
-        let mut pause = FIRST_PAUSE;
-        let result = loop {
-            if matches!(asked, Asked::JustNow) {
-                if !self.may_ask_again(pause).await {
-                    break ReconcileResult::SessionClosed;
-                }
-                pause = (pause * 2).min(LONGEST_PAUSE);
+        let mut follow_up = ChangeFollowUp {
+            mutation: &self,
+            pause: FIRST_PAUSE,
+        };
+        let result = match follow_live_effect(
+            &self.store,
+            &self.peer.fingerprint,
+            &self.peer.ledger_epoch,
+            &self.handle,
+            pending,
+            &Arc::new(()),
+            &self.effect,
+            &permit,
+            asked,
+            &mut follow_up,
+        )
+        .await
+        {
+            LiveReconcile::Settled(settlement) => {
+                self.place.settled();
+                publish_watermark(self.store, &self.work, self.peer, self.handle);
+                return Ok(settlement);
             }
-            match settle_live_effect(
-                &self.store,
-                &self.peer.fingerprint,
-                &self.peer.ledger_epoch,
-                &self.handle,
-                pending,
-                Arc::new(()),
-                self.effect.clone(),
-                &permit,
-                true,
-            )
-            .await
-            {
-                None => asked = Asked::JustNow,
-                Some(LiveReconcile::Settled(settlement)) => {
-                    self.place.settled();
-                    publish_watermark(self.store, &self.work, self.peer, self.handle);
-                    return Ok(settlement);
-                }
-                Some(LiveReconcile::LeftOut { kind }) => {
-                    // The change is over, so its turn is, too. Its row stays for
-                    // a later session, and this one goes on.
-                    self.place.settled();
-                    return Ok(RecoverySettlement::LeftOut { kind });
-                }
-                Some(LiveReconcile::Fallback(result)) => break result,
+            LiveReconcile::LeftOut { kind } => {
+                // The change is over, so its turn is, too. Its row stays for
+                // a later session, and this one goes on.
+                self.place.settled();
+                return Ok(RecoverySettlement::LeftOut { kind });
             }
+            LiveReconcile::Fallback(result) => result,
         };
         if !matches!(result, ReconcileResult::SessionClosed) {
             tracing::warn!(target: "fed_client", incarnation = %self.effect.incarnation,
@@ -1365,6 +1351,26 @@ impl<S: ClientStore> OriginMutation<S> {
             .await??;
         publish_watermark(store, &work, peer, handle);
         Ok(output)
+    }
+}
+
+/// The pauses between the questions about one change that is still running.
+struct ChangeFollowUp<'a, S> {
+    mutation: &'a OriginMutation<S>,
+    pause: Duration,
+}
+
+impl<S: ClientStore> LiveFollowUp for ChangeFollowUp<'_, S> {
+    /// An app leaves the row open even if its caller is gone. The change keeps
+    /// its turn until its outcome is known.
+    async fn keep_open(&self) -> bool {
+        true
+    }
+
+    async fn may_ask_again(&mut self) -> bool {
+        let pause = self.pause;
+        self.pause = (pause * 2).min(LONGEST_PAUSE);
+        self.mutation.may_ask_again(pause).await
     }
 }
 

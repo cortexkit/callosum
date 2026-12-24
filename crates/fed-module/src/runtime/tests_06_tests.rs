@@ -587,6 +587,7 @@
             peer_fp: harness.peer_fp.clone(),
             admission: Arc::clone(&harness.admission),
             outbound: Arc::clone(&harness.outbound),
+            kept_open: Arc::default(),
         };
         let recovery = spawn_test_reconciliation(
             Arc::clone(&harness.store),

@@ -2639,7 +2639,7 @@ impl ConnectionManager {
             admission_generation,
             authority_generation,
             local_membership_generation,
-            session_fence,
+            session_fence: session_fence.clone(),
             remote_pairing,
             pairing_counter: prepared.remote_pairing_generation,
             vault_hold: StdMutex::default(),
@@ -2711,10 +2711,15 @@ impl ConnectionManager {
             reason
         });
 
+        let recovery_owner = self.link.recovery_owner();
         let reconciliation = match recovery {
             ActivationRecovery::SynchronousDormant | ActivationRecovery::SynchronousReconnect => {
-                let recovery =
-                    self.synchronous_recovery_barrier(&peer_fp, &negotiated, handle.clone());
+                let recovery = self.synchronous_recovery_barrier(
+                    &peer_fp,
+                    &negotiated,
+                    handle.clone(),
+                    &recovery_owner,
+                );
                 match activation_deadline {
                     Some(deadline) => {
                         match tokio::time::timeout_at(deadline.into(), recovery).await {
@@ -2740,7 +2745,8 @@ impl ConnectionManager {
             // final scan preserves that clean-start invariant; wire reconciliation
             // and owner delivery must remain synchronous and finish before admission opens.
             ActivationRecovery::Background => {
-                self.recovery_barrier(&peer_fp, &negotiated, None).await
+                self.recovery_barrier(&peer_fp, &negotiated, None, &recovery_owner)
+                    .await
             }
         };
         if reconciliation != ReconcileResult::Complete {
@@ -2840,6 +2846,13 @@ impl ConnectionManager {
         }
         self.link.session.set_limits(limits);
         let _ = barrier_tx.send(());
+        self.link.follow_up_kept_open(
+            recovery_owner,
+            handle.clone(),
+            negotiated.peer_ledger_epoch.clone(),
+            admission_generation,
+            session_fence,
+        );
         self.runtime
             .shared
             .health
@@ -2895,10 +2908,11 @@ impl ConnectionManager {
         peer_fp: &str,
         negotiated: &NegotiatedSession,
         handle: SessionHandle,
+        owner: &RecoveryOwner,
     ) -> ReconcileResult {
         #[cfg(test)]
         self.wait_before_recovery().await;
-        self.recovery_barrier(peer_fp, negotiated, Some(handle))
+        self.recovery_barrier(peer_fp, negotiated, Some(handle), owner)
             .await
     }
 
@@ -2907,6 +2921,7 @@ impl ConnectionManager {
         peer_fp: &str,
         negotiated: &NegotiatedSession,
         handle: Option<SessionHandle>,
+        owner: &RecoveryOwner,
     ) -> ReconcileResult {
         let permit = RecoveryPermit::acquire_with_poison(
             Arc::clone(&self.link.recovery_lock),
@@ -2923,7 +2938,7 @@ impl ConnectionManager {
                         handle,
                         Arc::clone(&self.link.pending_status),
                         RecoveryContext {
-                            owner: Some(self.link.recovery_owner()),
+                            owner: Some(owner.clone()),
                             admission: Arc::clone(&self.link.admission),
                         },
                         &permit,
@@ -2944,9 +2959,12 @@ impl ConnectionManager {
         }
         // The final scan is protected by the recovery lock, so activation cannot
         // observe Complete while a durable row or generation obligation remains.
-        // Only a row whose outcome is longer than this session allows stays: a
-        // connection without that one answer is better than none.
+        // Two kinds of rows may stay. The outcome of the one is longer than this
+        // session allows, and a connection without that one answer is better
+        // than none. The peer still runs the other, and its caller waits; it is
+        // asked about again once the session is open.
         let left_out = permit.left_out();
+        let kept_open = owner.kept_open_effects();
         let store = Arc::clone(&self.runtime.shared.store);
         let peer_fp = peer_fp.to_owned();
         let admission = Arc::clone(&self.link.admission);
@@ -2963,12 +2981,13 @@ impl ConnectionManager {
                 .send_log_unsettled_for_peer(&scan_peer_fp)
                 .map(|rows| {
                     let settled = rows.iter().all(|row| {
-                        left_out.contains(&EffectRef {
+                        let effect = EffectRef {
                             incarnation: row.incarnation.clone(),
                             seq: row.seq,
-                        })
+                        };
+                        left_out.contains(&effect) || kept_open.contains(&effect)
                     });
-                    settled && admission.obligations_clear()
+                    settled && admission.obligations_clear_except(&kept_open)
                 })
         })
         .await;

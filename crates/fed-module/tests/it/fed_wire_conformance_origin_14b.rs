@@ -1216,6 +1216,97 @@ async fn origin_rotation_pending_status_recovers_on_successor() {
     );
 }
 
+/// fed-wire §8.8, `running`: the connection breaks while the peer runs a
+/// change, and the peer still runs it after the reconnect. The consumer goes on
+/// waiting and gets the recorded outcome, a second change is written only after
+/// that, and the first one isn't replayed.
+///
+/// MUTATION: let `RecoveryOwner::keep_open` answer `false`; the first consumer
+/// then gets `fed_dispatch_ambiguous` after the first answer.
+#[tokio::test]
+#[ignore = "requires a sibling daemon and a loopback listener"]
+async fn origin_change_that_runs_on_over_a_lost_connection_answers_its_consumer() {
+    let fixture = Fixture::start_with_parking(&["effects-v1"], 30_000, 90_000, 64).await;
+    fixture.catalog(1, vec![entry(false)]);
+    let mut first_consumer = fixture.consumer().await;
+    let first_route = route_open(&mut first_consumer, &fixture.module, 1, READ_TIMEOUT).await;
+    let mut second_consumer = fixture.consumer().await;
+    let second_route = route_open(&mut second_consumer, &fixture.module, 11, READ_TIMEOUT).await;
+    fixture.peer.script_call(ServeAction::Silence);
+    let first = tokio::spawn(async move {
+        tool_call(&mut first_consumer, first_route, 2, "write", READ_TIMEOUT).await
+    });
+    let log = next_call(&fixture.peer, "vector", 1).await;
+    let effect = calls(&log, "vector")[0].2.clone();
+    fixture.peer.script_status(
+        effect.clone(),
+        ServeAction::Delay(T, Box::new(ServeAction::EffectStillRuns)),
+    );
+    let done = json!({"content":[], "isError":false});
+    fixture
+        .peer
+        .script_call(ServeAction::Response(done.clone()));
+    let is_question = |record: &WireRecord| {
+        record.session_id != fixture.session
+            && matches!(&record.event, WireEvent::Received(frame)
+                if matches!(&frame.header, FedHeader::EffectStatus { effect: asked } if asked == &effect))
+    };
+
+    fixture.peer.drop_stream(fixture.session);
+    fixture
+        .peer
+        .wait_for("a question from the recovery", |log| {
+            log.iter().any(is_question)
+        })
+        .await;
+    let second = tokio::spawn(async move {
+        tool_call(
+            &mut second_consumer,
+            second_route,
+            12,
+            "write",
+            READ_TIMEOUT,
+        )
+        .await
+    });
+    let log = fixture
+        .peer
+        .wait_for("more questions on the open session", |log| {
+            log.iter().filter(|record| is_question(record)).count() >= 4
+        })
+        .await;
+    assert_eq!(calls(&log, "vector").len(), 1, "the second change waits");
+    assert!(!first.is_finished(), "the change still runs");
+
+    fixture.peer.script_status(
+        effect.clone(),
+        ServeAction::EffectStatusResult {
+            status: fed_core::frame::EffectStatusKind::Recorded,
+            kind: Some(fed_core::frame::CallFrameKind::Response),
+            body_omitted: false,
+            ledger_complete: true,
+            body: Some(done.clone()),
+        },
+    );
+    for consumer in [first, second] {
+        let result = tokio::time::timeout(READ_TIMEOUT, consumer)
+            .await
+            .expect("a consumer was left without an answer")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&result.body).unwrap(),
+            done,
+            "{:?}",
+            result.header
+        );
+    }
+    let log = fixture.peer.log();
+    let written = calls(&log, "vector");
+    assert_eq!(written.len(), 2, "no replay");
+    let last_question = log.iter().rposition(is_question).unwrap();
+    assert!(last_question < written[1].0, "the changes ran side by side");
+}
+
 // Holding the successor's hello keeps it unusable without relying on scheduler timing.
 async fn held_rotation(fixture: &Fixture) -> std::sync::Arc<tokio::sync::Semaphore> {
     let gate = fixture.peer.hold_successor_hello();
