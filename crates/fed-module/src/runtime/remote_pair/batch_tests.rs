@@ -124,8 +124,8 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let t_fp = t_key.fingerprint();
     let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
     assert_eq!([batch, single], [
-        format!("Give phone \"{d_fp}\" (key {d_fp}) standard access to: \"{t_fp}\"? Each still confirms its vault actions."),
-        format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? Its vault actions wait for confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
+        format!("Give phone \"{d_fp}\" (key {d_fp}) standard access to: \"{t_fp}\"? Each still has to confirm sign-ins and keys."),
+        format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? To use sign-ins and keys, it needs a confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
     ]);
 }
 
@@ -911,7 +911,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let d = d_peer(&rig, &rig.device, true).await;
     let _t = t_peer(&rig, &rig.confirmer, "Test computer").await;
     let select = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
-    let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
+    let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still has to confirm sign-ins and keys.", &d.control.key.fingerprint()[..8]);
     assert_eq!(select.summary(), phone_summary);
     let (typed_code, detail) = match crate::remote_pairing_batch::open(
         &rig.hub,
@@ -980,7 +980,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
         );
     }
-    let summary = format!("Give desktop app \"Test phone\" (key {}) standard access to: \"Test computer\"? Each may still confirm its vault actions.", &d.control.key.fingerprint()[..8]);
+    let summary = format!("Give desktop app \"Test phone\" (key {}) standard access to: \"Test computer\"? Each may still have to confirm sign-ins and keys.", &d.control.key.fingerprint()[..8]);
     let HandlerOutcome::Response(reply) = crate::remote_pairing_batch::open(
         &rig.hub,
         Some(route),
@@ -1103,7 +1103,7 @@ async fn remote_pair_batch_largest_review_passes_protocol_validation() {
         .unwrap();
     assert!(selection.summary().chars().count() > 200);
     let review = selection.review();
-    assert_eq!(review.title, format!("Give desktop app \"{name}\" (key {}) standard access to 16 computers? Each may still confirm its vault actions.", &device_key.fingerprint()[..8]));
+    assert_eq!(review.title, format!("Give desktop app \"{name}\" (key {}) standard access to 16 computers? Each may still have to confirm sign-ins and keys.", &device_key.fingerprint()[..8]));
     assert_eq!(
         review.sections[0].entries[1].detail.as_deref(),
         Some("macOS")
@@ -1341,7 +1341,7 @@ mod review_requests {
         let (corr, confirm) = daemon.confirm().await;
         assert_eq!(confirm.kind, Some(OperatorConfirmKind::Enrollment));
         assert!(confirm.review.is_none());
-        assert_eq!(confirm.summary, format!("Give phone \"Example phone\" (key {}) standard access to: \"Study\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]));
+        assert_eq!(confirm.summary, format!("Give phone \"Example phone\" (key {}) standard access to: \"Study\"? Each still has to confirm sign-ins and keys.", &d.control.key.fingerprint()[..8]));
         daemon
             .send(
                 FrameType::Response,
@@ -1389,7 +1389,7 @@ mod review_requests {
         let (corr, confirm) = daemon.confirm().await;
         let d_key = d.control.key.fingerprint();
         let d_short = &d_key[..8];
-        let title = format!("Give phone \"Example phone\" (key {d_short}) standard access to 7 computers? Each still confirms its vault actions.");
+        let title = format!("Give phone \"Example phone\" (key {d_short}) standard access to 7 computers? Each still has to confirm sign-ins and keys.");
         assert_eq!(confirm.summary, title);
         assert_eq!(confirm.kind, None);
         assert_eq!(confirm.operation, None);

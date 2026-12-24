@@ -214,7 +214,10 @@ This works through the local subc daemon for a paired computer, phone,
 simulator or desktop app, without the desktop app. It shows the device and
 asks you to type `yes`; it does not ask you to verify it's you. `--yes`
 skips the question and is required without a terminal. `--json` prints
-`{"fingerprint","name"}` and still asks unless `--yes` is also given.
+`{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
+given. `added_devices` lists the phones and desktop apps that an unpaired computer
+had added here, each with `name`, `kind` and `fingerprint`. They stay paired, and
+the command names them before it asks, or with `--yes` on standard error.
 Unpairing ends only this computer's side: the device stays in your account,
 so on another computer run `ck callosum unpair` for this one too, or pair
 them again. Use `ck callosum roster retire` (see "Retire the old key after
@@ -1099,9 +1102,9 @@ and the peer receives `fed_suspended`.
 
 1. Unpair the old device with `ck callosum unpair <name or fingerprint>`
    (add `--yes` without a terminal). Unpairing removes the device from this
-   computer's device settings and retires its roster row together. If its
-   machine ID is still bound to an old roster row afterwards, retire that
-   row before pairing the new computer.
+   computer's device settings and retires its roster row together. If the
+   pairing then still fails with `machine_already_paired`, it names the device
+   that has the machine ID: unpair that one too.
 2. Pair the new device: use `ck callosum pair --computer <name or fingerprint>`
    for another computer, or `ck callosum pair --qr --class phone`
    for a phone, with `--group <group>` if it had a permission group. Compare what both devices show and approve the pairing through

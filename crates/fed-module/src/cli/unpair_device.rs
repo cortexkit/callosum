@@ -70,6 +70,60 @@ struct UnpairOptions {
     input_is_terminal: bool,
 }
 
+/// The devices that `computer` added here and that are still paired, as
+/// `--json` lists them. Unpairing the computer doesn't unpair them.
+fn added_devices(computer: &Value, devices: &[Value]) -> Vec<Value> {
+    let added = computer["remote_pairing"]["confirmed_devices"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    devices
+        .iter()
+        .filter(|device| {
+            added.contains(&device["fingerprint"])
+                && device["trust"]
+                    .as_str()
+                    .is_none_or(|trust| trust == "verified")
+        })
+        .map(|device| {
+            let fingerprint = device["fingerprint"].as_str().unwrap_or_default();
+            serde_json::json!({
+                "name": shown_name(device, fingerprint),
+                "kind": device["device_class"].as_str().unwrap_or("unknown"),
+                "fingerprint": fingerprint,
+            })
+        })
+        .collect()
+}
+
+/// What the person has to know about `added` before the computer that added
+/// these devices is unpaired. `None` if there are none.
+fn added_devices_notice(added: &[Value]) -> Option<String> {
+    let names: Vec<&str> = added
+        .iter()
+        .filter_map(|device| device["name"].as_str())
+        .collect();
+    let (last, others) = names.split_last()?;
+    Some(if others.is_empty() {
+        format!("It added {last} here. That device stays paired. If you no longer trust it, unpair it too: ck callosum unpair <name>")
+    } else {
+        format!(
+            "It added {} and {last} here. They stay paired. If you no longer trust them, unpair them too: ck callosum unpair <name>",
+            others.join(", ")
+        )
+    })
+}
+
+/// The device's name, safe to print, or its fingerprint if it has none.
+fn shown_name(device: &Value, fingerprint: &str) -> String {
+    let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or_default());
+    if name.is_empty() {
+        fingerprint.to_owned()
+    } else {
+        name
+    }
+}
+
 /// Look up `wanted` among paired devices and unpair it after confirmation.
 /// `notices` receives the device summary, explanation and prompt (stderr in
 /// production) so `--json` keeps standard output (`output`) as pure JSON.
@@ -101,13 +155,8 @@ async fn unpair_with_ops(
             )
         })?
         .to_owned();
-    let safe_name =
-        fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(&fingerprint));
-    let name = if safe_name.is_empty() {
-        fingerprint.as_str()
-    } else {
-        safe_name.as_str()
-    };
+    let name = shown_name(device, &fingerprint);
+    let added = added_devices(device, &devices);
     let kind = device["device_class"].as_str().unwrap_or("unknown");
     let is_computer = kind == "computer";
 
@@ -122,9 +171,16 @@ async fn unpair_with_ops(
                 "This computer and {name} will no longer trust each other from this side. What {name} may do here is forgotten; pairing again starts afresh. It stays in your account."
             )
         })
-        .and_then(|_| write!(notices, "Type yes to unpair: "))
-        .and_then(|_| notices.flush())
         .map_err(write_error)?;
+    }
+    // Also with --yes, because nothing else says that these devices stay.
+    if let Some(notice) = added_devices_notice(&added) {
+        writeln!(notices, "{notice}").map_err(write_error)?;
+    }
+    if !options.yes {
+        write!(notices, "Type yes to unpair: ")
+            .and_then(|_| notices.flush())
+            .map_err(write_error)?;
         let mut line = String::new();
         input.read_line(&mut line).map_err(|error| {
             CliError::new(EXIT_FAILURE, format!("could not read your answer: {error}"))
@@ -155,7 +211,11 @@ async fn unpair_with_ops(
         if not_paired_any_more {
             writeln!(notices, "That device isn't paired (any more).").map_err(write_error)?;
         }
-        let reply = serde_json::json!({"fingerprint": fingerprint, "name": name});
+        let reply = serde_json::json!({
+            "fingerprint": fingerprint,
+            "name": name,
+            "added_devices": added,
+        });
         writeln!(
             output,
             "{}",

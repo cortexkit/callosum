@@ -39,7 +39,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     qr_pairing::now_ms,
     rdv_relay::{RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
-    store::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, FedStore},
+    store::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, FedStore, OldDevice},
 };
 
 /// §3.4's handshake deadline, which on the acceptor runs from accept to the
@@ -87,11 +87,24 @@ pub enum WatchState {
     /// `by` is `here` (deadline, cancel or replacement here) or `peer`.
     Expired { by: String },
     /// One of `commit_mismatch`, `protocol`, `device_changed`,
-    /// `confirm_failed`, `peer_failed`, `interrupted`, `grant_withdrawn`.
-    Failed { reason: String },
+    /// `confirm_failed`, `peer_failed`, `interrupted`, `grant_withdrawn`,
+    /// `machine_already_paired`. Only the last has an `old_device`: the one that
+    /// must be unpaired first, unless it's gone by now.
+    Failed {
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        old_device: Option<OldDevice>,
+    },
 }
 
 impl WatchState {
+    fn failed(reason: &str) -> Self {
+        Self::Failed {
+            reason: reason.into(),
+            old_device: None,
+        }
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
@@ -112,9 +125,7 @@ impl WatchState {
         match state {
             CpairState::Declined => Self::Declined { by: detail.into() },
             CpairState::Expired => Self::Expired { by: detail.into() },
-            _ => Self::Failed {
-                reason: detail.into(),
-            },
+            _ => Self::failed(detail),
         }
     }
 
@@ -128,9 +139,7 @@ impl WatchState {
             CpairState::Granted
                 if row.end_detail.as_deref() == Some(crate::store::GRANT_WITHDRAWN) =>
             {
-                Self::Failed {
-                    reason: crate::store::GRANT_WITHDRAWN.into(),
-                }
+                Self::failed(crate::store::GRANT_WITHDRAWN)
             }
             CpairState::Granted => Self::Paired {
                 name: display_name(row),
@@ -143,6 +152,7 @@ impl WatchState {
                     .end_detail
                     .clone()
                     .unwrap_or_else(|| "interrupted".into()),
+                old_device: row.old_device.clone(),
             },
         }
     }
@@ -495,8 +505,11 @@ impl CpairHub {
         tracing::info!(target: "runtime", window_id = row.id, peer_id = %row.target.fingerprint(),
             name = %display_name(&row), role = row.role.as_str(),
             "opened a computer pairing window");
-        // Watchers see an open window expire at its five minutes even when
-        // nothing dials it; an owned window ends by its session's deadline.
+        // The window ends after its five minutes even when nothing dials it; an
+        // owned window ends by its session's deadline. The time here runs on
+        // when the clock is set back, so the store must not ask the clock
+        // again: it would keep the window open, and its watchers would never
+        // hear of an end.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let hub = Arc::downgrade(self);
             let id = row.id;
@@ -509,12 +522,8 @@ impl CpairHub {
                     () = tokio::time::sleep(lifetime) => {
                         let Some(hub) = hub.upgrade() else { return };
                         let store = Arc::clone(&hub.store);
-                        let ended = crate::blocking::run_blocking("pairing expiry lookup", move || {
-                            store
-                                .cpair_window(id, now_ms())
-                                .ok()
-                                .flatten()
-                                .is_some_and(|row| !row.state.is_active())
+                        let ended = crate::blocking::run_blocking("pairing window expiry", move || {
+                            store.cpair_lifetime_over(id, now_ms()).unwrap_or(false)
                         })
                         .await
                         .unwrap_or(false);
@@ -1791,9 +1800,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         self.hub.settle_terminal(
             self.id,
             None,
-            WatchState::Failed {
-                reason: crate::store::GRANT_WITHDRAWN.into(),
-            },
+            WatchState::failed(crate::store::GRANT_WITHDRAWN),
         );
         self.send(CpairFrame::Bye(ByeCode::Failed)).await;
     }
@@ -1820,27 +1827,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             return GrantWait::Deadline;
         }
         let own = self.hub.config.get().map(|config| config.keypair.public());
-        GrantWait::Done(
-            crate::blocking::run_blocking("pairing grant", move || {
-                store
-                    .cpair_grant_with_device(
-                        id,
-                        generation,
-                        &attempt,
-                        peer,
-                        &own_mid,
-                        &peer_mid,
-                        confirmed_with,
-                        allow_remote_pairing,
-                        now_ms(),
-                        own.map(|own| (own, name.as_str())),
-                    )
-                    .ok()
-            })
-            .await
-            .ok()
-            .flatten(),
-        )
+        let granted = crate::blocking::run_blocking("pairing grant", move || {
+            store.cpair_grant_with_device(
+                id,
+                generation,
+                &attempt,
+                peer,
+                &own_mid,
+                &peer_mid,
+                confirmed_with,
+                allow_remote_pairing,
+                now_ms(),
+                own.map(|own| (own, name.as_str())),
+            )
+        })
+        .await;
+        // The person only learns that the pairing was interrupted, so the log
+        // must say why.
+        GrantWait::Done(match granted {
+            Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(error)) => {
+                tracing::error!(target: "runtime", window_id = id, %error,
+                    "could not save a computer pairing");
+                None
+            }
+            Err(error) => {
+                tracing::error!(target: "runtime", window_id = id, %error,
+                    "the work that saves a computer pairing did not finish");
+                None
+            }
+        })
     }
 }
 

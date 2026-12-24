@@ -39,7 +39,7 @@ const ALLOWED: &[(&str, &str)] = &[
     // Schema: the migration that creates the column and the table.
     ("migrations.rs", "MIGRATIONS"),
     // Pairing checks for a clone, writes the binding and clears the facts.
-    ("pairing_cli.rs", "refuse_machine_id_clone_tx"),
+    ("pairing_cli.rs", "machine_id_holder"),
     ("pairing_cli.rs", "roster_cli_compare_and_grant_tx"),
     // The computer pairing ceremony (fed-wire 3.8): the window row carries the
     // machine id from this session's transcript, and its grant writes the
@@ -50,8 +50,15 @@ const ALLOWED: &[(&str, &str)] = &[
     ("cpair.rs", "impl"),
     ("cpair.rs", "cpair_row"),
     ("cpair.rs", "cpair_grant_with_device"),
+    // A failed window names the paired device that has the same machine id.
+    ("cpair.rs", "old_device"),
     // The ceremony tests read the roster row the grant wrote, with raw SQL.
     ("cpair_runtime_tests.rs", "roster"),
+    // A test that seeds, with raw SQL, a paired device and a failed pairing
+    // with the same machine id, to generate the samples in test-vectors/ of what
+    // an app is told about that pairing. Its file is included from a
+    // `#[cfg(test)]` module this per-file scan cannot see.
+    ("computer_pairing_tests.rs", "machine_already_paired_cases"),
     // Removal: both delete the row's facts with the row.
     ("pairing_cli.rs", "retire_roster_entry"),
     ("roster.rs", "roster_delete"),

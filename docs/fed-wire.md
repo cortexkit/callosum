@@ -548,7 +548,7 @@ The slot also takes the Android form, with exactly `type`, `format` and `chain`.
 
 The release-build mark, when verified, is recorded only at grant and appears in T's `devices_read`, not in C's prompt.
 
-C builds the confirmation prompt from the immutable selected devices and opened window, not caller-supplied prompt text. It shows the code, D's name, platform and short fingerprint, T's name, and the access category: “<T name>'s standard phone access” or “<T name>'s standard desktop app access.” For a phone, say its vault actions wait for confirmation on T; for a desktop app, say they may wait, because T doesn't tell C whether its pairing with C already allowed them. C neither lists individual operations nor receives a profile id or descriptor. Use the system confirmation prompt; typed confirmation is only for a platform without one. Cancellation, timeout or loss of the prompt is decline, not consent. On D, show the independently computed code (never an echo), the class, the name of T that the person selected, and the confirmer name bound into the window. D's protection against a fake T is the person's comparison with the genuine C screen. D's user must see the matching code on C before answering match; an assertion by T is not a substitute for that comparison.
+C builds the confirmation prompt from the immutable selected devices and opened window, not caller-supplied prompt text. It shows the code, D's name, platform and short fingerprint, T's name, and the access category: “<T name>'s standard phone access” or “<T name>'s standard desktop app access.” For a phone, say that it needs a confirmation on T to use sign-ins and keys; for a desktop app, say that it may need one, because T doesn't tell C whether its pairing with C already allowed them. C neither lists individual operations nor receives a profile id or descriptor. Use the system confirmation prompt; typed confirmation is only for a platform without one. Cancellation, timeout or loss of the prompt is decline, not consent. On D, show the independently computed code (never an echo), the class, the name of T that the person selected, and the confirmer name bound into the window. D's protection against a fake T is the person's comparison with the genuine C screen. D's user must see the matching code on C before answering match; an assertion by T is not a substitute for that comparison.
 
 C sends one `remote_pair_confirm` for the exact live `(window_id, generation, transcript_hash)` received in `remote_pair_code` on the opening session. The decision is `confirm` or `decline`. D sends one `remote_pair_match` after the reveal and optional proof, with a JSON boolean; a negative answer grants nothing. T can receive the two answers in either order. The affirmative frames assert each endpoint's local decision; a `granted` alone does not prove to D that a person compared the codes.
 
@@ -592,6 +592,16 @@ the key, and so does D's removal from the account. A vouch does not attest D's
 later sessions or give them a `build_class`. B asks its operator nothing at that
 moment. The question with which A got the permission for apps already said that
 such an app can confirm things on B.
+
+**After the computer that added a device is gone.** Here A is the
+computer that added an app or phone, and B the computer that it was added to. The
+app or phone is paired with B in its own right. Unpairing A on B, or withdrawing
+A's permission, ends neither that pairing nor the approval key registered for it:
+the app or phone keeps its access and goes on answering what B asks. B therefore
+names the devices that A added when a person unpairs A, so that the person can
+unpair them too. Settings that a device signs for every computer of the account
+are stricter: B accepts them from a vouched key only while the computer that
+vouched for it is verified on B and has the permission for apps.
 
 **Half-paired and status.** If D recorded its match but lost the result, it remains unpinned and may keep only the attempt's id, generation, transcript hash, authenticated T key and its own match. This is a lookup receipt, never resumable ceremony state or nonces. D does not keep a receipt after a ceremony `not_granted` or `bye`; it deletes an existing receipt on a status `not_granted`. D offers **Check status** separately while holding a receipt. **Start pairing** always supersedes and deletes any old receipt before starting, regardless of status availability.
 
@@ -652,8 +662,8 @@ specified in push-wire's **Local batch management on C**.
 Build the confirmation from C's own records, not caller
 text. Name D with its short fingerprint and every T by name, adding a T's short
 fingerprint if two targets have the same name. Say that each T gives its
-standard access for D's class. For a phone, say that vault actions wait for
-confirmation on each T; for an app, that they may, because T doesn't tell C
+standard access for D's class. For a phone, say that each T still has to confirm
+sign-ins and keys; for an app, that it may have to, because T doesn't tell C
 whether its pairing with C already allowed them. An
 unavailable, cancelled, lost or timed-out prompt outside that typed-confirmation
 flow declines the batch without

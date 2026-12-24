@@ -2543,10 +2543,17 @@ attest-only window callosum checks the four words before asking the operator.
 Callosum requests per-call approval via `ModuleHandle::confirm_enrollment` (an
 `operator.confirm` with kind `"enrollment"`, which the daemon always prompts
 for) on the original caller route. The prompt is
-`Pair "Phone" (key 4744 56dd) as a phone with "mobile" access?`; its registry
-device name and operator-chosen profile group pass through
-`fed_core::pairing::display_safe`, and its short key is the first eight
-fingerprint characters. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. The prompt never includes the words. Set a consumer call
+`Pair "Phone" (key 4744 56dd) as a phone with "mobile" access? It can then use sign-ins and keys and confirm things here.`
+The last sentence stands in every question about a `phone` or an `app`, because
+the yes allows this whatever group the device gets. It is missing for a `sim`,
+which gets neither, and for an Android phone whose proof was refused: there the
+question says why the phone can't approve. An attest-only window asks
+`Record a verified release build for "Phone" (key 4744 56dd)? It can then use sign-ins and keys and confirm things here.`
+The registry device name and the operator-chosen profile group pass through
+`fed_core::pairing::display_safe`, and the short key is the first eight
+fingerprint characters. If a prompt would exceed the daemon's 200-scalar limit,
+the names of the device and of the group are shortened with an ellipsis, the
+longest first; everything else stays whole. The prompt never includes the words. Set a consumer call
 timeout of at least 300 seconds for this operation (the SDK's operator-confirm
 deadline is 290 seconds).
 
@@ -2712,7 +2719,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v10/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v11/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -2764,9 +2771,9 @@ ever reaches a local caller: `callosum.unpair` is never federated, so it never
 passes through the federation relay's reserved `fed_*` error handling. A
 storage failure receives
 `fed_target_unavailable`; its message says whether the profile entry was
-already removed, and calling unpair again finishes the retirement. Retiring the
-row also drops the peer's registry name until the next registry sync, so the
-computer can be missing from `pairing_candidates_read` until then.
+already removed, and calling unpair again finishes the retirement. What the
+account says about the device stays, so an unpaired computer that is still in the
+account is at once `available` in `pairing_candidates_read`.
 
 ## Local computer pairing ceremony: `callosum.pairing_computer_open`, `pairing_computer_watch`, `pairing_computer_confirm`, `pairing_cancel`
 
@@ -2804,7 +2811,7 @@ each change, and ends after a terminal state. An unknown id receives
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
-| `failed` (terminal) | `reason` | See below |
+| `failed` (terminal) | `reason`, `old_device` (only with `machine_already_paired`) | See below |
 
 `reason` is exactly one of `commit_mismatch`, `protocol` (a frame refused
 under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
@@ -2814,9 +2821,19 @@ broke or timed out), `peer_failed` (the other computer's
 `fed_pairing_failed`, or the connection dropped mid-exchange),
 `interrupted` (the window was owned or consumed when this computer restarted
 or shut down, or a local store write failed after the claim; nothing reopens
-it) and `grant_withdrawn` (the local grant committed, but the other computer
+it), `grant_withdrawn` (the local grant committed, but the other computer
 was unpaired, removed from the account or retired before its admission took effect; the
-other computer is sent `fed_pairing_failed`).
+other computer is sent `fed_pairing_failed`) and `machine_already_paired`.
+
+`machine_already_paired` means that another device paired here has the other
+computer's machine id. That is usually the same computer under its old key, for
+example after it was set up again. `old_device: {name, fingerprint}` is that
+device; it is missing once the device is unpaired. Nothing here can tell an old
+key from a second computer that was copied from the first, so callosum never
+removes the old device itself: the person unpairs it and starts again. The other
+computer is sent `fed_pairing_failed`. It has usually saved its own half by then
+and shows `paired`; otherwise it shows `peer_failed`. In both cases its half has
+to be unpaired too before the next attempt.
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
 "match": <boolean>, "allow_remote_pairing": <optional boolean>, "app": <optional object>}` and replies
@@ -3044,7 +3061,8 @@ new device's side of the ceremony.
   see [What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows).
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
-  phone or app's hold and replies `{}`. A Locked-level refusal
+  phone or app's hold and replies `{}`. The question is
+  `Allow the device with key <8 hex> to use sign-ins and keys here?`. A Locked-level refusal
   (`operator_presence_unavailable` with reason `app_only`) is
   `fed_operator_app_only`:
   `This computer's safety level allows this change only from the Alfonso app.` If the target reports the platform does not
@@ -3210,9 +3228,9 @@ not admit a caller as D.
    Neither shape takes a class, target list or prompt text.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
-   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still confirms its vault actions.`
-   For a desktop app, the last sentence is `Each may still confirm its vault
-   actions.`, because a target may have allowed them when it paired with C.
+   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still has to confirm sign-ins and keys.`
+   For a desktop app, the last sentence is `Each may still have to confirm sign-ins
+   and keys.`, because a target may have allowed them when it paired with C.
    A target's name is followed by `(key <8 hex>)` only if another target has the
    same name, ignoring case. A name that isn't display-safe or contains a quote
    is replaced by the first 8 hex digits of its key. The text is for people and
@@ -3221,7 +3239,7 @@ not admit a caller as D.
     (`operator.confirm.review/v1`) instead of a system prompt or typed approval.
     Before asking, C checks that Alfonso can show a review on this computer or
     a paired device. The review title and summary are identical:
-    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to <N> computers? Each still confirms its vault actions.`
+    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to <N> computers? Each still has to confirm sign-ins and keys.`
     with the same change for a desktop app.
     The **Device** section gives D's name, system and short key. The **Computers**
     section lists every frozen target in order, applying the same rules for unsafe
@@ -4549,3 +4567,4 @@ the test-vector set that publishes them.
 | Route names, budgets | `platform_token` in the answers of `GET /v1/push/device/{target}`, `callosum.push_device_read` and `callosum.push_targets_read` is a name for the route now, no longer the phone's address (§3.1b). A phone takes up to 480 alerts and 480 silent messages per hour from all senders together (§4.3a). No message changes its shape. |
 | Reasons for a missing confirmation | `detail.reason` can be `account_without_password` as well ([Why a confirmation is missing](#why-a-confirmation-is-missing)). Such a refusal had `unavailable` before. |
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |
+| `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |

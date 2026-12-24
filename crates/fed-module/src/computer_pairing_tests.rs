@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v10";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v11";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1212,6 +1212,36 @@ async fn ceremony_cases() -> Vec<Case> {
     cases
 }
 
+/// A pairing that failed because the other computer is still paired here under
+/// another key, and the same after that device was unpaired.
+async fn machine_already_paired_cases() -> Vec<Case> {
+    let f = Fixture::new();
+    let _pairing = synced_registry(&f);
+    let hub = ceremony_hub(&f);
+    let window = hub.open(available()).unwrap().id;
+    let conn = rusqlite::Connection::open(&f.path).unwrap();
+    let machine = "c".repeat(32);
+    for (change, parameters) in [
+        ("UPDATE roster SET peer_machine_id = ?2 WHERE peer_pubkey_hex = ?1", [paired().to_hex(), machine.clone()]),
+        ("INSERT OR REPLACE INTO paired_devices (public_key_hex, name, bind_session) VALUES (?1, ?2, 'fed-peer-old')", [paired().to_hex(), "Build box".into()]),
+        ("UPDATE cpair_windows SET state = 'failed', end_detail = 'machine_already_paired', peer_machine_id = ?2 WHERE target_pubkey_hex = ?1", [available().to_hex(), machine]),
+    ] {
+        assert_eq!(conn.execute(change, parameters).unwrap(), 1, "{change}");
+    }
+    hub.test_publish_end(window).await;
+    let mut cases = Vec::new();
+    for id in [
+        "watch_failed_machine_already_paired",
+        "watch_failed_machine_unpaired_since",
+    ] {
+        let watching = start_watch(&hub, direct(), watch_request(window));
+        let events = watching.finish(Vec::new()).await;
+        cases.push(watch_case(id, watch_request(window), events));
+        crate::store::rdv_cli_unpair_device(&f.path, paired()).unwrap();
+    }
+    cases
+}
+
 /// A safety level that never changes.
 struct SameLevel;
 
@@ -1730,11 +1760,12 @@ async fn generated_cases() -> String {
         .await,
     );
     cases.extend(alfonso_cases().await);
+    cases.extend(machine_already_paired_cases().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v10",
+            version: "computer-pairing-ops-v11",
             cases,
         })
         .unwrap()
@@ -1820,11 +1851,22 @@ async fn vectors_match_production() {
     .unwrap();
     let v9 = v9["cases"].as_array().unwrap();
     assert_eq!(v9.len(), v5.len() + 2);
-    assert_eq!(cases.len(), v9.len() + 11);
+    let v10: Value = serde_json::from_slice(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/computer-pairing-ops-v10/cases.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let v10 = v10["cases"].as_array().unwrap();
+    assert_eq!(v10.len(), v9.len() + 11);
+    assert_eq!(v10[..v9.len()], v9[..], "v10 starts with v9");
+    assert_eq!(cases.len(), v10.len() + 2);
     assert_eq!(
-        cases[..v9.len()],
-        v9[..],
-        "v10 only adds cases to the end of v9"
+        cases[..v10.len()],
+        v10[..],
+        "v11 only adds cases to the end of v10"
     );
     for (now, before) in cases.iter().zip(v5) {
         let mut previous_shape = now.clone();

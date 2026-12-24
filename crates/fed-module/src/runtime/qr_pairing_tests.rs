@@ -285,6 +285,11 @@ impl Phone {
             words,
         }
     }
+    /// A scan that the computer must not answer.
+    pub(crate) async fn scan_is_refused(computer: PublicKey, secret: &[u8; 32], addr: SocketAddr) {
+        let (_, msg) = first_to(computer, secret);
+        zero_bytes(addr, &msg).await;
+    }
     async fn stray(&mut self) {
         let frame = fed_core::frame::encode_frame(
             br#"{"type":"call","id":"stray","module":"private","tool":"mutate"}"#,
