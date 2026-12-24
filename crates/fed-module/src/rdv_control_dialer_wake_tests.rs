@@ -31,6 +31,10 @@ impl Waiting {
         base.store.roster_commit(peer, verified()).unwrap();
         let mut waiting = Self::start(root, &base, peer);
         waiting.list(online).await;
+        // The dialer can read the new row before the notice about it, and then
+        // starts its first dial again. The paused clock moves on only when it has
+        // done so; `asks` skips the request of the dial that was given up.
+        sleep(Duration::from_millis(1)).await;
         waiting
     }
 
@@ -126,12 +130,16 @@ impl Waiting {
     /// The next time the dialer asks for a relay, and how long that took.
     async fn asks(&mut self) -> (RelayOpenRequest, Duration) {
         let start = Instant::now();
-        let request = tokio::time::timeout(Duration::from_secs(120), self.requests.recv())
-            .await
-            .expect("the dialer asks for a relay")
-            .unwrap();
-        assert_eq!(request.peer, self.peer);
-        (request, start.elapsed())
+        loop {
+            let request = tokio::time::timeout(Duration::from_secs(120), self.requests.recv())
+                .await
+                .expect("the dialer asks for a relay")
+                .unwrap();
+            assert_eq!(request.peer, self.peer);
+            if !request.response.is_closed() {
+                return (request, start.elapsed());
+            }
+        }
     }
 
     fn refuse(request: RelayOpenRequest) {

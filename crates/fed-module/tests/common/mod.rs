@@ -433,7 +433,8 @@ fn prepare_callosum_fixture(config: &mut Value, rig: &Path) {
     }
     let mut limits = serde_json::Map::new();
     let mut verified = Vec::new();
-    if let Some(peers) = fixture["peers"].as_array_mut() {
+    // Not `fixture["peers"]`, which would add a `null` to a rig without devices.
+    if let Some(peers) = fixture.get_mut("peers").and_then(Value::as_array_mut) {
         for peer in peers {
             let peer = peer.as_object_mut().expect("fixture peer");
             if let Some(verified_bit) = peer.remove("verified") {
