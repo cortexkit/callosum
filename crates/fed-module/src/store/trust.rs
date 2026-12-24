@@ -299,6 +299,8 @@ fn export_table_rows(
     let roster_unbound =
         spec.name == "roster" && !table_has_column(conn, "roster", "peer_machine_id")?;
     let class_missing = spec.name == "roster" && !table_has_column(conn, "roster", "device_class")?;
+    let gone_missing =
+        spec.name == "roster" && !table_has_column(conn, "roster", "gone_from_account")?;
     let approval_missing =
         spec.name == "peer_sharing" && !table_has_column(conn, "peer_sharing", "approval_kind")?;
     let mut attest_missing = Vec::new();
@@ -319,6 +321,8 @@ fn export_table_rows(
         .map(|column| {
             if approval_missing && *column == "approval_kind" {
                 "'snapshot'"
+            } else if gone_missing && *column == "gone_from_account" {
+                "0"
             } else if (roster_unbound && *column == "peer_machine_id")
                 || (class_missing && *column == "device_class")
                 || attest_missing.contains(column)
@@ -564,6 +568,7 @@ fn validate_trust_document(document: &TrustDocument) -> Result<(), StoreError> {
                                 | "attest_public_key"
                                 | "attest_counter"
                                 | "build_class"
+                                | "gone_from_account"
                         )
             };
             let expected_len = spec
@@ -845,6 +850,11 @@ fn prepared_trust_rows(
                                 if is_remote_pair_trust_table(spec.name)
                                     && *column == "pairing_generation" =>
                             {
+                                Ok(rusqlite::types::Value::Integer(0))
+                            }
+                            // An older document doesn't say it, so the first
+                            // list after the restore does.
+                            TrustSqlValue::Null if *column == "gone_from_account" => {
                                 Ok(rusqlite::types::Value::Integer(0))
                             }
                             TrustSqlValue::Null => Ok(rusqlite::types::Value::Null),

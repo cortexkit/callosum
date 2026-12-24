@@ -888,6 +888,8 @@ enum PeerOrigin {
 enum PeerMembershipStatus {
     Allowed,
     Unpaired,
+    /// The account doesn't list the device any more.
+    Removed,
     Refused,
 }
 

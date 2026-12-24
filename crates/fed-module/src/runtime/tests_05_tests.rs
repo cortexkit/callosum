@@ -86,6 +86,7 @@
                 reenrollment_enrollment_id: Some("enrollment-9".into()),
                 resync_required: false,
                 device_class: None,
+                gone_from_account: false,
             },
             false,
         );
@@ -108,6 +109,7 @@
             reenrollment_enrollment_id: Some("enrollment-10".into()),
             resync_required: false,
             device_class: None,
+            gone_from_account: false,
         });
         assert!(
             admits(&router, &mut accepted_rx, &peer_key, Duration::from_secs(30)).await,

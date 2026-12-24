@@ -117,9 +117,14 @@ async fn port() -> TcpListener {
 fn paired_store(name: &str, device: PublicKey, class: DeviceClass) -> (PathBuf, Arc<FedStore>) {
     let root = temp_dir(name);
     let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-    let mut paired = RosterEntry::local(LocalTrust::Verified, 1);
-    paired.device_class = Some(class);
-    store.roster_upsert(device, paired).unwrap();
+    let paired = store
+        .roster_upsert(device, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    // An upsert never writes the class; only a pairing does.
+    let (path, version) = (store_path(&root), paired.roster_version);
+    crate::store::roster_cli_set_class(&path, device, version, None, class.as_str()).unwrap();
+    let paired = store.roster_entry(device).unwrap().unwrap();
+    assert_eq!(paired.device_class, Some(class));
     (root, store)
 }
 
@@ -256,17 +261,33 @@ struct Pair {
 }
 
 impl Pair {
-    async fn start() -> Self {
-        let keys = [(); 2].map(|()| Arc::new(DeviceKeypair::generate().unwrap()));
+    /// Starts so many pairs at the same moment. Their stores are made before
+    /// that, because it takes seconds on a slow disk and holds up the threads on
+    /// which the other pairs dial.
+    async fn start_many<const N: usize>() -> [Self; N] {
+        let stores = [(); N].map(|()| {
+            let keys = [(); 2].map(|()| Arc::new(DeviceKeypair::generate().unwrap()));
+            let stores = [1, 0].map(|other: usize| {
+                paired_store("two-computers", keys[other].public(), DeviceClass::Computer)
+            });
+            (keys, stores)
+        });
+        let mut pairs = Vec::new();
+        for (keys, stores) in stores {
+            pairs.push(Self::start(keys, stores).await);
+        }
+        pairs.try_into().ok().unwrap()
+    }
+
+    async fn start(keys: [Arc<DeviceKeypair>; 2], stores: [(PathBuf, Arc<FedStore>); 2]) -> Self {
         let listeners = [port().await, port().await];
         let networks = [
             Network::to(listeners[0].local_addr().unwrap(), port().await),
             Network::to(listeners[1].local_addr().unwrap(), port().await),
         ];
         let mut computers = Vec::new();
-        for (index, listener) in listeners.into_iter().enumerate() {
+        for (index, (listener, (root, store))) in listeners.into_iter().zip(stores).enumerate() {
             let other = keys[1 - index].public();
-            let (root, store) = paired_store("two-computers", other, DeviceClass::Computer);
             let address = networks[1 - index].address;
             let running =
                 Instance::serve(&keys[index], &store, &root, other, Some(address), listener).await;
@@ -325,9 +346,8 @@ impl Pair {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_computers_that_dial_each_other_at_once_agree_on_one_connection() {
     let mut runs = tokio::task::JoinSet::new();
-    for _ in 0..8 {
-        runs.spawn(async {
-            let pair = Pair::start().await;
+    for pair in Pair::start_many::<8>().await {
+        runs.spawn(async move {
             let took = pair.settled().await;
             let made = [0, 1].map(|to| pair.networks[to].made.load(Ordering::SeqCst));
             pair.stop().await;
@@ -348,9 +368,8 @@ async fn two_computers_that_dial_each_other_at_once_agree_on_one_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_computers_are_connected_again_soon_after_one_changed_its_network() {
     let mut runs = tokio::task::JoinSet::new();
-    for _ in 0..8 {
-        runs.spawn(async {
-            let pair = Pair::start().await;
+    for pair in Pair::start_many::<8>().await {
+        runs.spawn(async move {
             pair.settled().await;
             for network in &pair.networks {
                 network.lose(Event::LostForTheDialer);

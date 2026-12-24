@@ -2176,4 +2176,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    // Whether the account that named a device last still lists it. 1 takes the
+    // trust from the device and leaves its pairing in place. Only a list that
+    // arrives after this step can say so, hence the default.
+    Migration {
+        version: GONE_DEVICE_SCHEMA,
+        statements: "
+            ALTER TABLE roster ADD COLUMN gone_from_account INTEGER NOT NULL DEFAULT 0
+                CHECK (gone_from_account IN (0, 1));
+        ",
+    },
 ];

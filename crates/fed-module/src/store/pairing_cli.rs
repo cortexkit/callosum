@@ -896,9 +896,11 @@ pub(super) fn roster_cli_compare_and_grant_tx(
                 // `account`, `org`, `membership_epoch` and `grant_ref` while
                 // its provenance flipped to local.
                 //
-                // Local trust is account-indifferent by design — it is why a
-                // device that moves between rendezvous accounts keeps its
-                // pairing — and a local row carrying an account id breaks that
+                // Local trust doesn't depend on an account by design — it is why
+                // a device that moves between rendezvous accounts keeps its
+                // pairing — with one exception: a device that an account has named
+                // isn't trusted once that account says that it is gone (see
+                // `gone_device`). A local row carrying an account id breaks that
                 // silently, surfacing later as an admission refusal with no
                 // visible cause.
                 //

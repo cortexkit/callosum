@@ -271,7 +271,9 @@ fn fleet_records_conn(
         (SELF_REGISTERED, None) => Ok(peer_hex == LOCAL_DESKTOP_OWNER
             || eligible_pairing_counter(conn, peer_hex, |class| class == DeviceClass::Phone)?
                 .is_some()),
-        (VOUCHED, Some(voucher)) => voucher_can_confirm(conn, voucher),
+        (VOUCHED, Some(voucher)) => Ok(
+            voucher_can_confirm(conn, voucher)? && !super::gone_device::is_gone(conn, peer_hex)?
+        ),
         _ => Ok(false),
     }
 }
@@ -590,10 +592,19 @@ pub(super) fn keys_ending_with_trust_reset(
     peer_hex: &str,
     next: Provenance,
 ) -> rusqlite::Result<Option<std::collections::BTreeSet<Vec<u8>>>> {
-    if next != Provenance::Local(LocalTrust::Pending)
-        || !super::roster::roster_entry_conn(conn, peer_hex)?
-            .is_some_and(|current| current.effective_verified())
-    {
+    if next != Provenance::Local(LocalTrust::Pending) {
+        return Ok(None);
+    }
+    // A device that the account stopped listing keeps its verified row and its
+    // key, so its new enrollment ends them as well.
+    let is_verified = super::roster::roster_entry_conn(conn, peer_hex)?.is_some_and(|current| {
+        RosterEntry {
+            gone_from_account: false,
+            ..current
+        }
+        .effective_verified()
+    });
+    if !is_verified {
         return Ok(None);
     }
     eligible_keys_before_removal(conn, peer_hex).map(Some)
@@ -841,6 +852,51 @@ pub(super) fn drop_listed_key(
         pairing_id,
         reason: KeyLoss::Revoked,
     }))
+}
+
+/// Keeps the records of approval keys right while a device stops counting, or
+/// counts again, without a new pairing. The key stays with the pairing. What it
+/// signed while the device didn't count never becomes valid, so the key counts
+/// only from the moment when the device is back. The same goes for the keys of
+/// apps that a computer vouched for, when it's that computer that was gone.
+pub(super) struct StandingChange {
+    voucher: Option<bool>,
+    counted: std::collections::BTreeSet<Vec<u8>>,
+}
+
+impl StandingChange {
+    /// Call it before the device's roster row changes.
+    pub(super) fn begin(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<Self> {
+        Ok(Self {
+            voucher: voucher_before(conn, peer_hex)?,
+            counted: eligible_keys_before_removal(conn, peer_hex)?,
+        })
+    }
+
+    /// Call it after the change, in the same transaction.
+    pub(super) fn finish(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        peer_hex: &str,
+        gone: bool,
+    ) -> rusqlite::Result<()> {
+        voucher_after(tx, peer_hex, self.voucher)?;
+        let now = sql_integer(now_unix_ms())?;
+        if gone {
+            for key in &self.counted {
+                record_removal(tx, key, now, true)?;
+            }
+            return Ok(());
+        }
+        for key in eligible_keys_before_removal(tx, peer_hex)? {
+            tx.execute(
+                "UPDATE consent_keys SET fleet_since_ms = ?3
+                 WHERE peer_pubkey_hex = ?1 AND public_key = ?2",
+                rusqlite::params![peer_hex, key, fleet_restart_ms(tx, &key, now)?],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Retire the peer's keys, or just those outside the pairing being kept.

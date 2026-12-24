@@ -359,6 +359,7 @@ impl RemotePairHub {
             let Some(row) = store.paired_devices_snapshot()?.into_iter().find(|row| {
                 row.entry.device_class == Some(DeviceClass::Computer)
                     && row.entry.provenance == Provenance::Local(LocalTrust::Verified)
+                    && row.entry.effective_verified()
                     && !row.entry.resync_required
                     && !row.tombstoned
                     && row.key.fingerprint() == fingerprint

@@ -91,6 +91,24 @@ pub(crate) struct PollFloor {
     delay: Duration,
 }
 
+/// The person wants to stop a join after it was approved. The service then has the computer in
+/// the account and refuses every withdrawal.
+pub(crate) const CANNOT_STOP: &str =
+    "This computer is in your account already, so this join can't be stopped. To finish it, run \
+     ck account login. To take the computer off the account instead, remove it on another device \
+     of yours.";
+
+/// The same for a join that can't be finished either, because this computer refuses what the
+/// service handed out.
+const ONLY_REMOVAL_ENDS_IT: &str =
+    "This computer is in your account already, so this join can't be stopped here. To end it, \
+     remove the computer from the account on another device of yours.";
+
+/// What the person hears wherever a sign-in that can never be completed is in the way.
+const LOST_SIGN_IN: &str =
+    "this computer's sign-in can't be completed, because a key that belongs to it is gone; run ck \
+     callosum join cancel";
+
 /// Refused: the step cannot succeed with this input or in this state.
 pub const REFUSED: &str = "fed_join_refused";
 
@@ -184,6 +202,8 @@ pub(crate) enum RefusalReason {
     Ended,
     /// The account presents another signing key than the one this computer knows.
     AccountKeyMismatch,
+    /// The join was approved, so it can't be stopped here any more.
+    AlreadyActive,
 }
 
 enum JoinError {
@@ -195,8 +215,8 @@ enum JoinError {
 }
 
 use RefusalReason::{
-    AccountKeyMismatch, AlreadyJoined, AlreadyWaiting, Ended, InvalidRequest, Mismatch,
-    NoMachineKey, NoMaterial,
+    AccountKeyMismatch, AlreadyActive, AlreadyJoined, AlreadyWaiting, Ended, InvalidRequest,
+    Mismatch, NoMachineKey, NoMaterial,
 };
 
 fn refused(reason: RefusalReason, message: impl Into<String>) -> JoinError {
@@ -295,8 +315,8 @@ pub(crate) async fn in_flight(context: &Arc<Context>) -> Result<bool, String> {
     }
 }
 
-/// The saved request to join. One that can't be read is refused with the way out, because
-/// trying again doesn't help.
+/// The saved request to join. One that can't be read, or whose sign-in can't be completed, is
+/// refused with the way out, because trying again doesn't help.
 async fn saved_request(
     context: &Arc<Context>,
     client: &EnrollmentClient,
@@ -306,6 +326,7 @@ async fn saved_request(
         Err(EnrollmentError::Invalid(_)) if request_is_unreadable(context).await? => {
             Err(refused(Mismatch, UNREADABLE_REQUEST))
         }
+        Err(EnrollmentError::SealingKeyLost) => Err(refused(Mismatch, LOST_SIGN_IN)),
         Err(error) => Err(unavailable(error)),
     }
 }
@@ -842,7 +863,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         }
         Err(error @ EnrollmentError::ActiveCredentialMismatch) => Err(refused_enrollment(
             Mismatch,
-            format!("{error}; stop this join with ck callosum join cancel"),
+            format!("{error}. {ONLY_REMOVAL_ENDS_IT}"),
             &enrollment_id,
         )),
         Err(error @ EnrollmentError::AccountKeyMismatch { .. }) => {
@@ -855,7 +876,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
                      accept-new-key. If you didn't, stop and ask for help."
                         .to_owned()
                 } else {
-                    format!("{error}; stop this join with ck callosum join cancel")
+                    format!("{error}. {ONLY_REMOVAL_ENDS_IT}")
                 },
                 &enrollment_id,
             ))
@@ -872,7 +893,12 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
     let client = client(context);
     let mut stopped = false;
     let mut note = None;
-    let waiting = match saved_request(context, &client).await {
+    let saved = saved_request(context, &client).await;
+    let enrollment_id = match &saved {
+        Ok(Some(saved)) => Some(saved.enrollment.enrollment_id.clone()),
+        _ => None,
+    };
+    let waiting = match saved {
         Ok(Some(saved)) if saved.enrollment.roster != "pair" => {
             return Err(refused(
                 AlreadyWaiting,
@@ -880,7 +906,8 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
             ));
         }
         Ok(saved) => saved.is_some(),
-        // Nobody can tell which kind it is. It blocks every other one, so it ends here.
+        // Nobody can tell which kind it is, or it can never be completed. It blocks every other
+        // one, so it ends here.
         Err(JoinError::Refused(..)) => true,
         Err(error) => return Err(error),
     };
@@ -891,6 +918,13 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
                 reason: TerminalReason::Unconfirmed,
                 message,
             }) => note = Some(message),
+            Err(EnrollmentError::AlreadyActive) => {
+                return Err(JoinError::Refused(
+                    AlreadyActive,
+                    CANNOT_STOP.into(),
+                    enrollment_id.map(|id| json!({ "enrollment_id": id })),
+                ))
+            }
             Err(error) => return Err(unavailable(error)),
         }
         stopped = true;

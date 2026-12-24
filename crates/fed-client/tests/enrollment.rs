@@ -596,6 +596,7 @@ async fn cloud_enrollment_vectors_match_client_requests() {
 struct LimitedPush {
     keys: Mutex<Vec<PublicKey>>,
     limit: usize,
+    unreachable: Mutex<bool>,
 }
 
 impl LimitedPush {
@@ -603,6 +604,7 @@ impl LimitedPush {
         Self {
             keys: Mutex::default(),
             limit,
+            unreachable: Mutex::default(),
         }
     }
 }
@@ -619,6 +621,9 @@ impl PushSealProvider for LimitedPush {
     }
 
     fn find_staged(&self, hex: &str) -> Result<Option<PublicKey>, StoreError> {
+        if *self.unreachable.lock().unwrap() {
+            return Err(store_failure());
+        }
         Ok(self
             .keys
             .lock()
@@ -1434,6 +1439,126 @@ fn members_added_by_a_newer_version_are_ignored_in_a_saved_request() {
     )
     .unwrap();
     assert_eq!(result.state, PairJoinState::Active);
+}
+
+/// Once a person has approved the request, the service refuses every withdrawal, and the same
+/// answer comes at every try. An app has to be able to tell the person what helps instead.
+#[tokio::test]
+async fn withdraw_says_that_the_request_was_approved_already() {
+    timeout(Duration::from_secs(30), async {
+        for (is_pair, refused_at_challenge) in [(true, false), (false, false), (false, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, store, mut approved) = pending_poll_fixture(&listener);
+            approved.state = "active".into();
+            approved.state_version = "2".into();
+            let peer = tokio::spawn(async move {
+                let path = format!("/v1/device/enrollments/{ENROLLMENT}");
+                let challenge = format!("POST {path}/proof/challenge HTTP/1.1");
+                let cancel = format!("POST {path}/cancel HTTP/1.1");
+                let reply = possession_challenge(&approved, "withdraw");
+                reply_enrollment_status(&listener, approved).await;
+                let refused = if refused_at_challenge {
+                    challenge
+                } else {
+                    exchange(&listener, &challenge, "staged", reply).await;
+                    cancel
+                };
+                let refusal = json!({"error":"enrollment_already_active"});
+                exchange_status(&listener, &refused, "staged", "409 Conflict", refusal).await;
+            });
+            let result = if is_pair {
+                client.withdraw_pair().await
+            } else {
+                client.withdraw().await
+            };
+            peer.await.unwrap();
+            assert!(
+                matches!(result, Err(EnrollmentError::AlreadyActive)),
+                "{result:?}"
+            );
+            assert!(
+                store.read_pending().unwrap().is_some(),
+                "the approved request must stay, so that it can be finished"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The saved record of a half-finished sign-in is in the way of every other one until it is
+/// completed. If its key is gone, nothing ever completes it, so the person can end it. A key store
+/// that doesn't answer says nothing about the key, and a key that is there ends nothing either.
+#[tokio::test]
+async fn withdraw_ends_a_sign_in_only_if_its_key_is_certainly_gone() {
+    for (key_store, gives_up) in [("gone", true), ("unreachable", false), ("present", false)] {
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let push = Arc::new(LimitedPush::new(1));
+        let store = Arc::new(Memory::default());
+        store.0.lock().unwrap().active = Some((token(&device, EXPIRY, "current"), pin()));
+        let key = push.stage().unwrap().to_hex();
+        store.mark_enrollment_submission(&key).unwrap();
+        let pending = PendingEnrollment {
+            enrollment: view(&device, false),
+            enrollment_token: "staged".into(),
+            enrollment_token_issued_at_ms: None,
+            // Nothing listens there, so whatever asks the service fails.
+            control_url: "http://127.0.0.1:9".into(),
+            push_seal_pubkey_hex: Some(key.clone()),
+        };
+        store
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        store.0.lock().unwrap().transition = Some(
+            serde_json::to_vec(&json!({
+                "credential": {"device_token": token(&device, EXPIRY, "next"),
+                    "account_signing_key": pin()},
+                "pending_enrollment_id": ENROLLMENT,
+                "push_seal_pubkey_hex": key,
+                "previous_push_seal_pubkey_hex": null,
+            }))
+            .unwrap(),
+        );
+        match key_store {
+            "gone" => push.discard_staged(&key).unwrap(),
+            "unreachable" => *push.unreachable.lock().unwrap() = true,
+            _ => {}
+        }
+        let client = staged_enrollment_client(store.clone(), device, push.clone());
+        if gives_up {
+            assert!(matches!(
+                client.saved_pending().await,
+                Err(EnrollmentError::SealingKeyLost)
+            ));
+        }
+        let error = client.withdraw().await.unwrap_err();
+        let given_up = matches!(
+            error,
+            EnrollmentError::Terminal {
+                reason: TerminalReason::Unconfirmed,
+                ..
+            }
+        );
+        assert_eq!(given_up, gives_up, "{key_store}: {error:?}");
+        assert_eq!(
+            store.read_transition().unwrap().is_none(),
+            gives_up,
+            "{key_store}"
+        );
+        assert_eq!(
+            store.read_pending().unwrap().is_none(),
+            gives_up,
+            "{key_store}"
+        );
+        assert_eq!(
+            store.uncertain_enrollment_keys().unwrap().is_empty(),
+            gives_up
+        );
+        if gives_up {
+            assert!(error.to_string().contains("remove this one there"));
+            assert!(client.saved_pending().await.unwrap().is_none());
+        }
+    }
 }
 
 /// What only this answer had is no reason to give a request up without the service.

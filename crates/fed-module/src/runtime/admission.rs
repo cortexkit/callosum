@@ -2343,6 +2343,8 @@ impl PeerAdmission {
                     admission_entry.as_ref(),
                 ) {
                     PeerMembershipStatus::Unpaired
+                } else if entry.gone_from_account {
+                    PeerMembershipStatus::Removed
                 } else {
                     PeerMembershipStatus::Refused
                 }

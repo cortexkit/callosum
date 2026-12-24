@@ -49,7 +49,10 @@ fn last_account(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>>
     Ok(None)
 }
 
-fn owner(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<Option<String>> {
+pub(super) fn owner(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT binding FROM rdv_peer_accounts WHERE peer_pubkey_hex = ?1",
         [peer_hex],
@@ -162,7 +165,8 @@ pub(super) struct Lineage<'a> {
 /// Move the device if this message does that, or note its first owner. Call it before anything
 /// of the message is compared with what is stored.
 ///
-/// A device whose ban ends by the move isn't trusted again by it: in the same transaction its
+/// A device whose ban ends by the move, or that the former account had stopped listing, isn't
+/// trusted again by it: in the same transaction its
 /// roster entry goes back to waiting for a pairing, exactly as after a rejoin of the same
 /// account. That entry is returned, so the caller can publish it after the commit. `lineage` is
 /// `None` for a removal, which leaves the device banned.
@@ -189,9 +193,17 @@ pub(super) fn claim_tx(
     // The pairing goes while the removal still counts, so nothing in this transaction ever sees
     // a trusted device without its ban.
     let reset = match lineage {
-        Some(lineage) if lineage.rejoined || ends_ban(tx, peer_hex)? => Some(
-            super::roster::reset_for_enrollment_tx(tx, peer_hex, lineage.enrollment_id)?,
-        ),
+        Some(lineage)
+            if lineage.rejoined
+                || ends_ban(tx, peer_hex)?
+                || super::gone_device::is_gone(tx, peer_hex)? =>
+        {
+            Some(super::roster::reset_for_enrollment_tx(
+                tx,
+                peer_hex,
+                lineage.enrollment_id,
+            )?)
+        }
         _ => None,
     };
     forget_tx(tx, peer_hex)?;

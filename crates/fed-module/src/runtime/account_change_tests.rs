@@ -631,3 +631,164 @@ async fn changes_that_no_longer_counted_do_not_count_after_an_account_change() {
     assert_eq!(usage(), before);
     computer.finish();
 }
+
+/// What `callosum.devices_read` and `callosum.paired_devices_read` say about the device.
+fn shown(computer: &Computer, peer: PublicKey) -> (serde_json::Value, bool) {
+    let inventory = computer.registry.devices_read().unwrap();
+    let trust = inventory["devices"][0]["trust"].clone();
+    let paired = computer.registry.paired_devices_read("ckbus").unwrap();
+    let paired = serde_json::to_string(&paired.unwrap()).unwrap();
+    (trust, paired.contains(&peer.fingerprint()))
+}
+
+/// The account removes a device that is paired here, and the removal itself never reaches this
+/// computer. Only the next device list shows that the device is gone.
+async fn a_missed_removal_ends_trust(label: &str, away: impl AsyncFnOnce(&Computer)) {
+    let computer = Computer::new(label);
+    let (peer, mut runtime) = computer.paired();
+    let first = computer.sign_in(FIRST);
+    assert!(
+        computer
+            .list(&[row(peer, "in-first", 40, OLD_ADDRESS)], &first)
+            .await
+    );
+    assert!(computer.trusted(peer) && runtime.admission.new_session_allowed());
+    assert_eq!(shown(&computer, peer), ("verified".into(), true));
+    away(&computer).await;
+    let first = computer.sign_in(FIRST);
+    while runtime.control_rx.try_recv().is_ok() {}
+    assert!(computer.list(&[], &first).await);
+    assert!(!computer.trusted(peer), "stored");
+    assert!(
+        !runtime.admission.effective_verified() && !runtime.admission.new_session_allowed(),
+        "the removed device can still connect"
+    );
+    assert!(!computer.shared.roster.effective_verified(peer));
+    // The manager of a running session hears of it, and ends the session.
+    let told = runtime.control_rx.try_recv();
+    assert!(matches!(told, Ok(PeerControl::RosterChanged(entry)) if entry.gone_from_account));
+    assert_eq!(shown(&computer, peer), ("tombstoned".into(), false));
+
+    // The next start reads the same from the store, also while the account can't be reached.
+    computer
+        .shared
+        .store
+        .record_removed_computer(FIRST.0, unix_now_ms())
+        .unwrap();
+    drop(runtime);
+    let peer_again = peer_for_tombstone_test(peer);
+    let runtime = computer
+        .registry
+        .add_peer_runtime(peer_again, PeerOrigin::StaticProfile);
+    assert!(!runtime.admission.new_session_allowed(), "after a start");
+    drop(runtime);
+    computer.finish();
+}
+
+/// This computer had been removed from the account as well. The service sends a removal only to the
+/// devices that are in the account at that time.
+#[tokio::test]
+async fn a_device_removed_while_this_computer_was_removed_is_not_trusted() {
+    a_missed_removal_ends_trust("missed-removal-removed", async |computer| {
+        computer
+            .shared
+            .store
+            .record_removed_computer(FIRST.0, unix_now_ms())
+            .unwrap();
+    })
+    .await;
+}
+
+/// This computer was in another account meanwhile.
+#[tokio::test]
+async fn a_device_removed_while_this_computer_was_in_another_account_is_not_trusted() {
+    a_missed_removal_ends_trust("missed-removal-elsewhere", async |computer| {
+        let second = computer.sign_in(SECOND);
+        assert!(computer.list(&[], &second).await);
+        assert_eq!(computer.registry.shared.roster.entries().len(), 1);
+    })
+    .await;
+}
+
+/// This computer was off for more than 90 days. The service keeps an undelivered removal no longer
+/// than that.
+#[tokio::test]
+async fn a_device_removed_while_this_computer_was_off_for_months_is_not_trusted() {
+    a_missed_removal_ends_trust("missed-removal-off", async |_| {}).await;
+}
+
+/// The account may list the device again. Under the same enrollment it was never removed, so its
+/// pairing holds. A new enrollment needs a new pairing, as after any removal, and so does an
+/// account that names the device for the first time.
+#[tokio::test]
+async fn a_device_that_is_listed_again_keeps_its_pairing_only_under_the_same_enrollment() {
+    for (label, as_list, trusted) in [
+        ("same", true, true),
+        ("same", false, true),
+        ("new", true, false),
+        ("new", false, false),
+        ("other account", true, false),
+        ("other account", false, false),
+    ] {
+        let case = format!("{label}, as a list: {as_list}");
+        let computer = Computer::new("listed-again");
+        let (peer, runtime) = computer.paired();
+        let first = computer.sign_in(FIRST);
+        let listed = row(peer, "in-first", 40, OLD_ADDRESS);
+        assert!(computer.list(std::slice::from_ref(&listed), &first).await);
+        assert!(computer.list(&[], &first).await);
+        assert!(!computer.trusted(peer) && !runtime.admission.effective_verified());
+
+        let (back, binding) = match label {
+            "same" => (listed, first),
+            "new" => {
+                let mut again = row(peer, "in-first-again", 42, NEW_ADDRESS);
+                again.reenrolled_after_tombstone = true;
+                (again, first)
+            }
+            _ => {
+                let second = computer.sign_in(SECOND);
+                assert!(computer.list(&[], &second).await);
+                (row(peer, "in-second", 1, NEW_ADDRESS), second)
+            }
+        };
+        if as_list {
+            assert!(computer.list(&[back], &binding).await);
+        } else {
+            computer.change(&back, &binding).await.unwrap();
+        }
+        assert_eq!(computer.trusted(peer), trusted, "{case}");
+        assert_eq!(runtime.admission.effective_verified(), trusted, "{case}");
+        assert_eq!(runtime.admission.new_session_allowed(), trusted, "{case}");
+        let entry = computer.shared.store.roster_entry(peer).unwrap().unwrap();
+        assert!(!entry.gone_from_account, "{case}");
+        // A device that waits for its pairing can be paired again, and is trusted then.
+        computer.pair_again(peer).await;
+        assert!(computer.trusted(peer) && runtime.admission.new_session_allowed());
+        drop(runtime);
+        computer.finish();
+    }
+}
+
+/// The service sends the removal record and the change of the list as two messages. The change
+/// alone has to be enough.
+#[tokio::test]
+async fn a_change_that_takes_a_device_out_of_the_list_ends_its_access() {
+    let computer = Computer::new("removed-change");
+    let (peer, mut runtime) = computer.paired();
+    let first = computer.sign_in(FIRST);
+    assert!(
+        computer
+            .list(&[row(peer, "in-first", 40, OLD_ADDRESS)], &first)
+            .await
+    );
+    while runtime.control_rx.try_recv().is_ok() {}
+    let withdrawn = computer.registry.withdraw_registry_peer(peer, first);
+    withdrawn.await.unwrap().unwrap();
+    assert!(!computer.trusted(peer) && !computer.banned(peer));
+    assert!(!runtime.admission.new_session_allowed());
+    let told = runtime.control_rx.try_recv();
+    assert!(matches!(told, Ok(PeerControl::RosterChanged(entry)) if entry.gone_from_account));
+    drop(runtime);
+    computer.finish();
+}

@@ -654,7 +654,7 @@ impl FedStore {
             let mut computers = Vec::new();
             {
                 let mut statement = tx.prepare(
-                    "SELECT provenance, device_class, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
+                    "SELECT provenance, device_class, peer_machine_id, gone_from_account FROM roster WHERE peer_pubkey_hex = ?1",
                 )?;
                 for &key in candidates {
                     let peer_hex = key.to_hex();
@@ -663,6 +663,7 @@ impl FedStore {
                             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                         let verified = RosterEntry {
                             provenance,
+                            gone_from_account: row.get(3)?,
                             ..RosterEntry::local(LocalTrust::Pending, 0)
                         }.effective_verified();
                         Ok((verified, row.get::<_, Option<DeviceClass>>(1)?, row.get(2)?))
@@ -1073,7 +1074,7 @@ impl FedStore {
         let result = with_pairing_write_transaction(self, |tx| {
             // The class is never written here (see `write_roster_entry_conn`);
             // return the stored one so the caller sees what the row holds.
-            entry.device_class = roster_entry_conn(tx, &peer_hex)?.and_then(|row| row.device_class);
+            keep_stored_facts(&mut entry, roster_entry_conn(tx, &peer_hex)?.as_ref());
             let current: Option<i64> = tx
                 .query_row(
                     "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
@@ -1177,7 +1178,7 @@ impl FedStore {
         let peer_hex = peer.to_hex();
         with_pairing_write_transaction(self, |tx| {
             let current = roster_entry_conn(tx, &peer_hex)?;
-            entry.device_class = current.as_ref().and_then(|row| row.device_class);
+            keep_stored_facts(&mut entry, current.as_ref());
             let next = current.as_ref().map_or(Ok(1), |current| {
                 current
                     .roster_version
@@ -1218,7 +1219,7 @@ impl FedStore {
                     .checked_add(1)
                     .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))
             })?;
-            desired.device_class = current.and_then(|row| row.device_class);
+            keep_stored_facts(&mut desired, current.as_ref());
             write_roster_entry_conn(tx, &peer_hex, &desired)?;
             let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
             Ok(RosterCasCommit::Applied {
@@ -1425,14 +1426,15 @@ impl FedStore {
             let mut statement = tx.prepare(counted_sql(&format!(
                 "SELECT provenance, roster_version, device_epoch, org, account,
                         membership_epoch, grant_ref, session_assertion_anchor_ms,
-                        reenrollment_enrollment_id, resync_required, device_class, peer_pubkey_hex
+                        reenrollment_enrollment_id, resync_required, device_class,
+                        gone_from_account, peer_pubkey_hex
                  FROM roster
                  WHERE provenance IN {ORG_PROVENANCES_SQL}
                  ORDER BY peer_pubkey_hex ASC"
             )))?;
             let projections = statement
                 .query_map([], |row| {
-                    Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
+                    Ok((row.get::<_, String>(12)?, row_to_roster_entry(row)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
@@ -1470,7 +1472,8 @@ impl FedStore {
             let mut statement = tx.prepare(counted_sql(&format!(
                 "SELECT provenance, roster_version, device_epoch, org, account,
                         membership_epoch, grant_ref, session_assertion_anchor_ms,
-                        reenrollment_enrollment_id, resync_required, device_class, peer_pubkey_hex
+                        reenrollment_enrollment_id, resync_required, device_class,
+                        gone_from_account, peer_pubkey_hex
                  FROM roster
                  WHERE provenance IN {ORG_PROVENANCES_SQL}
                    AND resync_required != ?1
@@ -1478,7 +1481,7 @@ impl FedStore {
             )))?;
             let projections = statement
                 .query_map(rusqlite::params![i64::from(required)], |row| {
-                    Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
+                    Ok((row.get::<_, String>(12)?, row_to_roster_entry(row)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             drop(statement);
@@ -1665,12 +1668,12 @@ pub(super) fn roster_entries_conn(
         "SELECT provenance, roster_version, device_epoch, org, account,
                 membership_epoch, grant_ref, session_assertion_anchor_ms,
                 reenrollment_enrollment_id, resync_required, device_class,
-                peer_pubkey_hex
+                gone_from_account, peer_pubkey_hex
          FROM roster ORDER BY peer_pubkey_hex ASC",
     )?;
     let rows = statement
         .query_map([], |row| {
-            Ok((row.get::<_, String>(11)?, row_to_roster_entry(row)?))
+            Ok((row.get::<_, String>(12)?, row_to_roster_entry(row)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     rows.into_iter()
@@ -1741,7 +1744,8 @@ pub(super) fn roster_entry_conn(
         counted_sql(
             "SELECT provenance, roster_version, device_epoch, org, account,
                 membership_epoch, grant_ref, session_assertion_anchor_ms,
-                reenrollment_enrollment_id, resync_required, device_class
+                reenrollment_enrollment_id, resync_required, device_class,
+                gone_from_account
          FROM roster WHERE peer_pubkey_hex = ?1",
         ),
         rusqlite::params![peer_hex],
@@ -1771,6 +1775,7 @@ fn row_to_roster_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RosterEntry>
         row.get(8)?,
         row.get::<_, i64>(9)? != 0,
         row.get(10)?,
+        row.get(11)?,
     )
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
@@ -1781,8 +1786,10 @@ fn row_to_roster_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RosterEntry>
 /// pairing, and only the class setters (the CLI's set-once update and the
 /// pairing writers) may change it, each under its own guard. The roster
 /// commit paths copy the stored class into the entry they return, so the
-/// returned value and the row agree. The destructuring below lists every
-/// field so that a new `RosterEntry` field cannot be silently left out.
+/// returned value and the row agree. `gone_from_account` is treated the same
+/// way: it says what the account's list says, whatever the trust of the pairing.
+/// The destructuring below lists every field so that a new `RosterEntry` field
+/// cannot be silently left out.
 fn write_roster_entry_conn(
     conn: &rusqlite::Transaction<'_>,
     peer_hex: &str,
@@ -1800,6 +1807,7 @@ fn write_roster_entry_conn(
         reenrollment_enrollment_id,
         resync_required,
         device_class: _,
+        gone_from_account: _,
     } = entry;
     let before = super::consent_key::voucher_before(conn, peer_hex)?;
     let ending_keys =
@@ -1860,6 +1868,12 @@ fn write_roster_entry_conn(
     super::consent_key::end_keys(conn, peer_hex, ending_keys)
 }
 
+/// Copy what a trust transition doesn't write from the stored row.
+fn keep_stored_facts(entry: &mut RosterEntry, stored: Option<&RosterEntry>) {
+    entry.device_class = stored.and_then(|row| row.device_class);
+    entry.gone_from_account = stored.is_some_and(|row| row.gone_from_account);
+}
+
 /// Send a device back to waiting for a pairing, under the enrollment it has in the account now.
 pub(super) fn reset_for_enrollment_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -1873,7 +1887,7 @@ pub(super) fn reset_for_enrollment_tx(
         .checked_add(1)
         .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
     let mut pending = RosterEntry::local(LocalTrust::Pending, version);
-    pending.device_class = current.and_then(|entry| entry.device_class);
+    keep_stored_facts(&mut pending, current.as_ref());
     pending.reenrollment_enrollment_id = Some(enrollment_id.to_owned());
     write_roster_entry_conn(tx, peer_hex, &pending)?;
     carry_forward_exposure_conn(tx, peer_hex)?;
@@ -1977,6 +1991,7 @@ fn decode_roster_entry(
     reenrollment_enrollment_id: Option<String>,
     resync_required: bool,
     device_class: Option<DeviceClass>,
+    gone_from_account: bool,
 ) -> Result<RosterEntry, StoreError> {
     let provenance = decode_provenance(provenance)?;
     Ok(RosterEntry {
@@ -1991,6 +2006,7 @@ fn decode_roster_entry(
         reenrollment_enrollment_id,
         resync_required,
         device_class,
+        gone_from_account,
     })
 }
 
@@ -2000,23 +2016,9 @@ pub fn roster_cli_effective_verified(
     peer_pubkey_hex: &str,
 ) -> Result<bool, StoreError> {
     let conn = open_read_only_store(path)?;
-    let provenance: Option<String> = conn
-        .query_row(
-            "SELECT provenance FROM roster WHERE peer_pubkey_hex = ?1",
-            rusqlite::params![peer_pubkey_hex],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| StoreError::Backend(format!("read roster authority: {error}")))?;
-    let Some(provenance) = provenance else {
-        return Ok(false);
-    };
-    let provenance = decode_provenance(&provenance)?;
-    Ok(RosterEntry {
-        provenance,
-        ..RosterEntry::local(LocalTrust::Pending, 0)
-    }
-    .effective_verified())
+    roster_entry_conn(&conn, peer_pubkey_hex)
+        .map(|entry| entry.is_some_and(|entry| entry.effective_verified()))
+        .map_err(|error| StoreError::Backend(format!("read roster authority: {error}")))
 }
 
 impl KeyOutcome {
@@ -2071,14 +2073,14 @@ fn learned_facts_conn(
         .prepare_cached(counted_sql(
             "SELECT provenance, roster_version, device_epoch, org, account,
          membership_epoch, grant_ref, session_assertion_anchor_ms,
-         reenrollment_enrollment_id, resync_required, device_class, peer_machine_id,
-         ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+         reenrollment_enrollment_id, resync_required, device_class, gone_from_account,
+         peer_machine_id, ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
         ))?
         .query_row([peer_hex], |row| {
             Ok((
                 row_to_roster_entry(row)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, i64>(12)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .optional()?

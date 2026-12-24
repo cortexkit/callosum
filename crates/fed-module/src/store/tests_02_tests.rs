@@ -53,6 +53,7 @@
     #[cfg(test)]
     mod consent_keys {
         include!("store_consent_key_tests.rs");
+        include!("gone_device_tests.rs");
     }
     #[cfg(test)]
     mod schema_indexes {

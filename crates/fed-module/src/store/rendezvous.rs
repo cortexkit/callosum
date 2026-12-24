@@ -7,6 +7,8 @@ pub(crate) struct RegistrySnapshotApplied {
     /// Devices whose ban from another account ended here, with the entry that makes them wait
     /// for a new pairing.
     pub reset: Vec<(PublicKey, RosterEntry)>,
+    /// Paired devices that this list stopped naming or names again.
+    pub standing: Vec<(PublicKey, RosterEntry)>,
 }
 
 pub(crate) struct RegistryRowApplied {
@@ -14,6 +16,8 @@ pub(crate) struct RegistryRowApplied {
     pub renamed: Option<String>,
     /// As in [`RegistrySnapshotApplied::reset`].
     pub reset: Option<RosterEntry>,
+    /// The row of a paired device that the account lists again.
+    pub standing: Option<RosterEntry>,
 }
 
 pub(super) fn registry_row_serves(
@@ -324,16 +328,16 @@ impl FedStore {
     /// still has a roster row is kept, whatever its trust state, because the
     /// snapshot purge keeps it too; an unrostered peer's hint row is deleted.
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
-        self.rdv_withdraw_registry_peer_bound(peer, None)
+        self.rdv_withdraw_registry_peer_bound(peer, None).map(drop)
     }
 
     /// [`Self::rdv_withdraw_registry_peer`] for a change that was verified for the account of
-    /// `binding`.
+    /// `binding`. Returns the device's roster row if the change took its trust.
     pub(crate) fn rdv_withdraw_registry_peer_bound(
         &self,
         peer: PublicKey,
         binding: Option<&str>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<RosterEntry>, StoreError> {
         with_registry_write_transaction(self, Some(peer), |tx| {
             peer_account::refuse_former_list(tx, binding)?;
             let peer_hex = peer.to_hex();
@@ -360,7 +364,7 @@ impl FedStore {
                 "UPDATE rdv_registry_platform SET registry_name = NULL WHERE peer_pubkey_hex = ?1",
                 [&peer_hex],
             )?;
-            Ok(())
+            gone_device::judge_change_tx(tx, &peer_hex, binding, false)
         })
     }
 
@@ -458,7 +462,7 @@ impl FedStore {
         binding: Option<&str>,
         ed25519_keys: &[(PublicKey, &str)],
     ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
-        self.rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+        self.rdv_apply_authoritative_registry_snapshot_retaining(
             rows,
             authoritative_server_seq,
             platforms,
@@ -467,12 +471,14 @@ impl FedStore {
             ed25519_keys,
             None,
             None,
+            &Default::default(),
         )
         .map(|applied| applied.reconciliations)
     }
 
-    /// Commit the local label with the signed snapshot, without adding a
-    /// local platform hint to the peer pairing picker.
+    /// [`Self::rdv_apply_authoritative_registry_snapshot_retaining`] for a
+    /// list without unreadable rows; only tests need this shape.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
         &self,
@@ -484,6 +490,35 @@ impl FedStore {
         ed25519_keys: &[(PublicKey, &str)],
         own: Option<PublicKey>,
         verified_rows: Option<&std::collections::HashMap<PublicKey, fed_core::rdv::RegistryRow>>,
+    ) -> Result<RegistrySnapshotApplied, StoreError> {
+        self.rdv_apply_authoritative_registry_snapshot_retaining(
+            rows,
+            authoritative_server_seq,
+            platforms,
+            names,
+            binding,
+            ed25519_keys,
+            own,
+            verified_rows,
+            &Default::default(),
+        )
+    }
+
+    /// Commit the local label with the signed snapshot, without adding a
+    /// local platform hint to the peer pairing picker. `retained` names the
+    /// devices that the list has, but whose rows couldn't be read.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rdv_apply_authoritative_registry_snapshot_retaining(
+        &self,
+        rows: &[RdvAuthoritativeRegistryRow<'_>],
+        authoritative_server_seq: u64,
+        platforms: &[(PublicKey, &str)],
+        names: &[(PublicKey, &str)],
+        binding: Option<&str>,
+        ed25519_keys: &[(PublicKey, &str)],
+        own: Option<PublicKey>,
+        verified_rows: Option<&std::collections::HashMap<PublicKey, fed_core::rdv::RegistryRow>>,
+        retained: &std::collections::HashSet<PublicKey>,
     ) -> Result<RegistrySnapshotApplied, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self
@@ -603,10 +638,17 @@ impl FedStore {
                     }
                 }
             }
+            let named = present
+                .iter()
+                .chain(retained)
+                .chain(&own)
+                .copied()
+                .collect();
             Ok(RegistrySnapshotApplied {
                 reconciliations,
                 renamed,
                 reset,
+                standing: gone_device::judge_list_tx(tx, binding, &named)?,
             })
         })
     }
@@ -783,6 +825,7 @@ impl FedStore {
                 reconciliation,
                 renamed,
                 reset,
+                standing: gone_device::judge_change_tx(tx, &candidate_row.peer_hex, binding, true)?,
             })
         })
     }
