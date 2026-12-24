@@ -1293,6 +1293,7 @@
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_notified_online: None,
                 last_scope_registry_facts: None,
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
@@ -1442,6 +1443,7 @@
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_notified_online: None,
                 last_scope_registry_facts: None,
                 admission: Arc::clone(&harness.admission),
                 control: PeerControlHandle { tx: control_tx },
@@ -1783,13 +1785,30 @@
         router.publish_tombstone(peer, Some(7), "enrollment-b");
         router.confirm_tombstone_durable(peer, Some(3), "enrollment-a");
         assert!(router.transiently_tombstoned(peer));
-        assert!(!router.reconcile_tombstone_and_admission(peer, Some(5), &admission));
+        assert_eq!(
+            router.reconcile_tombstone_and_admission(peer, Some(5), &admission),
+            TombstoneOutcome::Kept
+        );
         assert!(
             router.transiently_tombstoned(peer),
             "a newer pending generation must keep the transient gate closed"
         );
-        assert!(router.reconcile_tombstone_and_admission(peer, Some(7), &admission));
+        assert_eq!(
+            router.reconcile_tombstone_and_admission(peer, Some(7), &admission),
+            TombstoneOutcome::Cleared
+        );
         assert!(!router.transiently_tombstoned(peer));
+        assert!(!admission.is_tombstoned());
+        assert_eq!(
+            router.reconcile_tombstone_and_admission(peer, Some(7), &admission),
+            TombstoneOutcome::NothingToClear
+        );
+        // A tombstone that isn't stored yet refuses the peer on its own.
+        router.publish_tombstone(peer, Some(8), "enrollment-c");
+        assert_eq!(
+            router.reconcile_tombstone_and_admission(peer, Some(8), &admission),
+            TombstoneOutcome::Cleared
+        );
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }

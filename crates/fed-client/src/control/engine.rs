@@ -987,6 +987,7 @@ where
         }
         let local_pubkey = client.identity.public_key();
         let mut state = SessionState::new();
+        state.peers = Arc::clone(&gate.peers);
         let mut ack_outbox_changes = client.host.ack_outbox_changes();
         let context = HelloPopContext::new(
             client.identity,
@@ -1630,6 +1631,7 @@ where
             let server_seq =
                 decimal_u64("registry_snapshot server_seq", snapshot.server_seq.as_str())?;
             let retained = std::mem::take(&mut state.dropped_snapshot_peers);
+            let kept = retained.clone();
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
@@ -1640,6 +1642,9 @@ where
                 }),
             )
             .await?;
+            state
+                .peers
+                .replace(&snapshot.devices, |peer| kept.contains(peer));
             let authoritative_peers = snapshot
                 .devices
                 .iter()
@@ -1705,6 +1710,12 @@ where
                 }),
             )
             .await?;
+            if removed {
+                state.peers.remove(&peer);
+            } else {
+                let announced = delta.change == fed_core::rdv::RegistryChange::Online;
+                state.peers.update(peer, delta.device.online, announced);
+            }
             apply_registry_row(
                 ws,
                 host,

@@ -1386,6 +1386,15 @@ enrollment and retained in the backlog (§5.5). Clients MUST surface it as a
 notice that cannot be dismissed until it is acknowledged (the
 `ck callosum devices` banner and `ck callosum devices ack <fp>`).
 
+**A peer that comes online.** When a peer's row turns from `online: false` to
+`online: true`, in a delta with any `change` or in the next snapshot, a client
+that waits between two failed attempts to reach that peer SHOULD end the wait
+and dial at once. A delta with `change: "online"` does the same even if the
+client holds the row as online already: a restart of the service breaks all
+connections without an `"offline"`. If the dial fails, the waits start again
+from the shortest. This is only a hint to dial: it never decides admission or
+trust, and it doesn't disturb an open session or a dial that is already running.
+
 **Join acknowledgement.** Every `device_joined` carries a stable
 `join_event_id`: a ULID minted once per enrollment event. A re-enrollment of the
 same pubkey mints a new id, so the fingerprint alone is never the ack key. The

@@ -188,6 +188,26 @@ impl PeerControlHandle {
     }
 }
 
+/// What became of the tombstone of a peer whose newer enrollment is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TombstoneOutcome {
+    /// A tombstone is still in force that the enrollment doesn't supersede.
+    Kept,
+    NothingToClear,
+    Cleared,
+}
+
+/// Whether a row says that its peer has just come online. `before` is the
+/// `online` of the row that the peer's dialer was last told of. It isn't read
+/// from `registry_rows`, which a snapshot replaces before it tells any dialer.
+///
+/// The service can also announce a peer that is still listed as online. When
+/// the service restarts, all its connections break without an "offline", and
+/// this computer may be back before the peer.
+fn came_online(before: Option<bool>, now: bool, change: Option<RegistryChange>) -> bool {
+    (before == Some(false) && now) || change == Some(RegistryChange::Online)
+}
+
 pub(super) fn is_unpaired_discovered_peer(
     origin: PeerOrigin,
     stored_entry: Option<&RosterEntry>,
@@ -456,7 +476,7 @@ impl AcceptRouter {
         pubkey: PublicKey,
         watermark: Option<u64>,
         admission: &PeerAdmission,
-    ) -> bool {
+    ) -> TombstoneOutcome {
         let gate = self.tombstone_gate(pubkey);
         let _guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut tombstones = self
@@ -464,6 +484,11 @@ impl AcceptRouter {
             .transient_tombstones
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A new tombstone is published under this gate as well, so none can fall
+        // between this look and the clearing below.
+        let pending = tombstones
+            .get(&pubkey)
+            .is_some_and(|state| state.legacy || !state.generations.is_empty());
         let safe = tombstones.get_mut(&pubkey).is_none_or(|state| {
             if state.legacy
                 || state
@@ -483,11 +508,15 @@ impl AcceptRouter {
             }
             !state.legacy && state.generations.is_empty()
         });
-        if safe {
-            tombstones.remove(&pubkey);
-            admission.clear_tombstone();
+        if !safe {
+            return TombstoneOutcome::Kept;
         }
-        safe
+        tombstones.remove(&pubkey);
+        if admission.clear_tombstone() || pending {
+            TombstoneOutcome::Cleared
+        } else {
+            TombstoneOutcome::NothingToClear
+        }
     }
 
     pub(super) fn enqueue_roster_retry(
@@ -1427,6 +1456,7 @@ impl RendezvousRuntime {
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_notified_online: None,
                 last_scope_registry_facts: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
@@ -1665,17 +1695,17 @@ impl RendezvousRuntime {
                 let Some((admission, control)) = target else {
                     return false;
                 };
-                let was_tombstoned = admission.is_tombstoned();
                 let cleared = self.router.reconcile_tombstone_and_admission(
                     pubkey,
                     Some(superseded_through_generation),
                     &admission,
-                );
+                ) == TombstoneOutcome::Cleared;
+                // Nearly every row gets here, and nearly no peer has a tombstone.
+                // The command drops a running dial, so it isn't sent for nothing.
                 if cleared {
                     control.try_send(PeerControl::TombstoneCleared);
                 }
-                // `cleared` also holds when there was no tombstone to clear.
-                cleared && was_tombstoned
+                cleared
             }
             RdvSupersessionDisposition::Tombstoned {
                 supersession_generation,
@@ -1944,17 +1974,20 @@ impl RendezvousRuntime {
         row: &RegistryRow,
         authoritative_server_seq: u64,
     ) -> Result<(), StoreError> {
-        self.apply_registry_row_bound(row, authoritative_server_seq, None, false)
+        self.apply_registry_row_bound(row, authoritative_server_seq, None, None)
             .await
     }
 
+    /// `change` is what the account service calls the change that brought the
+    /// row, if a single change did.
     pub(crate) async fn apply_registry_row_bound(
         &self,
         row: &RegistryRow,
         authoritative_server_seq: u64,
         binding: Option<String>,
-        follow_name: bool,
+        change: Option<RegistryChange>,
     ) -> Result<(), StoreError> {
+        let follow_name = change == Some(RegistryChange::Updated);
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             tracing::warn!(target: "runtime", detail = %row.x25519_pubkey_hex,
                 "rendezvous registry row with invalid X25519 key ignored");
@@ -2044,7 +2077,7 @@ impl RendezvousRuntime {
         if let Some(entry) = &reset {
             self.reconcile_exposure_for_roster(pubkey, entry).await;
         }
-        self.notify_registry_row_with_pubkey(row, pubkey, standing_changed)
+        self.notify_registry_row_with_pubkey(row, pubkey, change, standing_changed)
             .await;
         Ok(())
     }
@@ -2058,7 +2091,7 @@ impl RendezvousRuntime {
         if pubkey == self.shared.keypair.public() {
             return;
         }
-        self.notify_registry_row_with_pubkey(row, pubkey, false)
+        self.notify_registry_row_with_pubkey(row, pubkey, None, false)
             .await;
     }
 
@@ -2069,6 +2102,7 @@ impl RendezvousRuntime {
         &self,
         row: &RegistryRow,
         pubkey: PublicKey,
+        change: Option<RegistryChange>,
         standing_changed: bool,
     ) {
         let _lifecycle = loop {
@@ -2118,6 +2152,13 @@ impl RendezvousRuntime {
                     entry
                         .last_notified_candidates
                         .replace(row.candidates.clone()),
+                    came_online(
+                        entry.last_notified_online.replace(row.online),
+                        row.online,
+                        change,
+                    ),
+                    // A configured address can be dialed without being listed.
+                    entry.origin == PeerOrigin::StaticProfile,
                     scope_facts_changed || standing_changed,
                 )
             });
@@ -2125,13 +2166,19 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some((control, previous, rescan)) = existing_control {
+        if let Some((control, previous, came_online, configured, rescan)) = existing_control {
             // Never wait for queue room: one busy peer must not hold up the
             // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
-            if let Some(command) =
-                self.registry_candidate_wake(pubkey, previous.as_deref(), &row.candidates)
-            {
+            let wake = self.registry_candidate_wake(pubkey, previous.as_deref(), &row.candidates);
+            let wake = match wake {
+                Some(PeerControl::RegistryLifetimesRefreshed) if came_online => {
+                    Some(PeerControl::CameOnline)
+                }
+                None if came_online && configured => Some(PeerControl::CameOnline),
+                wake => wake,
+            };
+            if let Some(command) = wake {
                 #[cfg(test)]
                 self.run_before_candidate_refresh_hook();
                 control.try_send(command);
@@ -2208,6 +2255,7 @@ impl RendezvousRuntime {
             .get_mut(&pubkey)
         {
             entry.last_notified_candidates = Some(row.candidates.clone());
+            entry.last_notified_online = Some(row.online);
             entry.last_scope_registry_facts = Some(RegistryScopeFacts::of(row));
         }
         self.spawn_peer_runtime(runtime);
@@ -2622,6 +2670,7 @@ impl RendezvousRuntime {
                         .map(|(pubkey, entry)| {
                             entry.hub_live_candidates.clear();
                             entry.last_notified_candidates = None;
+                            entry.last_notified_online = None;
                             entry.last_scope_registry_facts = None;
                             if entry.origin == PeerOrigin::RendezvousDiscovered {
                                 entry.withdrawing = true;
@@ -4353,7 +4402,9 @@ fn reconcile_tombstone_inner(
         // in-memory projection says Verified.
         return;
     }
-    if !router.reconcile_tombstone_and_admission(pubkey, watermark, &admission) {
+    if router.reconcile_tombstone_and_admission(pubkey, watermark, &admission)
+        == TombstoneOutcome::Kept
+    {
         return;
     }
     control.try_send(PeerControl::TombstoneCleared);

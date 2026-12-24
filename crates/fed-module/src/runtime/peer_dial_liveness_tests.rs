@@ -166,11 +166,12 @@ async fn failed_outbound_hello_tries_later_direct_candidate_before_backoff() {
     std::fs::remove_dir_all(root).ok();
 }
 
-/// Commands that change what may be dialled. A relay grant is the one command
-/// the dial waits handle in place, and the relay preemption tests already cover
-/// that it does not end them.
-fn candidate_changing_controls() -> [(&'static str, PeerControl); 3] {
+/// Commands that change what may be dialled, or that make a dial worthwhile now.
+/// A relay grant is the one command the dial waits handle in place, and the
+/// relay preemption tests already cover that it does not end them.
+fn candidate_changing_controls() -> [(&'static str, PeerControl); 4] {
     [
+        ("CameOnline", PeerControl::CameOnline),
         ("CandidatesRefreshed", PeerControl::CandidatesRefreshed),
         ("LiveCandidates", PeerControl::LiveCandidates(Vec::new())),
         ("TombstoneCleared", PeerControl::TombstoneCleared),
@@ -684,5 +685,66 @@ async fn hello_failure_logging_recognizes_a_settled_uninstalled_connection() {
 
     remote_task.abort();
     shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A dormant peer keeps its dial when it comes online. If that dial fails, the
+/// next one starts at once, and so it does when the peer comes online in the
+/// pause between two dials.
+#[tokio::test(start_paused = true)]
+async fn dormant_peer_that_comes_online_is_dialed_again_at_once() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        accepted_tx: _accepted_tx,
+        control_tx,
+        ..
+    } = dormant_relay_test_manager("dormant-came-online");
+    // The faked dial never touches this address.
+    manager.runtime.peer = Arc::new(Peer {
+        address: Some("127.0.0.1:1".to_string()),
+        ..(*manager.runtime.peer).clone()
+    });
+    let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+    manager.set_dormant_dial_attempts(attempts_tx);
+    let mut dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(600));
+    let turns = tokio::spawn(async move {
+        while let DormantTransition::Remain(next) = manager.run_dormant_turn(dormant).await {
+            dormant = next;
+        }
+    });
+
+    let mut dial = attempts.recv().await.unwrap();
+    for _ in 0..4 {
+        dial.send(None).ok().unwrap();
+        dial = attempts.recv().await.unwrap();
+    }
+    control_tx.send(PeerControl::CameOnline).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert!(!dial.is_closed(), "the running dial was dropped");
+    let mut start = tokio::time::Instant::now();
+    dial.send(None).ok().unwrap();
+    dial = attempts.recv().await.unwrap();
+    assert!(start.elapsed() < Duration::from_millis(100));
+
+    for _ in 0..4 {
+        start = tokio::time::Instant::now();
+        dial.send(None).ok().unwrap();
+        dial = attempts.recv().await.unwrap();
+    }
+    assert!(
+        start.elapsed() > Duration::from_secs(6),
+        "the pause has grown"
+    );
+    dial.send(None).ok().unwrap();
+    sleep(Duration::from_secs(1)).await;
+    start = tokio::time::Instant::now();
+    control_tx.send(PeerControl::CameOnline).await.unwrap();
+    let _dial = attempts.recv().await.unwrap();
+    assert!(start.elapsed() < Duration::from_millis(100));
+
+    shared.shutdown.cancel();
+    turns.await.unwrap();
     std::fs::remove_dir_all(root).ok();
 }

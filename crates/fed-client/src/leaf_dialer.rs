@@ -531,7 +531,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
     ///
     /// The wait between two attempts grows. It ends at once when the account
     /// connection comes up, if the last attempt failed without it and this
-    /// device may use the relay.
+    /// device may use the relay. It also ends at once when the account service
+    /// says that the computer has come online.
     pub fn reconnect_leaf(
         self: &Arc<Self>,
         config: LeafDialConfig,
@@ -578,7 +579,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
         mut dial_requests: watch::Receiver<u64>,
     ) {
         let mut backoff = DIAL_BACKOFF_INITIAL;
+        let account = config.relay.as_ref().map(|(control, _)| control);
+        let look = || account.map(|control| (control, control.look_at(&config.peer)));
         loop {
+            // Look before the round: the computer can come online while the
+            // round runs, but after the tries that needed it have failed.
+            let mut seen = look();
             let direct = addresses.borrow_and_update().clone();
             let round = Round::new(report);
             // The account connection to wait for, if the round failed without it.
@@ -608,6 +614,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         return;
                     }
                     backoff = DIAL_BACKOFF_INITIAL;
+                    seen = look();
                     if exit == Some(LeafExit::Rotation) {
                         continue;
                     }
@@ -617,10 +624,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         report.ended(reason);
                         return;
                     }
-                    let account_connected = config
-                        .relay
-                        .as_ref()
-                        .is_some_and(|(control, _)| control.is_connected());
+                    let account_connected = account.is_some_and(|control| control.is_connected());
                     // It can also have come up since the relay was tried.
                     missing_account = config
                         .usable_relay()
@@ -644,11 +648,18 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     None => std::future::pending().await,
                 }
             };
+            let came_online = async {
+                match seen {
+                    Some((control, seen)) => control.came_online(config.peer, seen).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 () = self.work.stopping() => return,
                 () = tokio::time::sleep(wait) => {},
                 () = account_connected => backoff = DIAL_BACKOFF_INITIAL,
+                () = came_online => backoff = DIAL_BACKOFF_INITIAL,
                 update = addresses.changed() => {
                     if update.is_err() { return; }
                     backoff = DIAL_BACKOFF_INITIAL;

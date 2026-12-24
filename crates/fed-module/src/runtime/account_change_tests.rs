@@ -52,7 +52,7 @@ impl Computer {
 
     async fn change(&self, row: &RegistryRow, binding: &Option<String>) -> Result<(), StoreError> {
         self.registry
-            .apply_registry_row_bound(row, 1, binding.clone(), false)
+            .apply_registry_row_bound(row, 1, binding.clone(), None)
             .await
     }
 

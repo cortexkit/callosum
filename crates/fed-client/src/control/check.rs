@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use fed_core::time::{SleepClock, SystemSleepClock};
 use tokio::sync::watch;
 
-use super::{CONTROL_PING_INTERVAL, CONTROL_PONG_STALENESS};
+use super::{PeerOnline, CONTROL_PING_INTERVAL, CONTROL_PONG_STALENESS};
 use crate::LinkCheck;
 
 /// How long the service has to answer the ping of a check.
@@ -32,6 +32,7 @@ struct State {
 
 pub(super) struct CheckGate {
     state: watch::Sender<State>,
+    pub(super) peers: Arc<PeerOnline>,
     pub(super) clock: Arc<dyn SleepClock>,
 }
 
@@ -52,6 +53,7 @@ impl CheckGate {
                 settled: 0,
                 outcome: LinkCheck::Dialing,
             }),
+            peers: Arc::default(),
             clock,
         }
     }
@@ -134,6 +136,7 @@ impl CheckGate {
 
     /// The session ended. If a check was open, the next attempt starts at once.
     pub(super) fn disconnected(&self) {
+        self.peers.clear();
         self.state.send_modify(|state| {
             state.connected = false;
             if state.wanted > state.settled {

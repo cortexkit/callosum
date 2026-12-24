@@ -755,6 +755,7 @@ impl ConnectionManager {
             preparations: tokio::task::JoinSet::new(),
             outbound_preparations: HashSet::new(),
             attempted_dial_endpoints: Vec::new(),
+            came_online: false,
             local_subnets: crate::rdv_control::own_private_subnets().subscribe(),
             #[cfg(test)]
             test_preparation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1336,6 +1337,7 @@ impl ConnectionManager {
             }
             return self.wait_dormant_without_candidates(dormant).await;
         }
+        self.begin_dial_sweep();
 
         let peer = self.peer();
         let peer_name = peer.name.clone();
@@ -1412,6 +1414,7 @@ impl ConnectionManager {
                                 self.start_relay_dial(*ticket).await;
                             }
                             None | Some(PeerControl::RegistryLifetimesRefreshed) => {},
+                            Some(PeerControl::CameOnline) => self.note_came_online(),
                             Some(command) => break DialWait::Control(command),
                         }
                     }
@@ -1515,6 +1518,9 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
+        if self.came_online_during_sweep() {
+            return DormantTransition::Remain(dormant);
+        }
         let wait = self.next_failed_dial_wait();
         let wait = wait.min(dormant.deadline.saturating_duration_since(Instant::now()));
         let until = tokio::time::Instant::now() + wait;
@@ -1778,6 +1784,30 @@ impl ConnectionManager {
         self.attempted_dial_endpoints.clear();
     }
 
+    fn note_came_online(&mut self) {
+        self.backoff = DIAL_BACKOFF_INITIAL;
+        self.came_online = true;
+    }
+
+    /// Call before a dial starts. Only the first one of a sweep forgets that the
+    /// peer came online: the addresses tried earlier in the same sweep may have
+    /// failed before that.
+    fn begin_dial_sweep(&mut self) {
+        if self.attempted_dial_endpoints.is_empty() {
+            self.came_online = false;
+        }
+    }
+
+    /// Whether the sweep that just failed is to be repeated without a pause,
+    /// because the peer came online while it ran. True once for each time.
+    fn came_online_during_sweep(&mut self) -> bool {
+        let came_online = std::mem::take(&mut self.came_online);
+        if came_online {
+            self.attempted_dial_endpoints.clear();
+        }
+        came_online
+    }
+
     async fn registry_refresh_makes_dialable(&self) -> bool {
         if !self.outbound_preparations.is_empty()
             || self.preparations.len() >= MAX_PENDING_PREPARATIONS
@@ -1878,6 +1908,7 @@ impl ConnectionManager {
             }
         }
 
+        self.begin_dial_sweep();
         self.runtime
             .shared
             .health
@@ -1939,6 +1970,10 @@ impl ConnectionManager {
                         continue;
                     };
                     if matches!(command, PeerControl::RegistryLifetimesRefreshed) {
+                        continue;
+                    }
+                    if matches!(command, PeerControl::CameOnline) {
+                        self.note_came_online();
                         continue;
                     }
                     let relay_grant = matches!(command, PeerControl::RelayGrant(_));
@@ -3104,6 +3139,12 @@ impl ConnectionManager {
                 self.backoff = DIAL_BACKOFF_INITIAL;
             }
             PeerControl::RegistryLifetimesRefreshed => {}
+            PeerControl::CameOnline => {
+                // An open session has no pause to end.
+                if active.is_none() {
+                    self.note_came_online();
+                }
+            }
             PeerControl::SnapshotWithdrawn => {
                 if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
                     self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);
@@ -3462,6 +3503,9 @@ impl ConnectionManager {
     /// to prepare, a hello that finished meanwhile, or a command that may
     /// change what is dialled; otherwise returns `Retry` at the deadline.
     pub(super) async fn sleep_after_failed_dial(&mut self) -> DialAttempt {
+        if self.came_online_during_sweep() {
+            return DialAttempt::Retry;
+        }
         let wait = self.next_failed_dial_wait();
         let deadline = tokio::time::Instant::now() + wait;
         loop {

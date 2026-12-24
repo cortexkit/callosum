@@ -144,3 +144,65 @@ async fn relay_request_outlives_a_broken_account_connection() {
     })
     .await;
 }
+
+fn delta(cloud: &CloudScript, seq: u64, change: RegistryChange, online: bool) -> ServerMessage {
+    cloud.signed(SignedPayload::RegistryDelta(RegistryDelta {
+        server_seq: DecimalString::from(seq),
+        device: RegistryRow {
+            online,
+            ..cloud.row()
+        },
+        change,
+    }))
+}
+
+/// A device comes online when its row turns from offline to online, whatever the
+/// service calls the change, or when the service announces it.
+#[tokio::test]
+async fn the_engine_tells_waiting_links_when_a_device_comes_online() {
+    let cloud = &CloudScript::new().await;
+    with_engine(cloud, Arc::default(), |relay, mut commits| async move {
+        let peer = cloud.peer.public();
+        let mut seen = relay.look_at(&peer);
+        let mut ws = connect(cloud, &mut commits).await;
+        let mut seq = 1;
+        for change in [RegistryChange::Online, RegistryChange::Updated] {
+            for (change, online) in [
+                (RegistryChange::Updated, true),
+                (RegistryChange::Offline, false),
+            ] {
+                seq += 1;
+                send_server(&mut ws, delta(cloud, seq, change, online)).await;
+                commits.recv().await.unwrap();
+            }
+            // The engine has finished the first row when it starts the second.
+            assert!(relay.came_online(peer, seen).now_or_never().is_none());
+            seq += 1;
+            send_server(&mut ws, delta(cloud, seq, change, true)).await;
+            commits.recv().await.unwrap();
+            relay.came_online(peer, seen).await;
+            seen = relay.look_at(&peer);
+        }
+
+        // After a restart of the service, a device can be announced that is
+        // still listed as online.
+        seq += 1;
+        send_server(&mut ws, delta(cloud, seq, RegistryChange::Online, true)).await;
+        commits.recv().await.unwrap();
+        relay.came_online(peer, seen).await;
+
+        // Then it goes offline, and the next connection's device list says that
+        // it is back.
+        seq += 1;
+        send_server(&mut ws, delta(cloud, seq, RegistryChange::Offline, false)).await;
+        seq += 1;
+        send_server(&mut ws, delta(cloud, seq, RegistryChange::Updated, false)).await;
+        commits.recv().await.unwrap();
+        commits.recv().await.unwrap();
+        let seen = relay.look_at(&peer);
+        drop(ws);
+        let _next = connect(cloud, &mut commits).await;
+        relay.came_online(peer, seen).await;
+    })
+    .await;
+}

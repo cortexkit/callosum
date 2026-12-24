@@ -46,6 +46,8 @@ pub struct SessionState {
     /// rendezvous still lists them, so the snapshot must not withdraw them;
     /// see `RendezvousRuntime::apply_registry_snapshot_retaining`.
     pub dropped_snapshot_peers: HashSet<PublicKey>,
+    /// Where the links that wait for a peer learn that it came online.
+    pub(super) peers: Arc<PeerOnline>,
 }
 
 /// Own-row deltas do not echo the client sequence, so count outstanding updates.

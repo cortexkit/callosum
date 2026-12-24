@@ -2967,7 +2967,12 @@ impl Computer {
         };
         let binding = self.store.qr_account_binding().unwrap();
         self.runtime
-            .apply_registry_row_bound(&row, 3, binding, true)
+            .apply_registry_row_bound(
+                &row,
+                3,
+                binding,
+                Some(fed_core::rdv::RegistryChange::Updated),
+            )
             .await
             .unwrap();
     }
