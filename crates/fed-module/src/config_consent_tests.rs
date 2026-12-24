@@ -9,13 +9,13 @@ use std::sync::Mutex;
 const COMPUTER_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const PHONE_HEX: &str = "0202020202020202020202020202020202020202020202020202020202020202";
 const PAIRING: &str = "inc:3";
-const NOW_MS: u64 = 1_763_100_000_000;
+pub(super) const NOW_MS: u64 = 1_763_100_000_000;
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     NOW_MS
 }
 
-fn vector(path: &str) -> Value {
+pub(super) fn vector(path: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
         .join(path);
@@ -38,8 +38,8 @@ fn registered_key() -> [u8; 65] {
         .unwrap()
 }
 
-struct Directory {
-    key: bool,
+pub(super) struct Directory {
+    pub(super) key: bool,
 }
 
 impl PhoneDirectory for Directory {
@@ -61,7 +61,7 @@ impl PhoneDirectory for Directory {
 }
 
 /// The daemon's golden request with one field change and a phone apply summary.
-fn request() -> ConsentRequest {
+pub(super) fn request() -> ConsentRequest {
     let mut golden = vector("consent-v1/consent_v1_request.json");
     golden["plan"]["changeset"]["fields"] = json!([{
         "module_id": "example-module",
@@ -184,7 +184,7 @@ fn handler(cingulate: Arc<FakeCingulate>, key: bool) -> ConsentHandler {
 }
 
 /// The phone's signed approval for the filed card, with `change` applied.
-fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> (String, String) {
+pub(super) fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> (String, String) {
     let mut statement = Statement {
         v: STATEMENT_VERSION.into(),
         computer: COMPUTER_HEX.into(),
@@ -227,7 +227,7 @@ fn answer_body(seq: u64, choice: &str, signed: Option<(String, String)>) -> Valu
     record
 }
 
-fn answered(seq: u64, choice: &str, signed: Option<(String, String)>) -> Value {
+pub(super) fn answered(seq: u64, choice: &str, signed: Option<(String, String)>) -> Value {
     let mut record = answer_body(seq, choice, signed);
     record["answered_device"] = json!(phone().fingerprint());
     record
@@ -2447,7 +2447,10 @@ async fn open_requests_are_capped() {
 
 #[test]
 fn consent_v1_is_advertised_now_that_the_round_readers_shipped() {
-    assert_eq!(extra_control_ops(CONSENT_V1_SERVED), ["consent/v1"]);
+    assert_eq!(
+        extra_control_ops(CONSENT_V1_SERVED),
+        ["consent/v1", "consent.waits/v1"]
+    );
     assert!(extra_control_ops(false).is_empty());
 }
 

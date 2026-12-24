@@ -133,6 +133,7 @@ const ANDROID_PROOF_SCHEMA: u32 = 103;
 const ANDROID_APPROVAL_KEY_SCHEMA: u32 = 104;
 const PEER_ACCOUNT_SCHEMA: u32 = 105;
 const GONE_DEVICE_SCHEMA: u32 = 106;
+const WAITING_CARD_SCHEMA: u32 = 107;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -534,6 +535,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "fleet_answers",
     "fleet_outbox",
     "device_access_replays",
+    // The open settings cards of this computer's Approvals.
+    "waiting_cards",
     // Written fresh by the import itself after this table set is cleared.
     "trust_restore_unconfirmed",
 ];
@@ -2299,6 +2302,8 @@ use migrations::*;
 
 mod gone_device;
 mod peer_account;
+mod waiting_card;
+pub(crate) use waiting_card::WaitingCard;
 
 mod pairing_cli;
 pub use gone_device::roster_cli_gone_devices;
@@ -2467,6 +2472,7 @@ source_files!(
         "store/share.rs",
         "store/sharing.rs",
         "store/trust.rs",
+        "store/waiting_card.rs",
     ],
     tests: [
         "store/audit_read_summary_tests.rs",

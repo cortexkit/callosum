@@ -904,6 +904,7 @@ async fn run_module(
         ))),
         consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
         config_consent: std::sync::OnceLock::new(),
+        early_consent: Default::default(),
         presence: std::sync::OnceLock::new(),
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
@@ -1254,7 +1255,7 @@ async fn run_module(
             keypair.public(),
         )));
     let consent_client: Arc<dyn fed_module::subc::LocalManagementCall> = shared.dispatch.clone();
-    let _ = handler_state.config_consent.set(Arc::new(
+    let config_consent = Arc::new(
         fed_module::config_consent::ConsentHandler::new(
             Arc::new(fed_module::config_consent::ManagementService::cingulate(
                 consent_client,
@@ -1264,8 +1265,25 @@ async fn run_module(
                 &store,
             ))),
             keypair.public(),
+        )
+        .with_waiting(
+            Arc::clone(&store),
+            Arc::new(fed_module::config_consent::RegistrationLink::new(
+                handle.clone(),
+                Arc::clone(&health),
+            )),
         ),
-    ));
+    );
+    let _ = handler_state
+        .config_consent
+        .set(Arc::clone(&config_consent));
+    let (consent_state, consent_shutdown) = (Arc::clone(&handler_state), shutdown.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            () = consent_shutdown.cancelled() => {}
+            () = config_consent.withdraw_unclaimed_cards(&consent_state.early_consent) => {}
+        }
+    });
     let catalog_hub_supervisor = spawn_catalog_hub(Arc::clone(&shared));
     let share_upkeep = spawn_share_maintenance(Arc::clone(&shared));
     // Name the daemon's advisory route-lifecycle pushes in the log. With no
@@ -1762,6 +1780,7 @@ struct FedModuleHandlerState {
     startup_stage: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
+    early_consent: fed_module::config_consent::EarlyRequests,
     presence: std::sync::OnceLock<Arc<PresenceRegistry>>,
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
@@ -1907,6 +1926,7 @@ impl ModuleHandler for FedModuleHandler {
             ));
         }
         let consent = self.state.config_consent.get().ok_or_else(|| {
+            self.state.early_consent.note(&body);
             subc_protocol::ErrorBody::new(
                 fed_module::config_consent::SURFACE_UNAVAILABLE,
                 "the phone approval service is not ready yet",
@@ -4651,6 +4671,7 @@ mod tests {
             startup_stage: std::sync::Mutex::new(None),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
+            early_consent: Default::default(),
             presence: std::sync::OnceLock::new(),
             storage_tx: std::sync::Mutex::new(None),
             store: std::sync::Mutex::new(Some(Arc::clone(&store))),
@@ -5019,6 +5040,7 @@ mod tests {
                 startup_stage: std::sync::Mutex::new(None),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),
+                early_consent: Default::default(),
                 presence: std::sync::OnceLock::new(),
                 storage_tx: std::sync::Mutex::new(None),
                 store: std::sync::Mutex::new(None),
@@ -5176,7 +5198,7 @@ mod tests {
         async fn handler_serves_vendored_consent_request() {
             let cingulate = Arc::new(Cingulate::default());
             let handler = handler(Arc::clone(&cingulate), true, true);
-            assert_eq!(handler.control_ops(), vec![CONSENT_V1.to_string()]);
+            assert_eq!(handler.control_ops(), [CONSENT_V1, "consent.waits/v1"]);
             let request = request();
             assert!(request.is_consistent());
             let reply = handler
@@ -5202,7 +5224,7 @@ mod tests {
         #[tokio::test]
         async fn unadvertised_and_unknown_control_ops_are_refused() {
             let production = test_handler();
-            assert_eq!(production.control_ops(), [CONSENT_V1]);
+            assert_eq!(production.control_ops(), [CONSENT_V1, "consent.waits/v1"]);
             let cingulate = Arc::new(Cingulate::default());
             for served in [false, true] {
                 let handler = handler(Arc::clone(&cingulate), true, served);
