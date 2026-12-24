@@ -745,6 +745,28 @@ impl FedStore {
         Ok(ended)
     }
 
+    /// A window's five minutes are over, measured by elapsed time and not by the
+    /// clock: end it if no attempt owns it yet. Returns whether it has ended,
+    /// now or before.
+    pub(crate) fn cpair_lifetime_over(&self, id: i64, now: u64) -> Result<bool, StoreError> {
+        let (ended_now, over) = with_write_transaction(self, |tx| {
+            let Some(row) = cpair_window_conn(tx, id)? else {
+                return Ok((false, false));
+            };
+            if matches!(row.state, CpairState::Open | CpairState::Held) {
+                return Ok((
+                    end_window(tx, &row, CpairState::Expired, "here", now)?,
+                    true,
+                ));
+            }
+            Ok((false, !row.state.is_active()))
+        })?;
+        if ended_now {
+            self.management_signals.diagnostics_changed();
+        }
+        Ok(over)
+    }
+
     /// `callosum.pairing_cancel` for a computer window. `None` when no window
     /// has that id; otherwise whether an active window was ended.
     pub fn cpair_cancel(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {

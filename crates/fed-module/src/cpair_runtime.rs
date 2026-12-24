@@ -500,8 +500,11 @@ impl CpairHub {
         tracing::info!(target: "runtime", window_id = row.id, peer_id = %row.target.fingerprint(),
             name = %display_name(&row), role = row.role.as_str(),
             "opened a computer pairing window");
-        // Watchers see an open window expire at its five minutes even when
-        // nothing dials it; an owned window ends by its session's deadline.
+        // The window ends after its five minutes even when nothing dials it; an
+        // owned window ends by its session's deadline. The time here runs on
+        // when the clock is set back, so the store must not ask the clock
+        // again: it would keep the window open, and its watchers would never
+        // hear of an end.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let hub = Arc::downgrade(self);
             let id = row.id;
@@ -514,12 +517,8 @@ impl CpairHub {
                     () = tokio::time::sleep(lifetime) => {
                         let Some(hub) = hub.upgrade() else { return };
                         let store = Arc::clone(&hub.store);
-                        let ended = crate::blocking::run_blocking("pairing expiry lookup", move || {
-                            store
-                                .cpair_window(id, now_ms())
-                                .ok()
-                                .flatten()
-                                .is_some_and(|row| !row.state.is_active())
+                        let ended = crate::blocking::run_blocking("pairing window expiry", move || {
+                            store.cpair_lifetime_over(id, now_ms()).unwrap_or(false)
                         })
                         .await
                         .unwrap_or(false);

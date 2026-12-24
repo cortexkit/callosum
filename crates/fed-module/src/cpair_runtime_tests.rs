@@ -2678,6 +2678,26 @@ async fn a_computer_with_a_new_key_names_its_old_device_and_pairs_once_that_is_g
     pair_computers(&a2, &b).await;
 }
 
+/// The window ends after its five minutes also if the clock was set back, so
+/// that the store alone would keep it open. Its watchers hear it.
+#[tokio::test]
+async fn a_window_ends_after_its_lifetime_even_if_the_clock_was_set_back() {
+    let (a, b) = pair().await;
+    let id = a.open(b.key()).id;
+    let mut watch = a.hub.watch(id).unwrap().unwrap();
+    // The time of the timer runs; the clock that the store asks doesn't.
+    tokio::time::pause();
+    tokio::time::timeout(
+        Duration::from_secs(600),
+        watch.wait_for(WatchState::is_terminal),
+    )
+    .await
+    .expect("a watcher hears that the window ended")
+    .unwrap();
+    assert_eq!(*watch.borrow(), WatchState::Expired { by: "here".into() });
+    assert_eq!(a.window(id).state, CpairState::Expired);
+}
+
 /// Unpairing a computer and pairing it again, with nothing else in
 /// between, as the texts of `ck callosum pair --computer` tell a person to do.
 #[tokio::test]
