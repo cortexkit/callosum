@@ -684,6 +684,7 @@ impl ControlHooks for CallosumControl<'_> {
                         &joined.device.name,
                         &joined.device.platform,
                         joined.issued_at_ms.as_str(),
+                        &joined.device.enrollment_id,
                     )
                 })
                 .await?

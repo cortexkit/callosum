@@ -1296,7 +1296,7 @@
         for (name, result) in [
             (
                 "notices",
-                rdv_cli_join_notices(&dir.join("notices.db")).map(|_| ()),
+                rdv_cli_unanswered_join_notices(&dir.join("notices.db")).map(|_| ()),
             ),
             (
                 "roster",
@@ -1420,7 +1420,7 @@
         let peer = DeviceKeypair::generate().unwrap().public();
         for time in ["100", "9", "10"] {
             store
-                .rdv_insert_join_notice(time, peer, "peer", "macos", time)
+                .rdv_insert_join_notice(time, peer, "peer", "macos", time, "")
                 .unwrap();
         }
         let expected = ["9", "10", "100"];
@@ -1434,7 +1434,7 @@
             expected
         );
         assert_eq!(
-            rdv_cli_join_notices(&dir.join("store.db"))
+            rdv_cli_unanswered_join_notices(&dir.join("store.db"))
                 .unwrap()
                 .iter()
                 .map(|n| n.issued_at_ms.as_str())
@@ -1452,7 +1452,7 @@
         let peer = DeviceKeypair::generate().unwrap().public();
         for id in ["first", "second"] {
             store
-                .rdv_insert_join_notice(id, peer, "peer", "macos", "10")
+                .rdv_insert_join_notice(id, peer, "peer", "macos", "10", "")
                 .unwrap();
         }
         store.store.with_conn(|conn| conn.execute_batch("CREATE TRIGGER fail_second_ack BEFORE INSERT ON rdv_ack_outbox WHEN NEW.join_event_id = 'second' BEGIN SELECT RAISE(ABORT, 'second ack fault'); END")).unwrap();

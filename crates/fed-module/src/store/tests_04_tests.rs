@@ -732,15 +732,17 @@
             .unwrap()
             .public();
         store
-            .rdv_insert_join_notice("join-1", device, "phone", "ios", "1000")
+            .rdv_insert_join_notice("join-1", device, "phone", "ios", "1000", "")
             .unwrap();
+        let shown = || rdv_cli_unanswered_join_notices(&dir.join("store.db")).unwrap();
+        assert_eq!(shown().len(), 1);
         assert_eq!(
             rdv_cli_request_join_acks(&dir.join("store.db"), &device.fingerprint(), 2000,).unwrap(),
             1
         );
-        assert_eq!(
-            rdv_cli_join_notices(&dir.join("store.db")).unwrap().len(),
-            1
+        assert!(
+            shown().is_empty(),
+            "the person has answered, although the service hasn't confirmed it yet"
         );
         assert_eq!(store.rdv_ack_outbox().unwrap().len(), 1);
         assert!(store.rdv_join_notices().unwrap()[0].acked_at_ms.is_none());

@@ -225,8 +225,8 @@ the one in front of you. The two computers must already be paired.
   tools and operations it may call.
 - `ck callosum roster list` lists every trusted device key on this computer,
   with how it was trusted and whether it is still a configured device.
-- `ck callosum devices` lists unacknowledged "device
-  joined" notices, paired devices that were removed from your account, and
+- `ck callosum devices` lists devices that joined your account and that you
+  haven't answered for yet, paired devices that were removed from your account, and
   removed devices that are enrolling again and need pairing again. A device that
   was removed from your account has no access here. To forget it, unpair it.
 
@@ -832,11 +832,14 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum hub show`: shows the message hub and any conflict.
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
 - `ck callosum hub clear`: stops using a message hub.
-- `ck callosum devices`: lists device-joined notices
-  that need acknowledging, paired devices that were removed from your account,
-  and removed devices that need pairing again.
-- `ck callosum devices ack <fingerprint>`: acknowledges
-  a device-joined notice.
+- `ck callosum devices`: lists devices that joined your account and asks whether
+  you know them, then paired devices that were removed from your account, and
+  removed devices that need pairing again. A new device isn't listed if you pair
+  it with this computer or approve its joining here. An approval on another
+  device doesn't count.
+- `ck callosum devices ack <fingerprint>`: says that you know a device that joined
+  your account, so that it isn't listed as new any more. If it joins again later,
+  it is listed again.
 - `ck callosum devices list [--store <store path>]`: lists waiting join and
   removal requests, then shows the devices in your account, as this computer last
   heard. With `--json`, it prints one JSON object with `approvals` and `devices`.

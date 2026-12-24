@@ -1044,6 +1044,7 @@ impl FedStore {
                     .paired(peer, confirmed.filter(|_| allow_remote_pairing));
                 self.kept_yeses.paired(id, peer, confirmed);
                 self.management_signals.diagnostics_changed();
+                self.management_signals.join_ack_outbox_changed();
                 if device.is_some() {
                     self.management_signals.notify_device_configuration();
                 }

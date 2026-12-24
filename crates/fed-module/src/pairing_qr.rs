@@ -825,6 +825,7 @@ impl PairingQr {
             let mut proof = None;
             if let QrConfirmation::Granted { replaced, .. } = &confirmed {
                 store.management_signals.notify_device_configuration();
+                store.management_signals.join_ack_outbox_changed();
                 if let Some(peer) = row.peer {
                     if *replaced {
                         // An open session was made for the pairing that has just
