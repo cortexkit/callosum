@@ -29,6 +29,7 @@ use tokio::{sync::watch, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    account_online::AccountOnline,
     rdv_relay::{RelayControlReceiver, RelayGrantTicket},
     rdv_renew::Renewal,
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
@@ -404,6 +405,7 @@ pub fn spawn_control_client(
         client
             .run(&renewal, &mut relay_requests, Some(&mut candidate_updates))
             .await;
+        host.account_online().clear();
     }))
 }
 
@@ -472,11 +474,20 @@ struct CallosumControl<'a> {
     runtime: &'a RendezvousRuntime,
 }
 
+impl CallosumControl<'_> {
+    fn account_online(&self) -> &AccountOnline {
+        &self.shared.store.management_signals.account_online
+    }
+}
+
 #[async_trait::async_trait]
 impl ControlHooks for CallosumControl<'_> {
     type Candidates = CandidateSet;
 
     fn begin_reconnect(&self) -> u64 {
+        // A session that ends for a new sign-in reports no status, so the
+        // former account's state is dropped here at the latest.
+        self.account_online().clear();
         self.runtime.begin_control_reconnect()
     }
 
@@ -485,6 +496,9 @@ impl ControlHooks for CallosumControl<'_> {
     }
 
     fn status(&self, status: ControlStatus) {
+        if status != ControlStatus::Connected {
+            self.account_online().clear();
+        }
         self.shared.health.set_rendezvous(match status {
             ControlStatus::NotEnrolled => RendezvousHealth::NotEnrolled,
             // Nobody can approve a request that this computer can't read.
@@ -504,6 +518,7 @@ impl ControlHooks for CallosumControl<'_> {
         account: &str,
         reason: cortexkit_fed_client::renewal::TerminalReason,
     ) -> bool {
+        self.account_online().clear();
         if reason == cortexkit_fed_client::renewal::TerminalReason::AccountDeleted {
             sign_out_deleted_account(self.shared, account.to_owned()).await;
             // The deleted credential is fenced. The unjoined control loop
@@ -574,6 +589,7 @@ impl ControlHooks for CallosumControl<'_> {
                 {
                     return Err(ControlError::RegistrySnapshotNotDurable);
                 }
+                self.account_online().replace(binding, &rows);
             }
             RegistryUpdateView::Delta {
                 server_seq,
@@ -596,6 +612,7 @@ impl ControlHooks for CallosumControl<'_> {
                             ))
                         })?
                         .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
+                    self.account_online().remove(peer);
                 } else {
                     self.runtime
                         .apply_registry_row_bound(
@@ -611,8 +628,12 @@ impl ControlHooks for CallosumControl<'_> {
                                 "could not save a change from the account's device list");
                             ControlError::RegistryDeltaNotDurable
                         })?;
+                    self.account_online().update(binding, &row);
                 }
             }
+            // This leaves the shown connection state alone: an old tombstone can
+            // arrive after the row of a computer that joined again. A removal
+            // also comes as a change of the device list, handled above.
             RegistryUpdateView::Tombstone(record) => {
                 let binding = binding.map(str::to_owned);
                 if !self.runtime.apply_tombstone_bound(&record, binding).await {
