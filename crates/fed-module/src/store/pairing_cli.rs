@@ -1038,8 +1038,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
 
 /// Return pending roster entries whose authoritative generation strictly
 /// supersedes a local tombstone. This is the CLI's re-pair-required surface.
-/// A device that was removed in another account has no tombstone here any more,
-/// but the device class that was declared when it was paired.
+/// A device that was removed in another account has no tombstone here any more.
+/// It is found by the device class that was declared when it was paired.
 ///
 /// Each candidate is judged by [`rdv_is_tombstoned_conn`], the same predicate
 /// admission uses, so the answer includes its summary and revision checks.

@@ -1331,9 +1331,9 @@ fn terminal_poll_refusal_reason(error: &EnrollmentError) -> Option<TerminalReaso
     }
 }
 
-/// A withdrawal has to know how the request stands. An error that only this answer had, or that
-/// has a meaning of its own, is kept. Any other one would come back at every try, and the request
-/// would block this device for good, so the person's wish to end it counts.
+/// A withdrawal has to know how the request stands. An error that can pass until the next try, or
+/// that has a meaning of its own, is kept. Any other one would come back at every try, and the
+/// request would block this device for good, so the person's wish to end it counts.
 fn give_up(error: EnrollmentError) -> EnrollmentError {
     let comes_back = match &error {
         EnrollmentError::Invalid(_) => true,

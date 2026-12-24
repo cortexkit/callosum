@@ -332,7 +332,7 @@ pub(crate) fn classify_deletion_refusal(
     })
 }
 
-/// Whether trying again later can help. The status alone decides this: what stands in front of
+/// Whether trying again later can help. The status alone decides this: a proxy in front of
 /// the service answers with a page of its own when the service is away.
 fn passes(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()

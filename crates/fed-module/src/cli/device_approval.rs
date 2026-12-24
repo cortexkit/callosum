@@ -83,7 +83,7 @@ impl Http {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        // What stands in front of the service answers with a page of its own when the service is
+        // A proxy in front of the service answers with a page of its own when the service is
         // away. That passes, so it counts like no answer.
         let unreadable = |error: String| {
             if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {

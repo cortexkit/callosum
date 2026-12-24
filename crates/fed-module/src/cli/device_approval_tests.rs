@@ -1190,7 +1190,7 @@ fn a_text_beside_a_refusal_keeps_its_code() {
     assert_eq!(server.finish(), 1);
 }
 
-/// What stands in front of the service answers with a page of its own when the service is away.
+/// A proxy in front of the service answers with a page of its own when the service is away.
 /// That is no refusal, and trying again helps.
 #[test]
 fn a_page_instead_of_a_server_fault_counts_like_no_answer() {

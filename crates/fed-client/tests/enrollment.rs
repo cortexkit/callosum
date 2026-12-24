@@ -880,7 +880,7 @@ async fn an_enrollment_whose_answer_was_lost_is_sent_again_unchanged() {
 }
 
 /// The repeat of a lost request can be refused although the first one counted, for example because
-/// the sign-in ran out in between. If the first one let the device in at once, the service gives
+/// the sign-in expired in between. If the first one let the device in at once, the service gives
 /// its answer again only to a request that names the same push sealing key.
 #[tokio::test]
 async fn a_refused_repeat_keeps_the_key_of_the_lost_request() {
@@ -1642,7 +1642,7 @@ async fn poll_preserves_pending_on_json_server_error() {
     assert_pending_preserved_on_transient_refusal(false).await;
 }
 
-/// The service adds a text to an unexpected fault (rdv-wire §3.6), and what stands in front of it
+/// The service adds a text to an unexpected fault (rdv-wire §3.6), and a proxy in front of it
 /// answers with a page. Neither says anything about the request, so the device goes on waiting.
 #[tokio::test]
 async fn poll_keeps_waiting_whatever_a_passing_fault_says() {
