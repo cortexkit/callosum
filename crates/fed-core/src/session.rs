@@ -103,6 +103,9 @@ pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
 /// A serving computer accepts `reviews: true` on `callosum.presence_watch`.
 /// The watching device does not advertise this feature in return.
 pub const FEATURE_PRESENCE_REVIEW_V1: &str = "presence-review-v1";
+/// A serving computer accepts `marks: true` on `callosum.presence_watch`.
+/// The watching device does not advertise this feature in return.
+pub const FEATURE_PRESENCE_MARKS_V1: &str = "presence-marks-v1";
 /// Share sessions (fed-wire §3.7). Not in [`SUPPORTED_FEATURES`]: a side lists
 /// it only while the share serving startup gates are open.
 pub const FEATURE_SHARE_V1: &str = "share-v1";

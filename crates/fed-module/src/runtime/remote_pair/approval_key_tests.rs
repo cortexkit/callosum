@@ -938,6 +938,7 @@ async fn desktop_approval_vouch_that_replaces_a_key_ends_the_apps_presence_watch
     let opted_in = WatchOptions {
         any_device: true,
         review_cap: None,
+        marks: false,
     };
     let state = |result: KeyFrame| match result {
         KeyFrame::Result {

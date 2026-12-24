@@ -17,7 +17,8 @@ use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     session::{
         call_cancel_header, call_header, AnswerDeadline, NegotiatedSession, OutboundFrame,
-        SessionHandle, SessionSendError, SessionSendPermit, FEATURE_PRESENCE_REVIEW_V1,
+        SessionHandle, SessionSendError, SessionSendPermit, FEATURE_PRESENCE_MARKS_V1,
+        FEATURE_PRESENCE_REVIEW_V1,
     },
     strict_json,
 };
@@ -591,11 +592,22 @@ impl OriginSession {
     /// Check the replacement session again after reconnecting before sending
     /// `reviews: true` on `callosum.presence_watch`.
     pub fn peer_announces_presence_review(&self) -> bool {
+        self.peer_announces(FEATURE_PRESENCE_REVIEW_V1)
+    }
+
+    /// Whether the peer's authenticated hello advertised support for the
+    /// `marks` member. Check the replacement session again after reconnecting
+    /// before sending `marks: true` on `callosum.presence_watch`.
+    pub fn peer_announces_presence_marks(&self) -> bool {
+        self.peer_announces(FEATURE_PRESENCE_MARKS_V1)
+    }
+
+    fn peer_announces(&self, wanted: &str) -> bool {
         self.origin
             .negotiated
             .peer_offered_features
             .iter()
-            .any(|feature| feature == FEATURE_PRESENCE_REVIEW_V1)
+            .any(|feature| feature == wanted)
     }
 
     /// Copy the last catalog applied on this session, even after it closes.

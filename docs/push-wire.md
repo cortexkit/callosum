@@ -3936,6 +3936,38 @@ references return `{"state":"unknown"}`. The query gives no summary, reason,
 or ability to answer. Neither `unknown` nor silence on the watch proves a
 request ended. See `test-vectors/presence-any-v1.1/` for production samples.
 
+#### The end of the replay and the time left
+
+A new watch first sends every request that is still open. When Connected Devices
+lists `presence-marks-v1` in its authenticated fed-wire hello on the current
+ordinary session, a device can add `"marks": true` to the parameters of
+`callosum.presence_watch`, alone or together with `any_device`, `reviews` or
+both. The watch then differs in two ways:
+
+- Every request notice has `remaining_ms`, the milliseconds left on the
+  computer's clock when the notice is sent, as an integer. Each replay computes
+  it anew. It is not part of the signed statement. The device can count down
+  from receipt, without comparing `expires_at_ms` with its own clock, which may
+  be wrong. Review notices have this member on every watch.
+- After the last replayed notice, the watch sends `{"replayed":true}` exactly
+  once, also when no request was open. The device then knows that its list is
+  complete. The replayed notices come in no particular order.
+
+A request that starts after the replay comes after the mark. One that starts
+while the replay is being queued comes exactly once, before or after the mark.
+An `ended` notice can come at any time. A review that doesn't fit the session's
+`max_body_bytes` is left out of the replay, and the mark comes all the same.
+
+`marks` doesn't ask for more requests: `{"marks":true}` gets the same requests as
+`{}`, and like `{}` it clears a remembered opt-in. `marks` itself is not
+remembered; it holds only for the watch that was opened with it. A watch without
+it gets neither the mark nor `remaining_ms` in notices other than reviews.
+
+If the hello omits the feature, leave `marks` out. It is then an unknown member,
+so the watch opens as a plain one and clears the opt-ins named beside it. Check
+each new session's hello. See `test-vectors/presence-marks-v1/` for production
+samples.
+
 #### Full operator reviews
 
 When Connected Devices lists `presence-review-v1` in its authenticated fed-wire
@@ -3953,9 +3985,10 @@ announce at least 131,072 bytes. For an any-scope hold, the last watch's opt-in
 and cap are remembered for the current pairing, with the same clearing rules
 as the any-device opt-in. A reconnect always checks its own hello cap before
 replay, so a connection whose cap is too small receives no notice for that
-review. A review watch can queue up to 40 notices (32 held and eight
-device-route) and up to 6,157,680 bytes to fit a full replay. Plain presence
-and other watches keep the 256 KiB relay queue byte limit.
+review. A presence watch can queue up to 41 notices: 32 held, eight
+device-route, and the mark after the replay. A review watch can queue up to
+6,157,697 bytes to fit a full replay and its mark. Plain presence and other
+watches keep the 256 KiB relay queue byte limit.
 
 A review notice is a presence notice without `summary_sha256`, and with
 `review`, `review_digest`, `computer_name`, `opened_by`, `scope` and
@@ -4635,3 +4668,4 @@ the test-vector set that publishes them.
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
+| `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |

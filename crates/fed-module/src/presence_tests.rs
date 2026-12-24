@@ -415,7 +415,7 @@ fn presence_any_watch_opt_in_is_exact() {
         let request = crate::subscription::module_request(WATCH, body).unwrap();
         let call: Value = serde_json::from_slice(&request).unwrap();
         assert_eq!(
-            watch_params(&call["params"], 131_072).any_device,
+            watch_params(&call["params"], 131_072, false).any_device,
             opt_in,
             "{body:?}"
         );
@@ -433,6 +433,7 @@ fn any_options(any_device: bool) -> WatchOptions {
     WatchOptions {
         any_device,
         review_cap: None,
+        marks: false,
     }
 }
 
@@ -446,10 +447,10 @@ fn presence_review_watch_opt_in_is_independent_when_advertised() {
         (json!({"reviews":true}), false),
         (json!({"reviews":true,"any_device":true}), true),
     ] {
-        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false);
+        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false, false);
         assert!(!disabled.any_device);
         assert_eq!(disabled.review_cap, None);
-        let enabled = watch_params(&params, REVIEW_TEST_CAP);
+        let enabled = watch_params(&params, REVIEW_TEST_CAP, false);
         assert_eq!(enabled.any_device, any_device);
         assert_eq!(enabled.review_cap, Some(REVIEW_TEST_CAP));
     }
@@ -458,7 +459,10 @@ fn presence_review_watch_opt_in_is_independent_when_advertised() {
         json!({"reviews":"true"}),
         json!({"reviews":true,"extra":true}),
     ] {
-        assert_eq!(watch_params(&params, REVIEW_TEST_CAP).review_cap, None);
+        assert_eq!(
+            watch_params(&params, REVIEW_TEST_CAP, false).review_cap,
+            None
+        );
     }
 }
 
@@ -545,7 +549,7 @@ async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn Modu
         .watch_opts(
             peer,
             Some(if peer == g.app { 2 } else { 1 }),
-            watch_params(&json!({"reviews":true}), cap),
+            watch_params(&json!({"reviews":true}), cap, false),
         )
         .await
         .unwrap()
@@ -804,6 +808,15 @@ async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
 
 #[tokio::test]
 async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
+    full_review_replay(json!({"reviews": true}), 0).await;
+}
+
+#[tokio::test]
+async fn presence_marks_full_maximum_replay_and_its_mark_fit_the_relay_queue() {
+    full_review_replay(json!({"reviews": true, "marks": true}), 1).await;
+}
+
+async fn full_review_replay(params: Value, marks: usize) {
     let mut g = AnyFixture::new();
     g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
     let plain = g.watch(g.f.phone, false).await;
@@ -836,7 +849,7 @@ async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
         ));
     }
     wait_for_review_count(&g, MAX_REPLAY_NOTICES).await;
-    let mut replay = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let mut replay = marks_watch(&g, params).await;
     let mut notices = Vec::new();
     let mut ids = HashSet::new();
     for _ in 0..MAX_REPLAY_NOTICES {
@@ -851,6 +864,11 @@ async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
         );
         assert!(ids.insert(doc["request_id"].as_str().unwrap().to_owned()));
         notices.push(bytes);
+    }
+    for _ in 0..marks {
+        let bytes = tokio::time::timeout(WAIT, replay.next()).await.unwrap();
+        assert_eq!(bytes.as_deref(), Some(REPLAYED_MARK));
+        notices.extend(bytes);
     }
     crate::subscription::assert_presence_replay_queues(replay.relay_queue_bytes(), notices);
     cancel.cancel();
@@ -3507,6 +3525,7 @@ async fn presence_requests_during_a_drain_are_refused_without_an_alert() {
     let options = watch_params(
         &json!({"any_device": true, "reviews": true}),
         REVIEW_TEST_CAP,
+        false,
     );
     let watch = g.f.registry.watch_opts(g.f.phone, Some(1), options).await;
     drop(watch.unwrap());
@@ -3815,5 +3834,385 @@ async fn a_key_that_an_android_phone_loses_ends_what_waits_for_its_answer() {
         assert_eq!(late["code"], UNKNOWN, "{name}: {late}");
         let next = f.start(f.req(2), CancellationToken::new());
         assert_eq!(reply(next).await, unavailable("no_key"), "{name}");
+    }
+}
+
+/// Open the phone's watch as on a session whose hello listed
+/// `presence-marks-v1`.
+async fn marks_watch(g: &AnyFixture, params: Value) -> Box<dyn ModuleWatch> {
+    g.f.registry
+        .watch_opts(
+            g.f.phone,
+            Some(1),
+            watch_params(&params, REVIEW_TEST_CAP, true),
+        )
+        .await
+        .unwrap()
+}
+
+fn replayed() -> Value {
+    json!({"replayed": true})
+}
+
+#[test]
+fn presence_marks_opt_in_counts_only_when_the_hello_listed_the_feature() {
+    let read = |params: &Value, announced| {
+        let options = watch_params(params, REVIEW_TEST_CAP, announced);
+        (options.any_device, options.review_cap, options.marks)
+    };
+    let cap = Some(REVIEW_TEST_CAP);
+    for (params, expected) in [
+        (json!({"marks":true}), (false, None, true)),
+        (json!({"marks":true,"any_device":true}), (true, None, true)),
+        (json!({"marks":true,"reviews":true}), (false, cap, true)),
+        (
+            json!({"marks":true,"any_device":true,"reviews":true}),
+            (true, cap, true),
+        ),
+    ] {
+        assert_eq!(read(&params, true), expected, "{params}");
+        assert_eq!(read(&params, false), (false, None, false), "{params}");
+    }
+    for params in [
+        json!({"marks":false}),
+        json!({"marks":"true"}),
+        json!({"marks":false,"any_device":true}),
+        json!({"marks":true,"extra":true}),
+    ] {
+        assert_eq!(read(&params, true), (false, None, false), "{params}");
+    }
+}
+
+#[tokio::test]
+async fn presence_marks_end_a_replay_of_none_one_and_the_most_requests() {
+    let g = AnyFixture::new();
+    let params = json!({"any_device": true, "marks": true});
+    let mut empty = marks_watch(&g, params.clone()).await;
+    assert_eq!(notice(&mut *empty).await, replayed());
+    no_presence_notice(&mut *empty).await;
+
+    let cancel = CancellationToken::new();
+    let mut targeted = vec![g.f.start(g.f.req(1), cancel.clone())];
+    let first = notice(&mut *empty).await;
+    assert_eq!(first["request_id"], format!("{:032x}", 1));
+    let mut one = marks_watch(&g, params.clone()).await;
+    assert_eq!(notice(&mut *one).await["request_id"], first["request_id"]);
+    assert_eq!(notice(&mut *one).await, replayed());
+    drop(one);
+
+    for id in 2..=MAX_PENDING as u64 {
+        targeted.push(g.f.start(g.f.req(id), cancel.clone()));
+        notice(&mut *empty).await;
+    }
+    let mut shared = Vec::new();
+    for id in MAX_PENDING + 1..=MAX_REPLAY_NOTICES {
+        let mut task = g.start(id as u64, cancel.clone());
+        any_notice(&mut task, &mut *empty).await;
+        shared.push(task);
+    }
+    let mut most = marks_watch(&g, params).await;
+    let mut ids = HashSet::new();
+    for _ in 0..MAX_REPLAY_NOTICES {
+        let shown = notice(&mut *most).await;
+        assert!(shown["remaining_ms"].is_u64(), "{shown}");
+        assert!(ids.insert(shown["request_id"].as_str().unwrap().to_owned()));
+    }
+    assert_eq!(notice(&mut *most).await, replayed());
+    no_presence_notice(&mut *most).await;
+
+    cancel.cancel();
+    for task in targeted {
+        assert_eq!(reply(task).await, unavailable("withdrawn"));
+    }
+    for task in shared {
+        assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
+    }
+}
+
+#[tokio::test]
+async fn presence_marks_request_started_during_the_replay_comes_exactly_once() {
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    // The replay reads the clock for each open request. Holding it there keeps
+    // the replay half done while the test starts another request.
+    static HOLD: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| {
+        registry.now_ms = || {
+            let hold = HOLD.lock().unwrap().take();
+            if let Some((reached, resume)) = hold {
+                reached.send(()).unwrap();
+                resume.recv_timeout(WAIT).unwrap();
+            }
+            REVIEW_TEST_NOW
+        }
+    });
+    let mut earlier = g.watch(g.f.phone, true).await;
+    let cancel = CancellationToken::new();
+    let first = g.f.start(g.f.req(1), cancel.clone());
+    notice(&mut *earlier).await;
+
+    let (reached, is_reached) = channel();
+    let (resume, resumed) = channel();
+    *HOLD.lock().unwrap() = Some((reached, resumed));
+    let registry = Arc::clone(&g.f.registry);
+    let phone = g.f.phone;
+    let opening = tokio::spawn(async move {
+        let params = json!({"any_device": true, "marks": true});
+        let options = watch_params(&params, REVIEW_TEST_CAP, true);
+        registry.watch_opts(phone, Some(1), options).await
+    });
+    tokio::task::spawn_blocking(move || is_reached.recv_timeout(WAIT).unwrap())
+        .await
+        .unwrap();
+    let during = g.start(2, cancel.clone());
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!opening.is_finished());
+    resume.send(()).unwrap();
+
+    let mut watch = tokio::time::timeout(WAIT, opening)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        seen.push(notice(&mut *watch).await);
+    }
+    let position = |wanted: &dyn Fn(&Value) -> bool| {
+        let found: Vec<_> = (0..seen.len()).filter(|i| wanted(&seen[*i])).collect();
+        assert_eq!(found.len(), 1, "{seen:?}");
+        found[0]
+    };
+    let mark = position(&|shown| *shown == replayed());
+    assert!(position(&|shown| shown["request_id"] == format!("{:032x}", 1)) < mark);
+    position(&|shown| shown["request_id"] == format!("{:032x}", 2));
+    no_presence_notice(&mut *watch).await;
+
+    cancel.cancel();
+    assert_eq!(reply(first).await, unavailable("withdrawn"));
+    assert_eq!(any_reply(during).await.reply, unavailable("withdrawn"));
+}
+
+/// One request of each kind, with ids 1 to 3, all ending at
+/// `REVIEW_TEST_EXPIRES`.
+fn start_each_kind(g: &AnyFixture, cancel: &CancellationToken) {
+    let mut targeted = g.f.req(1);
+    targeted.expires_at_ms = REVIEW_TEST_EXPIRES;
+    g.f.start(targeted, cancel.clone());
+    let mut shared = g.daemon_request(2, "Example Computer");
+    shared.expires_at_ms = REVIEW_TEST_EXPIRES;
+    let registry = Arc::clone(&g.f.registry);
+    let shared_cancel = cancel.clone();
+    tokio::spawn(
+        async move { handle_daemon_request_any(Some(&registry), shared, shared_cancel).await },
+    );
+    start_review(g, review_request(3, None, None), cancel.clone());
+}
+
+/// The next `count` request notices, by request id. The registry keeps no
+/// order among the requests that it replays.
+async fn sorted_notices(watch: &mut dyn ModuleWatch, count: usize) -> Vec<Value> {
+    let mut notices = Vec::new();
+    for _ in 0..count {
+        notices.push(notice(watch).await);
+    }
+    notices.sort_by_key(|shown| shown["request_id"].as_str().unwrap().to_owned());
+    notices
+}
+
+#[tokio::test]
+async fn presence_marks_put_the_time_left_in_every_request_and_compute_it_anew() {
+    use std::sync::atomic::AtomicU64;
+    static NOW: AtomicU64 = AtomicU64::new(REVIEW_TEST_NOW);
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| registry.now_ms = || NOW.load(Ordering::Relaxed));
+    let without = json!({"any_device": true, "reviews": true});
+    let with = json!({"any_device": true, "reviews": true, "marks": true});
+    let mut plain = marks_watch(&g, without).await;
+    let mut marked = marks_watch(&g, with.clone()).await;
+    assert_eq!(notice(&mut *marked).await, replayed());
+
+    let cancel = CancellationToken::new();
+    start_each_kind(&g, &cancel);
+    let live = sorted_notices(&mut *marked, 3).await;
+    let unmarked = sorted_notices(&mut *plain, 3).await;
+    assert!(live[0].get("any_device").is_none());
+    assert_eq!(live[1]["any_device"], true);
+    assert_eq!(live[2]["scope"], "any");
+    for (live, unmarked) in live.iter().zip(&unmarked) {
+        assert_eq!(live["remaining_ms"], 290_000);
+        let mut expected = live.clone();
+        if live.get("review").is_none() {
+            expected.as_object_mut().unwrap().remove("remaining_ms");
+        }
+        assert_eq!(*unmarked, expected);
+    }
+
+    NOW.store(REVIEW_TEST_NOW + 12_345, Ordering::Relaxed);
+    let mut second = marks_watch(&g, with).await;
+    let again = sorted_notices(&mut *second, 3).await;
+    assert_eq!(notice(&mut *second).await, replayed());
+    for (live, again) in live.iter().zip(&again) {
+        let mut expected = live.clone();
+        expected["remaining_ms"] = 277_655.into();
+        assert_eq!(*again, expected);
+    }
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn presence_marks_leave_the_bytes_of_other_watches_alone() {
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| registry.request_ref_key = [0x42; 32]);
+    let mut plain = g.watch(g.f.phone, true).await;
+    let mut marked = marks_watch(&g, json!({"any_device": true, "marks": true})).await;
+    assert_eq!(notice(&mut *marked).await, replayed());
+    let bytes = |watch: Option<Vec<u8>>| String::from_utf8(watch.unwrap()).unwrap();
+
+    let cancel = CancellationToken::new();
+    let targeted = g.f.start(g.f.req(1), cancel.clone());
+    assert_eq!(
+        bytes(tokio::time::timeout(WAIT, plain.next()).await.unwrap()),
+        format!(
+            r#"{{"request_id":"{:032x}","asked_by":"example-module","summary":"Confirm this action ✓","summary_sha256":"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf","expires_at_ms":{EXPIRES},"computer":"{COMPUTER}","device_fingerprint":"{}","pairing_id":"{INCARNATION}:1"}}"#,
+            1,
+            g.f.phone.fingerprint()
+        )
+    );
+    assert!(notice(&mut *marked).await["remaining_ms"].is_u64());
+    cancel.cancel();
+    assert_eq!(reply(targeted).await, unavailable("withdrawn"));
+    notice(&mut *plain).await;
+    notice(&mut *marked).await;
+
+    // The committed samples come from a watch without `marks`.
+    let samples: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/presence-any-v1.1/cases.json"
+    ))
+    .unwrap();
+    let published = &samples["answered_by_late_watch"]["watch"]["notices"];
+    let mut task = g.start(61, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *plain).await;
+    assert_eq!(shown, published[0]);
+    // A watch without `marks` that opens now replays the request and nothing else.
+    let mut late = g.watch(g.f.phone, true).await;
+    assert_eq!(notice(&mut *late).await, published[0]);
+    no_presence_notice(&mut *late).await;
+    assert!(notice(&mut *marked).await["remaining_ms"].is_u64());
+    let approved = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approved).await, json!({}));
+    for watch in [&mut plain, &mut late, &mut marked] {
+        assert_eq!(notice(&mut **watch).await, published[1]);
+    }
+    any_reply(task).await;
+}
+
+#[tokio::test]
+async fn presence_marks_alone_get_no_shared_request_and_store_no_opt_in() {
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| registry.now_ms = || REVIEW_TEST_NOW);
+    let phone = g.f.phone;
+    let mut watch = marks_watch(&g, json!({"marks": true})).await;
+    assert_eq!(notice(&mut *watch).await, replayed());
+    let candidates = g.f.registry.store.presence_candidates(Some(phone)).unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert!(!candidates[0].opted_in);
+    assert_eq!(candidates[0].review_cap, None);
+
+    // The desktop app keeps the shared request open, so the phone could be
+    // sent it and could find it in a replay.
+    g.vouch_p256();
+    let mut desktop = g.watch(g.app, true).await;
+    let cancel = CancellationToken::new();
+    let mut task = g.start(1, cancel.clone());
+    any_notice(&mut task, &mut *desktop).await;
+    no_presence_notice(&mut *watch).await;
+    let mut late = marks_watch(&g, json!({"marks": true})).await;
+    assert_eq!(notice(&mut *late).await, replayed());
+    let review = start_review(&g, review_request(2, None, None), cancel.clone());
+    assert_eq!(join_review(review).await["reason"], "review_unsupported");
+
+    let targeted = g.f.start(g.f.req(3), cancel.clone());
+    assert_eq!(
+        notice(&mut *watch).await["request_id"],
+        format!("{:032x}", 3)
+    );
+    cancel.cancel();
+    assert_eq!(reply(targeted).await, unavailable("withdrawn"));
+    any_reply(task).await;
+}
+
+#[tokio::test]
+async fn presence_marks_vectors_match_production() {
+    use std::sync::atomic::AtomicU64;
+    static NOW: AtomicU64 = AtomicU64::new(REVIEW_TEST_NOW);
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| {
+        registry.now_ms = || NOW.load(Ordering::Relaxed);
+        registry.request_ref_key = [0x42; 32];
+    });
+    let params = json!({"any_device": true, "reviews": true, "marks": true});
+    let mut first = marks_watch(&g, params.clone()).await;
+    let first_mark = notice(&mut *first).await;
+    assert_eq!(first_mark, replayed());
+    let cancel = CancellationToken::new();
+    start_each_kind(&g, &cancel);
+    sorted_notices(&mut *first, 3).await;
+    drop(first);
+
+    let sent =
+        |shown: Value| json!({"computer_time_ms": NOW.load(Ordering::Relaxed), "notice": shown});
+    NOW.store(REVIEW_TEST_NOW + 12_345, Ordering::Relaxed);
+    let mut watch = marks_watch(&g, params.clone()).await;
+    let mut notices: Vec<_> = sorted_notices(&mut *watch, 3)
+        .await
+        .into_iter()
+        .map(sent)
+        .collect();
+    let mark = notice(&mut *watch).await;
+    assert_eq!(mark, replayed());
+    notices.push(sent(mark));
+
+    NOW.store(REVIEW_TEST_NOW + 20_000, Ordering::Relaxed);
+    let mut later = g.f.req(4);
+    later.expires_at_ms = REVIEW_TEST_EXPIRES;
+    let later = g.f.start(later, CancellationToken::new());
+    let shown = notice(&mut *watch).await;
+    assert_eq!(shown["remaining_ms"], 270_000);
+    notices.push(sent(shown.clone()));
+    NOW.store(REVIEW_TEST_NOW + 25_000, Ordering::Relaxed);
+    assert_eq!(
+        g.f.answer(signed(&shown, Answer::Approve, &g.f.key)).await,
+        json!({})
+    );
+    assert_eq!(reply(later).await.outcome, PresenceOutcome::Verified);
+    let ended = notice(&mut *watch).await;
+    assert_eq!(ended["ended"], "answered");
+    notices.push(sent(ended));
+    cancel.cancel();
+
+    let vectors = json!({
+        "version": "presence-marks-v1",
+        "hello_feature": fed_core::session::FEATURE_PRESENCE_MARKS_V1,
+        "watch": {
+            "request": {"method": WATCH, "params": params},
+            "notices": notices,
+        },
+        "nothing_to_replay": {
+            "request": {"method": WATCH, "params": params},
+            "notices": [{"computer_time_ms": REVIEW_TEST_NOW, "notice": first_mark}],
+        },
+    });
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os("PRESENCE_MARKS_VECTOR_OUTPUT") {
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/presence-marks-v1/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }

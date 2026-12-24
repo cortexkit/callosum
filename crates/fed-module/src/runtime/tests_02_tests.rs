@@ -2239,6 +2239,7 @@ impl Harness {
                 generation,
                 &release_build,
                 None,
+                &[],
             ),
             handshake_hash: [0; 32],
             release_build,

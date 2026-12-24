@@ -110,6 +110,7 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
 }
 
 /// Build one session's subscription relay, with production watch routes.
+/// `offered_features` are the features that our own hello listed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn session_subscription_relay(
     shared: &Arc<Shared>,
@@ -120,6 +121,7 @@ pub(super) fn session_subscription_relay(
     session_generation: u64,
     release_build: &Arc<ReleaseProof>,
     pairing_counter: Option<u64>,
+    offered_features: &[String],
 ) -> Arc<crate::subscription::SubscriptionRelay> {
     let routes = Arc::new(
         crate::subscription::PeerWatchRoutes::new(
@@ -130,6 +132,11 @@ pub(super) fn session_subscription_relay(
         .with_release_proof(release_build)
         .with_pairing_counter(pairing_counter)
         .with_peer_max_body_bytes(negotiated.peer_max_body_bytes)
+        .with_presence_marks(
+            offered_features
+                .iter()
+                .any(|feature| feature == fed_core::session::FEATURE_PRESENCE_MARKS_V1),
+        )
         .with_shared_memo(shared.health.serving_subscriptions()),
     );
     crate::subscription::SubscriptionRelay::new(
