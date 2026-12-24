@@ -4411,9 +4411,12 @@ both. The watch then differs in two ways:
 
 - Every request notice has `remaining_ms`, the milliseconds left on the
   computer's clock when the notice is sent, as an integer. Each replay computes
-  it anew. It is not part of the signed statement. The device can count down
-  from receipt, without comparing `expires_at_ms` with its own clock, which may
-  be wrong. Review notices have this member on every watch.
+  it anew. It is not part of the signed statement. The device counts down from
+  receipt, on a clock that keeps running while the device sleeps. It doesn't
+  compare `expires_at_ms` with its own clock, which may be wrong. A notice that
+  arrived late therefore stays on the screen a little too long; an answer after
+  the end gets `fed_presence_expired`. Review notices have this member on every
+  watch.
 - After the last replayed notice, the watch sends `{"replayed":true}` exactly
   once, also when no request was open. The device then knows that its list is
   complete. The replayed notices come in no particular order.
@@ -4473,8 +4476,10 @@ A device also checks the digest and that the canonical header matches the
 notice before displaying or signing it. `summary` equals the canonical
 review's title. `remaining_ms` is the milliseconds left on the computer's
 clock at send, recomputed on each replay, and is not signed. The device
-counts down from receipt and stops at the earlier of that countdown and
-`expires_at_ms`. The existing `ended` notices close the review too. A wake-up
+counts down from receipt and stops when that countdown ends, as described for
+`remaining_ms` in [The end of the replay and the time left](#the-end-of-the-replay-and-the-time-left).
+A device that also stops at `expires_at_ms` by its own clock still conforms, but
+drops an open review if its clock is ahead. The existing `ended` notices close the review too. A wake-up
 push, when used, stays a generic alert with no review or summary.
 
 To answer, send `callosum.presence_answer {request_id, statement, signature}`
