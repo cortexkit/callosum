@@ -1,7 +1,7 @@
 //! How Callosum uses the check of an Android phone's proof (`android_attest`):
 //! what it means for a phone, Google's list of withdrawn keys, and closing the
 //! sessions of a phone whose state changes. The certificates of an Android
-//! phone's approval key are checked here, too.
+//! phone's approval key and second key are checked here, too.
 //!
 //! The list is fetched when either of them arrives and once a day while a
 //! paired phone's state depends on it. A computer without such a phone never
@@ -588,50 +588,69 @@ pub(crate) async fn check(
     proof
 }
 
-/// Check the certificates that an Android phone sent with its approval key:
-/// they must be those of `key`, made for this phone, and show that the key asks
-/// the person before every use. Whether Google's list names one of them is
+/// Which of an Android phone's two keys a chain is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttestedUse {
+    /// Asks the person before every use.
+    Approval,
+    /// The second key, which asks nobody.
+    Tap,
+}
+
+impl AttestedUse {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Tap => "second",
+        }
+    }
+}
+
+/// Check the certificates that an Android phone sent with one of its keys:
+/// they must be those of `key`, made for this phone and this use, and show that
+/// the key asks the person as often as this use demands. Whether Google's list names one of them is
 /// decided when the key is stored; the list is fetched here if it's too old.
 /// The error is the reason for the phone.
-pub(crate) async fn check_approval_key(
+pub(crate) async fn check_key_certificates(
     store: &Arc<FedStore>,
     phone: PublicKey,
+    usage: AttestedUse,
     key: [u8; 65],
     chain: Vec<Vec<u8>>,
 ) -> Result<KeyCertificates, &'static str> {
     let verifier = Arc::clone(store);
-    let verified = run_blocking("Android approval key", move || {
-        proofs(&verifier).verify(
-            &ProofChallenge::approval_key(&phone),
-            &chain,
-            now_ms(),
-            KeyProfile::Approval,
-        )
+    let (challenge, profile) = match usage {
+        AttestedUse::Approval => (ProofChallenge::approval_key(&phone), KeyProfile::Approval),
+        AttestedUse::Tap => (ProofChallenge::tap_key(&phone), KeyProfile::Tap),
+    };
+    let key_name = usage.name();
+    let verified = run_blocking("Android key certificates", move || {
+        proofs(&verifier).verify(&challenge, &chain, now_ms(), profile)
     })
     .await;
     let verified = match verified {
         Ok(Ok(verified)) => verified,
         Ok(Err(error)) => {
-            tracing::info!(target: "consent", peer_id = %phone.fingerprint(), %error,
-                "refused the approval key of an Android phone because a check failed");
+            tracing::info!(target: "consent", peer_id = %phone.fingerprint(), key_name, %error,
+                "refused a key of an Android phone because a check failed");
             return Err(error.approval_refusal());
         }
         Err(_) => {
-            tracing::info!(target: "consent", peer_id = %phone.fingerprint(),
-                "refused the approval key of an Android phone because its check did not finish");
+            tracing::info!(target: "consent", peer_id = %phone.fingerprint(), key_name,
+                "refused a key of an Android phone because its check did not finish");
             return Err(Refusal::Invalid.as_str());
         }
     };
     if verified.public_key != key {
-        tracing::info!(target: "consent", peer_id = %phone.fingerprint(),
-            "refused the approval key of an Android phone because its certificates are for another key");
+        tracing::info!(target: "consent", peer_id = %phone.fingerprint(), key_name,
+            "refused a key of an Android phone because its certificates are for another key");
         return Err(Refusal::Invalid.as_str());
     }
-    tracing::info!(target: "consent", peer_id = %phone.fingerprint(),
+    tracing::info!(target: "consent", peer_id = %phone.fingerprint(), key_name,
         security_level = ?verified.security_level, provisioning = ?verified.provisioning,
         os_version = verified.os_version, os_patch_level = verified.os_patch_level,
         is_loosely_encoded = verified.written_loosely,
-        "checked the certificates of an approval key");
+        "checked the certificates of a key of an Android phone");
     refresh_for_check(store).await;
     Ok(KeyCertificates {
         serials: verified.serials,

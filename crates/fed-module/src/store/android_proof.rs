@@ -51,11 +51,13 @@ pub(crate) struct ListUpkeep {
     pub(crate) fresh_for: std::time::Duration,
     /// Phones whose approval key has a certificate of its own on the list.
     pub(crate) listed_keys: Vec<PublicKey>,
+    /// Phones whose second key has one, with the pairing that it belongs to.
+    pub(crate) listed_taps: Vec<(PublicKey, String)>,
 }
 
 impl ListUpkeep {
     fn writes_nothing(&self) -> bool {
-        self.changes.is_empty() && self.listed_keys.is_empty()
+        self.changes.is_empty() && self.listed_keys.is_empty() && self.listed_taps.is_empty()
     }
 }
 
@@ -229,18 +231,26 @@ fn judge_all_conn(
     }
     if let Some(list) = list {
         upkeep.listed_keys = super::consent_key::listed_android_keys_conn(conn, list)?;
+        upkeep.listed_taps = super::tap_key::listed_android_taps_conn(conn, list)?;
     }
     Ok(upkeep)
 }
 
-/// Returns the approval keys that went with the changes.
+/// The keys that a write took from Android phones.
+#[derive(Default)]
+struct LostKeys {
+    approval: Vec<LostApprovalKey>,
+    /// Phones that lost their second key alone.
+    taps: Vec<PublicKey>,
+}
+
 fn write_changes_conn(
     tx: &rusqlite::Transaction<'_>,
     upkeep: &ListUpkeep,
     now: u64,
-) -> rusqlite::Result<Vec<LostApprovalKey>> {
+) -> rusqlite::Result<LostKeys> {
     let now = sql_integer(now)?;
-    let mut lost = Vec::new();
+    let mut lost = LostKeys::default();
     for change in &upkeep.changes {
         let peer_hex = change.peer.to_hex();
         tx.execute(
@@ -248,10 +258,17 @@ fn write_changes_conn(
             rusqlite::params![peer_hex, change.state.name(), change.state.reason()],
         )?;
         publish_state_conn(tx, &peer_hex, change.state)?;
-        lost.extend(super::consent_key::drop_unproven_key(tx, change.peer, now)?);
+        lost.approval
+            .extend(super::consent_key::drop_unproven_key(tx, change.peer, now)?);
     }
     for peer in &upkeep.listed_keys {
-        lost.extend(super::consent_key::drop_listed_key(tx, *peer, now)?);
+        lost.approval
+            .extend(super::consent_key::drop_listed_key(tx, *peer, now)?);
+    }
+    for (peer, pairing) in &upkeep.listed_taps {
+        if super::tap_key::drop_listed_tap(tx, *peer, pairing, now)? {
+            lost.taps.push(*peer);
+        }
     }
     Ok(lost)
 }
@@ -342,11 +359,15 @@ impl FedStore {
         Ok(upkeep)
     }
 
-    fn android_states_changed(&self, changes: &[ProofChange], lost: &[LostApprovalKey]) {
-        for key in lost {
+    fn android_states_changed(&self, changes: &[ProofChange], lost: &LostKeys) {
+        for key in &lost.approval {
             self.management_signals.android_proofs().key_lost(key);
         }
-        if !changes.is_empty() || !lost.is_empty() {
+        for peer in &lost.taps {
+            tracing::info!(target: "store", peer_id = %peer.fingerprint(),
+                "removed the second key of an Android phone because Google withdrew one of its certificates");
+        }
+        if !changes.is_empty() || !lost.approval.is_empty() || !lost.taps.is_empty() {
             self.management_signals.pairing_changed();
         }
     }

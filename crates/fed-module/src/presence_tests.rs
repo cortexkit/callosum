@@ -299,6 +299,74 @@ fn vouch_app(f: &Fixture, app: PublicKey, confirmer: PublicKey, bytes: &[u8]) {
     ));
 }
 
+/// A confirmation for one device, for any device and with a review: each needs
+/// the first key, which asks the person. A signature by the device's second key
+/// is refused, and the request stays open for a proper answer.
+#[tokio::test]
+async fn the_second_key_confirms_nothing() {
+    use crate::tap_key::fixture::{signed as second_key, signing_key};
+    const TAP: u8 = 0x71;
+    let refused = |reply: Value| {
+        assert_eq!(reply["code"], "fed_presence_bad_statement");
+        assert_eq!(reply["detail"]["reason"], "signature");
+    };
+
+    let f = Fixture::new();
+    f.register(&f.key);
+    let store = &f.registry.store;
+    let registered = store.tap_key_register(f.phone, 1, &second_key(0x5a, TAP), None, || 1);
+    assert!(matches!(
+        registered,
+        Ok(crate::store::TapKeyRegistration::Stored { .. })
+    ));
+    let mut watch = f.watch().await;
+    let active = f.start(f.req(1), CancellationToken::new());
+    let shown = notice(&mut *watch).await;
+    refused(
+        f.answer(signed(&shown, Answer::Approve, &signing_key(TAP)))
+            .await,
+    );
+    assert_eq!(
+        f.answer(signed(&shown, Answer::Approve, &f.key)).await,
+        json!({})
+    );
+    assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
+
+    // The other kinds of request are checked against the same stored key.
+    let device = store.presence_device(f.phone, 1).unwrap().unwrap();
+    let digest = "ab".repeat(32);
+    let request_id = "cd".repeat(16);
+    for purpose in [
+        Purpose::Device,
+        Purpose::AnyDevice,
+        Purpose::Review(ReviewScope::Any),
+        Purpose::Review(ReviewScope::Device),
+    ] {
+        let binding = Binding {
+            purpose,
+            computer: COMPUTER,
+            device_fingerprint: &f.phone.fingerprint(),
+            expires_at_ms: 5,
+            pairing_id: "pairing:1",
+            request_id: &request_id,
+            digest: &digest,
+        };
+        let statement = binding.canonical_statement(Answer::Approve);
+        let verdict = |signer| {
+            let signature = crate::tap_key::fixture::sign(signer, statement.as_bytes());
+            crate::presence_statement::verify(
+                statement.as_bytes(),
+                Some(&signature),
+                device.key.as_ref(),
+                &binding,
+            )
+            .map_err(|check| format!("{check:?}"))
+        };
+        assert!(matches!(verdict(0x5a), Ok(Answer::Approve)));
+        assert_eq!(verdict(TAP).err().as_deref(), Some("Signature"));
+    }
+}
+
 #[tokio::test]
 async fn desktop_approval_presence_uses_registered_rsa_and_rejects_bad_signatures() {
     let _ = desktop_rsa_presence_cases().await;

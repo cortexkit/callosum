@@ -247,14 +247,14 @@ impl ModuleHandler for ManagementHandler {
     }
 }
 
-struct Client {
+pub(super) struct Client {
     module: ModuleHarness,
     route: RouteHandle,
     caller: &'static str,
 }
 
 impl Client {
-    async fn new(fixture: &Fixture, caller: &'static str) -> Self {
+    pub(super) async fn new(fixture: &Fixture, caller: &'static str) -> Self {
         let principal = match caller.strip_prefix("reserved:") {
             Some(id) => Principal::Reserved {
                 module_id: id.into(),
@@ -285,13 +285,13 @@ impl Client {
         }
     }
 
-    async fn send(&mut self, request: &Value) -> u64 {
+    pub(super) async fn send(&mut self, request: &Value) -> u64 {
         self.module
             .send_request(self.route, serde_json::to_vec(request).unwrap())
             .await
     }
 
-    async fn reply(&mut self, request: &Value, ty: FrameType) -> Value {
+    pub(super) async fn reply(&mut self, request: &Value, ty: FrameType) -> Value {
         let corr = self.send(request).await;
         let frame = timeout(HANG_GUARD, self.module.read_reply(self.route, corr))
             .await
@@ -305,7 +305,7 @@ impl Client {
         serde_json::from_slice(&frame.body).unwrap()
     }
 
-    async fn notice(&mut self, corr: u64) -> Value {
+    pub(super) async fn notice(&mut self, corr: u64) -> Value {
         let frame = timeout(HANG_GUARD, async {
             loop {
                 let frame = self.module.next_frame().await.unwrap();
@@ -1045,6 +1045,7 @@ async fn fleet_revoke_sign_samples() -> Value {
                 },
                 kinds: PERMISSIONS.to_vec(),
                 ready: true,
+                takes_taps: false,
             },
         );
     });

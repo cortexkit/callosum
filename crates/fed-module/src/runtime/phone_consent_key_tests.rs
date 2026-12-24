@@ -554,7 +554,7 @@ async fn desktop_approver_presence_query_vectors_match_production() {
     use serde_json::json;
 
     let mut cases = record_desktop_peer_exchanges(true).await;
-    cases["tag"] = json!("desktop-approver-v2.5");
+    cases["tag"] = json!("desktop-approver-v2.7");
     let catalog = snapshot_for(Some(DeviceClass::App), false, true).await;
     let operations = callosum_operations(&catalog).unwrap();
     assert!(operations
@@ -569,7 +569,7 @@ async fn desktop_approver_presence_query_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/desktop-approver-v2.5/cases.json");
+            .join("../../test-vectors/desktop-approver-v2.7/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), generated);
     }
 }
@@ -1567,6 +1567,8 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::tap_key::REGISTER, "kind": "mutate"},
+            {"name": crate::tap_key::STATUS, "kind": "query"},
             {"name": presence::ANSWER, "kind": "query"},
             {"name": "callosum.presence_request_status", "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
@@ -1579,6 +1581,8 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
         Some(serde_json::json!([
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
+            {"name": crate::tap_key::REGISTER, "kind": "mutate"},
+            {"name": crate::tap_key::STATUS, "kind": "query"},
             {"name": presence::ANSWER, "kind": "query"},
             {"name": "callosum.presence_request_status", "kind": "query"},
             {"name": presence::WATCH, "kind": "query", "delivery": "watch"},

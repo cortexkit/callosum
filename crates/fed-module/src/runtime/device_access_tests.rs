@@ -1261,7 +1261,7 @@ fn any_row<'a>(access: &'a Value, name: &str) -> &'a Value {
 
 /// Byte-compare the v1.3 access samples: desktop read on, save off plus
 /// read off, and a phone read with no folder browse. The session catalogs
-/// and the refused call live in `device-access-v1.4/session.json`, generated
+/// and the refused call live in `device-access-v1.5/session.json`, generated
 /// from a live peer session in the own-declared operations tests.
 #[tokio::test]
 async fn device_access_folder_browse_vectors() {

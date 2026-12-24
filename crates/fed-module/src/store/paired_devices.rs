@@ -7,7 +7,13 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // Both legacy fixtures begin with the current schema, then rewind the
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
-        "ALTER TABLE roster DROP COLUMN gone_from_account;
+        "DROP TRIGGER tap_key_first_replaced;
+         DROP TABLE tap_key_removals;
+         ALTER TABLE consent_keys DROP COLUMN tap_android_security_level;
+         ALTER TABLE consent_keys DROP COLUMN tap_android_serials;
+         ALTER TABLE consent_keys DROP COLUMN tap_registered_ms;
+         ALTER TABLE consent_keys DROP COLUMN tap_public_key;
+         ALTER TABLE roster DROP COLUMN gone_from_account;
          DROP TABLE rdv_peer_accounts;
         ALTER TABLE consent_keys DROP COLUMN android_security_level;
         ALTER TABLE consent_keys DROP COLUMN android_serials;

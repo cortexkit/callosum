@@ -6,6 +6,9 @@
 //! An Android phone sends its key's certificates along. They show that the key
 //! asks the person before every signature; an iPhone has nothing like them.
 //! None of these peer operations are forwarded to the daemon or served locally.
+//!
+//! The operations of the device's second key (`tap_key`) have the caller rule
+//! of the status read, and are admitted and served here with the others.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,11 +40,12 @@ pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] =
 /// Bound on posting the replacement notice to Core.
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether a call names one of the phone consent-key operations.
+/// Whether a call names an operation of a device's first or second key.
 pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
     module == MODULE
         && surface == CallSurfaceKind::Management
-        && PHONE_CONSENT_KEY_OPERATIONS.contains(&name)
+        && (PHONE_CONSENT_KEY_OPERATIONS.contains(&name)
+            || crate::tap_key::PEER_OPERATIONS.contains(&name))
 }
 
 /// Built-in operations whose caller rule takes the place of exposure.
@@ -58,7 +62,10 @@ pub(crate) fn is_approval_operation(module: &str, surface: CallSurfaceKind, name
 /// Registration and removal go through the serving ledger, so a retried
 /// effect replays its recorded reply; status is a query.
 pub fn is_mutating(name: &str) -> bool {
-    matches!(name, REGISTER_OPERATION | REMOVE_OPERATION)
+    matches!(
+        name,
+        REGISTER_OPERATION | REMOVE_OPERATION | crate::tap_key::REGISTER
+    )
 }
 
 pub(crate) fn approval_operation_is_mutating(name: &str) -> bool {
@@ -90,6 +97,7 @@ pub(crate) fn approval_class_admits(class: Option<crate::roster::DeviceClass>, n
 /// when the snapshot has no `callosum` entry yet.
 pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
     add_key_operations(snapshot, module_version, PHONE_CONSENT_KEY_OPERATIONS);
+    add_key_operations(snapshot, module_version, crate::tap_key::PEER_OPERATIONS);
 }
 
 pub(crate) fn add_app_operations_to_snapshot(snapshot: &mut Value, module_version: &str) {
@@ -98,6 +106,7 @@ pub(crate) fn add_app_operations_to_snapshot(snapshot: &mut Value, module_versio
         module_version,
         &[STATUS_OPERATION, REMOVE_OPERATION],
     );
+    add_key_operations(snapshot, module_version, crate::tap_key::PEER_OPERATIONS);
 }
 
 fn add_key_operations(snapshot: &mut Value, module_version: &str, names: &[&str]) {
@@ -186,6 +195,17 @@ impl ConsentKeys {
             }
             Some(STATUS_OPERATION) => self.status(peer, pairing_counter, params).await,
             Some(REMOVE_OPERATION) => remove(peer, pairing_counter, params, presence).await,
+            Some(method @ (crate::tap_key::REGISTER | crate::tap_key::STATUS)) => {
+                crate::tap_key::serve_peer(
+                    &self.store,
+                    self.computer,
+                    peer,
+                    pairing_counter,
+                    method,
+                    params,
+                )
+                .await
+            }
             _ => invalid("unknown consent key operation"),
         }
     }
@@ -239,7 +259,15 @@ impl ConsentKeys {
                         "chain must be 1 to 10 DER certificates, unpadded base64url, and fit into 16 KiB",
                     );
                 };
-                match crate::android_proof::check_approval_key(&self.store, peer, key, chain).await
+                let usage = crate::android_proof::AttestedUse::Approval;
+                match crate::android_proof::check_key_certificates(
+                    &self.store,
+                    peer,
+                    usage,
+                    key,
+                    chain,
+                )
+                .await
                 {
                     Ok(kept) => Some(kept),
                     Err(reason) => return attestation_refused(reason),
@@ -294,6 +322,11 @@ impl ConsentKeys {
                 tracing::info!(target: "consent", peer_id = %peer.fingerprint(),
                     "refused the approval key of an Android phone because Google withdrew one of its certificates");
                 return attestation_refused(Refusal::Revoked.as_str());
+            }
+            Ok(PhoneKeyRegistration::SecondKey) => {
+                return invalid(
+                    "public_key is or was the second key of a device, which can't approve anything here",
+                )
             }
             Err(error) => {
                 tracing::warn!(target: "consent", %error,
@@ -372,7 +405,7 @@ impl ConsentKeys {
 }
 
 /// The certificates in a `chain` member.
-fn decode_chain(chain: &Value) -> Option<Vec<Vec<u8>>> {
+pub(crate) fn decode_chain(chain: &Value) -> Option<Vec<Vec<u8>>> {
     let chain = chain
         .as_array()?
         .iter()

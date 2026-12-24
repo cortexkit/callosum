@@ -104,7 +104,7 @@ async fn fleet_carrier_departed_computers_removal_is_delivered_and_its_result_re
         assert!(book.results().computer(OTHER).is_empty());
         assert_eq!(book.records().computer(OTHER), vec![public]);
         assert_eq!(
-            book.wire()["computers"],
+            book.wire(false)["computers"],
             json!([{"box_id": OTHER, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(public)]}]),
             "a guard verifies the removal for itself"
         );
@@ -287,16 +287,109 @@ fn keybook_keeps_an_earlier_pairings_key_for_removals_only() {
     assert_eq!(book.records().computer(OTHER), vec![old, new]);
     assert_eq!(book.records().computer(SELF), vec![own]);
     assert_eq!(
-        book.wire()["computers"],
+        book.wire(false)["computers"],
         json!([
             {"box_id": SELF, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(own)]},
             {"box_id": OTHER, "public_keys_b64url":
-                [URL_SAFE_NO_PAD.encode(old), URL_SAFE_NO_PAD.encode(new)]},
+                [URL_SAFE_NO_PAD.encode(old), URL_SAFE_NO_PAD.encode(new)], "paired": true},
         ])
     );
+    // Paired, but its new installation has announced no key yet.
+    let book = build(vec![paired(OTHER, 6, None)]);
+    assert_eq!(book.wire(false)["computers"][1]["paired"], true);
     let book = build(vec![]);
+    assert!(book.wire(false)["computers"][1].get("paired").is_none());
     assert!(book.results().computer(OTHER).is_empty());
     assert_eq!(book.records().computer(OTHER), vec![old, new]);
+}
+
+/// A guard names "all my computers" by the rows with `paired`. The member goes in
+/// every way in which a computer leaves, while the row stays for its old
+/// removals, and comes back with the computer. The watch tells of each change.
+#[tokio::test]
+async fn only_a_computer_that_is_paired_now_is_marked_in_the_key_book() {
+    use super::status_vectors_tests::Client;
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord, RegistryRow};
+
+    for way in ["unpaired", "removed from the account", "gone from the list"] {
+        let mut fixture = Fixture::new();
+        let public = SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes();
+        configure_carrier(&mut fixture, OTHER, public, Arc::new(Members::default()));
+        let store = fixture.carrier.store.clone();
+        let runtime = fixture.carrier.runtime.clone().unwrap();
+        let peer = PublicKey::try_from_bytes([PAIRED_PEER; 32]).unwrap();
+        let account = "account-1";
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed(account, [7; 32]).pin();
+        store
+            .set_sign_in_fields(&[
+                ("account_signing_key", json!(pin)),
+                ("account_id", json!(account)),
+            ])
+            .unwrap();
+        store
+            .qr_select_vault_credential(true, fed_core::time::now_ms())
+            .unwrap();
+        let binding = store.qr_account_binding().unwrap();
+        let listed = RegistryRow {
+            x25519_pubkey_hex: peer.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: "peer".into(),
+            platform: "test".into(),
+            capabilities: Vec::new(),
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: "enrollment".into(),
+            supersession_generation: Some(DecimalString::from(1)),
+        };
+        assert!(
+            runtime
+                .apply_registry_snapshot_bound(std::slice::from_ref(&listed), 1, binding.clone())
+                .await
+        );
+
+        let mut client = Client::new(&fixture, "reserved:test-guard").await;
+        let corr = client
+            .send(&json!({"method": KEYBOOK_WATCH, "params": {}}))
+            .await;
+        let row = json!({"box_id": OTHER, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(public)]});
+        let mut marked = row.clone();
+        marked["paired"] = json!(true);
+        let first = client.notice(corr).await;
+        assert_eq!(first["computers"], json!([marked]), "{way}");
+
+        match way {
+            "unpaired" => {
+                store.roster_delete(peer).unwrap();
+            }
+            "removed from the account" => {
+                let record = LocalTombstoneRecord {
+                    x25519_pubkey_hex: peer.to_hex(),
+                    enrollment_id: "enrollment".into(),
+                    generation: DecimalString::from(1),
+                    supersession_generation: Some(DecimalString::from(1)),
+                    issued_at_ms: DecimalString::from(1),
+                };
+                let removal = runtime.apply_tombstone_bound(&record, binding.clone());
+                assert!(removal.await);
+            }
+            _ => {
+                let list = runtime.apply_registry_snapshot_bound(&[], 2, binding.clone());
+                assert!(list.await);
+            }
+        }
+        let mut expected = first.clone();
+        expected["computers"] = json!([row]);
+        assert_eq!(client.notice(corr).await, expected, "{way}");
+
+        if way == "gone from the list" {
+            let rows = [listed];
+            let list = runtime.apply_registry_snapshot_bound(&rows, 3, binding);
+            assert!(list.await);
+            assert_eq!(client.notice(corr).await, first, "it is back");
+        }
+    }
 }
 
 /// A phone's removal of a permission also stays on the hub for good. It must

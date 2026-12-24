@@ -1634,3 +1634,404 @@ fn device_access_replays_expire_and_keep_only_the_last_64() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// The second keys of devices as a reader of the key book gets them, by
+/// fingerprint: from when each counts, and when it ended.
+fn taps(store: &FedStore) -> std::collections::BTreeMap<String, (u64, Option<u64>)> {
+    let keys = store.fleet_keys().unwrap();
+    for id in keys.tap_devices.keys() {
+        assert!(
+            !keys.devices.contains_key(id),
+            "a second key among the first"
+        );
+    }
+    keys.tap_devices
+        .into_iter()
+        .map(|(id, key)| (id, (key.registered_at_ms, key.removed_after)))
+        .collect()
+}
+
+fn tap_rows(store: &FedStore) -> i64 {
+    store
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM consent_keys WHERE tap_public_key IS NOT NULL
+                     OR tap_registered_ms IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap()
+}
+
+const TAP: u8 = 0x71;
+
+/// The second key ends in the transaction that ends the first one, on each way
+/// in which that happens, and leaves the same record. The ways of an Android
+/// phone are tested beside its proof.
+#[test]
+fn a_second_key_ends_with_its_first_key_on_every_way() {
+    use crate::tap_key::fixture::signed;
+    struct Rig {
+        path: std::path::PathBuf,
+        dir: std::path::PathBuf,
+        store: FedStore,
+        device: PublicKey,
+        voucher: PublicKey,
+    }
+    impl Rig {
+        fn vouch(&self, byte: u8) {
+            let key = crate::approval_public_key::ApprovalKey::parse(&key(byte));
+            let outcome = self.store.approval_key_vouch(
+                self.voucher,
+                current_counter(&self.store, self.voucher),
+                [1; 16],
+                *self.device.as_bytes(),
+                key.as_ref(),
+                || true,
+            );
+            assert!(matches!(outcome, Ok(Some(Outcome::Stored { .. }))));
+        }
+
+        fn register(&self, byte: u8) {
+            let counter = current_counter(&self.store, self.device);
+            self.store
+                .consent_key_register(self.device, counter, &key(byte), now_unix_ms)
+                .unwrap()
+                .unwrap();
+        }
+
+        fn local(&self, byte: u8) {
+            let expected = self.store.local_approval_key().unwrap();
+            let key = crate::approval_public_key::ApprovalKey::parse(&key(byte)).unwrap();
+            self.store
+                .local_approval_key_register(expected, key, now_unix_ms, || true)
+                .unwrap()
+                .unwrap();
+        }
+    }
+    use fed_core::approval_key::Outcome;
+    type End = fn(&Rig);
+    let ways: [(&str, &str, End); 14] = [
+        ("removed by the phone", "phone", |rig| {
+            let counter = current_counter(&rig.store, rig.device);
+            assert_eq!(
+                rig.store.consent_key_remove(rig.device, counter).unwrap(),
+                Some(true)
+            );
+        }),
+        ("replaced by the phone", "phone", |rig| rig.register(2)),
+        ("the phone is paired again", "phone", |rig| {
+            pair_as(&rig.path, rig.device, "phone");
+        }),
+        ("the phone is unpaired", "phone", |rig| {
+            rdv_cli_unpair_device(&rig.path, rig.device).unwrap();
+        }),
+        ("the phone's row is retired", "phone", |rig| {
+            let entry = rig.store.roster_entry(rig.device).unwrap().unwrap();
+            assert_eq!(
+                rdv_cli_retire_roster_entry(
+                    &rig.path,
+                    &rig.device.to_hex(),
+                    entry.roster_version,
+                    false
+                )
+                .unwrap(),
+                RosterRetirementOutcome::Retired
+            );
+        }),
+        ("the phone's row is deleted", "phone", |rig| {
+            rig.store.roster_delete(rig.device).unwrap();
+        }),
+        ("the account removes the phone", "phone", |rig| {
+            rig.store
+                .rdv_append_tombstone(&supersession_tombstone(rig.device, 1, Some(3), "old"))
+                .unwrap();
+        }),
+        ("the phone is enrolled again", "phone", |rig| {
+            let entry = rig.store.roster_entry(rig.device).unwrap().unwrap();
+            let mut pending = RosterEntry::local(LocalTrust::Pending, entry.roster_version);
+            pending.reenrollment_enrollment_id = Some("new".into());
+            rig.store.roster_commit(rig.device, pending).unwrap();
+        }),
+        ("removed by the app", "app", |rig| {
+            let counter = current_counter(&rig.store, rig.device);
+            assert_eq!(
+                rig.store.consent_key_remove(rig.device, counter).unwrap(),
+                Some(true)
+            );
+        }),
+        ("another key is vouched for the app", "app", |rig| {
+            rig.vouch(2)
+        }),
+        ("the account removes the app", "app", |rig| {
+            rig.store
+                .rdv_append_tombstone(&supersession_tombstone(rig.device, 1, Some(3), "old"))
+                .unwrap();
+        }),
+        ("removed by the local app", "local", |rig| {
+            assert_eq!(
+                rig.store.local_approval_key_remove(None, || true).unwrap(),
+                Some(true)
+            );
+        }),
+        ("removed by the vault", "local", |rig| {
+            let only = key_fingerprint(1);
+            assert_eq!(
+                rig.store
+                    .local_approval_key_remove(Some(&only), || true)
+                    .unwrap(),
+                Some(true)
+            );
+        }),
+        ("replaced by the local app", "local", |rig| rig.local(2)),
+    ];
+    for (name, class, end) in ways {
+        let dir = temp_dir("tap-key-ends");
+        drop(FedStore::open(&descriptor(&dir)).unwrap());
+        let path = dir.join("store.db");
+        let [device, voucher] =
+            std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+        if class != "local" {
+            pair_as(&path, device, class);
+        }
+        pair_as(&path, voucher, "computer");
+        let rig = Rig {
+            path,
+            store: FedStore::open(&descriptor(&dir)).unwrap(),
+            dir,
+            device,
+            voucher,
+        };
+        allow_vouching(&rig.store, voucher);
+        let written = match class {
+            "local" => {
+                rig.local(1);
+                rig.store
+                    .local_tap_key_register(&signed(1, TAP), now_unix_ms, || true)
+            }
+            _ => {
+                if class == "phone" {
+                    rig.register(1);
+                } else {
+                    rig.vouch(1);
+                }
+                let counter = current_counter(&rig.store, device);
+                rig.store
+                    .tap_key_register(device, counter, &signed(1, TAP), None, now_unix_ms)
+            }
+        };
+        assert!(
+            matches!(written, Ok(TapKeyRegistration::Stored { .. })),
+            "{name}: {written:?}"
+        );
+        let id = key_fingerprint(TAP);
+        let (since, removed) = taps(&rig.store)[&id];
+        assert!(since > 0 && removed.is_none(), "{name}: it counts");
+
+        end(&rig);
+        assert_eq!(tap_rows(&rig.store), 0, "{name}");
+        let first = rig.store.fleet_keys().unwrap().devices[&key_fingerprint(1)].clone();
+        assert_eq!(first.registered_at_ms, 0, "{name}");
+        assert_eq!(
+            taps(&rig.store),
+            [(id.clone(), (0, first.removed_after))].into(),
+            "{name}: recorded like the first key"
+        );
+        let book = rig.store.fleet_keys().unwrap();
+        assert_eq!(book.tap_devices[&id].public_key, key(TAP), "{name}");
+        // Nothing that reads the ends of first keys meets it.
+        assert!(!removals(&rig.store).contains_key(&id), "{name}");
+        assert_eq!(
+            rig.store.approval_key_removed_after(&id).unwrap(),
+            None,
+            "{name}"
+        );
+        drop(rig.store);
+        std::fs::remove_dir_all(rig.dir).unwrap();
+    }
+}
+
+/// Another writer of the table may know nothing of second keys. The store
+/// itself takes the key away when another first key moves into the row.
+#[test]
+fn the_store_clears_a_second_key_when_the_first_one_changes() {
+    let dir = temp_dir("tap-key-trigger");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&dir.join("store.db"), phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let counter = current_counter(&store, phone);
+    store
+        .consent_key_register(phone, counter, &key(1), now_unix_ms)
+        .unwrap()
+        .unwrap();
+    let request = crate::tap_key::fixture::signed(1, TAP);
+    store
+        .tap_key_register(phone, counter, &request, None, now_unix_ms)
+        .unwrap();
+    assert_eq!(tap_rows(&store), 1);
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE consent_keys SET public_key = ?1",
+                [key(2).as_slice()],
+            )
+        })
+        .unwrap();
+    assert_eq!(tap_rows(&store), 0);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A first key can stop counting and count again under the same registration.
+/// The second key follows it, and what it signed meanwhile stays void.
+#[test]
+fn a_second_key_counts_only_while_its_first_key_does() {
+    let dir = temp_dir("tap-key-standing");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [app, voucher] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    pair_as(&path, app, "app");
+    pair_as(&path, voucher, "computer");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    allow_vouching(&store, voucher);
+    let pairing = current_pairing(&store, app);
+    seed_key(&store, (app, &pairing), 1, Some(voucher));
+    let counter = current_counter(&store, app);
+    let id = key_fingerprint(TAP);
+    let register = |now: u64| {
+        let request = crate::tap_key::fixture::signed(1, TAP);
+        store
+            .tap_key_register(app, counter, &request, None, || now)
+            .unwrap()
+    };
+    let permission = |is_allowed: bool| {
+        let (generation, expected) = store.remote_pair_permission(voucher).unwrap().unwrap();
+        let next = RemotePairPermission {
+            phone: false,
+            app: is_allowed,
+        };
+        assert!(store
+            .remote_pair_permission_set(voucher, generation, expected, next)
+            .unwrap());
+    };
+
+    // The later of the two starts: the first key counts since 1.
+    register(500);
+    assert_eq!(taps(&store)[&id], (500, None));
+    let first = |store: &FedStore| store.fleet_keys().unwrap().devices[&key_fingerprint(1)].clone();
+
+    permission(false);
+    let (since, removed) = taps(&store)[&id];
+    assert_eq!((since, removed), (0, first(&store).removed_after));
+    let removed = removed.expect("the end is recorded");
+    assert_eq!(tap_rows(&store), 1, "the registration stays");
+    assert!(matches!(
+        register(700),
+        TapKeyRegistration::Stored {
+            state: ConsentKeyRegistration::AlreadyRegistered,
+            registered_ms: 500,
+        }
+    ));
+    assert_eq!(taps(&store)[&id].0, 0, "the same key again changes nothing");
+
+    permission(true);
+    let (since, _) = taps(&store)[&id];
+    assert_eq!(since, first(&store).registered_at_ms);
+    assert!(since > removed);
+
+    // A clock that ran ahead when the key ended doesn't bring anything back.
+    let late = since + 1_000_000;
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE tap_key_removals SET removed_ms = ?1",
+                [i64::try_from(late).unwrap()],
+            )
+        })
+        .unwrap();
+    assert_eq!(taps(&store)[&id], (late + 1, Some(late)));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A second key whose first key never counted here can't be used for anything,
+/// so its bytes aren't kept.
+#[test]
+fn a_second_key_that_never_counted_is_not_retained() {
+    let dir = temp_dir("tap-key-never-counted");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [app, voucher] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    pair_as(&path, app, "app");
+    pair_as(&path, voucher, "computer");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let pairing = current_pairing(&store, app);
+    seed_key(&store, (app, &pairing), 1, Some(voucher));
+    let request = crate::tap_key::fixture::signed(1, TAP);
+    let counter = current_counter(&store, app);
+    store
+        .tap_key_register(app, counter, &request, None, now_unix_ms)
+        .unwrap();
+    assert!(taps(&store).is_empty());
+    store.consent_key_remove(app, counter).unwrap();
+    assert!(taps(&store).is_empty());
+    let kept: bool = store
+        .store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT public_key IS NOT NULL FROM tap_key_removals WHERE fingerprint = ?1",
+                [key_fingerprint(TAP)],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert!(!kept);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A restore keeps the ends of second keys, as those of first keys, and a
+/// document from before there were any is still read.
+#[test]
+fn a_restore_keeps_the_ends_of_second_keys() {
+    let source = temp_dir("tap-key-export");
+    drop(FedStore::open(&descriptor(&source)).unwrap());
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&source.join("store.db"), phone);
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let counter = current_counter(&store, phone);
+    store
+        .consent_key_register(phone, counter, &key(1), || 1)
+        .unwrap();
+    for (tap, now) in [(TAP, 10), (TAP + 1, 20)] {
+        let request = crate::tap_key::fixture::signed(1, tap);
+        store
+            .tap_key_register(phone, counter, &request, None, || now)
+            .unwrap();
+    }
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let mut older: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    older.schema_version = TAP_KEY_SCHEMA - 1;
+    older.tables.remove("tap_key_removals");
+    older.digest = trust_digest(&older).unwrap();
+    let older = serde_json::to_vec(&older).unwrap();
+    for (document, expected) in [
+        (&artifact.bytes, vec![(key_fingerprint(TAP), (0, Some(20)))]),
+        (&older, vec![]),
+    ] {
+        let target = temp_dir("tap-key-import");
+        import_trust_document(document, &target, None).unwrap();
+        let restored = FedStore::open(&descriptor(&target)).unwrap();
+        assert_eq!(taps(&restored), expected.into_iter().collect());
+        assert_eq!(tap_rows(&restored), 0);
+        drop(restored);
+        std::fs::remove_dir_all(target).unwrap();
+    }
+    std::fs::remove_dir_all(source).unwrap();
+}

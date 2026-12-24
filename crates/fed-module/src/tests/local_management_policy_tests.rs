@@ -67,11 +67,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.account_read", "any local caller"),
         (
             "callosum.fleet_keybook_read",
-            "nonce-verified `fleet-guard/v1` module",
+            "nonce-verified `fleet-guard/v1` module or reserved:cingulate",
         ),
         (
             "callosum.fleet_keybook_watch",
-            "nonce-verified `fleet-guard/v1` module",
+            "nonce-verified `fleet-guard/v1` module or reserved:cingulate",
         ),
         (
             "callosum.fleet_result_report",
@@ -157,6 +157,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ),
         ("callosum.vault_approval_key_register", "reserved:claustrum"),
         ("callosum.vault_approval_key_remove", "reserved:claustrum"),
+        ("callosum.local_tap_key_register", "trusted desktop route"),
+        ("callosum.local_tap_key_status", "trusted desktop route"),
+        ("callosum.tap_key_register", "none"),
+        ("callosum.tap_key_status", "none"),
         (
             "callosum.remote_pairing_batch_open",
             "direct caller or stamped trusted app",
@@ -249,6 +253,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             let names_shared_caller = body.contains("caller.as_ref()")
                 || body.contains("caller.clone()")
                 || ((pattern == "fed_module::APPROVAL_KEY_CONFIRM_OPERATION"
+                    || pattern.starts_with("fed_module::tap_key::LOCAL_REGISTER|")
                     || pattern.starts_with("fed_module::local_approval_key::REGISTER|"))
                     && body.contains("app_route,"));
             let delegates_to_policy = body.contains("device_approvals::read(")
@@ -279,6 +284,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
                 || body.contains("local_approval_key::handle(")
                 || body.contains("vault_approval_key::handle(")
+                || body.contains("tap_key::handle(")
                 || body.contains("computers_read::handle_value(")
                 || body.contains("fleet_carrier::handle(")
                 || body.contains("push_targets::handle_value(")
@@ -369,6 +375,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                     "callosum.vault_approval_key_register"
                 }
                 "fed_module::vault_approval_key::REMOVE" => "callosum.vault_approval_key_remove",
+                "fed_module::tap_key::LOCAL_REGISTER" => "callosum.local_tap_key_register",
+                "fed_module::tap_key::LOCAL_STATUS" => "callosum.local_tap_key_status",
                 "fed_module::remote_pairing_batch::BATCH_OPEN" => {
                     "callosum.remote_pairing_batch_open"
                 }

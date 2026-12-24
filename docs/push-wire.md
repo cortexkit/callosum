@@ -3260,6 +3260,88 @@ replaces it after a confirmation. No reply says that the vault keeps it. The
 desktop app compares the fingerprint with its own key and with the vault's. See
 `test-vectors/vault-approval-key-v1/`.
 
+### A second key that signs without asking
+
+A lasting everyday permission counts on all of a person's computers, and a
+device signs it once. The approval key ("first key") asks for Face ID or the like
+at every signature, which is too much for that. So a device that has a first key
+can register one more, which signs without asking. The first key signs for it
+once, and that signature is the person's yes: none of these operations asks.
+
+Connected Devices itself accepts the first key alone: for settings answers, for
+confirmations (`callosum.presence_answer`) and for everything else that needs an
+approval key. The second key goes only to guards that ask for it
+([Second keys in the key book](#second-keys-in-the-key-book)), and they decide
+what it is enough for. A key that is or was a first key here, of any device,
+never becomes a second one (`tap_key_invalid`), and a key that is or was a second
+key here never becomes a first one: each registration of an approval key refuses
+it as a malformed key.
+
+**The statement.** RFC 8785 canonical JSON with exactly these three string
+members:
+
+```json
+{"approval_key_fingerprint":"<64 lowercase hex>","tap_public_key_b64url":"<unpadded base64url of 65 bytes>","v":"ck-tap-key/v1"}
+```
+
+- `approval_key_fingerprint` is SHA-256 of the first key's registered bytes.
+- `tap_public_key_b64url` is an uncompressed P-256 point, also where the first
+  key is an RSA key. It must not be the first key.
+- The first key signs the exact bytes, in the form that it uses for settings
+  answers: ASN.1 DER for P-256, 256 bytes of PKCS#1 v1.5 for RSA, both with
+  SHA-256.
+
+It names no computer, no pairing and no date. The device keeps statement and
+signature and sends the same two to every computer, also to one that is paired
+later. A new first key needs a new statement.
+
+- `callosum.tap_key_register {statement, signature}` (change), from an Android
+  phone also with `chain`, replies
+  `{state, fingerprint, computer, device_fingerprint, pairing_id}`. `state` is
+  `registered`, `already_registered` or `replaced`.
+- `callosum.tap_key_status {}` (read) replies with the same members. `state` is
+  `registered`, or `none` without `fingerprint`.
+- `callosum.local_tap_key_register {statement, signature}` (change) replies
+  `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>}`.
+- `callosum.local_tap_key_status {}` (read) replies `{"registered":false}` or the
+  reply above.
+
+A paired phone or app calls the first two over its own session, with the caller
+rule of `callosum.consent_key_status`. Alfonso on this computer calls the local
+ones on the route with the daemon's `operator_app: alfonso-desktop` stamp.
+`statement` and `signature` are unpadded base64url. `fingerprint` is SHA-256 of
+the second key's 65 bytes. The other three members are those of
+`callosum.consent_key_status`. A device sees in its catalog whether a computer has the
+operations.
+
+The same key again answers `already_registered` and changes nothing. Another key
+replaces the one before. The first key stays as it is, and nobody is notified.
+
+**Android.** A phone whose first key was registered with a `chain` sends one for
+the second key, too, in the same form and under the same rules (fed-wire.md §8.3)
+with two differences. The hardware's own list must say that using the key asks
+nobody (`noAuthRequired`). The attestation challenge is
+`SHA-256("cktap-attest-v1" || k)`, where `k` is the phone's connection key as for
+the first key, so neither chain passes for the other. From every other device a
+`chain` is malformed.
+
+| `code` | Meaning |
+| --- | --- |
+| `tap_key_invalid` | A malformed statement, signature text or `chain`, another member, or a key that is or was a first key here. |
+| `tap_key_refused` | `detail.reason` says why: `no_approval_key` (this computer holds no first key for this device now), `other_approval_key` (the statement names another one) or `signature`. |
+| `tap_key_unavailable` | The store couldn't be read, or the session's pairing is no longer the current one. Try again. |
+| `attestation_required`, `attestation_refused`, `attestation_unavailable` | Android only, as for `callosum.consent_key_register`. The reason `person_check` means here that the key does ask the person, or that the hardware doesn't vouch for the opposite. |
+
+The local operations have the first three with the prefix `fed_`, and answer
+`fed_operator_app_only` on any other route. No refusal changes a registered key.
+
+The second key ends with the first one, in the same transaction: when that is
+removed or replaced, when the device is unpaired, paired again or removed from
+the account, and when the proof of an Android phone is withdrawn. If Google
+withdraws a certificate of the second key's own chain, that key ends alone. No
+operation removes it alone. Samples from the production code are in
+`test-vectors/tap-key-v1/`.
+
 ### Local batch management on C
 
 These three operations are local only, never federated. They use the closed
@@ -3421,8 +3503,8 @@ it.
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller | Never federated |
-| `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module | Never federated |
-| `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module | Never federated |
+| `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module or reserved:cingulate | Never federated |
+| `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module or reserved:cingulate | Never federated |
 | `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_revoke_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_resync` | nonce-verified `fleet-guard/v1` module | Never federated |
@@ -3488,6 +3570,8 @@ it.
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
 | `callosum.vault_approval_key_remove` | `reserved:claustrum` | Never federated |
+| `callosum.local_tap_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.local_tap_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
@@ -3562,6 +3646,8 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session has the release-build mark (fed-wire.md §3.6.1), without an exposure entry (§8.3). A phone with an Android proof also sends the key's certificates in `chain`; no other phone may |
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
+| `callosum.tap_key_register` | None | Peers only: the same caller rule as `callosum.consent_key_status`. An Android phone also sends the key's certificates in `chain`; no other device may ([A second key that signs without asking](#a-second-key-that-signs-without-asking)) |
+| `callosum.tap_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_status` |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
 | `callosum.presence_request_status` | None | Peers only: offered alongside `callosum.presence_answer`; a query served on that device's own session, never forwarded or re-exported |
@@ -3812,7 +3898,7 @@ result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
 `bad_request`, `busy` (eight requests are already pending for the device), or
 `internal` (the device's records could not be read).
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
-and `test-vectors/desktop-approver-v2.5/` for production-generated examples.
+and `test-vectors/desktop-approver-v2.7/` for production-generated examples.
 
 For a confirmation raised on a computer rather than a device route, the
 daemon can ask every eligible paired device with one any-device request when
@@ -4445,9 +4531,25 @@ successful replies and watch notices as bare JSON objects, without a `result`
 wrapper.
 
 - `callosum.fleet_keybook_read {}` returns an object with `devices` and
-  `computers` arrays, for example `{"devices": [], "computers": []}`.
+  `computers` arrays and the members `box_id` and `fleet_id`, for example
+  `{"devices": [], "computers": [], "box_id": "<32 lowercase hex>", "fleet_id": "<id>"}`.
+  `box_id` is this computer's own machine id, which addresses it in a record's
+  scope. `fleet_id` is the group that this computer is in, as the vault last
+  answered. `null` means that the vault said "in no group". The member is missing
+  until the vault has answered for the first time since Connected Devices started,
+  so a missing `fleet_id` says nothing: keep the shared permissions that you have. A
+  later answer that fails changes nothing. A missing `box_id` means "not known yet",
+  too. The rows and both ids are of the same moment, and a change of the group
+  arrives as one object.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
-  the computer rows are `{box_id, public_keys_b64url: [...]}`. A retained removed device
+  the computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
+  marks another computer that is paired here now, and that was neither removed
+  from the account nor is missing from its list. The other rows are kept for the
+  removals that those computers signed, so don't name them in a new permission.
+  This computer's own row has no mark; add yourself with `box_id`. A paired computer
+  that never announced a fleet-record key has no row.
+  Readers ignore members that they don't know, in the object and in its rows.
+  A retained removed device
   without an active registration has `registered_at_ms: 0` and `removed_after` set.
   A key ends when it's removed or replaced, and when its device is unpaired, paired
   again or removed from the account. While the account doesn't list a paired device,
@@ -4468,7 +4570,8 @@ wrapper.
   because a result from a computer that has left doesn't count.
   `callosum.fleet_keybook_watch {}`
   sends the same bare object initially and again whenever the book changes.
-  The vault keeps its own key book.
+  The vault keeps its own key book. Approvals (`reserved:cingulate`) may read and
+  watch this one without being a guard, to check a signed answer on a card.
 - `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`
   replies `{"queued": true}` after recording the answer and queuing it for publication.
   Only the issuer may report, for an exact id and digest delivered to it or
@@ -4499,6 +4602,27 @@ wrapper.
   grants already answered. Use it after a store restore or loss. Connected
   Devices accepts `seq` from the start again and takes a fresh snapshot of the
   record bucket for the `fleet.records_caught_up` checks above.
+
+### Second keys in the key book
+
+A device can have a second key, which signs without asking the person
+([A second key that signs without asking](#a-second-key-that-signs-without-asking)).
+A module that tells the two apart lists `fleet-guard-tap/v1` in the
+`capabilities.provides` of its manifest. Its key book then has a third array,
+`tap_devices`, with rows of the same form as `devices`. Approvals gets it by the
+same rule. Every other reader gets the book without this member and can't mistake
+a tap for a check, but a record that a second key signed has an unknown signer
+there.
+
+- A key in `tap_devices` is never in `devices`. Decide yourself whether a tap is
+  enough for a record on this computer.
+- `registered_at_ms` is the later of two moments: when the second key was
+  registered, and when its first key began to count.
+- A key that ended has `registered_at_ms: 0` and `removed_after`, as in `devices`.
+  While the first key doesn't count, the second one doesn't either.
+
+Connected Devices doesn't yet deliver a record that a second key signed. It holds
+such a record as `signer_unknown`.
 
 ### Status for clients
 
@@ -4669,3 +4793,4 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
+| `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. |

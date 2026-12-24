@@ -243,6 +243,11 @@ fn challenges_use_one_hash_for_android_and_two_for_app_attest() {
             "92208599cfb6d6f8905a7dcc93d0d4a75b56dec1e5d329a304a4f177d0c314dd",
             "d86975a262a2510e6365039165061ad0cc1ee45325217db62a9c30b017c5d314",
         ),
+        (
+            ProofChallenge::tap_key(&crate::identity::PublicKey::try_from_bytes(h).unwrap()),
+            "f3f7bdd2d98603a0c0e992f75f6190a162a09a340f8c81d22e655ea3b534d5e1",
+            "96882f6c31089e255e0648fad1fc85f5c3baf2c8161d6b04a5a05ad6359d00d0",
+        ),
     ] {
         assert_eq!(hex::encode(challenge.as_bytes()), once);
         assert_eq!(hex::encode(challenge.client_data_hash()), twice);

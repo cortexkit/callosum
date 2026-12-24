@@ -1203,6 +1203,43 @@ async fn local_config_consent_rsa_decline() {
     local_statement_case(true, false).await;
 }
 
+/// The local app's second key approves no settings change, neither in the name
+/// of the first key nor in its own.
+#[tokio::test]
+async fn local_config_consent_refuses_the_second_key() {
+    use crate::tap_key::fixture::{params, public_key, sign};
+    const TAP: u8 = 0x71;
+    let fixture = DesktopConsent::new();
+    let first = registered_key();
+    let status = register_local(&fixture, &first);
+    let request = json!({
+        "method": crate::tap_key::LOCAL_REGISTER,
+        "params": params(&first, &public_key(TAP), signed_low_s_p256),
+    });
+    let reply = crate::tap_key::handle(
+        fixture.store.clone(),
+        Some(tokio_util::sync::CancellationToken::new()),
+        tokio_util::sync::CancellationToken::new(),
+        &request,
+    )
+    .await;
+    assert!(
+        matches!(reply, subc_client_rs::HandlerOutcome::Response(_)),
+        "{reply:?}"
+    );
+    let card = desktop_card(&desktop_request());
+    let handler = local_handler(
+        FakeCingulate::new(|method, _, _| panic!("{method}")),
+        &fixture,
+    );
+    let own = json!({"fingerprint": crate::approval_public_key::key_fingerprint(&public_key(TAP))});
+    for (named, refusal) in [(&status, Check::Signature), (&own, Check::Key)] {
+        let statement = serde_jcs::to_vec(&local_statement(&card, named, "approved")).unwrap();
+        let record = local_record("approve", &statement, &sign(TAP, &statement));
+        assert_eq!(handler.check_answer(&record, &card).await, Err(refusal));
+    }
+}
+
 async fn local_replaced_key() -> Value {
     let store = DesktopConsent::new();
     let old = registered_key();

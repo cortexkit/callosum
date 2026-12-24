@@ -23,11 +23,17 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FleetKeyBook {
     pub devices: BTreeMap<String, DeviceKey>,
+    /// Keys that sign without asking the person. They are only for the guards
+    /// that ask for them: a record signed with one is held here as one whose
+    /// signer is unknown.
+    pub tap_devices: BTreeMap<String, DeviceKey>,
     /// Keys of this computer and of the ones paired with it now.
     pub computers: FleetRecordKeys,
     /// Keys that paired computers announced and that are no longer current:
     /// the computer has left, was paired again, or changed its key.
     pub departed: FleetRecordKeys,
+    /// Other computers that are paired here now and trusted: neither unpaired,
+    /// nor removed from the account, nor missing from its list.
     pub paired_computers: BTreeSet<String>,
     pub membership: Option<Arc<HubMembers>>,
 }
@@ -114,17 +120,54 @@ impl FleetKeyBook {
         self.departed = seen;
     }
 
-    /// The book guards read. They check records with it, never results.
-    pub(super) fn wire(&self) -> Value {
-        let devices: Vec<_> = self.devices.iter().map(|(fingerprint, key)| {
-            let mut row = json!({"fingerprint":fingerprint,"public_key_b64url":URL_SAFE_NO_PAD.encode(&key.public_key),"registered_at_ms":key.registered_at_ms});
-            if let Some(removed_after) = key.removed_after { row["removed_after"] = json!(removed_after); }
-            row
-        }).collect();
-        let ids: BTreeSet<_> = self.computers.keys().chain(self.departed.keys()).collect();
-        let computers: Vec<_> = ids.into_iter().map(|id| json!({"box_id": id, "public_keys_b64url":self.records().computer(id).iter().map(|key| URL_SAFE_NO_PAD.encode(key)).collect::<Vec<_>>()})).collect();
-        json!({"devices": devices, "computers": computers})
+    /// Whether this is another computer that is paired here now, and that the hub
+    /// doesn't say was removed. The rows of the others stay for their old
+    /// removals, and a new permission mustn't name them.
+    fn is_paired_now(&self, box_id: &str) -> bool {
+        let is_removed = self
+            .membership
+            .as_ref()
+            .and_then(|view| view.members.get(box_id))
+            .is_some_and(|row| row.removed);
+        self.paired_computers.contains(box_id) && !is_removed
     }
+
+    /// The book guards read. They check records with it, never results. A reader
+    /// that doesn't take second keys must not learn that there are any: it might
+    /// refuse the whole book, or take them for keys that ask the person.
+    pub(super) fn wire(&self, takes_taps: bool) -> Value {
+        let devices = device_rows(&self.devices);
+        let ids: BTreeSet<_> = self.computers.keys().chain(self.departed.keys()).collect();
+        let computers: Vec<_> = ids
+            .into_iter()
+            .map(|id| {
+                let keys: Vec<_> = self
+                    .records()
+                    .computer(id)
+                    .iter()
+                    .map(|key| URL_SAFE_NO_PAD.encode(key))
+                    .collect();
+                let mut row = json!({"box_id": id, "public_keys_b64url": keys});
+                if self.is_paired_now(id) {
+                    row["paired"] = json!(true);
+                }
+                row
+            })
+            .collect();
+        let mut book = json!({"devices": devices, "computers": computers});
+        if takes_taps {
+            book["tap_devices"] = json!(device_rows(&self.tap_devices));
+        }
+        book
+    }
+}
+
+fn device_rows(keys: &BTreeMap<String, DeviceKey>) -> Vec<Value> {
+    keys.iter().map(|(fingerprint, key)| {
+        let mut row = json!({"fingerprint":fingerprint,"public_key_b64url":URL_SAFE_NO_PAD.encode(&key.public_key),"registered_at_ms":key.registered_at_ms});
+        if let Some(removed_after) = key.removed_after { row["removed_after"] = json!(removed_after); }
+        row
+    }).collect()
 }
 
 // Announcements persist the latest version per kind. Keep rotations seen in
@@ -149,7 +192,7 @@ fn verification_key(record: &fed_core::frame::KeyRecord) -> Option<[u8; 32]> {
 impl FleetCarrier {
     pub(super) fn book(&self) -> Result<FleetKeyBook, String> {
         let mut history = self.keybook.lock().unwrap_or_else(|p| p.into_inner());
-        let devices = self.store.fleet_device_keys().map_err(|e| e.to_string())?;
+        let devices = self.store.fleet_keys().map_err(|e| e.to_string())?;
         let members = self.membership.view_for_hub(|installed_hub_id| {
             self.runtime
                 .as_ref()
@@ -173,7 +216,8 @@ impl FleetCarrier {
             .fleet_record_keys_seen()
             .map_err(|e| e.to_string())?;
         let mut book = history.build(&self.machine, peers, own, members);
-        book.devices = devices;
+        book.devices = devices.devices;
+        book.tap_devices = devices.tap_devices;
         book.add_departed(&self.machine, seen);
         Ok(book)
     }

@@ -19,8 +19,8 @@ pub const ANDROID_PROOF_FORMAT: &str = "android-key-attestation";
 pub const MAX_ANDROID_CHAIN: usize = 10;
 
 /// The 32 bytes that a proof must cover: `SHA-256(label || h)`, where `h` is
-/// the handshake hash of the connection, or for an approval key the phone's
-/// connection key. Each use has its own label, so a proof made for one can't
+/// the handshake hash of the connection, or for an approval key and a second
+/// key the phone's connection key. Each use has its own label, so a proof made for one can't
 /// serve for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofChallenge([u8; 32]);
@@ -47,6 +47,13 @@ impl ProofChallenge {
     /// for every computer, so nothing of a connection or a computer is in it.
     pub fn approval_key(phone_key: &PublicKey) -> Self {
         Self::new(b"ckapprove-attest-v1", phone_key.as_bytes())
+    }
+
+    /// For the certificates of an Android phone's second key (§8.3), the one
+    /// that signs without asking the person. `phone_key` is as in
+    /// [`Self::approval_key`]; the label keeps the two chains apart.
+    pub fn tap_key(phone_key: &PublicKey) -> Self {
+        Self::new(b"cktap-attest-v1", phone_key.as_bytes())
     }
 
     fn new(label: &[u8], bound_to: &[u8]) -> Self {

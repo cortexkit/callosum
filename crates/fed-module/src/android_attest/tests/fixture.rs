@@ -473,6 +473,13 @@ impl Case {
         case
     }
 
+    /// A second key, which asks nobody.
+    pub(crate) fn tap() -> Self {
+        let mut case = Self::provisioned();
+        case.profile = KeyProfile::Tap;
+        case
+    }
+
     /// The statements about the attested key.
     pub(crate) fn key(&mut self) -> &mut KeySpec {
         self.chain[0].attested.as_mut().unwrap()

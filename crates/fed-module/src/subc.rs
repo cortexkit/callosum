@@ -158,6 +158,7 @@ pub struct CatalogClient {
     phone_declarations: Mutex<PhoneDeclarationCache>,
     phone_declarations_incomplete: std::sync::atomic::AtomicBool,
     fleet_guards: tokio::sync::watch::Sender<crate::fleet_carrier::Guards>,
+    approvals_takes_taps: tokio::sync::watch::Sender<bool>,
     entorhinal_registration: tokio::sync::watch::Sender<Option<serde_json::Value>>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
@@ -665,6 +666,7 @@ impl CatalogClient {
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
             fleet_guards: Default::default(),
+            approvals_takes_taps: Default::default(),
             entorhinal_registration: Default::default(),
             #[cfg(test)]
             scripted: None,
@@ -684,6 +686,7 @@ impl CatalogClient {
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
             fleet_guards: Default::default(),
+            approvals_takes_taps: Default::default(),
             entorhinal_registration: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
@@ -820,6 +823,7 @@ impl CatalogClient {
                 Ok(result) => result,
                 Err(error) => {
                     self.publish_fleet_guards(Default::default());
+                    self.publish_approvals_takes_taps(false);
                     if self.stream.lock().await.is_none() {
                         *cache = PhoneDeclarationCache::default();
                     }
@@ -827,6 +831,7 @@ impl CatalogClient {
                 }
             };
         self.publish_fleet_guards(crate::fleet_carrier::guard_registry(&modules));
+        self.publish_approvals_takes_taps(crate::fleet_carrier::approvals_takes_taps(&modules));
         self.publish_entorhinal_registration(&modules);
         let mut next = if cache.provider == provider
             && !reconnected
@@ -1012,6 +1017,17 @@ impl CatalogClient {
 
     pub fn fleet_guards(&self) -> tokio::sync::watch::Receiver<crate::fleet_carrier::Guards> {
         self.fleet_guards.subscribe()
+    }
+
+    /// Whether Approvals, which reads the key book without being a guard, asks
+    /// for the second keys of devices.
+    pub fn approvals_takes_taps(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.approvals_takes_taps.subscribe()
+    }
+
+    fn publish_approvals_takes_taps(&self, next: bool) {
+        self.approvals_takes_taps
+            .send_if_modified(|previous| std::mem::replace(previous, next) != next);
     }
 
     fn publish_fleet_guards(&self, next: crate::fleet_carrier::Guards) {

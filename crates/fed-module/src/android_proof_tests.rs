@@ -57,6 +57,8 @@ pub(crate) fn unlocked(case: &mut Case) {
 pub(crate) const APPROVAL_SEED: u8 = 0x5a;
 /// The first serial number of [`approval_chain`]. No other chain here has it.
 pub(crate) const APPROVAL_SERIAL: &str = "a11";
+/// The serial number of the second key itself in the chains below.
+pub(crate) const TAP_SERIAL: &str = "7a09";
 
 /// The certificates that `phone` sends with the approval key of `seed`, after
 /// `change`. They aren't valid at the time of the test: the phone shows this
@@ -70,6 +72,21 @@ pub(crate) fn approval_chain_with(
     case.key().challenge = ProofChallenge::approval_key(&phone).as_bytes().to_vec();
     case.chain[0].key = seed;
     case.chain[0].serial = vec![0x0a, 0x11];
+    change(&mut case);
+    case.encode()
+}
+
+/// The certificates that `phone` sends with the second key of `seed`, after
+/// `change`. They aren't valid at the time of the test either.
+pub(crate) fn tap_chain_with(
+    phone: PublicKey,
+    seed: u8,
+    change: impl FnOnce(&mut Case),
+) -> Vec<Vec<u8>> {
+    let mut case = Case::tap();
+    case.key().challenge = ProofChallenge::tap_key(&phone).as_bytes().to_vec();
+    case.chain[0].key = seed;
+    case.chain[0].serial = vec![0x7a, 0x09];
     change(&mut case);
     case.encode()
 }

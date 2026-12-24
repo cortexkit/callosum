@@ -911,11 +911,16 @@ fn trust_import_fences_a_committed_empty_document() {
         Some(trust_error("interrupted before writing receipt"))
     });
     let first = import_trust_document(&document, &target, None).unwrap_err();
-    assert!(first.to_string().contains("interrupted before writing receipt"));
+    assert!(first
+        .to_string()
+        .contains("interrupted before writing receipt"));
     assert!(!target.join("trust-import.json").exists());
     let incarnation = || {
         let conn = rusqlite::Connection::open(target.join("store.db")).unwrap();
-        conn.query_row("SELECT incarnation FROM fed_identity", [], |row| row.get::<_, String>(0)).unwrap()
+        conn.query_row("SELECT incarnation FROM fed_identity", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
     };
     let committed = incarnation();
     let replay = import_trust_document(&document, &target, None);
@@ -929,7 +934,11 @@ fn trust_import_rechecks_the_commit_marker_under_its_lease() {
     let store_path = target.join("store.db");
     arm_trust_import_fault(&target, TrustImportFaultPoint::AfterLease, move || {
         let conn = rusqlite::Connection::open(&store_path).unwrap();
-        conn.execute("INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, 0)", [TRUST_IMPORT_MARKER]).unwrap();
+        conn.execute(
+            "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, 0)",
+            [TRUST_IMPORT_MARKER],
+        )
+        .unwrap();
         None
     });
     let error = import_trust_document(&document, &target, None).unwrap_err();
@@ -944,10 +953,13 @@ fn receipt_failure_says_trust_import_committed_and_retry_is_unsafe() {
     std::fs::create_dir(&receipt_path).unwrap();
     let error = import_trust_document(&document, &target, None).unwrap_err();
     let conn = rusqlite::Connection::open(target.join("store.db")).unwrap();
-    let committed: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
-        [TRUST_IMPORT_MARKER], |row| row.get(0),
-    ).unwrap();
+    let committed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
+            [TRUST_IMPORT_MARKER],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert!(committed);
     let message = error.to_string();
     assert!(message.contains("trust import committed"), "{message}");
@@ -999,29 +1011,25 @@ fn a_refused_verification_leaves_no_success_shaped_sidecar() {
 fn a_daemon_starting_once_the_lease_is_free_does_not_fail_the_import() {
     let (target, document) = import_target("trust-import-daemon-start");
     let daemon_directory = target.clone();
-    arm_trust_import_fault(
-        &target,
-        TrustImportFaultPoint::LeaseReleased,
-        move || {
-            // What a starting daemon does: take the lease and serve.
-            let daemon = FedStore::open(&descriptor(&daemon_directory)).unwrap();
-            daemon
-                .append_audit(&AuditEvent {
-                    ts_unix_ms: now_unix_ms(),
-                    peer_fingerprint: "daemon".into(),
-                    incarnation: String::new(),
-                    seq: 1,
-                    module: "callosum".into(),
-                    tool: "startup".into(),
-                    decision: "allowed".into(),
-                    outcome: None,
-                    duration_ms: None,
-                    detail: None,
-                })
-                .unwrap();
-            None
-        },
-    );
+    arm_trust_import_fault(&target, TrustImportFaultPoint::LeaseReleased, move || {
+        // What a starting daemon does: take the lease and serve.
+        let daemon = FedStore::open(&descriptor(&daemon_directory)).unwrap();
+        daemon
+            .append_audit(&AuditEvent {
+                ts_unix_ms: now_unix_ms(),
+                peer_fingerprint: "daemon".into(),
+                incarnation: String::new(),
+                seq: 1,
+                module: "callosum".into(),
+                tool: "startup".into(),
+                decision: "allowed".into(),
+                outcome: None,
+                duration_ms: None,
+                detail: None,
+            })
+            .unwrap();
+        None
+    });
 
     let receipt = import_trust_document(&document, &target, None);
     assert!(
@@ -1062,7 +1070,10 @@ fn unpairing_a_device_with_no_roster_row_survives_a_trust_restore() {
         RosterRetirementOutcome::Retired
     );
     let journal = std::fs::read_to_string(source.join("roster-retirements.jsonl")).unwrap();
-    match parse_roster_retirement_journal(&journal).unwrap().as_slice() {
+    match parse_roster_retirement_journal(&journal)
+        .unwrap()
+        .as_slice()
+    {
         // A key with no roster row has no roster version to record.
         [RosterJournalEntry::Retire {
             peer_pubkey_hex,
@@ -1308,9 +1319,11 @@ fn enroll_for_restore_hold(store: &FedStore) {
     store
         .set_enrollment_field(
             "account_signing_key",
-            &serde_json::json!(
-                fed_core::rdv::AccountSigningKeyPair::from_seed("restore-hold", [9; 32]).pin()
-            ),
+            &serde_json::json!(fed_core::rdv::AccountSigningKeyPair::from_seed(
+                "restore-hold",
+                [9; 32]
+            )
+            .pin()),
         )
         .unwrap();
 }
@@ -1433,7 +1446,10 @@ fn an_import_without_account_enrollment_still_marks_every_device() {
         .trust_restore_release_when_not_signed_in(AccountPresence::NotSignedIn)
         .unwrap()
         .is_empty());
-    assert!(restored.trust_restore_unconfirmed_keys().unwrap().is_empty());
+    assert!(restored
+        .trust_restore_unconfirmed_keys()
+        .unwrap()
+        .is_empty());
     drop(restored);
     for path in [source, target] {
         std::fs::remove_dir_all(path).unwrap();
@@ -1469,6 +1485,7 @@ fn trust_export_and_import_keep_departed_computers_fleet_record_keys() {
     document.schema_version = FLEET_RECORD_KEYS_SEEN_SCHEMA - 1;
     document.tables.remove("fleet_record_keys_seen");
     document.tables.remove("rdv_peer_accounts");
+    document.tables.remove("tap_key_removals");
     document.digest = trust_digest(&document).unwrap();
     let old_target = temp_dir("fleet-record-keys-import-old");
     import_trust_document(&serde_json::to_vec(&document).unwrap(), &old_target, None).unwrap();

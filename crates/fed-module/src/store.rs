@@ -85,9 +85,13 @@ mod hub;
 mod consent_key;
 pub(crate) use consent_key::{
     pairing_id, presence_cli_device_can_approve, ApprovalKeyFleet, ApprovalKeyIdentity,
-    ConsentKeyRegistration, KeyCertificates, KeyLoss, LocalApprovalKey, LostApprovalKey,
-    PhoneKeyRegistration, PresenceCandidate, PresenceDevice,
+    ConsentKeyRegistration, KeyCertificates, KeyLoss, LocalApprovalKey, LocalKeyRegistration,
+    LostApprovalKey, PhoneKeyRegistration, PresenceCandidate, PresenceDevice,
 };
+
+#[path = "store/tap_key.rs"]
+mod tap_key;
+pub(crate) use tap_key::{TapKey, TapKeyRefusal, TapKeyRegistration};
 
 #[path = "store/android_proof.rs"]
 mod android_proof;
@@ -133,6 +137,7 @@ const ANDROID_PROOF_SCHEMA: u32 = 103;
 const ANDROID_APPROVAL_KEY_SCHEMA: u32 = 104;
 const PEER_ACCOUNT_SCHEMA: u32 = 105;
 const GONE_DEVICE_SCHEMA: u32 = 106;
+const TAP_KEY_SCHEMA: u32 = 107;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -262,6 +267,12 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
     // their revokes still verify. Active registrations are not restored.
     TrustTableSpec {
         name: "approval_key_removals",
+        columns: &["fingerprint", "removed_ms", "public_key"],
+        order_by: "fingerprint",
+    },
+    // The same for the second keys of devices.
+    TrustTableSpec {
+        name: "tap_key_removals",
         columns: &["fingerprint", "removed_ms", "public_key"],
         order_by: "fingerprint",
     },
@@ -2466,6 +2477,7 @@ source_files!(
         "store/send_log.rs",
         "store/share.rs",
         "store/sharing.rs",
+        "store/tap_key.rs",
         "store/trust.rs",
     ],
     tests: [

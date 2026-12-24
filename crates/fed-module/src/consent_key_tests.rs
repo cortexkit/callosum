@@ -12,6 +12,8 @@ use std::sync::Mutex;
 
 #[path = "consent_key_android_tests.rs"]
 mod android;
+#[path = "tap_key_tests.rs"]
+mod tap;
 
 const COMPUTER_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";

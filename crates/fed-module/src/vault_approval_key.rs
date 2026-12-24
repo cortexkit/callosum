@@ -16,9 +16,9 @@ use subc_protocol::Principal;
 use crate::{
     approval_public_key::{key_fingerprint, ApprovalKey},
     blocking::run_blocking,
-    local_approval_key::status,
+    local_approval_key::{second_key, status},
     sharing::error,
-    store::{FedStore, LocalApprovalKey},
+    store::{FedStore, LocalApprovalKey, LocalKeyRegistration},
 };
 
 pub const REGISTER: &str = "callosum.vault_approval_key_register";
@@ -76,22 +76,30 @@ async fn register(store: Arc<FedStore>, encoded: &str) -> HandlerOutcome {
         return bad_request("expected an uncompressed P-256 point in unpadded base64url");
     };
     let wanted = key.clone();
-    let current = run_blocking("vault approval key register", move || {
-        // Only into an empty place. A key in the computer's own chip must not
-        // give way to this one, which is weaker, without the person's yes.
-        match store.local_approval_key_register(None, wanted, fed_core::time::now_ms, || true)? {
-            Some(registered) => {
-                tracing::info!(target: "callosum",
-                    "registered this computer's approval key, which the vault keeps");
-                Ok(Some(registered))
+    let current = run_blocking(
+        "vault approval key register",
+        move || -> Result<_, cortexkit_store::StoreError> {
+            // Only into an empty place. A key in the computer's own chip must not
+            // give way to this one, which is weaker, without the person's yes.
+            let written =
+                store.local_approval_key_write(None, wanted, fed_core::time::now_ms, || true)?;
+            if written == LocalKeyRegistration::Stale {
+                return Ok(store
+                    .local_approval_key()?
+                    .map_or(written, LocalKeyRegistration::Stored));
             }
-            None => store.local_approval_key(),
-        }
-    })
+            if matches!(written, LocalKeyRegistration::Stored(_)) {
+                tracing::info!(target: "callosum",
+                "registered this computer's approval key, which the vault keeps");
+            }
+            Ok(written)
+        },
+    )
     .await;
     match current {
-        Ok(Ok(Some(row))) if row.key == key => response(status(Some(&row))),
-        Ok(Ok(Some(other))) => exists(&other),
+        Ok(Ok(LocalKeyRegistration::Stored(row))) if row.key == key => response(status(Some(&row))),
+        Ok(Ok(LocalKeyRegistration::Stored(other))) => exists(&other),
+        Ok(Ok(LocalKeyRegistration::SecondKey)) => second_key(),
         // Another key was there and went away in between, or the store failed.
         _ => unavailable(),
     }

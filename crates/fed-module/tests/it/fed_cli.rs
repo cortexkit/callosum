@@ -1168,6 +1168,13 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
             ["ab".repeat(32)],
         )
         .unwrap();
+    // The same for the second key of a device.
+    transaction
+        .execute(
+            "INSERT INTO tap_key_removals (fingerprint, removed_ms) VALUES (?1, 17_000)",
+            ["cd".repeat(32)],
+        )
+        .unwrap();
     // Nor the key of a computer that has left, or the permissions it removed
     // could come back.
     transaction
@@ -1448,6 +1455,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "remote_pair_grants",
         "hub_joined",
         "approval_key_removals",
+        "tap_key_removals",
         "fleet_record_keys_seen",
     ];
     assert_eq!(
