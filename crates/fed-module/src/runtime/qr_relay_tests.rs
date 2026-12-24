@@ -398,7 +398,9 @@ async fn the_library_pairs_with_this_computer_over_the_relay() {
         let (relay, _relay) = stand_in_relay().await;
         let asked = requests.recv().await.expect("the phone asks for a relay");
         assert_eq!(asked.peer, own);
-        let granted = asked.response.send(Ok(relay_ticket(relay, PipeSide::A, own)));
+        let granted = asked
+            .response
+            .send(Ok(relay_ticket(relay, PipeSide::A, own)));
         assert!(granted.is_ok());
         computer
             .runtime
@@ -663,4 +665,110 @@ async fn a_first_message_after_eleven_seconds_still_pairs() {
         computer.close().await;
     };
     tokio::join!(late(false), late(true));
+}
+
+/// This computer was removed from its account and joined it again. Its phones
+/// saw the removal and forgot it, so each one has to be paired again, although
+/// its row here still says that it is trusted. A direct connection allows that,
+/// and the relay must allow it too: it is the only way to a rented server.
+#[tokio::test]
+async fn audit_a_phone_pairs_again_over_the_relay_after_this_computer_rejoined() {
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    computer.pair(&phone).await;
+    let fixture = &computer.fixture;
+    let bearer = fixture.secrets.token().unwrap();
+    assert!(fixture.secrets.sign_out_removed_computer(&bearer));
+    fixture.change_account("account-a", "11");
+    fixture
+        .store
+        .qr_select_credential(Some(&fixture.credential), unix_now_ms())
+        .unwrap();
+    fixture.seed(&[phone.public()]);
+
+    let (id, code) = computer.new_phone_code().await;
+    let (mut near, mut far) = tokio::io::duplex(4096);
+    let limits = crate::qr_pairing::TrialLimits::default();
+    let pins = [phone.public()];
+    let (direct, _phone) = tokio::join!(
+        crate::qr_pairing::accept(
+            &mut near,
+            &fixture.local,
+            &pins,
+            Arc::clone(&fixture.store),
+            "192.0.2.7:1".parse().unwrap(),
+            &limits,
+        ),
+        initiate_qr_pairing(
+            &mut far,
+            phone.clone(),
+            fixture.local.public(),
+            &code.secret
+        ),
+    );
+    assert!(direct.is_ok_and(|accepted| accepted.pending.is_some()));
+    assert_eq!(fixture.row(id).state, "pending");
+
+    let (id, code) = computer.new_phone_code().await;
+    let attempt = computer.attempt(&phone, &phone, &code.secret).await;
+    let state = fixture.row(id).state;
+    let attempt = attempt
+        .unwrap_or_else(|error| panic!("refused over the relay ({error}); the window is {state}"));
+    computer.confirm(id, &attempt.words()).await;
+    assert_eq!(attempt.result().await, granted_frame());
+    computer.close().await;
+}
+
+/// A phone was removed from the account, joined it again and was then unpaired
+/// here. The next device list of the account must not bring it back into the
+/// list of this computer's devices.
+#[tokio::test]
+async fn audit_an_unpaired_phone_that_once_rejoined_stays_out_of_the_device_list() {
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    computer.pair(&phone).await;
+    let runtime = &computer.runtime;
+    assert!(
+        runtime
+            .apply_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: phone.public().to_hex(),
+                enrollment_id: "enrollment-old".into(),
+                generation: DecimalString::from(1),
+                supersession_generation: Some(DecimalString::from(3)),
+                issued_at_ms: DecimalString::from(1),
+            })
+            .await
+    );
+    let mut row = snapshot_registry_row(phone.public());
+    row.reenrolled_after_tombstone = true;
+    row.enrollment_id = "enrollment-new".into();
+    row.supersession_generation = Some(DecimalString::from(5));
+    let listed = || {
+        let devices = runtime.devices_read().unwrap()["devices"].clone();
+        let fingerprint = phone.public().fingerprint();
+        let devices = devices.as_array().unwrap().iter();
+        devices
+            .filter(|device| device["fingerprint"] == fingerprint.as_str())
+            .map(|device| (device["device_class"].clone(), device["trust"].clone()))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        runtime
+            .apply_registry_snapshot(std::slice::from_ref(&row), 2)
+            .await
+    );
+    assert_eq!(listed(), [(json!("phone"), json!("suspended"))]);
+
+    crate::cli::unpair::unpair(&computer.fixture.path, &phone.public().fingerprint()).unwrap();
+    runtime.refresh_roster_from_store().await;
+    assert_eq!(listed(), []);
+    assert!(
+        runtime
+            .apply_registry_snapshot(std::slice::from_ref(&row), 3)
+            .await
+    );
+    runtime.refresh_roster_from_store().await;
+    assert_eq!(listed(), []);
+    computer.close().await;
 }
