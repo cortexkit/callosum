@@ -449,7 +449,7 @@ enforced by the vault itself.
 
 To enable a named sharing switch for a paired computer, replace the example
 fingerprint below with its full 32-hex-digit fingerprint from
-`ck callosum devices`:
+`ck callosum devices list`:
 
 ```sh
 ck callosum share 0123456789abcdef0123456789abcdef claustrum/vault on

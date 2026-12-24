@@ -43,7 +43,7 @@ fn outbox_health_counts_pending_records_and_does_not_invent_legacy_age() {
     let store = FedStore::open(&descriptor(&root)).unwrap();
     let peer = fed_core::identity::PublicKey::from_hex(&"11".repeat(32)).unwrap();
     store
-        .rdv_insert_join_notice("join", peer, "Phone", "ios", "10")
+        .rdv_insert_join_notice("join", peer, "Phone", "ios", "10", "")
         .unwrap();
     let mut changes = store.management_signals.join_ack_outbox_changes();
     assert_eq!(

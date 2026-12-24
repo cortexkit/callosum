@@ -839,6 +839,8 @@ pub fn roster_cli_compare_and_grant(
 /// and stamps `ceremony_counter` with the next value of the store-wide
 /// ceremony sequence, so a session begun before this ceremony can tell. Old
 /// build proof is cleared here; only a QR grant can replace it in this transaction.
+/// The notices that the device joined the account are acknowledged as well; the
+/// caller wakes the account connection after the commit.
 pub(super) fn roster_cli_compare_and_grant_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,
@@ -1059,6 +1061,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(
             |error| StoreError::Backend(format!("retire old voucher permission: {error}")),
         )?;
+        // Pairing the device answers whether the person knows it.
+        super::rendezvous::acknowledge_known_device_tx(transaction, peer_pubkey_hex, Ok(true));
     }
     Ok(changed == 1)
 }

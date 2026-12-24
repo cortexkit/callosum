@@ -66,6 +66,55 @@ async fn all_six_device_notices_participate_in_the_signed_cursor() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn a_join_that_was_approved_here_is_answered_when_its_notice_arrives() {
+    let (root, shared, runtime) = test_runtime("notice-join-approved-here");
+    let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    deliver_signed_value(
+        &runtime,
+        &shared,
+        &key,
+        &mut state,
+        &mut sink,
+        serde_json::json!({"type":"registry_snapshot", "server_seq":"100", "devices":[]}),
+    )
+    .await
+    .unwrap();
+    let device = DeviceKeypair::generate().unwrap().public();
+    shared
+        .store
+        .rdv_join_approved_here("account", device, "approved")
+        .unwrap();
+    for (seq, enrollment) in [(101, "approved"), (102, "another")] {
+        let mut row = registry_row(device, Vec::new());
+        row.enrollment_id = enrollment.into();
+        row.supersession_generation = Some(DecimalString::from(0));
+        let joined = serde_json::to_value(SignedPayload::DeviceJoined(DeviceJoined {
+            server_seq: DecimalString::from(seq),
+            device: row,
+            issued_at_ms: DecimalString::from(1),
+            join_event_id: format!("join-{enrollment}"),
+        }))
+        .unwrap();
+        deliver_signed_value(&runtime, &shared, &key, &mut state, &mut sink, joined)
+            .await
+            .unwrap();
+    }
+    let answered: Vec<_> = shared
+        .store
+        .rdv_ack_outbox()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.join_event_id)
+        .collect();
+    assert_eq!(answered, ["join-approved"]);
+    assert_eq!(shared.store.rdv_join_notices().unwrap().len(), 2);
+    drop((runtime, shared));
+    fs::remove_dir_all(root).unwrap();
+}
+
 struct NoticeSink {
     root: PathBuf,
     fail: bool,

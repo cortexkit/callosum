@@ -1316,7 +1316,10 @@ A delta is `{device (full row), change}`, where `change` is one of `"added"`,
 the tombstone and never replace it. `device_joined` is emitted on every new
 enrollment and retained in the backlog (§5.5). Clients MUST surface it as a
 notice that cannot be dismissed until it is acknowledged (the
-`ck callosum devices` banner and `ck callosum devices ack <fp>`).
+`ck callosum devices` banner and `ck callosum devices ack <fp>`). A person who
+pairs the device with this client, or approves this enrollment on it, has
+answered the notice, so the client acknowledges it without showing it. An
+approval on another device is no such answer.
 
 **Join acknowledgement.** Every `device_joined` carries a stable
 `join_event_id`: a ULID minted once per enrollment event. A re-enrollment of the

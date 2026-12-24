@@ -41,9 +41,10 @@ mod verify_you;
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
 use crate::roster::{LocalTrust, OrgMembership, Provenance};
 use crate::store::{
-    export_trust_document, import_trust_document, rdv_cli_join_notices, rdv_cli_request_join_acks,
-    rdv_cli_retire_roster_entry, rdv_cli_roster_list, roster_cli_gone_devices,
-    roster_cli_reenrolled_pending, ReenrolledPending, RosterRetirementOutcome,
+    export_trust_document, import_trust_document, rdv_cli_request_join_acks,
+    rdv_cli_retire_roster_entry, rdv_cli_roster_list, rdv_cli_unanswered_join_notices,
+    roster_cli_gone_devices, roster_cli_reenrolled_pending, ReenrolledPending,
+    RosterRetirementOutcome,
 };
 
 const EXIT_FAILURE: u8 = 1;
@@ -1028,25 +1029,9 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
             "devices listing requires --store <store-path> or {FED_STORE_PATH_ENV}"
         )));
     };
-    let notices = rdv_cli_join_notices(&path)
+    let notices = rdv_cli_unanswered_join_notices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
-    let pending = notices.iter().filter(|notice| notice.acked_at_ms.is_none());
-    if notices.iter().any(|notice| notice.acked_at_ms.is_none()) {
-        println!("UNACKNOWLEDGED DEVICE JOIN NOTICES (ack required)");
-    }
-    for notice in pending {
-        let fingerprint = PublicKey::from_hex(&notice.device_pubkey)
-            .map(|key| key.fingerprint())
-            .unwrap_or_else(|_| notice.device_pubkey.clone());
-        println!(
-            "device_joined pending {} {} {} {} {}",
-            fingerprint,
-            notice.device_name,
-            notice.platform,
-            notice.issued_at_ms,
-            notice.join_event_id
-        );
-    }
+    print!("{}", join_notices_text(&notices));
     for (peer, name) in roster_cli_gone_devices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
@@ -1075,6 +1060,51 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// What `ck callosum devices` says about devices that joined the account and that
+/// the person hasn't answered for. `notices` are in the order of their time. A
+/// device that joined several times is shown once, with its newest join, because
+/// both commands act on the device and not on one join.
+fn join_notices_text(notices: &[crate::store::DeviceJoinedNoticeRow]) -> String {
+    use std::fmt::Write as _;
+    let newest: Vec<_> = notices
+        .iter()
+        .enumerate()
+        .filter(|(index, notice)| {
+            !notices[index + 1..]
+                .iter()
+                .any(|later| later.device_pubkey == notice.device_pubkey)
+        })
+        .map(|(_, notice)| notice)
+        .collect();
+    let mut text = String::new();
+    if !newest.is_empty() {
+        text.push_str("New in your account since you last looked:\n");
+    }
+    for notice in newest {
+        let fingerprint = PublicKey::from_hex(&notice.device_pubkey)
+            .map(|key| key.fingerprint())
+            .unwrap_or_else(|_| notice.device_pubkey.clone());
+        // The device chose its name, so it must not reach the terminal as it is.
+        let name = fed_core::pairing::display_safe(&notice.device_name);
+        let name = match name.trim() {
+            "" => "A device without a name",
+            name => name,
+        };
+        let system = crate::remote_pair_runtime::batch::system_name(&notice.platform);
+        let joined = fed_core::time::card_time_utc(&notice.issued_at_ms);
+        // Both commands name the whole fingerprint: `ack` takes nothing shorter,
+        // and another device can have the same name.
+        let _ = write!(
+            text,
+            "  {name} ({system}), joined on {joined}
+    You don't know it? Remove it with `ck callosum devices remove {fingerprint} --account-file <file>`.
+    You do? Hide this with `ck callosum devices ack {fingerprint}`.
+"
+        );
+    }
+    text
 }
 
 /// The line of `ck callosum devices` for a paired device that the account doesn't list any more.

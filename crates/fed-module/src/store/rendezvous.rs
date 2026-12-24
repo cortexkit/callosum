@@ -76,6 +76,93 @@ pub(crate) struct DeviceMetadata {
     pub android_proof: Option<crate::android_proof::ProofState>,
 }
 
+fn approved_here_mark(peer_hex: &str, enrollment_id: &str) -> String {
+    format!("approved-here:{peer_hex}:{enrollment_id}")
+}
+
+/// Whether a person at this computer approved this enrollment of the device.
+fn approved_here(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    enrollment_id: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rdv_device_notice_seen
+             WHERE family = 'approval' AND operation_id = ?1 AND notice_id = ?2)",
+        rusqlite::params![enrollment_id, approved_here_mark(peer_hex, enrollment_id)],
+        |row| row.get(0),
+    )
+}
+
+/// Whether the device is paired with this computer now. Only a person's own
+/// confirmation gives a device this local trust; membership of an organization
+/// or a removed device's old pairing doesn't count.
+fn paired_here(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
+    Ok(
+        super::roster::roster_entry_conn(conn, peer_hex)?.is_some_and(|entry| {
+            entry.provenance == Provenance::Local(LocalTrust::Verified)
+                && entry.effective_verified()
+        }) && !rdv_is_tombstoned_conn(conn, peer_hex)?,
+    )
+}
+
+/// If the person knows the device, acknowledge every join notice that waits for
+/// it, exactly as `ck callosum devices ack` does. Returns how many were queued.
+///
+/// This runs inside the transactions that pair a device or store a notice, so a
+/// failure is only logged: the notice then stays until the person acknowledges it.
+pub(super) fn acknowledge_known_device_tx(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    known: rusqlite::Result<bool>,
+) -> usize {
+    let queued = known.and_then(|known| {
+        if !known {
+            return Ok(0);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO rdv_ack_outbox (join_event_id, requested_at_ms)
+             SELECT join_event_id, ?2 FROM rdv_join_notices
+              WHERE device_pubkey = ?1 AND acked_at_ms IS NULL",
+            rusqlite::params![peer_hex, sql_integer(now_unix_ms())?],
+        )
+    });
+    queued.unwrap_or_else(|error| {
+        tracing::warn!(target: "store", %error,
+            "could not acknowledge that a known device joined the account; `ck callosum devices` keeps showing it");
+        0
+    })
+}
+
+/// Pairing a device didn't always acknowledge its join notices. Do it once for
+/// the devices that are paired already, when the store is first opened with
+/// this version.
+pub(super) fn acknowledge_joins_of_paired_devices(store: &SqliteStore) -> Result<(), StoreError> {
+    store.with_conn(|conn| {
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)",
+            rusqlite::params![
+                PAIRED_JOINS_ACKNOWLEDGED_MARKER,
+                sql_integer(now_unix_ms())?
+            ],
+        )? == 0
+        {
+            return Ok(());
+        }
+        let devices = tx
+            .prepare(
+                "SELECT DISTINCT device_pubkey FROM rdv_join_notices WHERE acked_at_ms IS NULL",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for peer_hex in devices {
+            acknowledge_known_device_tx(&tx, &peer_hex, paired_here(&tx, &peer_hex));
+        }
+        tx.commit()
+    })
+}
+
 impl FedStore {
     /// Seen-marks affect presentation only. Local time can cause a duplicate log,
     /// but cannot grant access or decide an approval's state.
@@ -937,6 +1024,10 @@ impl FedStore {
 
     /// Persist one join notice exactly once. A rematerialized evidence delivery
     /// has the same join_event_id and therefore becomes a no-op.
+    ///
+    /// The notice asks the person whether they know the device. If they have
+    /// already answered that at this computer, by pairing the device or by
+    /// approving this very enrollment, it is acknowledged at once.
     pub fn rdv_insert_join_notice(
         &self,
         join_event_id: &str,
@@ -944,22 +1035,63 @@ impl FedStore {
         device_name: &str,
         platform: &str,
         issued_at_ms: &str,
+        enrollment_id: &str,
     ) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            conn.execute(
+        let peer_hex = device_pubkey.to_hex();
+        let acknowledged = with_write_transaction(self, |tx| {
+            let inserted = tx.execute(
                 "INSERT OR IGNORE INTO rdv_join_notices
                  (join_event_id, device_pubkey, device_name, platform, issued_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![join_event_id, peer_hex, device_name, platform, issued_at_ms,],
+            )?;
+            if inserted == 0 {
+                return Ok(0);
+            }
+            let known = approved_here(tx, &peer_hex, enrollment_id)
+                .and_then(|approved| Ok(approved || paired_here(tx, &peer_hex)?));
+            Ok(acknowledge_known_device_tx(tx, &peer_hex, known))
+        })?;
+        if acknowledged != 0 {
+            self.management_signals.join_ack_outbox_changed();
+        }
+        Ok(())
+    }
+
+    /// Remember that a person at this computer let `device` into the account,
+    /// and acknowledge the join notices about it that are here already. The
+    /// notice of the approved join itself usually comes later, once the device
+    /// has collected its sign-in, and is recognized by the enrollment then.
+    ///
+    /// The mark shares the retention of the other notice marks. A device that
+    /// takes longer than those seven days to join is asked about again.
+    pub(crate) fn rdv_join_approved_here(
+        &self,
+        account: &str,
+        device: PublicKey,
+        enrollment_id: &str,
+    ) -> Result<(), StoreError> {
+        let peer_hex = device.to_hex();
+        let acknowledged = with_write_transaction(self, |tx| {
+            // The service numbers the versions of an approval from 1, so
+            // version 0 never hides one of its notices.
+            tx.execute(
+                "INSERT OR IGNORE INTO rdv_device_notice_seen
+                 (binding,notice_id,state_version,family,operation_id,resolved,received_at_ms)
+                 VALUES (?1,?2,'0','approval',?3,1,?4)",
                 rusqlite::params![
-                    join_event_id,
-                    device_pubkey.to_hex(),
-                    device_name,
-                    platform,
-                    issued_at_ms,
+                    account,
+                    approved_here_mark(&peer_hex, enrollment_id),
+                    enrollment_id,
+                    sql_integer(now_unix_ms())?
                 ],
             )?;
-            Ok(())
-        })
+            Ok(acknowledge_known_device_tx(tx, &peer_hex, Ok(true)))
+        })?;
+        if acknowledged != 0 {
+            self.management_signals.join_ack_outbox_changed();
+        }
+        Ok(())
     }
 
     pub fn rdv_join_notices(&self) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {

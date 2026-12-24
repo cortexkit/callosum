@@ -429,3 +429,103 @@ fn devices_reads_the_subcommand_after_flags_and_points_to_its_help() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+fn join_notice(
+    device: PublicKey,
+    name: &str,
+    platform: &str,
+    issued_at_ms: &str,
+) -> crate::store::DeviceJoinedNoticeRow {
+    crate::store::DeviceJoinedNoticeRow {
+        join_event_id: format!("join-{issued_at_ms}"),
+        device_pubkey: device.to_hex(),
+        device_name: name.into(),
+        platform: platform.into(),
+        issued_at_ms: issued_at_ms.into(),
+        acked_at_ms: None,
+    }
+}
+
+#[test]
+fn a_new_device_is_shown_once_in_words_with_both_answers() {
+    let [phone, laptop, nameless] =
+        [1, 2, 3].map(|byte| PublicKey::from_hex(&hex::encode([byte; 32])).unwrap());
+    let entry = |heading: &str, device: PublicKey| {
+        let fingerprint = device.fingerprint();
+        format!(
+            "  {heading}
+    You don't know it? Remove it with `ck callosum devices remove {fingerprint} --account-file <file>`.
+    You do? Hide this with `ck callosum devices ack {fingerprint}`.
+"
+        )
+    };
+    assert_eq!(join_notices_text(&[]), "");
+    assert_eq!(
+        join_notices_text(&[join_notice(phone, "iPhone", "ios", "1798034700000")]),
+        format!(
+            "New in your account since you last looked:\n{}",
+            entry("iPhone (iOS), joined on 2026-12-23 14:05 UTC", phone)
+        )
+    );
+    // The phone joined twice. Names come from the devices themselves.
+    assert_eq!(
+        join_notices_text(&[
+            join_notice(phone, "Old name", "ios", "1000"),
+            join_notice(laptop, "Lap\u{1b}[2J\ntop\u{202e}", "linux", "60000"),
+            join_notice(phone, "New name", "ios", "120000"),
+            join_notice(nameless, "\u{200b} ", "android", "180000"),
+        ]),
+        format!(
+            "New in your account since you last looked:\n{}{}{}",
+            entry("Lap[2Jtop (Linux), joined on 1970-01-01 00:01 UTC", laptop),
+            entry("New name (iOS), joined on 1970-01-01 00:02 UTC", phone),
+            entry(
+                "A device without a name (Android), joined on 1970-01-01 00:03 UTC",
+                nameless
+            )
+        )
+    );
+}
+
+/// The printed commands have to work as they are, once the file is filled in.
+#[test]
+fn the_commands_beside_a_new_device_are_accepted() {
+    let root = temp_root("join-notice-commands");
+    let store_path = root.join("store.db");
+    let store = open_store(&store_path);
+    let device = fed_core::identity::DeviceKeypair::generate()
+        .unwrap()
+        .public();
+    store
+        .rdv_insert_join_notice("join", device, "Phone", "ios", "1", "")
+        .unwrap();
+    let text =
+        join_notices_text(&crate::store::rdv_cli_unanswered_join_notices(&store_path).unwrap());
+    let command = |action: &str| -> Vec<String> {
+        let start = text
+            .find(&format!("ck callosum devices {action} "))
+            .unwrap();
+        let command = text[start..].split('`').next().unwrap();
+        command.split(' ').skip(2).map(str::to_owned).collect()
+    };
+    let store_text = store_path.to_str().unwrap();
+    let mut ack = command("ack");
+    ack.extend(["--store".into(), store_text.into()]);
+    run(ack.iter().map(OsString::from).collect()).unwrap();
+    assert_eq!(store.rdv_ack_outbox().unwrap().len(), 1);
+    assert!(crate::store::rdv_cli_unanswered_join_notices(&store_path)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        command("remove"),
+        [
+            "devices",
+            "remove",
+            &device.fingerprint(),
+            "--account-file",
+            "<file>"
+        ]
+    );
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -83,15 +83,24 @@ pub(super) fn row_to_tombstone_summary(
     })
 }
 
-/// Read join notices from a separate CLI process without taking the daemon's
-/// single-writer lease. The daemon has already applied the `fed` migrations.
-pub fn rdv_cli_join_notices(path: &Path) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
+/// Read the join notices that the person hasn't answered yet, oldest first, from
+/// a separate CLI process without taking the daemon's single-writer lease. The
+/// daemon has already applied the `fed` migrations.
+///
+/// A notice whose acknowledgement still waits for the service is answered, so it
+/// is left out although `acked_at_ms` is set only when the service confirms it.
+pub fn rdv_cli_unanswered_join_notices(
+    path: &Path,
+) -> Result<Vec<DeviceJoinedNoticeRow>, StoreError> {
     let conn = open_read_only_store(path)?;
     let mut statement = conn
         .prepare(
             "SELECT join_event_id, device_pubkey, device_name, platform,
                     issued_at_ms, acked_at_ms
-             FROM rdv_join_notices ORDER BY length(issued_at_ms) ASC, issued_at_ms ASC, join_event_id ASC",
+             FROM rdv_join_notices n
+             WHERE acked_at_ms IS NULL
+               AND NOT EXISTS (SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)
+             ORDER BY length(issued_at_ms) ASC, issued_at_ms ASC, join_event_id ASC",
         )
         .map_err(|error| StoreError::Backend(format!("read fed join notices: {error}")))?;
     let rows = statement

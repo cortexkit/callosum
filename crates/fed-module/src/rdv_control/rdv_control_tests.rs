@@ -5070,7 +5070,7 @@ async fn ack_drain_and_relay_open_share_the_control_write_deadline() {
     let joined = DeviceKeypair::generate().unwrap().public();
     shared
         .store
-        .rdv_insert_join_notice("join-write-paths", joined, "tablet", "ios", "1000")
+        .rdv_insert_join_notice("join-write-paths", joined, "tablet", "ios", "1000", "")
         .unwrap();
     shared
         .store
@@ -5121,7 +5121,7 @@ async fn ack_outbox_is_retained_until_signed_receipt() {
     let device = DeviceKeypair::generate().unwrap().public();
     shared
         .store
-        .rdv_insert_join_notice("join-test", device, "tablet", "ios", "1000")
+        .rdv_insert_join_notice("join-test", device, "tablet", "ios", "1000", "")
         .unwrap();
     shared
         .store
@@ -5168,7 +5168,7 @@ async fn device_joined_receipt_survives_wire_parse_and_acks() {
     let device = DeviceKeypair::generate().unwrap().public();
     shared
         .store
-        .rdv_insert_join_notice("join-wire-test", device, "tablet", "ios", "1000")
+        .rdv_insert_join_notice("join-wire-test", device, "tablet", "ios", "1000", "")
         .unwrap();
     shared
         .store

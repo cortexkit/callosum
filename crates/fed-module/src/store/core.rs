@@ -87,6 +87,7 @@ impl FedStore {
         super::peer_account::fill_missing_owners(&store)?;
         // Needs the tombstone summaries and the vouching computers.
         super::consent_key::delete_keys_of_ended_pairings(&store)?;
+        super::rendezvous::acknowledge_joins_of_paired_devices(&store)?;
         if let cortexkit_store::StorageBackend::Sqlite { path } = &descriptor.backend {
             let store_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
             ensure_roster_retirement_journal(store_dir)?;

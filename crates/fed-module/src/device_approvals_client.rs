@@ -212,7 +212,15 @@ impl Cloud {
         let this = self.clone();
         crate::blocking::run_blocking("device approval action", move || {
             let (http, token, _) = this.session()?;
-            match pending {
+            let approved = match &pending {
+                Pending::Join(v) if approve => v
+                    .x25519_pubkey_hex
+                    .as_deref()
+                    .and_then(|key| fed_core::identity::PublicKey::from_hex(key).ok())
+                    .map(|device| (v.account.clone(), device, v.enrollment_id.clone())),
+                _ => None,
+            };
+            let answered = match pending {
                 Pending::Join(v) => submit_enrollment_action(
                     &http,
                     &token,
@@ -230,7 +238,20 @@ impl Cloud {
                 )
                 .map(Pending::Removal),
             }
-            .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))
+            .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))?;
+            if let Some((account, device, enrollment_id)) = approved {
+                // The service has let the device in, so a failure here must not
+                // be reported as a failed approval.
+                if let Err(error) = this.secrets.store().rdv_join_approved_here(
+                    &account,
+                    device,
+                    &enrollment_id,
+                ) {
+                    tracing::warn!(target: "callosum", %error,
+                        "could not save that this computer approved a device; `ck callosum devices` will ask about it");
+                }
+            }
+            Ok(answered)
         })
         .await
         .map_err(failure)?

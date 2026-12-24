@@ -1856,18 +1856,24 @@ pub(super) fn import_trust_document_with_clock(
     omit_local_enrollment_workflow(&mut document.tables);
     upgrade_legacy_trust(&mut document);
     upgrade_legacy_device_access(&mut document)?;
-    // Import clears the active keys, so there is no voucher backfill to run
-    // against this document. Keep the target's completion marker in the plan.
+    // Import clears the active keys and copies no join notices, so neither
+    // one-time step has anything to do for this document. Keep the target's
+    // completion markers in the plan.
     let markers = document
         .tables
         .get_mut("fed_migration_markers")
         .expect("validated trust markers");
-    let name = TrustSqlValue::Text(APPROVAL_KEY_VOUCHER_BACKFILL.into());
-    if !markers.iter().any(|row| row.get("name") == Some(&name)) {
-        markers.push(TrustRow::from([
-            ("name".into(), name),
-            ("applied_ms".into(), TrustSqlValue::Integer(0)),
-        ]));
+    for marker in [
+        APPROVAL_KEY_VOUCHER_BACKFILL,
+        PAIRED_JOINS_ACKNOWLEDGED_MARKER,
+    ] {
+        let name = TrustSqlValue::Text(marker.into());
+        if !markers.iter().any(|row| row.get("name") == Some(&name)) {
+            markers.push(TrustRow::from([
+                ("name".into(), name),
+                ("applied_ms".into(), TrustSqlValue::Integer(0)),
+            ]));
+        }
     }
     let prepared = prepared_trust_rows(&document)?;
     fs::create_dir_all(store_directory).map_err(|error| {

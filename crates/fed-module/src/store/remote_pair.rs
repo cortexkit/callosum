@@ -950,6 +950,7 @@ impl FedStore {
                     "remote pairing committed; roster retirement journal repair failed");
             }
             self.management_signals.pairing_changed();
+            self.management_signals.join_ack_outbox_changed();
             if grant.stored_device.is_some() {
                 self.management_signals.notify_device_configuration();
             }

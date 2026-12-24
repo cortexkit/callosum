@@ -453,7 +453,8 @@ fn approved(row: &crate::store::PairedDeviceState) -> bool {
         && row.entry.effective_verified()
 }
 
-fn system_name(platform: &str) -> &'static str {
+/// The name of an operating system for people, from a device's platform in the account.
+pub(crate) fn system_name(platform: &str) -> &'static str {
     match platform {
         "ios" => "iOS",
         "android" => "Android",

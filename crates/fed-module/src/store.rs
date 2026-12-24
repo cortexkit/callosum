@@ -134,6 +134,7 @@ const ANDROID_APPROVAL_KEY_SCHEMA: u32 = 104;
 const PEER_ACCOUNT_SCHEMA: u32 = 105;
 const GONE_DEVICE_SCHEMA: u32 = 106;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
+const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -2373,7 +2374,6 @@ pub use paired_devices::{
 mod rdv_cli;
 #[cfg(test)]
 pub use rdv_cli::rdv_cli_delete_pairing_window;
-pub use rdv_cli::rdv_cli_join_notices;
 pub use rdv_cli::rdv_cli_pairing_candidate;
 pub use rdv_cli::rdv_cli_pairing_candidates;
 pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
@@ -2383,6 +2383,7 @@ pub use rdv_cli::rdv_cli_registry_pairing_devices;
 pub use rdv_cli::rdv_cli_registry_removal_card;
 pub use rdv_cli::rdv_cli_request_join_acks;
 pub use rdv_cli::rdv_cli_roster_list;
+pub use rdv_cli::rdv_cli_unanswered_join_notices;
 #[cfg(test)]
 pub use rdv_cli::rdv_cli_upsert_pairing_window;
 use rdv_cli::*;
@@ -2478,6 +2479,7 @@ source_files!(
         "store/store_android_proof_tests.rs",
         "store/store_consent_key_tests.rs",
         "store/gone_device_tests.rs",
+        "store/join_notice_tests.rs",
         "store/device_access.rs",
         "store/store_import_gate_tests.rs",
         "store/store_ledger_read_tests.rs",

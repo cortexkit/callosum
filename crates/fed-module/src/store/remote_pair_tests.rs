@@ -1234,3 +1234,141 @@ fn an_added_app_stays_paired_and_is_still_asked_after_its_computer_is_unpaired()
         .iter()
         .all(|device| device.confirmed_devices.is_empty()));
 }
+
+/// Which join events `ck callosum devices` still asks about.
+fn unanswered(rig: &FirstAppRig) -> Vec<String> {
+    rdv_cli_unanswered_join_notices(&rig.path)
+        .unwrap()
+        .into_iter()
+        .map(|notice| notice.join_event_id)
+        .collect()
+}
+
+fn joins(rig: &FirstAppRig, event: &str, device: PublicKey, enrollment: &str) {
+    rig.store
+        .rdv_insert_join_notice(event, device, "Device", "ios", "10", enrollment)
+        .unwrap();
+}
+
+/// Pair the rig's phone by its code, as the words typed on this computer do.
+fn pair_by_code(rig: &FirstAppRig) {
+    const WORDS: &str = "river apple cloud lamp";
+    let (f, now) = (&rig.fixture, fed_core::time::now_ms());
+    let id = f.open();
+    assert!(f.store.qr_claim(id, f.phone, "192.0.2.1:80", now).unwrap());
+    f.store
+        .qr_pending(id, &fed_core::pairing::typed_words_audit_hash(WORDS))
+        .unwrap();
+    assert_eq!(
+        qr_cli_confirm(&f.path, id, WORDS, now).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+}
+
+type PairingWay = (&'static str, fn(&FirstAppRig) -> PublicKey);
+
+/// Every way in which this computer pairs a device.
+const PAIRING_WAYS: [PairingWay; 3] = [
+    ("by code", |rig| {
+        pair_by_code(rig);
+        rig.phone
+    }),
+    ("computer to computer", |rig| {
+        rig.pair(rig.laptop, "prompt", false);
+        rig.laptop
+    }),
+    ("through another computer", |rig| {
+        assert_eq!(rig.try_add(rig.other, rig.apps[0], false), Ok(()));
+        rig.apps[0]
+    }),
+];
+
+#[test]
+fn pairing_a_device_answers_its_join_notices() {
+    for (way, pair) in PAIRING_WAYS {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.other, "prompt", true);
+        for (event, device) in [
+            ("phone", rig.phone),
+            ("phone-again", rig.phone),
+            ("laptop", rig.laptop),
+            ("app", rig.apps[0]),
+            ("stranger", rig.apps[1]),
+        ] {
+            joins(&rig, event, device, "enrollment");
+        }
+        assert_eq!(unanswered(&rig).len(), 5, "{way}");
+
+        let device = pair(&rig);
+        let (of_device, others): (Vec<_>, Vec<_>) = rig
+            .store
+            .rdv_join_notices()
+            .unwrap()
+            .into_iter()
+            .partition(|notice| notice.device_pubkey == device.to_hex());
+        let events = |notices: Vec<DeviceJoinedNoticeRow>| {
+            let mut events: Vec<_> = notices.into_iter().map(|n| n.join_event_id).collect();
+            events.sort();
+            events
+        };
+        let mut left = unanswered(&rig);
+        left.sort();
+        assert_eq!(left, events(others), "{way}");
+        let mut queued: Vec<_> = rig
+            .store
+            .rdv_ack_outbox()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.join_event_id)
+            .collect();
+        queued.sort();
+        assert_eq!(queued, events(of_device), "{way}: sent to the service");
+
+        joins(&rig, "late", device, "enrollment");
+        assert!(
+            !unanswered(&rig).contains(&"late".to_owned()),
+            "{way}: a notice that arrives after the pairing"
+        );
+
+        rig.store
+            .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+                x25519_pubkey_hex: device.to_hex(),
+                enrollment_id: "enrollment".into(),
+                generation: fed_core::rdv::DecimalString::from(1),
+                supersession_generation: None,
+                issued_at_ms: fed_core::rdv::DecimalString::from(20),
+            })
+            .unwrap();
+        joins(&rig, "after-removal", device, "enrollment-2");
+        assert!(
+            unanswered(&rig).contains(&"after-removal".to_owned()),
+            "{way}: a new join after a removal"
+        );
+    }
+}
+
+#[test]
+fn a_join_notice_that_cannot_be_answered_does_not_stop_the_pairing() {
+    for (way, pair) in PAIRING_WAYS {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.other, "prompt", true);
+        for (event, device) in [
+            ("phone", rig.phone),
+            ("laptop", rig.laptop),
+            ("app", rig.apps[0]),
+        ] {
+            joins(&rig, event, device, "enrollment");
+        }
+        rusqlite::Connection::open(&rig.path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_answer BEFORE INSERT ON rdv_ack_outbox
+                 BEGIN SELECT RAISE(ABORT, 'no answer can be saved'); END",
+            )
+            .unwrap();
+        let device = pair(&rig);
+        let entry = rig.store.roster_entry(device).unwrap().unwrap();
+        assert!(entry.effective_verified(), "{way}");
+        assert_eq!(unanswered(&rig).len(), 3, "{way}");
+    }
+}

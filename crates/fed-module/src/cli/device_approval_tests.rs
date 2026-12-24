@@ -2274,6 +2274,17 @@ async fn daemon_actions_use_current_token_and_renew_only_on_expiry() {
                 );
                 assert_eq!(server.finish(), count);
                 assert_eq!(prompts.load(Ordering::SeqCst), usize::from(approve));
+                // The service reports the join only once the device has
+                // collected its sign-in, after the approval.
+                let store = h.secrets.store_for_test();
+                store
+                    .rdv_insert_join_notice("join", target.public(), "Phone", "ios", "1", ID)
+                    .unwrap();
+                assert_eq!(
+                    store.rdv_ack_outbox().unwrap().len(),
+                    usize::from(kind == "join" && approve),
+                    "only a person who let the device in has answered for it"
+                );
                 assert_eq!(h.http.count(), if expired_stage.is_some() { 2 } else { 0 });
             }
         }
