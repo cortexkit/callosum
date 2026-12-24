@@ -59,6 +59,8 @@ struct Approvals {
     crash: Mutex<Option<Crash>>,
     /// Every call of this method fails with the code.
     failing: Mutex<Option<(&'static str, Option<&'static str>)>>,
+    /// Refuses every filing that has display texts.
+    refuses_texts: AtomicBool,
     changed: Notify,
 }
 
@@ -73,6 +75,7 @@ impl Approvals {
             }),
             crash: Mutex::default(),
             failing: Mutex::default(),
+            refuses_texts: AtomicBool::default(),
             changed: Notify::new(),
         })
     }
@@ -263,6 +266,13 @@ impl ModuleService for Approvals {
         }
         self.failure(method)?;
         match method {
+            "consent.request"
+                if self.refuses_texts.load(Ordering::SeqCst)
+                    && (params.get("field_texts").is_some()
+                        || params.get("field_directions").is_some()) =>
+            {
+                Err(failure(Some("elicitation_invalid_request")))
+            }
             "consent.request" => {
                 let crash = self.crash.lock().unwrap().take();
                 if crash == Some(Crash::BeforeFiling) {
@@ -1189,6 +1199,41 @@ async fn display_texts_go_beside_the_plan_only_when_approvals_takes_them() {
             fixture.approvals.decline(0);
             assert_eq!(outcome(asked).await, "declined");
         }
+    }
+}
+
+#[tokio::test]
+async fn texts_that_approvals_refuses_do_not_cost_the_card() {
+    let setting = serde_json::to_value(&request().plan.changeset.fields[0]).unwrap();
+    for waits in [false, true] {
+        let fixture = Fixture::new();
+        fixture.approvals.support.lock().unwrap().texts = true;
+        fixture
+            .approvals
+            .refuses_texts
+            .store(true, Ordering::SeqCst);
+        let mut body = serde_json::to_value(request()).unwrap();
+        if waits {
+            body["waits"] = json!(true);
+        }
+        body["field_directions"] = json!([{
+            "module_id": setting["module_id"],
+            "path": setting["path"],
+            "project_id": setting["project_id"],
+            "direction": "loosens",
+        }]);
+        let asked = fixture.start().serve(body, &CancellationToken::new());
+        fixture.approvals.called("consent.await", 1).await;
+        let mut filings = fixture.approvals.calls("consent.request");
+        assert_eq!(filings.len(), 2, "waits {waits}");
+        let texts = filings[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("field_directions");
+        assert!(texts.is_some());
+        assert_eq!(filings[0], filings[1]);
+        fixture.approvals.decline(0);
+        assert_eq!(outcome(asked).await, "declined");
     }
 }
 

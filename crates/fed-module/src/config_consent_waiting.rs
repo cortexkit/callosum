@@ -48,6 +48,9 @@ const MAX_TEXTS_LEN: usize = 32 * 1024;
 
 const MAX_EARLY_REQUESTS: usize = 16;
 
+/// The members with the display texts, in a request and in a filing.
+const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
+
 /// The members of a `consent/v1` request that the pinned `subc-protocol` doesn't
 /// know yet. Its `ConsentRequest` skips unknown members. Once it has these, only
 /// this type, [`RequestExtras::read`] and [`expired`] change.
@@ -72,7 +75,7 @@ impl RequestExtras {
             }
             _ => None,
         };
-        let texts = ["field_texts", "field_directions"]
+        let texts = TEXT_MEMBERS
             .into_iter()
             .filter_map(|member| Some((member, body.get(member)?)))
             .filter(|(_, texts)| texts.is_array() && json_fits(texts, MAX_TEXTS_LEN).is_ok())
@@ -109,6 +112,16 @@ impl RequestExtras {
             }
         }
     }
+}
+
+/// Take the display texts out of a filing. `false` if it had none.
+pub(super) fn remove_texts(filing: &mut Value) -> bool {
+    let Some(members) = filing.as_object_mut() else {
+        return false;
+    };
+    let before = members.len();
+    members.retain(|member, _| !TEXT_MEMBERS.contains(&member.as_str()));
+    members.len() != before
 }
 
 /// The answer to a waiting request that ended without a person's answer.

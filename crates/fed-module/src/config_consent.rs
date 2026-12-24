@@ -54,10 +54,10 @@ use crate::subc::{CatalogClient, LocalManagementCall};
 
 #[path = "config_consent_waiting.rs"]
 mod waiting;
+use waiting::{remove_texts, RequestExtras, WaitingCards};
 pub use waiting::{
     EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_REQUESTS, PLAN_TOO_LARGE, WAITS_V1,
 };
-use waiting::{RequestExtras, WaitingCards};
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
 /// what makes the daemon send it settings approvals. A card this handler files
@@ -329,6 +329,8 @@ struct FiledCard {
 enum FilingFailure {
     /// Approvals refused the filing, so there is no card.
     Refused,
+    /// Like `Refused`, because something in the filing isn't as it should be.
+    BadForm,
     /// The reply was lost or unreadable, so there may be one.
     Unconfirmed,
 }
@@ -555,7 +557,23 @@ impl ConsentHandler {
 
     /// File the card once. A repeat of a filing whose reply was lost restarts
     /// the card's lifetime, so its times come from the filing that answered.
+    /// File the card. The texts beside the plan only help to read it, so if
+    /// Approvals refuses the form of a filing that has them, the card comes
+    /// without them.
     async fn file_card(&self, params: &Value) -> Result<FiledCard, FilingFailure> {
+        let filed = self.file_card_once(params).await;
+        if !matches!(filed, Err(FilingFailure::BadForm)) {
+            return filed;
+        }
+        let mut plain = params.clone();
+        if !remove_texts(&mut plain) {
+            return filed;
+        }
+        tracing::info!(target: "consent", "filing the approval card again without its display texts");
+        self.file_card_once(&plain).await
+    }
+
+    async fn file_card_once(&self, params: &Value) -> Result<FiledCard, FilingFailure> {
         let filed_at_ms = (self.clock)();
         let lifetime_ms = params["expires_in_ms"].as_u64().unwrap_or(0);
         match self
@@ -577,6 +595,8 @@ impl ConsentHandler {
             Err(error) => {
                 let failure = if error.leaves_outcome_unknown() {
                     FilingFailure::Unconfirmed
+                } else if error.code.as_deref() == Some("elicitation_invalid_request") {
+                    FilingFailure::BadForm
                 } else {
                     FilingFailure::Refused
                 };
