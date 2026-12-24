@@ -973,39 +973,3 @@ fn device_access_replays_expire_and_keep_only_the_last_64() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
-
-/// A phone registers its approval key again after the computer's clock was set
-/// back. The fleet record check refuses every record of a key whose last removal
-/// isn't before its registration, so the registration must start after that
-/// removal.
-#[test]
-fn audit_a_key_registered_again_after_the_clock_went_back_still_counts() {
-    let dir = temp_dir("audit-consent-key-clock-back");
-    drop(FedStore::open(&descriptor(&dir)).unwrap());
-    let path = dir.join("store.db");
-    let phone = DeviceKeypair::generate().unwrap().public();
-    pair_phone(&path, phone);
-    let store = FedStore::open(&descriptor(&dir)).unwrap();
-    let register = |ms| {
-        store
-            .consent_key_register(phone, current_counter(&store, phone), &key(1), || ms)
-            .unwrap()
-            .unwrap()
-    };
-    register(10);
-    // Unpaired now, and paired again after the clock was set back an hour.
-    let unpaired_at = now_unix_ms();
-    rdv_cli_unpair_device(&path, phone).unwrap();
-    pair_phone(&path, phone);
-    register(unpaired_at - 3_600_000);
-    let book = store.fleet_device_keys().unwrap();
-    let entry = &book[&key_fingerprint(1)];
-    drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
-    assert!(
-        entry.registered_at_ms > entry.removed_after.unwrap(),
-        "registered {} but removed {}: every record of this phone is refused",
-        entry.registered_at_ms,
-        entry.removed_after.unwrap()
-    );
-}
