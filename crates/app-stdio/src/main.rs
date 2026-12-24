@@ -39,7 +39,10 @@ fn main() -> ExitCode {
 
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let plain_http = std::env::var_os(PLAIN_HTTP).is_some_and(|value| value == "1");
-    let device = Device::new(DeviceKeypair::generate()?).with_plain_http(plain_http);
+    // A phone's key. With any other, this device can't be sure to be the one of
+    // the two that may open a relay.
+    let key = DeviceKeypair::generate_for_app()?;
+    let device = Device::new(key).with_plain_http(plain_http);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
