@@ -121,7 +121,7 @@ fn paired_store(name: &str, device: PublicKey, class: DeviceClass) -> (PathBuf, 
         .roster_upsert(device, RosterEntry::local(LocalTrust::Verified, 1))
         .unwrap();
     // An upsert never writes the class; only a pairing does.
-    let (path, version) = (store_path(&root), paired.roster_version);
+    let (path, version) = (root.join("store.db"), paired.roster_version);
     crate::store::roster_cli_set_class(&path, device, version, None, class.as_str()).unwrap();
     let paired = store.roster_entry(device).unwrap().unwrap();
     assert_eq!(paired.device_class, Some(class));
