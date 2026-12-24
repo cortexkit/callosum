@@ -39,6 +39,10 @@ impl RendezvousRuntime {
             if entry.gone_from_account {
                 tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
                     "a paired device isn't in the account any more, so it has no access here; its pairing is kept in case the account lists it again");
+                self.shared
+                    .store
+                    .management_signals
+                    .device_removed_changed();
             } else {
                 tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
                     "a paired device is in the account again");

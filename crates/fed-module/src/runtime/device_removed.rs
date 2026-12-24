@@ -37,7 +37,8 @@ impl RemovalPublisher for LocalBus {
             let receipt = self.bus.as_ref().unwrap()
                 .publish_event("device_removed", 1, None, &msg_id, body)
                 .await?;
-            tracing::debug!(target: "runtime", duplicate = receipt.duplicate(), "device removal acknowledged by local bus");
+            tracing::info!(target: "runtime", peer_id = %event.fingerprint, removal_id = %event.removal_id, duplicate = receipt.duplicate(),
+                "told this computer's modules about a removed computer over the message bus");
             Ok(())
         }).await.unwrap_or_else(|_| Err(BusError::Transport("local bus publish timed out".into())));
         if result.is_err() {

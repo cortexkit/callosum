@@ -4410,6 +4410,14 @@ roster after its tombstone adds no event; removal is about computers already
 known locally. Local unpairing produces no event. A superseded ban followed
 by a new ban emits the new selected identity.
 
+A computer that was away for longer than the account keeps a removal for it gets
+only a device list without the removed device. If that device is a computer paired
+here and no removal of it is stored, the same event goes out with a `removal_id` of
+the form `absent:<text>`. If the removal arrives after all, it sends an event of its
+own. So a reader can get two events for one removal, and it goes by `fingerprint`
+and what it knows about that computer. `removal_id` is good only for dropping
+repeats, never for reading it. Readers ignore members they don't know.
+
 Migration 73 adds the nullable outbox `box_id` column. New rows copy the roster's
 pairing-bound id in the tombstone transaction; already queued rows remain null
 and publish the original two-member payload.

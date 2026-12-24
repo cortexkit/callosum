@@ -41,10 +41,37 @@ pub(super) fn judge_list_tx(
         let peer = PublicKey::from_hex(&peer_hex)
             .map_err(|error| domain_error(StoreDomain::Roster, &error.to_string()))?;
         if let Some(entry) = set_gone_tx(tx, &peer_hex, !named.contains(&peer))? {
+            if entry.gone_from_account {
+                queue_removal_event_tx(tx, peer, &peer_hex)?;
+            }
             changed.push((peer, entry));
         }
     }
     Ok(changed)
+}
+
+/// Tell this computer's modules about a removed computer whose removal never came. If the removal
+/// is stored here, its own event has told them. If it comes later, they hear of it twice, with two
+/// ids. A single change of the list needs none of this, because its removal follows at once.
+fn queue_removal_event_tx(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    peer_hex: &str,
+) -> rusqlite::Result<()> {
+    if rdv_is_tombstoned_conn(tx, peer_hex)? {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO device_removed_outbox (fingerprint, removal_id, box_id, enqueued_at_ms)
+         SELECT ?2, 'absent:' || COALESCE(
+                    (SELECT s.reenrollment_enrollment_id FROM rdv_supersession s
+                     WHERE s.peer_pubkey_hex = r.peer_pubkey_hex),
+                    r.roster_version),
+                r.peer_machine_id, ?3
+         FROM roster r WHERE r.peer_pubkey_hex = ?1 AND r.device_class = 'computer'",
+        rusqlite::params![peer_hex, peer.fingerprint(), sql_integer(now_unix_ms())?],
+    )?;
+    Ok(())
 }
 
 /// Judge one device after a single change of the list. `listed` says whether the change added or

@@ -303,3 +303,38 @@ fn a_new_enrollment_ends_the_key_of_a_device_that_was_gone() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_computer_that_vanished_from_the_list_is_told_to_the_modules_once_and_without_a_removal() {
+    let dir = temp_dir("gone-device-event");
+    let [computer, phone, removed] = devices();
+    let store = store_with(
+        &dir,
+        &[
+            (computer, "computer"),
+            (phone, "phone"),
+            (removed, "computer"),
+        ],
+    );
+    let binding = sign_in_to(&store, HOME);
+    list_devices(&store, &binding, &[computer, phone, removed], &[]);
+    assert!(store.device_removed_outbox().unwrap().is_empty());
+
+    store
+        .rdv_append_tombstone_classified(&supersession_tombstone(removed, 1, Some(1), "enrollment"))
+        .unwrap();
+    let told = store.device_removed_outbox().unwrap();
+    assert_eq!(told.len(), 1);
+    store.device_removed_acked(&told[0]).unwrap();
+
+    let gone = list_devices(&store, &binding, &[], &[]);
+    assert!(gone.contains(&computer) && gone.contains(&phone));
+    let told = store.device_removed_outbox().unwrap();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].fingerprint, computer.fingerprint());
+    assert_eq!(told[0].removal_id, "absent:enrollment");
+    store.device_removed_acked(&told[0]).unwrap();
+
+    list_devices(&store, &binding, &[], &[]);
+    assert!(store.device_removed_outbox().unwrap().is_empty());
+}
