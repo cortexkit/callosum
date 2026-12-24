@@ -92,3 +92,13 @@ async fn a_refusal_reaches_the_person() {
         .unwrap_err();
     assert!(error.message.contains("You declined."), "{error}");
 }
+
+#[test]
+fn a_removed_computer_names_those_that_came_through_it() {
+    use super::super::introduced_computers_line;
+    assert_eq!(introduced_computers_line(&[]), None);
+    assert_eq!(
+        introduced_computers_line(&["laptop".into(), "mini".into()]).unwrap(),
+        "  Paired here through it, and still paired: laptop, mini. If you no longer trust a computer, unpair it too: ck callosum unpair <name>"
+    );
+}

@@ -1038,6 +1038,11 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
         println!("{}", gone_device_line(peer, name.as_deref()));
+        let introduced = crate::store::introduced_cli_names(&path, peer)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
+        if let Some(line) = introduced_computers_line(&introduced) {
+            println!("{line}");
+        }
     }
     for reenrolled in roster_cli_reenrolled_pending(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
@@ -1118,6 +1123,17 @@ fn gone_device_line(peer: PublicKey, name: Option<&str>) -> String {
         None => fingerprint,
     };
     format!("removed from your account, no access here: {shown}")
+}
+
+/// What stands below a removed computer that introduced others to this one.
+/// They stay paired, so the person has to decide about them.
+fn introduced_computers_line(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "  Paired here through it, and still paired: {}. If you no longer trust a computer, unpair it too: ck callosum unpair <name>",
+            names.join(", ")
+        )
+    })
 }
 
 fn cmd_trust(args: &[OsString]) -> Result<(), CliError> {

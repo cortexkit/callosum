@@ -913,3 +913,20 @@ fn a_person_can_introduce_again_and_unpairing_ends_it() {
     store.introductions_sweep(now).unwrap();
     assert!(made(&rig).is_empty());
 }
+
+#[test]
+fn a_removed_introducer_still_names_the_computers_that_came_through_it() {
+    let (rig, a, c, at) = receiver();
+    let names = |introducer| introduced_cli_names(&rig.fixture.path, introducer).unwrap();
+    rig.open(at, c, &machine(0xc0));
+    assert!(names(a).is_empty());
+    assert_eq!(rig.commit(at).granted, Some(c));
+    rig.sql(
+        "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+        &[&a.to_hex()],
+    );
+    assert_eq!(names(a), ["computer 0c"]);
+    assert!(names(c).is_empty());
+    rig.unpair(c);
+    assert!(names(a).is_empty());
+}

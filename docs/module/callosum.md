@@ -271,7 +271,9 @@ the one in front of you. The two computers must already be paired.
 - `ck callosum devices` lists devices that joined your account and that you
   haven't answered for yet, paired devices that were removed from your account, and
   removed devices that are enrolling again and need pairing again. A device that
-  was removed from your account has no access here. To forget it, unpair it.
+  was removed from your account has no access here. To forget it, unpair it. Below
+  a removed computer it names the computers that came through it and are still
+  paired.
 
 ### Remove a device
 

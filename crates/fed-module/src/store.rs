@@ -2356,6 +2356,7 @@ pub(crate) use waiting_card::WaitingCard;
 
 mod pairing_cli;
 pub use gone_device::roster_cli_gone_devices;
+pub(crate) use introduce::introduced_cli_names;
 #[cfg(test)]
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony;
 #[cfg(test)]

@@ -1531,6 +1531,35 @@ pub(super) fn introduced_computers_conn(
     Ok(introduced)
 }
 
+/// The names of the computers that `introducer` introduced here and that are
+/// still paired, for a command that runs beside the service.
+pub(crate) fn introduced_cli_names(
+    path: &Path,
+    introducer: PublicKey,
+) -> Result<Vec<String>, StoreError> {
+    let conn = open_daemon_migrated_store_read_only(path)?;
+    if !table_has_column(&conn, "introduced_computers", "introducer_key")? {
+        return Ok(Vec::new());
+    }
+    let read = || -> rusqlite::Result<Vec<String>> {
+        let fingerprint = introducer.fingerprint();
+        let mut names = Vec::new();
+        for (peer, introduced_by) in introduced_computers_conn(&conn)? {
+            if introduced_by.fingerprint != fingerprint {
+                continue;
+            }
+            let Ok(peer) = PublicKey::try_from_bytes(peer) else {
+                continue;
+            };
+            if super::remote_pair::verified_generation(&conn, peer, "computer")?.is_some() {
+                names.push(computer_name(&conn, peer)?);
+            }
+        }
+        Ok(names)
+    };
+    read().map_err(|error| StoreError::Backend(format!("read introduced computers: {error}")))
+}
+
 #[cfg(test)]
 #[path = "introduce_tests.rs"]
 pub(crate) mod tests;
