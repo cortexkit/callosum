@@ -1050,6 +1050,9 @@ async fn run_module(
     profile.wan_port_mapping = settings.live.wan_port_mapping;
     profile.audit_retention_ms = settings.live.audit_retention_ms;
     profile.audit_max_rows = settings.live.audit_max_rows;
+    if !settings.links.quantum_safe_link {
+        tracing::warn!(target: "callosum", "quantum-safe connections are switched off in the settings of Connected Devices");
+    }
     profile.rendezvous = Some(fed_core::profile::RendezvousConfig {
         control_url: settings.restart.control_url,
         relay_base_url: settings.restart.relay_url,

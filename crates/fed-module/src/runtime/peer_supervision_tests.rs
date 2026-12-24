@@ -14,7 +14,7 @@ async fn panicked_active_peer_is_reported_and_retired() {
     // Seed the row under the peer's real key, the key the retirement removes.
     shared
         .health
-        .set_established_for_peer(peer, &runtime.peer.name, CarrierKind::Tcp);
+        .set_established_for_peer(peer, &runtime.peer.name, CarrierKind::Tcp, true);
     assert!(shared.health.peers.lock().unwrap().contains_key(&peer));
     shared.register_active_peer(&runtime.peer);
     let retired = registry.peers.lock().unwrap()[&peer].retired.clone();

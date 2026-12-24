@@ -47,6 +47,7 @@ fn hello(epoch: String) -> HelloParams {
         device_name: "scripted-peer".into(),
         features: vec!["effects-v1".into()],
         connection_attempt_id: None,
+        quantum_safe_link: true,
     }
 }
 

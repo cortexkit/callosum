@@ -110,6 +110,7 @@ pub fn document() -> Value {
                 "change_records_keep_hours": integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
                 "change_records_max": integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
                 "change_records_max_mb": integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
+                "quantum_safe_link": leaf(json!({"type":"boolean", "default":true}), Expert, "Quantum-safe connections", "Protect connections between your devices against recordings that a future quantum computer could open. Turn this off only if a device can't connect after an update.", "new_sessions"),
                 "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Simple, "Verify it's you to turn on sharing", "Ask you to verify it's you on this computer before a sharing switch turns on.", "live"),
                 "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Advanced, "Verify it's you to change the message hub", "Ask you to verify it's you on this computer before the message hub is chosen or cleared.", "live"),
                 "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), Simple, "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
@@ -233,6 +234,8 @@ pub struct LinkLimits {
     pub reconnect_grace_ms: u64,
     pub keepalive_interval_ms: u64,
     pub ledger_dispatch_max_ms: u64,
+    /// Whether new connections take part in the second key exchange (fed-wire §3.11).
+    pub quantum_safe_link: bool,
 }
 
 impl LinkLimits {
@@ -412,6 +415,7 @@ impl Settings {
                 reconnect_grace_ms: number("devices", "reconnect_grace_seconds")? * SECOND,
                 keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
                 ledger_dispatch_max_ms: derived_ledger_dispatch_max_ms(default_deadline_ms),
+                quantum_safe_link: boolean("devices", "quantum_safe_link"),
             },
             live: LiveSettings {
                 wan_port_mapping: boolean("network", "router_port_mapping"),
@@ -762,7 +766,7 @@ mod tests {
                 "cloud":{"service_url":"wss://rdv.cortexkit.io/v1/ws","relay_url":"wss://rdv.cortexkit.io"},
                 "audit":{"keep_days":30,"max_records":500000},
                 "devices":{"calls_at_once":64,"live_watches":16,"max_message_mb":16,"call_time_limit_minutes":5,
-                    "reconnect_grace_seconds":90,"change_records_keep_hours":24,"change_records_max":4096,"change_records_max_mb":256,
+                    "reconnect_grace_seconds":90,"change_records_keep_hours":24,"change_records_max":4096,"change_records_max_mb":256,"quantum_safe_link":true,
                     "confirm_sharing_on":true,"confirm_hub_change":true,"access_changes_from":"computer"},
                 "remote_tools":{"enabled":true}
             })
@@ -773,6 +777,21 @@ mod tests {
             DeveloperFlags::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn quantum_safe_connections_are_on_until_a_person_turns_them_off() {
+        assert!(Settings::default().links.quantum_safe_link);
+        let off = Settings::validate(
+            MODULE,
+            Some(json!({"devices":{"quantum_safe_link":false}})),
+            DeveloperFlags::default(),
+        )
+        .unwrap();
+        assert!(!off.links.quantum_safe_link);
+        let leaf = &document()["properties"]["devices"]["properties"]["quantum_safe_link"];
+        assert_eq!(leaf["x-ck-apply"], "new_sessions");
+        assert_eq!(leaf["x-ck-level"], "expert");
     }
 
     #[test]
@@ -868,8 +887,8 @@ mod tests {
                 "/network/router_port_mapping",
             ]
         );
-        assert_eq!(named("expert").len(), 10);
-        assert_eq!(levels.len(), 19);
+        assert_eq!(named("expert").len(), 11);
+        assert_eq!(levels.len(), 20);
         Schema::new(declared).expect("daemon accepts the level annotations");
     }
 

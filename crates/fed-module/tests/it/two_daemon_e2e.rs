@@ -454,6 +454,23 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
         calls_after_allowed + 1,
         "the refused call must never reach the stub"
     );
+
+    // Both computers run this build, so their link has the second key exchange,
+    // and each of them says so.
+    for (side, daemon) in [("serving", &rig.serving), ("origin", &rig.origin)] {
+        let log = callosum_log(&daemon.rig.join("data"));
+        let hellos: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("the hello with a peer settled the features"))
+            .collect();
+        assert!(!hellos.is_empty(), "{side} logged no hello");
+        assert!(
+            hellos
+                .iter()
+                .all(|line| line.contains("is_quantum_safe=true")),
+            "{side}: {hellos:#?}"
+        );
+    }
 }
 
 /// A catalog mutability change must replace the re-export handler because the

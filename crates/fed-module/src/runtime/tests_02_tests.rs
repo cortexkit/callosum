@@ -1996,7 +1996,7 @@ impl Harness {
         let driver_task = tokio::spawn(driver.run());
         let link_handle = PeerLinkHandle::with_session(handle.clone());
         let health = Arc::new(HealthState::default());
-        health.set_established_for_peer(bob_pub, "peer", CarrierKind::Tcp);
+        health.set_established_for_peer(bob_pub, "peer", CarrierKind::Tcp, true);
         let admission = if with_exposure {
             PeerAdmission::new_for_peer_with_exposure_seeding_verified(
                 Arc::clone(&store),

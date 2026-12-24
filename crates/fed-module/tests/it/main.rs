@@ -32,6 +32,7 @@ mod fleet_share_relay;
 mod internet_tls_guards;
 mod launch_nonce_readers;
 mod ledger_confirmations;
+mod link_kem_guards;
 mod n1_structural_guards;
 mod provider_route_binds;
 mod qr_pairing;

@@ -2995,10 +2995,12 @@ impl ConnectionManager {
             admission_generation,
             session_fence,
         );
-        self.runtime
-            .shared
-            .health
-            .set_established_for_peer(peer.public_key, &peer.name, carrier);
+        self.runtime.shared.health.set_established_for_peer(
+            peer.public_key,
+            &peer.name,
+            carrier,
+            negotiated.quantum_safe,
+        );
 
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.winning_transport = Some(source);

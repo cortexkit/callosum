@@ -424,6 +424,16 @@ impl NoiseSession {
         self
     }
 
+    /// Change both directions to the keys of the second key exchange (fed-wire
+    /// §3.11). The nonce counters go on. In snow, "initiator" names the
+    /// direction from the dialing to the accepting side on both ends.
+    pub(crate) fn use_link_keys(&mut self, keys: &crate::session::LinkKeys) {
+        self.transport.rekey_manually(
+            Some(&keys.dialer_to_acceptor),
+            Some(&keys.acceptor_to_dialer),
+        );
+    }
+
     pub fn needs_rekey(&self) -> bool {
         self.messages_sent >= self.rekey_after
     }
@@ -783,6 +793,54 @@ fn pin_check(hs: &HandshakeState, pinned: &[PublicKey]) -> Result<PinCheck, Tran
         Ok(PinCheck::Pinned(key))
     } else {
         Ok(PinCheck::Unknown(key))
+    }
+}
+
+/// An ordinary handshake from chosen private keys, for tests that need the
+/// same session twice or a recorded one.
+#[cfg(test)]
+pub(crate) struct FixedHandshake {
+    pub(crate) message1: Vec<u8>,
+    pub(crate) message2: Vec<u8>,
+    pub(crate) dialer: NoiseSession,
+    pub(crate) acceptor: NoiseSession,
+}
+
+#[cfg(test)]
+impl FixedHandshake {
+    pub(crate) fn run(
+        dialer_static: &DeviceKeypair,
+        dialer_ephemeral: &[u8; 32],
+        acceptor_static: &DeviceKeypair,
+        acceptor_ephemeral: &[u8; 32],
+    ) -> Self {
+        let dialer_private = dialer_static.secret_bytes().unwrap();
+        let acceptor_private = acceptor_static.secret_bytes().unwrap();
+        let mut dialer = builder()
+            .local_private_key(&dialer_private[1..33])
+            .unwrap()
+            .remote_public_key(acceptor_static.public().as_bytes())
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(dialer_ephemeral)
+            .build_initiator()
+            .unwrap();
+        let mut acceptor = builder()
+            .local_private_key(&acceptor_private[1..33])
+            .unwrap()
+            .fixed_ephemeral_key_for_testing_only(acceptor_ephemeral)
+            .build_responder()
+            .unwrap();
+        let (mut message1, mut message2) = (vec![0; 96], vec![0; 48]);
+        dialer.write_message(&[], &mut message1).unwrap();
+        acceptor.read_message(&message1, &mut []).unwrap();
+        acceptor.write_message(&[], &mut message2).unwrap();
+        dialer.read_message(&message2, &mut []).unwrap();
+        Self {
+            message1,
+            message2,
+            dialer: finish(dialer, acceptor_static.public(), true).unwrap(),
+            acceptor: finish(acceptor, dialer_static.public(), false).unwrap(),
+        }
     }
 }
 
@@ -1568,6 +1626,12 @@ mod tests {
             "../../../test-vectors/fed-pairing-v1/frames.json"
         ))
         .unwrap();
+        // Version 1.2 replaces the case in which the computer sends no hello,
+        // because the phone now waits for that hello before it sends its own.
+        let replaced: Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/fed-pairing-v1.2/frames.json"
+        ))
+        .unwrap();
         let handshakes: Value = serde_json::from_str(include_str!(
             "../../../test-vectors/fed-pairing-v1/handshakes.json"
         ))
@@ -1591,12 +1655,13 @@ mod tests {
             device_name: header["device_name"].as_str().unwrap().into(),
             features: vec![],
             connection_attempt_id: None,
+            quantum_safe_link: true,
         };
-        for id in [
-            "pairing_result_on_plain_ik",
-            "pairing_result_after_plain_ik_hello",
+        for (id, file) in [
+            ("pairing_result_on_plain_ik", &replaced),
+            ("pairing_result_after_plain_ik_hello", &vectors),
         ] {
-            let case = vectors["cases"]
+            let case = file["cases"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -1672,18 +1737,20 @@ mod tests {
                 );
                 Some(task)
             };
-            // The local hello consumes nonce 0; the violation bye consumes
-            // nonce 1. Both directions remain independent transport counters.
-            let hello_ciphertext = read_outer_record(&mut peer).await.unwrap();
-            assert_eq!(
-                hello_ciphertext,
-                hex_bytes(&after["records"][1]["ciphertext_hex"])
-            );
-            let hello_plaintext = computer.decrypt_message(&hello_ciphertext).unwrap();
-            assert_eq!(
-                hello_plaintext,
-                hex_bytes(&after["records"][1]["plaintext_frame_hex"])
-            );
+            // After a hello, ours consumes nonce 0 and the violation bye
+            // nonce 1. Without one, the bye is our only frame.
+            if case["expected"]["phone_sends_hello"] != false {
+                let hello_ciphertext = read_outer_record(&mut peer).await.unwrap();
+                assert_eq!(
+                    hello_ciphertext,
+                    hex_bytes(&after["records"][1]["ciphertext_hex"])
+                );
+                let hello_plaintext = computer.decrypt_message(&hello_ciphertext).unwrap();
+                assert_eq!(
+                    hello_plaintext,
+                    hex_bytes(&after["records"][1]["plaintext_frame_hex"])
+                );
+            }
             let mut bye = Vec::new();
             computer.recv_chunk(&mut peer, &mut bye).await.unwrap();
             let frames = FrameAssembler::new(4096).feed(&bye).unwrap();

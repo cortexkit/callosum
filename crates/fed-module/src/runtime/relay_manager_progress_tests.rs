@@ -810,6 +810,7 @@ mod relay_manager_progress {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn outbound_hello_does_not_block_accepted_activation() {
         let (fixture, mut manager) = idle_fixture();
+        let preparation_count = Arc::clone(&manager.test_preparation_count);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         manager.runtime.peer = Arc::new(Peer {
             address: Some(listener.local_addr().unwrap().to_string()),
@@ -831,15 +832,25 @@ mod relay_manager_progress {
             assembler: FrameAssembler::new(16 * 1024 * 1024),
             pending: VecDeque::new(),
         };
-        assert!(matches!(
-            stalled.frame().await.header,
-            FedHeader::Hello { .. }
-        ));
+        // The dialing side sends nothing before it has read our hello, so its
+        // pending preparation is what shows that it waits for one.
+        timeout(HANG_GUARD, async {
+            while preparation_count.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the dialed connection never reached its hello exchange");
         let mut accepted = connect_peer(&fixture).await;
         assert!(matches!(
             accepted.frame().await.header,
             FedHeader::Catalog { .. }
         ));
+        assert_eq!(
+            preparation_count.load(Ordering::SeqCst),
+            1,
+            "the dialed hello ended before the accepted session was active"
+        );
         finish(fixture, task).await;
         stalled.closed().await;
     }

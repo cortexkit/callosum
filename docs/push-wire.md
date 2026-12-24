@@ -1788,6 +1788,7 @@ Example reply (timestamps and addresses are illustrative):
     "trust": "verified",
     "tunnel": "established",
     "carrier": "direct",
+    "quantum_safe": true,
     "since_unix_ms": 1792500000000,
     "last_seen_unix_ms": 1792500001000,
     "away_since_ms": null,
@@ -1876,7 +1877,11 @@ Tunnel, carrier, transition time and live subscription count use the same
 `HealthState` entries as health.check. Tunnel values are `established`, `dormant`,
 `dialing`, `awaiting_dial`, `away`, or `closed:<reason>` (health's `unpaired` and
 `fed_suspended` membership labels become closed reasons); `carrier` (`direct|relay`) is
-absent without an active session. A roster-only peer without a runtime reports
+absent without an active session. `quantum_safe` is `true` when that session's
+hellos carried the second key exchange (fed-wire §3.11) and `false` when they
+didn't, because the other side doesn't know it or one side has it switched off
+(`/devices/quantum_safe_link`). It is absent without an active session, too, and
+never says anything about an earlier or later one. A roster-only peer without a runtime reports
 `closed:not_running`, transition time `0` (no recorded transition), no carrier,
 and zero subscriptions. `since_unix_ms` is the live tunnel transition time, not a
 pairing date; the roster does not persist a per-peer pairing timestamp, so

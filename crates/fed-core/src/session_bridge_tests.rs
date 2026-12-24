@@ -31,6 +31,7 @@ mod leaf_bridge {
                 FEATURE_LEAF_BRIDGE_V1.to_string(),
             ],
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
 

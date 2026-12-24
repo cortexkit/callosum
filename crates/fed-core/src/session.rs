@@ -31,7 +31,7 @@ use tokio::{
 };
 
 #[cfg(test)]
-use crate::transport::write_outer_record;
+use crate::transport::{read_outer_record, write_outer_record};
 use crate::{
     frame::{
         checked_frame_lengths, encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef,
@@ -41,11 +41,15 @@ use crate::{
     },
     share::{SessionKind, SESSION_KIND_SHARE},
     transport::{
-        read_outer_record, write_preframed_outer_record, NoiseSession, OuterRecordReadState,
-        TransportError, MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
+        write_preframed_outer_record, NoiseSession, OuterRecordReadState, TransportError,
+        MAX_NOISE_MESSAGE, MAX_PLAINTEXT,
     },
 };
 
+mod hello_exchange;
+use hello_exchange::{exchange_hellos, ExchangedHellos, PeerRequirement};
+mod link_kem;
+pub(crate) use link_kem::LinkKeys;
 mod receive_clock;
 pub use receive_clock::{AnswerDeadline, ReceiveClock};
 use receive_clock::{ReceiveMeter, RECORD_GAP};
@@ -217,6 +221,9 @@ pub struct NegotiatedSession {
     /// only when the hub computer dialed the bridge on the bridging
     /// computer's request.
     pub peer_bridge_id: Option<String>,
+    /// Whether the hellos carried the second key exchange (fed-wire §3.11), so
+    /// that everything behind them is under keys that ML-KEM protects as well.
+    pub quantum_safe: bool,
 }
 
 impl NegotiatedSession {
@@ -366,6 +373,10 @@ pub struct HelloParams {
     pub device_name: String,
     pub features: Vec<String>,
     pub connection_attempt_id: Option<String>,
+    /// Whether this side takes part in the second key exchange (fed-wire
+    /// §3.11). Off, it behaves as a version that doesn't know it: it offers
+    /// nothing when it accepts and ignores an offer when it dials.
+    pub quantum_safe_link: bool,
 }
 
 /// Build our hello header: the negotiation parameters plus the optional
@@ -1197,7 +1208,8 @@ struct QueuedNotice {
 const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Hello exchange (fed-wire §6): send ours, read exactly one inbound frame
-/// which MUST be a range-valid hello, negotiate.
+/// which MUST be a range-valid hello, negotiate. The accepting side sends
+/// first; the dialing side sends its own once it has read that one.
 ///
 /// Returns the negotiated parameters; on any failure the caller drops the
 /// session (pre-negotiation failures are close-worthy by definition).
@@ -1216,7 +1228,14 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
     announce: &HelloAnnouncement,
 ) -> Result<NegotiatedSession, HelloError> {
-    exchange_encoded_hello(stream, noise, ours, encode_hello(ours, announce), false).await
+    exchange_encoded_hello(
+        stream,
+        noise,
+        ours,
+        encode_hello(ours, announce),
+        PeerRequirement::Nothing,
+    )
+    .await
 }
 
 /// Exchange an ordinary hello as a dial-only peer. Advertising `subscribe-v1`
@@ -1229,7 +1248,7 @@ pub async fn exchange_leaf_hello<S: AsyncRead + AsyncWrite + Unpin>(
     ours: &HelloParams,
 ) -> Result<NegotiatedSession, HelloError> {
     let hello = ours.encode_with(&HelloAnnouncement::default(), false);
-    exchange_encoded_hello(stream, noise, ours, hello, true).await
+    exchange_encoded_hello(stream, noise, ours, hello, PeerRequirement::SubscriptionCap).await
 }
 
 /// The hello exchange of the computer that dials a leaf bridge (fed-wire
@@ -1246,19 +1265,40 @@ pub async fn exchange_leaf_bridge_hello<S: AsyncRead + AsyncWrite + Unpin>(
         noise,
         ours,
         encode_leaf_bridge_hello(ours, bridge_id),
-        false,
+        PeerRequirement::Nothing,
     )
     .await
 }
 
-/// Send `our_hello` and read the peer's: the one hello exchange every
-/// session kind runs.
+/// Dial a share session (fed-wire §3.7) with [`encode_share_hello`], under the
+/// same rules and deadline as any hello.
+///
+/// The computer's hello says whether it serves share sessions, and it arrives
+/// before ours leaves. If it doesn't list `share-v1`, this fails with
+/// [`HelloError::ShareUnsupported`] and the peer gets no frame at all.
+pub async fn exchange_share_hello<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    noise: &mut NoiseSession,
+    ours: &HelloParams,
+    announce: &HelloAnnouncement,
+) -> Result<NegotiatedSession, HelloError> {
+    exchange_encoded_hello(
+        stream,
+        noise,
+        ours,
+        encode_share_hello(ours, announce),
+        PeerRequirement::ServesShares,
+    )
+    .await
+}
+
+/// Exchange hellos and negotiate: what every session kind runs.
 async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     noise: &mut NoiseSession,
     ours: &HelloParams,
     our_hello: Vec<u8>,
-    require_peer_subscription_cap: bool,
+    require: PeerRequirement,
 ) -> Result<NegotiatedSession, HelloError> {
     // One deadline bounds the whole exchange: sending our hello as well as
     // reading theirs, so a peer that never reads cannot stall the send. A
@@ -1267,63 +1307,18 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     let protocol = |what: String| HelloError::Protocol { what, deadline };
     let limits = |what: String| HelloError::LimitsUnsupported { what, deadline };
 
-    // Both sides send first. The reader must run while the writer is blocked,
-    // because neither direction of the stream is guaranteed to buffer a whole hello.
-    // Pre-encrypt the bounded frame to let the receive half use `noise` alone.
-    let hello_frame = encode_frame(&our_hello, &[]).map_err(HelloError::Encode)?;
-    let mut records = Vec::new();
-    for chunk in hello_frame.chunks(crate::transport::MAX_PLAINTEXT) {
-        let mut record = Vec::new();
-        noise.encrypt_outer_record_into(chunk, &mut record)?;
-        records.push(record);
+    let ExchangedHellos {
+        theirs,
+        behind: unread_plaintext,
+        quantum_safe,
+    } = exchange_hellos(stream, noise, ours, &our_hello, require, deadline).await?;
+    if quantum_safe && !unread_plaintext.is_empty() {
+        // The keys change where the hello ends, so nothing may share its
+        // Noise message.
+        return Err(protocol(
+            "bytes follow a hello with link_kem in its Noise message".into(),
+        ));
     }
-    let exchange = async {
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let send = async {
-            for record in &records {
-                write_preframed_outer_record(&mut writer, record).await?;
-            }
-            Ok::<_, TransportError>(())
-        };
-        let receive = async {
-            // Reject non-hello headers before buffering any body.
-            let mut assembler = FrameAssembler::hello_only();
-            loop {
-                // A stream that is always ready may not yield between records.
-                if Instant::now() >= deadline {
-                    return Ok(Err(HelloError::Timeout));
-                }
-                let ciphertext = match read_outer_record(&mut reader).await {
-                    Err(error @ TransportError::OversizeRecord { .. }) => {
-                        return Ok(Err(protocol(error.to_string())));
-                    }
-                    result => result?,
-                };
-                let mut plaintext = noise.decrypt_message(&ciphertext)?;
-                match assembler.feed_hello(&plaintext) {
-                    Ok((consumed, Some(frame))) => {
-                        plaintext.drain(..consumed);
-                        return Ok(Ok((frame, plaintext)));
-                    }
-                    Ok((_, None)) => {}
-                    // Finish any partial outbound record before sending a
-                    // typed refusal. A transport failure instead ends both halves.
-                    Err(error) => return Ok(Err(protocol(error.to_string()))),
-                }
-            }
-        };
-        let (_, received) = tokio::try_join!(send, receive)?;
-        Ok::<_, TransportError>(received)
-    };
-    let received = tokio::select! {
-        biased;
-        () = sleep_until(deadline) => return Err(HelloError::Timeout),
-        result = exchange => result?,
-    };
-    let (frame, unread_plaintext) = received?;
-    let FedHeader::Hello(theirs) = frame.header else {
-        unreachable!("the hello-only assembler refuses every other first frame");
-    };
     // An empty `versions` list is outside the hello's valid ranges
     // (fed-wire §6), a limits refusal. Checked before negotiating, which
     // would otherwise report it as a version mismatch.
@@ -1341,7 +1336,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
     let peer_bridge_id = theirs.bridge_id().map_err(|e| limits(e.to_string()))?;
     let subscriptions = subscriptions_negotiated(&ours.features, &theirs.features);
-    if require_peer_subscription_cap {
+    if require == PeerRequirement::SubscriptionCap {
         theirs
             .validate_subscription_limit(subscriptions)
             .map_err(|e| limits(e.to_string()))?;
@@ -1426,6 +1421,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         peer_announcement,
         peer_session_kind,
         peer_bridge_id,
+        quantum_safe,
     };
     // Parsing and negotiation can run without yielding to the deadline timer.
     if Instant::now() >= deadline {
@@ -1438,41 +1434,79 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(negotiated)
 }
 
-/// Hello-phase failure. The caller closes the session; `Protocol`,
-/// `LimitsUnsupported` and `VersionUnsupported` warrant a typed bye first; the
-/// Noise handshake has already authenticated the peer, so the reason reveals
-/// nothing to a stranger. Each of those carries `deadline`, the end of the
-/// hello exchange's time budget, which also bounds that bye.
+/// Hello-phase failure. The caller closes the session, after sending the typed
+/// bye that [`bye_code`](Self::bye_code) names, if any. The Noise handshake has
+/// already authenticated the peer, so the reason reveals nothing to a stranger.
+/// The variants with a bye carry the end of the hello exchange's time budget,
+/// which also bounds that bye.
 #[derive(Debug)]
 pub enum HelloError {
     Encode(FrameEncodeError),
     Transport(TransportError),
     Timeout,
-    Protocol { what: String, deadline: Instant },
-    LimitsUnsupported { what: String, deadline: Instant },
-    VersionUnsupported { older: OlderSide, deadline: Instant },
+    Protocol {
+        what: String,
+        deadline: Instant,
+    },
+    LimitsUnsupported {
+        what: String,
+        deadline: Instant,
+    },
+    VersionUnsupported {
+        older: OlderSide,
+        deadline: Instant,
+    },
+    /// This side could not make its part of the second key exchange. The
+    /// dialing side tells the peer, until `bye_by`; the accepting side has
+    /// nothing to say before its hello.
+    Internal {
+        what: String,
+        bye_by: Option<Instant>,
+    },
+    /// The accepting side can't use the dialing side's first frame. There is
+    /// no bye, because this side can't know which key the other one reads
+    /// with (fed-wire §3.11).
+    Unreadable {
+        what: String,
+    },
+    /// The dialing side sent a `bye` with this code instead of its hello.
+    PeerBye {
+        code: String,
+    },
+    /// The computer's hello doesn't list `share-v1`, so this side sent nothing
+    /// (fed-wire §3.7).
+    ShareUnsupported,
 }
 
 impl HelloError {
+    /// The typed `bye` this failure warrants (fed-wire §6), if any: its code
+    /// and when it must have been written by.
+    fn bye(&self) -> Option<(&'static str, Instant)> {
+        match self {
+            Self::LimitsUnsupported { deadline, .. } => Some(("fed_limits_unsupported", *deadline)),
+            Self::VersionUnsupported { deadline, .. } => {
+                Some(("fed_version_unsupported", *deadline))
+            }
+            Self::Protocol { deadline, .. } => Some(("fed_protocol_violation", *deadline)),
+            Self::Internal { bye_by, .. } => bye_by.map(|bye_by| ("fed_internal", bye_by)),
+            Self::Encode(_)
+            | Self::Transport(_)
+            | Self::Timeout
+            | Self::Unreadable { .. }
+            | Self::PeerBye { .. }
+            | Self::ShareUnsupported => None,
+        }
+    }
+
     /// The typed `bye` code this failure warrants (fed-wire §6), if any.
     pub fn bye_code(&self) -> Option<&'static str> {
-        match self {
-            Self::LimitsUnsupported { .. } => Some("fed_limits_unsupported"),
-            Self::VersionUnsupported { .. } => Some("fed_version_unsupported"),
-            Self::Protocol { .. } => Some("fed_protocol_violation"),
-            Self::Encode(_) | Self::Transport(_) | Self::Timeout => None,
-        }
+        self.bye().map(|(code, _)| code)
     }
 
     /// When the refusal bye must have been written by: the end of the hello
     /// exchange's budget. `None` for failures that get no bye.
     pub fn bye_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Protocol { deadline, .. }
-            | Self::LimitsUnsupported { deadline, .. }
-            | Self::VersionUnsupported { deadline, .. } => Some(*deadline),
-            Self::Encode(_) | Self::Transport(_) | Self::Timeout => None,
-        }
+        self.bye().map(|(_, deadline)| deadline)
     }
 }
 
@@ -1491,11 +1525,28 @@ impl std::fmt::Display for HelloError {
             Self::Protocol { what, .. } => write!(f, "hello protocol violation: {what}"),
             Self::LimitsUnsupported { what, .. } => write!(f, "peer limits unsupported: {what}"),
             Self::VersionUnsupported { .. } => f.write_str("no common inner protocol version"),
+            Self::Internal { what, .. } => write!(f, "internal error: {what}"),
+            Self::Unreadable { what } => write!(f, "hello protocol violation: {what}"),
+            Self::PeerBye { code } => write!(
+                f,
+                "the peer sent bye {} instead of its hello",
+                peer_code_for_display(code)
+            ),
+            Self::ShareUnsupported => f.write_str("the computer does not serve share sessions"),
         }
     }
 }
 
 impl std::error::Error for HelloError {}
+
+/// A code the peer chose, fit for one log line: no invisible characters and at
+/// most 64 of the others.
+fn peer_code_for_display(code: &str) -> String {
+    crate::pairing::display_safe(code)
+        .chars()
+        .take(64)
+        .collect()
+}
 
 /// How long a `bye` sent outside the session driver may take to write. The
 /// session closes either way; a peer that stops reading must not hold the
@@ -1612,11 +1663,11 @@ pub async fn send_standalone_frame_bounded<S: AsyncWrite + Unpin>(
 /// Tell the peer why its hello was refused (fed-wire §6) before the caller
 /// closes the session.
 ///
-/// Writes `bye {code}` only when [`HelloError::bye_code`] names one
-/// (`fed_limits_unsupported`, `fed_version_unsupported`, `fed_protocol_violation`)
-/// and returns whether it did; transport errors and timeouts get no bye. The
-/// Noise handshake has completed by the time a hello fails, so the reason goes
-/// only to an authenticated peer. The write is bounded as in
+/// Writes `bye {code}` only when [`HelloError::bye_code`] names one, and
+/// returns whether it did; transport errors and timeouts get no bye. If the
+/// dialing side has not sent its hello, the bye takes its place. The Noise
+/// handshake has completed by the time a hello fails, so the reason goes only
+/// to an authenticated peer. The write is bounded as in
 /// [`send_bye_bounded`], and must also finish by the error's
 /// [`bye_deadline`](HelloError::bye_deadline), the end of the hello budget.
 pub async fn send_hello_refusal_bye<S: AsyncRead + AsyncWrite + Unpin>(
@@ -4000,8 +4051,9 @@ mod tests {
     ///
     /// - `advance_write` is polled only as a pump arm beside the fence and
     ///   current shared staleness deadline; it never suspends an arm body.
-    /// - `exchange_encoded_hello` sends our hello, of any session kind, under
-    ///   the hello deadline.
+    /// - `write_hello_records` sends our hello, of any session kind and from
+    ///   either side, inside the one future that `exchange_hellos` races
+    ///   against the hello deadline.
     /// - `send_standalone_frame_bounded` writes without a driver under the
     ///   caller's deadline and `BYE_WRITE_TIMEOUT`.
     #[test]
@@ -4024,7 +4076,6 @@ mod tests {
         let expected = vec![
             "advance_write: .flush(".to_string(),
             "advance_write: .write(".to_string(),
-            "exchange_encoded_hello: write_preframed_outer_record(".to_string(),
             "send_plaintext: write_preframed_outer_record(".to_string(),
             "send_standalone_frame_bounded: send_plaintext(".to_string(),
         ];
@@ -4035,6 +4086,23 @@ mod tests {
              `send_bye_bounded` for a closing bye. Extending this list only to make this \
              test pass is the WRONG response by default. If a write genuinely cannot be bounded, \
              explain why at its call site and deliberately extend this list."
+        );
+        let hellos = include_str!("session/hello_exchange.rs");
+        let hello_sites = production_raw_write_sites(hellos);
+        assert_eq!(
+            hello_sites,
+            ["write_hello_records: write_preframed_outer_record("],
+            "the raw hello write set changed: found {hello_sites:?}"
+        );
+        let race = hellos
+            .split("pub(super) async fn exchange_hellos<")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("hello_exchange.rs defines exchange_hellos");
+        assert!(
+            race.contains("() = sleep_until(deadline) => Err(HelloError::Timeout)")
+                && race.contains("result = exchange => result,"),
+            "both sides' hello writes must stay raced against the hello deadline"
         );
         let refusal = include_str!("session.rs")
             .split("pub async fn send_hello_refusal_bye<")
@@ -4352,6 +4420,7 @@ mod tests {
                 .map(|feature| (*feature).to_string())
                 .collect(),
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
 
@@ -8486,11 +8555,9 @@ mod tests {
         });
         let frame = encode_frame(br#"{"type":"pairing_result","outcome":"granted"}"#, &[]).unwrap();
         send_plaintext(&mut b, &mut nb, &frame).await.unwrap();
+        // The dialing side sends its hello only as the answer to one, so the
+        // bye is its first and only frame.
         let mut plaintext = Vec::new();
-        noise_recv(&mut b, &mut nb, &mut plaintext).await.unwrap();
-        let hello = FrameAssembler::new(4096).feed(&plaintext).unwrap();
-        assert!(matches!(&hello[0].header, FedHeader::Hello(_)));
-        plaintext.clear();
         tokio::time::timeout(
             Duration::from_secs(30),
             noise_recv(&mut b, &mut nb, &mut plaintext),
@@ -8606,9 +8673,8 @@ mod tests {
                     .unwrap(),
                 "authenticated schema failure must get a bye"
             );
+            // This hello can't be read, so the bye takes the place of ours.
             let mut plaintext = Vec::new();
-            noise_recv(&mut b, &mut nb, &mut plaintext).await.unwrap();
-            plaintext.clear();
             noise_recv(&mut b, &mut nb, &mut plaintext).await.unwrap();
             let frames = FrameAssembler::new(4096).feed(&plaintext).unwrap();
             assert!(
@@ -9064,6 +9130,7 @@ mod tests {
             device_name: "vector-host".to_string(),
             features: vec![FEATURE_MGMT_V1.to_string(), FEATURE_EFFECTS_V1.to_string()],
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
 

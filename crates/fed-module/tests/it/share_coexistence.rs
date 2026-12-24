@@ -8,7 +8,7 @@ use crate::common::{
 use fed_core::{
     frame::{FedFrame, FedHeader},
     identity::DeviceKeypair,
-    session::{encode_share_hello, HelloParams},
+    session::HelloParams,
     share::{share_call_header, ShareResultKind, BYE_SHARE_DONE},
 };
 use serde_json::json;
@@ -29,6 +29,7 @@ fn params() -> HelloParams {
         device_name: "phone".into(),
         features: vec!["mgmt-v1".into(), "subscribe-v1".into()],
         connection_attempt_id: None,
+        quantum_safe_link: true,
     }
 }
 fn fixture() -> PathBuf {
@@ -95,10 +96,7 @@ async fn open_share(rig: &ServingPeerRig) -> ConformancePeer {
         params(),
     )
     .await;
-    let hello = encode_share_hello(&share.ours, &Default::default());
-    assert!(
-        matches!(share.raw_hello(&hello,Duration::from_secs(30)).await,ReadOutcome::Frame(frame) if matches!(frame.header,FedHeader::Hello(_)))
-    );
+    assert!(share.share_hello().await.quantum_safe);
     assert_eq!(frame(&mut share).await.header, FedHeader::ShareReady);
     share
 }

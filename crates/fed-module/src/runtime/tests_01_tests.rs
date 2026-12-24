@@ -1539,7 +1539,7 @@
         let peer_key = authority.health.as_ref().unwrap().1;
         authority.close("peer ledger epoch is poisoned");
         health.set_poisoned_epoch_for_peer(peer_key, "probe", Some("poisoned".into()));
-        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp, true);
         let snapshot = health.snapshot();
         assert_eq!(
             snapshot["peers"]["probe"]["gate_closed"], true,
@@ -1550,7 +1550,7 @@
             "peer ledger epoch is poisoned"
         );
         authority.mirror_gate(&MutationGateState::Open);
-        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp, true);
         assert_eq!(health.snapshot()["peers"]["probe"]["gate_closed"], false);
         let fresh = HealthState::default();
         fresh.set("fresh", "awaiting_dial");
@@ -1805,7 +1805,7 @@
     fn open_health_authority() -> (Arc<HealthState>, Arc<PeerAdmission>) {
         let health = Arc::new(HealthState::default());
         let peer_key = DeviceKeypair::generate().unwrap().public();
-        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp);
+        health.set_established_for_peer(peer_key, "probe", CarrierKind::Tcp, true);
         let authority = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
             peer_key,
             Arc::clone(&health),
@@ -1877,7 +1877,7 @@
     async fn exposure_cas_winner_overflow_publishes_gate_closure() {
         let (root, store, authority, peer) = exposure_test_authority();
         let (health, peer_key, peer_name) = authority.health.as_ref().unwrap();
-        health.set_established_for_peer(*peer_key, peer_name, CarrierKind::Tcp);
+        health.set_established_for_peer(*peer_key, peer_name, CarrierKind::Tcp, true);
         let request = ExposureRetryRequest {
             token: 1,
             cas_base: 0,

@@ -102,6 +102,8 @@ struct State {
     /// The highest lineage number of a new enrollment after a removal.
     reenrolled: HashMap<PublicKey, u64>,
     tombstone_lookup_failed: bool,
+    /// How often an admission check has asked whether a device was removed.
+    removal_lookups: usize,
     pairing: HashMap<PublicKey, cortexkit_fed_client::remote_pairing::PairingRecord>,
     /// What earlier incarnations of this store have settled, for any computer.
     earlier: Vec<EffectRef>,
@@ -412,7 +414,8 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
     }
 
     fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        state.removal_lookups += 1;
         if state.tombstone_lookup_failed {
             return Err(StoreError::Unsupported);
         }
@@ -730,6 +733,7 @@ fn hello(name: &str, incarnation: &str, epoch: &str, supports_effects: bool) -> 
             .into_iter()
             .collect(),
         connection_attempt_id: None,
+        quantum_safe_link: true,
     }
 }
 

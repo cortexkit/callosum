@@ -57,6 +57,9 @@ tokio-util = { version = "0.7", default-features = false }
 snow = { version = "0.10", default-features = false, features = [
     "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom", "std",
 ] }
+# ML-KEM-768 for the second key exchange of a link (fed-wire §3.11). The same
+# library, with the same features, that rustls uses for TLS.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 sha2 = "0.10"
 ciborium = "0.2.2"
 der = { version = "0.7.10", features = ["derive"] }

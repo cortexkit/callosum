@@ -755,6 +755,7 @@ dependencies = [
 name = "cortexkit-fed-core"
 version = "0.15.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
  "bytes",

@@ -1877,6 +1877,7 @@
             peer_announcement: HelloAnnouncement::default(),
             peer_session_kind: Default::default(),
             peer_bridge_id: None,
+            quantum_safe: false,
         }
     }
     #[cfg(test)]
@@ -1994,7 +1995,7 @@
         assert_eq!(matching[0].level, tracing::Level::INFO);
         assert_eq!(matching[0].target, "runtime");
         assert_eq!(matching[0].message, format!(
-            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt offered_features={:?} peer_offered_features={:?}",
+            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt is_quantum_safe=false offered_features={:?} peer_offered_features={:?}",
             peer.public_key.fingerprint(),
             r#"["mgmt-v1", "effects-v1"]"#,
             r#"["mgmt-v1", "effects-v1", "on-behalf-v1", "deferred-v1", "future-feature"]"#,

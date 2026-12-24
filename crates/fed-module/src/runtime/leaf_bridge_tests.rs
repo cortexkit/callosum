@@ -316,6 +316,7 @@ async fn ordinary_session(bridging: &Computer, hub: &Computer) {
             FEATURE_LEAF_BRIDGE_V1.to_string(),
         ],
         connection_attempt_id: None,
+        quantum_safe_link: true,
     };
     let (mut a, mut b) = noise_pair(&bridging.keypair, &hub.keypair, CarrierKind::Tcp).await;
     let (ours_a, ours_b) = (params("bridging"), params("hub"));
@@ -659,7 +660,7 @@ async fn requested_bridge_verdict(pair: &Pair, bridge_id: &str) -> String {
     )
     .await;
     pair.bridging.accept(accepted);
-    exchange_leaf_bridge_hello(
+    let hello = exchange_leaf_bridge_hello(
         &mut dialed.stream,
         &mut dialed.noise,
         &bridge_hello_params(&pair.hub.shared),
@@ -667,6 +668,7 @@ async fn requested_bridge_verdict(pair: &Pair, bridge_id: &str) -> String {
     )
     .await
     .unwrap();
+    assert!(hello.quantum_safe, "a bridge the hub computer dials");
     let mut reader = RecordReader::new();
     match await_bridge_ready(
         &mut dialed.stream,
@@ -760,7 +762,7 @@ async fn hub_verdict(bridging: &Computer, hub: &Computer) -> Result<(), String> 
     let (mut dialed, accepted) =
         noise_pair(&bridging.keypair, &hub.keypair, CarrierKind::Tcp).await;
     hub.accept(accepted);
-    exchange_leaf_bridge_hello(
+    let hello = exchange_leaf_bridge_hello(
         &mut dialed.stream,
         &mut dialed.noise,
         &bridge_hello_params(&bridging.shared),
@@ -768,6 +770,7 @@ async fn hub_verdict(bridging: &Computer, hub: &Computer) -> Result<(), String> 
     )
     .await
     .unwrap();
+    assert!(hello.quantum_safe, "a bridge the bridging computer dials");
     let mut reader = RecordReader::new();
     let verdict = await_bridge_ready(
         &mut dialed.stream,

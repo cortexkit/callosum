@@ -41,6 +41,7 @@ mod share {
             device_name: "vector-phone".to_string(),
             features: vec![FEATURE_MGMT_V1.to_string(), FEATURE_EFFECTS_V1.to_string()],
             connection_attempt_id: None,
+            quantum_safe_link: true,
         }
     }
 

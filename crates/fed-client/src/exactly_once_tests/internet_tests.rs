@@ -24,7 +24,10 @@ use rustls::{
     ServerConfig, ServerConnection, StreamOwned,
 };
 use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+use tokio_tungstenite::{
+    tungstenite::{client::IntoClientRequest, Message},
+    MaybeTlsStream,
+};
 use x509_cert::{
     builder::{Builder, CertificateBuilder, Profile},
     der::{
@@ -216,6 +219,13 @@ async fn websocket_at(host: &str, port: u16) -> Result<String, WebSocketConnectE
     let deadline = Instant::now() + HANG_GUARD;
     let connect = connect_websocket(request, None, deadline);
     let (mut socket, _) = tokio::time::timeout_at(deadline, connect).await.unwrap()?;
+    let MaybeTlsStream::Rustls(tls) = socket.get_ref() else {
+        panic!("wss:// connects with rustls")
+    };
+    assert!(
+        tls.get_ref().0.tcp_stream().nodelay().unwrap(),
+        "the end of a hello must not wait for an acknowledgement"
+    );
     let message = tokio::time::timeout(HANG_GUARD, socket.next())
         .await
         .unwrap();

@@ -157,6 +157,10 @@ pub(crate) async fn connect_websocket(
         .connect(scheme, host, port)
         .await
         .map_err(WebSocketConnectError::Transport)?;
+    // Send small packets at once. A device waits for the last bytes of a
+    // computer's hello before it sends its own (fed-wire §6), and over a relay
+    // those bytes cross this socket.
+    let _ = stream.tcp_stream().set_nodelay(true);
     client_async_tls_with_config(request, stream, config, Some(Connector::Rustls(tls)))
         .await
         .map_err(handshake_error)

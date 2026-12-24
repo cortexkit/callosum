@@ -5474,6 +5474,7 @@ mod tests {
             peer_announcement: Default::default(),
             peer_session_kind: Default::default(),
             peer_bridge_id: None,
+            quantum_safe: false,
         };
         let ours = HelloParams {
             max_body_bytes: PEER_MAX_BODY_BYTES,
@@ -5485,6 +5486,7 @@ mod tests {
             device_name: "callosum".to_string(),
             features,
             connection_attempt_id: None,
+            quantum_safe_link: true,
         };
         let (driver, handle, events) = SessionDriver::new(local, noise.unwrap(), negotiated, ours);
         let driver = tokio::spawn(driver.run());
