@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fleet_records::{self as records, Computers, Context, Kind, Record, Refusal};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -35,13 +36,23 @@ pub(super) fn decode_record(container: &[u8]) -> Option<Record> {
     decode_any(container).filter(|record| record.kind() != Kind::Result)
 }
 
+/// A signed container from a guard's `containers_b64url`, with its record. `None`
+/// for an entry that no container can have been.
+pub(super) fn decode_held(entry: &serde_json::Value) -> Option<(Vec<u8>, Record)> {
+    const MAX_TEXT: usize = (records::MAX_CONTAINER_BYTES * 4).div_ceil(3);
+    let text = entry.as_str().filter(|text| text.len() <= MAX_TEXT)?;
+    let container = URL_SAFE_NO_PAD.decode(text).ok()?;
+    let record = decode_record(&container)?;
+    Some((container, record))
+}
+
 pub(super) fn decode_any(container: &[u8]) -> Option<Record> {
     #[derive(Deserialize)]
     struct Outer<'a> {
         #[serde(borrow)]
         record: &'a RawValue,
     }
-    if container.len() > 104_790 {
+    if container.len() > records::MAX_CONTAINER_BYTES {
         return None;
     }
     let outer: Outer<'_> = serde_json::from_slice(container).ok()?;
