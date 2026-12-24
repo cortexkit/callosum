@@ -158,6 +158,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             execution_budget: Arc::clone(&self.execution_budget),
             ledger_dispatch_max: self.ledger_dispatch_max,
             effects_v1: self.effects_v1,
+            quantum_safe: self.quantum_safe,
             peer_max_body_bytes: self.peer_max_body_bytes,
             local_catalog_rx: self.local_catalog_rx.clone(),
             out: self.out.clone(),
