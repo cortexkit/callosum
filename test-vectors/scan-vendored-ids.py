@@ -2141,7 +2141,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
         f"crates/fed-module/tests/fixtures/claustrum-fleet-deny-sign-v1/{name}": {
             "sha256": digest,
-            "source_repo": "claustrum (fleet-deny-sign-v1, before its tag)",
+            "source_repo": "claustrum (tag fleet-deny-sign-v1)",
             "source_path": f"crates/credentials-module/tests/fixtures/fleet-deny-sign-v1/{name}",
         }
         for name, digest in {
