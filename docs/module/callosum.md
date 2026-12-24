@@ -595,6 +595,11 @@ module, phone, and result in the audit log, but not the prompt or signature.
 
 ### Known limits
 
+- **Quantum computers.** Recordings of your connections stay closed even if
+  today's key exchange is broken one day, if both devices have a version that
+  can do it. That covers what they send each other, but not the greeting: which
+  two devices connected, their names and their ids. Proving who the other
+  device is still rests on today's keys.
 - **One hop only.** A computer can use the modules a paired computer runs
   itself. It can't use modules that computer reaches on a third computer. To
   use a computer's modules, pair with it directly.
@@ -732,6 +737,17 @@ device has confirmed are deleted early.
 
 Default: `256`; maximum: `65536`. Caps change-record storage per device, in
 megabytes (1,048,576 bytes each).
+
+### `/devices/quantum_safe_link`
+
+Default: `true`. Connections between your devices are encrypted either way. With
+this on, they also resist somebody who records them now and gets a quantum
+computer later: whoever wants to open such a recording has to break two
+independent key exchanges instead of one. It works as soon as both devices have
+a version that can do it, needs no new pairing, and applies to new connections.
+
+Turn it off only if a device can't connect after an update, and turn it on again
+once both devices are up to date. The log says at every start that it's off.
 
 The following three settings can be set only in your own settings, not in
 workspace or project settings. They apply without restarting.
@@ -982,6 +998,10 @@ account doesn't count at all.
   the port in `/network/listen_address`.
 - If the phone app was reinstalled and its stored keys were cleared, the phone
   has a new key and is a new device to Connected Devices. Pair it again.
+
+- If a device that connected before an update can't connect after it, update both
+  sides. Until then, turning off `/devices/quantum_safe_link` on the computer
+  makes it greet the device as older versions do.
 
 ### This computer can't ask whether it's you
 

@@ -195,12 +195,12 @@ Its limits are named in §10 and their values appear only there. The share-v1 ve
 - Without `session_kind`, a session is ordinary. A phone that predates share sessions therefore gets ordinary sessions from a computer that supports them.
 - *Non-normative: a computer that predates share sessions* ignores `session_kind` and treats a share hello as an ordinary session. With no `connection_attempt_id`, §2.1 arbitration falls to the initiator-key tie-break. When the app's session was also dialed by the phone, both initiator keys are the phone's, the incumbent session wins, and the share session gets `fed_duplicate_session`. When the app's session was dialed by the computer over a relay, the keys differ, and the share session may win and cut the app's session once (the app redials). This happens only when the phone's `share-v1` record is stale for a computer that has been downgraded to a version without share sessions; the promise that a share session never cuts the app's session is made only for computers that currently list `share-v1`.
 
-**The ready gate.** Both hellos are sent at once (§6), so the computer cannot answer a share request in its hello. After both hellos it sends exactly one of:
+**The ready gate.** The computer's hello goes first (§6), before the phone has asked for anything, so it cannot answer a share request. After both hellos it sends exactly one of:
 - `share_ready`: the computer took the peer's share slot (below), and calls may follow;
 - `bye {code:"fed_share_unsupported_transport"}`: the session arrived over a relay pipe (§2.0.1). Share sessions run only on direct connections; v2 does not change the transport rule;
 - `bye {code:"fed_share_unavailable"}`: the computer cannot serve share sessions now (§8.10 Restart).
 
-The phone MUST NOT send any frame other than `keepalive` or `bye` before `share_ready`. When the computer's hello lacks `share-v1`, the phone closes without sending any frame. The phone treats a session that closes before `share_ready`, for any reason, as "not attempted on this session"; rule T says what that allows.
+The phone MUST NOT send any frame other than `keepalive` or `bye` before `share_ready`. The phone reads the computer's hello before it sends its own. When that hello lacks `share-v1`, the phone closes without sending any frame, its hello included. The phone treats a session that closes before `share_ready`, for any reason, as "not attempted on this session"; rule T says what that allows.
 
 **Frames on a share session.** Only these types are legal, in these directions:
 - `share_ready`: computer → phone, once, first after the hellos;
@@ -404,7 +404,7 @@ Two roles take part, and they are separate from the Noise roles. The **bridging 
 - **The hub computer dials on request** when the relay is needed and the hub's key is the lower one. The bridging computer sends `bridge_request {bridge_id}` on its ordinary session with the hub (`bridge_id` is 16 bytes from a cryptographically secure random generator, as 32 lowercase hex characters). The hub applies its admission rules (below); if it refuses before dialing, it answers on the ordinary session with `bridge_refused {bridge_id, code}`, `code` being `fed_bridge_unavailable` or `fed_busy`. Otherwise it opens the relay pipe as its opener, so it is the Noise initiator, and its hello carries `session_kind: "leaf_bridge"` and that `bridge_id`. A hub whose key is the higher one cannot open the relay pipe and refuses with `fed_bridge_unavailable`. A request that dial fails MAY also be answered with `bridge_refused {code:"fed_bridge_unavailable"}`.
 
 **The bridge hello.**
-- The dialer (always the Noise initiator) sends an ordinary §6 hello with `session_kind: "leaf_bridge"`, and MUST NOT include `connection_attempt_id`. The other side answers with its ordinary hello. Neither side reads or stores the identity fields of a bridge hello (`machine_id`, `key_record`, `key_record_seen`, `hub`), and its limits and features negotiate nothing beyond the bridge.
+- The dialer (always the Noise initiator) sends an ordinary §6 hello with `session_kind: "leaf_bridge"`, and MUST NOT include `connection_attempt_id`. The Noise responder sends its ordinary hello first, without waiting for the kind or the bridge id (§6). Neither side reads or stores the identity fields of a bridge hello (`machine_id`, `key_record`, `key_record_seen`, `hub`), and its limits and features negotiate nothing beyond the bridge.
 - A bridge hello from the Noise responder is a protocol violation (§12). A bridge hello with `connection_attempt_id`, a `bridge_id` on a hello that is not a bridge hello, or a `bridge_id` that is not 32 lowercase hex characters gets `bye {code:"fed_limits_unsupported"}` (§6).
 
 **Admission.**
@@ -878,6 +878,71 @@ array contains more than 16 entries or repeats a key, and the two accept
 arrays share the same 16-entry limit. These operation objects are not §3.10
 control or ceremony frame headers.
 
+### 3.11 The second key exchange
+
+The Noise session's keys rest on X25519 alone. Somebody who records a session now could open the recording once X25519 is broken. So two sides that can do it run a second key exchange, ML-KEM-768 (FIPS 203), inside the established session, and change to keys that come from both. Whoever wants to open a recording has to break both.
+
+The exchange stands inside the two hellos (§6). There is no new frame, no feature string and no negotiation: it counts when the dialing side's hello carries a well-formed answer to the accepting side's offer. In this section **D** is the side that dialed (the Noise initiator) and **A** the side that accepted.
+
+**Where it applies.** Every session with an ordinary hello: ordinary sessions, share sessions (§3.7) and leaf bridges (§3.9) in both dial directions, over a direct connection or a relay pipe. `share_ready`, `bridge_ready` and the raw bytes of a bridge come under the new keys. Pairing sessions (§3.6, §3.8, §3.10) have no ordinary hello and don't run it. A rotation (§3.5) opens a new session, which runs its own; there is never a second one within a session.
+
+**The member.** `link_kem` is an optional member of `hello`:
+
+```jsonc
+// in A's hello, the offer
+"link_kem": {"ek": "<ML-KEM-768 encapsulation key, 1184 bytes>", "r": "<32 random bytes>"}
+// in D's hello, the answer
+"link_kem": {"ct": "<ML-KEM-768 ciphertext, 1088 bytes>", "r": "<32 random bytes>"}
+```
+
+- Every value is canonical base64url without padding, of exactly the length shown.
+- A MUST make the key pair and both sides MUST make their `r` fresh for each connection, from a cryptographically secure random source. A makes them only after it has recognised the peer, and keeps them only in memory.
+- Members inside `link_kem` that a side doesn't know are ignored. Its own members MUST be there, of the right type and length. `null`, a missing member, another encoding or length, and a value of the other role (`ek` from D, `ct` from A) make it **malformed**. An `ek` that fails FIPS 203's check of the key is malformed, too.
+
+**The order.**
+1. A sends its hello right behind message 2, without waiting for anything of D. If A can do the exchange and it isn't switched off (§13), the hello carries the offer.
+2. D sends its hello only when it has read A's completely. If A's hello has an offer and D can do the exchange, D encapsulates and its hello carries the answer. D MUST encrypt its hello only then, because encrypting moves the nonce counter.
+3. A MUST read D's hello while it is still writing its own. A D that predates this section sends its hello at once, and with small buffers the two would otherwise block each other.
+
+**Outcomes.** There are three:
+
+| outcome | when | keys |
+|---|---|---|
+| without the exchange | A's hello had no offer, or D's hello has no `link_kem` | the Noise keys go on |
+| with the exchange | A offered, and D's hello can be read and has a well-formed answer | both directions change to the new keys, for everything behind the two hellos |
+| broken off | everything else (§12) | nobody changes a key, and the connection ends |
+
+- **Where the change lies,** in each direction: the old key up to the Noise message in which that side's hello ends, the new key from its next Noise message on.
+- A hello that carries `link_kem` ends its Noise message. Bytes behind it in the same message are a protocol violation (§12). A hello without it, from a D that predates this section, MAY have frames behind it (§5), also when A had offered.
+- D changes both keys as soon as its hello is written. A changes them as soon as it has read a well-formed answer, before it checks anything else in D's hello. So every refusal that follows (version, limits, kind of session, bytes behind the hello, a second session) comes under the new key.
+- Neither side may decrypt the Noise message behind the other's hello before it has changed. A reader that buffers ahead has to keep ciphertext, not plaintext.
+- After its hello, A sends nothing until it has read D's.
+- D MUST NOT go on without the exchange when A has offered it and D can do it. No side dials again without it after a failure.
+
+**The keys.**
+
+```
+h    = the Noise handshake hash (32 bytes)
+ss   = the ML-KEM-768 shared secret (32 bytes)
+PRK  = HKDF-Extract-SHA256(salt = h, IKM = ss || r_A || r_D)
+t    = SHA-256(ek || ct)
+K_DA = HKDF-Expand-SHA256(PRK, "ck-link-pq-v1 dialer to acceptor" || t, 32)
+K_AD = HKDF-Expand-SHA256(PRK, "ck-link-pq-v1 acceptor to dialer" || t, 32)
+```
+
+All inputs are raw bytes, and the labels are ASCII without a terminator. `K_DA` replaces the Noise key from D to A, and `K_AD` the one from A to D. The nonce counters go on and are not reset. The cipher stays ChaCha20-Poly1305, and so do the limits of §3.5.
+
+- **Why the two random values are in it.** The new keys have to hold if either exchange does. If X25519 is broken and ML-KEM holds, an attacker reads both hellos but doesn't know `ss`. If ML-KEM is broken and X25519 holds, `r_A` and `r_D` have crossed inside the Noise session, so he doesn't know these 64 bytes. `h` can't do that job, because it's a hash over values that an attacker may know.
+- `h` itself doesn't change. The confirmation words, the pairing proofs and the session assertion (§3.6, §3.6.1) stay on it, and the assertion stays the first frame after the hello.
+
+**What it doesn't cover.** The hellos themselves stay under the Noise keys, so a recording could show later which two devices connected, with the hello's contents. Authentication stays on the X25519 static keys: whoever has a device's private key can pass for it in a live session. What was recorded before stays closed to him.
+
+**Secrets.** `ss`, PRK, the private key, both random values and the new keys are wiped from an implementation's own buffers as soon as they aren't needed, also when the exchange breaks off. A raw hello and `link_kem` MUST NOT be logged, not even inside the text of an error (I4). Both sides SHOULD note for each connection whether it ran the exchange.
+
+**Time.** Both sides MUST send small packets at once (`TCP_NODELAY`). Otherwise the end of A's hello can wait for an acknowledgement, and D waits for that end. A SHOULD do nothing before its hello that the hello doesn't need.
+
+The `link-kem-v1` vectors ([`test-vectors/link-kem-v1/`](../test-vectors/link-kem-v1/README.md)) are normative for the bytes: a complete exchange with every value by name, and the shapes of the member that a receiver accepts and refuses.
+
 ## 4. Peer identity and fingerprints
 
 - Peer identity = the 32-byte X25519 static public key. Display names are cosmetic.
@@ -895,7 +960,7 @@ module id example:   fed:ae216c2ef5247a3782c135efa279a3e4:aft
 
 ## 5. Inner framing: fed-frames
 
-The decrypted payloads of a session's transport messages concatenate, in order, into one **logical byte stream** per direction (Noise messages are an ordered, lossless pipe over TCP). Fed-frames are parsed from that stream; a fed-frame may span any number of Noise messages and Noise message boundaries carry no meaning.
+The decrypted payloads of a session's transport messages concatenate, in order, into one **logical byte stream** per direction (Noise messages are an ordered, lossless pipe over TCP). Fed-frames are parsed from that stream; a fed-frame may span any number of Noise messages and Noise message boundaries carry no meaning. The one exception is a `hello` with `link_kem`: it ends its Noise message, because the keys change there (§3.11).
 
 ```
 fed-frame:
@@ -924,8 +989,8 @@ Protocol-defined integer fields in fed headers/bodies MUST be non-negative integ
 
 | type | direction | body | purpose |
 |---|---|---|---|
-| `hello` | both, first message | none | version/feature/limit negotiation (§6) |
-| `bye` | both | none | graceful close / typed close reason; may carry `restarting` (§9) |
+| `hello` | both, first message; the accepting side's goes first (§6) | none | version/feature/limit negotiation (§6) |
+| `bye` | both | none | graceful close / typed close reason; may carry `restarting` (§9). The dialing side may send one instead of its `hello` (§6) |
 | `keepalive` | both | none | liveness (§9); may carry `confirmed_watermark` and `confirmed_effects` (§8.8), and `echo` and `echoed` (§9; require `echo-v1`) |
 | `catalog` | both | JSON | exposed-catalog snapshot (§7) |
 | `call` | origin → serving | opaque | tool-call forward (§8); may carry `confirmed_watermark` and `confirmed_effects` (§8.8), and `framed` (§8.1; requires `framed-calls-v1`) |
@@ -1000,7 +1065,18 @@ Reserved type names (MUST NOT be reused for anything else): `ledger.*`, `relay.*
 
 ## 6. hello: negotiation
 
-The **first fed-frame in each direction MUST be `hello`**; any other type first is a protocol violation. Both sides send hello immediately on handshake completion (no request/response ordering; the exchange is symmetric).
+The **first fed-frame in each direction MUST be `hello`**, with one exception below; any other type first is a protocol violation.
+
+**The order: the accepting side first.** The Noise responder sends its hello immediately on handshake completion, without waiting for anything. The Noise initiator sends its own only when it has read that one completely, and then at once. The responder MUST read while it still writes, because an initiator that predates this order sends its hello at once, too.
+
+**A `bye` instead of the initiator's hello.** An initiator that can't use the responder's hello sends a `bye` as its first and only frame:
+- `fed_protocol_violation` if it can't read the hello;
+- `fed_limits_unsupported` if the offer in `link_kem` is malformed (§3.11);
+- `fed_internal` if it can't make its own part of the second key exchange.
+
+The responder reads it, logs the reason and closes. If the initiator doesn't like something else in a hello that it could read (version, limits, session kind), it sends its hello first and its `bye` behind it. A phone that dials a share session closes without any frame if the computer doesn't list `share-v1` (§3.7).
+
+**Nothing that a person keeps secret ever goes into a hello.** It stays readable to somebody who recorded the session and breaks X25519 later (§3.11).
 
 ```jsonc
 {
@@ -1019,7 +1095,8 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   "key_record": {"keys": {"msgsig_ed25519": {"pub": "…", "version": "3"}}}, // optional
   "key_record_seen": {"msgsig_ed25519": "2"},                            // optional
   "session_kind": "share",         // optional, initiator only; never with connection_attempt_id (§3.7); or "leaf_bridge" (§3.9)
-  "bridge_id": "4f1c2b7a9e3d5f60718293a4b5c6d7e8" // optional, leaf_bridge hellos only (§3.9)
+  "bridge_id": "4f1c2b7a9e3d5f60718293a4b5c6d7e8", // optional, leaf_bridge hellos only (§3.9)
+  "link_kem": {"ek": "…", "r": "…"} // optional: the offer; the initiator's answer has "ct" for "ek" (§3.11)
 }
 ```
 
@@ -1055,9 +1132,10 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 - **Valid ranges (hello is rejected outside them):** `max_body_bytes` ∈ [4096, 2^32−1]; `max_in_flight` ∈ [1, 4096]; `max_subscriptions`, when present, an integer ∈ [1, 64]; `keepalive_interval_ms` ∈ [1000, 60000]; `versions` non-empty, ≤ 16 entries; `features` ≤ 64 entries; `incarnation` a UUID-format string; `ledger_epoch` a non-empty string; `device_name` ≤ 256 bytes. A hello outside these bounds gets `bye {code:"fed_limits_unsupported"}` + close — a peer advertising a 10^15 ms keepalive is asking to be unreapable, and the answer is no.
 - **`session_kind`:** optional. Absent means an ordinary session. The defined values are the string `"share"`, which opens a §3.7 share session, and the string `"leaf_bridge"`, which opens a §3.9 leaf bridge and follows the same rules as `"share"` below. Any other value (another string, a different case, `"ordinary"`, an empty string, a non-string or `null`) gets `bye {code:"fed_limits_unsupported"}` + close, and the session is never arbitrated. A hello with `session_kind: "share"` MUST NOT carry `connection_attempt_id`; one that does gets `bye {code:"fed_limits_unsupported"}` + close. Only the Noise initiator may send `session_kind: "share"`; from the responder it is a protocol violation (`fed_protocol_violation`). The kind is read from the hello, before any of its other fields are stored or acted on.
 - **`bridge_id`:** optional, legal only on a hello with `session_kind: "leaf_bridge"`: the hub computer's bridge hello carries the `bridge_id` of the `bridge_request` it answers (§3.9). Exactly 32 lowercase hex characters. On any other hello, or with any other value, it gets `bye {code:"fed_limits_unsupported"}` + close.
+- **`link_kem`:** optional. The responder's offer or the initiator's answer of the second key exchange (§3.11), on a hello of every kind. A malformed offer gets `bye {code:"fed_limits_unsupported"}`. A malformed answer is the exception from that code: the responder closes without a `bye`, because it can't know which key the initiator reads with. The same goes for an answer to an offer that wasn't made. A side that has the exchange switched off (§13) ignores an offer, as a version that predates it does.
 - **`connection_attempt_id`:** optional 16 raw bytes encoded as 32 lowercase hex chars, minted once per dial attempt. When both competing live sessions carry it, duplicate-session arbitration prefers the lexicographically lower attempt id after the §3.5 rekey rule and before the legacy lower-initiator tie-break.
 - **`max_subscriptions`:** the most live subscriptions this side will serve for the peer, across all of the peer's concurrent sessions (§8.9). It comes from the per-peer profile setting (§13, default 16). A side that lists `subscribe-v1` and serves subscriptions MUST send it; callosum sends it in every hello that lists `subscribe-v1`. An origin-only side (a phone) omits it, and 16 is not an implicit value for a peer that omits it. An origin that negotiated `subscribe-v1` and receives a serving hello without `max_subscriptions` answers `bye {code:"fed_limits_unsupported"}` + close. A present value that is not a JSON integer in [1, 64] (zero, 65, a float, a string, a boolean, `null`) gets `bye {code:"fed_limits_unsupported"}` + close, even on a hello that doesn't list `subscribe-v1`: like every known field, it is range-checked whether or not its feature is negotiated. It is the announcing side's own serving cap: a serving side never takes a limit from the origin's value. Callosum validates the peer's value at hello and uses it to cap locally originated subscriptions. An accepted peer that omits it has no serving capacity for local re-exports (§8.9).
-- **Unknown hello fields are ignored.** A receiver MUST ignore a hello field it does not know, including a nested object, and MUST still process the fields it does know. Both hellos are sent at once, so no hello field can wait for the peer's `features`. The feature rule above therefore governs every frame after the hello exchange, and the hello's field set is the one place an optional field is added without a feature. `connection_attempt_id`, `machine_id`, `key_record`, `key_record_seen`, `hub`, `session_kind` and `bridge_id` were all added this way. A field added this way MUST be optional, and its absence MUST mean exactly what a peer that predates it means. An ignored field is never echoed, stored or forwarded. Ignoring unknown fields does not relax the bounds on known ones: a known field out of its bounds is still refused with `fed_limits_unsupported`.
+- **Unknown hello fields are ignored.** A receiver MUST ignore a hello field it does not know, including a nested object, and MUST still process the fields it does know. The responder's hello leaves before it knows the initiator's `features`, so no field of it can wait for them. The feature rule above therefore governs every frame after the hello exchange, and the hello's field set is the one place an optional field is added without a feature. `connection_attempt_id`, `machine_id`, `key_record`, `key_record_seen`, `hub`, `session_kind`, `bridge_id` and `link_kem` were all added this way. A field added this way MUST be optional, and its absence MUST mean exactly what a peer that predates it means. An ignored field is never echoed, stored or forwarded. Ignoring unknown fields does not relax the bounds on known ones: a known field out of its bounds is still refused with `fed_limits_unsupported`.
 - **`machine_id`:** optional. The sender's machine id, exactly 32 lowercase hex characters, as the daemon supervising it minted it; any other value is a protocol violation (`fed_limits_unsupported`). It is a name, never an authority: no admission, trust or skipped check may depend on it. A receiver compares it with the id bound to the peer's roster row at pairing and never binds it from a session. A peer that mints no id (a phone) omits it.
 - **`key_record`:** optional. Callosum sends this field and `key_record_seen` only to peers whose current roster class is `computer`; phones, simulators, apps and peers with no class get neither. A sender may send up to eight kinds to a supported computer. The four-kind limit applied only to builds before the eight-slot reader shipped on 16 November 2026; those builds are no longer supported. Callosum announces `msgsig_ed25519`, `vault_transfer_x25519`, `fleet_epoch_wrap_x25519`, `fleet_record_ed25519` and `bus_seal_x25519`. The bus seal public key comes from the vault's `kem:bus-seal:1`, with its vault generation as `version`; an absent key is omitted. The sender's operational public keys, each versioned separately: `keys` is a map from kind to `{pub, version}`, where `pub` is lowercase hex and `version` is that key's own version in the sender's vault. There is no record-wide generation: the vault versions each key on its own, so a single version for the entire record would be invented. Bounds: 1 to 8 kinds (a peer with no keys omits the field rather than sending an empty map); each kind 1 to 32 bytes of `[a-z0-9_]` (a repeated kind is a duplicate JSON key, refused as a malformed header under §5.0 before the bounds are read); each `pub` 1 to 256 hex characters and of even length; each `version` a canonical decimal: `0`, or digits with no leading zero, at most 2^63−1, as a string so Swift and TypeScript receivers compare it without floating-point rounding. An entry with any other field, or missing one, is out of bounds. A record over any bound is a protocol violation (`fed_limits_unsupported`) and is never partially accepted. The `key_record` object holds exactly `keys`: a record-level field added later belongs in a new hello field, which older receivers ignore, not inside this one. A receiver stores at most 8 kinds per peer across sessions, because an absent kind never clears; a new kind past that is not stored and is logged. The receiver applies each kind independently: a higher version replaces the stored key; an equal version with the same key changes nothing; an equal version with a different key drops that kind (the sender's counter went backwards) and is logged; a lower version keeps the stored key. **A kind absent from a hello changes nothing**, so a sender whose vault is unavailable, and which therefore announces no keys, never clears what its peers hold. The consequence is deliberate: a kind cannot be retracted by omission, only replaced by a higher version or cleared by re-pairing. The kinds in use are the five callosum announces, listed above; a new algorithm gets a new kind beside the old one rather than new bytes under an existing name. Trust: a record received inside a session with a peer the receiver holds as verified inherits that pairing's trust, because the session's Noise IK keys are what the pairing code authenticated. A record received from any other peer is not stored.
 - **`key_record_seen`:** optional. For each kind, the version the sender currently holds of the receiver's key: a map from kind to version, with the same bounds as `key_record`'s kinds and versions. A kind absent from the map means "not held", never "version zero". It lets a machine restored from an old backup learn that a peer holds a newer version of a key than its vault can produce, and stop announcing that kind to that peer.
@@ -1102,7 +1180,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   computer's hub is never announced, so its change rotates nothing.
 - A receiver accepts only the `key_record` and `key_record_seen` shapes defined above.
 - The device class is set by pairing and read from the live roster, never from `hello`. An `app` is a calling-only peer. It does not receive or announce `hub`, `key_record` or `key_record_seen`, and cannot use the phone-only session assertion (§3.6.1) to mark its routes as a production build.
-- Until both hellos are processed, only `hello` may be sent. Calls/catalog before negotiation completes are a protocol violation.
+- Until both hellos are processed, only `hello` may be sent, or the initiator's `bye` in its place. Calls/catalog before negotiation completes are a protocol violation.
 
 ## 7. Catalog exchange
 
@@ -2368,6 +2446,7 @@ Post-auth resource protection is primarily per-peer and typed (`fed_busy`, `fed_
 - A QR pairing session (§3.6) is not an ordinary session: it negotiates nothing, carries only the computer's single result frame, and is strict about unknown fields. Pairing vocabulary evolves by QR version, not by `hello` feature.
 - `share-v2` adds one closed-header member, `share_call.framed: true`, and replaces only the share session's call, byte and lifetime limits. Both hellos MUST list it; neither an ordinary `framed-calls-v1` negotiation nor a later restart gate enables it. A fallback v1 session retains its original wire and limits. The published share-v1 vectors are unchanged.
 - Leaf bridges are a computer-only feature, `leaf-bridge-v1`, with one new `session_kind` value, one optional hello field (`bridge_id`) and three closed types. A peer that does not list the feature sees nothing new: it never receives a bridge hello or a bridge frame, and it would refuse an unknown `session_kind` with `fed_limits_unsupported`. Bridge vocabulary evolves by a new feature.
+- The second key exchange (§3.11) has no feature string, because it takes place before either side could act on one. A side that doesn't know `link_kem` ignores it like any unknown hello field, and the session runs under the Noise keys. The order of the hellos works with every earlier version, because each of them sends its hello without waiting.
 - The remote pairing control frames are gated on `remote-pair-v1`. The two D↔T purposes are separate Noise prologues, not hello session kinds. The optional local confirm-permission answer changes no §3.8 wire bytes.
 - Share sessions are a feature, `share-v1`, with one optional hello field (`session_kind`) and three new types that are legal only on a share session. A peer that never sends `session_kind` sees nothing new. Like the subscription headers, the share headers are closed (§5.1), and on a share session even an unknown type is a violation, so share vocabulary evolves by a new feature. Error codes stay an open set: a phone keeps an unknown `fed_` code and treats it as unknown unless it carries `never_ran`.
 - Subscriptions are a feature, `subscribe-v1`, with six new types and no change to any existing message; a peer that doesn't negotiate it sees nothing new. The six subscription headers are closed (§5.1), so subscription vocabulary evolves by a new feature, not by additive header fields. Their open values, the refusal `code` and the end `reason`, are the exception: a receiver keeps an unknown one rather than rejecting it.
@@ -2378,7 +2457,8 @@ Post-auth resource protection is primarily per-peer and typed (`fed_busy`, `fed_
 These are protocol violations from an **authenticated** peer:
 
 - an oversize declared length, including a `catalog` body over its type-dependent cap (§5);
-- a first frame other than `hello`, or frames before negotiation completes;
+- a first frame other than `hello` (or the initiator's `bye` in its place, §6), or frames before negotiation completes;
+- bytes behind a `hello` with `link_kem` in its Noise message (§3.11);
 - a nonzero body on a bodyless type;
 - a §5.0 strict-JSON or header-schema failure;
 - a catalog exceeding a §7.2 rejecting Class-A cap (the module count or the per-module tool count, not the module-dropping operations cap);
@@ -2392,6 +2472,19 @@ These are protocol violations from an **authenticated** peer:
 - an `end {module_error}` whose body is not the §5.1 error object.
 
 A violation is handled loudly: a best-effort `bye {code:"fed_protocol_violation", message:<what>}`, then the session closes and the violation is logged (within the I4 limits). In-flight effects fail as on session loss (§9). Violations are never silently tolerated: an authenticated peer sending garbage is a bug or a compromise, and both must surface.
+
+**While the hellos cross,** what a side can still say depends on which key the other one reads with (§3.11):
+
+| what | what happens |
+|---|---|
+| the initiator can't read the responder's hello, its offer is malformed, or the initiator has no random numbers | the initiator sends a `bye` instead of its hello, under the old key: `fed_protocol_violation`, `fed_limits_unsupported` or `fed_internal` (§6) |
+| the initiator refuses something else in the responder's hello | the initiator sends its hello, with the answer, and then its `bye` under the new key |
+| the responder refuses something in a hello whose answer is well-formed | a `bye` under the new key |
+| the responder can't read the initiator's first frame, its answer is malformed, or it answers an offer that wasn't made | the responder closes without a `bye`, and logs why |
+| the time limit, a lost connection, a half-written hello | closes without a `bye` |
+| a wrong ciphertext of the right length | ML-KEM doesn't notice: it returns another secret, on purpose. The next Noise message doesn't decrypt, and the session ends |
+
+A `bye` stays best-effort here as well: TCP can lose it when the other side has sent something in the meantime.
 
 During a rotation drain, the peer cannot know the drain started until the bye is sent, so otherwise valid traffic before the bye is legal. A new `call` receives a zero-dispatch `fed_busy`, while `catalog`, `effect_status`, `effect_status_result`, `call_frame`, `call_cancel` and `keepalive` are processed normally. A new `subscribe` receives `subscription_refused {code:"fed_target_unavailable"}`, while `unsubscribe` is processed normally (§3.5). Traffic arriving after the rotation bye is unread, and is not classified as a violation.
 
@@ -2457,6 +2550,8 @@ Per-peer fields:
 | `ledger_retention_grace_ms` | `change_records_keep_hours` (in hours) | retention grace after a peer-confirmed watermark (§8.8) |
 | `max_ledger_rows_per_peer` | `change_records_max` | ledger row budget per peer (§8.8) |
 | `max_ledger_bytes_per_peer` | `change_records_max_mb` (in MiB) | ledger byte budget per peer (§8.8) |
+
+One more setting of the same group applies to every connection rather than to a limit: `quantum_safe_link` (default `true`). Off, this computer offers no second key exchange when it accepts and ignores an offer when it dials (§3.11), so the other side sees a version that doesn't have it. It takes effect with the next connection.
 
 `keepalive_interval_ms` is fixed at `15000`, and `ledger_dispatch_max_ms` is `min(default_deadline_ms × 2, 7200000)`. The settings layer validates each value; the values a hello announces still have to fall within §6's valid ranges.
 
@@ -2572,6 +2667,18 @@ The [`fed-pairing-relay-v1`](../test-vectors/fed-pairing-relay-v1/) vectors reco
 - The phone pins rule-T framing and payload references, per-upload ordered slots and visible-call gates, atomic claim/abandon fences, outbox exclusion, and version-1 ledger decoding (§3.7).
 - The committed `share-v2-vectors-v1.0` files equal the production builders and observed serving outcomes, and their SHA-256 checksums match. The published share-v1 set remains byte-identical.
 
+## 14f. Conformance checklist (second key exchange, §3.11)
+
+1. **Bytes:** from the recorded private keys and hellos, `h`, `ss`, PRK, `t`, `K_DA`, `K_AD` and every Noise message equal the `link-kem-v1` vectors, on both sides; the hellos are also accepted cut into several Noise messages.
+2. **The member:** each side accepts and refuses exactly the shapes that the vectors list for its peer's role.
+3. **Every way to connect:** two current implementations run the exchange on a direct session, over a relay pipe, on a share session and on a leaf bridge in both dial directions.
+4. **Old and new:** with either side old, the session comes up under the Noise keys, also over a stream that holds only a few bytes. An old initiator's frames behind its hello are kept although the responder had offered.
+5. **The order:** the initiator writes nothing before it has read the whole hello, however slowly that arrives. The responder writes its hello without having read anything.
+6. **The change:** a message that arrives right behind the initiator's hello is opened with the new key, also by a reader that buffers ahead. Nonces go on.
+7. **Failures:** each line of §12's table. No failure leads to a session without the exchange when it was offered, and no error text shows a value of `link_kem`.
+8. **A recording:** with all keys of the Noise session, the two hellos can be opened and nothing after them.
+9. **Switched off:** no offer when accepting and no answer when dialing.
+
 ## 15. Wire examples (non-normative)
 
 Keepalive fed-frame, byte-exact:
@@ -2653,3 +2760,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | A silent older session | An established session on which the peer no longer answers gives way to a new one at once, instead of taking part in the choice by attempt id (§2.1), and the goodbye of a replaced session gets 2 seconds (§3.5). The ids are random, so a phone that had changed its network was refused about every second time, for up to a minute, and always while a long answer to it was under way. No message changes. |
 | Apps whose store can come back | Extended the rule of a fresh effect incarnation at each start to apps whose store a backup can bring back, and let phones whose store never is in a backup keep one (§8.8). Asked an app with earlier incarnations to confirm what they settled in one keepalive at the start of a session. No new wire vocabulary. |
 | `presence-marks-v1` | Added the one-sided announcement that a computer accepts `marks: true` on `callosum.presence_watch` (§6). push-wire.md describes the member. No frame changes. |
+| Quantum-safe links | Added a second key exchange, ML-KEM-768, inside the hellos (§3.11), with the optional hello member `link_kem` (§6), the setting `quantum_safe_link` (§13), the violations and closes that go with it (§12), a checklist (§14f) and the `link-kem-v1` vectors. The accepting side's hello now goes first and the dialing side answers it (§6); before, both were sent at once. A dialing side that can't use that hello sends a `bye` instead of its own (§6), and an accepting side that can't read the dialing side's first frame closes without one (§12). A phone that dials a computer without share sessions closes before its hello (§3.7). A version without this change connects as before, under the Noise keys alone. `fed-pairing-v1.2` replaces the one published case that had both hellos at once. |
