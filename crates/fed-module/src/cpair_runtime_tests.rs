@@ -2833,7 +2833,7 @@ impl Computer {
     }
 }
 
-/// Audit finding, fails today: a computer is unpaired and paired again at once, as the texts tell
+/// A computer is unpaired and paired again at once, as the texts tell
 /// a person to do. It once was removed from the account and joined again, before this computer
 /// was there. The new pairing must outlive the next message about it from the account.
 #[tokio::test]
@@ -2861,7 +2861,7 @@ async fn audit2_a_computer_paired_right_after_an_unpair_stays_paired() {
     );
 }
 
-/// Audit finding, fails today: the same for a phone and its QR code.
+/// A phone that is unpaired and paired again by QR code keeps its new pairing in the same way.
 #[tokio::test]
 async fn audit2_a_phone_paired_right_after_an_unpair_stays_paired() {
     let (computer, phone) = computer_with_phone().await;

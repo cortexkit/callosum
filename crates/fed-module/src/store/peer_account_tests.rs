@@ -152,7 +152,7 @@ fn a_trust_restore_keeps_the_account_of_each_device() {
     std::fs::remove_dir_all(source).ok();
 }
 
-/// Audit finding, fails today: a computer and a device had changed the account together under a
+/// A computer and a device had changed the account together under a
 /// version that didn't record owners yet. The upgrade takes the former account's removal of the
 /// device for one of the account they are in now, whose list names the device.
 #[test]

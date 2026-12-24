@@ -1436,7 +1436,7 @@ fn members_added_by_a_newer_version_are_ignored_in_a_saved_request() {
     assert_eq!(result.state, PairJoinState::Active);
 }
 
-/// Audit finding, fails today: a computer joins with two halves, and the vault's half can be in
+/// A computer joins with two halves, and the vault's half can be in
 /// already. The service then refuses every withdrawal of the other half, so the same answer comes
 /// at every try. The request must not stay in the way, or the person must hear what helps.
 #[tokio::test]

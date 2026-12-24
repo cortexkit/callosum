@@ -525,7 +525,7 @@ async fn a_missed_removal_ends_trust(label: &str, away: impl AsyncFnOnce(&Comput
     computer.finish();
 }
 
-/// Audit finding, fails today: this computer had been removed from the account as well. The
+/// This computer had been removed from the account as well. The
 /// service sends a removal only to the devices that are in the account at that time.
 #[tokio::test]
 async fn audit2_a_device_removed_while_this_computer_was_removed_is_not_trusted() {
@@ -539,7 +539,7 @@ async fn audit2_a_device_removed_while_this_computer_was_removed_is_not_trusted(
     .await;
 }
 
-/// Audit finding, fails today: this computer was in another account meanwhile.
+/// This computer was in another account meanwhile.
 #[tokio::test]
 async fn audit2_a_device_removed_while_this_computer_was_in_another_account_is_not_trusted() {
     a_missed_removal_ends_trust("audit2-was-elsewhere", async |computer| {
@@ -549,7 +549,7 @@ async fn audit2_a_device_removed_while_this_computer_was_in_another_account_is_n
     .await;
 }
 
-/// Audit finding, fails today: this computer was off for more than 90 days. The service keeps an
+/// This computer was off for more than 90 days. The service keeps an
 /// undelivered removal no longer than that.
 #[tokio::test]
 async fn audit2_a_device_removed_while_this_computer_was_off_for_months_is_not_trusted() {
