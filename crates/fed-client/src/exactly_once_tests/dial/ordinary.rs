@@ -551,6 +551,7 @@ async fn leaf_reconnect_reads_presence_features_from_each_peer_hello() {
     let session = timeout(GUARD, link.session()).await.unwrap().unwrap();
     assert!(session.peer_announces_presence_review());
     assert!(!session.peer_announces_presence_marks());
+    assert!(session.is_quantum_safe());
     assert!(!first
         .hello
         .peer_offered_features
@@ -561,10 +562,12 @@ async fn leaf_reconnect_reads_presence_features_from_each_peer_hello() {
 
     let mut params = serving_hello();
     params.features.push(FEATURE_PRESENCE_MARKS_V1.into());
+    params.quantum_safe_link = false;
     let mut next = accept_ordinary_leaf(&listener, &leaf, &peer, params).await;
     let session = timeout(GUARD, link.session()).await.unwrap().unwrap();
     assert!(!session.peer_announces_presence_review());
     assert!(session.peer_announces_presence_marks());
+    assert!(!session.is_quantum_safe());
     timeout(GUARD, link.shutdown()).await.unwrap();
     timeout(GUARD, &mut next.driver).await.unwrap().unwrap();
 }

@@ -606,6 +606,15 @@ impl OriginSession {
         self.peer_announces(FEATURE_PRESENCE_MARKS_V1)
     }
 
+    /// Whether this session did the second key exchange (fed-wire §3.11), so
+    /// that a recording of it stays closed even if X25519 is broken one day.
+    /// The vault's `push.secrets_read` may only be called if this is true.
+    /// Check the replacement session again after reconnecting: the computer
+    /// may have been updated or have the exchange switched off meanwhile.
+    pub fn is_quantum_safe(&self) -> bool {
+        self.origin.negotiated.quantum_safe
+    }
+
     fn peer_announces(&self, wanted: &str) -> bool {
         self.origin
             .negotiated
