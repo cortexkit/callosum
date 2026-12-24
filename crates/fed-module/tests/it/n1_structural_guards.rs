@@ -66,6 +66,9 @@ const ALLOWED: &[(&str, &str)] = &[
     // device-removed event's outbox row in the same transaction, so the event
     // still names it after the roster row is gone.
     ("rendezvous.rs", "insert_tombstone_tx"),
+    // The same event for a computer whose removal never came: it names the
+    // pairing-bound id that the removal would have named.
+    ("gone_device.rs", "queue_removal_event_tx"),
     // Trust export, import and validation: the column spec, exporting a
     // backup older than the column, and the per-document duplicate check.
     ("store.rs", "TRUST_TABLES"),
