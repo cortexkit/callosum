@@ -1037,6 +1037,12 @@ impl ReexportHandler {
                                     "fed_body_too_large",
                                     "the call ran, but its answer is longer than this computer allows",
                                 ),
+                                RecoverySettlement::AnswerGone { .. } => self.ambiguous_error(
+                                    true,
+                                    &effect,
+                                    "fed_dispatch_ambiguous",
+                                    "the call ran, but this computer doesn't keep its answer any more",
+                                ),
                             }
                         }
                         OutboundReply::SentCallLost(error_body) => {

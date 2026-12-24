@@ -474,3 +474,38 @@ async fn a_change_that_ends_with_a_too_long_answer_frees_its_turn_and_keeps_the_
     assert!(pair.is_unsettled(&effect).await);
     assert!(pair.computer.confirmed.is_empty());
 }
+
+/// The answer was saved, but the connection ended before the caller got it, and
+/// the store doesn't keep the text of answers. The next connection opens at
+/// once, and the caller hears that the change ran.
+#[tokio::test(start_paused = true)]
+async fn a_saved_answer_without_its_text_does_not_keep_the_next_session_from_opening() {
+    let mut pair = Pair::new().await;
+    let (change, effect) = pair.out(named("a")).await;
+    pair.computer.hang_up();
+    let without_text = SendLogState::Recorded {
+        kind: Some(CallFrameKind::Response.as_str().into()),
+        body: None,
+        binary: false,
+    };
+    let saved = effect.clone();
+    let transition = pair
+        .client
+        .store_call(move |store| Ok(store.settle(&saved, without_text)))
+        .await
+        .unwrap();
+    assert_eq!(transition, SettlementTransition::Applied);
+    let opening = pair.reconnect().await;
+    // The newest saved change is always asked about, as a check of the computer.
+    pair.asks_and_it_ran(&effect).await;
+    pair.open(opening).await;
+
+    let error = told_that_it_failed(change, MutationVerdict::Unknown).await;
+    assert_eq!(unknown_cause(&error), UnknownCause::AnswerLeftOut);
+    assert!(
+        error.to_string().contains("ran and ended without an error"),
+        "{error}"
+    );
+    let (next, next_effect) = pair.out(named("a")).await;
+    pair.answered(next, &next_effect).await;
+}

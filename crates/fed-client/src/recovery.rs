@@ -235,6 +235,12 @@ pub enum RecoverySettlement {
         /// The kind of the recorded terminal.
         kind: CallFrameKind,
     },
+    /// The effect ran, and its row is settled, but the store doesn't keep the
+    /// outcome's body any more or never kept it.
+    AnswerGone {
+        /// The kind of the recorded terminal, if the store still has it.
+        kind: Option<CallFrameKind>,
+    },
 }
 
 #[derive(Debug)]
@@ -868,18 +874,21 @@ pub fn owned_row_action(effect: &EffectRef, row: Option<SendLogRow>) -> OwnedRow
     match row.state {
         SendLogState::Recorded { kind, body, binary } => {
             let kind = match kind.as_deref() {
-                Some("response") => CallFrameKind::Response,
-                Some("error") => CallFrameKind::Error,
-                other => {
-                    tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, detail = other.unwrap_or("none"), "send-log recovery cannot deliver an effect: recorded outcome kind is not response or error");
+                Some("response") => Some(CallFrameKind::Response),
+                Some("error") => Some(CallFrameKind::Error),
+                None => None,
+                Some(other) => {
+                    tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, detail = other, "send-log recovery cannot deliver an effect: recorded outcome kind is not response or error");
                     return OwnedRowAction::Stop;
                 }
             };
-            let Some(body) = body else {
-                tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, "send-log recovery cannot deliver an effect: its recorded row has no outcome body");
-                return OwnedRowAction::Stop;
-            };
-            OwnedRowAction::Deliver(RecoverySettlement::Recorded { kind, body, binary })
+            // A store may drop both. The change ran all the same, so the caller
+            // hears that, and the connection doesn't have to wait for the caller
+            // to give up.
+            OwnedRowAction::Deliver(match (kind, body) {
+                (Some(kind), Some(body)) => RecoverySettlement::Recorded { kind, body, binary },
+                (kind, _) => RecoverySettlement::AnswerGone { kind },
+            })
         }
         SendLogState::NotSent => OwnedRowAction::Deliver(RecoverySettlement::NotSent),
         SendLogState::Ambiguous => OwnedRowAction::Deliver(RecoverySettlement::Ambiguous),

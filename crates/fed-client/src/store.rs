@@ -213,7 +213,14 @@ pub enum UnrecordedSettlement {
 /// # What a store may forget
 ///
 /// - The body of an outcome, one hour after it was settled, if no earlier
-///   change for the same computer is still open.
+///   change for the same computer is still open. A store may also leave the body
+///   of chosen operations out from the start, for example of answers that must
+///   not reach the disk. It still needs to tell the same outcome from another
+///   one, so keep the kind and a digest of the body. A caller gets its answer
+///   from memory. Only if the connection ends between saving an answer and
+///   giving it out, the caller hears
+///   [`UnknownCause::AnswerLeftOut`](crate::UnknownCause::AnswerLeftOut)
+///   instead: the change ran, and its answer is gone.
 /// - The whole row under the same condition, except two for each computer: the
 ///   highest recorded change of each ledger epoch, which
 ///   [`Self::recorded_sentinel`] needs, and the highest settled change of each

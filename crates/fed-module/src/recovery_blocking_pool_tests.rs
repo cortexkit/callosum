@@ -143,11 +143,12 @@ fn recorded_row(outcome_kind: Option<&str>, outcome_body: Option<&[u8]>) -> Send
     }
 }
 
-/// A recorded row recovery cannot hand to its waiting caller leaves recovery
-/// incomplete, and the log must say which effect and why: otherwise the
-/// session fails activation with no trace of the row that stopped it.
+/// A recorded row that nobody can read leaves recovery incomplete, and the log
+/// must say which effect and why: otherwise the session fails activation with no
+/// trace of the row that stopped it. A row that only lost its body doesn't stop
+/// anything: its caller hears that the call ran.
 #[test]
-fn undeliverable_owned_row_is_logged_with_its_effect_and_reason() {
+fn only_an_unreadable_owned_row_stops_recovery_and_is_logged() {
     let effect = EffectRef {
         incarnation: "origin-incarnation".to_string(),
         seq: 7,
@@ -160,7 +161,13 @@ fn undeliverable_owned_row_is_logged_with_its_effect_and_reason() {
         ));
         assert!(matches!(
             owned_row_action(&effect, Some(recorded_row(Some("response"), None))),
-            OwnedRowAction::Stop
+            OwnedRowAction::Deliver(RecoverySettlement::AnswerGone {
+                kind: Some(CallFrameKind::Response)
+            })
+        ));
+        assert!(matches!(
+            owned_row_action(&effect, Some(recorded_row(None, None))),
+            OwnedRowAction::Deliver(RecoverySettlement::AnswerGone { kind: None })
         ));
         assert!(matches!(
             owned_row_action(&effect, Some(recorded_row(Some("response"), Some(b"ok")))),
@@ -170,11 +177,10 @@ fn undeliverable_owned_row_is_logged_with_its_effect_and_reason() {
     let text = logs.text();
     assert_eq!(
         text.matches("incarnation=origin-incarnation seq=7").count(),
-        2,
-        "each undeliverable row must be logged once, by effect: {text}"
+        1,
+        "the unreadable row must be logged once, by effect: {text}"
     );
     assert!(text.contains("detail=unknown"), "{text}");
-    assert!(text.contains("has no outcome body"), "{text}");
 }
 
 /// A watermark that cannot be published because the session already closed

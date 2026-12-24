@@ -276,6 +276,9 @@ pub enum UnknownCause {
     /// it again; the reason in words says whether it ended with an error. The
     /// library asks once for each new connection and records the answer when the
     /// limit is high enough again.
+    ///
+    /// The cause is the same if the answer was saved here, but this device's
+    /// store doesn't keep its body.
     AnswerLeftOut,
 }
 
@@ -1852,6 +1855,16 @@ fn recovered_outcome(effect: EffectRef, settlement: RecoverySettlement) -> Chang
             let reason = format!(
                 "the change ran and ended {ended}, but its answer is longer than this device allows"
             );
+            let cause = UnknownCause::AnswerLeftOut;
+            Err(unknown_mutation(effect, cause, &reason))
+        }
+        RecoverySettlement::AnswerGone { kind } => {
+            let ended = match kind {
+                Some(CallFrameKind::Error) => " and ended with an error",
+                Some(_) => " and ended without an error",
+                None => "",
+            };
+            let reason = format!("the change ran{ended}, but this device doesn't keep its answer");
             let cause = UnknownCause::AnswerLeftOut;
             Err(unknown_mutation(effect, cause, &reason))
         }
