@@ -427,7 +427,7 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
     }
 
     for args in [
-        &["remote-pair", "allow", "Build box"][..],
+        &["remote-pair", "allow"][..],
         &[
             "remote-pair",
             "allow",
@@ -1184,6 +1184,27 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
             ["cd".repeat(16), "ef".repeat(32)],
         )
         .unwrap();
+    // Nor through whom a computer came, or whom a person here turned away.
+    transaction
+        .execute(
+            "INSERT INTO introduced_computers
+             (peer_pubkey_hex, pairing_generation, introducer_key, introducer_pairing_id,
+              introducer_name, introduction_id, machine_proven)
+             VALUES (?1, ?2, ?3, 'earlier-store:3', 'Studio', ?4, 1)",
+            rusqlite::params![
+                third_peer,
+                TRUST_CONFIRMER_GENERATION,
+                "44".repeat(32),
+                "ab".repeat(16)
+            ],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO introduction_marks (device_key, marked_ms) VALUES (?1, 18_500)",
+            ["55".repeat(32)],
+        )
+        .unwrap();
     // Nor whose numbers it holds: those of two accounts can't be compared.
     transaction
         .execute(
@@ -1457,6 +1478,8 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "approval_key_removals",
         "tap_key_removals",
         "fleet_record_keys_seen",
+        "introduced_computers",
+        "introduction_marks",
     ];
     assert_eq!(
         source_document["tables"].as_object().unwrap().len(),
@@ -1500,6 +1523,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
     for (table, old_generation) in [
         ("remote_pair_permissions", TRUST_CONFIRMER_GENERATION),
         ("remote_pair_grants", TRUST_PHONE_GENERATION),
+        ("introduced_computers", TRUST_CONFIRMER_GENERATION),
     ] {
         let exported = expected[table].as_array_mut().unwrap();
         assert_eq!(exported.len(), 1, "seed exactly one row in {table}");
