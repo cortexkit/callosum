@@ -1038,6 +1038,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
 
 /// Return pending roster entries whose authoritative generation strictly
 /// supersedes a local tombstone. This is the CLI's re-pair-required surface.
+/// A device that was removed in another account has no tombstone here any more,
+/// but the device class that was declared when it was paired.
 ///
 /// Each candidate is judged by [`rdv_is_tombstoned_conn`], the same predicate
 /// admission uses, so the answer includes its summary and revision checks.
@@ -1057,10 +1059,10 @@ pub fn roster_cli_reenrolled_pending(path: &Path) -> Result<Vec<ReenrolledPendin
                  WHERE r.provenance = 'local_pending'
                    AND r.reenrollment_enrollment_id = s.reenrollment_enrollment_id
                    AND r.reenrollment_enrollment_id != ''
-                   AND EXISTS (
+                   AND (r.device_class IS NOT NULL OR EXISTS (
                        SELECT 1 FROM rdv_tombstones t
                         WHERE t.x25519_pubkey_hex = r.peer_pubkey_hex
-                   )
+                   ))
                  ORDER BY r.peer_pubkey_hex",
             )
             .map_err(|error| StoreError::Backend(format!("read re-enrolled devices: {error}")))?;

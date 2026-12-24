@@ -124,6 +124,7 @@ const APPROVAL_KEY_REMOVALS_SCHEMA: u32 = 96;
 const FLEET_CARRIER_SCHEMA: u32 = 97;
 const FLEET_RECORD_KEYS_SEEN_SCHEMA: u32 = 102;
 const ANDROID_PROOF_SCHEMA: u32 = 103;
+const PEER_ACCOUNT_SCHEMA: u32 = 104;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -299,6 +300,12 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "supersession_generation",
         ],
         order_by: "row_id",
+    },
+    // The two tables above hold numbers that only their own account's service can compare.
+    TrustTableSpec {
+        name: "rdv_peer_accounts",
+        columns: &["peer_pubkey_hex", "binding"],
+        order_by: "peer_pubkey_hex",
     },
     TrustTableSpec {
         name: "legacy_unattributed_fence",
@@ -1284,7 +1291,14 @@ pub struct RdvSupersessionReconciliation {
 pub enum RdvReenrollmentResetRequirement {
     Required,
     NotRequired,
-    ValidationFailed { reason: String },
+    ValidationFailed {
+        reason: String,
+    },
+    /// The row moves the device from another account to this one. The transaction that stores the
+    /// row resets the trust itself if that is needed.
+    OtherAccount {
+        ends_ban: bool,
+    },
 }
 
 /// One verified registry row supplied to an atomic snapshot persistence call.
@@ -2058,6 +2072,7 @@ mod tests {
     include!("store/tests_07_tests.rs");
     include!("store/tests_08_tests.rs");
     include!("store/enrollment_tests.rs");
+    include!("store/peer_account_tests.rs");
 
     fn store_at_schema(root: &Path, through: u32) -> SqliteStore {
         let store = open_sqlite(&descriptor(root)).unwrap();
@@ -2267,6 +2282,8 @@ use ledger::*;
 mod migrations;
 use migrations::*;
 
+mod peer_account;
+
 mod pairing_cli;
 #[cfg(test)]
 pub use pairing_cli::rdv_cli_begin_pairing_ceremony;
@@ -2422,6 +2439,7 @@ source_files!(
         "store/pairing.rs",
         "store/enrollment.rs",
         "store/pairing_cli.rs",
+        "store/peer_account.rs",
         "store/rdv_cli.rs",
         "store/read_summary.rs",
         "store/remote_pair.rs",
@@ -2463,5 +2481,6 @@ source_files!(
         "store/tests_07_tests.rs",
         "store/tests_08_tests.rs",
         "store/enrollment_tests.rs",
+        "store/peer_account_tests.rs",
     ],
 );

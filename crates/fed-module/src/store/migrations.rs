@@ -2149,4 +2149,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // The account whose service counted what is stored about a device. `binding` is a digest of
+    // the account and its signing key, or names an account whose key is no longer known. The
+    // rows for what is already stored are filled in when the store is opened, because the
+    // digest can't be computed in SQL.
+    Migration {
+        version: PEER_ACCOUNT_SCHEMA,
+        statements: "
+            CREATE TABLE rdv_peer_accounts (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                binding TEXT NOT NULL CHECK (binding != '')
+            );
+        ",
+    },
 ];

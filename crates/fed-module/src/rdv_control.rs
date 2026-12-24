@@ -575,9 +575,10 @@ impl ControlHooks for CallosumControl<'_> {
                     let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).map_err(|e| {
                         ControlError::Protocol(format!("registry row has invalid public key: {e}"))
                     })?;
+                    let binding = binding.map(str::to_owned);
                     self.runtime
                         .run_registry_publication(Some(peer), "registry withdrawal", move |store| {
-                            store.rdv_withdraw_registry_peer(peer)
+                            store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())
                         })
                         .await
                         .map_err(|error| {
@@ -604,7 +605,8 @@ impl ControlHooks for CallosumControl<'_> {
                 }
             }
             RegistryUpdateView::Tombstone(record) => {
-                if !self.runtime.apply_tombstone(&record).await {
+                let binding = binding.map(str::to_owned);
+                if !self.runtime.apply_tombstone_bound(&record, binding).await {
                     return Err(ControlError::TombstoneNotDurable);
                 }
             }

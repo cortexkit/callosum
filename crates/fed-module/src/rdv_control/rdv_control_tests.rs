@@ -2264,11 +2264,14 @@ pub(crate) async fn deliver_paired_rename_delta(
         change: RegistryChange::Updated,
         device: mac_pairing_registry_row(peer, name, false),
     });
+    let mut state = SessionState::new();
+    // The change comes from the account that this computer is signed in to.
+    state.qr_binding = inventory.shared.store.qr_account_binding().unwrap();
     deliver_signed_value(
         &inventory.runtime,
         &inventory.shared,
         &AccountSigningKeyPair::from_seed("account-rename", [23; 32]),
-        &mut SessionState::new(),
+        &mut state,
         &mut RecordingSink::default(),
         serde_json::to_value(delta).unwrap(),
     )
@@ -2348,6 +2351,8 @@ async fn signed_registry_rename_updates_paired_computer_inventory_health_and_aud
 
     let key = AccountSigningKeyPair::from_seed("account-rename", [23; 32]);
     let mut state = SessionState::new();
+    // The list comes from the account that this computer is signed in to.
+    state.qr_binding = f.store.qr_account_binding().unwrap();
     let mut sink = RecordingSink::default();
     let mut renamed_phone = registry_row(f.phone, Vec::new());
     renamed_phone.name = "Not the stored phone name".into();
@@ -2432,6 +2437,7 @@ async fn signed_registry_rename_updates_paired_computer_inventory_health_and_aud
 
     // A rename made while this computer was offline arrives in the next snapshot.
     let mut state = SessionState::new();
+    state.qr_binding = f.store.qr_account_binding().unwrap();
     let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
         server_seq: 7.into(),
         devices: vec![mac_pairing_registry_row(computer, "Workshop", false)],

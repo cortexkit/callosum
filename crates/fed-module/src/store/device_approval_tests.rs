@@ -8,6 +8,10 @@ fn binding(f: &Fixture) -> String {
 }
 
 fn snapshot(f: &Fixture, binding: Option<&str>) {
+    try_snapshot(f, binding).unwrap();
+}
+
+fn try_snapshot(f: &Fixture, binding: Option<&str>) -> Result<(), StoreError> {
     f.store
         .rdv_apply_authoritative_registry_snapshot_bound(
             &[(f.phone, &[], None, None, false)],
@@ -17,7 +21,7 @@ fn snapshot(f: &Fixture, binding: Option<&str>) {
             binding,
             &[(f.phone, ED)],
         )
-        .unwrap();
+        .map(drop)
 }
 
 fn stored_keys(f: &Fixture) -> i64 {
@@ -132,7 +136,7 @@ fn unbound_other_account_or_changed_signing_identity_never_supply_a_card() {
     assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &original)
         .unwrap()
         .is_none());
-    snapshot(&f, Some("unverified-other-account"));
+    assert!(try_snapshot(&f, Some("unverified-other-account")).is_err());
     assert_eq!(stored_keys(&f), 0);
     snapshot(&f, Some(&original));
     assert!(rdv_cli_registry_removal_card(&f.path, f.phone, &original)

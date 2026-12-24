@@ -4,6 +4,16 @@ use fed_core::rdv::FED_SERVE_CAPABILITY;
 pub(crate) struct RegistrySnapshotApplied {
     pub reconciliations: Vec<RdvSupersessionReconciliation>,
     pub renamed: Vec<(PublicKey, String)>,
+    /// Devices whose ban from another account ended here, with the entry that makes them wait
+    /// for a new pairing.
+    pub reset: Vec<(PublicKey, RosterEntry)>,
+}
+
+pub(crate) struct RegistryRowApplied {
+    pub reconciliation: Option<RdvSupersessionReconciliation>,
+    pub renamed: Option<String>,
+    /// As in [`RegistrySnapshotApplied::reset`].
+    pub reset: Option<RosterEntry>,
 }
 
 pub(super) fn registry_row_serves(
@@ -314,7 +324,18 @@ impl FedStore {
     /// still has a roster row is kept, whatever its trust state, because the
     /// snapshot purge keeps it too; an unrostered peer's hint row is deleted.
     pub fn rdv_withdraw_registry_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
+        self.rdv_withdraw_registry_peer_bound(peer, None)
+    }
+
+    /// [`Self::rdv_withdraw_registry_peer`] for a change that was verified for the account of
+    /// `binding`.
+    pub(crate) fn rdv_withdraw_registry_peer_bound(
+        &self,
+        peer: PublicKey,
+        binding: Option<&str>,
+    ) -> Result<(), StoreError> {
         with_registry_write_transaction(self, Some(peer), |tx| {
+            peer_account::refuse_former_list(tx, binding)?;
             let peer_hex = peer.to_hex();
             tx.execute(
                 "DELETE FROM rdv_own_registry_name WHERE own_pubkey_hex = ?1",
@@ -495,6 +516,27 @@ impl FedStore {
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_registry_write_transaction(self, None, |tx| {
+            peer_account::refuse_former_list(tx, binding)?;
+            let mut reset = Vec::new();
+            for (pubkey, _, generation, enrollment_id, reenrolled_after_tombstone) in &prepared {
+                // Without a generation the row can't say which enrollment it is about.
+                let (Some(_), Some(enrollment_id)) = (generation, enrollment_id) else {
+                    continue;
+                };
+                if Some(*pubkey) == own {
+                    peer_account::claim_own_tx(tx, &pubkey.to_hex(), binding)?;
+                    continue;
+                }
+                let lineage = peer_account::Lineage {
+                    enrollment_id,
+                    rejoined: *reenrolled_after_tombstone,
+                };
+                if let Some(entry) =
+                    peer_account::claim_tx(tx, &pubkey.to_hex(), binding, Some(lineage))?
+                {
+                    reset.push((*pubkey, entry));
+                }
+            }
             pairing::snapshot(tx, rows, names, binding)?;
             let own_name = own
                 .filter(|own| present.contains(own))
@@ -564,6 +606,7 @@ impl FedStore {
             Ok(RegistrySnapshotApplied {
                 reconciliations,
                 renamed,
+                reset,
             })
         })
     }
@@ -646,7 +689,7 @@ impl FedStore {
             verified_row,
             false,
         )
-        .map(|(reconciliation, _)| reconciliation)
+        .map(|applied| applied.reconciliation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -660,7 +703,7 @@ impl FedStore {
         ed25519_pubkey_hex: Option<&str>,
         verified_row: Option<&fed_core::rdv::RegistryRow>,
         follow_name: bool,
-    ) -> Result<(Option<RdvSupersessionReconciliation>, Option<String>), StoreError> {
+    ) -> Result<RegistryRowApplied, StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
         #[cfg(feature = "fault-hooks")]
@@ -676,6 +719,19 @@ impl FedStore {
             reenrolled_after_tombstone,
         )?;
         with_registry_write_transaction(self, Some(peer), |tx| {
+            peer_account::refuse_former_list(tx, binding)?;
+            let reset = match (supersession_generation, enrollment_id) {
+                (Some(_), Some(enrollment_id)) => peer_account::claim_tx(
+                    tx,
+                    &candidate_row.peer_hex,
+                    binding,
+                    Some(peer_account::Lineage {
+                        enrollment_id,
+                        rejoined: reenrolled_after_tombstone,
+                    }),
+                )?,
+                _ => None,
+            };
             replace_candidate_row(tx, &candidate_row)?;
             pairing::registry_row(tx, peer, name, binding)?;
             if let Some(platform) = platform {
@@ -723,7 +779,11 @@ impl FedStore {
                     renamed = paired_devices::follow_computer_name(tx, peer, &row.name)?;
                 }
             }
-            Ok((reconciliation, renamed))
+            Ok(RegistryRowApplied {
+                reconciliation,
+                renamed,
+                reset,
+            })
         })
     }
 
@@ -1485,6 +1545,19 @@ impl FedStore {
         &self,
         record: &LocalTombstoneRecord,
     ) -> Result<TombstoneAppend, StoreError> {
+        self.rdv_append_tombstone_bound(record, None)
+    }
+
+    /// [`Self::rdv_append_tombstone_classified`] for a removal that was verified for the account
+    /// of `binding`. Two accounts can use the same revoke generation for different removals, so
+    /// the removal is compared only after the device has been moved to its account. A removal
+    /// from an account that this computer left, about a device that belongs to another one
+    /// since, is settled without storing anything.
+    pub(crate) fn rdv_append_tombstone_bound(
+        &self,
+        record: &LocalTombstoneRecord,
+        binding: Option<&str>,
+    ) -> Result<TombstoneAppend, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvAppendTombstone) {
             return Err(StoreError::Backend(
@@ -1499,15 +1572,25 @@ impl FedStore {
             .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
         // Fast path without a write transaction: an identical replay or a
         // conflict is settled by the row already stored, so neither fsyncs.
-        if let Some(outcome) = self
-            .store
-            .with_conn(|conn| stored_tombstone_outcome(conn, record))?
-        {
+        let peer_hex = &record.x25519_pubkey_hex;
+        if let Some(outcome) = self.store.with_conn(|conn| {
+            if peer_account::is_former(conn, peer_hex, binding)? {
+                return Ok(Some(TombstoneAppend::Stored));
+            }
+            if peer_account::moves(conn, peer_hex, binding)? {
+                return Ok(None);
+            }
+            stored_tombstone_outcome(conn, record)
+        })? {
             return Ok(outcome);
         }
 
         let created_ms = now_unix_ms();
         let (outcome, outbox_inserted) = with_maybe_write_transaction(self, |tx| {
+            if peer_account::is_former(tx, peer_hex, binding)? {
+                return Ok(((TombstoneAppend::Stored, false), false));
+            }
+            peer_account::claim_tx(tx, peer_hex, binding, None)?;
             self.insert_tombstone_tx(
                 tx,
                 record,
@@ -1708,6 +1791,35 @@ impl FedStore {
     ) -> Result<Vec<LocalTombstoneRecord>, StoreError> {
         self.rdv_tombstone_rows(pubkey)
             .map(|rows| rows.into_iter().map(|(record, _)| record).collect())
+    }
+
+    /// [`Self::rdv_reenrollment_reset_requirement`] for a row that was verified for the account
+    /// of `binding`. What is stored about a device of another account isn't compared: the
+    /// transaction that stores the row drops it.
+    pub(crate) fn rdv_reenrollment_reset_requirement_bound(
+        &self,
+        pubkey: PublicKey,
+        supersession_generation: u64,
+        reenrollment_enrollment_id: &str,
+        reenrolled_after_tombstone: bool,
+        binding: Option<&str>,
+    ) -> Result<RdvReenrollmentResetRequirement, StoreError> {
+        let peer_hex = pubkey.to_hex();
+        let other_account = self.store.with_conn(|conn| {
+            if !peer_account::moves(conn, &peer_hex, binding)? {
+                return Ok(None);
+            }
+            peer_account::ends_ban(conn, &peer_hex).map(Some)
+        })?;
+        if let Some(ends_ban) = other_account {
+            return Ok(RdvReenrollmentResetRequirement::OtherAccount { ends_ban });
+        }
+        self.rdv_reenrollment_reset_requirement(
+            pubkey,
+            supersession_generation,
+            reenrollment_enrollment_id,
+            reenrolled_after_tombstone,
+        )
     }
 
     /// Determine whether trust must be durably reset before an authoritative
@@ -2532,7 +2644,7 @@ pub(super) fn tombstone_summary_conn(
     Ok(decode_tombstone_summary_shape(&row))
 }
 
-fn write_tombstone_summary_conn(
+pub(super) fn write_tombstone_summary_conn(
     conn: &rusqlite::Connection,
     peer_pubkey_hex: &str,
     history_revision: i64,

@@ -1831,6 +1831,26 @@ fn write_roster_entry_conn(
     super::consent_key::voucher_after(conn, peer_hex, before)
 }
 
+/// Send a device back to waiting for a pairing, under the enrollment it has in the account now.
+pub(super) fn reset_for_enrollment_tx(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    enrollment_id: &str,
+) -> rusqlite::Result<RosterEntry> {
+    let current = roster_entry_conn(tx, peer_hex)?;
+    let version = current
+        .as_ref()
+        .map_or(0, |entry| entry.roster_version)
+        .checked_add(1)
+        .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
+    let mut pending = RosterEntry::local(LocalTrust::Pending, version);
+    pending.device_class = current.and_then(|entry| entry.device_class);
+    pending.reenrollment_enrollment_id = Some(enrollment_id.to_owned());
+    write_roster_entry_conn(tx, peer_hex, &pending)?;
+    carry_forward_exposure_conn(tx, peer_hex)?;
+    Ok(pending)
+}
+
 pub(super) fn exposure_record_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,

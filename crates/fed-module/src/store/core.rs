@@ -84,6 +84,7 @@ impl FedStore {
         probe_authority_row_budget(&store)?;
         backfill_rdv_tombstone_summaries(&store)?;
         super::consent_key::backfill_voucher_keys(&store)?;
+        super::peer_account::fill_missing_owners(&store)?;
         if let cortexkit_store::StorageBackend::Sqlite { path } = &descriptor.backend {
             let store_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
             ensure_roster_retirement_journal(store_dir)?;
