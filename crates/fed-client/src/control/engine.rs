@@ -91,29 +91,6 @@ impl ProxyFaults {
     }
 }
 
-#[cfg(test)]
-mod proxy_fault_tests {
-    use super::*;
-
-    #[test]
-    fn two_consecutive_proxy_faults_are_needed_and_any_other_outcome_resets_them() {
-        let mut faults = ProxyFaults::default();
-        assert_eq!(faults.observe(Some(Fault::ProxyUnreachable)), None);
-        assert_eq!(faults.observe(None), None);
-        assert_eq!(faults.observe(Some(Fault::ProxyUnreachable)), None);
-        assert_eq!(
-            faults.observe(Some(Fault::ProxyWantsSignIn)),
-            Some(Fault::ProxyWantsSignIn)
-        );
-        assert_eq!(
-            faults.observe(Some(Fault::ProxyRefused)),
-            Some(Fault::ProxyRefused)
-        );
-        assert_eq!(faults.observe(None), None);
-        assert_eq!(faults.observe(Some(Fault::ProxyRefused)), None);
-    }
-}
-
 /// Integration callbacks for a single control engine. The engine owns all
 /// sequencing and wire writes; callbacks receive parsed, authenticated events
 /// and must not write to the socket. Methods that use a synchronous store must
@@ -2101,4 +2078,27 @@ where
         send_client_message(ws, &ack).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod proxy_fault_tests {
+    use super::*;
+
+    #[test]
+    fn two_consecutive_proxy_faults_are_needed_and_any_other_outcome_resets_them() {
+        let mut faults = ProxyFaults::default();
+        assert_eq!(faults.observe(Some(Fault::ProxyUnreachable)), None);
+        assert_eq!(faults.observe(None), None);
+        assert_eq!(faults.observe(Some(Fault::ProxyUnreachable)), None);
+        assert_eq!(
+            faults.observe(Some(Fault::ProxyWantsSignIn)),
+            Some(Fault::ProxyWantsSignIn)
+        );
+        assert_eq!(
+            faults.observe(Some(Fault::ProxyRefused)),
+            Some(Fault::ProxyRefused)
+        );
+        assert_eq!(faults.observe(None), None);
+        assert_eq!(faults.observe(Some(Fault::ProxyRefused)), None);
+    }
 }
