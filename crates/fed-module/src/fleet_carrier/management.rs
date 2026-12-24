@@ -1,6 +1,5 @@
 use std::{collections::BTreeSet, sync::Arc};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fleet_records::{
     fingerprint,
     result::{ResultRecord, State},
@@ -12,7 +11,7 @@ use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 
 use super::{
-    protocol::{check_revoke, decode_record, id_hex, Meta},
+    protocol::{check_revoke, decode_held, id_hex, Meta},
     status::StatusRequest,
     FleetCarrier, FleetLease, Guard, CALL_TIMEOUT,
 };
@@ -359,13 +358,7 @@ impl FleetCarrier {
                 .await
                 .ok()?;
             for entry in reply["containers_b64url"].as_array()? {
-                let Some(encoded) = entry.as_str().filter(|s| s.len() <= 139_720) else {
-                    continue;
-                };
-                let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
-                    continue;
-                };
-                let Some(record) = decode_record(&bytes) else {
+                let Some((_, record)) = decode_held(entry) else {
                     continue;
                 };
                 let Some(meta) = Meta::from_record(&record) else {

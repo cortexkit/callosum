@@ -5,7 +5,7 @@ use cortexkit_fleet_records::{self as records, fingerprint, Context, DeviceKey, 
 
 use super::{
     keybook::FleetKeyBook,
-    protocol::{prefilter, Decision, PERMISSIONS},
+    protocol::{decode_held, prefilter, Decision, PERMISSIONS},
     *,
 };
 use super::{
@@ -125,16 +125,16 @@ fn fleet_carrier_guard_registry_uses_live_nonce_verified_spawns() {
     assert_eq!(guards["running"].kinds, vec![Kind::Revoke]);
 }
 
-#[test]
-fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
-    let vectors = vectors();
+/// Compares the pre-filter's decision for every published container with what the
+/// library's verifier says about it, and returns how many there were.
+fn check_wire_vectors(vectors: &Value) -> usize {
     let mut count = 0;
     for case in vectors["wire"].as_array().unwrap() {
         if case["kind"] == "fleet-record-result/v1" && case["common_verifier"] != true {
             continue;
         }
         let context = &case["context"];
-        let keys = vector_book(&vectors, context);
+        let keys = vector_book(vectors, context);
         let override_kind = context["expected_kind"].as_str().map(|kind| match kind {
             GRANT => records::Kind::Grant,
             SETTING => records::Kind::Setting,
@@ -157,7 +157,11 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
             keys: &keys.records(),
             first_apply: true,
         };
-        let (decision, _) = prefilter(case["container"].as_str().unwrap().as_bytes(), ctx);
+        let mut container = case["container"].as_str().unwrap().as_bytes().to_vec();
+        if let Some(bytes) = case["pad_to_bytes"].as_u64() {
+            container.resize(bytes as usize, b' ');
+        }
+        let (decision, _) = prefilter(&container, ctx);
         let (action, reason) = match decision {
             Decision::Deliver(_) => ("deliver", "verified"),
             Decision::Ignore(e) => ("ignore", e.code()),
@@ -186,6 +190,13 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
         );
         count += 1;
     }
+    count
+}
+
+#[test]
+fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
+    let vectors = vectors();
+    let count = check_wire_vectors(&vectors);
     assert!(count >= 40);
     let grant = vector(&vectors, "grant_p256");
     let keys = vector_book(&vectors, &json!({}));
@@ -201,6 +212,25 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
         prefilter(grant["container"].as_str().unwrap().as_bytes(), context).0,
         Decision::Deliver(_)
     ));
+}
+
+#[test]
+fn fleet_carrier_takes_a_grant_signed_together_with_others() {
+    let vectors: Value = serde_json::from_str(records::vectors::LIST_VECTORS_JSON).unwrap();
+    assert!(check_wire_vectors(&vectors) >= 40);
+
+    // The largest container also comes back whole from a guard's list.
+    let largest = vector(&vectors, "container_at_size_limit_p256");
+    let mut container = largest["container"].as_str().unwrap().as_bytes().to_vec();
+    container.resize(records::MAX_CONTAINER_BYTES, b' ');
+    let (held, record) = decode_held(&json!(URL_SAFE_NO_PAD.encode(&container))).unwrap();
+    assert_eq!(held, container);
+    assert_eq!(
+        record.canonical_bytes().unwrap(),
+        largest["canonical_record"].as_str().unwrap().as_bytes()
+    );
+    container.push(b' ');
+    assert!(decode_held(&json!(URL_SAFE_NO_PAD.encode(&container))).is_none());
 }
 
 #[test]

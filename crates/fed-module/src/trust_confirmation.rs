@@ -23,6 +23,14 @@ pub(crate) const BACKOFF: &str = "fed_operator_confirmation_backoff";
 /// What stays true after most refusals.
 pub(crate) const NO_CHANGE: &str = "No change was made.";
 
+/// `passwd` alone would ask for the old password, which such an account can't
+/// answer. A server that allows logins with a password accepts the new one, too.
+const NO_PASSWORD: &str = if cfg!(target_os = "linux") {
+    "Your account on this computer has no password, so nobody can confirm that it's you. Set a long one with sudo passwd $USER, then try again."
+} else {
+    "Your account on this computer has no password, so nobody can confirm that it's you. Set one in the system's settings, then try again."
+};
+
 /// Why the person didn't confirm: the `detail.reason` that apps match on, and
 /// the sentence a person reads. The reasons are a closed list that
 /// `docs/push-wire.md` publishes. Every sentence lives here and nowhere else.
@@ -47,6 +55,7 @@ fn reason_and_sentence(refusal: &OperatorConfirmError) -> (&'static str, String)
             "setup_required",
             "This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again.",
         ),
+        E::PresenceAccountWithoutPassword => ("account_without_password", NO_PASSWORD),
         E::PresenceTimedOut => (
             "timed_out",
             "Nobody answered the question on this computer in time.",
@@ -294,7 +303,7 @@ mod tests {
 
     /// Every variant of the SDK's error. It is non-exhaustive, so the
     /// compiler can't name one that a later SDK adds.
-    const EVERY_REFUSAL: [OperatorConfirmError; 17] = {
+    const EVERY_REFUSAL: [OperatorConfirmError; 18] = {
         use OperatorConfirmError as E;
         [
             E::Declined,
@@ -312,6 +321,7 @@ mod tests {
             E::Unsupported,
             E::PresenceTimedOut,
             E::PresenceSetupRequired,
+            E::PresenceAccountWithoutPassword,
             E::PresenceBusy,
             E::ConnectionLost,
             E::PresenceAppOnly,
@@ -354,6 +364,7 @@ mod tests {
                     "setup_required",
                     "This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again.",
                 ),
+                E::PresenceAccountWithoutPassword => ("account_without_password", NO_PASSWORD),
                 E::PresenceTimedOut => (
                     "timed_out",
                     "Nobody answered the question on this computer in time.",

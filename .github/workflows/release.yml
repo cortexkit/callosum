@@ -16,10 +16,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Set to the oldest public core daemon that can run this release. Older ones
-  # don't recognise our modules on a new computer, so a paired phone is offered
-  # nothing of what they declare for it.
-  CALLOSUM_REQUIRES_CORE: '0.25.19'
+  # Set to the oldest public core daemon that can run this release. The page that
+  # older ones show for a QR code doesn't know a phone that comes through the
+  # account.
+  CALLOSUM_REQUIRES_CORE: '0.25.22'
 
 jobs:
   verify:

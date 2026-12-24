@@ -2378,6 +2378,7 @@ why. It is a closed list:
 |---|---|
 | `declined` | The person declined, now or (with the backoff code) a moment ago. |
 | `setup_required` | The CortexKit service can't ask yet: on Linux, `ck setup operator-prompt` hasn't been run for this user, or only by an older version whose rule allows an answer only at the computer's own screen. After it, the question comes up in a window at that screen, and over SSH in the terminal of the command that caused it. |
+| `account_without_password` | The person's account on this computer has no password, which the check needs on Linux and Windows. Asking again can't succeed before they have set one: with `sudo passwd $USER` on Linux, in the system's settings on Windows. |
 | `timed_out` | The question was shown, but nobody answered it in time. |
 | `busy` | Another question is open or waiting on this computer. |
 | `unavailable` | The question couldn't be asked. The cause isn't known, or it is none of the others. |
@@ -3265,7 +3266,7 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_pairing_busy` | D already has a single or batch attempt in progress, D's batch prompt cap is full, or the confirming computer holds 32 live or retained batches. |
 | `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
 | `fed_operator_app_only` | The Locked safety level allows approval only from the Alfonso app (`This computer's safety level allows this change only from the Alfonso app.`); the batch ends declined. |
-| `fed_operator_confirmation_refused` | The confirmation is missing for another reason than the person's own decline. `detail.reason` is `setup_required`, `timed_out`, `busy`, `unavailable` or `connection_lost` ([Why a confirmation is missing](#why-a-confirmation-is-missing)); a failed full review has only the last two. The batch ends declined. |
+| `fed_operator_confirmation_refused` | The confirmation is missing for another reason than the person's own decline. `detail.reason` is `setup_required`, `account_without_password`, `timed_out`, `busy`, `unavailable` or `connection_lost` ([Why a confirmation is missing](#why-a-confirmation-is-missing)); a failed full review has only the last two. The batch ends declined. |
 | `fed_operator_confirmation_backoff` | The daemon didn't ask because of a recent decline (`detail.reason` `declined`, `retry_after_ms` if known). The batch ends declined. |
 | `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection; or, with `window_id`, the person's yes to that pairing doesn't cover this request. |
 | `fed_peer_unreachable` | Only with `window_id`: the computer of that pairing isn't connected yet. `detail.retryable` is `true`, and the yes still counts. |
@@ -4304,7 +4305,9 @@ Use the signed kind names `fleet-grant/v1`, `fleet-revoke/v1` and `fleet-setting
 for the kinds you handle. Connected Devices uses the live, nonce-verified module
 registration. Your module id must match the record's `issuer`.
 
-Verify each container with `cortexkit-fleet-records` 0.2.0. Connected Devices
+Verify each container with `cortexkit-fleet-records` 0.2.2 or later. Earlier versions
+refuse the grants of a card whose device signed all of them at once
+(`signature-list/v1`). Connected Devices passes both forms on unchanged. It
 pre-filters for delivery but does not decide which permissions to apply. Check
 that `issuer` and a setting's `subject.guard` name your module. Persist the
 effect, exact container bytes, whether the record has been applied before, and
@@ -4544,3 +4547,5 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |
 | `pairing-qr-watch-v2` | A QR pairing can come over the account's relay: `source_addr` in `callosum.pairing_qr_watch` is then the word `relay`, and `callosum.pairing_qr_open` shows a code without an address if this computer is connected to the account service. |
 | Route names, budgets | `platform_token` in the answers of `GET /v1/push/device/{target}`, `callosum.push_device_read` and `callosum.push_targets_read` is a name for the route now, no longer the phone's address (§3.1b). A phone takes up to 480 alerts and 480 silent messages per hour from all senders together (§4.3a). No message changes its shape. |
+| Reasons for a missing confirmation | `detail.reason` can be `account_without_password` as well ([Why a confirmation is missing](#why-a-confirmation-is-missing)). Such a refusal had `unavailable` before. |
+| Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |

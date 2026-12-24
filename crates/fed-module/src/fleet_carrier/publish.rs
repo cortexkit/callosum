@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
-    protocol::{decode_any, decode_record, Meta},
+    protocol::{decode_any, decode_held, Meta},
     status::verify_slot,
     Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
     Guard, SignError, CALL_TIMEOUT,
@@ -480,13 +480,7 @@ impl FleetCarrier {
                 }
             };
             for entry in reply["containers_b64url"].as_array().into_iter().flatten() {
-                let Some(encoded) = entry.as_str().filter(|value| value.len() <= 139_720) else {
-                    continue;
-                };
-                let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
-                    continue;
-                };
-                let Some(record) = decode_record(&bytes) else {
+                let Some((bytes, record)) = decode_held(entry) else {
                     continue;
                 };
                 let Some(meta) = Meta::from_record(&record) else {
