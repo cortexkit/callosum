@@ -356,6 +356,7 @@ pub enum FedHeader {
     },
     RemotePairRefused(crate::remote_pair::ControlRefusal),
     ApprovalKey(crate::approval_key::Frame),
+    Introduce(crate::introduce::Frame),
     /// A type this implementation does not know. Ignored per §5/§11.
     Unknown {
         type_name: String,
@@ -1252,6 +1253,11 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
                 },
             )?)
         }
+        kind if crate::introduce::TYPES.contains(&kind) => FedHeader::Introduce(
+            crate::introduce::Frame::parse(kind, obj).ok_or(HeaderError::FieldRange {
+                field: "introduction header",
+            })?,
+        ),
         "pairing_result"
         | "pair_commit"
         | "pair_nonce"
@@ -2487,6 +2493,7 @@ pub(crate) fn header_type_name(header: &FedHeader) -> String {
         FedHeader::RemotePairDone { .. } => "remote_pair_done".into(),
         FedHeader::RemotePairRefused(_) => "remote_pair_refused".into(),
         FedHeader::ApprovalKey(frame) => frame.type_name().into(),
+        FedHeader::Introduce(frame) => frame.type_name().into(),
         FedHeader::Unknown { type_name } => type_name.clone(),
     }
 }

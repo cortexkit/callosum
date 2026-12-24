@@ -19,6 +19,7 @@ pub mod catalog;
 pub mod cpair;
 pub mod frame;
 pub mod identity;
+pub mod introduce;
 pub mod pairing;
 pub mod profile;
 pub mod rdv;

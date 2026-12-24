@@ -2847,6 +2847,9 @@ impl PeerSession {
                     return self.begin_protocol_close().await;
                 }
             }
+            // This computer doesn't offer `introduce-v1`, so the driver has
+            // already closed a session that sends one.
+            FedHeader::Introduce(_) => return self.begin_protocol_close().await,
             // The session driver closes an ordinary session that receives
             // `bridge_ready`, which belongs only to a leaf bridge (fed-wire
             // §3.9); should one get here, it is still a violation.
