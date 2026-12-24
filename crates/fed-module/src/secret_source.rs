@@ -109,7 +109,7 @@ pub struct SecretSource {
     enrollment_changes: watch::Sender<()>,
     approval_account: watch::Sender<Option<String>>,
     backend: Option<Arc<vault::Backend>>,
-    boot_waiting_for_approval: Mutex<Result<bool, String>>,
+    boot_request: Mutex<Result<crate::rdv_pending::SavedRequest, String>>,
     boot_transition_present: bool,
     boot_recovered_key_id: Mutex<Option<String>>,
 }
@@ -159,7 +159,7 @@ impl SecretSource {
             enrollment_changes: watch::Sender::new(()),
             approval_account: watch::Sender::new(None),
             backend: None,
-            boot_waiting_for_approval: Mutex::new(Ok(false)),
+            boot_request: Mutex::new(Ok(crate::rdv_pending::SavedRequest::None)),
             boot_transition_present: false,
             boot_recovered_key_id: Mutex::default(),
         }
@@ -174,14 +174,15 @@ impl SecretSource {
     }
 
     /// Resolve the pending state used for initial daemon health.
-    pub fn boot_waiting_for_approval(&self) -> Result<bool, String> {
-        crate::lock_poison::lock(&self.boot_waiting_for_approval).clone()
+    pub fn boot_request(&self) -> Result<crate::rdv_pending::SavedRequest, String> {
+        crate::lock_poison::lock(&self.boot_request).clone()
     }
 
     /// Enrollment tombstones after any interrupted install has finished.
     /// Startup must replay them before binding the listener.
     pub fn boot_tombstones(&self) -> Result<Vec<fed_core::rdv::LocalTombstoneRecord>, String> {
-        if self.boot_waiting_for_approval()? {
+        // An unreadable request says nothing about these removals, so they count.
+        if self.boot_request()? == crate::rdv_pending::SavedRequest::Waiting {
             return Ok(Vec::new());
         }
         self.store

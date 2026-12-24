@@ -1177,6 +1177,13 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
             ["cd".repeat(16), "ef".repeat(32)],
         )
         .unwrap();
+    // Nor whose numbers it holds: those of two accounts can't be compared.
+    transaction
+        .execute(
+            "INSERT INTO rdv_peer_accounts (peer_pubkey_hex, binding) VALUES (?1, 'an-account')",
+            [&third_peer],
+        )
+        .unwrap();
     transaction.commit().unwrap();
     fixture
 }
@@ -1419,6 +1426,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "roster",
         "rdv_supersession",
         "rdv_tombstones",
+        "rdv_peer_accounts",
         "fed_migration_markers",
         "account_standing",
         "device_binding",
@@ -1760,6 +1768,7 @@ fn trust_import_refuses_a_target_that_already_holds_trust() {
         for table in [
             "rdv_supersession",
             "rdv_tombstones",
+            "rdv_peer_accounts",
             "legacy_unattributed_fence",
             "exposure_set",
             "account_standing",

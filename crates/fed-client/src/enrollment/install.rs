@@ -262,12 +262,16 @@ fn recover(
     let collected_pending = pending_install.is_some();
     let pending = if let Some((id, claims)) = &pending_install {
         if let Some(raw) = store.read_pending().map_err(EnrollmentError::Store)? {
-            let pending = PendingEnrollment::decode(&raw, push.is_some())?;
-            (pending.enrollment.enrollment_id == *id
-                && pending.enrollment.account == claims.account_id
-                && pending.enrollment.device_id == claims.x25519_pubkey_hex
-                && pending.push_seal_pubkey_hex.as_deref() == public)
-                .then_some(pending)
+            // A saved request that can't be read may be another one. It stays saved, and it
+            // must not keep a sign-in that was already collected from being installed.
+            PendingEnrollment::decode(&raw, push.is_some())
+                .ok()
+                .filter(|pending| {
+                    pending.enrollment.enrollment_id == *id
+                        && pending.enrollment.account == claims.account_id
+                        && pending.enrollment.device_id == claims.x25519_pubkey_hex
+                        && pending.push_seal_pubkey_hex.as_deref() == public
+                })
         } else {
             None
         }

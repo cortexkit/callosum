@@ -85,6 +85,11 @@ const SCHEMA: &str = "
         key     TEXT PRIMARY KEY,
         lineage INTEGER NOT NULL
     );
+    -- The account whose service counted a computer's removals and lineages.
+    CREATE TABLE IF NOT EXISTS counted_by (
+        key     TEXT PRIMARY KEY,
+        account TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS sign_in (
         only_row   INTEGER PRIMARY KEY CHECK (only_row = 1),
         token      TEXT NOT NULL,
@@ -530,7 +535,7 @@ impl RegistryStore for SqliteStore {
                 ..
             } => delete_row(tx, account_binding, &row.x25519_pubkey_hex),
             RegistryUpdateView::Delta { row, .. } => save_row(tx, account_binding, &row),
-            RegistryUpdateView::Tombstone(record) => take_in_removal(tx, &record),
+            RegistryUpdateView::Tombstone(record) => take_in_removal(tx, account_binding, &record),
         })
     }
 
@@ -557,8 +562,33 @@ fn delete_row(db: &Connection, account: &str, key: &str) -> Stored<()> {
     Ok(())
 }
 
+/// Every account counts from 1. Forget what another one counted for this
+/// computer, before anything is compared. A removal without a lineage is final
+/// in every account.
+fn count_for(db: &Connection, account: &str, key: PublicKey) -> Stored<()> {
+    let key = key.to_hex();
+    let changed = db
+        .execute(
+            "INSERT INTO counted_by (key, account) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET account = excluded.account
+             WHERE account <> excluded.account",
+            [&key, account],
+        )
+        .map_err(failed)?;
+    if changed == 1 {
+        for delete in [
+            "DELETE FROM removals WHERE key = ?1 AND lineage IS NOT NULL",
+            "DELETE FROM reenrolled WHERE key = ?1",
+        ] {
+            db.execute(delete, [&key]).map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
 fn save_row(db: &Connection, account: &str, row: &RegistryRow) -> Stored<()> {
     let key = PublicKey::from_hex(&row.x25519_pubkey_hex).map_err(failed)?;
+    count_for(db, account, key)?;
     if let (true, Some(lineage)) = (row.reenrolled_after_tombstone, &row.supersession_generation) {
         db.execute(
             "INSERT INTO reenrolled (key, lineage) VALUES (?1, ?2)
@@ -585,8 +615,9 @@ fn save_row(db: &Connection, account: &str, row: &RegistryRow) -> Stored<()> {
 
 /// A removal ends the pairing with this computer for good. The send log and the
 /// poisons stay, because a change that is still open may have run.
-fn take_in_removal(db: &Connection, record: &LocalTombstoneRecord) -> Stored<()> {
+fn take_in_removal(db: &Connection, account: &str, record: &LocalTombstoneRecord) -> Stored<()> {
     let key = PublicKey::from_hex(&record.x25519_pubkey_hex).map_err(failed)?;
+    count_for(db, account, key)?;
     let lineage = record
         .supersession_generation
         .as_ref()

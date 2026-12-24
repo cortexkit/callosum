@@ -16,27 +16,61 @@ pub(crate) fn pending_path(credential: &Path) -> PathBuf {
     credential.with_extension("pending-enrollment.json")
 }
 
-/// A matching enrollment owns these configured keys until installation finishes.
-/// A sidecar for a different identity does not disable an active device.
+/// What this computer has saved about a request to join an account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedRequest {
+    /// Nothing, or a request for other keys, which doesn't disable an active computer.
+    None,
+    /// A request that owns this computer's keys until its installation finishes.
+    Waiting,
+    /// Something this version can't read. It may own this computer's keys.
+    Unreadable,
+}
+
+impl SavedRequest {
+    /// Whether the account connection and the renewal of the sign-in have to wait. An
+    /// unreadable request holds them back too, until the person cancels it.
+    pub fn holds_account(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// What the person hears wherever an unreadable request is in the way.
+pub(crate) const UNREADABLE_REQUEST: &str =
+    "this computer's saved request to join an account can't be read; run ck callosum join cancel";
+
+/// Whether the account connection and the renewal of the sign-in have to wait for a saved
+/// request. An error means that the store didn't answer.
 pub fn waiting_for_approval(
     credential: &crate::secret_source::SecretSource,
     device: &DeviceKeypair,
 ) -> Result<bool, String> {
+    saved_request(credential, device).map(SavedRequest::holds_account)
+}
+
+pub(crate) fn saved_request(
+    credential: &crate::secret_source::SecretSource,
+    device: &DeviceKeypair,
+) -> Result<SavedRequest, String> {
     let bytes = EnrollmentStore::read_pending(credential).map_err(|error| error.to_string())?;
-    check_waiting(
+    Ok(check_saved(
         bytes,
         &credential.credential_path().unwrap_or_default(),
         device,
-    )
+    ))
 }
 
-pub(crate) fn check_waiting(
+pub(crate) fn check_saved(
     bytes: Option<Vec<u8>>,
     location: &Path,
     device: &DeviceKeypair,
-) -> Result<bool, String> {
-    let Some(bytes) = bytes else { return Ok(false) };
-    let pending = PendingEnrollment::decode(&bytes, true).map_err(|error| error.to_string())?;
+) -> SavedRequest {
+    let Some(bytes) = bytes else {
+        return SavedRequest::None;
+    };
+    let Ok(pending) = PendingEnrollment::decode(&bytes, true) else {
+        return SavedRequest::Unreadable;
+    };
     let own_x25519 = device.public();
     let own_ed25519 = device.cloud_signing_public_hex();
     let matches_keys = pending.matches_keys(own_x25519, own_ed25519.as_deref());
@@ -60,7 +94,11 @@ pub(crate) fn check_waiting(
                 "ignoring a pending enrollment whose X25519/Ed25519 keys do not match this computer");
         }
     }
-    Ok(matches_keys)
+    if matches_keys {
+        SavedRequest::Waiting
+    } else {
+        SavedRequest::None
+    }
 }
 
 #[cfg(test)]
@@ -68,7 +106,7 @@ use std::{fs, io};
 
 #[cfg(test)]
 pub(crate) fn waiting_for_fixture(path: &Path, device: &DeviceKeypair) -> Result<bool, String> {
-    check_waiting(read_pending(path)?, path, device)
+    Ok(check_saved(read_pending(path)?, path, device).holds_account())
 }
 
 #[cfg(test)]

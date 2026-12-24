@@ -33,6 +33,7 @@ impl Default for HealthState {
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
+            saved_request_unreadable: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             listen_failure: std::sync::Mutex::new(None),
@@ -231,7 +232,7 @@ impl BusPublishHealth {
 #[derive(Default)]
 struct HealthIssues {
     failing: Option<&'static str>,
-    degraded: [Option<Cow<'static, str>>; 12],
+    degraded: [Option<Cow<'static, str>>; 13],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -1026,6 +1027,15 @@ impl HealthState {
             .store(invalid, Ordering::Relaxed);
     }
 
+    pub fn set_saved_request_unreadable(&self, unreadable: bool) {
+        self.saved_request_unreadable
+            .store(unreadable, Ordering::Relaxed);
+    }
+
+    pub(crate) fn saved_request_unreadable(&self) -> bool {
+        self.saved_request_unreadable.load(Ordering::Relaxed)
+    }
+
     pub fn set_identity_unavailable(&self) {
         *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::Unavailable);
     }
@@ -1586,6 +1596,9 @@ impl HealthState {
         HealthIssues {
             failing,
             degraded: [
+                // First, because only the person can end it.
+                self.saved_request_unreadable()
+                    .then_some(Cow::Borrowed(crate::rdv_pending::UNREADABLE_REQUEST)),
                 audit_broken.then_some(Cow::Borrowed(
                     "device activity history could not be verified",
                 )),

@@ -1190,6 +1190,28 @@ fn a_text_beside_a_refusal_keeps_its_code() {
     assert_eq!(server.finish(), 1);
 }
 
+/// A proxy in front of the service answers with a page of its own when the service is away.
+/// That is no refusal, and trying again helps.
+#[test]
+fn a_page_instead_of_a_server_fault_counts_like_no_answer() {
+    for (status, transport) in [(502, true), (429, true), (404, false)] {
+        let mut step = Step::get("/v1/device/approvals", json!("not an error object"));
+        step.status = status;
+        let server = Server::new(vec![step]);
+        let reply = Http::new(&server.url).unwrap().request::<Value>(
+            "v1/device/approvals",
+            Some("enrollment-secret"),
+            None,
+        );
+        assert_eq!(
+            matches!(reply, Err(Failure::Transport)),
+            transport,
+            "HTTP {status}"
+        );
+        assert_eq!(server.finish(), 1);
+    }
+}
+
 #[test]
 fn mistyped_code_refuses_without_any_http_request() {
     let actor = DeviceKeypair::generate().unwrap();
@@ -3373,6 +3395,93 @@ mod join_flow {
             assert_eq!(result["message"], format!("the join ended: {reason}"));
             assert_eq!(server.finish(), 1);
         }
+    }
+
+    /// Neither command may leave a join in the way because this version can't read its state, and
+    /// both say that the cloud may still have it.
+    #[tokio::test]
+    async fn a_join_with_an_unreadable_state_can_be_stopped() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        for command in [CANCEL, crate::secret_ops::WITHDRAW] {
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let server = Server::new(vec![Step::get(
+                &path(""),
+                status(&pair_view(&device, &machine, "archived")),
+            )]);
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            seed_pending(&h, &machine);
+            let reply = call(&h, command, json!({})).await.unwrap();
+            if command == CANCEL {
+                assert_eq!(reply["cancelled"], true);
+            } else {
+                assert_eq!(reply["state"], "given_up");
+            }
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("may still be waiting there"), "{note}");
+            assert!(h.context.secrets.read_pending().unwrap().is_none());
+            assert_eq!(server.finish(), 1);
+            // Nothing blocks the next join.
+            call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+    }
+
+    /// A version that can't read what is saved about a join says how to end it, and both commands
+    /// end it. Nothing asks the cloud: the harness has no server.
+    #[tokio::test]
+    async fn a_saved_join_that_cannot_be_read_can_be_stopped() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        for command in [CANCEL, crate::secret_ops::WITHDRAW] {
+            let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+            let secrets = &h.context.secrets;
+            secrets.write_pending(br#"{"format":2}"#).unwrap();
+            for blocked in [MATERIAL, STATUS, crate::secret_ops::LOGIN] {
+                let params = if blocked == MATERIAL {
+                    material_params()
+                } else {
+                    json!({})
+                };
+                let (_, refusal) = call(&h, blocked, params).await.unwrap_err();
+                let message = refusal["message"].as_str().unwrap();
+                assert!(message.contains("run ck callosum join cancel"), "{message}");
+            }
+            let reply = call(&h, command, json!({})).await.unwrap();
+            if command == CANCEL {
+                assert_eq!(reply["cancelled"], true);
+            } else {
+                assert_eq!(reply["state"], "given_up");
+            }
+            let note = reply["note"].as_str().unwrap();
+            assert!(note.contains("couldn't be read"), "{note}");
+            assert!(secrets.read_pending().unwrap().is_none());
+            call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+    }
+
+    /// The same for what a join saves before the cloud knows of it.
+    #[tokio::test]
+    async fn a_join_attempt_that_cannot_be_read_can_be_stopped() {
+        let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+        let store = h.context.secrets.store();
+        let field = crate::pair_join::ATTEMPT_FIELD;
+        call(&h, MATERIAL, material_params()).await.unwrap();
+        let mut attempt = store.enrollment_field(field).unwrap().unwrap();
+        attempt["added_later"] = json!(true);
+        store.set_enrollment_field(field, &attempt).unwrap();
+        call(&h, MATERIAL, material_params())
+            .await
+            .expect("a member of a newer version is ignored");
+
+        store
+            .set_enrollment_field(field, &json!({"format": 2}))
+            .unwrap();
+        let (_, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+        assert_eq!(refusal["detail"]["reason"], "mismatch");
+        let reply = call(&h, CANCEL, json!({})).await.unwrap();
+        assert_eq!(reply, json!({"cancelled": true}));
+        call(&h, MATERIAL, material_params()).await.unwrap();
     }
 
     /// Joining again after the account no longer has this computer.

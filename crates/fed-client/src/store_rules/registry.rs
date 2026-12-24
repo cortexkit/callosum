@@ -15,6 +15,7 @@ use crate::{
 };
 
 const ACCOUNT: &str = "example-account-binding";
+const OLD_ACCOUNT: &str = "another-account-binding";
 
 /// A computer's row under its first enrollment, whose lineage number is 1.
 fn row(key: PublicKey, name: &str) -> RegistryRow {
@@ -207,7 +208,7 @@ where
     apply_to(
         &rule,
         &*store,
-        "another-account-binding",
+        OLD_ACCOUNT,
         snapshot(vec![row(key, "of another account")]),
     );
     let name = name_of(&rule, &*store, ACCOUNT, key);
@@ -457,6 +458,123 @@ where
     rule.check(name.is_some(), || {
         "the late tombstone deleted the row of the newer enrollment.".into()
     });
+}
+
+/// The person and a computer move to another account. Its service counts from 1
+/// again, so the numbers of the old account say nothing there.
+pub fn a_removal_ends_when_another_account_names_the_computer<F>(files: &F)
+where
+    F: StoreFiles<Store: RegistryStore>,
+{
+    let rule = Rule {
+        name: "a_removal_ends_when_another_account_names_the_computer",
+        text: "the lineage numbers of two accounts are never compared. A row of another account \
+               ends the removal, whatever its number is, and the computer is listed there.",
+    };
+    let [in_snapshot, in_delta] = [new_key(), new_key()];
+    let store = files.open();
+    for key in [in_snapshot, in_delta] {
+        apply_to(&rule, &*store, OLD_ACCOUNT, tombstone(key, 1, Some(40)));
+    }
+    // The app can be restarted between the two accounts.
+    drop(store);
+    let store = files.open();
+    apply(
+        &rule,
+        &*store,
+        snapshot(vec![row(in_snapshot, "in the new account")]),
+    );
+    apply(
+        &rule,
+        &*store,
+        delta(RegistryChange::Added, row(in_delta, "in the new account")),
+    );
+    for (key, by) in [(in_snapshot, "a snapshot"), (in_delta, "a delta")] {
+        rule.check(!is_removed(&rule, &*store, key), || {
+            format!("the computer still counted as removed after {by} of the new account named it.")
+        });
+        let name = name_of(&rule, &*store, ACCOUNT, key);
+        rule.check(name.as_deref() == Some("in the new account"), || {
+            format!("after {by} of the new account, the computer's row has the name {name:?}.")
+        });
+    }
+}
+
+/// Only the computers that the new account names are looked at anew, and a final
+/// removal is for a key that must never come back.
+pub fn an_account_change_ends_no_other_removal<F>(files: &F)
+where
+    F: StoreFiles<Store: RegistryStore>,
+{
+    let rule = Rule {
+        name: "an_account_change_ends_no_other_removal",
+        text: "a computer that the new account doesn't name stays removed. A tombstone without a \
+               supersession_generation is final in every account.",
+    };
+    let store = files.open();
+    let [unnamed, last, other] = [(); 3].map(|()| new_key());
+    for (key, lineage) in [(unnamed, Some(40)), (last, None)] {
+        apply_to(&rule, &*store, OLD_ACCOUNT, tombstone(key, 1, lineage));
+    }
+    apply(
+        &rule,
+        &*store,
+        snapshot(vec![new_row(last, 1000), row(other, "other")]),
+    );
+    for (key, which) in [
+        (unnamed, "that the new account doesn't name"),
+        (last, "with a final removal"),
+    ] {
+        rule.check(is_removed(&rule, &*store, key), || {
+            format!("the account change lifted the removal of a computer {which}.")
+        });
+    }
+}
+
+/// The first removal in each account has the number 1.
+pub fn a_removal_counts_in_every_account<F>(files: &F)
+where
+    F: StoreFiles<Store: RegistryStore>,
+{
+    let rule = Rule {
+        name: "a_removal_counts_in_every_account",
+        text: "a tombstone of another account is a new one, also if its generation was used in \
+               the old account or its lineage number is below one that lifted a removal there.",
+    };
+    let [removed, rejoined] = [new_key(), new_key()];
+    let store = files.open();
+    apply_to(&rule, &*store, OLD_ACCOUNT, tombstone(removed, 1, Some(2)));
+    apply_to(
+        &rule,
+        &*store,
+        OLD_ACCOUNT,
+        delta(RegistryChange::Added, new_row(rejoined, 50)),
+    );
+    drop(store);
+    let store = files.open();
+    apply(
+        &rule,
+        &*store,
+        snapshot(vec![row(removed, "moved"), row(rejoined, "moved")]),
+    );
+    for (key, what) in [
+        (removed, "with a generation of the old account"),
+        (
+            rejoined,
+            "with a lower lineage number than in the old account",
+        ),
+    ] {
+        // Whether the new account's row lifts the old removal is a rule of its
+        // own, and so is what saves a key.
+        let _ = store.pin_peer(key);
+        apply(&rule, &*store, tombstone(key, 1, Some(2)));
+        rule.check(is_removed(&rule, &*store, key), || {
+            format!("a tombstone {what} didn't remove the computer.")
+        });
+        rule.check(!is_saved(&rule, &*store, key), || {
+            format!("a tombstone {what} left the computer's key saved.")
+        });
+    }
 }
 
 /// A removal leaves the send log and the poisons of the computer alone.

@@ -12,7 +12,7 @@ fn retry_queue(router: &AcceptRouter, peer: PublicKey) -> Option<VecDeque<LocalT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&peer)
-        .cloned()
+        .map(|queue| queue.iter().map(|(record, _)| record.clone()).collect())
 }
 
 #[tokio::test(start_paused = true)]
@@ -27,9 +27,9 @@ async fn reissued_tombstone_for_a_stored_generation_settles_without_retry_and_ke
     let mut reissued = first.clone();
     reissued.issued_at_ms = DecimalString::from(200);
 
-    assert!(apply_tombstone_inner(&store, &peers, &router, &shutdown, &first).await);
+    assert!(apply_tombstone_inner(&store, &peers, &router, &shutdown, &first, None).await);
     assert!(
-        apply_tombstone_inner(&store, &peers, &router, &shutdown, &reissued).await,
+        apply_tombstone_inner(&store, &peers, &router, &shutdown, &reissued, None).await,
         "a conflicting re-issue is a permanent refusal: it must settle so it can be acknowledged"
     );
     tokio::task::yield_now().await;
@@ -49,7 +49,7 @@ async fn reissued_tombstone_for_a_stored_generation_settles_without_retry_and_ke
         "the refused re-issue must stay enforced in memory"
     );
     assert!(
-        apply_tombstone_inner(&store, &peers, &router, &shutdown, &first).await,
+        apply_tombstone_inner(&store, &peers, &router, &shutdown, &first, None).await,
         "an exact replay of the stored tombstone stays idempotent"
     );
 
@@ -74,7 +74,7 @@ async fn queued_retry_stops_once_the_store_refuses_its_record_permanently() {
 
     store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
     assert!(
-        !apply_tombstone_inner(&store, &peers, &router, &shutdown, &reissued).await,
+        !apply_tombstone_inner(&store, &peers, &router, &shutdown, &reissued, None).await,
         "a storage failure is not settled and must arm the retry"
     );
     tokio::task::yield_now().await;
@@ -117,7 +117,7 @@ async fn unusable_supersession_generation_is_logged_and_enforced_as_permanent() 
     let mark = crate::rdv_control::install_test_logger();
 
     assert!(
-        apply_tombstone_inner(&store, &peers, &router, &shutdown, &record).await,
+        apply_tombstone_inner(&store, &peers, &router, &shutdown, &record, None).await,
         "the store refuses the malformed record permanently, so it settles"
     );
     let fingerprint = peer.fingerprint();

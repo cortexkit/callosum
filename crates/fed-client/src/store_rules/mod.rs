@@ -186,6 +186,9 @@ macro_rules! store_tests {
             a_removal_delivered_again_changes_nothing,
             a_removal_that_arrives_late_still_ends_the_pairing,
             a_removal_keeps_the_record_of_changes,
+            a_removal_ends_when_another_account_names_the_computer,
+            an_account_change_ends_no_other_removal,
+            a_removal_counts_in_every_account,
         }
     };
     (RemotePairingStore, $files:expr) => {

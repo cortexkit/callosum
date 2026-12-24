@@ -216,6 +216,26 @@ fn lost_pending_delete_reply_recovers_on_the_next_read() {
     assert_eq!(h.vault.state.lock().unwrap().deletes.len(), 1);
 }
 
+/// The start goes on without the account, and the removals that are stored still count.
+#[test]
+fn a_saved_request_that_cannot_be_read_does_not_stop_the_start() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let boot = || SecretSource::load_vault(&h.key, None, Arc::clone(&h.store), h.vault.clone());
+    boot().unwrap().write_pending(br#"{"format":2}"#).unwrap();
+    let source = boot().unwrap();
+    let request = source.boot_request().unwrap();
+    assert_eq!(request, crate::rdv_pending::SavedRequest::Unreadable);
+    assert!(request.holds_account());
+    assert!(source.boot_tombstones().unwrap().is_empty());
+    source.delete_pending().unwrap();
+    assert_eq!(
+        boot().unwrap().boot_request().unwrap(),
+        crate::rdv_pending::SavedRequest::None
+    );
+}
+
 #[tokio::test]
 async fn boot_health_reuses_the_successful_pending_read() {
     let h = Harness::new();
@@ -230,7 +250,10 @@ async fn boot_health_reuses_the_successful_pending_read() {
     .await
     .unwrap();
     h.vault.state.lock().unwrap().fail_pending_read = true;
-    assert!(!source.boot_waiting_for_approval().unwrap());
+    assert_eq!(
+        source.boot_request().unwrap(),
+        crate::rdv_pending::SavedRequest::None
+    );
     assert!(health.snapshot()["identity_error"].is_null());
     assert!(crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).is_err());
     assert!(!crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).unwrap());
@@ -319,7 +342,10 @@ async fn boot_replays_active_enrollment_and_clears_the_wait_before_serving() {
     );
     assert_eq!(source.read_transition().unwrap(), None);
     assert_eq!(source.read_pending().unwrap(), None);
-    assert!(!source.boot_waiting_for_approval().unwrap());
+    assert_eq!(
+        source.boot_request().unwrap(),
+        crate::rdv_pending::SavedRequest::None
+    );
     assert_eq!(source.boot_tombstones().unwrap(), vec![tombstone]);
 
     let renewal = Arc::new(crate::rdv_renew::production(

@@ -488,6 +488,10 @@
         include!("roster_retry_coalescing_tests.rs");
     }
     #[cfg(test)]
+    mod account_change {
+        include!("account_change_tests.rs");
+    }
+    #[cfg(test)]
     mod registry_batching {
         include!("registry_batching_tests.rs");
     }

@@ -272,11 +272,11 @@ impl SecretSource {
                 PENDING,
                 &path.with_extension("pending-enrollment.json"),
             )?;
-            source.boot_waiting_for_approval = Mutex::new(crate::rdv_pending::check_waiting(
+            source.boot_request = Mutex::new(Ok(crate::rdv_pending::check_saved(
                 pending,
                 path,
                 &source.keypair,
-            ));
+            )));
             source.boot_transition_present = import_bytes(
                 &backend,
                 TRANSITION,
@@ -301,11 +301,11 @@ impl SecretSource {
                 state.token = Err(error);
             }
             drop(state);
-            source.boot_waiting_for_approval = Mutex::new(crate::rdv_pending::check_waiting(
+            source.boot_request = Mutex::new(Ok(crate::rdv_pending::check_saved(
                 backend.read(PENDING)?,
                 Path::new(""),
                 &source.keypair,
-            ));
+            )));
             source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         }
         {
@@ -739,10 +739,7 @@ pub async fn wait_for_identity(
                 let pending_source = Arc::clone(&source);
                 let pending =
                     crate::blocking::run_blocking("recovered pending enrollment", move || {
-                        crate::rdv_pending::waiting_for_approval(
-                            &pending_source,
-                            &pending_source.keypair,
-                        )
+                        crate::rdv_pending::saved_request(&pending_source, &pending_source.keypair)
                     })
                     .await
                     .map_err(|error| error.to_string())?;
@@ -754,7 +751,7 @@ pub async fn wait_for_identity(
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }
-                *crate::lock_poison::lock(&source.boot_waiting_for_approval) = pending;
+                *crate::lock_poison::lock(&source.boot_request) = pending;
                 break;
             }
         }
