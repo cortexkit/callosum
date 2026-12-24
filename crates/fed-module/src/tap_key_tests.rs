@@ -106,6 +106,7 @@ fn app_and_voucher(fixture: &Fixture) -> (PublicKey, PublicKey) {
     let allowed = RemotePairPermission {
         phone: false,
         app: true,
+        computer: false,
     };
     assert!(fixture
         .store

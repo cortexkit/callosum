@@ -192,6 +192,7 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         ledger_epoch: uuid::Uuid::new_v4().to_string(),
         device_name: "computer".into(),
         connection_attempt_id: None,
+        quantum_safe_link: true,
     };
     let pa = hello(&[frames::FEATURE]);
     let pb = hello(if both_know { &[frames::FEATURE] } else { &[] });

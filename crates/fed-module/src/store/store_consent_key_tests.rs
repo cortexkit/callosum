@@ -1919,6 +1919,7 @@ fn a_second_key_counts_only_while_its_first_key_does() {
         let next = RemotePairPermission {
             phone: false,
             app: is_allowed,
+            computer: false,
         };
         assert!(store
             .remote_pair_permission_set(voucher, generation, expected, next)
