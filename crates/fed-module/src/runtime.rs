@@ -756,6 +756,11 @@ pub struct PushTarget {
     pub name: String,
 }
 
+pub struct PushTargetRoster {
+    pub targets: Vec<PushTarget>,
+    pub complete: bool,
+}
+
 #[cfg(test)]
 mod push_targets_tests {
     include!("runtime/push_targets_tests_01_tests.rs");

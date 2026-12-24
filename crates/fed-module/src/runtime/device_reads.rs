@@ -41,7 +41,7 @@ impl RendezvousRuntime {
     }
 
     /// Read durable operator changes on every discovery request, not the poller's snapshot.
-    pub fn push_targets_read(&self) -> Result<Vec<PushTarget>, StoreError> {
+    pub fn push_targets_read(&self) -> Result<PushTargetRoster, StoreError> {
         let entries = self.shared.store.roster_entries()?;
         // Only verified phones reach `select_push_targets`' tombstone check,
         // so only they are looked up, all in one store checkout. A key left
@@ -59,35 +59,43 @@ impl RendezvousRuntime {
         let durable = self.durable_tombstones_failing_closed(&candidates);
         // A device restored from a backup and not yet confirmed by the
         // account gets no pushes, as it gets no sessions.
-        Ok(select_push_targets(entries, &self.shared.profile, |key| {
-            self.router.transiently_tombstoned(key)
+        let mut complete = true;
+        let targets = select_push_targets(entries, &self.shared.profile, |key| {
+            if self.router.transiently_tombstoned(key)
                 || self.shared.roster.restore_unconfirmed(key)
-                || durable.get(&key).copied().unwrap_or(true)
-        }))
+            {
+                return true;
+            }
+            match durable.get(&key) {
+                Some(&tombstoned) => tombstoned,
+                None => {
+                    complete = false;
+                    true
+                }
+            }
+        });
+        Ok(PushTargetRoster { targets, complete })
     }
 
-    /// Durable tombstone state for `keys`, read in one store checkout. A key
-    /// whose state cannot be read counts as tombstoned, so a push or similar
-    /// best-effort read never reaches a device it could not clear; each such
-    /// failure is logged, because an excluded device is otherwise
-    /// indistinguishable from a retired one.
+    /// Read durable tombstones in one store checkout. Missing answers fail
+    /// closed: the roster withholds the phone and reports that it is incomplete.
     fn durable_tombstones_failing_closed(&self, keys: &[PublicKey]) -> HashMap<PublicKey, bool> {
         match self.shared.store.rdv_tombstoned_many(keys) {
             Ok(results) => results
                 .into_iter()
-                .map(|(key, result)| {
-                    let tombstoned = result.unwrap_or_else(|error| {
+                .filter_map(|(key, result)| match result {
+                    Ok(tombstoned) => Some((key, tombstoned)),
+                    Err(error) => {
                         tracing::warn!(target: "runtime", peer_id = %key.fingerprint(), %error,
                             "reading the tombstone state of a device failed; treating it as tombstoned");
-                        true
-                    });
-                    (key, tombstoned)
+                        None
+                    }
                 })
                 .collect(),
             Err(error) => {
                 tracing::warn!(target: "runtime", count = keys.len(), %error,
                     "reading the tombstone state of several devices failed; treating them all as tombstoned");
-                keys.iter().map(|key| (*key, true)).collect()
+                HashMap::new()
             }
         }
     }

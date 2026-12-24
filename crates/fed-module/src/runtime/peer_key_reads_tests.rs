@@ -129,7 +129,8 @@ async fn push_targets_read_checks_tombstones_in_one_checkout_and_fails_closed_pe
     let node = node_with_phones("push-targets-batched", &phones, &[computer]);
 
     let before = FedStore::rdv_tombstone_checkouts_for_test();
-    let targets = node.runtime.push_targets_read().unwrap();
+    let PushTargetRoster { targets, complete } = node.runtime.push_targets_read().unwrap();
+    assert!(complete);
     assert_eq!(
         FedStore::rdv_tombstone_checkouts_for_test() - before,
         1,
@@ -148,7 +149,8 @@ async fn push_targets_read_checks_tombstones_in_one_checkout_and_fails_closed_pe
     let broken = phones[1];
     node.shared.store.corrupt_rdv_supersession_for_test(broken);
     assert!(node.shared.store.rdv_is_tombstoned(broken).is_err());
-    let targets = node.runtime.push_targets_read().unwrap();
+    let PushTargetRoster { targets, complete } = node.runtime.push_targets_read().unwrap();
+    assert!(!complete, "a withheld phone is not necessarily removed");
     expected.retain(|key| *key != broken);
     assert_eq!(
         targets
@@ -158,6 +160,21 @@ async fn push_targets_read_checks_tombstones_in_one_checkout_and_fails_closed_pe
         expected,
         "only the phone whose tombstone state cannot be read is withheld"
     );
+    node.stop();
+}
+
+#[tokio::test]
+async fn push_targets_read_is_incomplete_when_no_phone_can_be_cleared() {
+    let phones: Vec<PublicKey> = (0..2)
+        .map(|_| DeviceKeypair::generate().unwrap().public())
+        .collect();
+    let node = node_with_phones("push-targets-all-unreadable", &phones, &[]);
+    for phone in phones {
+        node.shared.store.corrupt_rdv_supersession_for_test(phone);
+    }
+    let roster = node.runtime.push_targets_read().unwrap();
+    assert!(!roster.complete);
+    assert!(roster.targets.is_empty());
     node.stop();
 }
 
@@ -172,7 +189,11 @@ async fn push_targets_read_skips_restored_devices_still_held() {
     node.shared
         .roster
         .set_restore_unconfirmed(std::collections::HashSet::from([phones[0]]));
-    let targets = node.runtime.push_targets_read().unwrap();
+    node.shared
+        .store
+        .corrupt_rdv_supersession_for_test(phones[0]);
+    let PushTargetRoster { targets, complete } = node.runtime.push_targets_read().unwrap();
+    assert!(complete, "a phone already held is not a candidate");
     assert_eq!(
         targets
             .iter()

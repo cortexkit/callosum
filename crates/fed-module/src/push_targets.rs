@@ -4,7 +4,7 @@ use super::{
 };
 use fed_core::identity::PublicKey;
 use fed_module::blocking::run_blocking;
-use fed_module::runtime::{PushTarget, RendezvousRuntime};
+use fed_module::runtime::{PushTarget, PushTargetRoster, RendezvousRuntime};
 use fed_module::PUSH_TARGETS_READ_OPERATION;
 use futures_util::{stream, StreamExt};
 use std::collections::BTreeSet;
@@ -56,36 +56,39 @@ pub(super) async fn handle_value(
 
 async fn roster_targets_reply<E: Send + 'static>(
     reader: Option<&PushDeviceReader>,
-    lookup: impl Fn() -> Result<Vec<PushTarget>, E> + Clone + Send + 'static,
+    lookup: impl Fn() -> Result<PushTargetRoster, E> + Clone + Send + 'static,
 ) -> HandlerOutcome {
-    let targets = match read_roster(lookup.clone()).await {
-        Ok(targets) => targets,
+    let PushTargetRoster { targets, complete } = match read_roster(lookup.clone()).await {
+        Ok(roster) => roster,
         Err(error) => return error,
     };
     let replies = lookup_target_replies(reader, targets).await;
     if replies.is_empty() {
-        return build_reply([]);
+        return build_reply([], complete);
     }
     // The hosted lookup can finish after a local unpair. Recheck the roster
     // and tombstones before publishing any result from the original fan-out.
     let current = match read_roster(lookup).await {
-        Ok(current) => current
-            .into_iter()
-            .map(|target| target.public_key)
-            .collect::<BTreeSet<_>>(),
+        Ok(current) => current,
         Err(error) => return error,
     };
+    let current_keys: BTreeSet<_> = current
+        .targets
+        .into_iter()
+        .map(|target| target.public_key)
+        .collect();
     build_reply(
         replies
             .into_iter()
-            .filter(|(target, _)| current.contains(&target.public_key)),
+            .filter(|(target, _)| current_keys.contains(&target.public_key)),
+        complete && current.complete,
     )
 }
 
 /// A panicked roster lookup gets the same refusal as a store error.
 async fn read_roster<E: Send + 'static>(
-    lookup: impl FnOnce() -> Result<Vec<PushTarget>, E> + Send + 'static,
-) -> Result<Vec<PushTarget>, HandlerOutcome> {
+    lookup: impl FnOnce() -> Result<PushTargetRoster, E> + Send + 'static,
+) -> Result<PushTargetRoster, HandlerOutcome> {
     match run_blocking(PUSH_TARGETS_ROSTER_LOOKUP, lookup).await {
         Ok(Ok(targets)) => Ok(targets),
         Ok(Err(_)) | Err(_) => Err(HandlerOutcome::Error {
@@ -152,7 +155,7 @@ where
     replies.into_iter().map(|(_, reply)| reply).collect()
 }
 
-fn build_reply(replies: impl IntoIterator<Item = TargetReply>) -> HandlerOutcome {
+fn build_reply(replies: impl IntoIterator<Item = TargetReply>, complete: bool) -> HandlerOutcome {
     let mut body = b"{\"targets\":[".to_vec();
     for (index, (target, reply)) in replies.into_iter().enumerate() {
         if index != 0 {
@@ -181,7 +184,11 @@ fn build_reply(replies: impl IntoIterator<Item = TargetReply>) -> HandlerOutcome
             Err(_) => unreachable!("push device lookup only returns typed errors"),
         }
     }
-    body.extend_from_slice(b"]}");
+    body.extend_from_slice(if complete {
+        b"],\"complete\":true}"
+    } else {
+        b"],\"complete\":false}"
+    });
     HandlerOutcome::Response(body)
 }
 
@@ -227,7 +234,7 @@ mod tests {
         reader: Option<&PushDeviceReader>,
         targets: Vec<PushTarget>,
     ) -> HandlerOutcome {
-        build_reply(lookup_target_replies(reader, targets).await)
+        build_reply(lookup_target_replies(reader, targets).await, true)
     }
 
     fn refusal(outcome: HandlerOutcome) -> Value {
@@ -281,11 +288,17 @@ mod tests {
     #[tokio::test]
     async fn panicked_roster_lookup_answers_target_unavailable() {
         use fed_module::blocking::fault;
-        let targets = response_value(roster_targets_reply(None, || Ok::<_, ()>(Vec::new())).await);
-        assert_eq!(targets, json!({"targets": []}));
+        let lookup = || {
+            Ok::<_, ()>(PushTargetRoster {
+                targets: vec![],
+                complete: true,
+            })
+        };
+        let targets = response_value(roster_targets_reply(None, lookup).await);
+        assert_eq!(targets, json!({"targets": [], "complete": true}));
 
         fault::arm_panic(PUSH_TARGETS_ROSTER_LOOKUP);
-        let refused = refusal(roster_targets_reply(None, || Ok::<_, ()>(Vec::new())).await);
+        let refused = refusal(roster_targets_reply(None, lookup).await);
         assert_eq!(refused["code"], "fed_target_unavailable");
         assert_eq!(fault::pending(PUSH_TARGETS_ROSTER_LOOKUP), 0);
     }
@@ -436,7 +449,7 @@ mod tests {
             "the fifth lookup must start before the first finishes"
         );
         release_first.notify_one();
-        let reply = response_value(build_reply(lookup.await));
+        let reply = response_value(build_reply(lookup.await, true));
         assert_eq!(
             reply["targets"]
                 .as_array()
@@ -586,6 +599,15 @@ mod tests {
 
     #[tokio::test]
     async fn push_targets_drops_phone_removed_during_lookup() {
+        check_phone_dropped_during_lookup(true).await;
+    }
+
+    #[tokio::test]
+    async fn push_targets_is_incomplete_when_only_the_second_read_cannot_clear_a_phone() {
+        check_phone_dropped_during_lookup(false).await;
+    }
+
+    async fn check_phone_dropped_during_lookup(second_complete: bool) {
         let root = temp_dir("push-targets-unpair-in-flight");
         let unpaired = target(0x21, "unpaired handset");
         let paired = target(0x32, "paired handset");
@@ -599,12 +621,19 @@ mod tests {
         )
         .await;
         let reader = test_push_device_reader(&url, &root);
-        let roster = Arc::new(std::sync::Mutex::new(vec![unpaired, paired.clone()]));
+        let roster = Arc::new(std::sync::Mutex::new(PushTargetRoster {
+            targets: vec![unpaired, paired.clone()],
+            complete: true,
+        }));
         let lookup = tokio::spawn({
             let roster = roster.clone();
             async move {
                 roster_targets_reply(Some(&reader), move || {
-                    Ok::<_, ()>(roster.lock().unwrap().clone())
+                    let roster = roster.lock().unwrap();
+                    Ok::<_, ()>(PushTargetRoster {
+                        targets: roster.targets.clone(),
+                        complete: roster.complete,
+                    })
                 })
                 .await
             }
@@ -615,7 +644,10 @@ mod tests {
                 .expect("both lookups must be waiting on the hosted worker")
                 .unwrap();
         }
-        *roster.lock().unwrap() = vec![paired.clone()];
+        *roster.lock().unwrap() = PushTargetRoster {
+            targets: vec![paired.clone()],
+            complete: second_complete,
+        };
         gate.add_permits(2);
         let value = response_value(lookup.await.unwrap());
         let targets = value["targets"].as_array().unwrap();
@@ -625,12 +657,13 @@ mod tests {
             "a ready hosted route does not restore local pairing: {value}"
         );
         assert_eq!(targets[0]["fingerprint"], paired.public_key.fingerprint());
+        assert_eq!(value["complete"], second_complete);
         worker.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
-    async fn push_targets_generated_vectors_match() {
+    async fn push_targets_v2_generated_vectors_match() {
         let raw = ready();
         crate::validate_push_device_reply(&raw).unwrap();
         let mut replies = vec![
@@ -645,7 +678,25 @@ mod tests {
             ),
         ];
         replies.sort_by_key(|(target, _)| target.public_key.fingerprint());
-        let mixed = response_value(build_reply(replies));
+        let mixed = response_value(build_reply(replies, true));
+        let mut partial = Vec::new();
+        for targets in [vec![target(0x31, "fixture-ready-phone")], vec![]] {
+            let reads = Arc::new(AtomicUsize::new(0));
+            partial.push(response_value(
+                roster_targets_reply(None, move || {
+                    Ok::<_, ()>(PushTargetRoster {
+                        targets: targets.clone(),
+                        // A complete second read cannot tell the sender whether a
+                        // phone omitted in the first read is gone.
+                        complete: reads.fetch_add(1, Ordering::Relaxed) != 0,
+                    })
+                })
+                .await,
+            ));
+        }
+        assert_eq!(partial[0]["complete"], false);
+        assert_eq!(partial[0]["targets"].as_array().unwrap().len(), 1);
+        assert_eq!(partial[1], json!({"targets": [], "complete": false}));
         let mut bad_params = request();
         bad_params["params"] = json!({"unexpected":true});
         let retired = Principal::Reserved {
@@ -659,7 +710,9 @@ mod tests {
         let value = json!({
             "cases":[
                 {"name":"ready-no-route-and-error", "request":request(), "caller":"reserved:prefrontal", "reply":mixed},
-                {"name":"empty-roster", "request":request(), "caller":"reserved:prefrontal", "reply":response_value(build_reply(vec![]))},
+                {"name":"empty-roster", "request":request(), "caller":"reserved:prefrontal", "reply":response_value(build_reply([], true))},
+                {"name":"one-tombstone-state-unreadable", "request":request(), "caller":"reserved:prefrontal", "reply":partial[0]},
+                {"name":"all-tombstone-states-unreadable", "request":request(), "caller":"reserved:prefrontal", "reply":partial[1]},
                 {"name":"nonempty-params", "request":bad_params, "caller":"reserved:prefrontal", "refusal":refusal(handle_value(None, None, Some(&caller()), &bad_params).await)},
                 {"name":"wrong-caller", "request":request(), "caller":"direct", "refusal":refusal(handle_value(None, None, Some(&Principal::Direct), &request()).await)},
                 {"name":"retired-caller", "request":request(), "caller":"reserved:prefrontal-core", "refusal":refusal(handle_value(None, None, Some(&retired), &request()).await)},
@@ -667,12 +720,12 @@ mod tests {
         });
         let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        if let Some(output) = std::env::var_os("UPDATE_PUSH_TARGETS_VECTORS") {
+        if let Some(output) = std::env::var_os("PUSH_TARGETS_V2_VECTOR_OUTPUT") {
             let output = std::path::PathBuf::from(output);
             std::fs::create_dir_all(&output).unwrap();
-            std::fs::write(output.join("cases-v1.2.json"), generated).unwrap();
+            std::fs::write(output.join("cases.json"), generated).unwrap();
         } else {
-            let cases = root.join("../../test-vectors/push-targets/cases-v1.2.json");
+            let cases = root.join("../../test-vectors/push-targets-v2/cases.json");
             assert_eq!(std::fs::read_to_string(cases).unwrap(), generated);
         }
     }

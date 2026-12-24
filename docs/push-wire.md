@@ -29,34 +29,26 @@ Three parties each hold exactly one thing:
 
 | party | holds | cannot |
 | --- | --- | --- |
-| composing daemon | plaintext, recipient public key | — |
-| this surface | sealed bytes, route table | read the payload |
-| device | private key | — |
+| composing daemon and its vault | plaintext, recipient public key, and the sender's keys and secrets | — |
+| this surface | sealed bytes, route table | open a payload sealed to the phone's acknowledged key |
+| device | recipient private keys, acknowledged sender public keys and shared secrets | — |
 
 **How the composing daemon obtains the recipient's public key.** Submit requires
-`sealed_payload_base64`, so the sender seals the payload and needs the
-recipient's public sealing key before composing. This surface stores that key at
-enrollment (`push_seal_pubkey_hex`) and exposes it only through the same-account
-lookup in §3.1b. `GET /v1/device/record` does not carry it, and neither does the
-peer profile or the federation catalog. Callosum reads the lookup for its local
-producer through `callosum.push_device_read` and `callosum.push_targets_read`
-(see the local operations after §8).
+`sealed_payload_base64`, so the sender needs the recipient's public sealing key.
+The paired phone sends its current key as `sealKey` in `push.sender_key_ack`
+over its direct session (§7.2). The sender records it for the phone fingerprint
+from the route, not a fingerprint supplied by the request. When a key is
+recorded, the sender seals only to that key and uses the hosted lookup (§3.1b)
+only for routes. A different key from the service cannot make the sender use
+it. The sender logs the difference once per phone per start, since it can also
+follow an ordinary phone key rotation.
 
-A sender that holds a copy of the key obtained some other way, such as operator
-configuration, can still detect that the copy is stale: a key that has rotated
-makes `POST /v1/push/route` return `delivery_disabled` with
-`disabled_reason: "key_mismatch"` (§3.1a), so the producer can check the route
-when a notification it sent does not open on the device.
-
-Two other ways of distributing the key were rejected:
-
-- **A federation wire field.** The key rotates on a lifecycle independent of
-  federation sessions, so a wire field would couple two lifetimes that a device
-  registry keeps apart.
-- **A cross-account lookup.** Every route on this surface derives its storage
-  from the authenticated credential, and that partition is load-bearing. A device
-  in another account is unreachable by construction, which is the partition
-  working. The device that holds the token can always answer for itself.
+For an older app that has not acknowledged a sealing key, the sender still
+uses the service's key and logs which phone needs that fallback. That key is
+stored at enrollment (`push_seal_pubkey_hex`) and is available only through the
+same-account lookup. `GET /v1/device/record`, the peer profile and the federation
+catalog do not carry it. Neither the route registration checks (§3.1a) nor the
+account boundary of the lookup (§3.1b) changes.
 
 A sender that holds the provider credential itself may bypass this surface and
 deliver to the platform directly. None of the above applies then, because no
@@ -479,7 +471,7 @@ key names and JSON syntax all count, so the sealed blob's own cap cannot bound
 it. VoIP pushes are allowed 5120 bytes; this surface sends alert and background
 pushes, not VoIP.
 
-A maximum-size v2 blob base64-encodes to 2808 bytes, which leaves about 1280 of
+A maximum-size v2 or v3 blob base64-encodes to 2808 bytes, which leaves about 1280 of
 the 4096 bytes for the rest of the JSON. The fixed alert title and body use a
 small, constant part of that, and producers cannot add text to it. The
 whole-body check remains defence in depth for future payload versions and
@@ -526,6 +518,16 @@ the key id and any encapsulated key, and is refused as too short. How v2 is
 sealed is specified with the sealer, not here; this surface checks only the
 layout above and forwards the frame unchanged. A maximum-size v2 frame
 base64-encodes to 2808 bytes.
+
+**Version `0x03` has the same 2105-byte cap.** It uses HPKE AuthPSK (§7.1) and
+has the frame `0x03 || key_id (8 bytes) || enc (32 bytes) || ciphertext`.
+Associated data is `0x03 || key_id`, and `info` is the ASCII string
+`cortexkit-push-seal/v3/auth-psk`, without a terminator. The plaintext limit and
+57-byte overhead are unchanged. As for v2, `callosum.push_submit` refuses a
+frame shorter than 10 decoded bytes and otherwise forwards an admitted frame
+unchanged. This is not a check that it can be opened. The submit fields, platform
+messages and whole-body 4096-byte check are unchanged. Local acceptance is
+announced by `push-seal/v3`; hosted and phone support deploy separately.
 
 **`callosum.push_submit` refuses version `0x01` as an unknown version.** The
 local refusal is `fed_bad_request` with the message
@@ -1077,41 +1079,42 @@ written here as a dependency rather than assumed as a property.
 This surface cannot enforce either rule (§2). They are recorded here because the
 surface is where someone will look for them.
 
-### 6.1 Question-identifier-only
+### 6.1 Display only; look up the item before acting
 
-**The payload may carry only values that are useless without a lookup the device
-performs itself.**
+Version 1 carried only an item identifier because it did not authenticate the
+sender. Starting with v2, the sealed payload can also carry what the phone
+displays: the title and text of a question or notice, or the computer's name
+(§4.3a, §4.3b). A payload that opens authenticates the paired computer for
+display, not for taking an action on the item.
 
-This is stated as a rule rather than a field list, because a rule answers "may I
-add this field?" and a list answers with silence.
-
-The reasoning inverts the usual intuition. Nothing stops an attacker from
-crafting a notification. The defence is that tapping it loads the real question
-by identifier from the user's own machine, so a fabricated identifier leads
-nowhere. But a real agent-session identifier resolves to a legitimate agent, and
-the fabricated question then renders under that agent's name with every
-component behaving correctly. **A forged payload becomes more convincing the more
-true information it carries.**
-
-Excluded: session identifiers, agent names, project names, workspace paths.
+A tap loads the item by its id from the person's own computer. Nothing in the
+payload is trusted for an action on that item. Session ids, project names and
+workspace paths are not payload identifiers.
 
 ### 6.2 Version discriminant
 
-The payload carries its own format version, because this surface cannot carry
-one for it. If the format changes, submissions keep succeeding here and the
-failure surfaces on the device at decrypt time.
+The frame carries its own version. The relay checks the version and length
+(§4.1); the phone checks that the frame opens in the mode named by its version.
+A v3 seal does not change what an alert kind may carry or display. The phone
+may show text from the seal only after it opens and the usual kind and item
+checks pass (§4.3a, §4.3b). If it lacks the secret or cannot open the frame, it
+uses the same fixed text or silent handling as for a v2 alert that does not
+open. It does not try v2 on a v3 frame or change its stored keys or secrets
+because a frame failed to open.
 
 ## 7. Threat model for this surface
 
 | threat | mitigation | enforced by |
 | --- | --- | --- |
-| forged notification | question-identifier-only payload; a tap resolves against the user's own machine | daemon and device (§6.1) |
+| forged notification | authenticate the sender before showing sealed text; a tap loads the item from the person's own computer, and the payload authorizes no action | daemon and device (§6.1) |
 | payload read in transit or at rest in the cloud | sealed to the device; opaque here | sealed-payload format |
+| service substitutes its own sealing key | once a phone has acknowledged a key, the sender uses only that key; the service supplies routes, not a replacement key | sender (§2, §7.2); does not protect older phones using the hosted key |
+| recorded alerts opened after the public-key exchange is broken | v3 also needs the secret shared with that phone, which the service never gets | sender, vault and phone (§7.1, §7.3); v2 recordings do not have this protection |
 | revoked device keeps receiving | route dies in the tombstone transaction | this surface (§3.2) |
 | retraction overtaken by its own notification | durable monotonic sequence | this surface (§4.2) |
 | stale notification survives its question | per-asking collapse key, and device reconciliation on open | both (§4.3, §4.5) |
 | oversized payload silently truncated | reject, naming limit and observed size | this surface (§4.1) |
-| forged banner content rendered by the OS | the service's alert text comes only from the closed `kind`, and payload text is shown only after a v2 seal, which authenticates the sender, opens (§7.1) | sealed-payload format and this surface (§4.3a, §7.1) |
+| forged banner content rendered by the OS | the service's alert text comes only from the closed `kind`; the phone shows payload text only after an authenticated v2 or v3 seal opens | sealed-payload format and this surface (§4.3a, §6.2, §7.1) |
 
 ### 7.0 Two implementation traps
 
@@ -1132,19 +1135,11 @@ with diagnosis pointed at the key rather than at the context. The RFC's
 definition of the context as stateful is the argument to cite against that
 optimisation.
 
-**An envelope names what it was sealed by, never what it was sealed to.** The v2
-key id is derived from the sender's public key. A reader rotating its own
-recipient key therefore gets no hint of which of its keys sealed a given
-payload, and must try both for the duration of the window. A sender rotating its
-key has no such ambiguity, because the id names it.
-
-Every asymmetry between the two directions follows from that fact plus one more:
-only a party that must hold a key before a payload arrives can hold a stale one.
-A sender that reads the recipient's key at send time is current by construction
-and needs no invalidation path at all.
-
-"Rotation must be symmetric" is the intuitive rule, and it is wrong in both of
-these particulars.
+**An envelope names what it was sealed by, never what it was sealed to.** In
+both v2 and v3 the key id names the sender's key. The phone has no hint of
+which of its own keys sealed a payload and tries its retained recipient keys
+with fresh contexts. A sender can still be using an older phone key that the
+phone acknowledged to it, so the phone keeps that key as specified in §7.2.
 
 ### 7.1 Sender authentication
 
@@ -1160,10 +1155,17 @@ the sender key that sealed it. The phone learns the sender's public keys through
 `push.sender_keys` and opens the payload with its own key plus the named sender
 key, so a payload that opens proves the sender wrote it.
 
-The rendezvous service builds the alert text it sends from the notification's
-closed `kind` (§4.3a), never from producer text. Text from inside a payload
-reaches the screen only after the phone opens it, and v2 authenticates that
-payload.
+**Payload v3 uses HPKE AuthPSK** (RFC 9180 mode `0x03`) with the same suite as
+v2. The phone opens it with its own sealing key, the public sender key named by
+`key_id`, and the shared secret and secret id for that sender key (§7.3). The
+service has neither a copy of the secret nor a choice in whether the sender
+uses it. Breaking the public-key exchange alone does not open a recorded v3
+alert. This does not hide the visible delivery metadata, protect past alerts
+if their shared secret is taken, or stop a future active impersonator that can
+break the signatures used to authenticate the direct session. Retiring old
+keys and secrets limits what a later compromise can expose. The phone still
+opens v2, so a forged v2 alert is possible if its authentication is broken;
+tapping it still loads the item from the user's own machine (§6.1).
 
 **Reusing the Noise IK static key as the HPKE anchor was considered and
 refused.** The reason is a mechanism rather than hygiene. An HPKE recipient can
@@ -1193,6 +1195,114 @@ trail, a dispute or an attestation, key-compromise impersonation is exactly why
 auth mode is insufficient. A signature over the plaintext is the shape that
 works, at the cost of a domain-separated purpose tag that keeps it out of the
 enrollment proof's message space.
+
+### 7.2 What the phone acknowledges and what the sender seals
+
+`push.sender_keys` lists the sender's public keys and an `ack_members` array
+at the top of its reply. The array lists the members the phone may send in
+`push.sender_key_ack` beside `keyIds`: first `["sealKey"]`, then
+`["sealKey", "secretIds"]` when supported. An absent array allows neither.
+An app ignores entries it does not recognize and sends no extra members.
+
+Every ack replaces the previous note for that phone, including members that
+are now absent. `keyIds` lists sender key ids (16 lowercase hex); `sealKey`, if
+sent, is the phone's newest public sealing key (64 lowercase hex); `secretIds`,
+if sent, maps acknowledged key ids to secret ids (16 lowercase hex). The
+sender refuses the whole ack if a value is not canonical or if `secretIds`
+names a key outside `keyIds`. It processes acks for the same phone in order.
+
+The phone sends an ack once in each new session after reading and storing the
+replies of `push.sender_keys` and, on a quantum-safe session, `push.secrets_read`. It
+sends another on every open session as soon as its sealing key is replaced.
+It reads the acknowledged keys and secrets back from the alert opener's store:
+an ack says what can be used, not what the app last tried to write. It reports
+the secrets it holds in every session, even one that cannot read new secrets.
+A sender key with no secret still appears in `keyIds`, for instance after a
+failed secret read or when the secret read has no entry for the key.
+
+The phone keeps an old private sealing key until every still-paired computer
+has received an ack naming a newer public key, and for **at least seven days**
+after replacing it. There is no upper limit: a computer that has been offline
+can still seal with the last key it noted. The minimum covers alerts still held
+by the delivery services. This is separate from the seven days for retired
+sender keys (§7.3).
+
+For each phone, the sender chooses from the keys the vault currently serves,
+newest first:
+
+1. If its local Connected Devices announces `push-seal/v3` in
+   `capabilities.provides`, choose the first acknowledged key with a secret
+   and seal in v3.
+2. Otherwise, or if no such key exists, choose the first acknowledged key
+   and seal in v2.
+3. If there is no acknowledged key in common, send nothing. After an older
+   backup is restored, the sender may have to wait for the next phone session.
+   Its health details say which seal each phone gets, or why it gets none.
+
+No answer from the hosted service, including `unknown_version`, a different
+sealing key or a missing route, causes a retry in v2 or erases anything
+acknowledged. The sender distinguishes a local submit refusal from a hosted
+one. It sends nothing to a phone no longer paired and can forget a phone's note
+after it has been missing from complete target lists for 30 days. The first
+ack after a new pairing replaces any note still held for it.
+
+### 7.3 Vault operations for alert secrets
+
+The vault advertises `push-psk/v1`. It creates a random 32-byte root in the
+same write as a new `kem:mac-push:<n>` sender key. A key made without a root
+does not get one later. The root follows its key through backup and restore
+and never leaves the vault. The vault derives a separate secret for each phone:
+
+```text
+psk    = HKDF-SHA256(salt = empty, ikm = root, info = "ck-push-psk-v1" || fingerprint, 32 bytes)
+psk_id = first 8 bytes of SHA-256("ck-push-psk-id-v1" || psk)
+```
+
+The labels are ASCII without terminators. `fingerprint` is the 16 raw bytes, and
+the HPKE preshared-key identifier is the 8 raw bytes of `psk_id`.
+
+These three operations are for `reserved:prefrontal` only:
+
+| operation | result |
+| --- | --- |
+| `push.sender_keys_read {}` | `{keys: [{credential_id, key_id, public_key, has_secret}]}`, active keys newest first. This list, not settings, says which keys the sender may use and whether they have roots. |
+| `push.sender_key_next {}` | Creates the next key and root and grants the sender `read` and `seal` in the same write. Returns `{credential_id, key_id, public_key, created}`. At most two keys are active; if an older key is still present, returns the newest without creating one. |
+| `push.sender_key_retire {credential_id}` | Removes the named old key and root. Returns `{outcome: "retired"}` or `{outcome: "absent"}`; refuses to retire the newest key with `push_key_in_use`. |
+
+The sender rotates yearly. It can retire the older key early once every phone
+in a complete `callosum.push_targets_read` list has acknowledged the newer
+key. An incomplete list is not proof; retire the older key no later than the
+next rotation.
+
+`push.secrets_read {}` is a vault query for paired phones only, not for apps,
+computers or simulators. The vault takes the phone identity from the
+`fed-phone:<fingerprint>` route, trusted only from `reserved:callosum`, not from
+params. Its reply contains one entry per active sender key with a root:
+
+```json
+{"secrets": [{"key_id": "<16 lowercase hex>", "psk": "<43 unpadded base64url characters>"}]}
+```
+
+Neither the reply nor its secrets may reach logs, error text or disk on
+the way to the phone, even if the request is cancelled or the session breaks.
+The device keeps them with their sender keys in the alert opener's store,
+protected by its sealing key, readable after the first unlock and not backed
+up. When the sender stops listing a key, the phone stops acknowledging it but
+keeps that key and its secret for **seven more days** to open alerts in flight.
+
+The phone does not call `push.secrets_read` without the quantum-safe exchange
+of fed-wire §3.11. The refusal `fed_link_not_quantum_safe` comes with the
+quantum-safe link: Connected Devices refuses the operation before it reaches
+the vault when the session did not do that exchange.
+
+To seal in v3, the sender calls `credential.seal` for a `kem:mac-push:*` key
+with `phone: {"fingerprint": "<32 lowercase hex>", "psk_id": "<16 lowercase
+hex>"}`. `phone` is allowed only with the v3 `info` (§4.1), and that `info`
+requires `phone`. The sender checks that the result starts with `0x03`. If the
+vault refuses with `push_secret_unknown`, the secret id no longer matches
+what the vault derives. The sender logs the fault, discards the noted secret
+id only if it still matches the one sent, and seals this alert in v2. This is
+a local vault refusal, not an answer from the hosted service.
 
 ## 8. Open items
 
@@ -3482,7 +3592,8 @@ accepts only the daemon-stamped `reserved:prefrontal` caller; other callers
 receive `fed_not_authorized`, and non-empty or non-object params receive
 `fed_bad_request`. It is never federated, even when exposed.
 
-The reply is `{"targets":[...]}`, ordered by fingerprint. Each entry contains
+The reply is `{"targets":[...],"complete":true}`, with targets ordered by
+fingerprint. Each entry contains
 `fingerprint` (32 lowercase hex), the operator profile `name` (or fingerprint
 when absent), `device_class: "phone"`, and `target_x25519_pubkey_hex` (64
 lowercase hex). Only effectively verified, non-tombstoned roster phones appear;
@@ -3502,11 +3613,18 @@ Nothing is cached between discoveries.
 
 After the hosted lookups, callosum checks the returned targets against the
 current roster and tombstones again. It drops a target that no longer qualifies
-and does not add phones newly paired during the lookup.
+and does not add phones newly paired during the lookup. If the removal state
+of a candidate phone cannot be read in either pass, callosum leaves that phone
+out and returns `"complete":false`. A held, suspended, pending, or removed phone,
+or one the service says is no longer in the account, does not by itself make a
+list incomplete. A hosted lookup failure is an error on the phone's entry, not
+an unreadable local removal state. An empty list still carries `complete`; it
+can be empty because there are no candidates or because none could be cleared.
+Only a complete list can establish that a missing phone is gone (§7.2, §7.3).
 
-The transport key only names the target: the payload is sealed to
-`push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery
-and refusal vectors live in `test-vectors/push-targets/`.
+The transport key only names the target, not the sealing key (§2). Generated
+discovery and refusal vectors are in `test-vectors/push-targets-v2/`. The
+earlier set in `test-vectors/push-targets/` is unchanged.
 
 ## Local push device lookup: `callosum.push_device_read`
 
@@ -4747,16 +4865,16 @@ and admit only `reserved:cingulate` or the direct caller.
 ## Local producer operation: `callosum.push_submit`
 
 The producer path is prefrontal → `callosum.push_submit` → hosted
-`POST /v1/push/submit` → APNs. Prefrontal seals the payload using the key returned
-by `callosum.push_device_read`; callosum performs no sealing and holds no APNs
-key. It reuses the profile rendezvous URL, device credential and 10-second
-HTTP client used for the device read.
+`POST /v1/push/submit` → APNs or FCM. Prefrontal chooses the phone's sealing key
+as in §2; callosum performs no sealing and holds no platform credential. It
+reuses the profile rendezvous URL, device credential and 10-second HTTP client
+used for the device read.
 
 The local request is `{"method":"callosum.push_submit","params":{...}}`.
 The six common params are `target_x25519_pubkey_hex` (64 lowercase hex),
 `environment` (the route's issuer name, 1–32 of `a-z 0-9 _ -`; today `sandbox`
 or `production`), `sealed_payload_base64` (nonempty standard base64,
-optional padding; decoded, version 2 only, at least 10 and at most 2,105 bytes:
+optional padding; decoded, version 2 or 3, at least 10 and at most 2,105 bytes:
 the version byte, an 8-byte sender key id, then the encapsulated key and
 ciphertext; see §4.1), `kind` (`delivery`, `thread_update`, `room_mention`,
 `notice`, `notice_summary`, `confirmation_waiting`, `retraction`, `resolved`),
@@ -4771,7 +4889,8 @@ Every other kind refuses `expires_at_ms` as an unknown param, even when it is
 `null`. Invalid params return `fed_bad_request`, naming the field, before any
 HTTP request. Sealed-payload
 refusals read `params.sealed_payload_base64 has unknown version` for any first
-byte other than 2 (including retired version 1), `params.sealed_payload_base64 is too short for version 2`,
+byte other than 2 or 3 (including retired version 1),
+`params.sealed_payload_base64 is too short for version N` for undersized frames,
 or `params.sealed_payload_base64 exceeds N decoded bytes`, where N is the cap of
 the frame's version. Callosum checks only the frame's version byte and decoded
 length; it never opens the frame, and forwards `sealed_payload_base64` unchanged.
@@ -4827,6 +4946,9 @@ version 2 size boundaries. The contract is published under the
 live hosted route. The `push-submit-vectors-v3.3` additions are in
 `test-vectors/push-submit-v3.3/`: a `confirmation_waiting` submit, expiry
 refusals, and a silent withdrawal after the alert deadline.
+`test-vectors/push-submit-v3.5/` adds the version 3 size boundaries, the
+unchanged forwarded request and an unknown-version refusal. The earlier
+vectors, including the former refusal of version 3, are unchanged.
 
 ## Retired waiting calls
 
@@ -4891,3 +5013,6 @@ the test-vector set that publishes them.
 | `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |
 | `device-names-v1` | Added `callosum.device_names`, a local-only query for `reserved:cingulate` that returns the display-filtered names and classes of paired devices for 1 to 100 fingerprints. |
 | `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. |
+| Phone-acknowledged sealing keys | The phone supplies its own sealing key in `push.sender_key_ack`; the service's key is used only for older apps without an acknowledged key (§2, §7.2). Clarified that authenticated payload text is for display, not for taking action on an item (§6). |
+| `push-targets-v2` | Added `complete` beside `targets`. An unreadable removal state still withholds the phone and now makes the list incomplete, whether the read fails before or after the hosted lookups. |
+| `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
