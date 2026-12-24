@@ -59,6 +59,7 @@
                         k,
                         body_omitted,
                         ledger_complete,
+                        running,
                         ledger_epoch,
                     } = frame.header
                     {
@@ -67,6 +68,7 @@
                             k,
                             body_omitted,
                             ledger_complete,
+                            running,
                             ledger_epoch,
                             frame.body,
                         ) {

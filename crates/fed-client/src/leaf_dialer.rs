@@ -516,8 +516,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     /// Start retrying until this leaf link is dropped or the coordinator shuts
     /// down. A reconnect repeats admission and hello, and holds new change
-    /// requests until earlier ones whose outcome is unknown have been
-    /// reconciled with the peer.
+    /// requests until the peer has said what became of the earlier ones whose
+    /// outcome is unknown. One that is still running holds up only those that
+    /// have to wait for it; see [`crate::ChangeOrder`].
     ///
     /// The wait between two attempts grows. It ends at once when the account
     /// connection comes up, if the last attempt failed without it and this

@@ -1,0 +1,82 @@
+{
+  "cases": [
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "running": true,
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "a change that still runs",
+      "reads": {
+        "running": true
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 8
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "a change whose outcome a crash or the time limit of a change lost",
+      "reads": {
+        "running": false
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": false,
+            "running": true,
+            "status": "not_found"
+          },
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 8
+            },
+            "ledger_complete": false,
+            "status": "not_found"
+          },
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 9
+            },
+            "ledger_complete": true,
+            "status": "not_found"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "a list: one still runs, one is lost, one never ran",
+      "reads": {
+        "running": [
+          true,
+          false,
+          false
+        ]
+      }
+    }
+  ]
+}

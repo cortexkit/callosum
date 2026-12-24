@@ -2892,6 +2892,7 @@ impl PeerSession {
         match admission {
             EffectStatusAdmission::Admit => {
                 let store = Arc::clone(&self.shared.store);
+                let drain = Arc::clone(self.shared.health.serving_drain());
                 let peer_fp = self.peer().public_key.fingerprint();
                 let cap = self.negotiated.peer_max_body_bytes;
                 let hold = self.hold_running_changes(&peer_fp, &effects);
@@ -2918,6 +2919,7 @@ impl PeerSession {
                             &effects,
                             cap,
                             &peer_fp,
+                            |effect| drain.running_dispatches().contains(&peer_fp, effect),
                             |effect, remaining| {
                                 store.ledger_lookup_capped(&peer_fp, effect, remaining)
                             },
@@ -2955,6 +2957,7 @@ impl PeerSession {
                         &peer_fp,
                         effect,
                         EffectStatusKind::Busy,
+                        false,
                     );
                 }
                 let frame = fed_core::session::effect_status_list_result_frame(
@@ -2977,6 +2980,7 @@ impl PeerSession {
         match self.effect_status_limiter.lock().await.admit(1) {
             EffectStatusAdmission::Admit => {
                 let store = Arc::clone(&self.shared.store);
+                let drain = Arc::clone(self.shared.health.serving_drain());
                 let peer_fp = self.peer().public_key.fingerprint();
                 let peer_max_body = self.negotiated.peer_max_body_bytes;
                 let hold = self.hold_running_changes(&peer_fp, std::slice::from_ref(&effect));
@@ -3004,6 +3008,7 @@ impl PeerSession {
                             &effect,
                             peer_max_body,
                             v2,
+                            || drain.running_dispatches().contains(&peer_fp, &effect),
                         )
                     })
                     .await;
@@ -3017,6 +3022,7 @@ impl PeerSession {
                                 &fallback_peer_fp,
                                 &fallback_effect,
                                 EffectStatusKind::Busy,
+                                false,
                             );
                             busy_effect_status(&fallback_effect, &fallback_ledger_epoch)
                         }
@@ -3035,6 +3041,7 @@ impl PeerSession {
                     &self.peer().public_key.fingerprint(),
                     &effect,
                     EffectStatusKind::Busy,
+                    false,
                 );
                 let (header, body) = busy_effect_status(&effect, self.shared.store.ledger_epoch());
                 let _ = self
@@ -3061,7 +3068,7 @@ pub(crate) fn effect_status_answer(
     effect: &EffectRef,
     peer_max_body: u64,
 ) -> (Vec<u8>, Vec<u8>) {
-    effect_status_answer_for_session(store, peer_fp, effect, peer_max_body, false)
+    effect_status_answer_for_session(store, peer_fp, effect, peer_max_body, false, || false)
 }
 
 pub(super) fn effect_status_answer_for_session(
@@ -3070,10 +3077,22 @@ pub(super) fn effect_status_answer_for_session(
     effect: &EffectRef,
     peer_max_body: u64,
     v2: bool,
+    is_running: impl Fn() -> bool,
 ) -> (Vec<u8>, Vec<u8>) {
+    let (answer, running) = match crate::effect_status_list::lookup_running(is_running, || {
+        store.ledger_lookup_capped(peer_fp, effect, peer_max_body)
+    }) {
+        Ok((answer, running)) => (Ok(answer), running),
+        Err(error) => (Err(error), false),
+    };
     // The answer word is computed with the frame so the log line below can
     // never name a different answer than the one sent.
-    let (header, body, status) = match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
+    let (header, body, status) = match answer {
+        Ok(CappedLedgerAnswer::NotFound { .. }) if running => (
+            effect_status_running_header(&effect.incarnation, effect.seq, store.ledger_epoch()),
+            Vec::new(),
+            EffectStatusKind::NotFound,
+        ),
         Ok(CappedLedgerAnswer::Recorded { kind, body }) => match terminal_kind_from_store(&kind) {
             Some(kind) => {
                 let (body_omitted, body) = match body {
@@ -3153,7 +3172,7 @@ pub(super) fn effect_status_answer_for_session(
             (header, body, EffectStatusKind::Busy)
         }
     };
-    crate::effect_status_list::log_effect_status_answer(peer_fp, effect, status);
+    crate::effect_status_list::log_effect_status_answer(peer_fp, effect, status, running);
     (header, body)
 }
 

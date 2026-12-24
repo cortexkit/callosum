@@ -234,6 +234,7 @@
                     k: None,
                     body_omitted: false,
                     ledger_complete: true,
+                    running: false,
                     ledger_epoch: "peer-ledger-epoch".to_string(),
                 },
                 body: Vec::new(),

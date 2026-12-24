@@ -5,7 +5,8 @@
 //! afterwards. A peer that reconnects and asks in between would be told that
 //! the outcome is unknown, although the real answer may be moments away. The
 //! serving side therefore waits a short while for the running dispatch, then
-//! answers from the ledger by the ordinary rules.
+//! answers from the ledger by the ordinary rules. If the dispatch still runs
+//! then, the answer says so, and the peer can ask again.
 
 use std::{
     collections::HashMap,
@@ -53,6 +54,10 @@ impl RunningDispatches {
         lock_poison::lock(&self.finished)
             .get(&(peer_fp.to_string(), effect.clone()))
             .cloned()
+    }
+
+    pub(crate) fn contains(&self, peer_fp: &str, effect: &EffectRef) -> bool {
+        self.find(peer_fp, effect).is_some()
     }
 
     /// How many queries wait for this dispatch, or `None` when it is not

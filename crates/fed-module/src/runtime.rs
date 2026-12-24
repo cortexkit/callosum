@@ -64,11 +64,12 @@ use fed_core::{
     },
     session::{
         call_cancel_header, call_frame_header, call_header, catalog_header,
-        effect_status_result_header, send_bye_bounded, send_hello_refusal_bye, ByeSendError,
-        CatalogCredit, CatalogCreditPool, CatalogCreditReacquirer, CloseReason, HelloParams,
-        NegotiatedSession, OutboundFrame, SessionClosed, SessionDriver, SessionEvent,
-        SessionHandle, SessionSendError, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1,
-        RECIPIENT_TOMBSTONED_BYE, SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
+        effect_status_result_header, effect_status_running_header, send_bye_bounded,
+        send_hello_refusal_bye, ByeSendError, CatalogCredit, CatalogCreditPool,
+        CatalogCreditReacquirer, CloseReason, HelloParams, NegotiatedSession, OutboundFrame,
+        SessionClosed, SessionDriver, SessionEvent, SessionHandle, SessionSendError,
+        FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
+        SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
     transport::{respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };

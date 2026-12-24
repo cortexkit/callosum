@@ -96,9 +96,18 @@ the change certainly didn't run and may be sent again, or whether nobody knows.
 
 A change that isn't answered by its deadline returns `OutcomeUnknown`. The
 connection stays, and reads and watches go on. The library asks the computer
-what became of the change. Changes that have to wait for this one are sent only
-when that is known. If the computer doesn't answer that either, the library
+what became of the change, and it goes on asking while the computer still works
+on it, also after a lost connection or a restart of your app. Changes that have
+to wait for this one are sent only when it has ended, and fail unsent if their
+own deadline passes first. After a restart of your app, they no longer wait for
+changes from before. If the computer doesn't answer a question, the library
 connects again and asks then.
+
+After a lost connection, a call waits for its outcome until its own deadline. If
+the computer was started again meanwhile, it may not know any more what became
+of the change. The cause is then `NobodyKnows`, and only a look at the effect of
+the change helps. A computer with an older version says the same of a change
+that is still running, and changes that wait for that one are then sent.
 
 `OutcomeUnknown` has a `cause` for your app, such as a passed deadline or a lost
 connection, and a `reason` in words for a log.

@@ -107,7 +107,9 @@ fn assert_recorded(frame: &FedFrame, wanted: &EffectRef, body: &[u8]) {
     assert_eq!(frame.body, body);
 }
 
-fn assert_outcome_unknown(frame: &FedFrame, wanted: &EffectRef) {
+/// `still_runs` is whether the answer must say that the change runs, so that
+/// the peer knows an outcome can still come.
+fn assert_outcome_unknown(frame: &FedFrame, wanted: &EffectRef, still_runs: bool) {
     assert!(
         matches!(
             &frame.header,
@@ -115,8 +117,9 @@ fn assert_outcome_unknown(frame: &FedFrame, wanted: &EffectRef) {
                 effect,
                 status: EffectStatusKind::NotFound,
                 ledger_complete: false,
+                running,
                 ..
-            } if effect == wanted
+            } if effect == wanted && *running == still_runs
         ),
         "expected an unknown outcome for {wanted:?}, got {:?}",
         frame.header
@@ -184,7 +187,7 @@ async fn a_change_running_past_the_hold_is_unknown_now_and_recorded_later() {
 
     let started = tokio::time::Instant::now();
     session.on_effect_status(asked.clone()).await;
-    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked);
+    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked, true);
     assert_took(started, HOLD);
 
     record(&harness.store, &harness.peer_fp, &asked, b"late");
@@ -198,10 +201,12 @@ async fn a_change_running_past_the_hold_is_unknown_now_and_recorded_later() {
 }
 
 /// The single reply to list query `query_id`: each item's effect, status and
-/// `ledger_complete`, and the reply body.
+/// `ledger_complete`, and the reply body. Checks that exactly the changes in
+/// `still_run` are said to run.
 async fn list_reply(
     harness: &mut Harness,
     query_id: u64,
+    still_run: &[EffectRef],
 ) -> (Vec<(EffectRef, EffectStatusKind, bool)>, Vec<u8>) {
     let frame = harness.next_peer_non_keepalive().await;
     let FedHeader::EffectStatusListResult {
@@ -214,6 +219,12 @@ async fn list_reply(
         panic!("expected a list result, got {:?}", frame.header);
     };
     assert_eq!(answered, query_id);
+    let said_to_run: Vec<_> = items
+        .iter()
+        .filter(|item| item.running)
+        .map(|item| item.effect.clone())
+        .collect();
+    assert_eq!(said_to_run, still_run);
     let items = items
         .into_iter()
         .map(|item| (item.effect, item.status, item.ledger_complete))
@@ -244,7 +255,12 @@ async fn a_mixed_list_gets_one_reply_with_every_item_in_request_order() {
         } else {
             Some(guard)
         };
-        let (items, body) = list_reply(&mut harness, 7).await;
+        let still_run = if finishes {
+            vec![]
+        } else {
+            vec![asked.clone()]
+        };
+        let (items, body) = list_reply(&mut harness, 7, &still_run).await;
         let (asked_item, wanted_body, took) = if finishes {
             (
                 (asked, EffectStatusKind::Recorded, true),
@@ -299,7 +315,7 @@ async fn a_list_of_running_changes_shares_one_hold() {
         guards.remove(0),
         b"one",
     );
-    let (items, body) = list_reply(&mut harness, 8).await;
+    let (items, body) = list_reply(&mut harness, 8, &asked[1..]).await;
     assert_took(started, HOLD);
     assert_eq!(body, b"one");
     assert_eq!(items.len(), 4);
@@ -324,7 +340,7 @@ async fn an_admitted_row_without_a_running_dispatch_is_answered_at_once() {
 
     let started = tokio::time::Instant::now();
     session.on_effect_status(orphan.clone()).await;
-    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &orphan);
+    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &orphan, false);
     assert_took(started, Duration::ZERO);
     drop(session);
     harness.cleanup();
@@ -341,7 +357,7 @@ async fn another_peers_running_change_with_the_same_id_delays_nothing() {
     let started = tokio::time::Instant::now();
     session.on_effect_status(asked.clone()).await;
     assert_eq!(waiting(&session.shared, "another-peer", &asked), Some(0));
-    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked);
+    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked, false);
     assert_took(started, Duration::ZERO);
     drop(session);
     harness.cleanup();
@@ -424,9 +440,9 @@ async fn a_drain_answers_held_queries_and_holds_no_new_ones() {
             }
             Release::Shutdown => session.shared.shutdown.cancel(),
         }
-        assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked);
+        assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked, true);
         session.on_effect_status(asked.clone()).await;
-        assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked);
+        assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &asked, true);
         assert_took(started, Duration::ZERO);
         drop(guard);
         drop(session);

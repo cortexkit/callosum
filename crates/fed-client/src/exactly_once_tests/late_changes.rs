@@ -50,6 +50,15 @@ async fn settled(client: &Client, effect: &EffectRef) -> SendLogState {
     .expect("the row is settled")
 }
 
+/// The computer can't tell the outcome, so the library asks for it at once.
+fn lost_result(effect: &EffectRef) -> (Vec<u8>, &'static [u8]) {
+    let header = call_frame_header(&effect.incarnation, effect.seq, "error", false, true, false);
+    (
+        header,
+        br#"{"code":"fed_dispatch_ambiguous","message":"local dispatch outcome is unknown"}"#,
+    )
+}
+
 /// One change, sent to a computer that hasn't answered yet.
 struct Unanswered {
     client: Arc<Client>,
@@ -175,9 +184,9 @@ async fn the_computers_own_late_deadline_leads_to_the_question_at_once() {
     unanswered.computer.asked_about(&unanswered.effect).await;
     assert_took(unanswered.start.elapsed(), PATIENCE + secs(1));
 
-    // The change still runs, so nobody knows its outcome.
-    let running = not_found(&unanswered.effect, false);
-    unanswered.computer.send(&running, b"").await;
+    // The computer isn't working on the change and has no outcome of it.
+    let lost = not_found(&unanswered.effect, false);
+    unanswered.computer.send(&lost, b"").await;
     assert!(matches!(
         settled(&unanswered.client, &unanswered.effect).await,
         SendLogState::Ambiguous
@@ -251,6 +260,55 @@ async fn a_lost_connection_ends_the_question_and_frees_the_next_session() {
     assert_took(lost.elapsed(), Duration::ZERO);
     next.send(&recorded(&effect), b"{}").await;
     opening.await.unwrap().unwrap();
+}
+
+/// The same while the caller of the change still waits.
+#[tokio::test(start_paused = true)]
+async fn a_lost_connection_ends_the_question_of_a_waiting_caller_too() {
+    let mut unanswered = Unanswered::start().await;
+    let (header, body) = lost_result(&unanswered.effect);
+    unanswered.computer.send(&header, body).await;
+    unanswered.computer.asked_about(&unanswered.effect).await;
+    unanswered.computer.hang_up();
+    let lost = Instant::now();
+    let (opening, mut next) = SlowComputer::connect(&unanswered.client, &unanswered.keys).await;
+    next.asked_about(&unanswered.effect).await;
+    assert_took(lost.elapsed(), Duration::ZERO);
+    next.send(&recorded(&unanswered.effect), b"done").await;
+    opening.await.unwrap().unwrap();
+    let (answer, verdict) = unanswered.pending.await.unwrap().unwrap();
+    assert_eq!(
+        (&answer.body[..], verdict),
+        (&b"done"[..], MutationVerdict::Ran)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_came_before_the_connection_broke_counts() {
+    for caller_waits in [true, false] {
+        let mut unanswered = Unanswered::start().await;
+        if caller_waits {
+            let (header, body) = lost_result(&unanswered.effect);
+            unanswered.computer.send(&header, body).await;
+        } else {
+            unanswered.give_up().await;
+        }
+        unanswered.computer.asked_about(&unanswered.effect).await;
+        let answer = recorded(&unanswered.effect);
+        unanswered.computer.send(&answer, b"done").await;
+        unanswered.computer.hang_up();
+        assert!(matches!(
+            settled(&unanswered.client, &unanswered.effect).await,
+            SendLogState::Recorded { body, .. } if body.as_deref() == Some(b"done")
+        ));
+        if caller_waits {
+            let (answer, verdict) = unanswered.pending.await.unwrap().unwrap();
+            assert_eq!(
+                (&answer.body[..], verdict),
+                (&b"done"[..], MutationVerdict::Ran)
+            );
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
