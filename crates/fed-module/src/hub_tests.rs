@@ -894,6 +894,162 @@ async fn hub_only_if_lone_refuses_a_computer_that_appears_after_a_lone_check() {
     assert!(f.shared.store.hub_read().unwrap().is_none());
 }
 
+async fn set_after_pairing(f: &InventoryFixture, selector: Value) -> HandlerOutcome {
+    let mut params = selector;
+    params["after_pairing"] = json!(true);
+    set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": params}),
+        |_| async { panic!("a choice after a pairing must not reach confirmation") },
+    )
+    .await
+}
+
+/// The pairing with `computer` that a person here confirmed `ago_ms` ago.
+fn confirmed_pairing(f: &InventoryFixture, computer: PublicKey, ago_ms: i64, end_detail: &str) {
+    let ended = i64::try_from(fed_core::time::now_ms()).unwrap() - ago_ms;
+    rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+                 opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
+             VALUES ((SELECT COALESCE(MAX(generation), 0) + 1 FROM cpair_windows), ?1, 'dialer', 0,
+                 1, 2, 'granted', ?2, ?3)",
+            rusqlite::params![computer.to_hex(), end_detail, ended],
+        )
+        .unwrap();
+}
+
+/// This computer is its own hub since its setup, and `peer()` is paired.
+fn paired_with_own_hub(name: &str) -> InventoryFixture {
+    let f = InventoryFixture::new(name, peer());
+    let own = f.runtime.own_fingerprint();
+    f.shared.store.hub_set_self_unconfirmed(&own).unwrap();
+    add_hub_test_roster_row(&f, DeviceClass::Computer, LocalTrust::Verified);
+    f.runtime.publish_roster_entry_startup(
+        peer(),
+        f.shared.store.roster_entry(peer()).unwrap().unwrap(),
+    );
+    f
+}
+
+#[tokio::test]
+async fn hub_after_pairing_joins_the_computer_just_paired_without_a_question() {
+    let f = paired_with_own_hub("hub-after-pairing");
+    confirmed_pairing(&f, peer(), 1_000, "typed");
+    let own = f.runtime.own_fingerprint();
+    let to_peer = json!({"fingerprint": peer().fingerprint()});
+
+    assert_hub_set_succeeded(set_after_pairing(&f, to_peer.clone()).await);
+    let chosen = f.shared.store.hub_read().unwrap().unwrap();
+    assert_eq!(chosen, announcement(&peer().fingerprint(), 2, &own));
+    // The same call after a lost answer changes nothing more.
+    assert_hub_set_succeeded(set_after_pairing(&f, to_peer).await);
+    assert_eq!(f.shared.store.hub_read().unwrap(), Some(chosen.clone()));
+
+    // Back to itself only when the other computer names this one.
+    let back = json!({"self": true});
+    assert_eq!(
+        code(set_after_pairing(&f, back.clone()).await),
+        "fed_hub_confirmation_required"
+    );
+    receive(&f, peer(), announcement(&own, 2, &peer().fingerprint()));
+    assert_eq!(f.shared.store.hub_read().unwrap(), Some(chosen));
+    assert_hub_set_succeeded(set_after_pairing(&f, back.clone()).await);
+    assert_eq!(
+        f.shared.store.hub_read().unwrap(),
+        Some(announcement(&own, 3, &own))
+    );
+    // Once settled, every further change asks.
+    let to_peer = json!({"fingerprint": peer().fingerprint()});
+    assert_eq!(
+        code(set_after_pairing(&f, to_peer).await),
+        "fed_hub_confirmation_required"
+    );
+}
+
+#[tokio::test]
+async fn hub_after_pairing_asks_when_the_yes_to_the_pairing_does_not_cover_it() {
+    let other = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    let five_minutes = i64::try_from(AFTER_PAIRING_LIFETIME.as_millis()).unwrap();
+    type Prepare = Box<dyn Fn(&InventoryFixture)>;
+    let cases: [(&str, Prepare); 7] = [
+        ("no-pairing-by-code", Box::new(|_| {})),
+        (
+            "too-long-ago",
+            Box::new(move |f| confirmed_pairing(f, peer(), five_minutes, "prompt")),
+        ),
+        (
+            "clock-set-back",
+            Box::new(|f| confirmed_pairing(f, peer(), -60_000, "prompt")),
+        ),
+        (
+            "withdrawn",
+            Box::new(|f| confirmed_pairing(f, peer(), 1_000, crate::store::GRANT_WITHDRAWN)),
+        ),
+        (
+            "another-computer",
+            Box::new(move |f| confirmed_pairing(f, other, 1_000, "prompt")),
+        ),
+        (
+            "chosen-by-a-person-before",
+            Box::new(|f| {
+                confirmed_pairing(f, peer(), 1_000, "prompt");
+                let own = f.runtime.own_fingerprint();
+                f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+            }),
+        ),
+        (
+            "another-computer-has-joined",
+            Box::new(move |f| {
+                confirmed_pairing(f, peer(), 1_000, "prompt");
+                f.shared
+                    .store
+                    .roster_upsert(other, RosterEntry::local(LocalTrust::Verified, 1))
+                    .unwrap();
+                rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",
+                        [other.to_hex()],
+                    )
+                    .unwrap();
+            }),
+        ),
+    ];
+    for (name, prepare) in cases {
+        let f = paired_with_own_hub(&format!("hub-after-pairing-{name}"));
+        prepare(&f);
+        let before = f.shared.store.hub_read().unwrap();
+        let refused = set_after_pairing(&f, json!({"fingerprint": peer().fingerprint()})).await;
+        assert_eq!(code(refused), "fed_hub_confirmation_required", "{name}");
+        assert_eq!(f.shared.store.hub_read().unwrap(), before, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn hub_after_pairing_takes_only_one_computer_as_its_selector() {
+    for params in [
+        json!({"after_pairing": true}),
+        json!({"clear": true, "after_pairing": true}),
+        json!({"self": false, "after_pairing": true}),
+        json!({"self": true, "after_pairing": false}),
+        json!({"fingerprint": A, "after_pairing": "true"}),
+        json!({"self": true, "only_if_lone": true, "after_pairing": true}),
+        json!({"fingerprint": A, "self": true, "after_pairing": true}),
+    ] {
+        let answer = set_with(
+            None,
+            Some(&Principal::Direct),
+            &json!({"params": params}),
+            |_| async { panic!("validation must not reach confirmation") },
+        )
+        .await;
+        assert_eq!(code(answer), "fed_bad_request", "params: {params}");
+    }
+}
+
 #[tokio::test]
 async fn hub_only_if_lone_accepts_only_the_exact_self_selector() {
     for params in [
@@ -2161,6 +2317,32 @@ async fn hub_set_vectors_production_matches_published_samples() {
         sample(Some(&lone), setup.clone(), no_prompt).await,
     );
 
+    // The same computer pairs with another one.
+    let lone_own = lone.runtime.own_fingerprint();
+    let join = json!({"fingerprint": peer.fingerprint(), "after_pairing": true});
+    add_hub_test_roster_row(&lone, DeviceClass::Computer, LocalTrust::Verified);
+    lone.runtime
+        .publish_roster_entry_startup(peer, lone.shared.store.roster_entry(peer).unwrap().unwrap());
+    cases.insert(
+        "after_pairing_not_covered".into(),
+        sample(Some(&lone), join.clone(), no_prompt).await,
+    );
+    confirmed_pairing(&lone, peer, 1_000, "prompt");
+    cases.insert(
+        "after_pairing_joins".into(),
+        sample(Some(&lone), join, no_prompt).await,
+    );
+    receive(&lone, peer, announcement(&lone_own, 2, &peer.fingerprint()));
+    cases.insert(
+        "after_pairing_steps_back".into(),
+        sample(
+            Some(&lone),
+            json!({"self": true, "after_pairing": true}),
+            no_prompt,
+        )
+        .await,
+    );
+
     let row = f
         .shared
         .store
@@ -2197,6 +2379,11 @@ async fn hub_set_vectors_production_matches_published_samples() {
             "misused_only_if_lone",
             Some(&f),
             json!({"clear": true, "only_if_lone": true}),
+        ),
+        (
+            "misused_after_pairing",
+            Some(&f),
+            json!({"clear": true, "after_pairing": true}),
         ),
         ("not_ready", None, clear.clone()),
     ] {
@@ -2253,7 +2440,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
 
     let vectors =
-        json!({"version": "hub-set-v2", "operation": crate::HUB_SET_OPERATION, "cases": cases});
+        json!({"version": "hub-set-v3", "operation": crate::HUB_SET_OPERATION, "cases": cases});
     let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
     if let Some(output) = std::env::var_os("HUB_SET_VECTOR_OUTPUT") {
         let output = std::path::PathBuf::from(output);
@@ -2261,7 +2448,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
         std::fs::write(output.join("cases.json"), &bytes).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/hub-set-v2/cases.json");
+            .join("../../test-vectors/hub-set-v3/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }

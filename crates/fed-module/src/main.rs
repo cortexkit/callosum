@@ -297,8 +297,9 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
 /// `hosts_third_party_code` is declared `false`, which the daemon requires
 /// before it marks a spawn first-party. Connected Devices runs only its own
 /// code. The two fixed system tools it reads on macOS (`/sbin/ifconfig` and
-/// `/sbin/route`, see `system_tool_command`) run by absolute path with its
-/// daemon credential removed, so they hold none of its authority.
+/// `/sbin/route`, see `child_command`) run by absolute path with its
+/// daemon credential removed, so they hold none of its authority. The command
+/// line, which isn't the module, starts the service's own `ck` the same way.
 ///
 /// `bindings` is NOT declared. The store lives at
 /// `$XDG_DATA_HOME/cortexkit/callosum/store.db` -- one per MACHINE, holding
@@ -379,6 +380,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         "push-seal/v3".into(),
         // Fleet denies and their lifts are signed, delivered and published.
         "fleet-deny/v1".into(),
+        fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
     ];
@@ -4048,6 +4050,7 @@ mod tests {
             "signature-list/v1",
             "push-seal/v3",
             "fleet-deny/v1",
+            "hub-set-after-pairing/v1",
             "presence-request/v1",
             "presence-request-any/v1",
             "presence-request-review/v1",

@@ -25,6 +25,13 @@ pub(crate) struct HubTarget {
     peer: Option<(PublicKey, RosterEntry)>,
 }
 
+/// What a write of the hub choice did.
+enum Committed {
+    Changed,
+    Unchanged,
+    Refused(subc_client_rs::HandlerOutcome),
+}
+
 pub async fn read_hub_identity(
     client: &dyn crate::subc::LocalManagementCall,
 ) -> Result<Option<HubPin>, String> {
@@ -381,6 +388,40 @@ impl RendezvousRuntime {
         }
     }
 
+    /// Choose the hub right after a pairing without asking again, if the store
+    /// finds that the person's yes to the pairing covers it.
+    pub(crate) async fn hub_set_after_pairing(
+        &self,
+        fingerprint: String,
+    ) -> subc_client_rs::HandlerOutcome {
+        let lookup = self.clone();
+        let target = match crate::blocking::run_blocking("hub target lookup", move || {
+            lookup.hub_target(Some(fingerprint))
+        })
+        .await
+        {
+            Ok(Ok(target)) => target,
+            Ok(Err(refusal)) => return refusal,
+            Err(_) => {
+                return crate::sharing::error("fed_target_unavailable", "could not read hub target")
+            }
+        };
+        self.commit_target(target, |store, own, peer| {
+            use crate::hub::AfterPairingChoice;
+            match store.hub_set_after_pairing(own, peer, unix_now_ms())? {
+                AfterPairingChoice::AlreadySelected => Ok(Committed::Unchanged),
+                AfterPairingChoice::Chosen => Ok(Committed::Changed),
+                AfterPairingChoice::ConfirmationRequired => {
+                    Ok(Committed::Refused(crate::sharing::error(
+                        "fed_hub_confirmation_required",
+                        "the pairing doesn't cover this hub choice; confirm it",
+                    )))
+                }
+            }
+        })
+        .await
+    }
+
     pub(crate) fn hub_target(
         &self,
         fingerprint: Option<String>,
@@ -454,6 +495,29 @@ impl RendezvousRuntime {
     }
 
     pub(crate) async fn hub_commit(&self, target: HubTarget) -> subc_client_rs::HandlerOutcome {
+        let fingerprint = target.fingerprint.clone();
+        self.commit_target(target, move |store, own, peer| {
+            Ok(if store.hub_set(fingerprint.as_deref(), own, peer)? {
+                Committed::Changed
+            } else {
+                Committed::Refused(crate::sharing::error(
+                    "fed_not_paired",
+                    "hub is no longer paired",
+                ))
+            })
+        })
+        .await
+    }
+
+    /// Run `write` in step with the target computer's other publications, and
+    /// only if its pairing is still the one that `target` was read from.
+    async fn commit_target(
+        &self,
+        target: HubTarget,
+        write: impl FnOnce(&FedStore, &str, Option<PublicKey>) -> Result<Committed, StoreError>
+            + Send
+            + 'static,
+    ) -> subc_client_rs::HandlerOutcome {
         let runtime = self.clone();
         let peer = target.peer.as_ref().map(|(peer, _)| *peer);
         let work = move || {
@@ -465,16 +529,18 @@ impl RendezvousRuntime {
                     "pairing changed during confirmation",
                 );
             }
-            match runtime.shared.store.hub_set(
-                target.fingerprint.as_deref(),
-                &runtime.shared.keypair.public().fingerprint(),
-                target.peer.as_ref().map(|(key, _)| *key),
-            ) {
-                Ok(true) => {
-                    runtime.shared.health.own_record_sessions().record_changed();
-                    subc_client_rs::HandlerOutcome::Response(b"{}".to_vec())
+            match write(&runtime.shared.store, &runtime.own_fingerprint(), peer) {
+                Ok(committed) => {
+                    if matches!(committed, Committed::Changed) {
+                        runtime.shared.health.own_record_sessions().record_changed();
+                    }
+                    match committed {
+                        Committed::Refused(refusal) => refusal,
+                        Committed::Changed | Committed::Unchanged => {
+                            subc_client_rs::HandlerOutcome::Response(b"{}".to_vec())
+                        }
+                    }
                 }
-                Ok(false) => crate::sharing::error("fed_not_paired", "hub is no longer paired"),
                 Err(_) => {
                     crate::sharing::error("fed_target_unavailable", "could not save hub choice")
                 }

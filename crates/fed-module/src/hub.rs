@@ -13,6 +13,22 @@ pub(crate) enum UnconfirmedSelfChoice {
     ConfirmationRequired,
 }
 
+/// What became of a hub choice that asked to go without a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterPairingChoice {
+    AlreadySelected,
+    Chosen,
+    ConfirmationRequired,
+}
+
+/// How long after a person confirmed a pairing the choice of the hub between
+/// the two computers can go without a second question.
+pub(crate) const AFTER_PAIRING_LIFETIME: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
+
+/// The capability for `after_pairing` in `callosum.hub_set`.
+pub const HUB_SET_AFTER_PAIRING_CAPABILITY: &str = "hub-set-after-pairing/v1";
+
 /// The hub computer sees its own choice before ck-bus has published a pin:
 /// ck-bus sets up the hub only after it reads `source: "self"`, and the pin
 /// exists only after that setup. So a self choice without a pin omits
@@ -221,7 +237,18 @@ where
         return crate::sharing::error("fed_bad_request", "choose exactly one hub selector");
     };
     let only_if_lone = params.contains_key("only_if_lone");
-    if only_if_lone {
+    let after_pairing = params.contains_key("after_pairing");
+    if after_pairing {
+        if params.len() != 2
+            || params.get("after_pairing") != Some(&Value::Bool(true))
+            || !(params.contains_key("fingerprint") || params.get("self") == Some(&json!(true)))
+        {
+            return crate::sharing::error(
+                "fed_bad_request",
+                "after_pairing must be true and used with only fingerprint or self: true",
+            );
+        }
+    } else if only_if_lone {
         if params.len() != 2
             || params.get("self") != Some(&Value::Bool(true))
             || params.get("only_if_lone") != Some(&Value::Bool(true))
@@ -241,6 +268,18 @@ where
         // Setup must not fall through to confirmation. The write transaction
         // decides whether any computer or hub choice is already recorded.
         return runtime.hub_set_self_unconfirmed().await;
+    }
+    if after_pairing {
+        let fingerprint = match params.get("fingerprint") {
+            None => runtime.own_fingerprint(),
+            Some(fingerprint) => match fingerprint.as_str().filter(|fp| valid_machine_id(fp)) {
+                Some(fingerprint) => fingerprint.into(),
+                None => return crate::sharing::error("fed_bad_request", "invalid hub selector"),
+            },
+        };
+        // Never falls through to the question: a caller that gets the refusal
+        // can ask the person in the ordinary way, and say so first.
+        return runtime.hub_set_after_pairing(fingerprint).await;
     }
     let fingerprint = if params.get("clear") == Some(&json!(true)) {
         None

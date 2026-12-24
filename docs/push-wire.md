@@ -4604,6 +4604,32 @@ Otherwise, if any choice or computer record exists, it returns
 `fed_hub_confirmation_required` without writing. `only_if_lone` is valid
 only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
 
+Right after a pairing, `{"fingerprint":"<32 hex>","after_pairing":true}` joins the
+other computer without a question, because the person has just confirmed the
+pairing. It goes through only if all of this is true:
+
+- A person confirmed the pairing with exactly this computer here, by the code
+  that both computers showed, less than five minutes ago. A computer that came
+  through an introduction (fed-wire §3.12) doesn't count.
+- This computer is still its own hub by its very first choice.
+- No other computer has joined it.
+
+Callosum can't tell whether this computer has something of its own. A caller sends
+`after_pairing` only if it has checked that there is nothing.
+
+`{"self":true,"after_pairing":true}` steps back to this computer. It goes through
+only if this computer has just joined the other one in this way, the other one
+names this computer as its hub, and the same five minutes haven't passed. Two
+computers that join each other at the same moment need that: one of them steps back.
+
+`after_pairing` never prompts. If the pairing doesn't cover the choice, the answer is
+`fed_hub_confirmation_required` and nothing changes; the caller can then ask in the
+ordinary way, without `after_pairing`. If the choice is already in place, the answer
+is `{}`. `after_pairing` is valid only as `true` with exactly one of `fingerprint` and
+`self: true`; all other uses return `fed_bad_request`. A Connected Devices that takes
+it has `hub-set-after-pairing/v1` in its manifest's `capabilities.provides`. An older
+one refuses it with `fed_bad_request`.
+
 A refusal leaves the choice unchanged. A missing confirmation is refused as in
 [Why a confirmation is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon
 refuses without prompting (`operator_presence_unavailable` with reason
