@@ -8,13 +8,18 @@
 //!
 //! Both roles run [`run_session`] once their handshake is done. The acceptor
 //! gets there from the ordinary listener (or a relay grant) through
-//! [`try_accept`], which follows the §3.8 responder order; the dialer gets
-//! there from [`dial_loop`], which tries the target's candidates and the relay
-//! until one attempt owns the window.
+//! [`try_accept_trial`], which follows the §3.8 responder order; the dialer gets
+//! there from [`dial_loop`], which tries the target's direct addresses and the
+//! relay beside each other until one attempt owns the window.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex as StdMutex, OnceLock},
+    collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
     time::Duration,
 };
 
@@ -30,7 +35,7 @@ use fed_core::{
 use serde::Serialize;
 use subc_protocol::MachineId;
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite},
     sync::{oneshot, watch},
     time::Instant,
 };
@@ -38,7 +43,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     qr_pairing::now_ms,
-    rdv_relay::{RelayControlHandle, RelayGrantTicket, RelayNoiseRole},
+    rdv_relay::{
+        RelayCarrier, RelayControlError, RelayControlHandle, RelayDialError, RelayGrantTicket,
+        RelayNoiseRole,
+    },
     store::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, FedStore, OldDevice},
 };
 
@@ -47,6 +55,11 @@ use crate::{
 pub(crate) const HOLD_DEADLINE: Duration = fed_core::transport::HANDSHAKE_TIMEOUT;
 /// Pause between dial passes while no attempt owns the window.
 const DIAL_RETRY: Duration = Duration::from_secs(2);
+/// How long the direct addresses are tried before the relay is asked, too. Two
+/// computers in one network need no relay, and one of them answers well within
+/// this time. Computers in different networks only know useless private
+/// addresses of each other, and each of those can take its whole budget.
+const RELAY_HEAD_START: Duration = Duration::from_secs(2);
 /// The relay is asked for a pipe at most this often while dialing.
 const RELAY_RETRY: Duration = Duration::from_secs(10);
 /// How long the dialer waits in a pipe for the other computer. That one can
@@ -54,6 +67,11 @@ const RELAY_RETRY: Duration = Duration::from_secs(10);
 /// empty until its grant ends after a minute. So the dialer soon asks for a new
 /// one: two people never start at the same moment.
 const RELAY_PEER_WAIT: Duration = Duration::from_secs(10);
+/// How often the acceptor tries again to hold its window for a handshake from
+/// a relay pipe, while another connection holds it.
+const HOLD_RETRY: Duration = Duration::from_millis(200);
+/// How long the account service has to grant a relay pipe.
+const RELAY_GRANT_WAIT: Duration = Duration::from_secs(10);
 /// A direct dial's connect and handshake each get this long.
 const DIRECT_DIAL_BUDGET: Duration = Duration::from_secs(5);
 /// A frame write gets this long before the session is treated as lost.
@@ -200,6 +218,201 @@ struct LiveWindow {
     /// attempt's state must not be overwritten. The lock is held across
     /// each update and the status publish that goes with it.
     attempts: StdMutex<u64>,
+    /// Cancelled once an acceptor attempt owns the window.
+    taken: CancellationToken,
+    /// Ends the wait for the hold in the setup of the newest relay grant.
+    relay_wait: StdMutex<CancellationToken>,
+    /// Why ways to the other computer didn't work, as far as the log says so
+    /// already. The dialer tries again every few seconds, so each reason gets
+    /// one line per window.
+    logged: StdMutex<HashSet<String>>,
+}
+
+impl LiveWindow {
+    /// The token that ends the wait of a relay grant that just came. The grant
+    /// before it stops waiting: the dialer asks for a new pipe only after it
+    /// gave up the old one.
+    fn newest_relay_wait(&self) -> CancellationToken {
+        let newest = CancellationToken::new();
+        let mut current = self.relay_wait.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *current, newest.clone()).cancel();
+        newest
+    }
+
+    /// Whether the log of this window doesn't have `reason` yet.
+    fn is_new_reason(&self, reason: String) -> bool {
+        self.logged
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(reason)
+    }
+
+    fn log_relay_failure(&self, failure: &RelayFailure) {
+        if !self.is_new_reason(failure.log_key()) {
+            return;
+        }
+        let window_id = self.window.id;
+        let RelayFailure {
+            reason,
+            code,
+            detail,
+        } = failure;
+        let (code, detail) = (code.as_deref(), detail.as_deref());
+        match self.window.role {
+            Role::Dialer => tracing::info!(target: "runtime", window_id, reason, code, detail,
+                "the relay did not connect a computer pairing; trying again"),
+            Role::Acceptor => tracing::info!(target: "runtime", window_id, reason, code, detail,
+                "the relay connection of a computer pairing failed; waiting for the next one"),
+        }
+    }
+}
+
+/// How a connection reaches the other computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Via {
+    Direct,
+    Relay,
+}
+
+impl Via {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
+}
+
+/// Why the relay didn't connect the two computers, in a form that the log may
+/// show. The texts of the errors behind it can have the relay's URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelayFailure {
+    reason: &'static str,
+    /// The refusal code of the account service, or the relay's close code.
+    code: Option<String>,
+    detail: Option<String>,
+}
+
+impl RelayFailure {
+    fn because(reason: &'static str) -> Self {
+        Self {
+            reason,
+            code: None,
+            detail: None,
+        }
+    }
+
+    fn from_control(error: &RelayControlError) -> Self {
+        Self::because(match error {
+            RelayControlError::Refused { code, message, .. } => {
+                return Self {
+                    reason: "refused_by_service",
+                    code: Some(loggable_code(code)),
+                    detail: Some(loggable_text(message)),
+                }
+            }
+            RelayControlError::Unavailable | RelayControlError::Disconnected => {
+                "no_account_connection"
+            }
+            RelayControlError::DuplicatePending => "request_already_open",
+            RelayControlError::Protocol(_) => "service_protocol",
+            RelayControlError::GrantWaitExpired => "no_grant_in_time",
+            RelayControlError::AdmissionRefused => "not_admitted",
+        })
+    }
+
+    fn from_dial(error: &RelayDialError) -> Self {
+        Self::because(match error {
+            RelayDialError::RelayClosed {
+                code,
+                reason,
+                stage,
+            } => {
+                return Self {
+                    reason: "relay_closed",
+                    code: code.map(|code| code.to_string()),
+                    detail: Some(match reason {
+                        Some(reason) => format!("{} during {stage}", loggable_text(reason)),
+                        None => format!("during {stage}"),
+                    }),
+                }
+            }
+            RelayDialError::BadGrant(_) => "unusable_grant",
+            RelayDialError::WebSocket(_) => "relay_connection_failed",
+            RelayDialError::Protocol(_) => "relay_protocol",
+            RelayDialError::Terminal(_) => "account_ended",
+            RelayDialError::ReadyTimeout => "other_computer_absent",
+            RelayDialError::Pop(_) | RelayDialError::PopProvider(_) => "key_proof_failed",
+            RelayDialError::Noise(_) | RelayDialError::NoiseProvider(_) => "handshake_failed",
+        })
+    }
+
+    /// Why a handshake in an open pipe failed.
+    fn from_handshake(error: &TransportError) -> Self {
+        let detail = match error {
+            TransportError::HandshakeTimeout => "no answer in time",
+            TransportError::WsClosed { .. } => "the pipe closed",
+            // How the other computer's zero-byte refusal reads.
+            TransportError::Io(_) => "the connection ended",
+            TransportError::Provider(_) => "this computer's key could not be used",
+            _ => "a message was not valid",
+        };
+        Self {
+            reason: "handshake_failed",
+            code: None,
+            detail: Some(detail.into()),
+        }
+    }
+
+    /// What makes this reason a different one from those in the log. A number
+    /// in the service's text, such as the seconds to wait, doesn't.
+    fn log_key(&self) -> String {
+        let detail: String = self
+            .detail
+            .iter()
+            .flat_map(|detail| detail.chars())
+            .filter(|c| !c.is_ascii_digit())
+            .collect();
+        let code = self.code.as_deref().unwrap_or_default();
+        format!("relay {} {code} {detail}", self.reason)
+    }
+}
+
+/// A code that the account service sent, if it is one lowercase word.
+fn loggable_code(code: &str) -> String {
+    let word = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'));
+    if word { code } else { "unrecognized" }.into()
+}
+
+/// A sentence from the account service for the log: one short line, without
+/// the words that could be a URL, a network address, a key or a token.
+fn loggable_text(text: &str) -> String {
+    const LONGEST: usize = 200;
+    // A key or a token is longer than the words of a sentence.
+    const LONGEST_WORD: usize = 24;
+    let hidden = |word: &str| {
+        // Host names and network addresses go on after a dot or a colon, while
+        // a sentence has a space there.
+        let goes_on = word
+            .as_bytes()
+            .windows(2)
+            .any(|pair| matches!(pair, [b'.' | b':', next] if next.is_ascii_alphanumeric()));
+        goes_on
+            || word.contains("://")
+            || word.contains("::")
+            || word.chars().count() > LONGEST_WORD
+    };
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| match hidden(word) {
+            true => "(hidden)".into(),
+            false => display_safe(word),
+        })
+        .collect();
+    words.join(" ").chars().take(LONGEST).collect()
 }
 
 /// Why `callosum.pairing_computer_open` refused.
@@ -304,6 +517,11 @@ pub(crate) struct TestHooks {
     /// Acceptor attempts that released their hold without `pair_commit`
     /// and have finished publishing.
     pub(crate) hold_lapses_settled: std::sync::atomic::AtomicUsize,
+    /// How long the direct addresses are tried before the relay, in place of
+    /// [`RELAY_HEAD_START`].
+    pub(crate) relay_head_start: StdMutex<Option<Duration>>,
+    /// Relay setups that found the window held and wait for it now.
+    pub(crate) hold_waits: std::sync::atomic::AtomicIsize,
 }
 
 impl CpairHub {
@@ -318,6 +536,34 @@ impl CpairHub {
             return deadline;
         }
         HOLD_DEADLINE
+    }
+
+    fn relay_head_start(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(head_start) = *self
+            .test_hooks
+            .relay_head_start
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return head_start;
+        }
+        RELAY_HEAD_START
+    }
+
+    /// Whether the store has the window open, so that no attempt holds or
+    /// owns it.
+    async fn window_is_open(&self, id: i64) -> bool {
+        let store = Arc::clone(&self.store);
+        crate::blocking::run_blocking("pairing window state", move || {
+            store
+                .cpair_window(id, now_ms())
+                .ok()
+                .flatten()
+                .is_some_and(|row| row.state == CpairState::Open)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     fn shutting_down(&self) -> bool {
@@ -500,6 +746,9 @@ impl CpairHub {
             cancel,
             answer: StdMutex::new(None),
             attempts: StdMutex::new(0),
+            taken: CancellationToken::new(),
+            relay_wait: StdMutex::new(CancellationToken::new()),
+            logged: StdMutex::new(HashSet::new()),
         });
         self.live().insert(row.id, Arc::clone(&live));
         tracing::info!(target: "runtime", window_id = row.id, peer_id = %row.target.fingerprint(),
@@ -790,59 +1039,135 @@ impl CpairHub {
         }
         // The grant's window: replacing or cancelling it, or shutdown, ends
         // the pipe's setup too.
-        let Some(cancel) = self
+        let Some(live) = self
             .live()
             .values()
             .find(|live| live.window.role == Role::Acceptor && live.window.target == peer)
-            .map(|live| live.cancel.clone())
+            .cloned()
         else {
             return;
         };
+        let wait_end = live.newest_relay_wait();
         let hub = Arc::clone(self);
         let keypair = Arc::clone(&config.keypair);
         self.tasks.spawn(async move {
-            let accepted_at = Instant::now();
-            let store = Arc::clone(&hub.store);
-            let setup = async {
-                let mut carrier = match crate::rdv_relay::connect_relay_carrier_for_pairing(
-                    &keypair,
-                    peer,
-                    &ticket,
-                    Some(&store),
-                )
-                .await
-                {
-                    Ok(carrier) => carrier,
-                    Err(error) => {
-                        tracing::debug!(target: "runtime", %error,
-                            "the relay connection for a computer pairing failed");
-                        return None;
-                    }
-                };
-                let accepted = tokio::time::timeout(HOLD_DEADLINE, async {
-                    let message1 =
-                        fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut carrier)
-                            .await
-                            .ok()?;
-                    // A relay pipe isn't charged to the listener's limits: the
-                    // rendezvous service granted it for this window's key.
-                    try_accept(&mut carrier, &message1, &keypair, &hub, accepted_at, true).await
-                })
-                .await
-                .ok()
-                .flatten()?;
-                Some((carrier, accepted))
-            };
             // Setup stops at once when the window ends. An accepted session
             // watches the same token itself and releases its hold.
             let accepted = tokio::select! {
-                () = cancel.cancelled() => return,
-                accepted = setup => accepted,
+                () = live.cancel.cancelled() => return,
+                accepted = hub.accept_over_relay(&keypair, &ticket, &live, &wait_end) => accepted,
             };
-            if let Some((carrier, (noise, accepted))) = accepted {
-                run_accepted(hub, carrier, noise, accepted).await;
+            match accepted {
+                Ok((carrier, noise, accepted)) => run_accepted(hub, carrier, noise, accepted).await,
+                Err(RelaySetupEnd::Failed(failure)) => {
+                    // While another connection holds or owns the window, the
+                    // dialer dropped this one on purpose.
+                    if hub.window_is_open(live.window.id).await {
+                        live.log_relay_failure(&failure);
+                    }
+                }
+                Err(RelaySetupEnd::StillHeld) => {
+                    live.log_relay_failure(&RelayFailure::because("window_held"));
+                }
+                Err(RelaySetupEnd::NotNeeded) => {}
             }
         });
+    }
+
+    /// Open the pipe of `ticket` and answer the handshake in it.
+    ///
+    /// Another connection of the same dialer can hold the window: a direct one
+    /// whose message 2 got lost on its way, for example. The dialer gives that
+    /// one up soon, so this handshake waits for the hold, for as long as it
+    /// could still use it. That is safe only here, not in the listener: the
+    /// account service granted this pipe for the window's own key, so nobody
+    /// else can occupy the wait.
+    async fn accept_over_relay(
+        &self,
+        keypair: &Arc<DeviceKeypair>,
+        ticket: &RelayGrantTicket,
+        live: &LiveWindow,
+        wait_end: &CancellationToken,
+    ) -> Result<(RelayCarrier, NoiseSession, CpairAccepted), RelaySetupEnd> {
+        let failed = |reason| RelaySetupEnd::Failed(RelayFailure::because(reason));
+        let accepted_at = Instant::now();
+        let mut carrier = crate::rdv_relay::connect_relay_carrier_for_pairing(
+            keypair,
+            live.window.target,
+            ticket,
+            Some(&self.store),
+        )
+        .await
+        .map_err(|error| RelaySetupEnd::Failed(RelayFailure::from_dial(&error)))?;
+        let deadline = Instant::now() + HOLD_DEADLINE;
+        let message1 = tokio::time::timeout_at(
+            deadline,
+            fed_core::transport::read_handshake_record::<MESSAGE_1_LEN>(&mut carrier),
+        )
+        .await
+        .map_err(|_| failed("other_computer_silent"))?
+        .map_err(|_| failed("other_computer_left"))?;
+        #[cfg(test)]
+        let mut waiting = None;
+        loop {
+            // A relay pipe isn't charged to the listener's limits: the
+            // rendezvous service granted it for this window's key.
+            let trial = try_accept_trial(&mut carrier, &message1, keypair, self, accepted_at, true);
+            match tokio::time::timeout_at(deadline, trial).await {
+                Ok(CpairTrial::Accepted(accepted)) => {
+                    let (noise, mut accepted) = *accepted;
+                    accepted.via = Via::Relay;
+                    return Ok((carrier, noise, accepted));
+                }
+                Ok(CpairTrial::RefusedAccountDevice) => {}
+                Ok(CpairTrial::Refused) => return Err(failed("handshake_refused")),
+                Err(_) => return Err(failed("handshake_timed_out")),
+            }
+            #[cfg(test)]
+            waiting.get_or_insert_with(|| HoldWaitCount::new(&self.test_hooks.hold_waits));
+            let mut unexpected = [0; 1];
+            tokio::select! {
+                biased;
+                () = live.taken.cancelled() => return Err(RelaySetupEnd::NotNeeded),
+                () = wait_end.cancelled() => return Err(RelaySetupEnd::NotNeeded),
+                () = tokio::time::sleep_until(accepted_at + self.hold_deadline()) => {
+                    return Err(RelaySetupEnd::StillHeld);
+                }
+                // The dialer sends nothing before it has message 2, so this
+                // ends only when the pipe does.
+                _ = carrier.read(&mut unexpected) => return Err(failed("other_computer_left")),
+                () = tokio::time::sleep(HOLD_RETRY) => {}
+            }
+        }
+    }
+}
+
+/// Why the setup of a relay grant gave no handshake.
+enum RelaySetupEnd {
+    Failed(RelayFailure),
+    /// Another connection held the window until this handshake's deadline.
+    StillHeld,
+    /// Another connection owns the window, or a newer grant came.
+    NotNeeded,
+}
+
+/// Counts a relay setup that waits for the hold, for tests, until it is
+/// dropped.
+#[cfg(test)]
+struct HoldWaitCount<'a>(&'a std::sync::atomic::AtomicIsize);
+
+#[cfg(test)]
+impl<'a> HoldWaitCount<'a> {
+    fn new(count: &'a std::sync::atomic::AtomicIsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+#[cfg(test)]
+impl Drop for HoldWaitCount<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -853,38 +1178,7 @@ pub(crate) struct CpairAccepted {
     hold_deadline: Instant,
     /// This attempt's number from [`CpairHub::begin_attempt`].
     attempt: u64,
-}
-
-/// The §3.8 responder order for a message 1 that both §3.6 trials refused.
-/// `None` means zero bytes: nothing was written to `stream`.
-///
-/// 1. The whole of message 1 is processed under the computer pairing
-///    prologue, from a fresh Noise state.
-/// 2. and 3. In one store transaction: the open window, in the acceptor
-///    role, must name exactly that initiator key, which must not be this
-///    computer's own and must still be a live device of the signed account
-///    list; then a provisional hold is taken, at most one per window.
-/// 4. Only then is message 2 sent.
-///
-/// `admitted` is the listener's failed-trial limiter verdict for this
-/// source: the trial runs either way, so a refusal costs the same work, but
-/// a limited source never gets a hold or message 2.
-///
-/// A hold that is taken but not handed back to the caller (a failure, or
-/// this future being dropped mid-way) is released at once on a best-effort
-/// basis, and in any case lapses in the store at its own deadline.
-pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    message1: &[u8; MESSAGE_1_LEN],
-    local: &Arc<DeviceKeypair>,
-    hub: &CpairHub,
-    accepted_at: Instant,
-    admitted: bool,
-) -> Option<(NoiseSession, CpairAccepted)> {
-    match try_accept_trial(stream, message1, local, hub, accepted_at, admitted).await {
-        CpairTrial::Accepted(accepted) => Some(*accepted),
-        CpairTrial::RefusedAccountDevice | CpairTrial::Refused => None,
-    }
+    via: Via,
 }
 
 /// How [`try_accept_trial`] ended.
@@ -903,7 +1197,23 @@ pub(crate) enum CpairTrial {
     Refused,
 }
 
-/// [`try_accept`], saying why a message 1 was refused.
+/// The §3.8 responder order for a message 1 that both §3.6 trials refused.
+///
+/// 1. The whole of message 1 is processed under the computer pairing
+///    prologue, from a fresh Noise state.
+/// 2. and 3. In one store transaction: the open window, in the acceptor
+///    role, must name exactly that initiator key, which must not be this
+///    computer's own and must still be a live device of the signed account
+///    list; then a provisional hold is taken, at most one per window.
+/// 4. Only then is message 2 sent.
+///
+/// `admitted` is the listener's failed-trial limiter verdict for this
+/// source: the trial runs either way, so a refusal costs the same work, but
+/// a limited source never gets a hold or message 2.
+///
+/// A hold that is taken but not handed back to the caller (a failure, or
+/// this future being dropped mid-way) is released at once on a best-effort
+/// basis, and in any case lapses in the store at its own deadline.
 pub(crate) async fn try_accept_trial<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     message1: &[u8; MESSAGE_1_LEN],
@@ -965,6 +1275,7 @@ pub(crate) async fn try_accept_trial<S: AsyncRead + AsyncWrite + Unpin>(
                     hold_token: token,
                     hold_deadline: accepted_at + hub.hold_deadline(),
                     attempt,
+                    via: Via::Direct,
                 },
             )))
         }
@@ -1013,6 +1324,7 @@ pub(crate) async fn run_accepted<S: AsyncRead + AsyncWrite + Unpin + Send>(
         attempt: uuid::Uuid::new_v4().to_string(),
         hold: Some((accepted.hold_token, accepted.hold_deadline)),
         acceptor_attempt: accepted.attempt,
+        via: accepted.via,
     };
     run_session(hub, stream, noise, spec).await;
 }
@@ -1028,6 +1340,7 @@ pub(crate) struct SessionSpec {
     /// The acceptor attempt's number from [`CpairHub::begin_attempt`]; 0
     /// for the dialer.
     pub acceptor_attempt: u64,
+    pub via: Via,
 }
 
 /// Whether an attempt took the window. Once one has, the dialer stops.
@@ -1177,6 +1490,7 @@ pub(crate) async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         window: spec.window,
         attempt: spec.attempt,
         acceptor_attempt: spec.acceptor_attempt,
+        via: spec.via,
         owned: false,
     };
     session.run(spec.hold).await;
@@ -1196,6 +1510,7 @@ struct Session<S> {
     window: CpairWindow,
     attempt: String,
     acceptor_attempt: u64,
+    via: Via,
     owned: bool,
 }
 
@@ -1240,6 +1555,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             }
             Err(_) => None,
         }
+    }
+
+    /// This attempt owns the window now.
+    fn took_window(&mut self) {
+        self.owned = true;
+        if let Some(live) = self.hub.live_window(self.id) {
+            live.taken.cancel();
+        }
+        tracing::info!(target: "runtime", window_id = self.id, via = self.via.as_str(),
+            "connected to the other computer for a computer pairing");
     }
 
     /// End the owned window: send `bye` (if any), record how it ended, and
@@ -1340,7 +1665,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             self.send(CpairFrame::Bye(ByeCode::Failed)).await;
             return;
         }
-        self.owned = true;
+        self.took_window();
         let deadline = claimed + Duration::from_millis(CONFIRM_DEADLINE_MS);
         let cancel = self.cancel_token();
         let h = self.noise.handshake_hash();
@@ -1466,6 +1791,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 }
                 tracing::debug!(target: "runtime", window_id = self.id,
                     "the hold on a computer pairing window lapsed without a commit; the window stays open");
+                let still_open =
+                    matches!(&ended, Some(Ok(Some(row))) if row.state == CpairState::Open);
+                if self.via == Via::Relay && still_open {
+                    if let Some(live) = self.hub.live_window(self.id) {
+                        live.log_relay_failure(&RelayFailure::because("no_pairing_started"));
+                    }
+                }
                 self.hub
                     .settle_hold_lapse(self.id, self.acceptor_attempt, ended);
                 #[cfg(test)]
@@ -1490,7 +1822,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         if !owned {
             return self.end_window_gone().await;
         }
-        self.owned = true;
+        self.took_window();
         let deadline = claimed + Duration::from_millis(CONFIRM_DEADLINE_MS);
         // Rule 3: durably consumed before pair_nonce is sent.
         if !self.consume().await {
@@ -1870,34 +2202,21 @@ enum GrantWait {
     Cancelled,
 }
 
-/// The dialer: try the target's direct candidates, then the relay, until
-/// one attempt owns the window or the window ends. The acceptor never runs
-/// this.
+/// The dialer: try the target's direct addresses and the relay, until one
+/// attempt owns the window or the window ends. The acceptor never runs this.
 async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
     let Some(config) = hub.config.get() else {
         return;
     };
     #[cfg(test)]
     let _running = DialLoopCount::new(&hub);
-    let window = live.window.clone();
+    let (id, target) = (live.window.id, live.window.target);
     let mut last_relay: Option<Instant> = None;
     loop {
         if live.cancel.is_cancelled() {
             return;
         }
-        let store = Arc::clone(&hub.store);
-        let id = window.id;
-        let target = window.target;
-        let still_open = crate::blocking::run_blocking("pairing dial window", move || {
-            store
-                .cpair_window(id, now_ms())
-                .ok()
-                .flatten()
-                .is_some_and(|row| row.state == CpairState::Open)
-        })
-        .await
-        .unwrap_or(false);
-        if !still_open {
+        if !hub.window_is_open(id).await {
             hub.publish_end(id).await;
             return;
         }
@@ -1913,9 +2232,7 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
             .unwrap_or_default();
         #[cfg(test)]
         let candidates = {
-            hub.test_hooks
-                .dial_passes
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hub.test_hooks.dial_passes.fetch_add(1, Ordering::SeqCst);
             hub.test_hooks
                 .direct_candidates
                 .lock()
@@ -1928,38 +2245,98 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         if !candidates.is_empty() || relay_due {
             hub.publish(id, WatchState::Connecting);
         }
-        for candidate in candidates {
-            if live.cancel.is_cancelled() {
+        // Setup gives way at once to the window ending (or shutdown).
+        let dialed = tokio::select! {
+            () = live.cancel.cancelled() => return,
+            dialed = dial_pass(&hub, config, &live, candidates, &mut last_relay) => dialed,
+        };
+        // The other way was dropped with the pass, so no second session can
+        // reach an attempt while this one runs.
+        if let Some((via, (stream, noise))) = dialed {
+            if attempt(&hub, &live.window, via, stream, noise).await == SessionResult::Owned {
                 return;
-            }
-            // Setup gives way at once to the window ending (or shutdown).
-            let dialed = tokio::select! {
-                () = live.cancel.cancelled() => return,
-                dialed = dial_direct(&config.keypair, target, &candidate) => dialed,
-            };
-            let Some((stream, noise)) = dialed else {
-                continue;
-            };
-            if attempt(&hub, &window, stream, noise).await == SessionResult::Owned {
-                return;
-            }
-        }
-        if relay_due {
-            last_relay = Some(Instant::now());
-            let dialed = tokio::select! {
-                () = live.cancel.cancelled() => return,
-                dialed = dial_relay(&hub, config, target) => dialed,
-            };
-            if let Some((stream, noise)) = dialed {
-                if attempt(&hub, &window, stream, noise).await == SessionResult::Owned {
-                    return;
-                }
             }
         }
         hub.publish(id, WatchState::WaitingForDevice);
         tokio::select! {
             () = live.cancel.cancelled() => return,
             () = tokio::time::sleep(DIAL_RETRY) => {}
+        }
+    }
+}
+
+/// A connection to the other computer after its Noise handshake.
+type Dialed = (Box<dyn CpairStream>, NoiseSession);
+
+/// Try the direct addresses once, one after the other, and the relay beside
+/// them. The first way with a finished handshake wins, and the other one is
+/// dropped. `last_relay` is when the relay was last asked for a pipe.
+async fn dial_pass(
+    hub: &CpairHub,
+    config: &CpairConfig,
+    live: &LiveWindow,
+    candidates: Vec<String>,
+    last_relay: &mut Option<Instant>,
+) -> Option<(Via, Dialed)> {
+    type Way<'a, T> = Option<Pin<Box<dyn Future<Output = T> + Send + 'a>>>;
+    /// The end of a way that runs. Without one, this waits forever.
+    async fn end_of<T>(way: &mut Way<'_, T>) -> T {
+        match way {
+            Some(way) => way.await,
+            None => std::future::pending().await,
+        }
+    }
+
+    let started = Instant::now();
+    let mut direct: Way<'_, Option<Dialed>> = None;
+    if !candidates.is_empty() {
+        direct = Some(Box::pin(dial_candidates(&config.keypair, live, candidates)));
+    }
+    let mut relay: Way<'_, Result<Dialed, RelayFailure>> = None;
+    loop {
+        let relay_from = match (&config.relay_control, &relay) {
+            (Some(control), None) => {
+                let due = last_relay.map_or(started, |at| at + RELAY_RETRY);
+                let from = match direct {
+                    Some(_) => due.max(started + hub.relay_head_start()),
+                    None => due,
+                };
+                Some((control, from))
+            }
+            _ => None,
+        };
+        if direct.is_none() && relay.is_none() {
+            // Nothing runs. The next pass asks for the relay if it's too early
+            // for that now.
+            relay_from.filter(|(_, from)| *from <= Instant::now())?;
+        }
+        tokio::select! {
+            biased;
+            dialed = end_of(&mut direct) => {
+                direct = None;
+                if let Some(dialed) = dialed {
+                    return Some((Via::Direct, dialed));
+                }
+            }
+            dialed = end_of(&mut relay) => {
+                relay = None;
+                match dialed {
+                    Ok(dialed) => return Some((Via::Relay, dialed)),
+                    Err(failure) => live.log_relay_failure(&failure),
+                }
+            }
+            control = async {
+                match relay_from {
+                    Some((control, from)) => {
+                        tokio::time::sleep_until(from).await;
+                        control
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                *last_relay = Some(Instant::now());
+                relay = Some(Box::pin(dial_relay(hub, config, control, live.window.target)));
+            }
         }
     }
 }
@@ -1994,6 +2371,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> CpairStream for T {}
 async fn attempt(
     hub: &Arc<CpairHub>,
     window: &CpairWindow,
+    via: Via,
     stream: Box<dyn CpairStream>,
     noise: NoiseSession,
 ) -> SessionResult {
@@ -2002,15 +2380,34 @@ async fn attempt(
         attempt: uuid::Uuid::new_v4().to_string(),
         hold: None,
         acceptor_attempt: 0,
+        via,
     };
     run_session(Arc::clone(hub), stream, noise, spec).await
+}
+
+/// Try the direct addresses one after the other.
+async fn dial_candidates(
+    keypair: &Arc<DeviceKeypair>,
+    live: &LiveWindow,
+    candidates: Vec<String>,
+) -> Option<Dialed> {
+    for candidate in &candidates {
+        if let Some(dialed) = dial_direct(keypair, live.window.target, candidate).await {
+            return Some(dialed);
+        }
+    }
+    if live.is_new_reason("direct".into()) {
+        tracing::info!(target: "runtime", window_id = live.window.id, count = candidates.len(),
+            "none of the direct addresses worked for a computer pairing; trying again");
+    }
+    None
 }
 
 async fn dial_direct(
     keypair: &Arc<DeviceKeypair>,
     target: PublicKey,
     addr: &str,
-) -> Option<(Box<dyn CpairStream>, NoiseSession)> {
+) -> Option<Dialed> {
     let mut stream = tokio::time::timeout(DIRECT_DIAL_BUDGET, tokio::net::TcpStream::connect(addr))
         .await
         .ok()?
@@ -2026,38 +2423,44 @@ async fn dial_direct(
     Some((Box::new(stream), noise))
 }
 
-/// The pipe of `ticket` with both computers in it, or `None` if the other one
-/// hasn't come within `wait`.
+/// The pipe of `ticket` with both computers in it, or why there is none if the
+/// other one hasn't come within `wait`.
 async fn shared_pipe(
     keypair: &DeviceKeypair,
     target: PublicKey,
     ticket: &RelayGrantTicket,
     store: &Arc<FedStore>,
     wait: Duration,
-) -> Option<crate::rdv_relay::RelayCarrier> {
-    let pipe =
-        crate::rdv_relay::connect_relay_carrier_for_pairing(keypair, target, ticket, Some(store));
-    tokio::time::timeout(wait, pipe).await.ok()?.ok()
+) -> Result<RelayCarrier, RelayFailure> {
+    let opened = AtomicBool::new(false);
+    let pipe = crate::rdv_relay::connect_relay_carrier_noting_open(
+        keypair,
+        target,
+        ticket,
+        Some(store),
+        &opened,
+    );
+    match tokio::time::timeout(wait, pipe).await {
+        Ok(pipe) => pipe.map_err(|error| RelayFailure::from_dial(&error)),
+        Err(_) if opened.load(Ordering::SeqCst) => {
+            Err(RelayFailure::because("other_computer_absent"))
+        }
+        Err(_) => Err(RelayFailure::because("relay_connection_failed")),
+    }
 }
 
 async fn dial_relay(
     hub: &CpairHub,
     config: &CpairConfig,
+    control: &RelayControlHandle,
     target: PublicKey,
-) -> Option<(Box<dyn CpairStream>, NoiseSession)> {
-    let control = config.relay_control.as_ref()?;
-    let ticket =
-        match tokio::time::timeout(Duration::from_secs(10), control.request_grant(target)).await {
-            Ok(Ok(ticket)) => ticket,
-            Ok(Err(error)) => {
-                tracing::debug!(target: "runtime", %error,
-                    "could not get a relay connection for a computer pairing");
-                return None;
-            }
-            Err(_) => return None,
-        };
+) -> Result<Dialed, RelayFailure> {
+    let ticket = tokio::time::timeout(RELAY_GRANT_WAIT, control.request_grant(target))
+        .await
+        .map_err(|_| RelayFailure::because("no_grant_in_time"))?
+        .map_err(|error| RelayFailure::from_control(&error))?;
     if RelayNoiseRole::for_side(ticket.grant().side) != RelayNoiseRole::Initiator {
-        return None;
+        return Err(RelayFailure::because("unusable_grant"));
     }
     let mut carrier = shared_pipe(
         &config.keypair,
@@ -2073,8 +2476,8 @@ async fn dial_relay(
         target,
     )
     .await
-    .ok()?;
-    Some((Box::new(carrier), noise))
+    .map_err(|error| RelayFailure::from_handshake(&error))?;
+    Ok((Box::new(carrier), noise))
 }
 
 /// Whether an operator-confirmation refusal is the daemon saying this

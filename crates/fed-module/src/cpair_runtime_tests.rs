@@ -22,9 +22,8 @@ use rusqlite::OptionalExtension;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -275,7 +274,7 @@ impl Computer {
         );
         tokio::spawn(async move {
             let (stream, noise) = dial_direct(&keypair, window.target, &addr.to_string()).await?;
-            Some(attempt(&hub, &window, stream, noise).await)
+            Some(attempt(&hub, &window, Via::Direct, stream, noise).await)
         })
     }
 
@@ -283,7 +282,7 @@ impl Computer {
     /// connect, handshake and session the dial loop runs for one candidate.
     async fn dial(&self, window: &CpairWindow, addr: SocketAddr) -> Option<SessionResult> {
         let (stream, noise) = dial_direct(&self.keypair, window.target, &addr.to_string()).await?;
-        Some(attempt(&self.hub, window, stream, noise).await)
+        Some(attempt(&self.hub, window, Via::Direct, stream, noise).await)
     }
 }
 
@@ -294,6 +293,21 @@ async fn pair() -> (Computer, Computer) {
     let a = Computer::new(a, &[(key_b, "Computer B")], 0xaa).await;
     let b = Computer::new(b, &[(key_a, "Computer A")], 0xbb).await;
     (a, b)
+}
+
+/// [`try_accept_trial`] for a test that only asks whether the window was held.
+async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    message1: &[u8; MESSAGE_1_LEN],
+    local: &Arc<DeviceKeypair>,
+    hub: &CpairHub,
+    accepted_at: Instant,
+    admitted: bool,
+) -> Option<(NoiseSession, CpairAccepted)> {
+    match try_accept_trial(stream, message1, local, hub, accepted_at, admitted).await {
+        CpairTrial::Accepted(accepted) => Some(*accepted),
+        CpairTrial::RefusedAccountDevice | CpairTrial::Refused => None,
+    }
 }
 
 async fn send_record(stream: &mut TcpStream, bytes: &[u8]) {
@@ -2595,13 +2609,20 @@ async fn a_pipe_without_the_other_computer_is_given_up_soon() {
     let keypair = signing(&a.keypair);
     let wait = Duration::from_millis(500);
     let pipe = shared_pipe(&keypair, b.key(), &ticket, &a.store, wait).await;
-    assert!(pipe.is_none());
+    assert_eq!(
+        pipe.err(),
+        Some(RelayFailure::because("other_computer_absent"))
+    );
     assert!(started.elapsed() >= wait, "it did wait for the other one");
     task.abort();
 }
 
 mod audit {
     include!("cpair_runtime_audit_tests.rs");
+}
+
+mod relay {
+    include!("cpair_runtime_relay_tests.rs");
 }
 
 /// One computer pairing message 1 from `from` to `to`, through the

@@ -302,7 +302,7 @@ The `computer-pairing-v1` vectors (`test-vectors/computer-pairing-v1/`) are norm
 - **Responder order (normative).** For a message 1 under the computer pairing prologue, the acceptor:
   1. processes the **whole** of message 1, including the final payload tag and the low-order rejection of the initiator's static key (§13). Decrypting the static field alone proves nothing;
   2. checks that its open computer pairing window, in the acceptor role, names exactly that initiator key, that the key is not its own, and that the key is still a live, non-tombstoned device in the signed account device list;
-  3. takes a **provisional hold** on the window: at most one hold per window at a time. The hold is released when the connection ends, or when §3.4's 10 s deadline from accept passes without a `pair_commit`;
+  3. takes a **provisional hold** on the window: at most one hold per window at a time. The hold is released when the connection ends, or when §3.4's 10 s deadline from accept passes without a `pair_commit`. A message 1 from a relay pipe MAY wait, unanswered and only until that same deadline, for another connection's hold to end. The account service granted that pipe for the window's key, so nobody else can occupy the wait. The wait ends at once, with zero bytes, when the window is owned or has ended, and a newer grant's message 1 replaces one that still waits;
   4. only then sends message 2.
 
   Anything else gets zero bytes (§3.3). A hold is not a claim: it doesn't consume the window, and the window's generation and owner are unchanged when it lapses.

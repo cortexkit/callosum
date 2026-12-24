@@ -2,7 +2,14 @@
 
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -213,9 +220,24 @@ pub(crate) async fn connect_relay_carrier_for_pairing(
     ticket: &RelayGrantTicket,
     store: Option<&Arc<FedStore>>,
 ) -> Result<RelayCarrier, RelayDialError> {
+    let opened = AtomicBool::new(false);
+    connect_relay_carrier_noting_open(keypair, peer_key, ticket, store, &opened).await
+}
+
+/// [`connect_relay_carrier_for_pairing`] that sets `opened` once the relay is
+/// reached. A caller that gives up can then tell an unreachable relay from a
+/// peer that hasn't come.
+pub(crate) async fn connect_relay_carrier_noting_open(
+    keypair: &DeviceKeypair,
+    peer_key: PublicKey,
+    ticket: &RelayGrantTicket,
+    store: Option<&Arc<FedStore>>,
+    opened: &AtomicBool,
+) -> Result<RelayCarrier, RelayDialError> {
     let mut diagnostics = RelayDiagnostics::new(store, ticket, CancellationToken::new());
     let result = open_relay_pipe(keypair, keypair, peer_key, ticket, |stage| {
-        diagnostics.observe(stage)
+        opened.store(true, Ordering::SeqCst);
+        diagnostics.observe(stage);
     })
     .await;
     diagnostics.finish(None);
