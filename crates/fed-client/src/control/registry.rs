@@ -96,6 +96,27 @@ pub trait RegistryStore: ClientStore {
     ///   tombstone after it. The tombstone still ends the pairing, but the
     ///   computer isn't removed any more. A pairing made between the two is
     ///   ended as well; the person then pairs once more.
+    ///
+    /// # When the person changes the account
+    ///
+    /// A device can keep its key and its store when the person signs in to
+    /// another account, and so can the computers. Every account's service
+    /// counts `generation` and `supersession_generation` itself, from 1, so
+    /// **never compare the numbers of two accounts**. Save with a computer's
+    /// removals and lineage numbers which `account_binding` they came under.
+    /// When a row or a tombstone names the computer under another binding, first
+    /// forget those of the old one, in the same transaction:
+    ///
+    /// - A removal in the old account ends. The saved pairing doesn't come back.
+    /// - The first tombstone of the new account is a new one, also if it has the
+    ///   `generation` of a forgotten one.
+    /// - A tombstone without `supersession_generation` is final in every
+    ///   account, so keep it.
+    ///
+    /// A computer that nothing under the new binding names stays as it was. The
+    /// library ends the old account's connection before it applies anything of
+    /// the new one, if the app reports the new sign-in with
+    /// [`ControlCredentials::enrollment_changes`].
     fn apply_registry(
         &self,
         account_binding: &str,

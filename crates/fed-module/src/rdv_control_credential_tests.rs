@@ -168,6 +168,67 @@ async fn control_waits_for_an_unreadable_pending_journal_before_dialing() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A saved request that can't be read may own this computer's keys, so the account connection
+/// waits. Health says why and what to do, and the connection comes up when the person did it.
+#[tokio::test]
+async fn control_waits_until_an_unreadable_request_is_cancelled() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (root, shared, runtime) = test_runtime_with_control("pending-unreadable", addr);
+    let key = AccountSigningKeyPair::from_seed("account-test", [18; 32]);
+    let config = control_test_config(&root, &shared, &key, addr);
+    write_token(
+        &shared,
+        crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000),
+    );
+    let secrets = shared.secrets().unwrap();
+    secrets.write_pending(br#"{"format":2}"#).unwrap();
+    let renewal = Arc::new(crate::rdv_renew::with_transport(
+        secrets.clone(),
+        &config.control_url,
+        Arc::new(crate::rdv_renew::tests::FakeHttp::new()),
+        Arc::new(RealClock),
+    ));
+    let (_relay, relay_requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, updates) = watch::channel(CandidateSet::empty());
+    let task = spawn_control_client_with_renewal(
+        Arc::clone(&shared),
+        runtime,
+        relay_requests,
+        updates,
+        renewal,
+    )
+    .unwrap();
+    assert!(
+        timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "control must not dial while the saved request can't be read"
+    );
+    let (_, summary, metrics) = shared.health.report_async().await;
+    assert_eq!(
+        summary.as_deref(),
+        Some("This computer's saved request to join an account can't be read; run ck callosum join cancel")
+    );
+    assert_ne!(metrics["rendezvous"], "waiting_for_approval");
+
+    secrets.delete_pending().unwrap();
+    drop(
+        timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let (_, summary, _) = shared.health.report_async().await;
+    assert!(!summary.unwrap_or_default().contains("can't be read"));
+    shared.shutdown.cancel();
+    task.await.unwrap();
+    drop((secrets, shared));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_install() {
     use crate::rdv_pending;
@@ -449,8 +510,14 @@ fn service_refusals_count_towards_refused_health() {
     // Without a common version the status alone says that this side is too old,
     // unless the service names nothing but older versions.
     for (body, older) in [
-        (r#"{"error":"upgrade_required","supported_versions":["rdv-v2","rdv-v3"]}"#, OlderSide::Us),
-        (r#"{"error":"upgrade_required","supported_versions":["rdv-v0"]}"#, OlderSide::Them),
+        (
+            r#"{"error":"upgrade_required","supported_versions":["rdv-v2","rdv-v3"]}"#,
+            OlderSide::Us,
+        ),
+        (
+            r#"{"error":"upgrade_required","supported_versions":["rdv-v0"]}"#,
+            OlderSide::Them,
+        ),
         (r#"{"error":"client_too_old"}"#, OlderSide::Us),
         ("", OlderSide::Us),
     ] {

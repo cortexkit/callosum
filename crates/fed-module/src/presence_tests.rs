@@ -1850,7 +1850,7 @@ async fn presence_hold_vectors_match_production() {
     let mut g = AnyFixture::new();
     // The production reference uses a process secret. Use a public fixture key
     // for the vector so the bytes do not depend on which test process ran it.
-    g.f.configure(|registry| registry.request_ref_key = [0x42); 32];
+    g.f.configure(|registry| registry.request_ref_key = [0x42; 32]);
     let ineligible = any_reply(g.start(60, CancellationToken::new())).await.reply;
     assert_eq!(ineligible, unavailable("not_connected"));
 

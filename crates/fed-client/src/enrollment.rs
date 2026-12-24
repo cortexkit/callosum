@@ -11,8 +11,8 @@ use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
     rdv::{
         approval_wire::{
-            ActiveEnrollment, EnrollmentResult, EnrollmentStatus, EnrollmentSuccess,
-            EnrollmentView, PossessionChallenge, RefreshedToken,
+            saved_enrollment_view, ActiveEnrollment, EnrollmentResult, EnrollmentStatus,
+            EnrollmentSuccess, EnrollmentView, PossessionChallenge, RefreshedToken,
         },
         parse_challenge_body, prove_enroll_context, EnrollChallengeRequest, EnrollPopContext,
         EnrollRequest, MessageError,
@@ -70,7 +70,6 @@ pub trait EnrollmentStore: Send + Sync + 'static {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PairJoinResult {
     pub enrollment_id: String,
     pub account: String,
@@ -104,6 +103,9 @@ impl PairJoinResult {
                     TerminalReason::AccountDeletionPending => "account deletion pending",
                     TerminalReason::NotFound => "not found",
                     TerminalReason::Refused => "refused",
+                    TerminalReason::Unconfirmed => {
+                        "given up here without an answer from the account service"
+                    }
                 }
                 .into()
             }),
@@ -182,11 +184,13 @@ pub enum EnrollmentOutcome {
 }
 
 /// A staged enrollment in the on-disk interchange format. This record contains
-/// a bearer secret; do not log it or use it as a public enrollment card.
+/// a bearer secret; do not log it or use it as a public enrollment card. Members
+/// that this version doesn't know are ignored, because a newer one may have
+/// saved them.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PendingEnrollment {
     /// Last validated view of the enrollment.
+    #[serde(deserialize_with = "saved_enrollment_view")]
     pub enrollment: EnrollmentView,
     /// Bearer scoped to the pending enrollment.
     pub enrollment_token: String,
@@ -260,6 +264,10 @@ pub enum TerminalReason {
     AccountDeletionPending,
     /// The service could not find a request matching the saved ID and token.
     NotFound,
+    /// The person withdrew the request, but the saved request or how it stands at the service
+    /// couldn't be read. This device has given it up. The service may still hold it, or may have
+    /// approved it, so the person has to look at the list of devices on another device.
+    Unconfirmed,
 }
 
 /// Enrollment could not advance or publish a credential.
@@ -670,6 +678,9 @@ impl EnrollmentClient {
     }
 
     /// Withdraw the currently saved enrollment with a possession proof.
+    ///
+    /// If nothing readable says how the enrollment stands, and another try can't change that,
+    /// this device gives it up alone and the result is [`TerminalReason::Unconfirmed`].
     pub async fn withdraw(&self) -> Result<(), EnrollmentError> {
         self.withdraw_inner(false).await
     }
@@ -681,15 +692,13 @@ impl EnrollmentClient {
 
     async fn withdraw_inner(&self, record_pair: bool) -> Result<(), EnrollmentError> {
         let _writer = self.writer.lock().await;
-        let mut pending = self
-            .pending()
-            .await?
-            .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
+        let mut pending = match self.pending().await {
+            // Its ID and its token can't be read, so the service can't be asked.
+            Err(EnrollmentError::Invalid(_)) => return self.give_up_unreadable().await,
+            pending => pending?.ok_or_else(|| invalid("no pending enrollment to withdraw"))?,
+        };
         self.owner_matches(&pending)?;
-        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
-        let result = self
-            .request_withdrawal(&http, &mut pending, record_pair)
-            .await;
+        let result = self.request_withdrawal(&mut pending, record_pair).await;
         let reason = match &result {
             Ok(()) => Some(TerminalReason::Cancelled),
             Err(EnrollmentError::Terminal { reason, .. }) => Some(*reason),
@@ -699,25 +708,54 @@ impl EnrollmentClient {
         if let Some(reason) = reason {
             self.discard_pending(&pending, record_pair.then_some(reason))
                 .await?;
-            if record_pair && reason != TerminalReason::AccountDeleted {
+            if record_pair
+                && !matches!(
+                    reason,
+                    TerminalReason::AccountDeleted | TerminalReason::Unconfirmed
+                )
+            {
                 return Ok(());
             }
         }
         result
     }
 
+    async fn give_up_unreadable(&self) -> Result<(), EnrollmentError> {
+        let store = self.store.clone();
+        let push = self.push.clone();
+        self.storage(move || {
+            let public = store
+                .read_pending()
+                .map_err(EnrollmentError::Store)?
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|saved| Some(saved["push_seal_pubkey_hex"].as_str()?.to_owned()))
+                .filter(|public| PublicKey::from_hex(public).is_ok());
+            remove_pending(store.as_ref(), push.as_deref(), public.as_deref())
+        })
+        .await?;
+        Err(EnrollmentError::Terminal {
+            reason: TerminalReason::Unconfirmed,
+            message: "The saved request to join couldn't be read, so this device has given it up. \
+                      It may still be waiting at the account service or may have been approved. \
+                      Look at the list of devices on another device, and refuse or remove this \
+                      one there."
+                .into(),
+        })
+    }
+
     async fn request_withdrawal(
         &self,
-        http: &Http,
         pending: &mut PendingEnrollment,
         record_pair: bool,
     ) -> Result<(), EnrollmentError> {
+        let http = Http::new(&pending.control_url, self.allow_insecure_http).map_err(give_up)?;
         self.read_status(
-            http,
+            &http,
             pending,
             "withdrawal status changed enrollment identity",
         )
-        .await?;
+        .await
+        .map_err(give_up)?;
         if pending.enrollment.state == "cancelled" {
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::AlreadyCancelled,
@@ -736,7 +774,9 @@ impl EnrollmentClient {
             });
         }
         self.save_pending(pending).await?;
-        let result: EnrollmentResult = self.possession(http, pending, "withdraw", "cancel").await?;
+        let result: EnrollmentResult = self
+            .possession(&http, pending, "withdraw", "cancel")
+            .await?;
         result.enrollment.validate().map_err(invalid)?;
         if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
             || result.enrollment.fingerprint != pending.enrollment.fingerprint
@@ -902,7 +942,8 @@ impl EnrollmentClient {
                     })
             {
                 // A crash after recording the ending may have left its token or key behind.
-                remove_pending(store.as_ref(), push.as_deref(), &pending)?;
+                let public = pending.push_seal_pubkey_hex.as_deref();
+                remove_pending(store.as_ref(), push.as_deref(), public)?;
                 return Ok(None);
             }
             Ok(Some(pending))
@@ -942,7 +983,8 @@ impl EnrollmentClient {
                     .write_pair_join_result(&PairJoinResult::for_pending(&pending, reason))
                     .map_err(EnrollmentError::Store)?;
             }
-            remove_pending(store.as_ref(), push.as_deref(), &pending)
+            let public = pending.push_seal_pubkey_hex.as_deref();
+            remove_pending(store.as_ref(), push.as_deref(), public)
         })
         .await
     }
@@ -951,9 +993,9 @@ impl EnrollmentClient {
 fn remove_pending(
     store: &dyn EnrollmentStore,
     push: Option<&dyn PushSealProvider>,
-    pending: &PendingEnrollment,
+    public: Option<&str>,
 ) -> Result<(), EnrollmentError> {
-    if let (Some(push), Some(public)) = (push, pending.push_seal_pubkey_hex.as_deref()) {
+    if let (Some(push), Some(public)) = (push, public) {
         // A partially applied installation still owns its staged key.
         if store
             .read_transition()
@@ -1288,6 +1330,33 @@ fn terminal_poll_refusal_reason(error: &EnrollmentError) -> Option<TerminalReaso
         (404, "enrollment_not_found") => Some(TerminalReason::NotFound),
         (409, "enrollment_cancelled") => Some(TerminalReason::Cancelled),
         _ => None,
+    }
+}
+
+/// A withdrawal has to know how the request stands. An error that can pass until the next try, or
+/// that has a meaning of its own, is kept. Any other one would come back at every try, and the
+/// request would block this device for good, so the person's wish to end it counts.
+fn give_up(error: EnrollmentError) -> EnrollmentError {
+    let comes_back = match &error {
+        EnrollmentError::Invalid(_) => true,
+        EnrollmentError::Refusal { status, code, .. } => {
+            (400..500).contains(status)
+                && *status != 429
+                && !matches!(code.as_str(), "challenge_expired" | "challenge_spent")
+                && terminal_poll_refusal_reason(&error).is_none()
+        }
+        _ => false,
+    };
+    if !comes_back {
+        return error;
+    }
+    EnrollmentError::Terminal {
+        reason: TerminalReason::Unconfirmed,
+        message: "This device has given up its request to join. How the request stands at the \
+                  account service couldn't be read, so it may still be waiting there or may have \
+                  been approved. Look at the list of devices on another device, and refuse or \
+                  remove this one there."
+            .into(),
     }
 }
 

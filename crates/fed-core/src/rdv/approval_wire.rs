@@ -49,6 +49,18 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     Option::deserialize(d)
 }
 
+/// A request ends as `cancelled`. A service can also call it `removed`, when the device was
+/// approved and removed again before it collected its sign-in. For every reader that is the
+/// same end.
+fn request_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let state = String::deserialize(d)?;
+    Ok(if state == "removed" {
+        "cancelled".into()
+    } else {
+        state
+    })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentView {
@@ -69,6 +81,7 @@ pub struct EnrollmentView {
     pub signin_method: String,
     pub created_at_ms: String,
     pub activate_after_ms: String,
+    #[serde(deserialize_with = "request_state")]
     pub state: String,
     pub state_version: String,
     pub installation_acknowledged: bool,
@@ -85,6 +98,74 @@ pub struct EnrollmentView {
         deserialize_with = "present_machine"
     )]
     pub machine: Option<PairMachine>,
+}
+
+/// Read a view that a program saved for itself. It has the shape of a service's answer, but a
+/// member that this version doesn't know is ignored: a newer version may have saved it, and
+/// going back to this one must not make the saved request unreadable.
+pub fn saved_enrollment_view<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<EnrollmentView, D::Error> {
+    SavedEnrollment::deserialize(d)
+}
+
+// The compiler checks that these list every field of the types they stand for.
+#[derive(Deserialize)]
+#[serde(remote = "EnrollmentView")]
+struct SavedEnrollment {
+    enrollment_id: String,
+    account: String,
+    roster: String,
+    device_id: String,
+    fingerprint: String,
+    ed25519_pubkey_hex: String,
+    #[serde(default)]
+    x25519_pubkey_hex: Option<String>,
+    device_name: String,
+    platform: String,
+    signin_method: String,
+    created_at_ms: String,
+    activate_after_ms: String,
+    #[serde(deserialize_with = "request_state")]
+    state: String,
+    state_version: String,
+    installation_acknowledged: bool,
+    access_ready: bool,
+    #[serde(deserialize_with = "nullable")]
+    automatic_hold: Option<String>,
+    #[serde(deserialize_with = "saved_predecessor")]
+    predecessor: Option<PredecessorView>,
+    #[serde(deserialize_with = "nullable")]
+    projection_failure: Option<String>,
+    #[serde(default, deserialize_with = "saved_machine")]
+    machine: Option<PairMachine>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "PredecessorView")]
+struct SavedPredecessor {
+    device_id: String,
+    approval_generation: String,
+    approval_fingerprint: String,
+}
+
+fn saved_predecessor<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<PredecessorView>, D::Error> {
+    #[derive(Deserialize)]
+    struct Saved(#[serde(with = "SavedPredecessor")] PredecessorView);
+    Ok(Option::<Saved>::deserialize(d)?.map(|saved| saved.0))
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "PairMachine")]
+struct SavedMachine {
+    key_id: String,
+    ed25519_pubkey_hex: String,
+}
+
+fn saved_machine<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PairMachine>, D::Error> {
+    SavedMachine::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

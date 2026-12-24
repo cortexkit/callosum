@@ -135,7 +135,7 @@ Import or repair an existing device token. Connected Devices must be running.
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
         ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3."),
-        ("join", "cancel") => ("join cancel", "\n\nStop this computer's join. Before it is saved, forget it and discard its staged key;\nafter, withdraw it from the cloud. Prints {\"cancelled\": true | false}."),
+        ("join", "cancel") => ("join cancel", "\n\nStop this computer's join. Before it is saved, forget it and discard its staged key;\nafter, withdraw it from the cloud. Prints {\"cancelled\": true | false}, with a \"note\" if\nthe join ended only here because nothing could tell how it stands in the cloud."),
         ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept the new signing key of your account after you reset the account. Asks you to\nverify it's you, then finishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
         ("join", _) => ("join", " <material|proofs|adopt|status|cancel|accept-new-key>
 

@@ -584,6 +584,14 @@ credential check. It never exposes a token or file path. See
 [rendezvous credential health](push-wire.md#rendezvous-credential-health-in-healthcheck)
 for what desktop and terminal readers may rely on.
 
+If a computer's saved request to join an account can't be read, for example after
+going back to an older version, Connected Devices starts and paired devices keep
+working. The account connection stays off, `rendezvous` is `unreachable`, and the
+health summary says to run `ck callosum join cancel`. That deletes the saved
+request and brings a sign-in that was there before back into use. The request may
+still be waiting in the account, or may have been approved, so look at the device
+list on another device.
+
 When the account enforces new-device approval, enrollment also needs the
 sign-in context that the account service returns with that login
 (`--signin-context-file`). The context is bound to that exact token and lasts

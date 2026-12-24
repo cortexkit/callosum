@@ -444,7 +444,12 @@ impl ControlCredentials for CallosumCredentials {
         self.0
             .secrets()
             .and_then(|secrets| {
-                crate::rdv_pending::waiting_for_approval(secrets.as_ref(), &self.0.keypair)
+                crate::rdv_pending::saved_request(secrets.as_ref(), &self.0.keypair)
+            })
+            .map(|request| {
+                let unreadable = request == crate::rdv_pending::SavedRequest::Unreadable;
+                self.0.health.set_saved_request_unreadable(unreadable);
+                request.holds_account()
             })
             .map_err(|error| ControlError::Store(crate::secret_source::client_store_error(error)))
     }
@@ -496,6 +501,10 @@ impl ControlHooks for CallosumControl<'_> {
         }
         self.shared.health.set_rendezvous(match status {
             ControlStatus::NotEnrolled => RendezvousHealth::NotEnrolled,
+            // Nobody can approve a request that this computer can't read.
+            ControlStatus::WaitingForApproval if self.shared.health.saved_request_unreadable() => {
+                RendezvousHealth::Unreachable
+            }
             ControlStatus::WaitingForApproval => RendezvousHealth::WaitingForApproval,
             ControlStatus::Connected => RendezvousHealth::Connected,
             ControlStatus::Unreachable => RendezvousHealth::Unreachable,
@@ -591,9 +600,10 @@ impl ControlHooks for CallosumControl<'_> {
                     let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).map_err(|e| {
                         ControlError::Protocol(format!("registry row has invalid public key: {e}"))
                     })?;
+                    let binding = binding.map(str::to_owned);
                     self.runtime
                         .run_registry_publication(Some(peer), "registry withdrawal", move |store| {
-                            store.rdv_withdraw_registry_peer(peer)
+                            store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())
                         })
                         .await
                         .map_err(|error| {
@@ -625,7 +635,8 @@ impl ControlHooks for CallosumControl<'_> {
             // arrive after the row of a computer that joined again. A removal
             // also comes as a change of the device list, handled above.
             RegistryUpdateView::Tombstone(record) => {
-                if !self.runtime.apply_tombstone(&record).await {
+                let binding = binding.map(str::to_owned);
+                if !self.runtime.apply_tombstone_bound(&record, binding).await {
                     return Err(ControlError::TombstoneNotDurable);
                 }
             }

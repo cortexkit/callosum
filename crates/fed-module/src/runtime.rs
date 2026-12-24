@@ -403,6 +403,9 @@ pub struct HealthState {
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
+    /// Whether the saved request to join an account can't be read, which keeps this computer
+    /// off its account until the person cancels it.
+    saved_request_unreadable: AtomicBool,
     identity_error: std::sync::Mutex<Option<IdentityBoot>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     /// Why the listen address could not be opened at startup, when it could
@@ -956,6 +959,8 @@ const ACCEPT_DROP_LOG_LIMIT: usize = 256;
 /// and queued blocking jobs pile up without limit.
 const ACCEPT_ROUTING_LIMIT: usize = 64;
 
+type QueuedRemoval = (LocalTombstoneRecord, Option<String>);
+
 struct AcceptRouterInner {
     /// This computer's computer pairing windows (fed-wire §3.8). The
     /// listener tries its responder order, relay grants for its window's key
@@ -968,7 +973,8 @@ struct AcceptRouterInner {
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
-    tombstone_retries: StdMutex<HashMap<PublicKey, VecDeque<LocalTombstoneRecord>>>,
+    /// Each removal with the binding of the account it was verified for.
+    tombstone_retries: StdMutex<HashMap<PublicKey, VecDeque<QueuedRemoval>>>,
     /// The map key is the active retry owner; queued requests are later failed
     /// foreground transitions that must run after that owner releases the key.
     roster_retries: StdMutex<HashMap<PublicKey, VecDeque<RosterRetryRequest>>>,
@@ -2579,6 +2585,7 @@ pub(crate) mod async_progress_probe {
     }
 }
 
+mod account_change;
 mod admission;
 use admission::*;
 
@@ -2770,6 +2777,7 @@ source_files!(
         "runtime/remote_pair/batch.rs",
         "runtime/remote_pair/batch_ceremony.rs",
         "runtime/rendezvous.rs",
+        "runtime/account_change.rs",
         "runtime/roster_upkeep.rs",
         "runtime/sent_offer.rs",
         "runtime/session_preparation.rs",
@@ -2831,6 +2839,7 @@ source_files!(
         "runtime/qr_pairing_integrity_tests.rs",
         "runtime/qr_pairing_tests.rs",
         "runtime/qr_polling_tests.rs",
+        "runtime/account_change_tests.rs",
         "runtime/qr_relay_tests.rs",
         "runtime/stand_in_relay_tests.rs",
         "runtime/registry_batching_tests.rs",
