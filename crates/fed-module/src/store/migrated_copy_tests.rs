@@ -6,6 +6,8 @@
 //! store that a test creates starts as a copy of the result. A store that
 //! exists already is opened and migrated as in production, so tests of single
 //! migrations, which prepare an older store first, are unaffected.
+//!
+//! The same program also doesn't wait for the disk after each commit.
 
 use super::*;
 use cortexkit_store::{Isolation, StorageBackend};
@@ -35,6 +37,14 @@ pub(super) fn place(descriptor: &StorageDescriptor) {
     if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
         file.write_all(bytes).expect("write a copy of the store");
     }
+}
+
+/// Leave writes to the system instead of flushing each commit to the disk. The
+/// data of a test must survive the end of a process, but not a power cut. This
+/// module exists only in the library's own test program, so no other build can
+/// open a store this way.
+pub(super) fn skip_flushes(store: &SqliteStore) -> Result<(), StoreError> {
+    store.with_conn(|conn| conn.pragma_update(None, "synchronous", "OFF"))
 }
 
 fn migrated_store() -> &'static [u8] {
