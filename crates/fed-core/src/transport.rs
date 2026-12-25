@@ -2377,66 +2377,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn websocket_carrier_rejects_two_records_in_one_message() {
-        let (client, mut server) = websocket_pair().await;
-        let mut client = client.into_inner();
-        let mut message = Vec::new();
-        message.extend_from_slice(&1u32.to_le_bytes());
-        message.push(0xaa);
-        message.extend_from_slice(&1u32.to_le_bytes());
-        message.push(0xbb);
-        client.send(Message::Binary(message.into())).await.unwrap();
+    async fn websocket_carrier_rejects_a_message_that_is_not_exactly_one_record() {
+        let record = |length: u32, bytes: &[u8]| [&length.to_le_bytes()[..], bytes].concat();
+        for (case, message, declared, actual) in [
+            (
+                "two records",
+                [record(1, &[0xaa]), record(1, &[0xbb])].concat(),
+                1,
+                10,
+            ),
+            ("the start of a record", record(4, &[0xaa, 0xbb]), 4, 6),
+        ] {
+            let (client, mut server) = websocket_pair().await;
+            let mut client = client.into_inner();
+            client.send(Message::Binary(message.into())).await.unwrap();
+            // What is missing must not be read from the next message.
+            client
+                .send(Message::Binary(vec![0xcc, 0xdd].into()))
+                .await
+                .unwrap();
 
-        let err = read_outer_record(&mut server).await;
-        assert!(matches!(
-            err,
-            Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
-                declared: 1,
-                actual: 10,
-            }))
-        ));
-    }
-
-    #[tokio::test]
-    async fn websocket_carrier_rejects_prefix_mismatch() {
-        let (client, mut server) = websocket_pair().await;
-        let mut client = client.into_inner();
-        let mut message = Vec::new();
-        message.extend_from_slice(&2u32.to_le_bytes());
-        message.push(0xaa);
-        client.send(Message::Binary(message.into())).await.unwrap();
-
-        let err = read_outer_record(&mut server).await;
-        assert!(matches!(
-            err,
-            Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
-                declared: 2,
-                actual: 5,
-            }))
-        ));
-    }
-
-    #[tokio::test]
-    async fn websocket_carrier_rejects_record_split_across_messages() {
-        let (client, mut server) = websocket_pair().await;
-        let mut client = client.into_inner();
-        let mut first = Vec::new();
-        first.extend_from_slice(&4u32.to_le_bytes());
-        first.extend_from_slice(&[0xaa, 0xbb]);
-        client.send(Message::Binary(first.into())).await.unwrap();
-        client
-            .send(Message::Binary(vec![0xcc, 0xdd].into()))
-            .await
-            .unwrap();
-
-        let err = read_outer_record(&mut server).await;
-        assert!(matches!(
-            err,
-            Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
-                declared: 4,
-                actual: 6,
-            }))
-        ));
+            match read_outer_record(&mut server).await {
+                Err(TransportError::WsFraming(WsFramingError::PrefixMismatch {
+                    declared: found_declared,
+                    actual: found_actual,
+                })) => assert_eq!((found_declared, found_actual), (declared, actual), "{case}"),
+                other => panic!("{case}: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

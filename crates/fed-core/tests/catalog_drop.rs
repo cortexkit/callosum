@@ -134,16 +134,17 @@ fn duplicate_tool_names_drop_only_the_module() {
 
 #[test]
 fn duplicate_operation_names_drop_only_the_module() {
+    let first = json!({"name": "usage.get", "kind": "query"});
     for second in [
         json!({"name": "usage.get", "kind": "mutate"}),
         json!({"name": "usage.get", "kind": "future-kind"}),
         json!({"name": "usage.get", "kind": "query", "delivery": "watch"}),
     ] {
-        let mut entry = tool_module("bad");
-        entry["management"] = json!({"operations": [
-            {"name": "usage.get", "kind": "query"}, second
-        ]});
-        assert_drops_only(vec![entry]);
+        for operations in [[&first, &second], [&second, &first]] {
+            let mut entry = tool_module("bad");
+            entry["management"] = json!({"operations": operations});
+            assert_drops_only(vec![entry]);
+        }
     }
 }
 

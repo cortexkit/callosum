@@ -292,24 +292,11 @@ async fn successful_read_auditing_does_not_take_the_store_lock() {
     store.flush_read_summaries().await;
 }
 
+/// Six thousand reads a minute from three phones: the audit log grows by one row
+/// per phone and minute, and its writer is taken once a minute, not once a read.
 #[tokio::test]
-async fn realistic_read_rate_grows_per_minute_and_measures_audit_overhead() {
-    let (store, _, _) = fixture();
+async fn a_realistic_read_rate_adds_one_row_per_phone_and_minute() {
     const CALLS: u64 = 6_000;
-    // Replay the previous successful-pure audit writer, not a calculated proxy.
-    let legacy: Vec<_> = (0..CALLS)
-        .map(|_| read("a", "m", "read", MINUTE, 2))
-        .collect();
-    for event in &legacy {
-        store
-            .append_audit_batch(std::slice::from_ref(event))
-            .unwrap();
-    }
-    assert_eq!(rows(&store).len(), CALLS as usize);
-    assert_eq!(
-        store.audit_writer_lock_acquisitions.load(Ordering::SeqCst),
-        CALLS as usize
-    );
     let (summarized, _, clock) = fixture();
     for minute in 0..3 {
         clock.store(MINUTE + minute * MINUTE_MS, Ordering::SeqCst);
@@ -335,7 +322,6 @@ async fn realistic_read_rate_grows_per_minute_and_measures_audit_overhead() {
     );
     let (_, oldest) = summarized.audit_retention_snapshot().unwrap();
     assert_eq!(oldest, Some(MINUTE));
-    println!("audit overhead: before=1 row and 1 writer-lock acquisition/call; after hot path=0 rows and 0 writer-lock acquisitions/call; amortized=3 rows and 1 writer-lock acquisition/6000 calls/minute (3 phones)");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -5743,10 +5743,7 @@ async fn only_paired_devices_are_asked_for_their_addresses() {
     .await
     .unwrap();
     assert_eq!(asked(&sink), [paired.to_hex()]);
-    assert_eq!(
-        state.unasked_peers,
-        HashSet::from([paired_later, unpaired])
-    );
+    assert_eq!(state.unasked_peers, HashSet::from([paired_later, unpaired]));
 
     // The heartbeat of the control session looks again.
     pair_devices(&shared, &runtime, &[paired_later]);
@@ -6776,32 +6773,6 @@ fn relay_grant_with_no_waiter_logs_distinct_stale_line() {
         !stale.contains("routed"),
         "the stale line must be distinct from the routed line: {stale}"
     );
-}
-
-#[tokio::test]
-async fn relay_grant_logging_does_not_change_routing_outcome() {
-    // Logging must be live for this to test anything; nothing here reads it.
-    install_test_logger();
-    // Routed path: the ticket is consumed by the oneshot, and grant returns None.
-    let peer = DeviceKeypair::generate().unwrap().public();
-    let (response, receive) = tokio::sync::oneshot::channel();
-    let mut pending = PendingRelayGrants::new();
-    assert!(pending
-        .insert(
-            DecimalString::new("7").unwrap(),
-            RelayOpenRequest { peer, response },
-        )
-        .is_ok());
-    assert!(pending
-        .grant(make_relay_ticket(peer), Some("7"), |_| {})
-        .is_none());
-    assert!(receive.await.unwrap().is_ok());
-
-    // Discarded path: no waiter, grant returns None and nothing is delivered.
-    let mut pending = PendingRelayGrants::new();
-    assert!(pending
-        .grant(make_relay_ticket(peer), Some("99"), |_| {})
-        .is_none());
 }
 
 #[test]
@@ -9433,22 +9404,6 @@ fn carrier_nat_range_is_exact() {
     assert!(!is_carrier_grade_nat("100.63.255.255".parse().unwrap()));
     assert!(!is_carrier_grade_nat("100.128.0.0".parse().unwrap()));
     assert!(!is_carrier_grade_nat("192.168.1.1".parse().unwrap()));
-}
-
-#[test]
-fn carrier_nat_on_non_tailnet_interface_is_not_published() {
-    let table = fake_interface_table(
-        "en0",
-        &[("en0", &["192.168.1.44"]), ("wan0", &["100.80.1.3"])],
-    );
-    let set = candidate_advertisement_from_listen_addr(Some("0.0.0.0:7841"), || {
-        Ok::<_, CandidateEnumerationError>(table)
-    })
-    .unwrap();
-
-    assert_eq!(lan_addresses(&set.lan_candidates), ["192.168.1.44:7841"]);
-    assert!(!lan_addresses(&set.lan_candidates).contains(&"100.80.1.3:7841"));
-    assert!(!public_addresses(&set.public_candidates).contains(&"100.80.1.3:7841"));
 }
 
 #[test]

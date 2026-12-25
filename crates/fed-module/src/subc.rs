@@ -6411,44 +6411,36 @@ pub(crate) mod tests {
         // stale handle after a sent attempt into NotSent with the whole-call bit.
     }
 
+    /// The daemon refuses these before it forwards anything, so the call never ran.
+    /// A daemon that is too old says nothing about whether it forwarded the call.
     #[test]
-    fn capability_unprovided_is_proven_not_sent() {
-        assert!(matches!(
-            classify_call_error(CallError::CapabilityUnprovided {
+    fn capability_errors_prove_not_sent_and_an_old_daemon_does_not() {
+        for error in [
+            CallError::CapabilityUnprovided {
                 capability: "required-capability".to_string(),
-            }),
-            DispatchOutcome::NotDispatched(..)
-        ));
-    }
-
-    #[test]
-    fn daemon_too_old_without_whole_call_proof_is_ambiguous() {
+            },
+            CallError::CapabilityAmbiguous {
+                capability: "required-capability".to_string(),
+                claimants: vec!["first-provider".to_string(), "second-provider".to_string()],
+            },
+            CallError::InvalidCapabilityIdentifier {
+                capability: "invalid capability".to_string(),
+            },
+        ] {
+            let case = format!("{error:?}");
+            assert!(
+                matches!(
+                    classify_call_error(error),
+                    DispatchOutcome::NotDispatched(..)
+                ),
+                "{case}"
+            );
+        }
         assert!(matches!(
             classify_call_error(CallError::DaemonTooOld {
                 daemon_ver: "0.38.0".to_string(),
             }),
             DispatchOutcome::Ambiguous(message) if message.contains("daemon_too_old")
-        ));
-    }
-
-    #[test]
-    fn capability_ambiguous_is_proven_not_sent() {
-        assert!(matches!(
-            classify_call_error(CallError::CapabilityAmbiguous {
-                capability: "required-capability".to_string(),
-                claimants: vec!["first-provider".to_string(), "second-provider".to_string()],
-            }),
-            DispatchOutcome::NotDispatched(..)
-        ));
-    }
-
-    #[test]
-    fn invalid_capability_identifier_is_proven_not_sent() {
-        assert!(matches!(
-            classify_call_error(CallError::InvalidCapabilityIdentifier {
-                capability: "invalid capability".to_string(),
-            }),
-            DispatchOutcome::NotDispatched(..)
         ));
     }
 

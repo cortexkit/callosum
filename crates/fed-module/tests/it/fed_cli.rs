@@ -46,38 +46,6 @@ fn ck_domain_probe_prints_one_headline_line() {
     assert!(!output.status.success());
 }
 
-/// `ck callosum --help` is how an operator discovers the verbs, so it answers
-/// on stdout and succeeds rather than reporting an unknown command.
-#[test]
-fn help_lists_the_commands_and_exits_zero() {
-    for flag in ["--help", "-h", "help"] {
-        let output = cli_command().arg(flag).output().unwrap();
-        assert!(output.status.success(), "{flag} must exit 0: {output:?}");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(
-            stdout.contains("usage: ck callosum")
-                && stdout.contains("expose")
-                && stdout.contains("--version"),
-            "{flag} must print the usage: {stdout:?}"
-        );
-    }
-}
-
-#[test]
-fn audit_acknowledge_break_help_describes_the_mutation() {
-    let output = cli_command()
-        .args(["audit", "acknowledge-break", "--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        text.contains("usage: ck callosum audit acknowledge-break"),
-        "{text}"
-    );
-    assert!(text.contains("evidence"), "{text}");
-}
-
 #[test]
 fn rename_rejects_bad_names_before_connecting() {
     let output = cli_command()
@@ -126,6 +94,7 @@ fn help_at_every_command_level_without_a_store() {
         ),
         ("add-peer", &["--name", "--pubkey", "--address", "--store"]),
         ("audit", &["--store"]),
+        ("audit acknowledge-break", &["evidence"]),
         (
             "devices",
             &[
@@ -291,6 +260,11 @@ fn help_at_every_command_level_without_a_store() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 
+    // The word alone does what the flag does.
+    let word = run_with_store(&["help"], &store);
+    assert!(word.status.success(), "{word:?}");
+    assert_eq!(word.stdout, run_with_store(&["--help"], &store).stdout);
+
     for flag in ["--help", "-h"] {
         for (args, usage) in [
             (
@@ -354,21 +328,6 @@ fn help_at_every_command_level_without_a_store() {
         "{refused:?}"
     );
     assert!(!store.exists());
-}
-
-#[test]
-fn retired_pairing_commands_do_not_dispatch() {
-    let output = run(&["verify-code", "--peer", "phone"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command 'verify-code'"));
-    for args in [
-        &["pair", "--peer", "phone", "--window", "300"][..],
-        &["pair", "--device", "phone", "--confirm-code", "old-code"][..],
-    ] {
-        let output = run(args);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("pair --qr"));
-    }
 }
 
 #[test]

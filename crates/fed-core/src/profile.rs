@@ -2726,8 +2726,8 @@ mod tests {
         let profile = Profile::parse(&json, own_key()).unwrap();
         let peer = &profile.peers[0];
         assert!(peer.expose.is_empty());
-        assert!(!peer.exposes_tool("anything", "at_all", false, &peer.expose, None));
-        assert!(!peer.exposes_operation("anything", "at_all", false, &peer.expose, None));
+        assert!(!peer.exposes_tool("anything", "at_all", true, &peer.expose, None));
+        assert!(!peer.exposes_operation("anything", "at_all", true, &peer.expose, None));
         assert!(peer.exposed_modules(true, &peer.expose, None).is_empty());
         assert!(profile.listen_addr.is_none());
         assert!(peer.address.is_none());
@@ -2755,34 +2755,6 @@ mod tests {
 
         let profile = Profile::parse(&json, own_key()).unwrap();
         assert!(profile.peers[0].configured_module("stub", &profile.peers[0].expose, None));
-    }
-
-    #[test]
-    fn profile_without_roster_field_is_loadable_and_denied_by_false_authority() {
-        let hex = peer_key_hex();
-        let json = format!(
-            r#"{{
-              "device_key_path": "/tmp/fed.key",
-              "peers": [
-                {{
-                  "name": "quiet",
-                  "public_key_hex": "{hex}",
-                  "bind_identity": {{
-                    "project_root": "/srv/fed", "session": "s"
-                  }}
-                }}
-              ]
-            }}"#
-        );
-
-        let profile = Profile::parse(&json, own_key()).unwrap();
-        assert!(!profile.peers[0].exposes_tool(
-            "anything",
-            "at_all",
-            false,
-            &profile.peers[0].expose,
-            None
-        ));
     }
 
     #[test]
@@ -2864,20 +2836,6 @@ mod tests {
                 kind: PeerErrorKind::DuplicateKey,
                 ..
             })
-        ));
-    }
-
-    #[test]
-    fn rejects_self_peering() {
-        let own = own_key();
-        let json = minimal_profile_json(&own.to_hex());
-        let err = Profile::parse(&json, own).unwrap_err();
-        assert!(matches!(
-            err,
-            ProfileError::Peer {
-                kind: PeerErrorKind::SelfPeering,
-                ..
-            }
         ));
     }
 
@@ -3657,69 +3615,45 @@ mod tests {
         assert!(claims.federation_exposure.is_none());
     }
 
+    /// An organization's grant takes the place of the operator's own list, whole:
+    /// also if it names nothing, which is how an organization takes access back.
+    /// Without a grant, the operator's list counts.
     #[test]
-    fn effective_expose_none_falls_back_to_static() {
-        // org_grant_exposure = None → static fallback (pre-org behavior unchanged).
+    fn an_organization_grant_replaces_the_static_exposure() {
+        let tool = |module: &str, tool: &str| ExposeEntry::Tool {
+            module: module.into(),
+            tool: tool.into(),
+        };
         let peer = empty_static_peer();
-        assert!(peer.expose.is_empty());
-        let static_expose = vec![ExposeEntry::Tool {
-            module: "stub".into(),
-            tool: "stub_echo".into(),
-        }];
-        let eff = effective_expose(None, &static_expose);
-        assert_eq!(eff.len(), 1);
-    }
-
-    #[test]
-    fn effective_expose_some_empty_denies_all() {
-        // Some([]) → deny-all (the withdrawal signal); static is NOT consulted.
-        let static_expose = vec![ExposeEntry::Tool {
-            module: "stub".into(),
-            tool: "stub_echo".into(),
-        }];
-        let empty_org: Vec<ExposeEntry> = vec![];
-        let eff = effective_expose(Some(&empty_org), &static_expose);
-        assert!(eff.is_empty());
-    }
-
-    #[test]
-    fn effective_expose_some_set_governs() {
-        // Some([...]) → the compiled set governs; static is NOT consulted.
-        let static_expose = vec![ExposeEntry::Tool {
-            module: "stub".into(),
-            tool: "stub_echo".into(),
-        }];
-        let org_set = vec![ExposeEntry::Tool {
-            module: "aft".into(),
-            tool: "read".into(),
-        }];
-        let eff = effective_expose(Some(&org_set), &static_expose);
-        assert_eq!(eff.len(), 1);
-        assert!(
-            matches!(&eff[0], ExposeEntry::Tool { module, tool } if module == "aft" && tool == "read")
-        );
-    }
-
-    #[test]
-    fn org_grant_only_module_is_configured_via_effective_expose() {
-        // Spec §3 / gate finding F-06/B1: an OrgGrant-only module (absent from
-        // static) must NOT be refused as fed_unknown_module. With empty static
-        // expose + org_grant_exposure = Some([the module]), configured_module
-        // returns true via effective_expose.
-        let peer = empty_static_peer();
-        assert!(peer.expose.is_empty());
-        let org_set = vec![ExposeEntry::Tool {
-            module: "orgonly".into(),
-            tool: "do_thing".into(),
-        }];
-        // Static-only (None): the module is unknown → refused (baseline).
-        assert!(!peer.configured_module("orgonly", &peer.expose, None));
-        // OrgGrant supplies the module → configured via effective_expose.
-        assert!(peer.configured_module("orgonly", &peer.expose, Some(&org_set)));
-        // And the tool is exposed under the OrgGrant set.
-        assert!(peer.exposes_tool("orgonly", "do_thing", true, &peer.expose, Some(&org_set)));
-        // A static-only tool is NOT exposed when the OrgGrant governs (Some([...])).
-        assert!(!peer.exposes_tool("stub", "stub_echo", true, &peer.expose, Some(&org_set)));
+        let by_operator = [tool("stub", "stub_echo")];
+        let by_organization = [tool("orgonly", "do_thing")];
+        for (grant, own, granted) in [
+            (None, true, false),
+            (Some(&[][..]), false, false),
+            (Some(&by_organization[..]), false, true),
+        ] {
+            for (module, name, exposed) in
+                [("stub", "stub_echo", own), ("orgonly", "do_thing", granted)]
+            {
+                let case = format!("{module} with the grant {grant:?}");
+                assert_eq!(
+                    peer.exposes_tool(module, name, true, &by_operator, grant),
+                    exposed,
+                    "{case}"
+                );
+                assert_eq!(
+                    peer.configured_module(module, &by_operator, grant),
+                    exposed,
+                    "{case}"
+                );
+                assert_eq!(
+                    peer.exposed_modules(true, &by_operator, grant)
+                        .contains(module),
+                    exposed,
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3743,15 +3677,6 @@ mod tests {
         // Static fallback (None) yields nothing for this empty-static peer.
         let static_modules = peer.exposed_modules(true, &peer.expose, None);
         assert!(static_modules.is_empty());
-    }
-
-    #[test]
-    fn org_grant_empty_set_denies_all_on_exposed_modules() {
-        // Some([]) → deny-all: no modules exposed even if static had some.
-        let peer = empty_static_peer();
-        let empty_org: Vec<ExposeEntry> = vec![];
-        let modules = peer.exposed_modules(true, &peer.expose, Some(&empty_org));
-        assert!(modules.is_empty());
     }
 
     #[test]

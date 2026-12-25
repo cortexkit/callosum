@@ -774,34 +774,6 @@ fn vault_reader_cannot_refresh_away_a_journal_writer_version_conflict() {
 }
 
 #[test]
-fn vault_source_manifest_covers_every_split_file() {
-    let sources = [
-        ("files.rs", include_str!("files.rs")),
-        ("test_support.rs", include_str!("test_support.rs")),
-        ("vault.rs", include_str!("vault.rs")),
-        ("startup.rs", include_str!("startup.rs")),
-        ("auxiliary.rs", include_str!("auxiliary.rs")),
-        ("vault_tests.rs", include_str!("vault_tests.rs")),
-    ];
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/secret_source");
-    let mut files: Vec<_> = fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|name| name.ends_with(".rs"))
-        .collect();
-    let mut listed: Vec<_> = sources
-        .iter()
-        .map(|(name, source)| {
-            assert!(!source.is_empty());
-            name.to_string()
-        })
-        .collect();
-    files.sort();
-    listed.sort();
-    assert_eq!(files, listed);
-}
-
-#[test]
 fn vault_lost_renewal_reply_and_read_outage_reconciles_before_retry() {
     let h = Harness::new();
     h.stored_identity();

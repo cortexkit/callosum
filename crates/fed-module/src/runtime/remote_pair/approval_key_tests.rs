@@ -172,11 +172,6 @@ async fn send_and_capture(
     (reply, vouch, result)
 }
 
-#[tokio::test]
-async fn desktop_approval_rsa_is_gated_before_prompt_and_on_receipt() {
-    let _ = rsa_cases().await;
-}
-
 async fn rsa_cases() -> Value {
     let rig = sample_rig();
     pair_app(&rig);
@@ -308,11 +303,6 @@ async fn desktop_approval_rsa_vouch_cannot_register_for_a_phone() {
             .unwrap(),
         Some(None)
     );
-}
-
-#[tokio::test]
-async fn desktop_approval_local_refusals_and_successful_retry() {
-    let _ = local_cases().await;
 }
 
 async fn local_cases() -> Value {
@@ -490,11 +480,6 @@ impl crate::config_consent::ModuleService for NoticeRecorder {
         self.0.send(params).unwrap();
         Ok(json!({}))
     }
-}
-
-#[tokio::test]
-async fn desktop_approval_vouch_rechecks_computer_feature_permission_and_pairing() {
-    let _ = remote_cases().await;
 }
 
 async fn remote_cases() -> Value {

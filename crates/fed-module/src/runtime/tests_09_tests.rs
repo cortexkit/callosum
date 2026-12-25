@@ -1847,16 +1847,6 @@
         );
     }
     #[cfg(test)]
-    #[tokio::test]
-    async fn soft_membership_drain_sends_bye_after_terminal() {
-        let (terminal, bye) = observed_soft_membership_terminal_and_bye().await;
-        assert!(matches!(terminal.header, FedHeader::CallFrame { .. }));
-        assert!(matches!(
-            bye.header,
-            FedHeader::Bye { ref code, .. } if code == FED_SUSPENDED_BYE
-        ));
-    }
-    #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn soft_membership_drain_keeps_event_channel_flowing_until_terminal_and_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;

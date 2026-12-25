@@ -125,34 +125,54 @@
             gone_from_account: false,
         }
     }
+    /// A device of an organization is dialed only while its membership holds. The
+    /// listener here would take any connection, so none arriving means that none
+    /// was opened.
     #[cfg(test)]
     #[tokio::test]
     async fn dial_initiation_refuses_suspended_peer_before_socket_open() {
-        let store =
-            Arc::new(FedStore::open(&descriptor(&temp_dir("suspended-dial-store"))).unwrap());
-        let admission = PeerAdmission::new();
-        admission.publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
-        admission.publish_roster_downgrade(RosterEntry {
-            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
-            ..test_org_member_entry(1, unix_now_ms())
-        });
-        let candidate = DirectCandidate {
-            kind: DirectCandidateKind::StaticProfile,
-            provenance: None,
-            addr: Some("127.0.0.1:1".into()),
-            source: CandidateSource::StaticProfile,
-        };
-        let result = ConnectionManager::dial_candidates_with(
-            Arc::new(DeviceKeypair::generate().unwrap()),
-            Arc::clone(&store),
-            DeviceKeypair::generate().unwrap().public(),
-            "suspended".into(),
-            &[candidate],
-            (None, CancellationToken::new()),
-            admission,
-        )
-        .await;
-        assert!(result.is_none(), "suspended dial must not open a socket");
+        let dir = temp_dir("suspended-dial-store");
+        let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
+        for suspended in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let admission = PeerAdmission::new();
+            admission.publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
+            if suspended {
+                admission.publish_roster_downgrade(RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    ..test_org_member_entry(1, unix_now_ms())
+                });
+            }
+            let candidate = DirectCandidate {
+                kind: DirectCandidateKind::StaticProfile,
+                provenance: None,
+                addr: Some(listener.local_addr().unwrap().to_string()),
+                source: CandidateSource::StaticProfile,
+            };
+            let dial = ConnectionManager::dial_candidates_with(
+                Arc::new(DeviceKeypair::generate().unwrap()),
+                Arc::clone(&store),
+                DeviceKeypair::generate().unwrap().public(),
+                "member".into(),
+                std::slice::from_ref(&candidate),
+                (None, CancellationToken::new()),
+                admission,
+            );
+            let opened = timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    accepted = listener.accept() => accepted.is_ok(),
+                    dialed = dial => {
+                        assert!(dialed.is_none());
+                        timeout(Duration::from_millis(50), listener.accept()).await.is_ok()
+                    }
+                }
+            })
+            .await
+            .expect("the dial neither opened a socket nor gave up");
+            assert_eq!(opened, !suspended, "suspended: {suspended}");
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -218,62 +238,59 @@
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
+    /// The last check before a session may carry calls. The organization's
+    /// transport proof is a condition of its own, so it is in place wherever the
+    /// membership is what must refuse.
     #[cfg(test)]
     #[tokio::test]
-    async fn stale_org_assertion_refuses_new_session_at_boundary_six() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let generation = harness.admission.state.lock().unwrap().session_generation;
-        harness
-            .admission
-            .publish_roster_entry(test_org_member_entry(1, 10));
-        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
-        assert!(!harness.admission.final_install(
-            generation,
-            &harness.link_handle,
-            &budget,
-            DEFAULT_MAX_IN_FLIGHT as usize,
-        ));
-        harness.cleanup();
-    }
-    #[cfg(test)]
-    #[tokio::test]
-    async fn final_install_rechecks_suspended_membership_under_authority_lock() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let generation = harness.admission.state.lock().unwrap().session_generation;
-        harness.admission.publish_roster_downgrade(RosterEntry {
-            provenance: Provenance::OrgGrant(OrgMembership::Suspended),
-            ..test_org_member_entry(1, unix_now_ms())
-        });
-        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
-        assert!(!harness.admission.final_install(
-            generation,
-            &harness.link_handle,
-            &budget,
-            DEFAULT_MAX_IN_FLIGHT as usize,
-        ));
-        harness.cleanup();
-    }
-    #[cfg(test)]
-    #[tokio::test]
-    async fn final_install_refuses_org_grant_without_transport_predicate() {
-        let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let generation = harness.admission.state.lock().unwrap().session_generation;
-        harness
-            .admission
-            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
-        let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
-        let installs_before = harness.link_handle.install_count();
-        assert!(
-            !harness.admission.final_install(
-                generation,
-                &harness.link_handle,
-                &budget,
-                DEFAULT_MAX_IN_FLIGHT as usize,
-            ),
-            "an OrgGrant session must not install before the transport predicate result is held"
-        );
-        assert_eq!(harness.link_handle.install_count(), installs_before);
-        harness.cleanup();
+    async fn final_install_needs_a_current_membership_and_the_transport_proof() {
+        for (case, anchor_ms, suspended, proven, installs) in [
+            ("a current member", unix_now_ms(), false, true, true),
+            ("no transport proof", unix_now_ms(), false, false, false),
+            ("a stale assertion", 10, false, true, false),
+            ("suspended meanwhile", unix_now_ms(), true, true, false),
+        ] {
+            let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+            let generation = harness.admission.state.lock().unwrap().session_generation;
+            let member = test_org_member_entry(1, anchor_ms);
+            harness.admission.publish_roster_entry(member.clone());
+            if proven {
+                harness.admission.hold_org_transport_result(
+                    generation,
+                    Ok(OrgTransportAdmission {
+                        peer_static: harness.peer_public.to_hex(),
+                        org: "org".into(),
+                        service_principal_ulid: "service".into(),
+                        jwt_epoch: 1,
+                        member_device_record: None,
+                    }),
+                );
+            }
+            if suspended {
+                harness.admission.publish_roster_downgrade(RosterEntry {
+                    provenance: Provenance::OrgGrant(OrgMembership::Suspended),
+                    ..member
+                });
+            }
+            let budget = ExecutionBudget::new(DEFAULT_MAX_IN_FLIGHT as usize);
+            let installs_before = harness.link_handle.install_count();
+            assert_eq!(
+                harness.admission.final_install(
+                    generation,
+                    &harness.link_handle,
+                    &budget,
+                    DEFAULT_MAX_IN_FLIGHT as usize,
+                ),
+                installs,
+                "{case}"
+            );
+            assert_eq!(
+                harness.link_handle.install_count() - installs_before,
+                usize::from(installs),
+                "{case}"
+            );
+            harness.cleanup();
+        }
     }
     #[cfg(test)]
     fn seed_durable_test_org_member(manager: &ConnectionManager) {
@@ -459,28 +476,6 @@
             assert_eq!(row.failure_class.as_deref(), Some("not_admitted"));
         }
         assert!(manager.relay_refusal_logged);
-        shared.shutdown.cancel();
-        std::fs::remove_dir_all(root).ok();
-    }
-    #[cfg(test)]
-    #[tokio::test]
-    async fn relay_redemption_gate_refuses_ticket_after_suspension() {
-        let (root, shared) = catalog_test_shared("relay-suspended-boundary", Vec::new());
-        let manager = registry_test_manager(Arc::clone(&shared));
-        manager
-            .runtime
-            .admission
-            .publish_roster_entry(test_org_member_entry(1, unix_now_ms()));
-        manager
-            .runtime
-            .admission
-            .publish_roster_downgrade(RosterEntry {
-                provenance: Provenance::OrgGrant(OrgMembership::Suspended),
-                ..test_org_member_entry(1, unix_now_ms())
-            });
-        assert!(!manager.runtime.admission.new_session_allowed());
-        // admit_prepared's redemption check uses this authority predicate;
-        // a pre-suspension ticket therefore cannot reach relay websocket setup.
         shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }

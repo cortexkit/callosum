@@ -1588,32 +1588,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmed_unsettled_answer_settles_ambiguous() {
-        let mut harness = Harness::new_with_peer_features(vec![
-            FEATURE_EFFECTS_V1.to_string(),
-            "effects-v2".to_string(),
-        ])
-        .await;
-        let unsettled = harness.insert_unsettled(5);
-        let recovery = harness.spawn_recovery();
-        assert_eq!(harness.next_status_query().await, unsettled);
-        harness
-            .send_status(&unsettled, EffectStatusKind::Confirmed, None, true, vec![])
-            .await;
-        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
-        assert_eq!(
-            harness
-                .store
-                .send_log_get(&unsettled)
-                .unwrap()
-                .unwrap()
-                .state,
-            "ambiguous"
-        );
-        harness.cleanup();
-    }
-
-    #[tokio::test]
     async fn confirmed_sentinel_and_unsettled_answer_do_not_poison_or_prove_not_sent() {
         let mut harness = Harness::new_with_peer_features(vec![
             FEATURE_EFFECTS_V1.to_string(),

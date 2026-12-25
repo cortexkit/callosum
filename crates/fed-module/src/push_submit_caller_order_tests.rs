@@ -66,12 +66,21 @@ async fn unauthorized_caller_is_refused_before_its_params_are_validated() {
         Some(&Principal::Unverified),
         Some(&other_module),
     ] {
-        for request in malformed_requests() {
+        let mut requests = malformed_requests();
+        requests.push(json!({"method": PUSH_SUBMIT_OPERATION, "params": valid_params()}));
+        for request in requests {
+            let outcome = handle_value(Some(&reader), caller, &request).await;
+            let HandlerOutcome::Error { code, message } = outcome else {
+                panic!("expected a typed refusal, got {outcome:?}");
+            };
+            assert_eq!(code, "fed_not_authorized", "{request}");
             assert_eq!(
-                refusal_code(handle_value(Some(&reader), caller, &request).await),
-                "fed_not_authorized",
-                "caller {} sent {request}",
-                caller_name(caller)
+                message,
+                format!(
+                    "callosum.push_submit refuses caller {}",
+                    caller_name(caller)
+                ),
+                "{request}"
             );
         }
     }
@@ -83,25 +92,6 @@ async fn unauthorized_caller_is_refused_before_its_params_are_validated() {
     );
     drop(reader);
     std::fs::remove_dir_all(root).unwrap();
-}
-
-#[tokio::test]
-async fn push_submit_refuses_retired_prefrontal_caller() {
-    let caller = Principal::Reserved {
-        module_id: "prefrontal-core".into(),
-    };
-    let request = json!({"method": PUSH_SUBMIT_OPERATION, "params": valid_params()});
-    let outcome = handle_value(None, Some(&caller), &request).await;
-    match outcome {
-        HandlerOutcome::Error { code, message } => {
-            assert_eq!(code, "fed_not_authorized");
-            assert_eq!(
-                message,
-                "callosum.push_submit refuses caller reserved:prefrontal-core"
-            );
-        }
-        other => panic!("expected a typed refusal, got {other:?}"),
-    }
 }
 
 #[tokio::test]

@@ -1158,22 +1158,6 @@ mod tests {
     }
 
     #[test]
-    fn module_managed_management_catalog_keeps_watch_operations() {
-        let peer = peer_with_expose(&[r#"{ "module": "quota", "operation": "usage.get" }"#]);
-        let mut local = local_catalog();
-        local[2].management_concurrency = WireConcurrency::ModuleManaged;
-        local[2]
-            .operation_delivery
-            .insert("usage.get".into(), "watch".into());
-
-        let snapshot = build_snapshot(&local, &peer, true, true, true);
-        assert_eq!(
-            snapshot["modules"][0]["management"]["operations"],
-            json!([{"name": "usage.get", "kind": "query", "delivery": "watch"}])
-        );
-    }
-
-    #[test]
     fn unary_catalog_bytes_omit_unknown_and_invalid_watch_delivery() {
         let peer = peer_with_expose(&[
             r#"{ "module": "stub", "operation": "usage.get" }"#,
@@ -1386,22 +1370,6 @@ mod tests {
             .is_empty());
     }
 
-    #[test]
-    fn module_with_tools_but_unrecognized_concurrency_is_dropped_because_reexport_requires_it() {
-        let body = br#"{
-          "modules": [{
-            "module_id": "tools_with_unknown_concurrency",
-            "module_version": "1.0.0",
-            "concurrency": "unbounded",
-            "tools": [{"name": "read", "execution_mode": "pure", "schema": {}}]
-          }]
-        }"#;
-
-        assert!(translate_snapshot(body, CatalogNegotiation::default())
-            .expect("catalog with a malformed module still translates")
-            .is_empty());
-    }
-
     /// An empty `tools` array is no tool surface (fed-wire §7.1), so it needs
     /// no `concurrency`, and the module's management surface stands alone.
     #[test]
@@ -1577,88 +1545,6 @@ mod tests {
             .map(|op| op.name.as_str())
             .collect();
         assert_eq!(quota_ops, vec!["usage.get", "usage.reset"]);
-    }
-
-    #[test]
-    fn duplicate_module_ids_drop_all_copies() {
-        let body = br#"{
-          "modules": [
-            {"module_id": "m", "module_version": "1", "concurrency": "serial",
-             "tools": [{"name": "a", "execution_mode": "pure", "schema": {}}]},
-            {"module_id": "m", "module_version": "2", "concurrency": "serial",
-             "tools": [{"name": "b", "execution_mode": "pure", "schema": {}}]}
-          ]
-        }"#;
-        assert!(translate_snapshot(body, CatalogNegotiation::default())
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn duplicate_tool_names_drop_the_module() {
-        let body = br#"{
-          "modules": [
-            {"module_id": "m", "module_version": "1", "concurrency": "serial",
-             "tools": [
-               {"name": "a", "execution_mode": "pure", "schema": {}},
-               {"name": "a", "execution_mode": "mutating", "schema": {}}
-             ]}
-          ]
-        }"#;
-        assert!(translate_snapshot(body, CatalogNegotiation::default())
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn duplicate_operation_names_drop_the_module() {
-        let body = br#"{
-          "modules": [
-            {
-              "module_id": "m",
-              "module_version": "1",
-              "management": {
-                "operations": [
-                  {"name": "usage.get", "kind": "query"},
-                  {"name": "usage.get", "kind": "mutate"}
-                ],
-                "config_schema": {}
-              }
-            }
-          ]
-        }"#;
-        assert!(translate_snapshot(body, CatalogNegotiation::default())
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn duplicate_operation_names_drop_before_unknown_kind_filtering() {
-        for operations in [
-            r#"[
-                {"name": "usage.get", "kind": "query"},
-                {"name": "usage.get", "kind": "future-kind"}
-              ]"#,
-            r#"[
-                {"name": "usage.get", "kind": "future-kind"},
-                {"name": "usage.get", "kind": "query"}
-              ]"#,
-        ] {
-            let body = format!(
-                r#"{{
-                  "modules": [{{
-                    "module_id": "m",
-                    "module_version": "1",
-                    "management": {{ "operations": {operations} }}
-                  }}]
-                }}"#
-            );
-            assert!(
-                translate_snapshot(body.as_bytes(), CatalogNegotiation::default())
-                    .unwrap()
-                    .is_empty()
-            );
-        }
     }
 
     #[test]

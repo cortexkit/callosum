@@ -583,20 +583,6 @@
         )
     }
     #[cfg(test)]
-    fn assert_classifier_refusal_with_control(entry: RosterEntry, reason: LegacyOrgGrantBlock) {
-        assert_eq!(
-            classify_legacy_orggrant(&migratable_legacy_org_grant()),
-            LegacyOrgGrantClassification::Migratable {
-                severity: AuthoritySeverity::Suspended,
-            },
-            "the refusal control must retain the one migratable legacy shape"
-        );
-        assert_eq!(
-            classify_legacy_orggrant(&entry),
-            LegacyOrgGrantClassification::Blocks(reason)
-        );
-    }
-    #[cfg(test)]
     #[test]
     fn legacy_orggrant_classifier_admits_only_the_migratable_shape() {
         assert_eq!(
@@ -634,139 +620,73 @@
     }
     #[cfg(test)]
     #[test]
-    fn legacy_orggrant_classifier_blocks_member_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Member,
-                Some("org"),
-                Some("account"),
-                Some(7),
-                Some("epoch-push:7"),
-                0,
-            ),
-            LegacyOrgGrantBlock::Member,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_missing_org_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
+    fn legacy_orggrant_classifier_blocks_every_shape_it_cannot_carry_over() {
+        use LegacyOrgGrantBlock as Block;
+        use OrgMembership::{Member, Suspended};
+        const REF: Option<&str> = Some("epoch-push:7");
+        let too_large = MAX_SAFE_INT + 1;
+        let too_large_ref = format!("epoch-push:{too_large}");
+        let (org, account) = (Some("org"), Some("account"));
+        for (membership, org, account, epoch, grant_ref, reason) in [
+            (Member, org, account, Some(7), REF, Block::Member),
+            (Suspended, None, account, Some(7), REF, Block::MissingOrg),
+            (Suspended, org, None, Some(7), REF, Block::MissingAccount),
+            (
+                Suspended,
+                org,
+                account,
                 None,
-                Some("account"),
-                Some(7),
-                Some("epoch-push:7"),
-                0,
+                REF,
+                Block::MissingMembershipEpoch,
             ),
-            LegacyOrgGrantBlock::MissingOrg,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_missing_account_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
-                Some("org"),
-                None,
-                Some(7),
-                Some("epoch-push:7"),
-                0,
-            ),
-            LegacyOrgGrantBlock::MissingAccount,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_missing_epoch_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
-                Some("org"),
-                Some("account"),
-                None,
-                Some("epoch-push:7"),
-                0,
-            ),
-            LegacyOrgGrantBlock::MissingMembershipEpoch,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_missing_grant_ref_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
-                Some("org"),
-                Some("account"),
+            (
+                Suspended,
+                org,
+                account,
                 Some(7),
                 None,
-                0,
+                Block::MissingGrantRef,
             ),
-            LegacyOrgGrantBlock::MissingGrantRef,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_foreign_grant_ref_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
-                Some("org"),
-                Some("account"),
+            (
+                Suspended,
+                org,
+                account,
                 Some(7),
                 Some("other:7"),
-                0,
+                Block::GrantRefMismatch,
             ),
-            LegacyOrgGrantBlock::GrantRefMismatch,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_invalid_identity_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
+            (
+                Suspended,
                 Some(""),
-                Some("account"),
+                account,
                 Some(7),
-                Some("epoch-push:7"),
-                0,
+                REF,
+                Block::InvalidOrg,
             ),
-            LegacyOrgGrantBlock::InvalidOrg,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_invalid_account_with_a_restrictive_control() {
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
-                Some("org"),
+            (
+                Suspended,
+                org,
                 Some(""),
                 Some(7),
-                Some("epoch-push:7"),
-                0,
+                REF,
+                Block::InvalidAccount,
             ),
-            LegacyOrgGrantBlock::InvalidAccount,
-        );
-    }
-    #[cfg(test)]
-    #[test]
-    fn legacy_orggrant_classifier_blocks_out_of_range_epoch_with_a_restrictive_control() {
-        let epoch = MAX_SAFE_INT + 1;
-        assert_classifier_refusal_with_control(
-            legacy_org_grant(
-                OrgMembership::Suspended,
-                Some("org"),
-                Some("account"),
-                Some(epoch),
-                Some(&format!("epoch-push:{epoch}")),
-                0,
+            (
+                Suspended,
+                org,
+                account,
+                Some(too_large),
+                Some(&too_large_ref),
+                Block::InvalidMembershipEpoch,
             ),
-            LegacyOrgGrantBlock::InvalidMembershipEpoch,
-        );
+        ] {
+            assert_eq!(
+                classify_legacy_orggrant(&legacy_org_grant(
+                    membership, org, account, epoch, grant_ref, 0,
+                )),
+                LegacyOrgGrantClassification::Blocks(reason)
+            );
+        }
     }
     #[cfg(test)]
     #[test]

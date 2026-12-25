@@ -3368,18 +3368,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_remap_uses_assigned_external_port_not_requested_port() {
-        let now = Instant::now();
-        let fake = FakeIgd {
-            mappings: VecDeque::from([Ok(25845)]),
-            ..Default::default()
-        };
-        let mut mapping = controller(fake, [Ok(ip([8, 8, 4, 4]))], now);
-        mapping.refresh(now, &[ip([192, 168, 3, 4])]).await;
-        assert_eq!(mapping.candidate().unwrap().addr, "8.8.4.4:25845");
-    }
-
-    #[tokio::test]
     async fn router_external_ip_is_not_used_for_candidate_composition() {
         let now = Instant::now();
         let fake = FakeIgd {

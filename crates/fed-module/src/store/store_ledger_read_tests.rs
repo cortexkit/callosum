@@ -56,8 +56,10 @@ fn decisions(store: &FedStore, seq: u64) -> Vec<String> {
         .unwrap()
 }
 
+/// Neither lookup may queue behind ledger and audit commits. A reconnecting
+/// origin's effect-status list calls the capped one once per effect.
 #[test]
-fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
+fn ledger_lookups_do_not_wait_for_a_writer_transaction() {
     let dir = temp_dir("ledger-lookup-beside-writer");
     let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
     admit(&store, &effect(1));
@@ -67,79 +69,6 @@ fn ledger_lookup_does_not_wait_for_a_writer_transaction() {
 
     // Park the next ledger write inside its transaction. While it is parked
     // it holds the writer connection, as a commit's fsync would.
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
-    store
-        .fault_hooks()
-        .arm_callback(FaultPoint::BeforeLedgerCommit, move || {
-            entered_tx.send(()).unwrap();
-            let _ = release_rx.recv_timeout(Duration::from_secs(30));
-        });
-    let writer = {
-        let store = Arc::clone(&store);
-        thread::spawn(move || {
-            store.ledger_admit_typed(
-                PEER,
-                &effect(2),
-                4096,
-                1_000,
-                u64::MAX,
-                0,
-                None,
-                &mut || true,
-            )
-        })
-    };
-    entered_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("the writer must park inside its transaction");
-
-    let (answer_tx, answer_rx) = mpsc::channel();
-    let reader = {
-        let store = Arc::clone(&store);
-        thread::spawn(move || {
-            let recorded = store.ledger_lookup(PEER, &effect(1));
-            let uncommitted = store.ledger_lookup(PEER, &effect(2));
-            let _ = answer_tx.send((recorded, uncommitted));
-        })
-    };
-    let answers = answer_rx.recv_timeout(Duration::from_secs(30));
-    release_tx.send(()).ok();
-    writer.join().unwrap().ok();
-    reader.join().unwrap();
-
-    let (recorded, uncommitted) =
-        answers.expect("ledger_lookup waited for the writer connection's transaction");
-    assert_eq!(
-        recorded.unwrap(),
-        LedgerAnswer::Recorded {
-            binary: false,
-            kind: "response".to_string(),
-            body: b"ok".to_vec(),
-        }
-    );
-    assert_eq!(
-        uncommitted.unwrap(),
-        LedgerAnswer::NotFound {
-            ledger_complete: true,
-        },
-        "a reader sees only committed rows"
-    );
-    drop(store);
-    std::fs::remove_dir_all(dir).ok();
-}
-
-// Effect-status lists from a reconnecting origin call the capped lookup once
-// per effect, so it must not queue behind ledger and audit commits either.
-#[test]
-fn capped_lookup_does_not_wait_for_a_writer_transaction() {
-    let dir = temp_dir("capped-lookup-beside-writer");
-    let store = Arc::new(FedStore::open(&descriptor(&dir)).unwrap());
-    admit(&store, &effect(1));
-    store
-        .ledger_record(PEER, &effect(1), "response", b"ok", false, 0)
-        .unwrap();
-
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel::<()>();
     store
@@ -172,33 +101,48 @@ fn capped_lookup_does_not_wait_for_a_writer_transaction() {
     let reader = {
         let store = Arc::clone(&store);
         thread::spawn(move || {
-            let recorded = store.ledger_lookup_capped(PEER, &effect(1), 4096);
-            let uncommitted = store.ledger_lookup_capped(PEER, &effect(2), 4096);
-            let _ = answer_tx.send((recorded, uncommitted));
+            let answers = [1, 2].map(|seq| {
+                (
+                    store.ledger_lookup(PEER, &effect(seq)),
+                    store.ledger_lookup_capped(PEER, &effect(seq), 4096),
+                )
+            });
+            let _ = answer_tx.send(answers);
         })
     };
-    // The writer stays parked until this wait ends, so a lookup queued
-    // behind it can only time out here.
+    // The writer stays parked until this wait ends, so a lookup queued behind it
+    // can only time out here.
     let answers = answer_rx.recv_timeout(Duration::from_secs(30));
     release_tx.send(()).ok();
     writer.join().unwrap().ok();
     reader.join().unwrap();
 
-    let (recorded, uncommitted) =
-        answers.expect("ledger_lookup_capped waited for the writer connection's transaction");
-    assert!(
-        matches!(
-            recorded.unwrap(),
-            CappedLedgerAnswer::Recorded { ref kind, .. } if kind == "response"
-        ),
-        "the recorded row is answered"
+    let [(recorded, capped_recorded), (uncommitted, capped_uncommitted)] =
+        answers.expect("a ledger lookup waited for the writer connection's transaction");
+    assert_eq!(
+        recorded.unwrap(),
+        LedgerAnswer::Recorded {
+            binary: false,
+            kind: "response".to_string(),
+            body: b"ok".to_vec(),
+        }
     );
+    assert!(matches!(
+        capped_recorded.unwrap(),
+        CappedLedgerAnswer::Recorded { ref kind, .. } if kind == "response"
+    ));
+    // A reader sees only committed rows.
     assert_eq!(
         uncommitted.unwrap(),
+        LedgerAnswer::NotFound {
+            ledger_complete: true,
+        }
+    );
+    assert_eq!(
+        capped_uncommitted.unwrap(),
         CappedLedgerAnswer::NotFound {
             ledger_complete: true,
-        },
-        "a reader sees only committed rows"
+        }
     );
     drop(store);
     std::fs::remove_dir_all(dir).ok();

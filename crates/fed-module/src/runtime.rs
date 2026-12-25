@@ -1320,8 +1320,6 @@ struct PeerLinkHandle {
     after_snapshot: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
     install_count: Arc<std::sync::atomic::AtomicUsize>,
-    #[cfg(test)]
-    header_decodes: Arc<AtomicU64>,
 }
 
 enum PeerLinkState {

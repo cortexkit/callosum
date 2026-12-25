@@ -38,7 +38,7 @@ fi
 # process-safe daemon build cache), so run them concurrently. Build the test
 # binary first so the concurrent cargo invocations only take the lock briefly.
 parallel="${CALLOSUM_E2E_PARALLEL:-8}"
-run_gate it-build cargo test --locked -p fed-module --test it --test identity_read_e2e --no-run || :
+run_gate it-build cargo test --locked -p fed-module --test it --no-run || :
 running=0
 run_nonempty_suite() {
     local name="$1" status=0
@@ -61,11 +61,10 @@ spawn() {
     running=$((running + 1))
 }
 spawn two-daemon cargo test --locked -p fed-module --test it -- --ignored two_daemon_e2e::
-spawn identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored
 for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     fed_wire_conformance_surface fed_wire_conformance_dedup \
     fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class federated_scopes \
-    provider_route_binds fleet_share_relay rig_ports qr_pairing reference_leaf \
+    provider_route_binds identity_read_e2e fleet_share_relay rig_ports qr_pairing reference_leaf \
     desktop_approval fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
     fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c share_coexistence remote_pairing introduce restart_catalog; do
     spawn "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::"

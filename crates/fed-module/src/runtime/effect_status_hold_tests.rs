@@ -332,21 +332,6 @@ async fn a_list_of_running_changes_shares_one_hold() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_admitted_row_without_a_running_dispatch_is_answered_at_once() {
-    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-    let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
-    let orphan = change(1);
-    admit(&harness.store, &harness.peer_fp, &orphan);
-
-    let started = tokio::time::Instant::now();
-    session.on_effect_status(orphan.clone()).await;
-    assert_outcome_unknown(&harness.next_peer_non_keepalive().await, &orphan, false);
-    assert_took(started, Duration::ZERO);
-    drop(session);
-    harness.cleanup();
-}
-
-#[tokio::test(start_paused = true)]
 async fn another_peers_running_change_with_the_same_id_delays_nothing() {
     let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);

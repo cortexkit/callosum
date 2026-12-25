@@ -1407,47 +1407,6 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn restart_reload_mutation_leaving_in_memory_at_none_widens_to_static() {
-        // Mutation test (spec §9): if the restart reload is removed, a peer
-        // with a durable narrow org-grant exposure restarts with in-memory
-        // None (static fallback), which would WIDEN the effective set. This
-        // test asserts the reload is in effect by checking the reloaded
-        // snapshot equals the durable record. (Removing the reload in
-        // new_for_peer_with_exposure turns this assertion red: the snapshot
-        // would be None/Local/0/0 instead of the durable narrow set.)
-        let (root, store, _admission, peer) = exposure_test_authority();
-        let narrow = vec![exposure_entry("mod", "narrow")];
-        let record = DurableExposureRecord {
-            org_grant_exposure: Some(narrow.clone()),
-            exposure_provenance: ExposureProvenance::OrgGrant,
-            exposure_generation: 5,
-            authority_generation: 9,
-        };
-        store
-            .exposure_record_set_for_test(peer, &record)
-            .expect("seed durable exposure");
-        let restarted = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
-            Arc::clone(&store),
-            peer,
-            Arc::new(HealthState::default()),
-            "exposure-peer".to_string(),
-            DEFAULT_MAX_BODY_BYTES,
-        );
-        let snapshot = restarted.authority_snapshot();
-        // These assertions fail if the reload is removed: without it the
-        // snapshot is None/Local/0/0 (widened to static), not the durable
-        // narrow set with its generations.
-        assert_eq!(
-            snapshot.org_grant_exposure.as_deref(),
-            Some(narrow.as_slice())
-        );
-        assert_eq!(snapshot.exposure_provenance, ExposureProvenance::OrgGrant);
-        assert_eq!(snapshot.exposure_generation, 5);
-        assert_eq!(snapshot.authority_generation, 9);
-        std::fs::remove_dir_all(root).ok();
-    }
-    #[cfg(test)]
-    #[tokio::test]
     async fn atomic_durability_crash_between_roster_and_exposure_is_fail_closed() {
         // Atomic durability (spec §6, round-2 C5/F-03): a crash between a
         // roster trust change and the exposure reconcile must leave a

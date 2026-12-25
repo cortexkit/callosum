@@ -1236,139 +1236,73 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn sender_catalog_suppresses_module_cap() {
-        let modules: Vec<_> = (0..=crate::reexport::CLASS_A_MODULES_PER_PEER)
-            .map(|index| {
-                sender_local_module(
-                    format!("module-{index}"),
-                    vec!["tool".to_string()],
-                    Vec::new(),
-                )
-            })
-            .collect();
-        let exposure: Vec<_> = modules
+    async fn sender_catalog_over_a_receiver_cap_goes_out_empty_and_names_the_cap() {
+        let names = |kind: &str, cap: usize| -> Vec<String> {
+            (0..=cap).map(|index| format!("{kind}-{index}")).collect()
+        };
+        let module_names = names("module", crate::reexport::CLASS_A_MODULES_PER_PEER);
+        let tools = names("tool", crate::reexport::CLASS_A_TOOLS_PER_MODULE);
+        let operations = names("operation", crate::reexport::CLASS_A_OPERATIONS_PER_MODULE);
+        let tool = |module: &str, tool: &str| ExposeEntry::Tool {
+            module: module.to_string(),
+            tool: tool.to_string(),
+        };
+        let exposure: Vec<_> = module_names
             .iter()
-            .map(|module| ExposeEntry::Tool {
-                module: module.module_id.clone(),
-                tool: "tool".to_string(),
-            })
-            .collect();
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-        let (session, _events, _dispatch, _link) =
-            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
-        let mut last_sent = None;
-        session
-            .send_snapshot(&sender_local_catalog(1, modules), &mut last_sent)
-            .await;
-
-        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
-        let next_generation = session.shared.store.next_catalog_generation().unwrap();
-        assert!(
-            next_generation > generation,
-            "suppression must mint a fresh generation"
-        );
-        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
-        let reason = session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(reason.contains("modules_per_peer"), "reason was {reason}");
-        assert!(reason.contains("observed=65"), "reason was {reason}");
-        assert!(reason.contains("limit=64"), "reason was {reason}");
-        harness.cleanup();
-    }
-    #[cfg(test)]
-    #[tokio::test]
-    async fn sender_catalog_suppresses_tools_per_module_cap() {
-        let tool_names: Vec<_> = (0..=crate::reexport::CLASS_A_TOOLS_PER_MODULE)
-            .map(|index| format!("tool-{index}"))
-            .collect();
-        let exposure: Vec<_> = tool_names
-            .iter()
-            .map(|tool| ExposeEntry::Tool {
+            .map(|module| tool(module, "tool"))
+            .chain(tools.iter().map(|name| tool("remote", name)))
+            .chain(operations.iter().map(|name| ExposeEntry::Operation {
                 module: "remote".to_string(),
-                tool: tool.clone(),
-            })
+                operation: name.clone(),
+            }))
             .collect();
-        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
-        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-        let (session, _events, _dispatch, _link) =
-            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
-        let mut last_sent = None;
-        session
-            .send_snapshot(
-                &sender_local_catalog(
-                    1,
-                    vec![sender_local_module(
-                        "remote".to_string(),
-                        tool_names,
-                        Vec::new(),
-                    )],
-                ),
-                &mut last_sent,
-            )
-            .await;
-
-        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
-        let next_generation = session.shared.store.next_catalog_generation().unwrap();
-        assert!(next_generation > generation);
-        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
-        let reason = session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(reason.contains("tools_per_module"), "reason was {reason}");
-        assert!(reason.contains("observed=257"), "reason was {reason}");
-        assert!(reason.contains("limit=256"), "reason was {reason}");
-        harness.cleanup();
-    }
-    #[cfg(test)]
-    #[tokio::test]
-    async fn sender_catalog_suppresses_operations_per_module_cap() {
-        let operation_names: Vec<_> = (0..=crate::reexport::CLASS_A_OPERATIONS_PER_MODULE)
-            .map(|index| format!("operation-{index}"))
-            .collect();
-        let exposure: Vec<_> = operation_names
-            .iter()
-            .map(|operation| ExposeEntry::Operation {
-                module: "remote".to_string(),
-                operation: operation.clone(),
-            })
+        let modules = module_names
+            .into_iter()
+            .map(|name| sender_local_module(name, vec!["tool".to_string()], Vec::new()))
             .collect();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1, FEATURE_MGMT_V1]).await;
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (session, _events, _dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
-        let mut last_sent = None;
-        session
-            .send_snapshot(
-                &sender_local_catalog(
-                    1,
-                    vec![sender_local_module(
-                        "remote".to_string(),
-                        Vec::new(),
-                        operation_names,
-                    )],
-                ),
-                &mut last_sent,
-            )
-            .await;
+        for (local_generation, modules, cap, observed, limit) in [
+            (1, modules, "modules_per_peer", 65, 64),
+            (
+                2,
+                vec![sender_local_module("remote".into(), tools, Vec::new())],
+                "tools_per_module",
+                257,
+                256,
+            ),
+            (
+                3,
+                vec![sender_local_module("remote".into(), Vec::new(), operations)],
+                "operations_per_module",
+                257,
+                256,
+            ),
+        ] {
+            session
+                .send_snapshot(&sender_local_catalog(local_generation, modules), &mut None)
+                .await;
 
-        let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
-        let next_generation = session.shared.store.next_catalog_generation().unwrap();
-        assert!(next_generation > generation);
-        assert_eq!(body["modules"].as_array().unwrap().len(), 0);
-        let reason = session.shared.health.snapshot()["peers"]["peer"]["catalog_refusal_reason"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            reason.contains("operations_per_module"),
-            "reason was {reason}"
-        );
-        assert!(reason.contains("observed=257"), "reason was {reason}");
-        assert!(reason.contains("limit=256"), "reason was {reason}");
+            let (generation, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+            assert!(
+                session.shared.store.next_catalog_generation().unwrap() > generation,
+                "{cap}: suppression must mint a fresh generation"
+            );
+            assert_eq!(body["modules"], serde_json::json!([]), "{cap}");
+            let health = session.shared.health.snapshot();
+            let reason = health["peers"]["peer"]["catalog_refusal_reason"]
+                .as_str()
+                .unwrap();
+            for part in [
+                cap.to_string(),
+                format!("observed={observed}"),
+                format!("limit={limit}"),
+            ] {
+                assert!(reason.contains(&part), "{cap}: {reason}");
+            }
+        }
         harness.cleanup();
     }
     #[cfg(test)]

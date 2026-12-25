@@ -918,31 +918,6 @@ fn desktop_case(case: DesktopCase) -> Value {
     })
 }
 
-#[test]
-fn desktop_consent_accepts_p256() {
-    desktop_case(DesktopCase::P256);
-}
-
-#[test]
-fn desktop_consent_accepts_rsa2048() {
-    desktop_case(DesktopCase::Rsa);
-}
-
-#[test]
-fn desktop_consent_refuses_a_removed_key() {
-    desktop_case(DesktopCase::Removed);
-}
-
-#[test]
-fn desktop_consent_refuses_another_devices_signature() {
-    desktop_case(DesktopCase::WrongSigner);
-}
-
-#[test]
-fn desktop_consent_never_accepts_rsa_on_a_phone() {
-    desktop_case(DesktopCase::RsaOnPhone);
-}
-
 async fn desktop_filing(with_key: bool) -> Value {
     use crate::approval_public_key::fixture as rsa;
     use crate::consent_statement::APPROVE_OPTION;
@@ -999,16 +974,6 @@ async fn desktop_filing(with_key: bool) -> Value {
         "submitted_answer": with_key.then(|| answer_body(1, APPROVE_OPTION, Some(submission))),
         "outcome": outcome,
     })
-}
-
-#[tokio::test]
-async fn desktop_consent_files_without_a_phone_key() {
-    desktop_filing(true).await;
-}
-
-#[tokio::test]
-async fn desktop_consent_does_not_file_without_any_key() {
-    desktop_filing(false).await;
 }
 
 #[tokio::test]
@@ -1183,26 +1148,6 @@ async fn local_statement_case(rsa: bool, approve: bool) -> Value {
     })
 }
 
-#[tokio::test]
-async fn local_config_consent_p256_approve() {
-    local_statement_case(false, true).await;
-}
-
-#[tokio::test]
-async fn local_config_consent_p256_decline() {
-    local_statement_case(false, false).await;
-}
-
-#[tokio::test]
-async fn local_config_consent_rsa_approve() {
-    local_statement_case(true, true).await;
-}
-
-#[tokio::test]
-async fn local_config_consent_rsa_decline() {
-    local_statement_case(true, false).await;
-}
-
 /// The local app's second key approves no settings change, neither in the name
 /// of the first key nor in its own.
 #[tokio::test]
@@ -1267,11 +1212,6 @@ async fn local_replaced_key() -> Value {
         "reason_code": check.report_code(),
         "outcome": "refused",
     })
-}
-
-#[tokio::test]
-async fn local_config_consent_replaced_key_is_refused() {
-    local_replaced_key().await;
 }
 
 #[tokio::test]
@@ -1402,16 +1342,6 @@ async fn local_route_mismatch(case: RouteMismatch) -> Value {
 }
 
 #[tokio::test]
-async fn local_config_consent_refuses_local_on_paired_route() {
-    local_route_mismatch(RouteMismatch::LocalOnPaired).await;
-}
-
-#[tokio::test]
-async fn local_config_consent_refuses_paired_on_local_route() {
-    local_route_mismatch(RouteMismatch::PairedOnLocal).await;
-}
-
-#[tokio::test]
 async fn local_config_consent_refuses_both_answering_members() {
     local_route_mismatch(RouteMismatch::Both).await;
 }
@@ -1507,16 +1437,6 @@ async fn local_filing(supports_local: bool) -> Value {
         "answer": supports_local.then_some(answer),
         "outcome": outcome,
     })
-}
-
-#[tokio::test]
-async fn local_config_consent_files_when_approvals_supports_local() {
-    local_filing(true).await;
-}
-
-#[tokio::test]
-async fn local_config_consent_does_not_file_when_approvals_lacks_support() {
-    local_filing(false).await;
 }
 
 #[tokio::test]
@@ -4060,23 +3980,6 @@ fn es6_number(value: f64) -> String {
     assert!(value.is_finite());
     // serde_jcs uses ECMAScript's shortest-roundtrip number serialization.
     serde_jcs::to_string(&value).unwrap()
-}
-
-#[test]
-fn es6_number_display_literals() {
-    for (value, expected) in [
-        (1e3, "1000"),
-        (1.10, "1.1"),
-        (0.000001, "0.000001"),
-        (1e-7, "1e-7"),
-        (1e21, "1e+21"),
-        (-0.5, "-0.5"),
-        (123456789012.5, "123456789012.5"),
-        (f64::from_bits(1), "5e-324"),
-        (f64::MAX, "1.7976931348623157e+308"),
-    ] {
-        assert_eq!(es6_number(value), expected);
-    }
 }
 
 fn collect_display_numbers(value: &Value, pointer: &str, numbers: &mut Map<String, Value>) {

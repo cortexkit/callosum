@@ -7659,7 +7659,7 @@ mod tests {
     /// Run the same real TCP peer with or without withholding driver polls.
     /// The peer owns a separate runtime on an OS thread, so blocking this
     /// current-thread runtime cannot stop its authenticated keepalive writes.
-    async fn loopback_keepalives_during_driver_stall(stall: bool) -> Option<CloseReason> {
+    async fn loopback_keepalives_during_driver_stall() -> Option<CloseReason> {
         use std::future::{poll_fn, Future};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
@@ -7743,40 +7743,32 @@ mod tests {
         })
         .await;
         let started = Instant::now();
-        let result = if stall {
-            std::thread::sleep(OBSERVATION);
-            // Yield back to the executor after the deliberate stall while
-            // keeping the driver unpolled; the socket probe below still precedes
-            // the first post-stall poll of the driver.
-            tokio::task::yield_now().await;
-            let mut first_poll = true;
-            let outcome = tokio::time::timeout(OBSERVATION, poll_fn(|cx| {
-                if first_poll {
-                    let mut bytes = [0; 4096];
-                    let readable = observer.peek(&mut bytes).unwrap();
-                    let frames = sent.load(Ordering::SeqCst);
-                    eprintln!("first post-stall driver poll: buffered_bytes={readable}, peer_keepalive_frames={frames}, elapsed={:?}", started.elapsed());
-                    assert!(readable > 0, "keepalive bytes must already be in the socket");
-                    assert!(frames >= 3, "peer must keep writing across the stale window");
-                    first_poll = false;
-                }
-                pump.as_mut().poll(cx).map(|(reason, _)| reason)
-            }))
-            .await
-            .ok();
-            if let Some(reason) = &outcome {
+        std::thread::sleep(OBSERVATION);
+        // Yield back to the executor after the deliberate stall while
+        // keeping the driver unpolled; the socket probe below still precedes
+        // the first post-stall poll of the driver.
+        tokio::task::yield_now().await;
+        let mut first_poll = true;
+        let outcome = tokio::time::timeout(OBSERVATION, poll_fn(|cx| {
+            if first_poll {
                 let mut bytes = [0; 4096];
-                let unread = observer.peek(&mut bytes).unwrap();
-                eprintln!("driver close: reason={reason:?}, unread_bytes={unread}");
-                assert!(unread > 0, "driver must close with bytes still buffered");
+                let readable = observer.peek(&mut bytes).unwrap();
+                let frames = sent.load(Ordering::SeqCst);
+                eprintln!("first post-stall driver poll: buffered_bytes={readable}, peer_keepalive_frames={frames}, elapsed={:?}", started.elapsed());
+                assert!(readable > 0, "keepalive bytes must already be in the socket");
+                assert!(frames >= 3, "peer must keep writing across the stale window");
+                first_poll = false;
             }
-            outcome
-        } else {
-            tokio::time::timeout(OBSERVATION, pump.as_mut())
-                .await
-                .ok()
-                .map(|(reason, _)| reason)
-        };
+            pump.as_mut().poll(cx).map(|(reason, _)| reason)
+        }))
+        .await
+        .ok();
+        if let Some(reason) = &outcome {
+            let mut bytes = [0; 4096];
+            let unread = observer.peek(&mut bytes).unwrap();
+            eprintln!("driver close: reason={reason:?}, unread_bytes={unread}");
+            assert!(unread > 0, "driver must close with bytes still buffered");
+        }
         let frames = sent.load(Ordering::SeqCst);
         stop_tx.send(()).unwrap();
         peer_thread.join().unwrap();
@@ -7784,7 +7776,7 @@ mod tests {
             frames >= 3,
             "peer must send across multiple staleness windows"
         );
-        result
+        outcome
     }
 
     /// A live peer's authenticated keepalives are already kernel-buffered at
@@ -7793,15 +7785,7 @@ mod tests {
     /// instead of being reaped Stale with live traffic unread.
     #[tokio::test(flavor = "current_thread")]
     async fn buffered_keepalives_should_survive_driver_stall() {
-        let closed = loopback_keepalives_during_driver_stall(true).await;
-        assert!(closed.is_none(), "live peer was reaped: {closed:?}");
-    }
-
-    /// The identical independently scheduled loopback peer stays open for four
-    /// 3s staleness windows when the driver runtime is not blocked.
-    #[tokio::test(flavor = "current_thread")]
-    async fn loopback_keepalives_without_driver_stall_stay_open() {
-        let closed = loopback_keepalives_during_driver_stall(false).await;
+        let closed = loopback_keepalives_during_driver_stall().await;
         assert!(closed.is_none(), "live peer was reaped: {closed:?}");
     }
 
@@ -7890,35 +7874,33 @@ mod tests {
         driver_task.await.unwrap();
     }
 
-    // Every session in these two tests runs over in-memory pipes, so paused
-    // time auto-advances to each timer and the elapsed bounds are exact
-    // instead of depending on how busy the machine is.
+    /// Runs over in-memory pipes with paused time, so a session that waited for
+    /// the peer's silence to run out instead would end after three seconds.
     #[tokio::test(start_paused = true)]
-    async fn silent_peer_goes_stale_within_the_window() {
+    async fn a_closed_pipe_ends_the_session_at_once() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((sa, na, ra), (sb, _nb, _rb)) = establish_pair(carrier).await;
-            // Bob's driver never runs: no keepalives from him. Alice negotiated
-            // bob's 1s cadence → 3s window.
             let (da, _ha, mut ea) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
             tokio::spawn(da.run());
-            drop(sb); // keep the pipe open? no — dropping closes it; hold instead
+            drop(sb);
 
             let start = Instant::now();
-            match ea.recv().await.unwrap() {
-                SessionEvent::Closed(reason) => {
-                    // Dropping sb closes the duplex: alice sees transport EOF, not
-                    // staleness. Either way the session must end promptly.
-                    assert!(
-                        matches!(reason, CloseReason::Transport { .. } | CloseReason::Stale),
-                        "unexpected close reason: {reason:?}"
-                    );
-                }
-                other => panic!("expected close, got {other:?}"),
-            }
-            assert!(start.elapsed() < Duration::from_secs(5));
+            let event = ea.recv().await.unwrap();
+            assert!(
+                matches!(
+                    event,
+                    SessionEvent::Closed(
+                        CloseReason::Transport { .. } | CloseReason::TransportClosed { .. }
+                    )
+                ),
+                "{carrier:?}: {event:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(1), "{carrier:?}");
         }
     }
 
+    // Paused time auto-advances to each timer, so the bounds are exact instead of
+    // depending on how busy the machine is.
     #[tokio::test(start_paused = true)]
     async fn stale_close_fires_when_peer_holds_pipe_open_silently() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {

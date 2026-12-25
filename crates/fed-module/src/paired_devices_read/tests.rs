@@ -25,11 +25,6 @@ use fed_core::{
 use serde_json::json;
 use std::{collections::BTreeSet, path::PathBuf};
 
-#[tokio::test]
-async fn desktop_approval_paired_device_key_is_optional_and_only_visible_to_vault() {
-    let _ = desktop_app_paired_devices_cases().await;
-}
-
 pub(crate) async fn desktop_app_paired_devices_cases() -> Value {
     let key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
     let point = key.verifying_key().to_encoded_point(false);
@@ -44,11 +39,6 @@ pub(crate) async fn desktop_app_paired_devices_cases() -> Value {
         .unwrap()
         .remove("without_fleet_permission");
     cases
-}
-
-#[tokio::test]
-async fn desktop_approval_paired_device_row_fingerprints_rsa_spki_bytes() {
-    let _ = desktop_rsa_paired_devices_case().await;
 }
 
 pub(crate) async fn desktop_rsa_paired_devices_case() -> Value {
@@ -922,6 +912,7 @@ fn malformed_reply_fields_are_rejected() {
         ("/devices/0/fingerprint", Value::Null, "device_fingerprint"),
         ("/devices/0/shares", json!({}), "shares_shape"),
         ("/devices/0/shares/0/share", json!(2), "share_name"),
+        ("/devices/0/shares/0/share", json!(""), "share_name"),
         (
             "/devices/0/shares/0/enabled",
             json!("false"),
@@ -934,6 +925,11 @@ fn malformed_reply_fields_are_rejected() {
             "tombstone_fingerprint",
         ),
         ("/tombstones/0/removal_id", json!(3), "tombstone_removal_id"),
+        (
+            "/tombstones/0/removal_id",
+            json!(""),
+            "tombstone_removal_id",
+        ),
     ] {
         let mut reply = contract_reply();
         *reply.pointer_mut(path).unwrap() = field;
@@ -973,18 +969,6 @@ fn pairing_ids_must_be_present_nonempty_printable_ascii_and_at_most_128_bytes() 
             validate_reply(&reply, "claustrum"),
             Err("device_pairing_id")
         );
-    }
-}
-
-#[test]
-fn share_names_and_removal_ids_must_not_be_empty() {
-    for (path, reason) in [
-        ("/devices/0/shares/0/share", "share_name"),
-        ("/tombstones/0/removal_id", "tombstone_removal_id"),
-    ] {
-        let mut reply = contract_reply();
-        *reply.pointer_mut(path).unwrap() = json!("");
-        assert_eq!(validate_reply(&reply, "claustrum"), Err(reason), "{path}");
     }
 }
 
@@ -1269,11 +1253,6 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
 }
 
-#[tokio::test]
-async fn watch_observes_phone_approval_key_registration_replacement_and_removal() {
-    let _ = phone_approval_key_cases().await;
-}
-
 fn watch_approval_keys(
     fixture: &Fixture,
 ) -> (
@@ -1373,11 +1352,6 @@ async fn phone_approval_key_cases() -> [Value; 2] {
         json!({"name":"phone_approval_key_read", "request":request(), "reply":read}),
         json!({"name":"phone_approval_key_watch", "request":watch_request(), "notices":[initial, registered, replaced, removed]}),
     ]
-}
-
-#[tokio::test]
-async fn vault_sees_which_proof_counts_and_when_it_is_withdrawn() {
-    phone_proof_cases().await;
 }
 
 /// Four phones: an iPhone and an Android phone, each with its proof and an
@@ -1526,11 +1500,6 @@ async fn vault_loses_an_android_phones_approval_key_with_its_proof_or_its_certif
         ended.cancel();
         assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
     }
-}
-
-#[tokio::test]
-async fn watch_observes_app_approval_key_vouch_replacement_and_removal() {
-    let _ = app_approval_key_watch_case().await;
 }
 
 async fn app_approval_key_watch_case() -> Value {
@@ -2643,11 +2612,6 @@ async fn vectors_match_production() {
     check_approval_key_vectors(&cases, 8);
 }
 
-#[tokio::test]
-async fn watch_tells_a_removal_from_the_account_and_its_end_once_each() {
-    let _ = removed_from_account_cases().await;
-}
-
 async fn removed_from_account_cases() -> [Value; 3] {
     const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     let sign_in = |fixture: &Fixture, account: &str| {
@@ -2783,11 +2747,6 @@ fn check_approval_key_vectors(cases: &[Value], version: u8) -> bool {
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
         false
     }
-}
-
-#[tokio::test]
-async fn watch_observes_self_app_approval_key_registration_replacement_and_removal() {
-    let _ = local_approval_key_cases().await;
 }
 
 async fn local_approval_key_cases() -> Vec<Value> {

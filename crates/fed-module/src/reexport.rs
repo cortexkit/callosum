@@ -413,37 +413,20 @@ mod tests {
         );
     }
 
-    /// The re-export manifest describes a module on ANOTHER machine, so trust
-    /// tier and bindings must stay absent: any value here is a fabrication
-    /// about a remote this side cannot observe, and on the wire it reads
-    /// identically to a verified declaration. Reinstating either reddens.
+    /// The re-export manifest describes a module on ANOTHER machine, so its trust
+    /// tier, bindings, build provenance and self-signals must stay absent: any
+    /// value here is a fabrication about a remote this side cannot observe, and
+    /// on the wire it reads identically to a verified declaration.
     #[test]
-    fn reexport_manifest_declares_no_trust_tier_and_no_bindings() {
+    fn reexport_manifest_claims_nothing_about_the_remote_module() {
         let manifest = reexport_manifest("aabbccdd", &tool_module());
-        assert_eq!(manifest.trust_tier, None);
-        assert!(manifest.bindings.is_none());
         let wire = serde_json::to_value(&manifest).unwrap();
-        assert!(
-            wire.get("trust_tier").is_none_or(|v| v.is_null()),
-            "trust_tier must be absent on the wire: {wire}"
-        );
-        assert!(
-            wire.get("bindings").is_none_or(|v| v.is_null()),
-            "bindings must be absent on the wire: {wire}"
-        );
-    }
-
-    /// A re-export describes a remote binary, so attaching this local binary's
-    /// build provenance would turn a forwarding declaration into a false claim.
-    #[test]
-    fn reexport_manifest_declares_no_provenance() {
-        let manifest = reexport_manifest("aabbccdd", &tool_module());
-        assert!(manifest.provenance.is_none());
-        let wire = serde_json::to_value(&manifest).unwrap();
-        assert!(
-            wire.get("provenance").is_none_or(|value| value.is_null()),
-            "provenance must be absent on the wire: {wire}"
-        );
+        for member in ["trust_tier", "bindings", "provenance", "self_signals"] {
+            assert!(
+                wire.get(member).is_none_or(|value| value.is_null()),
+                "{member} must be absent on the wire: {wire}"
+            );
+        }
     }
 
     /// Re-exports accept only the scope contracts represented by fed-wire
@@ -462,17 +445,6 @@ mod tests {
                 })
             );
         }
-    }
-
-    #[test]
-    fn reexport_manifest_declares_no_self_signals() {
-        let manifest = reexport_manifest("aabbccdd", &tool_module());
-        assert!(manifest.self_signals.is_none());
-        let wire = serde_json::to_value(&manifest).unwrap();
-        assert!(
-            wire.get("self_signals").is_none_or(|value| value.is_null()),
-            "self_signals must be absent on the wire: {wire}"
-        );
     }
 
     fn tool_module() -> RemoteModule {

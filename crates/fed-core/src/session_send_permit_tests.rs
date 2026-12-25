@@ -30,46 +30,36 @@ async fn send_permit_delivers_the_frame_it_carries() {
     task.abort();
 }
 
+/// A session ends for its senders when it is fenced (no new work may start on
+/// it) or when its driver stops. A slot that was reserved before that must not
+/// carry a frame afterwards.
 #[tokio::test(start_paused = true)]
-async fn send_permit_refuses_a_fenced_session_like_send() {
-    let ((stream, noise, negotiated), _peer, ours) = notice_test_pair().await;
-    let (_driver, handle, _events) = SessionDriver::new(stream, noise, negotiated, ours);
-    let held = handle
-        .reserve_send()
-        .await
-        .expect("an open session grants a queue slot");
-    handle.fence();
-    assert_eq!(
-        held.send(permit_test_frame(Vec::new())),
-        Err(SessionSendError::Closed),
-        "a slot reserved before the fence must not carry a frame after it"
-    );
-    assert!(matches!(handle.reserve_send().await, Err(SessionClosed)));
-    assert_eq!(
-        handle.send(permit_test_frame(Vec::new())).await,
-        Err(SessionSendError::Closed)
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn send_permit_refuses_a_closed_session_like_send() {
-    let ((stream, noise, negotiated), _peer, ours) = notice_test_pair().await;
-    let (driver, handle, _events) = SessionDriver::new(stream, noise, negotiated, ours);
-    let held = handle
-        .reserve_send()
-        .await
-        .expect("an open session grants a queue slot");
-    drop(driver);
-    assert_eq!(
-        held.send(permit_test_frame(Vec::new())),
-        Err(SessionSendError::Closed),
-        "a frame queued after the driver stopped would never be written"
-    );
-    assert!(matches!(handle.reserve_send().await, Err(SessionClosed)));
-    assert_eq!(
-        handle.send(permit_test_frame(Vec::new())).await,
-        Err(SessionSendError::Closed)
-    );
+async fn send_permit_refuses_an_ended_session_like_send() {
+    for fenced in [true, false] {
+        let ((stream, noise, negotiated), _peer, ours) = notice_test_pair().await;
+        let (driver, handle, _events) = SessionDriver::new(stream, noise, negotiated, ours);
+        let mut driver = Some(driver);
+        let held = handle
+            .reserve_send()
+            .await
+            .expect("an open session grants a queue slot");
+        if fenced {
+            handle.fence();
+        } else {
+            driver = None;
+        }
+        assert_eq!(
+            held.send(permit_test_frame(Vec::new())),
+            Err(SessionSendError::Closed),
+            "fenced: {fenced}"
+        );
+        assert!(matches!(handle.reserve_send().await, Err(SessionClosed)));
+        assert_eq!(
+            handle.send(permit_test_frame(Vec::new())).await,
+            Err(SessionSendError::Closed)
+        );
+        drop(driver);
+    }
 }
 
 #[tokio::test(start_paused = true)]

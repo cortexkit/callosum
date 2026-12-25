@@ -130,8 +130,6 @@ impl PeerLinkHandle {
             after_snapshot: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             install_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(test)]
-            header_decodes: Arc::new(AtomicU64::new(0)),
         }
     }
 

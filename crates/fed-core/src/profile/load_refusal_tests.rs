@@ -121,25 +121,45 @@ fn an_explicit_null_audit_knob_is_a_load_error() {
 }
 
 #[test]
-fn a_query_or_fragment_in_the_control_url_is_a_load_error() {
-    for control_url in [
-        "wss://rdv.example.com?x=1",
-        "wss://rdv.example.com#frag",
-        "wss://rdv.example.com:443?x=1",
-        "wss://rdv.example.com/v1/ws?x=1",
+fn a_query_or_fragment_in_a_rendezvous_url_is_a_load_error() {
+    for (key, name, url) in [
+        (
+            "control_url",
+            "rendezvous.control_url",
+            "wss://rdv.example.com?x=1",
+        ),
+        (
+            "control_url",
+            "rendezvous.control_url",
+            "wss://rdv.example.com#frag",
+        ),
+        (
+            "control_url",
+            "rendezvous.control_url",
+            "wss://rdv.example.com:443?x=1",
+        ),
+        (
+            "control_url",
+            "rendezvous.control_url",
+            "wss://rdv.example.com/v1/ws?x=1",
+        ),
+        (
+            "relay_base_url",
+            "rendezvous.relay_base_url",
+            "wss://relay.example.com?x=1",
+        ),
+        (
+            "relay_base_url",
+            "rendezvous.relay_base_url",
+            "wss://relay.example.com#frag",
+        ),
     ] {
         let mut doc = deployed_shape();
-        doc["rendezvous"]["control_url"] = json!(control_url);
-        let error = parse(&doc).expect_err(control_url);
+        doc["rendezvous"][key] = json!(url);
+        let error = parse(&doc).expect_err(url);
         assert!(
-            matches!(
-                &error,
-                ProfileError::RendezvousField {
-                    field: "rendezvous.control_url",
-                    ..
-                }
-            ),
-            "{control_url}: {error}"
+            matches!(&error, ProfileError::RendezvousField { field, .. } if *field == name),
+            "{url}: {error}"
         );
     }
 }
@@ -153,26 +173,4 @@ fn a_bare_control_origin_is_still_normalized() {
         profile.rendezvous.unwrap().control_url,
         "wss://rdv.example.com/v1/ws"
     );
-}
-
-#[test]
-fn a_query_or_fragment_in_the_relay_base_url_is_a_load_error() {
-    for relay_base_url in [
-        "wss://relay.example.com?x=1",
-        "wss://relay.example.com#frag",
-    ] {
-        let mut doc = deployed_shape();
-        doc["rendezvous"]["relay_base_url"] = json!(relay_base_url);
-        let error = parse(&doc).expect_err(relay_base_url);
-        assert!(
-            matches!(
-                &error,
-                ProfileError::RendezvousField {
-                    field: "rendezvous.relay_base_url",
-                    ..
-                }
-            ),
-            "{relay_base_url}: {error}"
-        );
-    }
 }

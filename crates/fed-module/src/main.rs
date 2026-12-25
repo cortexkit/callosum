@@ -4028,23 +4028,6 @@ mod tests {
     }
 
     #[test]
-    fn local_manifest_does_not_serve_retired_waiting_call_tools() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_string(&manifest).unwrap();
-        for retired in [
-            "federation_call_when_online",
-            "federation_call_status",
-            "federation_call_cancel",
-        ] {
-            assert!(!wire.contains(retired), "manifest still serves {retired}");
-        }
-        assert!(!manifest
-            .provides
-            .iter()
-            .any(|role| matches!(role, ProviderRole::ToolProvider { .. })));
-    }
-
-    #[test]
     fn local_manifest_declares_bind_no_project() {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let mut expected = vec![
@@ -4104,125 +4087,76 @@ mod tests {
         assert_eq!(LEDGERED_IN_FLIGHT_GAUGE, "ledgered_in_flight");
     }
 
+    /// The daemon and other modules read from the manifest which operations only
+    /// read, which change something, and which may be watched. A watch also needs
+    /// a surface that runs requests beside each other: a serial one would block
+    /// every other management call behind the open watch.
     #[test]
-    fn push_submit_manifest_is_mutate() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        let operation = operations
-            .iter()
-            .find(|op| op["name"] == PUSH_SUBMIT_OPERATION)
-            .unwrap();
-        assert_eq!(operation["kind"], "mutate");
-    }
-
-    #[test]
-    fn sharing_set_manifest_is_mutate() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        assert_eq!(
-            operations
-                .iter()
-                .find(|op| op["name"] == SHARING_SET_OPERATION)
-                .unwrap()["kind"],
-            "mutate"
+    fn local_manifest_declares_each_operation_with_its_kind_and_delivery() {
+        const WATCH: &str = "watch";
+        let manifest = local_manifest("callosum");
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert!(
+            matches!(
+                manifest.provides.as_slice(),
+                [ProviderRole::ManagementSurface { .. }]
+            ),
+            "callosum offers management operations and no tools"
         );
-    }
-
-    #[test]
-    fn device_access_manifest_kinds() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        let kind = |method: &str| {
-            operations
-                .iter()
-                .find(|operation| operation["name"] == method)
-                .unwrap_or_else(|| panic!("{method} is advertised"))["kind"]
-                .clone()
-        };
-        for method in [
-            device_access::READ,
-            device_access::WATCH,
-            device_access::PREVIEW,
-        ] {
-            assert_eq!(kind(method), "query", "{method}");
-        }
-        for method in [device_access::SAVE, device_access::RESET] {
-            assert_eq!(kind(method), "mutate", "{method}");
-        }
-        // The computer is the only writer of a device's switches.
-        assert!(operations
-            .iter()
-            .all(|operation| operation["name"] != "callosum.declared_operation_set"));
-    }
-
-    #[test]
-    fn devices_read_manifest_is_query() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        assert_eq!(
-            operations
-                .iter()
-                .find(|op| op["name"] == DEVICES_READ_OPERATION)
-                .unwrap()["kind"],
-            "query"
-        );
-    }
-
-    #[test]
-    fn device_names_manifest_is_query() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        assert_eq!(
-            operations
-                .iter()
-                .find(|op| op["name"] == fed_module::DEVICE_NAMES_OPERATION)
-                .unwrap()["kind"],
-            "query"
-        );
-    }
-
-    #[test]
-    fn device_approvals_manifest_declares_query_and_mutation() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
+        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
         let operations = wire["provides"][0]["operations"].as_array().unwrap();
         for (name, kind) in [
-            (device_approvals::READ, "query"),
-            (device_approvals::WATCH, "query"),
-            (device_approvals::ANSWER, "mutate"),
+            (SHARING_SET_OPERATION, "mutate"),
+            (device_access::READ, "query"),
+            (device_access::WATCH, WATCH),
+            (device_access::PREVIEW, "query"),
+            (device_access::SAVE, "mutate"),
+            (device_access::RESET, "mutate"),
+            (fed_module::DEVICE_NAMES_OPERATION, "query"),
+            (ACCOUNT_READ_OPERATION, "query"),
+            (PEER_KEYS_WATCH_OPERATION, WATCH),
+            (PUSH_SUBMIT_OPERATION, "mutate"),
+            (PUSH_TARGETS_READ_OPERATION, "query"),
+            (PAIRED_DEVICES_READ_OPERATION, "query"),
+            (PAIRED_DEVICES_WATCH_OPERATION, WATCH),
+            (REMOTE_PROVIDERS_READ_OPERATION, "query"),
+            (REMOTE_PROVIDERS_WATCH_OPERATION, WATCH),
             (secret_ops::ENROLL, "mutate"),
             (secret_ops::LOGIN, "mutate"),
             (secret_ops::REMOVE, "mutate"),
             (secret_ops::REMOVAL_CANCEL, "mutate"),
             (secret_ops::WITHDRAW, "mutate"),
-        ] {
-            assert_eq!(
-                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
-                kind
-            );
-        }
-    }
-
-    #[test]
-    fn pairing_qr_manifest_declares_mutations_and_watch() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        for (name, kind) in [
+            (device_approvals::READ, "query"),
+            (device_approvals::WATCH, WATCH),
+            (device_approvals::ANSWER, "mutate"),
+            (DEVICES_READ_OPERATION, "query"),
+            (DEVICES_WATCH_OPERATION, WATCH),
             (PAIRING_QR_OPEN_OPERATION, "mutate"),
-            (PAIRING_QR_WATCH_OPERATION, "query"),
+            (PAIRING_QR_WATCH_OPERATION, WATCH),
             (PAIRING_QR_CONFIRM_OPERATION, "mutate"),
             (PAIRING_QR_CANCEL_OPERATION, "mutate"),
+            (PAIRING_CANDIDATES_READ_OPERATION, "query"),
+            (PAIRING_CANDIDATES_WATCH_OPERATION, WATCH),
+            (UNPAIR_OPERATION, "mutate"),
+            (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
+            (PAIRING_COMPUTER_WATCH_OPERATION, WATCH),
+            (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),
+            (PAIRING_CANCEL_OPERATION, "mutate"),
         ] {
-            assert_eq!(
-                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
-                kind
-            );
+            let watched = kind == WATCH;
+            let operation = operations
+                .iter()
+                .find(|operation| operation["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not in the manifest"));
+            let expected = if watched { "query" } else { kind };
+            assert_eq!(operation["kind"], expected, "{name}");
+            assert_eq!(wire["operation_delivery"][name] == WATCH, watched, "{name}");
+            assert_eq!(manifest.is_watch_operation(name), watched, "{name}");
         }
-        assert_eq!(
-            wire["operation_delivery"][PAIRING_QR_WATCH_OPERATION],
-            "watch"
-        );
-        assert!(local_manifest("callosum").is_watch_operation(PAIRING_QR_WATCH_OPERATION));
-        assert!(!local_manifest("callosum").is_watch_operation(PAIRING_QR_CANCEL_OPERATION));
+        // The computer is the only writer of a device's switches.
+        assert!(operations
+            .iter()
+            .all(|operation| operation["name"] != "callosum.declared_operation_set"));
     }
 
     /// Drive `callosum.pairing_qr_cancel` through the real management dispatch,
@@ -4456,166 +4390,6 @@ mod tests {
         module.shutdown().await;
         drop(store);
         std::fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn devices_watch_manifest_is_a_module_managed_watch_query() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_value(&manifest).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        assert_eq!(
-            operations
-                .iter()
-                .find(|op| op["name"] == DEVICES_WATCH_OPERATION)
-                .unwrap()["kind"],
-            "query"
-        );
-        assert_eq!(wire["operation_delivery"][DEVICES_WATCH_OPERATION], "watch");
-        assert!(manifest.is_watch_operation(DEVICES_WATCH_OPERATION));
-        // A held watch request needs the surface to run requests concurrently;
-        // a serial surface would block every other management call behind it.
-        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
-    }
-
-    #[test]
-    fn management_watches_manifest_declares_watch_queries() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_value(&manifest).unwrap();
-        for name in [
-            PAIRING_CANDIDATES_WATCH_OPERATION,
-            device_approvals::WATCH,
-            PEER_KEYS_WATCH_OPERATION,
-        ] {
-            let operation = wire["provides"][0]["operations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|op| op["name"] == name)
-                .unwrap();
-            assert_eq!(operation["kind"], "query");
-            assert_eq!(wire["operation_delivery"][name], "watch");
-            assert!(manifest.is_watch_operation(name));
-        }
-        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
-    }
-
-    #[test]
-    fn paired_devices_watch_manifest_is_a_module_managed_watch_query() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_value(&manifest).unwrap();
-        let operation = wire["provides"][0]["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|op| op["name"] == PAIRED_DEVICES_WATCH_OPERATION)
-            .unwrap();
-        assert_eq!(operation["kind"], "query");
-        assert_eq!(
-            wire["operation_delivery"][PAIRED_DEVICES_WATCH_OPERATION],
-            "watch"
-        );
-        assert!(manifest.is_watch_operation(PAIRED_DEVICES_WATCH_OPERATION));
-        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
-    }
-
-    #[test]
-    fn remote_providers_manifest_declares_read_query_and_watch() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_value(&manifest).unwrap();
-        for name in [
-            REMOTE_PROVIDERS_READ_OPERATION,
-            REMOTE_PROVIDERS_WATCH_OPERATION,
-        ] {
-            let operation = wire["provides"][0]["operations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|op| op["name"] == name)
-                .unwrap();
-            assert_eq!(operation["kind"], "query");
-            assert_eq!(
-                manifest.is_watch_operation(name),
-                name == REMOTE_PROVIDERS_WATCH_OPERATION
-            );
-        }
-        assert_eq!(
-            wire["operation_delivery"][REMOTE_PROVIDERS_WATCH_OPERATION],
-            "watch"
-        );
-        assert_eq!(wire["provides"][0]["concurrency"], "module_managed");
-    }
-
-    #[test]
-    fn computer_pairing_manifest_declares_candidates_query_and_unpair_mutation() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_value(&manifest).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        for (name, kind) in [
-            (PAIRING_CANDIDATES_READ_OPERATION, "query"),
-            (UNPAIR_OPERATION, "mutate"),
-        ] {
-            assert_eq!(
-                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
-                kind
-            );
-            assert!(!manifest.is_watch_operation(name), "{name} is unary");
-        }
-    }
-
-    #[test]
-    fn computer_pairing_ceremony_manifest_declares_mutations_and_watch() {
-        let manifest = local_manifest("callosum");
-        let wire = serde_json::to_value(&manifest).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        for (name, kind) in [
-            (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
-            (PAIRING_COMPUTER_WATCH_OPERATION, "query"),
-            (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),
-            (PAIRING_CANCEL_OPERATION, "mutate"),
-        ] {
-            assert_eq!(
-                operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
-                kind
-            );
-            assert_eq!(
-                manifest.is_watch_operation(name),
-                name == PAIRING_COMPUTER_WATCH_OPERATION,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
-    fn push_targets_manifest_is_query() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        let operation = operations
-            .iter()
-            .find(|op| op["name"] == PUSH_TARGETS_READ_OPERATION)
-            .unwrap();
-        assert_eq!(operation["kind"], "query");
-    }
-
-    #[test]
-    fn paired_devices_manifest_is_query() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        let operation = operations
-            .iter()
-            .find(|op| op["name"] == PAIRED_DEVICES_READ_OPERATION)
-            .unwrap();
-        assert_eq!(operation["kind"], "query");
-    }
-
-    #[test]
-    fn account_read_manifest_is_query() {
-        let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
-        let operations = wire["provides"][0]["operations"].as_array().unwrap();
-        let operation = operations
-            .iter()
-            .find(|op| op["name"] == ACCOUNT_READ_OPERATION)
-            .unwrap();
-        assert_eq!(operation["kind"], "query");
     }
 
     #[tokio::test]
