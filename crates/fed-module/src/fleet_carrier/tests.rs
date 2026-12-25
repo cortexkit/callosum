@@ -499,7 +499,7 @@ impl Fixture {
             signer: None,
             hub: None,
             identity_read: tokio::sync::Mutex::new(()),
-            identity_retry: tokio::sync::Notify::new(),
+            identity_wanted: tokio::sync::Notify::new(),
             current: watch::Sender::new(None),
             membership: membership::Membership::new(Arc::new(NoHubMembers), watch::channel(None).1),
             fence: Mutex::default(),
@@ -1130,15 +1130,15 @@ async fn fleet_carrier_failed_fleet_reads_keep_the_fleet_and_are_retried_soon() 
     )
     .await;
 
-    // An hourly read that fails leaves the fleet in place and is repeated
-    // within a minute, not at the next hour.
+    // A later read that fails leaves the fleet in place and is repeated within
+    // a minute.
     let lease = carrier.active().unwrap();
     identity.down.store(true, SeqCst);
     let before = identity.reads.load(SeqCst);
     let reads = identity.clone();
     wait(
-        "the hourly read runs",
-        Duration::from_secs(3700),
+        "a later read runs",
+        Duration::from_secs(310),
         Box::new(move || reads.reads.load(SeqCst) > before),
     )
     .await;
@@ -1149,6 +1149,55 @@ async fn fleet_carrier_failed_fleet_reads_keep_the_fleet_and_are_retried_soon() 
     );
     assert_eq!(carrier.active().unwrap().generation, lease.generation);
     assert!(!lease.cancelled.is_cancelled());
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// The vault doesn't announce that this computer left its fleet, and the guards
+/// keep the shared permissions until the key book says so.
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_hears_soon_that_this_computer_left_its_fleet_and_rests_otherwise() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    struct Leaving {
+        fleet: Mutex<Option<String>>,
+        reads: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl FleetIdentity for Leaving {
+        async fn current(&self) -> Result<Option<String>, String> {
+            self.reads.fetch_add(1, SeqCst);
+            Ok(self.fleet.lock().unwrap().clone())
+        }
+    }
+    let mut fixture = Fixture::new();
+    let identity = Arc::new(Leaving {
+        fleet: Mutex::new(Some(FLEET.into())),
+        reads: 0.into(),
+    });
+    let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
+    carrier.identity = identity.clone();
+    let carrier = fixture.carrier.clone();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+
+    tokio::time::sleep(Duration::from_secs(1800)).await;
+    let before = identity.reads.load(SeqCst);
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let in_an_hour = identity.reads.load(SeqCst) - before;
+    assert!((11..=13).contains(&in_an_hour), "{in_an_hour}");
+    assert!(carrier.active().is_some());
+
+    // The vault drops the fleet some time after the pairing is gone.
+    carrier.store.management_signals.pairing_changed();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    *identity.fleet.lock().unwrap() = None;
+    tokio::time::timeout(Duration::from_secs(40), async {
+        while carrier.active().is_some() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the change is read soon");
     stop.cancel();
     task.await.unwrap();
 }

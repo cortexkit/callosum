@@ -19,7 +19,11 @@ use super::{
 };
 use crate::blocking::run_blocking;
 
-const FLEET_REFRESH: Duration = Duration::from_secs(3600);
+/// The vault doesn't announce a change of the fleet. The pause between two
+/// reads begins with the first value after everything that can come with such a
+/// change, and doubles up to the second one.
+const FLEET_REFRESH: Duration = Duration::from_secs(5);
+const FLEET_REFRESH_MAX: Duration = Duration::from_secs(300);
 const IDENTITY_RETRY: Duration = Duration::from_secs(1);
 const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(60);
 const REOPEN: Duration = Duration::from_secs(5);
@@ -58,8 +62,10 @@ impl FleetCarrier {
         }
     }
 
-    /// Read the fleet hourly, and soon again after a read that failed.
+    /// Read the fleet every five minutes, more often after a change that can
+    /// come with another fleet, and soon again after a read that failed.
     async fn refresh_identity(self: &Arc<Self>) {
+        let mut pause = FLEET_REFRESH;
         let mut backoff = IDENTITY_RETRY;
         let mut next = Instant::now();
         loop {
@@ -67,13 +73,15 @@ impl FleetCarrier {
                 () = tokio::time::sleep_until(next) => {
                     if self.refresh_fleet().await {
                         backoff = IDENTITY_RETRY;
-                        next = Instant::now() + FLEET_REFRESH;
+                        next = Instant::now() + pause;
+                        pause = (pause * 2).min(FLEET_REFRESH_MAX);
                     } else {
                         next = Instant::now() + backoff;
                         backoff = (backoff * 2).min(IDENTITY_RETRY_MAX);
                     }
                 }
-                () = self.identity_retry.notified() => {
+                () = self.identity_wanted.notified() => {
+                    pause = FLEET_REFRESH;
                     next = next.min(Instant::now() + backoff);
                 }
             }
@@ -178,9 +186,9 @@ impl FleetCarrier {
                 }
             }
             tokio::select! {
-                _ = pairing.changed() => {},
-                _ = hub.changed() => {},
-                _ = members.changed() => {},
+                _ = pairing.changed() => self.identity_wanted.notify_one(),
+                _ = hub.changed() => self.identity_wanted.notify_one(),
+                _ = members.changed() => self.identity_wanted.notify_one(),
                 _ = external_changes.changed() => {},
                 () = async {
                     match own.as_mut() {

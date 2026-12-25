@@ -343,8 +343,9 @@ pub struct FleetCarrier {
     hub: Option<Arc<hub::FleetHub>>,
     signer: Option<Arc<dyn FleetSigner>>,
     identity_read: tokio::sync::Mutex<()>,
-    /// Asks for an early fleet read after one that failed.
-    identity_retry: tokio::sync::Notify,
+    /// Asks for an early fleet read, after one that failed or a change that
+    /// another fleet can come with.
+    identity_wanted: tokio::sync::Notify,
     /// The fleet this computer is in, for readers. Only [`Self::set_fleet`]
     /// changes it, with `fence` held.
     current: watch::Sender<Option<FleetLease>>,
@@ -410,7 +411,7 @@ impl FleetCarrier {
             bucket: hub.clone().map(|hub| hub as Arc<dyn FleetBucket>),
             hub,
             identity_read: tokio::sync::Mutex::new(()),
-            identity_retry: tokio::sync::Notify::new(),
+            identity_wanted: tokio::sync::Notify::new(),
             current: watch::Sender::new(None),
             fence: Mutex::default(),
             keybook: Mutex::default(),

@@ -185,7 +185,7 @@ impl Sessions {
                 // Bind a fresh cut to a fleet read made on this connection
                 // epoch. If the vault can't answer, the last known fleet stands.
                 if !carrier.refresh_fleet().await {
-                    carrier.identity_retry.notify_one();
+                    carrier.identity_wanted.notify_one();
                 }
                 let session = carrier.active().and_then(|lease| client.session(lease.id));
                 if state.has_changed().unwrap_or(true) || changes.has_changed().unwrap_or(true) {
