@@ -37,6 +37,10 @@ pub(crate) struct PairedShare {
 pub(crate) struct PairedDevices {
     devices: Vec<PairedDevice>,
     tombstones: Vec<PairedTombstone>,
+    /// The removals that are over: the account let the device in anew afterwards,
+    /// and it was paired here again.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    returned: Vec<PairedTombstone>,
     #[serde(skip_serializing_if = "Option::is_none")]
     self_app: Option<PairedApprovalKey>,
     /// Whether to say that this computer was removed from its account and that
@@ -231,6 +235,9 @@ async fn read_reply(
         "tombstones": snapshot.tombstones,
         "self": {"static_public_key_hex": keypair.public().to_hex()},
     });
+    if !snapshot.returned.is_empty() {
+        reply["returned"] = serde_json::json!(snapshot.returned);
+    }
     if let Some(self_app) = snapshot.self_app {
         reply["self_app"] = serde_json::json!(self_app);
     }
@@ -390,6 +397,33 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
             return Err("duplicate_tombstone");
         }
     }
+
+    let Some(returned) = reply.get("returned") else {
+        return Ok(());
+    };
+    let returned = returned
+        .as_array()
+        .filter(|returned| !returned.is_empty() && module_id != "ckbus")
+        .ok_or("returned_shape")?;
+    let mut returned_fingerprints = HashSet::with_capacity(returned.len());
+    for removal in returned {
+        // The vault hands the group's key out again by this list, so a device is
+        // in it only while it's paired and not removed.
+        let fingerprint = removal["fingerprint"]
+            .as_str()
+            .filter(|text| device_fingerprints.contains(text))
+            .filter(|text| !tombstone_fingerprints.contains(text))
+            .ok_or("returned_fingerprint")?;
+        if !removal["removal_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && !id.contains(":permanent:"))
+        {
+            return Err("returned_removal_id");
+        }
+        if !returned_fingerprints.insert(fingerprint) {
+            return Err("duplicate_returned");
+        }
+    }
     Ok(())
 }
 
@@ -465,6 +499,7 @@ pub(crate) fn read_devices(
     let include_sharing = module_id != "ckbus";
     let snapshot = store.paired_devices_account_snapshot(include_sharing)?;
     let mut devices = Vec::new();
+    let mut returned = Vec::new();
     for row in snapshot.devices {
         let state = row.device;
         if !state.entry.effective_verified()
@@ -475,6 +510,9 @@ pub(crate) fn read_devices(
         }
         let (class, fingerprint) =
             crate::runtime::device_class_identity(state.entry.device_class, &state.key);
+        if let Some(removal) = &row.ended_removal {
+            returned.push(PairedTombstone::from_record(state.key, removal));
+        }
         devices.push(PairedDevice {
             fingerprint,
             class,
@@ -503,9 +541,11 @@ pub(crate) fn read_devices(
         .map(|(key, record)| PairedTombstone::from_record(key, &record))
         .collect();
     tombstones.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    returned.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
     Ok(Some(PairedDevices {
         devices,
         tombstones,
+        returned,
         self_app: snapshot
             .local_approval_key
             .map(|key| PairedApprovalKey::new(key, include_sharing)),

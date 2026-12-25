@@ -1812,6 +1812,8 @@ pub(crate) struct PairedComputer {
 }
 
 pub(crate) struct PairedDeviceAccountState {
+    /// The device's last removal from the account, if the account let it in anew since.
+    pub ended_removal: Option<LocalTombstoneRecord>,
     pub device: PairedDeviceState,
     pub approvals: SharingApprovals,
     pub approval_key: Option<ApprovalKeyIdentity>,

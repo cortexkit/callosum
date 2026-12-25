@@ -2511,6 +2511,33 @@ fn current_account_tombstone_conn(
     if !rdv_is_tombstoned_conn(conn, key_hex)? {
         return Ok(None);
     }
+    controlling_tombstone_conn(conn, key_hex)?
+        .ok_or_else(|| {
+            domain_error(
+                StoreDomain::Tombstone,
+                "tombstoned key has no durable removal payload",
+            )
+        })
+        .map(Some)
+}
+
+/// The last removal of a device that the account let in anew afterwards. `None` while the
+/// device counts as removed, and if this store never saw a removal of it.
+pub(super) fn ended_account_tombstone_conn(
+    conn: &rusqlite::Connection,
+    key_hex: &str,
+) -> rusqlite::Result<Option<LocalTombstoneRecord>> {
+    if rdv_is_tombstoned_conn(conn, key_hex)? {
+        return Ok(None);
+    }
+    controlling_tombstone_conn(conn, key_hex)
+}
+
+/// The one removal that stands for all stored removals of a key, whether or not they still count.
+fn controlling_tombstone_conn(
+    conn: &rusqlite::Connection,
+    key_hex: &str,
+) -> rusqlite::Result<Option<LocalTombstoneRecord>> {
     let invalid = |reason: String| domain_error(StoreDomain::Tombstone, &reason);
     let mut records = Vec::new();
     for (raw, column_generation) in load_tombstone_sql_rows(conn, key_hex)? {
@@ -2549,11 +2576,7 @@ fn current_account_tombstone_conn(
         records.push((rank, record));
     }
     records.sort_by_key(|(rank, _)| *rank);
-    let (_, record) = records
-        .into_iter()
-        .next()
-        .ok_or_else(|| invalid("tombstoned key has no durable removal payload".into()))?;
-    Ok(Some(record))
+    Ok(records.into_iter().next().map(|(_, record)| record))
 }
 
 fn replace_own_registry_name_tx(

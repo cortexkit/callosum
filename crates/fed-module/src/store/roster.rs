@@ -598,8 +598,17 @@ impl FedStore {
                     } else {
                         None
                     };
+                    let ended_removal = if include_approvals
+                        && device.entry.effective_verified()
+                        && !device.tombstoned
+                    {
+                        rendezvous::ended_account_tombstone_conn(&tx, &device.key.to_hex())?
+                    } else {
+                        None
+                    };
                     Ok(PairedDeviceAccountState {
                         device,
+                        ended_removal,
                         approvals,
                         approval_key,
                         attested_by,

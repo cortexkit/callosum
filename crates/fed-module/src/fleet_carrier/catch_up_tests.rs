@@ -117,8 +117,17 @@ impl Computer {
         } = self.fixture;
         let store = Arc::downgrade(&carrier.store);
         drop((carrier, bucket, guards, calls));
-        // A read on a blocking thread can still hold it.
-        until("the store is closed", || store.strong_count() == 0).await;
+        // A read on a blocking thread can still hold the store, and closing it goes on for a
+        // moment after its last owner is gone. Both take real time, which the paused clock
+        // doesn't measure.
+        let started = std::time::Instant::now();
+        while store.strong_count() != 0 || FedStore::open(&store_in(&dir)).is_err() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the store stays open"
+            );
+            tokio::task::yield_now().await;
+        }
         let mut again = Self::in_dir(dir, SELF, Guarded::default());
         *again.fixture.bucket.link.lock().unwrap() = link;
         again.start();

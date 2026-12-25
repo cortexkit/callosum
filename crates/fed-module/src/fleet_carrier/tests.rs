@@ -448,6 +448,17 @@ async fn fleet_carrier_management_replies_and_watch_notices_are_bare_objects() {
     module.shutdown().await;
 }
 
+fn store_in(dir: &TestDir) -> StorageDescriptor {
+    StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: StorageBackend::Sqlite {
+            path: dir.join("store.db").to_string_lossy().into_owned(),
+        },
+    }
+}
+
 struct Fixture {
     carrier: Arc<FleetCarrier>,
     bucket: Arc<MemoryBucket>,
@@ -468,17 +479,7 @@ impl Fixture {
 
     /// Open the store in `dir`, as a restart does if one is already there.
     fn in_dir(dir: TestDir, fleet: &str, machine: &str, issuer: &str) -> Self {
-        let store = Arc::new(
-            FedStore::open(&StorageDescriptor {
-                module_id: "callosum".into(),
-                storage_namespace: "default".into(),
-                isolation: cortexkit_store::Isolation::Module,
-                backend: StorageBackend::Sqlite {
-                    path: dir.join("store.db").to_string_lossy().into_owned(),
-                },
-            })
-            .unwrap(),
-        );
+        let store = Arc::new(FedStore::open(&store_in(&dir)).unwrap());
         let (sender, calls) = mpsc::unbounded_channel();
         let guard = Guard {
             module: issuer.into(),

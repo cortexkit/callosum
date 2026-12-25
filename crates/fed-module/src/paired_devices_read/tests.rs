@@ -20,7 +20,7 @@ use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::{
     identity::DeviceKeypair,
     profile::Profile,
-    rdv::{DecimalString, LocalTombstoneRecord},
+    rdv::{DecimalString, LocalTombstoneRecord, RegistryRow},
 };
 use serde_json::json;
 use std::{collections::BTreeSet, path::PathBuf};
@@ -2609,7 +2609,159 @@ async fn vectors_match_production() {
     }
 
     cases.extend(removed_from_account_cases().await);
-    check_approval_key_vectors(&cases, 8);
+    if check_approval_key_vectors(&cases, 8) {
+        return;
+    }
+
+    cases.extend(returned_cases().await);
+    check_approval_key_vectors(&cases, 9);
+}
+
+/// A computer is removed from the account, joins it again, is paired again and removed again.
+async fn returned_cases() -> [Value; 3] {
+    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let (computer, other) = (key(1), key(2));
+    for peer in [computer, other] {
+        fixture.pair(peer, Some(DeviceClass::Computer));
+    }
+    let remove = |generation, supersession, issued_at_ms| {
+        let removal = tombstone(computer, generation, Some(supersession), issued_at_ms);
+        fixture.store.rdv_append_tombstone(&removal).unwrap();
+        json!([{
+            "fingerprint": computer.fingerprint(),
+            "removal_id": format!("{issued_at_ms}:{supersession}:{generation}"),
+        }])
+    };
+    let listed = |notice: &Value| -> Vec<String> {
+        let devices = notice["devices"].as_array().unwrap();
+        let mut listed: Vec<_> = devices
+            .iter()
+            .map(|device| device["fingerprint"].as_str().unwrap().to_owned())
+            .collect();
+        listed.sort();
+        listed
+    };
+    let only_other = [other.fingerprint()];
+    let mut both = [computer.fingerprint(), other.fingerprint()];
+    both.sort();
+
+    let (mut received, ended, task) = watch_approval_keys(&fixture);
+    let paired = key_notice(&mut received, "starting the watch").await;
+    assert_eq!(listed(&paired), both);
+    assert_eq!(paired.get("returned"), None, "it was never removed");
+
+    let first = remove(2, 10, 1_000);
+    let removed = key_notice(&mut received, "the removal").await;
+    assert_eq!(listed(&removed), only_other);
+    assert_eq!(removed["tombstones"], first);
+    assert_eq!(removed.get("returned"), None);
+
+    let row = RegistryRow {
+        x25519_pubkey_hex: computer.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "computer".into(),
+        platform: "test".into(),
+        capabilities: Vec::new(),
+        candidates: Vec::new(),
+        last_seen_ms: DecimalString::from(1),
+        online: true,
+        reenrolled_after_tombstone: true,
+        enrollment_id: "enrollment-again".into(),
+        supersession_generation: Some(DecimalString::from(11)),
+    };
+    fixture.runtime().apply_registry_row(&row, 1).await.unwrap();
+    let joined = key_notice(&mut received, "the new enrollment").await;
+    assert_eq!(listed(&joined), only_other, "it has to be paired again");
+    assert_eq!(joined["tombstones"], json!([]));
+    assert_eq!(joined.get("returned"), None, "not before it's paired again");
+
+    fixture.pair(computer, Some(DeviceClass::Computer));
+    // The pairing came from another process, which can't signal this one.
+    fixture.store.management_signals.pairing_changed();
+    let back = key_notice(&mut received, "the new pairing").await;
+    assert_eq!(listed(&back), both);
+    assert_eq!(back["tombstones"], json!([]));
+    assert_eq!(back["returned"], first);
+    assert_eq!(back, fixture.read().await);
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let ckbus_read = response(
+        handle_value(
+            Some(&fixture.runtime()),
+            Some(&fixture.keypair),
+            Some(&ckbus),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(ckbus_read.get("returned"), None, "it's for the vault only");
+
+    let second = remove(3, 12, 5_000);
+    let removed_again = key_notice(&mut received, "the second removal").await;
+    assert_eq!(listed(&removed_again), only_other);
+    assert_eq!(removed_again["tombstones"], second);
+    assert_eq!(removed_again.get("returned"), None);
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    [
+        json!({"name":"returned_read", "request":request(), "reply":back}),
+        json!({"name":"returned_ckbus_read", "caller":"reserved:ckbus", "request":request(), "reply":ckbus_read}),
+        json!({"name":"returned_watch", "request":watch_request(), "notices":[paired, removed, joined, back, removed_again]}),
+    ]
+}
+
+#[test]
+fn a_removal_is_over_only_for_a_paired_device_and_only_for_the_vault() {
+    let (paired, removed) = ("cd".repeat(16), "ef".repeat(16));
+    let entry = |fingerprint: &str, removal_id: &str| json!({"fingerprint": fingerprint, "removal_id": removal_id});
+    let good = entry(&paired, "1:2:3");
+    for (case, caller, returned, expected) in [
+        ("a paired device", "claustrum", json!([good]), Ok(())),
+        ("for ck-bus", "ckbus", json!([good]), Err("returned_shape")),
+        ("empty", "claustrum", json!([]), Err("returned_shape")),
+        ("no list", "claustrum", json!({}), Err("returned_shape")),
+        (
+            "a removed device",
+            "claustrum",
+            json!([entry(&removed, "1:2:3")]),
+            Err("returned_fingerprint"),
+        ),
+        (
+            "an unknown device",
+            "claustrum",
+            json!([entry(&"ab".repeat(16), "1:2:3")]),
+            Err("returned_fingerprint"),
+        ),
+        (
+            "a permanent removal",
+            "claustrum",
+            json!([entry(&paired, "1:permanent:3")]),
+            Err("returned_removal_id"),
+        ),
+        (
+            "no id",
+            "claustrum",
+            json!([entry(&paired, "")]),
+            Err("returned_removal_id"),
+        ),
+        (
+            "twice",
+            "claustrum",
+            json!([good, good]),
+            Err("duplicate_returned"),
+        ),
+    ] {
+        let mut reply = contract_reply();
+        if caller == "ckbus" {
+            let device = reply["devices"][0].as_object_mut().unwrap();
+            device.remove("pairing_id");
+            device.remove("shares");
+        }
+        assert_eq!(validate_reply(&reply, caller), Ok(()), "{case}: without it");
+        reply["returned"] = returned;
+        assert_eq!(validate_reply(&reply, caller), expected, "{case}");
+    }
 }
 
 async fn removed_from_account_cases() -> [Value; 3] {

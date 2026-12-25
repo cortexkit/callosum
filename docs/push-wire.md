@@ -4789,6 +4789,21 @@ because it was removed from its account. The member is `true` or absent, never
 `false`. While it is there, the vault signs no fleet records as this computer and
 answers `computer_removed`.
 
+For the vault, the reply also has
+`"returned":[{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"},...]`,
+sorted by fingerprint, when a device that was removed from the account is back. An
+entry says that this removal is over: the account let the device in anew afterwards,
+and it was paired here again. `removal_id` is the one that `tombstones` showed. The
+member is absent when there is no such device, never `[]`. An entry stays as long as
+it holds, so a reader that was off misses nothing, and a new removal takes it out
+again. Its device is always in `devices` and never in `tombstones`, and a permanent
+removal never appears.
+
+**Only `returned` ends a removal for the vault,** together with every older removal
+of the same device, by the `issued_at_ms` at the front of their ids. That a device
+is in `devices` and not in `tombstones` isn't enough: a store put back from an
+earlier copy can miss a removal until the account's next device list arrives.
+
 Class is `phone`, `sim`, `app` (a paired desktop app), `computer`, or `unknown` for an
 unclassified roster entry. Readers must accept a class they don't know. Class
 and fingerprint use the same derivation as the `fed-<class>:<fingerprint>` route
@@ -4812,10 +4827,12 @@ drops out. Roster eligibility, account tombstones, ceremony counters and sharing
 approvals are read from the same fresh store snapshot. A re-pair cannot mix the
 old `pairing_id` with the newly reset switches.
 
-`removal_id` is built only from immutable tombstone payload fields:
+`removal_id` in `tombstones` and `returned` is built only from immutable tombstone
+payload fields:
 `<issued_at_ms>:<supersession_generation>:<generation>`, where the last field
-is the revoke generation. A tombstone without a supersession generation uses
-`<issued_at_ms>:permanent:<generation>`. It never depends on stored JSON bytes,
+is the revoke generation. The account service sets the time, so it is the same on
+every computer, and a reader may compare it. A tombstone without a supersession
+generation uses `<issued_at_ms>:permanent:<generation>`. It never depends on stored JSON bytes,
 arrival order or a local timestamp, so replay serialization cannot change it.
 When a key has multiple tombstones, a permanent tombstone controls if any exists,
 choosing the lowest `issued_at_ms`. Otherwise the highest supersession generation
@@ -4903,10 +4920,11 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v8/cases.json`, including the ck-bus view,
+in `test-vectors/paired-devices-v9/cases.json`, including the ck-bus view,
 approval key registration, vouch, replacement and removal notices for desktops
-and a paired phone, phones with each kind of proof, and this computer's removal
-from its account. Earlier versions remain unchanged.
+and a paired phone, phones with each kind of proof, this computer's removal
+from its account, and the return of a removed computer. Earlier versions remain
+unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -5524,4 +5542,5 @@ the test-vector set that publishes them.
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
 | Named `callosum.fleet_resync` | `callosum.fleet_resync` takes an optional `request`, and the `fleet.records_caught_up` that answers it carries the same one. Without it both keep their bytes. Announced as `fleet-resync-request/v1`. |
 | Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
+| `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
