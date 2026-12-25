@@ -56,24 +56,15 @@ env:
   RUST_TEST_THREADS: 8
 
 jobs:
-  test:
-    name: Test (ubuntu)
+  # What needs no test program, so that a mistake here shows within minutes.
+  checks:
+    name: Checks (ubuntu)
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: callosum
     steps:
-      # The hosted image leaves about 20 GB free, and building the workspace
-      # tests plus the sibling ck-subc for the two-daemon end-to-end tests fills it. Remove
-      # preinstalled toolchains this job never uses before anything is built.
-      - name: Free runner disk
-        working-directory: /
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
-
       - name: Checkout callosum
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -108,18 +99,6 @@ jobs:
             exit 1
           fi
           git diff --exit-code -- test-vectors crates/fed-core/data
-
-      # The subc wire crates and the commons crates come from crates.io, but the
-      # end-to-end rig builds `ck-subc` from the cortexkit/subconscious sibling
-      # and spawns it. That repository is public, so a plain checkout needs no
-      # token. The rig finds it relative to the workspace, so it is checked out
-      # next to this repository.
-      - name: Checkout subconscious
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-        with:
-          repository: cortexkit/subconscious
-          path: subconscious
-          persist-credentials: false
 
       # Pinned to a commit of the action's `stable` branch. A commit pin does
       # not name a toolchain the way the branch name did, so it is passed in.
@@ -172,6 +151,42 @@ jobs:
       - name: Vendored vector id drift
         run: python3 test-vectors/scan-vendored-ids.py
 
+  test:
+    name: Test (ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: callosum
+    steps:
+      - name: Checkout callosum
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          path: callosum
+          # No later step talks to the remote, so the token is not left in
+          # .git/config for the build and test code to read.
+          persist-credentials: false
+
+      # The subc wire crates and the commons crates come from crates.io, but the
+      # end-to-end rig builds `ck-subc` from the cortexkit/subconscious sibling
+      # and spawns it. That repository is public, so a plain checkout needs no
+      # token. The rig finds it relative to the workspace, so it is checked out
+      # next to this repository.
+      - name: Checkout subconscious
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          repository: cortexkit/subconscious
+          path: subconscious
+          persist-credentials: false
+
+      # Pinned to a commit of the action's `stable` branch. A commit pin does
+      # not name a toolchain the way the branch name did, so it is passed in.
+      # The version is fixed, here and in release.yml, so that a new Rust with
+      # stricter lints doesn't fail tests or a release on the day it comes out.
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.100.1
+
       # The WAN acceptance driver needs a separate deployment and stays
       # ignored; the two-daemon e2e is loopback-only and runs here.
       - name: Test
@@ -181,7 +196,9 @@ jobs:
         env:
           # Each of these tests starts two daemons.
           RUST_TEST_THREADS: 4
-        run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
+        # The same packages as above. With fed-module alone, some dependencies
+        # get other features, and they and fed-module would be built again.
+        run: 'cargo test --locked --workspace --test it -- --ignored --nocapture two_daemon_e2e::'
 
   arm64-test:
     name: Test (${{ matrix.target }})

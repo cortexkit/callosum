@@ -353,7 +353,8 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
 
     def test_release_requires_every_native_suite_and_the_loopback_step(self):
         programs = ("Clippy", "Test", "Documentation tests")
-        suites = {"Test (ubuntu)": ("Test", "Two-daemon e2e (loopback)"),
+        suites = {"Checks (ubuntu)": ("Format check", "Clippy", "Clippy (release profile)"),
+                  "Test (ubuntu)": ("Test", "Two-daemon e2e (loopback)"),
                   "Test (darwin-arm64)": ("Test",), "Test (linux-arm64)": ("Test",),
                   "Test (macos-15)": ("Test",),
                   "Test (windows-x64, libraries)": ("Test",), "Test (windows-x64, programs)": programs,

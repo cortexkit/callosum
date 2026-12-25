@@ -315,9 +315,9 @@ triggers as `Test (ubuntu)`, including pushes to `train/**` and `master`:
 `Test (darwin-arm64)` on `macos-latest`. `Test (macos-15)` runs the macOS tests
 again on the oldest macOS that CortexKit supports. Each job first checks that the runner's
 architecture and Rust host match its target, so nothing is cross-compiled.
-`Test (ubuntu)` also runs formatting, the path-dependency and internal-file
-checks, Clippy in the dev and release profiles, the vendored vector scan, and
-the two-daemon loopback suite (`two_daemon_e2e::`). The macOS and Linux ARM64
+`Test (ubuntu)` also runs the two-daemon loopback suite (`two_daemon_e2e::`).
+`Checks (ubuntu)` runs formatting, the path-dependency and internal-file checks,
+Clippy in the dev and release profiles and the vendored vector scan. The macOS and Linux ARM64
 jobs run `cargo test --locked --workspace --all-targets`. Each Windows
 architecture has two jobs with native Windows Rust, not WSL. `libraries` runs the
 unit tests of the libraries (`cargo test --locked --workspace --lib`), and
@@ -325,8 +325,8 @@ unit tests of the libraries (`cargo test --locked --workspace --lib`), and
 every other test target and the documentation tests. Every test
 job has a 180-minute timeout. No job caches build artifacts: dependencies are at
 most two and a half minutes of a build, and the lockfile changes too often for a
-cache to be found. The Release workflow builds assets only for a commit whose push CI passed all of them (see
-`docs/release.md`).
+cache to be found. The Release workflow builds assets only for a commit whose
+push CI passed all of them (see `docs/release.md`).
 
 A unit test of `fed-module`'s library that opens a new store gets a copy of one
 that has run every migration, and none of its stores waits for the disk after a
