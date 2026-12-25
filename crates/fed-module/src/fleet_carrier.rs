@@ -9,6 +9,7 @@ mod management;
 mod membership;
 mod protocol;
 mod publish;
+mod service_reads;
 mod settings;
 mod status;
 
@@ -33,10 +34,11 @@ use crate::{
 
 pub(crate) use inventory::{read_answer, Answer};
 pub use management::{
-    handle, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN, STATUS,
-    STATUS_WATCH,
+    handle, COMPUTERS_READ, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN,
+    STATUS, STATUS_WATCH,
 };
 pub(crate) use membership::ENTORHINAL_MODULE;
+pub use service_reads::Reads;
 
 const ROLE: &str = "fleet-guard/v1";
 /// The capability of a module that tells the second keys of devices, which sign
@@ -371,6 +373,8 @@ pub struct FleetCarrier {
     connections: Arc<dyn Connections>,
     guards: watch::Receiver<Guards>,
     approvals_takes_taps: watch::Receiver<bool>,
+    /// What the CortexKit service here said last that it can read. `None` until it has.
+    service_reads: watch::Receiver<Option<Reads>>,
     caller: Arc<dyn GuardCaller>,
     settings_daemon: Option<Arc<dyn settings::SettingsDaemon>>,
     identity: Arc<dyn FleetIdentity>,
@@ -396,9 +400,11 @@ pub struct FleetCarrier {
     /// The keys of grants, revokes, denies and lifts the hub holds, known only
     /// while a watch is live.
     hub_keys: Mutex<Option<delivery::HeldKeys>>,
-    /// What computers that come back to the account and the others say to each
-    /// other, known only while a watch is live.
+    /// What the person's computers say to each other in the result bucket, known only
+    /// while a watch is live.
     lines: Mutex<Option<catch_up::Lines>>,
+    /// The computers whose line about their service is broken now.
+    broken_reads: Mutex<std::collections::BTreeSet<String>>,
     /// The newest name that each guard gave to a question for all its records,
     /// with the process that asked.
     resyncs: Mutex<BTreeMap<String, (String, String)>>,
@@ -432,6 +438,7 @@ impl FleetCarrier {
         runtime: Arc<RendezvousRuntime>,
         guards: watch::Receiver<Guards>,
         approvals_takes_taps: watch::Receiver<bool>,
+        service_reads: watch::Receiver<Option<Reads>>,
         dispatch: Arc<ConsumerDispatchShared>,
         entorhinal_catalog: watch::Receiver<Option<Value>>,
         daemon: subc_client_rs::ModuleHandle,
@@ -448,6 +455,7 @@ impl FleetCarrier {
             runtime: Some(runtime),
             guards,
             approvals_takes_taps,
+            service_reads,
             caller: dispatch.clone(),
             settings_daemon: Some(Arc::new(daemon)),
             identity: dispatch.clone(),
@@ -464,6 +472,7 @@ impl FleetCarrier {
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
             lines: Mutex::default(),
+            broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),

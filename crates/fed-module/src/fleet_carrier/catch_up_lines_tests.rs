@@ -79,7 +79,7 @@ impl Computer {
     }
 
     /// Another computer that uses the hub of `returned`.
-    fn joined(returned: &Computer, guarded: Guarded) -> Self {
+    pub(super) fn joined(returned: &Computer, guarded: Guarded) -> Self {
         Self::joined_as(returned, OTHER, OTHER_KEY, guarded)
     }
 
@@ -128,7 +128,7 @@ impl Computer {
             .unwrap();
     }
 
-    fn line(&self, line: &str) -> Option<(u64, String)> {
+    pub(super) fn line(&self, line: &str) -> Option<(u64, String)> {
         let line = (FLEET.to_owned(), Bucket::Results, line.to_owned());
         let entries = self.fixture.bucket.entries.lock().unwrap();
         let entry = entries.get(&line)?;
@@ -307,6 +307,11 @@ fn a_cut_counts_only_if_it_began_after_every_answer() {
     let both = answer(THIRDS_ANSWER);
     assert!(!one.carries(&both) && !one.allows_caught_up(&both));
     assert!(both.allows_caught_up(&both));
+    // What another computer says about its service is a line, too, but it changes nothing here.
+    let mut wanted = carrier.records_wanted.subscribe();
+    assert_eq!(answer("reads.0000000000000000000000000000000b"), both);
+    assert!(!wanted.has_changed().unwrap());
+    wanted.borrow_and_update();
     // An answer that was read over another link says nothing.
     let mut next = link.clone();
     next.number += 1;
@@ -504,7 +509,7 @@ fn a_reader_of_results_passes_over_the_lines() {
     let fixture = Fixture::new();
     let lease = fixture.carrier.active().unwrap();
     let mut results = Results::default();
-    for line in [REQUEST, ANSWER] {
+    for line in [REQUEST, ANSWER, "reads.0000000000000000000000000000000b"] {
         let entry = BucketEntry {
             key: line.into(),
             revision: 1,

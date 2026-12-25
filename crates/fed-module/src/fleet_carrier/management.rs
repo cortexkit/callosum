@@ -29,6 +29,7 @@ pub const DENY_SIGN: &str = "callosum.fleet_deny_sign";
 pub const RESYNC: &str = "callosum.fleet_resync";
 pub const STATUS: &str = "callosum.fleet_record_status";
 pub const STATUS_WATCH: &str = "callosum.fleet_record_status_watch";
+pub const COMPUTERS_READ: &str = "callosum.fleet_computers_read";
 
 #[derive(Debug)]
 pub(super) struct Error {
@@ -202,6 +203,18 @@ async fn handle_request(
                 .await
                 .map(|()| None)
         };
+    }
+
+    if method == COMPUTERS_READ {
+        if !matches!(caller, Some(Principal::Direct)) {
+            return Err(Error::denied());
+        }
+        let carrier = carrier.ok_or_else(Error::not_ready)?;
+        // A struct without fields would also take an empty array.
+        if !params::<serde_json::Map<String, Value>>(request)?.is_empty() {
+            return Err(Error::bad("params must be an empty object"));
+        }
+        return carrier.computers_read().await.map(Some);
     }
 
     let Some(Principal::Reserved { module_id }) = caller else {

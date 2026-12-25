@@ -384,6 +384,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // `fleet.records_caught_up` that answers it carries the same one. A
         // guard sends the name only if this is announced.
         "fleet-resync-request/v1".into(),
+        // `callosum.fleet_computers_read` is served.
+        "fleet-computers-read/v1".into(),
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
@@ -487,6 +489,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 fleet_operation(fleet_carrier::RESYNC, "Request full fleet record redelivery to the caller.", ManagementOperationKind::Mutate),
                 fleet_operation(fleet_carrier::STATUS, "Read fleet record status.", ManagementOperationKind::Query),
                 fleet_operation(fleet_carrier::STATUS_WATCH, "Watch fleet record status.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::COMPUTERS_READ, "Read which shared settings the CortexKit service of each computer in the account can read.", ManagementOperationKind::Query),
                 ManagementOperation {
                     name: ACCOUNT_READ_OPERATION.to_string(),
                     description: Some("Returns the CortexKit account id in this device's local rendezvous credential; local only.".to_string()),
@@ -953,6 +956,7 @@ async fn run_module(
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
         fleet_carrier: std::sync::OnceLock::new(),
+        service_reads: Default::default(),
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
@@ -1324,6 +1328,7 @@ async fn run_module(
             rendezvous_runtime.clone(),
             shared.catalog.fleet_guards(),
             shared.catalog.approvals_takes_taps(),
+            handler_state.service_reads.subscribe(),
             shared.dispatch.clone(),
             shared.catalog.entorhinal_registration(),
             handle.clone(),
@@ -1797,6 +1802,8 @@ struct FedModuleHandlerState {
     /// once the peer runtimes are built.
     peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
     fleet_carrier: std::sync::OnceLock<Arc<fleet_carrier::FleetCarrier>>,
+    /// Kept here because the service says it before the carrier exists.
+    service_reads: tokio::sync::watch::Sender<Option<fleet_carrier::Reads>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
@@ -2239,7 +2246,8 @@ impl ModuleHandler for FedModuleHandler {
             | fleet_carrier::DENY_SIGN
             | fleet_carrier::RESYNC
             | fleet_carrier::STATUS
-            | fleet_carrier::STATUS_WATCH => {
+            | fleet_carrier::STATUS_WATCH
+            | fleet_carrier::COMPUTERS_READ => {
                 fleet_carrier::handle(
                     self.state.fleet_carrier.get(),
                     caller.as_ref(),
@@ -2830,6 +2838,8 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
+        let reads = fleet_carrier::Reads::of_service(&ack.subc_capabilities);
+        self.state.service_reads.send_replace(Some(reads));
         if let Some(tx) = self
             .state
             .storage_tx
@@ -4043,6 +4053,7 @@ mod tests {
             "push-seal/v3",
             "fleet-deny/v1",
             "fleet-resync-request/v1",
+            "fleet-computers-read/v1",
             "hub-set-after-pairing/v1",
             "presence-request/v1",
             "presence-request-any/v1",
@@ -4497,6 +4508,7 @@ mod tests {
             device_keypair: std::sync::Mutex::new(None),
             peer_keys: std::sync::Mutex::new(None),
             fleet_carrier: std::sync::OnceLock::new(),
+            service_reads: Default::default(),
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
@@ -4879,6 +4891,7 @@ mod tests {
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
                 fleet_carrier: std::sync::OnceLock::new(),
+                service_reads: Default::default(),
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),
@@ -4889,6 +4902,34 @@ mod tests {
                 registration_teardown: RegistrationTeardown::new().0,
                 health: Arc::new(HealthState::default()),
             }),
+        }
+    }
+
+    /// The first answer comes before the store is open, and each new connection can be to another
+    /// version of the service.
+    #[tokio::test]
+    async fn every_hello_of_the_service_says_anew_what_it_reads() {
+        let handler = test_handler();
+        let mut reads = handler.state.service_reads.subscribe();
+        assert_eq!(*reads.borrow(), None);
+        let list = "fleet-setting-list/v1".to_string();
+        for (capabilities, expected) in [
+            (vec![], json!([])),
+            (vec!["tool-calls/v1".into(), list.clone()], json!([list])),
+            (vec![], json!([])),
+        ] {
+            let ack = subc_protocol::ModuleHelloAckBody {
+                negotiated_ver: subc_protocol::PROTOCOL_VERSION,
+                subc_ops: Vec::new(),
+                subc_capabilities: capabilities,
+                storage: None,
+                machine_id: None,
+                resume_token: None,
+            };
+            handler.on_hello_ack(&ack).await;
+            assert!(reads.has_changed().unwrap());
+            let reads = serde_json::to_value(&*reads.borrow_and_update()).unwrap();
+            assert_eq!(reads, json!({ "reads": expected }));
         }
     }
 
