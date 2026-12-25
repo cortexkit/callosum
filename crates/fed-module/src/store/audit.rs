@@ -293,6 +293,14 @@ impl FedStore {
         }
     }
 
+    /// Whether the next append wakes the pruner, whatever its size.
+    #[cfg(test)]
+    pub(crate) fn next_audit_append_wakes(&self) -> bool {
+        self.audit_append_wake_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+    }
+
     /// Record the outcome of a commit that writes audit rows on its own, for
     /// health. Outcomes are recorded after the commit returns, so two commits
     /// finishing together may be recorded in either order; the next commit
