@@ -335,6 +335,30 @@ jobs:
         if: matrix.part == 'programs'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # Only for one run, to compare the drives. Remove it afterwards.
+      - name: Measure the drives
+        run: |
+          python - "$LOCALAPPDATA\\Temp" "$RUNNER_TEMP" <<'PY'
+          import os, shutil, sys, tempfile, time
+          for folder in sys.argv[1:]:
+              root = tempfile.mkdtemp(dir=folder)
+              start = time.perf_counter()
+              with open(os.path.join(root, "flushed"), "wb") as file:
+                  for _ in range(300):
+                      file.write(b"x" * 4096)
+                      file.flush()
+                      os.fsync(file.fileno())
+              flushed = time.perf_counter()
+              for number in range(500):
+                  with open(os.path.join(root, str(number)), "wb") as file:
+                      file.write(b"x" * 800_000)
+              written = time.perf_counter()
+              shutil.rmtree(root)
+              print(f"{folder}: flush {(flushed - start) / 0.3:.2f} ms, "
+                    f"new 800 kB file {(written - flushed) * 2:.2f} ms, "
+                    f"delete {(time.perf_counter() - written) * 2:.2f} ms")
+          PY
+
       # The user's folder for temporary files is on the system drive, which is
       # slow to write to. The runner's own folder is on the drive with the
       # checkout.
