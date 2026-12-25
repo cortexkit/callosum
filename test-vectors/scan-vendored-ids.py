@@ -951,12 +951,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-core/tests/it/effect_status_running.rs",
     },
     "test-vectors/leaf-bridge-away-v1/README.md": {
-        "sha256": "4cdc71f21012fc0918ea6e6ae433c00798760830219cc0d2946c2cf478baf4d9",
+        "sha256": "a4d9e76722cc070f4caac88c825918c718517e3c17c4a8f0094906d238a5a8e9",
         "source_repo": "callosum (production-generated leaf-bridge-away-v1 vectors)",
         "source_path": "test-vectors/leaf-bridge-away-v1/README.md",
     },
     "test-vectors/leaf-bridge-away-v1/SHA256SUMS": {
-        "sha256": "d517f8872557c5bd8148f7a7261cb907f30c2adceddc0b282a18ffc246568ae5",
+        "sha256": "31cdb50b3aeb1c966c1e057912d1cddc27b9b46793d0f4605eaf89c6a0f07bd4",
         "source_repo": "callosum (production-generated leaf-bridge-away-v1 vectors)",
         "source_path": "test-vectors/leaf-bridge-away-v1/SHA256SUMS",
     },

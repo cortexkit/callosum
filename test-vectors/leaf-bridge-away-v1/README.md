@@ -10,7 +10,7 @@ with their `detail.reason`:
 Treat a missing or unknown reason like `peer_away`. All other bodies of the
 operation are in `leaf-bridge-v1/ops.json` and are unchanged.
 
-The production builder makes the file. To write a copy into a folder at the
+The code that answers ck-bus makes the file. To write a copy into a folder at the
 checkout root (the test runs in the crate's own folder):
 
 ```sh
