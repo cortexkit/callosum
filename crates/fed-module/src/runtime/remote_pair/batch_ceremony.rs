@@ -69,7 +69,7 @@ impl RemotePairHub {
                     self.batch_alert(
                         batch.id,
                         child,
-                        "the device's account registry disagreed with the offered computer key",
+                        "its key isn't the one that your account has for it",
                     );
                     TargetState::KeyDisagrees
                 }
@@ -451,7 +451,7 @@ impl RemotePairHub {
                 self.batch_alert(
                     batch.id,
                     child,
-                    "the connection to this computer may have been intercepted",
+                    "somebody may have got in between the two computers",
                 );
                 child.finish(TargetState::Mismatch, None);
                 cancel = true;
@@ -493,8 +493,10 @@ impl RemotePairHub {
         let Some(notices) = self.notices.get().cloned() else {
             return;
         };
-        let params = serde_json::json!({"title": format!("Remote pairing alert for {} ({}): {reason}", child.name, &computer[..8]),
-            "severity": "attention", "key": format!("remote-pairing:{}:{computer}", hex::encode(id.0)) });
+        let params = crate::notice::attention(
+            &format!("Pairing with {} was stopped: {reason}.", child.name),
+            format!("remote-pairing:{}:{computer}", hex::encode(id.0)),
+        );
         self.spawn_tracked(async move {
             if notices
                 .call("notice.post", params, Duration::from_secs(3))

@@ -922,11 +922,10 @@ impl RemotePairHub {
         let Some(notices) = self.notices.get().cloned() else {
             return;
         };
-        let params = json!({
-            "title": format!("{name} is now paired with this computer, through {through}."),
-            "severity": "attention",
-            "key": format!("introduced:{}", device.fingerprint()),
-        });
+        let params = crate::notice::attention(
+            &format!("{name} is now paired with this computer, through {through}."),
+            format!("introduced:{}", device.fingerprint()),
+        );
         if let Err(error) = notices
             .call("notice.post", params, Duration::from_secs(5))
             .await

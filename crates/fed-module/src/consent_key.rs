@@ -456,11 +456,10 @@ pub(crate) async fn post_replacement_notice(
     peer_name: &str,
 ) {
     let device = peer.fingerprint();
-    let params = json!({
-        "title": format!("{peer_name} registered a new approval key"),
-        "severity": "attention",
-        "key": format!("consent-key:{device}"),
-    });
+    let params = crate::notice::attention(
+        &format!("{peer_name} registered a new approval key"),
+        format!("consent-key:{device}"),
+    );
     if let Err(error) = notices.call("notice.post", params, NOTICE_TIMEOUT).await {
         tracing::warn!(target: "consent",
             code = error.code.as_deref().unwrap_or("none"),

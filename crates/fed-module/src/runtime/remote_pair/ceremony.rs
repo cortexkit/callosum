@@ -520,7 +520,7 @@ impl RemotePairHub {
                 if let Some(notices) = self.notices.get().cloned() {
                     let key = format!("remote-pair:{}", window.row.device.key.fingerprint());
                     if !self.spawn_tracked(async move {
-                        let params = serde_json::json!({"title": title, "severity": "attention", "key": key});
+                        let params = crate::notice::attention(&title, key);
                         if let Err(error) = notices
                             .call("notice.post", params, Duration::from_secs(5))
                             .await
