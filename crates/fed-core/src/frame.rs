@@ -479,8 +479,9 @@ pub struct HelloHeader {
     /// hold depends on the sender's Noise role, so the hello exchange checks it.
     pub link_kem: Option<HelloLinkKem>,
     /// fed-wire §6 optional `app_version`. A malformed one is `None`, as if it
-    /// were absent, and never refuses the hello.
-    pub app_version: Option<AppVersion>,
+    /// were absent, and never refuses the hello. Boxed, because every
+    /// [`FedHeader`] is as large as this one.
+    pub app_version: Option<Box<AppVersion>>,
 }
 
 /// A received `link_kem` (fed-wire §3.11). It carries a secret of this one
@@ -1335,7 +1336,10 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             session_kind: obj.get("session_kind").cloned(),
             bridge_id: obj.get("bridge_id").cloned(),
             link_kem,
-            app_version: obj.get("app_version").and_then(AppVersion::from_wire),
+            app_version: obj
+                .get("app_version")
+                .and_then(AppVersion::from_wire)
+                .map(Box::new),
         }),
         "share_ready" | "share_call" | "share_result" => {
             parse_share_header(type_name, obj, share_v2)?

@@ -1393,7 +1393,8 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     };
     let peer_app_version = theirs
         .app_version
-        .filter(|_| peer_session_kind == SessionKind::Ordinary);
+        .filter(|_| peer_session_kind == SessionKind::Ordinary)
+        .map(|named| *named);
     let negotiated = NegotiatedSession {
         version,
         peer_max_body_bytes: theirs.max_body_bytes,
