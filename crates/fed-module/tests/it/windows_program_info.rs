@@ -8,7 +8,7 @@ use cortexkit_windows_program_info::{check_program, module_name, Program};
 #[test]
 fn windows_shows_the_programs_name_version_and_icon() {
     check_program(
-        &ckdev_binary(env!("CARGO_BIN_EXE_ck-callosum").into()),
+        &ckdev_binary(env!("CARGO_BIN_EXE_ck-callosum")),
         &Program {
             file: "ck-callosum",
             description: module_name("callosum"),

@@ -4559,8 +4559,11 @@ mod share_sheet {
             let id = sheet.id();
             send(&mut phone, &id, CHAT, SEND).await;
             dispatched(&sheet.session.shared.dispatch, 1).await;
+            // The paused clock moves by itself, but never while a store call runs. A
+            // jump could overtake the check that the session makes each second, and
+            // the session would end as if the store hung.
             tokio::time::pause();
-            tokio::time::advance(SHARE_DISPATCH_BOUND + Duration::from_secs(1)).await;
+            tokio::time::sleep(SHARE_DISPATCH_BOUND + Duration::from_secs(1)).await;
             tokio::time::resume();
             error(&phone.next().await, "fed_not_ready", true);
             assert_eq!(stored_share(&sheet.harness.root, &id).0, "not_run");
