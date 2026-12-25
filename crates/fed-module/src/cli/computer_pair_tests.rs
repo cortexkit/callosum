@@ -214,7 +214,7 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
     assert_eq!(json, serde_json::json!({"hub": null}));
     assert_eq!(lines[0], "pair with Workshop to reach the hub");
     assert!(lines[1].starts_with("Hub conflict: Other's computer chose"));
-    assert!(lines[2].ends_with("ck hub join 'Other'\\''s computer'"));
+    assert!(lines[2].ends_with(&format!("ck hub join {}", "22".repeat(16))));
     assert!(lines[3].ends_with(&format!("ck hub join {}", "11".repeat(16))));
 }
 
@@ -809,7 +809,7 @@ async fn pair_computer_says_that_both_computers_have_a_hub() {
     let output = String::from_utf8(output).unwrap();
     assert!(
         output.ends_with(&format!(
-            "it's connected.\n\nEach of the two computers is a main computer of its own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck hub join 'Build box'\nTo keep this computer's choice, run on Build box: ck hub join {own}\n"
+            "it's connected.\n\nEach of the two computers is a main computer of its own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck hub join {build_box}\nTo keep this computer's choice, run on Build box: ck hub join {own}\n"
         )),
         "{output}"
     );

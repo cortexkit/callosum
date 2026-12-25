@@ -917,26 +917,15 @@ pub(super) fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option
     }
     .unwrap_or(theirs);
     let safe_name = fed_core::pairing::display_safe(name);
+    // The commands take fingerprints, because each shell quotes a name in its own way.
     let switch = if paired_hub.is_some() {
-        let argument = if name == safe_name
-            && name != "self"
-            && !name.starts_with('-')
-            && resolve_paired_device(&devices, name)
-                .is_ok_and(|hub| hub["fingerprint"].as_str() == Some(theirs))
-        {
-            name
-        } else {
-            theirs
-        };
-        let argument = format!("'{}'", argument.replace('\'', "'\\''"));
-        format!("To switch this computer, run: ck hub join {argument}")
+        format!("To switch this computer, run: ck hub join {theirs}")
     } else {
         format!("To switch this computer, pair with {safe_name} first.")
     };
     Some([
         format!("Hub conflict: {computer} chose {safe_name} ({theirs})."),
         switch,
-        // The other computer's display names may differ, but fingerprints do not.
         format!("To keep this computer's choice, run on {computer}: ck hub join {ours}"),
     ])
 }

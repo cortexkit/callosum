@@ -103,7 +103,7 @@ async fn settled(pair: &Pair, interrupted: impl Future<Output = ()>) -> String {
 }
 
 fn choice() -> String {
-    format!("\nEach of the two computers is a main computer of its own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck hub join 'Studio'\nTo keep this computer's choice, run on Studio: ck hub join {OWN}\n")
+    format!("\nEach of the two computers is a main computer of its own. Keep one of them, so that what your computers share reaches both.\nTo switch this computer, run: ck hub join {STUDIO}\nTo keep this computer's choice, run on Studio: ck hub join {OWN}\n")
 }
 
 #[tokio::test(start_paused = true)]
