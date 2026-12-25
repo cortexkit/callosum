@@ -428,6 +428,25 @@ pub(super) fn paired_by_code_tx(
     Ok(())
 }
 
+/// Whether the roster row of this computer, which was at `version` before, has
+/// changed only once since, by the grant of an introduction that still stands.
+pub(super) fn only_introduced_since(
+    conn: &rusqlite::Connection,
+    device_hex: &str,
+    version: u64,
+) -> rusqlite::Result<bool> {
+    let Some(next) = version.checked_add(1) else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
+             WHERE peer_pubkey_hex = ?1 AND r.roster_version = ?2
+                 AND i.pairing_generation = r.ceremony_counter)",
+        rusqlite::params![device_hex, sql_integer(next)?],
+        |row| row.get(0),
+    )
+}
+
 /// Every open introduction of a computer that is paired here now has found its
 /// end, whoever made it.
 fn received_device_paired_tx(

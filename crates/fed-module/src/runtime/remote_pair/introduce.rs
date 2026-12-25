@@ -545,6 +545,19 @@ impl RemotePairHub {
             }
         }
 
+        // A pairing by code can replace the one that a session was opened under.
+        // What the person allowed counts for the new one alone, so that session
+        // makes room for the next.
+        for (key, generation) in &computers {
+            if let Some(rotate) = controls
+                .get(key)
+                .filter(|control| control.generation < *generation)
+                .and_then(|control| control.rotate.as_ref())
+            {
+                rotate.request();
+            }
+        }
+
         let mut links: Vec<_> = computers
             .iter()
             .map(|(key, _)| fingerprint_bytes(*key))

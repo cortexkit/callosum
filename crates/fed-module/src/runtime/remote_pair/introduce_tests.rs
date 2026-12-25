@@ -203,9 +203,9 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
     let (ha, hb) = (ha.unwrap(), hb.unwrap());
     let introduce = ha.peer_supports_introductions();
     assert_eq!(introduce, both_know);
-    let (da, handle_a, mut events_a) = SessionDriver::new(sa, na, ha, pa);
-    let (db, handle_b, mut events_b) = SessionDriver::new(sb, nb, hb, pb);
-    let control = |node: &Node, peer: &Node, handle| Control {
+    let (mut da, handle_a, mut events_a) = SessionDriver::new(sa, na, ha, pa);
+    let (mut db, handle_b, mut events_b) = SessionDriver::new(sb, nb, hb, pb);
+    let control = |node: &Node, peer: &Node, handle, rotate| Control {
         key: peer.key(),
         name: "computer".into(),
         generation: node.rig.generation(peer.key()),
@@ -220,9 +220,12 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         approval_key: false,
         rsa_approval_key: false,
         introduce,
-        rotate: None,
+        rotate: Some(rotate),
     };
-    let (ca, cb) = (control(a, b, handle_a), control(b, a, handle_b));
+    let ca = control(a, b, handle_a, da.rekey_trigger());
+    let cb = control(b, a, handle_b, db.rekey_trigger());
+    ca.observe_driver(&mut da);
+    cb.observe_driver(&mut db);
     let pump = |hub: Arc<RemotePairHub>, control: Control, frame| async move {
         if let SessionEvent::Frame(frame) = frame {
             if let FedHeader::Introduce(frame) = frame.header {
@@ -449,6 +452,25 @@ async fn a_commit_that_reached_one_side_only_is_repeated() {
     let _ac = connect(a, c).await;
     until("C is paired as well", || c.paired(b)).await;
     until("A knows", || a.made().ended == Some(MadeEnd::Paired)).await;
+}
+
+/// The introduction is faster than the person, and B and C already have a session
+/// when the person confirms the code. It belongs to the introduced pairing.
+#[tokio::test]
+async fn a_pairing_by_code_that_replaces_an_introduced_one_gets_a_session_of_its_own() {
+    let [a, b, c] = star(true, true);
+    let window = b.rig.code_window(c.key());
+    let _ab = connect(&a, &b).await;
+    let _ac = connect(&a, &c).await;
+    until("both are paired", || b.paired(&c) && c.paired(&b)).await;
+    let _bc = connect(&b, &c).await;
+    let old = crate::lock_poison::lock(&b.hub.controls)[&c.key()].clone();
+    tokio::time::sleep(QUIET).await;
+    assert!(!old.ended.is_cancelled());
+
+    b.rig.code_grant(&window, &machine(0xc0), BOTH);
+    assert!(b.rig.generation(c.key()) > old.generation);
+    until("the old session makes room", || old.ended.is_cancelled()).await;
 }
 
 #[tokio::test]

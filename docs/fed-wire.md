@@ -369,7 +369,7 @@ Once a window is owned, any end of its attempt other than a grant fails the wind
 **Confirmation.** Each operator compares the two screens and answers "They match" or "They don't match". How a computer collects its operator's answer is outside the wire; one that can't collect it ends the attempt with `fed_pairing_failed`.
 - **Sending.** Each side sends `pair_confirm {match}` once its operator answers.
 - **The grant.** A computer rosters the peer (class `computer`, no permission group, verified) only when its own operator said match **and** the peer's `pair_confirm` said `match: true` on this attempt.
-- **The grant is pinned.** It is one durable transaction. It compares the window's pinned coordinates (window generation, target key, supersession generation, expected roster version) and rechecks that the target is still a live account device. It stores the static key and both machine ids from this session's transcript, never a fresh registry lookup. A device removed, superseded or re-enrolled after message 2, or a window cancelled, replaced or unpaired, fails the grant however late a confirm arrives, and that side sends `bye {code:"fed_pairing_failed"}`.
+- **The grant is pinned.** It is one durable transaction. It compares the window's pinned coordinates (window generation, target key, supersession generation, expected roster version) and rechecks that the target is still a live account device. It stores the static key and both machine ids from this session's transcript, never a fresh registry lookup. A device removed, superseded or re-enrolled after message 2, or a window cancelled, replaced or unpaired, fails the grant however late a confirm arrives, and that side sends `bye {code:"fed_pairing_failed"}`. One change doesn't fail it: an introduction (§3.12) that paired the target after the window opened, if nothing else about the target changed since. The grant replaces that pairing with a new one, which a person confirmed and which has everything that the person allowed.
 - **`pairing_result`.** A side sends `{"type":"pairing_result","outcome":"granted"}` only after its grant has committed. It is informational: receiving one never causes a roster write. A side closes the transport once it has sent its own `pairing_result` and received the peer's `pairing_result` or `bye`, or at the 120 s deadline. Neither side sends a `bye` after its `pairing_result`.
 - **What a confirm proves.** That the peer endpoint asserted match, not that a person there acted. The local operator's "yes" is the only consent the local grant rests on.
 - **Ending without a grant.** These byes have no body and no `message`:
@@ -1062,6 +1062,12 @@ It then writes what a pairing by code writes: the roster row with the class
 records who introduced the computer. For a computer that is paired there already
 it changes nothing and reports `paired`. A share that this side's person had
 switched off for that computer stays off.
+
+**An introduction can cross a pairing by code** of the same two computers (§3.8).
+Whichever comes first on a side, that side ends up with the pairing by code: a
+later commit changes nothing, and a later grant by code replaces the introduced
+pairing. The machine id then comes from the ceremony, and the session of the
+replaced pairing rotates.
 
 **The machine id is proven at the first session.** The first authenticated
 ordinary hello of the introduced computer MUST carry the machine id that A named.

@@ -71,8 +71,9 @@ impl Rig {
         );
     }
 
-    /// The whole ceremony of a pairing by code, as both persons confirm it.
-    pub fn pair_by_code(&self, peer: PublicKey, id: &MachineId, allows: PairingAllows) -> u64 {
+    /// A window for a pairing by code with `peer`, up to the moment before the
+    /// person's yes is saved.
+    pub fn code_window(&self, peer: PublicKey) -> CpairWindow {
         let store = self.store();
         let now = now_unix_ms();
         let window = store.cpair_open(self.own(), peer, now).unwrap().unwrap();
@@ -89,23 +90,42 @@ impl Rig {
         assert!(store
             .cpair_consume(window.id, window.generation, "attempt")
             .unwrap());
+        window
+    }
+
+    fn code_outcome(
+        &self,
+        window: &CpairWindow,
+        id: &MachineId,
+        allows: PairingAllows,
+    ) -> CpairGrantOutcome {
+        let name = format!("computer {}", &window.target.to_hex()[..2]);
+        self.store()
+            .cpair_grant_with_device(
+                window.id,
+                window.generation,
+                "attempt",
+                window.target,
+                &machine(0x0f),
+                id,
+                "prompt",
+                allows,
+                now_unix_ms(),
+                Some((self.own(), &name)),
+            )
+            .unwrap()
+    }
+
+    pub fn code_grant(&self, window: &CpairWindow, id: &MachineId, allows: PairingAllows) {
         assert_eq!(
-            store
-                .cpair_grant_with_device(
-                    window.id,
-                    window.generation,
-                    "attempt",
-                    peer,
-                    &machine(0x0f),
-                    id,
-                    "prompt",
-                    allows,
-                    now,
-                    Some((self.own(), &format!("computer {}", &peer.to_hex()[..2]))),
-                )
-                .unwrap(),
+            self.code_outcome(window, id, allows),
             CpairGrantOutcome::Granted
         );
+    }
+
+    /// The whole ceremony of a pairing by code, as both persons confirm it.
+    pub fn pair_by_code(&self, peer: PublicKey, id: &MachineId, allows: PairingAllows) -> u64 {
+        self.code_grant(&self.code_window(peer), id, allows);
         self.generation(peer)
     }
 
@@ -997,4 +1017,107 @@ fn a_removed_introducer_still_names_the_computers_that_came_through_it() {
     assert!(names(c).is_empty());
     rig.unpair(c);
     assert!(names(a).is_empty());
+}
+
+/// Two persons compare codes while somebody introduces the two computers. On one
+/// of them the introduction can be faster, on the other one the code. Each side
+/// ends up with the pairing that its person confirmed.
+#[test]
+fn a_pairing_by_code_replaces_an_introduction_that_crosses_it() {
+    for introduced_first in [true, false] {
+        let (rig, _, c, at) = receiver();
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+        let window = rig.code_window(c);
+        let before = introduced_first.then(|| {
+            assert_eq!(rig.commit(at).granted, Some(c));
+            assert!(rig.store().introduced_machine_unproven(c).unwrap());
+            rig.generation(c)
+        });
+        rig.code_grant(&window, &machine(0xc0), ALL);
+        let generation = rig.generation(c);
+        assert!(before.is_none_or(|before| before < generation));
+
+        // The commit arrives now, or once more.
+        let late = rig.commit(at);
+        assert_eq!((late.state, late.granted), (State::Paired, None));
+
+        let store = rig.store();
+        assert_eq!(rig.generation(c), generation, "one pairing, by code");
+        assert!(store.introduced_computers().unwrap().is_empty());
+        assert!(!store.introduced_machine_unproven(c).unwrap());
+        assert_eq!(
+            store.remote_pair_permission(c).unwrap().unwrap(),
+            (
+                generation,
+                RemotePairPermission {
+                    phone: true,
+                    app: true,
+                    computer: true
+                }
+            )
+        );
+        let window = store.cpair_window(window.id, now_unix_ms()).unwrap();
+        assert_eq!(window.unwrap().state, crate::store::CpairState::Granted);
+    }
+}
+
+/// An introduction excuses only itself. Whatever else happened to the computer
+/// since the window opened still ends the pairing by code.
+#[test]
+fn a_pairing_by_code_still_ends_after_any_other_change_of_the_computer() {
+    type Change = fn(&Rig, PublicKey, ReceivedId);
+    let changes: [(&str, Change); 4] = [
+        ("introduced, then changed", |rig, c, at| {
+            assert_eq!(rig.commit(at).granted, Some(c));
+            rig.sql(
+                "UPDATE roster SET roster_version = roster_version + 1 WHERE peer_pubkey_hex = ?1",
+                &[&c.to_hex()],
+            );
+        }),
+        ("changed, then introduced", |rig, c, _| {
+            rig.store()
+                .roster_upsert(c, RosterEntry::local(LocalTrust::Pending, 1))
+                .unwrap();
+            let again = ReceivedId {
+                id: [2; 16],
+                introducer: key(0x0a),
+                generation: rig.generation(key(0x0a)),
+            };
+            assert_eq!(rig.open(again, c, &machine(0xc0)), State::Accepted);
+            assert_eq!(rig.commit(again).granted, Some(c));
+        }),
+        ("introduced, then enrolled again", |rig, c, at| {
+            assert_eq!(rig.commit(at).granted, Some(c));
+            rig.sql(
+                "INSERT INTO rdv_supersession (peer_pubkey_hex, superseded_through_generation,
+                     reenrollment_enrollment_id, authoritative_server_seq)
+                 VALUES (?1, '1', 'enrollment-2', 9)",
+                &[&c.to_hex()],
+            );
+        }),
+        ("paired in another way", |rig, c, _| {
+            rig.store()
+                .roster_upsert(c, RosterEntry::local(LocalTrust::Verified, 1))
+                .unwrap();
+        }),
+    ];
+    for (name, change) in changes {
+        let (rig, _, c, at) = receiver();
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+        let window = rig.code_window(c);
+        change(&rig, c, at);
+        assert!(
+            matches!(
+                rig.code_outcome(&window, &machine(0xc0), ALL),
+                CpairGrantOutcome::Refused(_)
+            ),
+            "{name}"
+        );
+        let window = rig.store().cpair_window(window.id, now_unix_ms()).unwrap();
+        assert_eq!(
+            window.unwrap().end_detail.as_deref(),
+            Some("device_changed"),
+            "{name}"
+        );
+    }
 }
