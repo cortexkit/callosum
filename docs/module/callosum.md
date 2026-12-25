@@ -76,23 +76,35 @@ anything holds the store open rather than looking for those files.
 
 ### Join your account
 
-A computer must be enrolled in your CortexKit account before it can pair with
-your other devices by name. Enrollment needs a fresh sign-in by you. Save the
-sign-in token and its sign-in context to owner-only files, then enroll within
-five minutes:
+A computer must be in your CortexKit account before it can pair with your other
+devices. Run:
 
 ```sh
+ck account login --pair
+```
+
+You sign in once, in the browser, with GitHub, Google, Apple or a passkey. That adds
+the computer to your account and to Connected Devices. On a server without a screen,
+choose to show the link and open it on another device. Unless it's the first device in
+your account, the computer then shows a 12-digit code and waits until you approve it on
+one of your other devices (see "Approve a new device joining your account").
+
+If the command stops halfway, run it again; it goes on with the same request.
+
+You can also do this step by step, for example in your own script. Save the token and
+the context of a fresh sign-in to owner-only files, then enroll within five minutes:
+
+```sh
+ck account human-token --output <sign-in token file> \
+  --signin-context-output <sign-in context file>
 ck callosum enroll \
   --account-file <sign-in token file> \
   --signin-context-file <sign-in context file> \
   --device-name "<name your other devices show>" --platform <linux|macos|windows>
 ```
 
-Delete the two files right afterwards. If your account requires new devices to
-be approved, the computer then waits for approval from one of your other
-devices (see "Approve a new device joining your account"). To resume an
-interrupted enrollment, run `ck callosum enroll --resume`. To give up on it,
-run `ck callosum withdraw`.
+Delete the two files right afterwards. To resume an interrupted enrollment, run
+`ck callosum enroll --resume`. To give up on it, run `ck callosum withdraw`.
 
 The computer needs an internet connection that reaches the CortexKit cloud over
 HTTPS. It also works behind an antivirus program or a company network that
@@ -313,9 +325,9 @@ the one in front of you. The two computers must already be paired.
   computers approves it. To stop a pending removal, run `ck callosum devices
   removal-cancel <id>`.
 
-The removal stays on record; see "Security". You can add a removed computer again
-with `ck account login`, and then you have to pair it again with your other
-computers. `ck account login --pair` does both in one step.
+The removal stays on record; see "Security". To add a removed computer again, run
+`ck account login --pair` on it, then pair it again with one of your other computers
+(see "Pair two computers").
 
 ### Turn a sharing switch on or off
 
@@ -983,8 +995,8 @@ reasons, separated by `;`. The reasons are:
   `ck account login --pair`. This does not restore the deleted account.
 - **This computer was removed from your account.** This is a normal signed-out
   state (`ok`). Local pairings, access lists and other local data stay. To add the
-  computer again and pair it with your other computers again, run
-  `ck account login --pair`.
+  computer again, run `ck account login --pair`. Then pair it again with one of your
+  other computers (see "Pair two computers").
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.
