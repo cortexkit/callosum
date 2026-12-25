@@ -1,0 +1,11 @@
+{
+  "reply": {
+    "result": {
+      "containers_b64url": []
+    }
+  },
+  "request": {
+    "method": "fleet.records_held",
+    "params": {}
+  }
+}

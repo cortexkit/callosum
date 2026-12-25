@@ -2139,6 +2139,27 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"crates/fed-module/tests/fixtures/plexus-fleet-guard-replies-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "plexus (fleet-guard-replies-v1, before its tag)",
+            "source_path": f"crates/plexus-module/tests/fixtures/fleet-guard-replies-v1/{name}",
+        }
+        for name, digest in {
+            "README.md": "752adeecba50eedcb76aa7566b201860d7ffd3e240e810efc30a95fda7b14198",
+            "SHA256SUMS": "298a68102f15da8ae63fa7e7071bec0d282d1018c84e304fb6c540c4b2e5bc62",
+            "keybook.json": "e75289b40d3c35b5f07d1eea635367bcf87a63f60fee8a27b9c7f786de584539",
+            "record-deliver-grant.json": "4804ba4fa626cce6842abe18e8c2c622b067129ba6d04df7b524b5333f2f997b",
+            "record-deliver-repeat.json": "1bc7207a6cb25ff9e848d61c8573d82052e233b8c8df5f65976a0556d7aa3b05",
+            "record-deliver-revoke.json": "b1df2729ecd168feae0ed06532eac1d8e5649998018b7afb62caf20ae442cffe",
+            "record-deliver-unknown-signer.json": "5188f1a075adbfa383312c724268ae5f03b0d916ed6271bfeb7964c542f87232",
+            "records-caught-up.json": "ab747175cf0a52a5979e7e993183cf92c88711cf8ffa9d5e27669cd223c0fa7f",
+            "records-held-empty.json": "582303e824d1ed66dbc2e7f966e2040bce79f35923bfe0ef3f9431af0457e528",
+            "records-held-one-page.json": "65f939843da312df870d6ce086b5dfa45952f8de91e2e3fd87d7aada3e5166e2",
+            "records-held-page-1.json": "423ce01d60febe063c01272ebe639acd2d595d5624620b577a9b72c9ee88db2b",
+            "records-held-page-2.json": "582926b36bcce86822017ba2f8d4f317e0c99d34e9e6fb7514b5b4d7a45d3620",
+        }.items()
+    },
+    **{
         f"crates/fed-module/tests/fixtures/claustrum-fleet-deny-sign-v1/{name}": {
             "sha256": digest,
             "source_repo": "claustrum (tag fleet-deny-sign-v1)",

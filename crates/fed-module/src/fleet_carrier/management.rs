@@ -115,7 +115,7 @@ fn non_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<
     String::deserialize(deserializer).map(Some)
 }
 
-fn params<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
+pub(super) fn params<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
     #[derive(Deserialize)]
     struct Request<T> {
         params: T,

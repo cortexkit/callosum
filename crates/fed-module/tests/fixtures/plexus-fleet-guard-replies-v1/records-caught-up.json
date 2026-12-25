@@ -1,0 +1,13 @@
+{
+  "plexus_then_calls": [],
+  "reply": {
+    "result": {}
+  },
+  "request": {
+    "method": "fleet.records_caught_up",
+    "params": {
+      "fleet_id": "fleet-example",
+      "through": 7
+    }
+  }
+}

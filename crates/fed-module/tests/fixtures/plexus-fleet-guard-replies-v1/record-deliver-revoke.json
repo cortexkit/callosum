@@ -1,0 +1,31 @@
+{
+  "plexus_then_calls": [
+    {
+      "method": "callosum.fleet_result_report",
+      "params": {
+        "record_digest": "71184bb174667d696ad7e773db69af7d548dc7f68b6e61761d0da3ce1b351a44",
+        "record_id": "00000000000000000000000000000001",
+        "seq": 3,
+        "state": "removed"
+      }
+    },
+    {
+      "method": "callosum.fleet_result_report",
+      "params": {
+        "record_digest": "52c7cf05fc35ed3f6884c484915bf9cd8ea0488eb52dc02da5a23626e0e8e616",
+        "record_id": "0000000000000000000000000000005a",
+        "seq": 4,
+        "state": "applied"
+      }
+    }
+  ],
+  "reply": {
+    "result": {}
+  },
+  "request": {
+    "method": "fleet.record_deliver",
+    "params": {
+      "container_b64url": "eyJyZWNvcmQiOnsiY2FuY2VscyI6W3siZ3JhbnRfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMSJ9XSwiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZsZWV0LWV4YW1wbGUiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDVhIiwiaXNzdWVkX2F0X21zIjoxODAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJwbGV4dXMiLCJraW5kIjoiZmxlZXQtcmV2b2tlL3YxIn0sInNpZ25lciI6eyJrZXkiOiJkZXZpY2UiLCJmaW5nZXJwcmludCI6ImM4ZjE5M2U2NzhlNzYyZjljNGIyOGZjOWUxMWE2ZTQzZDVjZDc5MmQyZTFlMzc2ZTU2YjgwYTc2ZjIyNzQ0YWMifSwic2lnbmF0dXJlIjoiTUVRQ0lDbnNvNF9ZZWR5bktQaEU2YlNSODR5MVdLREowWEtfMzFyeDM3aHp1SUtVQWlCWU9mVzRjTTJ0QmFRQUt4YWxPQjZsc01FT2NCM25NTXZzQ1FQTXFYVVhBdyJ9"
+    }
+  }
+}

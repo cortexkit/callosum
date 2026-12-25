@@ -1,0 +1,19 @@
+{
+  "box_id": "0000000000000000000000000000000a",
+  "computers": [
+    {
+      "box_id": "0000000000000000000000000000000a",
+      "public_keys_b64url": [
+        "_RckOFqgx1tk-3jNYC-h2ZH96_drE8WO1wLqyDXp9hg"
+      ]
+    }
+  ],
+  "devices": [
+    {
+      "fingerprint": "c8f193e678e762f9c4b28fc9e11a6e43d5cd792d2e1e376e56b80a76f22744ac",
+      "public_key_b64url": "BB4YUy_UdUwC8wQdnHXOszuD_9gax85P6ILMscmLxYlupGwxHE4v9A3ZajZT5uRURdMt_khuztdcepDGoYiBwKM",
+      "registered_at_ms": 1
+    }
+  ],
+  "fleet_id": "fleet-example"
+}

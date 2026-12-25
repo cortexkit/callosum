@@ -285,14 +285,29 @@ impl GuardCaller for ConsumerDispatchShared {
                 CallError::Module(_) => GuardError::Refused(error.to_string()),
                 _ => GuardError::Unanswered(error.to_string()),
             })?;
-        let response: Value = serde_json::from_slice(&response)
-            .map_err(|error| GuardError::Refused(error.to_string()))?;
-        response
-            .get("result")
-            .filter(|result| result.is_object() && result.get("error").is_none())
-            .cloned()
-            .ok_or_else(|| GuardError::Refused("fleet guard did not return a result".into()))
+        guard_result(&response)
     }
+}
+
+/// The `result` of a guard's reply. A reply without one is a refusal, for example
+/// because the guard first wants all records again.
+fn guard_result(reply: &[u8]) -> Result<Value, GuardError> {
+    let reply: Value =
+        serde_json::from_slice(reply).map_err(|error| GuardError::Refused(error.to_string()))?;
+    let result = &reply["result"];
+    if result.is_object() && result.get("error").is_none() {
+        return Ok(result.clone());
+    }
+    let code = [&reply["error"]["code"], &result["error"]["code"]]
+        .into_iter()
+        .find_map(Value::as_str)
+        .filter(|code| {
+            code.len() <= 64 && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        });
+    Err(GuardError::Refused(match code {
+        Some(code) => format!("fleet guard refused: {code}"),
+        None => "fleet guard did not return a result".into(),
+    }))
 }
 
 #[derive(Clone, Debug)]

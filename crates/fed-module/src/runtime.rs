@@ -2855,6 +2855,7 @@ source_files!(
     ],
     tests: [
         "fleet_carrier/departed_tests.rs",
+        "fleet_carrier/guard_replies_tests.rs",
         "fleet_carrier/deny_tests.rs",
         "fleet_carrier/deny_samples_tests.rs",
         "fleet_carrier/membership_tests.rs",
