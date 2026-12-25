@@ -571,13 +571,23 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
         Some(TARGET_MACHINE_ID)
     );
 
+    open_session_named(&fixture, &engine, &"01".repeat(16)).await;
+    assert_eq!(
+        engine.peer_machine_id(key).await.unwrap(),
+        Some(TARGET_MACHINE_ID)
+    );
+    engine.shutdown().await;
+}
+
+/// Open a session with the computer, whose hello says that its machine id is `name`.
+async fn open_session_named(fixture: &Fixture, engine: &Client, name: &str) {
     let ((local, leaf_noise), (mut remote, mut server_noise)) = leaf_transport_with_keys(
         Arc::new(fixture.leaf.clone()),
         Arc::new(fixture.peer.clone()),
     )
     .await;
     let announcement = HelloAnnouncement {
-        machine_id: Some("0123456789abcdef0123456789abcdef".into()),
+        machine_id: Some(name.into()),
         ..HelloAnnouncement::default()
     };
     let ours = serving_hello();
@@ -589,16 +599,20 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
     })
     .await;
     server.unwrap();
-    let session = session.expect("a mismatched name must not refuse a session");
-    assert_eq!(
-        session.announced_machine_id().map(hex::encode),
-        announcement.machine_id,
-        "the app can still ask what the computer said"
-    );
-    assert_eq!(
-        engine.peer_machine_id(key).await.unwrap(),
-        Some(TARGET_MACHINE_ID)
-    );
+    session.expect("a mismatched name must not refuse a session");
+}
+
+/// A pairing by QR code can't carry the computer's machine id, so the first hello gives it.
+#[tokio::test]
+async fn a_pairing_without_a_machine_name_takes_the_one_of_the_first_hello() {
+    let fixture = Fixture::new();
+    let key = fixture.peer.public();
+    fixture.store.pin_peer(key).unwrap();
+    let engine = Client::new(Arc::clone(&fixture.store));
+    for name in ["01", "02"] {
+        open_session_named(&fixture, &engine, &name.repeat(16)).await;
+        assert_eq!(engine.peer_machine_id(key).await.unwrap(), Some([1; 16]));
+    }
     engine.shutdown().await;
 }
 

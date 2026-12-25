@@ -336,10 +336,22 @@ pub trait ClientStore: Send + Sync + 'static {
     /// a computer, its pin goes for good, also if the removal is lifted later.
     fn is_pinned(&self, peer: PublicKey) -> Result<bool, StoreError>;
 
-    /// The machine name bound to this peer's current pin at pairing, if any.
-    /// A hello must never set or replace it. It is not an admission check.
+    /// The machine name bound to this peer's current pin, if any: from the
+    /// pairing, or else from [`Self::keep_first_machine_id`]. It is not an
+    /// admission check. Each computer names itself, so if two pins have the
+    /// same id, show the id and neither computer's name.
     fn peer_machine_id(&self, _peer: PublicKey) -> Result<Option<MachineId>, StoreError> {
         Ok(None)
+    }
+
+    /// Bind the machine name in a computer's hello to its pin, because the
+    /// pairing had none: a pairing by QR code can't carry one. In one
+    /// transaction, do so only if the computer is pinned and has no name yet,
+    /// and otherwise change nothing. A name is never replaced, so that a
+    /// computer can't take another one's name later. The next pairing starts
+    /// without one again. The default keeps none.
+    fn keep_first_machine_id(&self, _peer: PublicKey, _id: &MachineId) -> Result<(), StoreError> {
+        Ok(())
     }
 
     /// Read whether the account has removed this static key, and no newer

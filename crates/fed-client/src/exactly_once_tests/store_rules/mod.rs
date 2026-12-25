@@ -178,6 +178,7 @@ fn cases() -> Vec<Case> {
         a_grant_needs_the_exact_unexpired_receipt: AnyReceiptGrants, ExpiredReceiptGrants;
         a_grant_for_a_removed_computer_changes_nothing: RemovedIsGranted;
         a_grant_without_a_machine_name_leaves_none: MachineNameInherited;
+        a_machine_name_from_a_hello_is_kept_once: MachineNameReplaced, MachineNameLost;
         a_removal_ends_an_unfinished_pairing: RecordBackAfterRemoval;
         a_removal_ends_a_granted_pairing: GrantBackAfterRemoval, MachineNameBackAfterRemoval;
         a_removal_delivered_again_keeps_a_newer_grant: RepeatedRemovalEndsGrant;

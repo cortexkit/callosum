@@ -104,6 +104,7 @@ pub(super) enum Fault {
     ExpiredReceiptGrants,
     RemovedIsGranted,
     MachineNameInherited,
+    MachineNameReplaced,
     RecordBackAfterRemoval,
     GrantBackAfterRemoval,
     MachineNameBackAfterRemoval,
@@ -492,6 +493,16 @@ impl ClientStore for BrokenStore {
             return Ok(self.memory().granted.get(&peer).copied().flatten());
         }
         self.inner.peer_machine_id(peer)
+    }
+
+    fn keep_first_machine_id(&self, peer: PublicKey, id: &MachineId) -> Stored<()> {
+        if self.has(Fault::MachineNameReplaced) && self.inner.is_pinned(peer)? {
+            return self.with(|db| save_computer(db, peer, Some(id)));
+        }
+        if let Some(name) = self.memory().granted.get_mut(&peer) {
+            name.get_or_insert(*id);
+        }
+        self.inner.keep_first_machine_id(peer, id)
     }
 
     fn is_tombstoned(&self, peer: PublicKey) -> Stored<bool> {

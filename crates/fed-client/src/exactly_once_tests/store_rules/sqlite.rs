@@ -496,6 +496,17 @@ impl ClientStore for SqliteStore {
         })
     }
 
+    fn keep_first_machine_id(&self, peer: PublicKey, id: &MachineId) -> Stored<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE saved_computers SET machine_id = ?2 WHERE key = ?1 AND machine_id IS NULL",
+                params![peer.to_hex(), id],
+            )
+            .map(drop)
+            .map_err(failed)
+        })
+    }
+
     fn is_tombstoned(&self, peer: PublicKey) -> Stored<bool> {
         self.read(|db| is_removed(db, peer))
     }

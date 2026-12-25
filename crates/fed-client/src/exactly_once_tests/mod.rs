@@ -413,6 +413,14 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
             .filter(|_| state.pins.contains(&peer) && !state.is_removed(peer)))
     }
 
+    fn keep_first_machine_id(&self, peer: PublicKey, id: &MachineId) -> Result<(), StoreError> {
+        let mut state = self.state.lock().unwrap();
+        if state.pins.contains(&peer) {
+            state.machine_ids.entry(peer).or_insert(*id);
+        }
+        Ok(())
+    }
+
     fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError> {
         let mut state = self.state.lock().unwrap();
         state.removal_lookups += 1;

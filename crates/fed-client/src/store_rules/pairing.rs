@@ -491,6 +491,52 @@ where
     });
 }
 
+/// [`ClientStore::keep_first_machine_id`] fills in a missing machine name and
+/// never replaces one.
+pub fn a_machine_name_from_a_hello_is_kept_once<F>(files: &F)
+where
+    F: StoreFiles<Store: RemotePairingStore>,
+{
+    let rule = Rule {
+        name: "a_machine_name_from_a_hello_is_kept_once",
+        text: "keep_first_machine_id saves the name of a paired computer that has none, and \
+               changes nothing for one that has a name or isn't paired.",
+    };
+    let [own, others] = [[0xa5; 16], [0x5a; 16]];
+    let [unnamed, named, unpaired] = [new_key(), new_key(), new_key()];
+    let store = files.open();
+    pair(&rule, &*store, unnamed, None);
+    pair(&rule, &*store, named, Some(&own));
+    for name in [own, others] {
+        for target in [unnamed, named, unpaired] {
+            rule.ok(
+                "keep_first_machine_id",
+                store.keep_first_machine_id(target, &name),
+            );
+        }
+    }
+    drop(store);
+    let store = files.open();
+    for (what, target) in [
+        ("a computer that was paired without a name", unnamed),
+        ("a computer that was paired with a name", named),
+    ] {
+        // A lost key breaks another rule.
+        let is_kept = is_saved(&rule, &*store, target);
+        let name = machine_name(&rule, &*store, target);
+        rule.check(name == Some(own) || !is_kept, || {
+            format!("{what} had to have {own:?}, and had {name:?}.")
+        });
+    }
+    let name = machine_name(&rule, &*store, unpaired);
+    let pinned = is_saved(&rule, &*store, unpaired);
+    rule.check(name.is_none() && !pinned, || {
+        format!(
+            "a computer that isn't paired got the name {name:?}, and is_pinned returned {pinned}."
+        )
+    });
+}
+
 /// A removal deletes the computer's pairing record, whatever state it is in,
 /// and a later enrollment of the computer doesn't bring it back.
 pub fn a_removal_ends_an_unfinished_pairing<F>(files: &F)

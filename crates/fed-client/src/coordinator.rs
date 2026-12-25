@@ -604,8 +604,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
         self.lanes.lock().unwrap().contains_key(peer)
     }
 
-    /// Read the machine name bound to the peer's pin at pairing. This does
-    /// not require a live session, and returns no id from a hello.
+    /// Read the machine name bound to the peer's pin. This does not require a
+    /// live session. See [`ClientStore::peer_machine_id`] for where it comes from.
     pub async fn peer_machine_id(
         &self,
         peer: PublicKey,

@@ -4,6 +4,7 @@ use std::{fmt, sync::Arc, time::Duration};
 
 use fed_core::{
     app_version::AppVersion,
+    cpair::MachineId,
     frame::{ConfirmedRange, EffectRef, FedHeader},
     identity::PublicKey,
     profile::{
@@ -279,13 +280,21 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let fingerprint = peer.fingerprint();
         tracing::info!(target: "fed_client", peer_id = %fingerprint, is_quantum_safe = negotiated.quantum_safe,
             "the hello with a computer is done");
-        if let Some(announced) = negotiated.peer_announcement.machine_id.as_deref() {
-            match self.peer_machine_id(peer).await {
-                Ok(Some(bound)) if hex::encode(bound) != announced => {
-                    tracing::warn!(target: "fed_client", peer_id = %fingerprint, "peer hello machine id differs from the pairing; keeping the bound id");
+        let mut announced = MachineId::default();
+        if matches!(&negotiated.peer_announcement.machine_id, Some(id) if hex::decode_to_slice(id, &mut announced).is_ok())
+        {
+            let bound = self.store_call(move |store| match store.peer_machine_id(peer)? {
+                None => store
+                    .keep_first_machine_id(peer, &announced)
+                    .map(|()| announced),
+                Some(bound) => Ok(bound),
+            });
+            match bound.await {
+                Ok(bound) if bound != announced => {
+                    tracing::warn!(target: "fed_client", peer_id = %fingerprint, "peer hello machine id differs from the bound one; keeping the bound id");
                 }
                 Err(error) => {
-                    tracing::warn!(target: "fed_client", peer_id = %fingerprint, %error, "could not read the bound machine id to compare with the peer hello");
+                    tracing::warn!(target: "fed_client", peer_id = %fingerprint, %error, "could not compare the machine id in the peer hello with the bound one, or keep it");
                 }
                 Ok(_) => {}
             }

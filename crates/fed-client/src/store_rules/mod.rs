@@ -233,6 +233,7 @@ macro_rules! store_tests {
             a_grant_needs_the_exact_unexpired_receipt,
             a_grant_for_a_removed_computer_changes_nothing,
             a_grant_without_a_machine_name_leaves_none,
+            a_machine_name_from_a_hello_is_kept_once,
             a_removal_ends_an_unfinished_pairing,
             a_removal_ends_a_granted_pairing,
             a_removal_delivered_again_keeps_a_newer_grant,

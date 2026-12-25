@@ -17,7 +17,6 @@
 pub mod account_deletion;
 pub mod approvals;
 pub mod capabilities;
-mod computer_ids;
 pub mod control;
 mod coordinator;
 /// Shared dial and hello mechanisms for hosts that own their session driver.
@@ -52,7 +51,6 @@ mod work;
 /// Verifies the list of signing keys that [`enrollment::SigningKeyList`] returns.
 pub use cortexkit_trust;
 
-pub use computer_ids::{computer_with_id, ComputerId};
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
