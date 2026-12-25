@@ -1,5 +1,6 @@
-//! A program without this information builds and runs as before, so nobody would
-//! notice if the build script stopped adding it.
+//! The name, version and icon that Windows shows for the program. Without them it
+//! builds and runs as before, so nobody would notice if the build script stopped
+//! adding them.
 
 use crate::common::binary_cache::ckdev_binary;
 use cortexkit_windows_program_info::{check_program, module_name, Program};

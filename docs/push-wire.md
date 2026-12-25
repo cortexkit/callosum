@@ -3658,7 +3658,7 @@ the first key, so neither chain passes for the other. From every other device a
 
 | `code` | Meaning |
 | --- | --- |
-| `tap_key_invalid` | A malformed statement or `chain`, a missing or malformed `signature` or `tap_key_signature`, a member that the call doesn't know, or a key that is or was a first key here. |
+| `tap_key_invalid` | A malformed statement or `chain`, a missing or malformed `signature` or `tap_key_signature`, a member that the call doesn't know, or a key that is or was a first key of any device on this computer. |
 | `tap_key_refused` | `detail.reason` says why: `no_approval_key` (this computer holds no first key for this device now), `other_approval_key` (the statement names another one), `signature` (the first key didn't sign the statement) or `tap_key_signature` (the second key didn't). |
 | `tap_key_unavailable` | The store couldn't be read, or the session's pairing is no longer the current one. Try again. |
 | `attestation_required`, `attestation_refused`, `attestation_unavailable` | Android only, as for `callosum.consent_key_register`. The reason `person_check` means here that the key does ask the person, or that the hardware doesn't vouch for the opposite. |

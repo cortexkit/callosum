@@ -317,7 +317,7 @@ jobs:
           set -euxo pipefail
           sw_vers
           shasum -a 256 --check ck-callosum-darwin-arm64.zip.sha256
-          # As the installer does, because unzip can lose what the signature covers.
+          # `ck setup` uses ditto, too: unzip can lose what the signature covers.
           ditto -x -k ck-callosum-darwin-arm64.zip .
           app='Connected Devices.app'
           program="$app/Contents/MacOS/ck-callosum"
