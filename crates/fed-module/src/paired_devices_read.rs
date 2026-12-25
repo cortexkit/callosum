@@ -418,7 +418,8 @@ pub async fn handle_watch_value(
 /// The watch re-reads when an input can have changed: a roster, tombstone,
 /// registry or approval key write (the pairing signal), a sharing switch (the device
 /// configuration signal), this computer's removal from its account and its
-/// return, or a catalog change that alters a module's sharing declarations. `backstop` covers writes by another process.
+/// return, or a catalog change that alters a module's sharing declarations.
+/// `backstop` covers writes by another process.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_watch<E, EF>(
     runtime: Option<&Arc<RendezvousRuntime>>,
