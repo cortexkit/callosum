@@ -691,9 +691,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9913be58cf496c6a81ae7ab20ef1356270a22082a7487b7aeb85de7bb3443a85"
+checksum = "0b57a2dd2562c20caa64c4235e48c166ac9452777269a052c742060d76a7fa6c"
 dependencies = [
  "chrono",
  "cortexkit-lease",
@@ -712,9 +712,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.7.1"
+version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ab30b44b04b6cca7898a3c41441a60dcb09e394ade6b4997320d8e56b84db74"
+checksum = "9386737563e2d10e0d44d0b0037efaa4a0483420dc4462a879a1aa7a96afd94a"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -788,9 +788,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fleet-records"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cd918b7097985d00ce6b15f500e1b55988eddf646fb747926b431cb3dc1d61e"
+checksum = "73acf848c29697674e34539435c3febd4ce021e95746f1e9a1c2ac62e32623a8"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

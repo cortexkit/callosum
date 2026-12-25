@@ -57,14 +57,14 @@ rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
-cortexkit-doctor = "=0.7.1"
+cortexkit-doctor = "=0.7.2"
 cortexkit-lease = { workspace = true }
 # Reads a volume's free space before the store file is rewritten. Already in the
 # lock through subc-transport.
 subc-os = "0.1.69"
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
-cortexkit-fleet-records = "=0.2.4"
+cortexkit-fleet-records = "=0.2.5"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["process", "signal"] }
@@ -133,9 +133,9 @@ netlink-packet-route = "0.17.1"
 winnet = { path = "../winnet" }
 
 [dev-dependencies]
-cortexkit-doctor-conformance = "=0.7.1"
+cortexkit-doctor-conformance = "=0.7.2"
 cortexkit-log-manifest = "=0.3.5"
-cortexkit-fleet-records = { version = "=0.2.4", features = ["test-vectors"] }
+cortexkit-fleet-records = { version = "=0.2.5", features = ["test-vectors"] }
 subc-config = "0.2"
 # The integration tests run the `ck-callosum` binary with the
 # `CK_CALLOSUM_TEST_*` seams set, so test builds must compile those seams in.
