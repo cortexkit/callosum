@@ -488,8 +488,14 @@ async fn no_confirmation_passes_a_change_that_is_being_saved() {
     saving.await.unwrap();
     let third = pair.change_with(ChangeOrder::Now, 3, LONG_MS);
     pair.answered(first, &first_effect).await;
-    // The clock stands still by itself while the store is busy.
-    for _ in 0..10 {
+    // The clock stands still by itself while the store is busy. The client reads
+    // what is confirmed on a thread of its own, which takes real time, and says
+    // it with its next keepalive.
+    for round in 0..10 {
+        let real = Duration::from_millis(5 << round);
+        tokio::task::spawn_blocking(move || std::thread::sleep(real))
+            .await
+            .unwrap();
         advance(secs(15)).await;
         pair.computer.read_record().await;
         assert!(pair.computer.take_frame().is_none());
