@@ -327,8 +327,16 @@ impl FleetCarrier {
             .map_err(Error::backend)?;
         book["box_id"] = json!(self.machine);
         // A guard ends its shared permissions on `null`, so that is only for a
-        // vault that said "no fleet". Without an answer the member is missing.
-        if let Some(fleet) = &fence.answer {
+        // vault that said "no fleet", and for a computer that was removed from
+        // its account: there they don't count, whatever the vault says and also
+        // before it has answered. Otherwise the member is missing without an answer.
+        if self
+            .store
+            .outside_shared_permissions()
+            .map_err(Error::backend)?
+        {
+            book["fleet_id"] = Value::Null;
+        } else if let Some(fleet) = &fence.answer {
             book["fleet_id"] = json!(fleet);
         }
         Ok(book)
@@ -536,6 +544,10 @@ async fn watch(
     let mut guards = carrier.guards.clone();
     let mut approvals_takes_taps = carrier.approvals_takes_taps.clone();
     let mut changes = carrier.changed.subscribe();
+    let mut standing = carrier
+        .store
+        .management_signals
+        .subscribe_shared_permissions();
     let ended = crate::devices_watch::until_ended(carrier.runtime.as_ref(), ctx);
     tokio::pin!(ended);
     let mut last = None;
@@ -571,6 +583,7 @@ async fn watch(
             result = guards.changed() => if result.is_err() { return Ok(()); },
             result = approvals_takes_taps.changed() => if result.is_err() { return Ok(()); },
             _ = changes.changed() => {},
+            _ = standing.changed() => {},
         }
     }
 }

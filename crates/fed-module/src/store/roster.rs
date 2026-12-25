@@ -608,11 +608,13 @@ impl FedStore {
                 .collect::<rusqlite::Result<_>>()?;
             let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;
             let local_approval_key = super::consent_key::local_approval_key_identity(&tx)?;
+            let outside_shared_permissions = super::shared_permissions::is_outside(&tx)?;
             tx.commit()?;
             Ok(PairedDevicesSnapshot {
                 devices,
                 tombstones,
                 local_approval_key,
+                outside_shared_permissions,
             })
         })
     }

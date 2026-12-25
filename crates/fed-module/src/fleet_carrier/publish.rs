@@ -25,6 +25,9 @@ use crate::{
 const HOURLY: Duration = Duration::from_secs(3600);
 const BACKSTOP: Duration = Duration::from_secs(30);
 
+/// The vault's refusal while this computer is removed from its account.
+const COMPUTER_REMOVED: &str = "computer_removed";
+
 #[async_trait::async_trait]
 impl FleetSigner for ConsumerDispatchShared {
     async fn sign(&self, canonical_record: &[u8]) -> Result<FleetSignature, SignError> {
@@ -117,13 +120,22 @@ impl From<BucketWriteError> for PublishError {
 }
 
 impl PublishError {
+    /// `outside` says whether this computer stands outside the shared
+    /// permissions, because it was removed from its account.
     fn retry_after(
         &self,
         backoff: Duration,
         kind: &str,
+        outside: bool,
         warned: &mut BTreeSet<String>,
     ) -> Duration {
         match self {
+            // The vault learns from us that the computer is back, and our
+            // request can reach it sooner than that.
+            Self::Sign(SignError::Refused(reason)) if reason == COMPUTER_REMOVED && !outside => {
+                tracing::debug!(target: "runtime", "the vault hasn't heard yet that this computer is back; asking it again soon");
+                backoff
+            }
             Self::Sign(SignError::Refused(reason)) => {
                 if !(kind == "revoke" && reason == "revoke_not_requested")
                     && warned.insert(reason.clone())
@@ -173,20 +185,33 @@ impl FleetCarrier {
     ) {
         let mut retries = BTreeMap::new();
         let mut records = self.queued_records.subscribe();
+        let mut standing = self.store.management_signals.subscribe_shared_permissions();
+        let mut standing_seen = *standing.borrow();
         let bucket = self.bucket.as_ref().expect("outbox requires a bucket");
         let signer = self.signer.as_ref().expect("outbox requires a signer");
         loop {
             queued.borrow_and_update();
             records.borrow_and_update();
             recut.borrow_and_update();
+            let standing_now = *standing.borrow_and_update();
             let carrier = self.clone();
             let fleet = lease.id.clone();
-            let rows = run_blocking("read fleet outbox", move || {
-                carrier.store.fleet_publications(&fleet)
+            let read = run_blocking("read fleet outbox", move || {
+                let rows = carrier.store.fleet_publications(&fleet)?;
+                Ok::<_, cortexkit_store::StoreError>((
+                    rows,
+                    carrier.store.outside_shared_permissions()?,
+                ))
             })
             .await;
             let mut next = Instant::now() + BACKSTOP;
-            if let Ok(Ok(rows)) = rows {
+            if let Ok(Ok((rows, outside))) = read {
+                // The vault refused these while this computer was removed from
+                // its account. Now it's back, so nothing waits for its hour.
+                if standing_now != standing_seen && !outside {
+                    retries.clear();
+                }
+                standing_seen = standing_now;
                 let mut live_retries = BTreeMap::new();
                 for row in rows {
                     // Answers can take a while. A revoke or deny queued
@@ -218,7 +243,8 @@ impl FleetCarrier {
                         if matches!(error, PublishError::DifferentBytes) {
                             tracing::error!(target: "runtime", record_id = %row.id, "fleet record key already holds different bytes; retaining outbox entry");
                         }
-                        let at = Instant::now() + error.retry_after(backoff, &row.kind, warned);
+                        let at =
+                            Instant::now() + error.retry_after(backoff, &row.kind, outside, warned);
                         next = next.min(at);
                         live_retries.insert(key, (at, (backoff * 2).min(Duration::from_secs(60))));
                     }
@@ -228,6 +254,7 @@ impl FleetCarrier {
             tokio::select! {
                 _ = queued.changed() => {},
                 _ = recut.changed() => {},
+                _ = standing.changed() => {},
                 () = tokio::time::sleep_until(next) => {},
             }
         }
@@ -633,13 +660,16 @@ mod tests {
             let mut warned = BTreeSet::new();
             let short = Duration::from_secs(8);
             assert_eq!(
-                PublishError::Sign(revoke).retry_after(short, "revoke", &mut warned),
+                PublishError::Sign(revoke).retry_after(short, "revoke", false, &mut warned),
                 HOURLY
             );
             assert!(warned.is_empty());
             let answer = PublishError::Sign(answer);
             for _ in 0..2 {
-                assert_eq!(answer.retry_after(short, "answer", &mut warned), HOURLY);
+                assert_eq!(
+                    answer.retry_after(short, "answer", false, &mut warned),
+                    HOURLY
+                );
             }
             assert_eq!(warned, BTreeSet::from(["answer_mismatch".into()]));
         });
@@ -689,14 +719,17 @@ mod tests {
                 panic!("expected a refusal")
             };
             assert_eq!(
-                PublishError::Sign(error).retry_after(short, "answer", &mut warned),
+                PublishError::Sign(error).retry_after(short, "answer", false, &mut warned),
                 expected,
                 "{code}"
             );
         }
         assert_eq!(warned, BTreeSet::from(["wrong_fleet".into()]));
         let waiting = PublishError::Sign(SignError::Refused("revoke_not_requested".into()));
-        assert_eq!(waiting.retry_after(short, "revoke", &mut warned), HOURLY);
+        assert_eq!(
+            waiting.retry_after(short, "revoke", false, &mut warned),
+            HOURLY
+        );
         assert_eq!(warned, BTreeSet::from(["wrong_fleet".into()]));
     }
 }

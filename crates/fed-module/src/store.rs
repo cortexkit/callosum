@@ -118,6 +118,10 @@ pub use enrollment::{
 };
 pub(crate) use enrollment::{DELETED_ACCOUNT, PAIRINGS_BEFORE_REJOIN, REMOVED_FROM_ACCOUNT};
 
+#[path = "store/shared_permissions.rs"]
+mod shared_permissions;
+pub(crate) use shared_permissions::OUTSIDE_SHARED_PERMISSIONS;
+
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;
 
@@ -157,6 +161,7 @@ const FLEET_DENY_SCHEMA: u32 = 109;
 const INTRODUCTIONS_SCHEMA: u32 = 110;
 const HUB_AFTER_PAIRING_SCHEMA: u32 = 111;
 const APP_VERSIONS_SCHEMA: u32 = 112;
+const OUTSIDE_SHARED_PERMISSIONS_SCHEMA: u32 = 113;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -1735,6 +1740,7 @@ pub struct FedStore {
     pub(crate) remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,
     pub(crate) management_signals: crate::management_watch::Signals,
+    vault_group: shared_permissions::VaultGroup,
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
     share: ShareStoreState,
     data_dir: std::path::PathBuf,
@@ -1787,6 +1793,7 @@ pub(crate) struct PairedDevicesSnapshot {
     pub devices: Vec<PairedDeviceAccountState>,
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
     pub local_approval_key: Option<ApprovalKeyIdentity>,
+    pub outside_shared_permissions: bool,
 }
 
 pub(crate) struct PairedComputer {
@@ -2544,6 +2551,7 @@ source_files!(
         "store/roster.rs",
         "store/send_log.rs",
         "store/share.rs",
+        "store/shared_permissions.rs",
         "store/sharing.rs",
         "store/tap_key.rs",
         "store/trust.rs",
@@ -2587,5 +2595,6 @@ source_files!(
         "store/tests_08_tests.rs",
         "store/enrollment_tests.rs",
         "store/peer_account_tests.rs",
+        "store/shared_permissions_tests.rs",
     ],
 );

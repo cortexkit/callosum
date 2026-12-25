@@ -32,6 +32,8 @@ pub struct Signals {
     approvals: watch::Sender<u64>,
     join_ack_outbox: watch::Sender<u64>,
     hub: watch::Sender<u64>,
+    /// This computer began or stopped standing outside the shared permissions.
+    shared_permissions: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
     /// An introduction between two computers changed in this process.
@@ -157,6 +159,15 @@ impl Signals {
 
     pub(crate) fn subscribe_hub(&self) -> watch::Receiver<u64> {
         self.hub.subscribe()
+    }
+
+    pub(crate) fn shared_permissions_changed(&self) {
+        self.shared_permissions
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_shared_permissions(&self) -> watch::Receiver<u64> {
+        self.shared_permissions.subscribe()
     }
 
     pub fn pairing_changed(&self) {

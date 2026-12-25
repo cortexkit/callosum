@@ -2531,6 +2531,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated paired-devices-vectors-v7.0)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
+    "test-vectors/paired-devices-v8/README.md": {
+        "sha256": "407c2c79a3a123582b9fee03d0944e6691f747d54db94ccfe78648e0b87ef946",
+        "source_repo": "callosum (production-generated paired-devices-vectors-v8.0)",
+        "source_path": "test-vectors/paired-devices-v8/README.md",
+    },
+    "test-vectors/paired-devices-v8/SHA256SUMS": {
+        "sha256": "f83277825a37ca4484ff46d0fe524d66a3d1357fab984bc0e454e4fa9770b22b",
+        "source_repo": "callosum (production-generated paired-devices-vectors-v8.0)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/paired-devices-v8/cases.json": {
+        "sha256": "664457f0ef82e73dd70ac368b776130bc38451449b56dbd24d776a7d88342256",
+        "source_repo": "callosum (production-generated paired-devices-vectors-v8.0)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/key-book-removed-v1/README.md": {
+        "sha256": "c40b44aad6e037ce6ec2bdcebdad7aae60ef696d1d3d8f4040dea1eabdef3c94",
+        "source_repo": "callosum (production-generated key-book-removed-v1 vectors)",
+        "source_path": "test-vectors/key-book-removed-v1/README.md",
+    },
+    "test-vectors/key-book-removed-v1/SHA256SUMS": {
+        "sha256": "0ca27be84dc1e6a396f16a64f7fc0e96f14e28cabb2218367aa59e257b7b9470",
+        "source_repo": "callosum (production-generated key-book-removed-v1 vectors)",
+        "source_path": "crates/fed-module/src/fleet_carrier/removed_tests.rs",
+    },
+    "test-vectors/key-book-removed-v1/cases.json": {
+        "sha256": "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3",
+        "source_repo": "callosum (production-generated key-book-removed-v1 vectors)",
+        "source_path": "crates/fed-module/src/fleet_carrier/removed_tests.rs",
+    },
     "test-vectors/config-consent-v6/README.md": {
         "sha256": "5676baac83279a3b4ee6e9465b3fc22115d6cb05021daa41d05de854e8e8525f",
         "source_repo": "callosum (production-generated config-consent-v6 vectors)",

@@ -3793,6 +3793,8 @@ mod join_flow {
                 .unwrap();
             assert_eq!(record["account_id"], ACCOUNT);
             assert!(record["removed_at_ms"].as_u64().unwrap() > 0);
+            let store = h.context.secrets.store();
+            assert!(store.outside_shared_permissions().unwrap());
             assert!(!h._dir.credential().exists());
         }
 
@@ -3865,6 +3867,11 @@ mod join_flow {
                         .is_some(),
                     expected == SignedOut::DeviceRemoved,
                     "only a removal may be recorded as one: {code}"
+                );
+                assert_eq!(
+                    store.outside_shared_permissions().unwrap(),
+                    expected == SignedOut::DeviceRemoved,
+                    "{code}"
                 );
                 assert_eq!(
                     store.roster_entry(peer).unwrap(),
@@ -4042,6 +4049,8 @@ mod join_flow {
             );
             assert_eq!(h.context.secrets.token().unwrap(), new);
             assert_eq!(signed_out(&h), None);
+            let store = h.context.secrets.store();
+            assert!(!store.outside_shared_permissions().unwrap());
             assert_eq!(server.finish(), 3);
         }
 

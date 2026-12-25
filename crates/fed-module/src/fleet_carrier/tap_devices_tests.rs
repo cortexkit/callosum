@@ -12,7 +12,7 @@ const FIRST: u8 = 42;
 const TAP: u8 = 0x71;
 
 /// This computer's app has a first key and has replaced its second key once.
-fn with_second_keys() -> Fixture {
+pub(super) fn with_second_keys() -> Fixture {
     let fixture = Fixture::new();
     let store = &fixture.carrier.store;
     let key = crate::approval_public_key::ApprovalKey::parse(&public_key(FIRST)).unwrap();
@@ -149,12 +149,12 @@ async fn tap_key_book_vectors_match_production() {
 }
 
 /// The carrier as it is before the vault's first answer.
-fn forget_the_vaults_answer(fixture: &Fixture) {
+pub(super) fn forget_the_vaults_answer(fixture: &Fixture) {
     *fixture.carrier.fence.lock().unwrap() = Fence::default();
     fixture.carrier.current.send_replace(None);
 }
 
-async fn set_fleet(fixture: &Fixture, answer: Result<Option<String>, String>) -> bool {
+pub(super) async fn set_fleet(fixture: &Fixture, answer: Result<Option<String>, String>) -> bool {
     let carrier = fixture.carrier.clone();
     tokio::task::spawn_blocking(move || carrier.set_fleet(answer))
         .await

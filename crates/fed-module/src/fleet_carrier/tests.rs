@@ -33,6 +33,8 @@ mod lanes_tests;
 mod membership_tests;
 #[path = "publish_tests.rs"]
 mod publish_tests;
+#[path = "removed_tests.rs"]
+mod removed_tests;
 #[path = "settings_samples_tests.rs"]
 mod settings_samples_tests;
 #[path = "settings_tests.rs"]
