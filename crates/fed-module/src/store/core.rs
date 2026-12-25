@@ -54,6 +54,8 @@ impl FedStore {
     /// Open and migrate the store without starting a new serving lifetime.
     /// Offline operations must not replace the serving proof boundaries.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
+        #[cfg(test)]
+        super::migrated_copy::place(descriptor);
         let store = open_sqlite(descriptor)?;
         let database_path = match &descriptor.backend {
             cortexkit_store::StorageBackend::Sqlite { path } => fs::canonicalize(path)

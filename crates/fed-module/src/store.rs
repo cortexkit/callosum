@@ -2376,6 +2376,9 @@ use ledger::*;
 
 mod migrations;
 use migrations::*;
+#[cfg(test)]
+#[path = "store/migrated_copy_tests.rs"]
+mod migrated_copy;
 
 mod gone_device;
 mod peer_account;
@@ -2559,6 +2562,7 @@ source_files!(
     ],
     tests: [
         "store/audit_read_summary_tests.rs",
+        "store/migrated_copy_tests.rs",
         "store/device_approval_tests.rs",
         "store/engram_catalog_tests_01_tests.rs",
         "store/store_cli_tests.rs",
