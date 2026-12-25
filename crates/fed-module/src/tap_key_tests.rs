@@ -151,6 +151,38 @@ fn register_local(fixture: &Fixture, key: &[u8]) {
         .unwrap();
 }
 
+/// The vault can hold both keys of this computer's own app. What it answers goes
+/// into the registration unchanged.
+#[tokio::test]
+async fn the_vaults_second_key_registers_with_what_the_vault_answers() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/claustrum-approver-tap-key-v1/samples.json"
+    ))
+    .unwrap();
+    let answer = |name: &str| -> Value {
+        let cases = samples["cases"].as_array().unwrap();
+        let case = cases.iter().find(|case| case["case"] == name).unwrap();
+        case["body"]["result"].clone()
+    };
+    let first = samples["approval_public_key_b64url"].as_str().unwrap();
+    let made = answer("status-with-both-keys");
+    for signature in [
+        &answer("first-key-signs-the-statement")["signature_b64url"],
+        &answer("first-key-signs-a-card-and-the-statement")["tap_signature_b64url"],
+    ] {
+        let fixture = Fixture::new("tap-vault");
+        register_local(&fixture, &URL_SAFE_NO_PAD.decode(first).unwrap());
+        let request = json!({"method": LOCAL_REGISTER, "params": {
+            "statement": made["statement_b64url"],
+            "signature": signature,
+            "tap_key_signature": made["tap_key_signature_b64url"],
+        }});
+        let (ok, reply) = local_call(&fixture, true, &request).await;
+        assert!(ok, "{reply}");
+        assert_eq!(reply["fingerprint"], samples["tap_key_fingerprint"]);
+    }
+}
+
 fn refused(reason: &str) -> Value {
     json!({"code": "tap_key_refused", "reason": reason})
 }

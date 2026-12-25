@@ -2138,6 +2138,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "cases.json": "8bd1160a0768ccfce20b7f90f11a1d198fa1bf5e91def066c02ab230591a5658",
         }.items()
     },
+    "crates/fed-module/tests/fixtures/claustrum-approver-tap-key-v1/samples.json": {
+        "sha256": "0be4d7d5980b4a5bc1b098d7e70a971dfdc6737bf746116846f5d9164f8878a8",
+        "source_repo": "claustrum (sample set approver-tap-key-v1)",
+        "source_path": "crates/credentials-module/tests/fixtures/approver-tap-key-v1/samples.json",
+    },
     "crates/fed-module/tests/fixtures/plexus-shared-dont-allow-writing-v1/fleet-deny-sign.json": {
         "sha256": "bf0194bf659aade969a37b89206597ed0772b3b5126410930173d0d6f9eb5918",
         "source_repo": "plexus (sample set shared-dont-allow-writing-v1)",
