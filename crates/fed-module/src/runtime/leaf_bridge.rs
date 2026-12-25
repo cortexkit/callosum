@@ -972,7 +972,7 @@ fn relay_dial_possible(shared: &Shared) -> bool {
     if crate::lock_poison::lock(&shared.leaf_bridges.test_relay_dial).is_some() {
         return true;
     }
-    shared.relay_control.is_some() && shared.health.account_connected()
+    shared.relay_control.is_some() && shared.health.signed_in()
 }
 
 async fn bridge_direct_candidates(
@@ -994,8 +994,8 @@ async fn bridge_direct_candidates(
     .collect()
 }
 
-/// The caller checks key order before allowing a relay leg. The sweep
-/// gives direct candidates a head start when both carriers are available.
+/// `relay`: whether this computer may open a relay pipe, by key order and
+/// [`relay_dial_possible`]. Direct candidates get a head start before it.
 async fn dial_bridge_candidates(
     shared: &Shared,
     admission: &Arc<PeerAdmission>,
@@ -1010,9 +1010,7 @@ async fn dial_bridge_candidates(
             return dial(peer.public_key).await;
         }
     }
-    let control = (relay && shared.health.account_connected())
-        .then(|| shared.relay_control.clone())
-        .flatten();
+    let control = relay.then(|| shared.relay_control.clone()).flatten();
     if control.is_some() {
         candidates.push(DirectCandidate {
             source: CandidateSource::PersistedDiscovery,

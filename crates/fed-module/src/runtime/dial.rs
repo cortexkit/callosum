@@ -1364,7 +1364,7 @@ impl ConnectionManager {
             }
             return self.wait_dormant_without_candidates(dormant).await;
         }
-        self.skip_offline_relay(&mut dialable);
+        self.skip_relay_when_signed_out(&mut dialable);
         self.begin_dial_sweep();
 
         let peer = self.peer();
@@ -1807,12 +1807,15 @@ impl ConnectionManager {
         candidates
     }
 
-    fn skip_offline_relay(&self, candidates: &mut Vec<DirectCandidate>) {
+    /// Leave out the relay while this computer is signed out: nobody would
+    /// answer the request for a pipe, and each sweep would wait for it. A
+    /// stored relay address outlives the sign-in. A service that only can't be
+    /// reached right now still counts, because the request then goes out as
+    /// soon as it is back. This happens at each dial, not when the addresses
+    /// are read, so the peer keeps trying and uses the relay after a sign-in.
+    fn skip_relay_when_signed_out(&self, candidates: &mut Vec<DirectCandidate>) {
         let shared = &self.runtime.shared;
-        // A stored relay candidate can outlive an account session. Skip it at
-        // dial time so a relay-only sweep backs off instead of parking until
-        // an address changes, and can retry when account control reconnects.
-        if shared.relay_control.is_some() && !shared.health.account_connected() {
+        if shared.relay_control.is_some() && !shared.health.signed_in() {
             candidates.retain(|candidate| {
                 candidate.kind != DirectCandidateKind::Rendezvous(CandidateKind::Relay)
             });
@@ -1948,7 +1951,7 @@ impl ConnectionManager {
             }
         }
 
-        self.skip_offline_relay(&mut candidates);
+        self.skip_relay_when_signed_out(&mut candidates);
         self.begin_dial_sweep();
         self.runtime
             .shared

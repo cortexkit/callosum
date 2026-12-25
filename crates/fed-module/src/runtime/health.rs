@@ -1047,6 +1047,10 @@ impl HealthState {
         *crate::lock_poison::lock(&self.rendezvous) == RendezvousHealth::Connected
     }
 
+    pub(super) fn signed_in(&self) -> bool {
+        crate::lock_poison::lock(&self.rendezvous).signed_in()
+    }
+
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         let mut current = crate::lock_poison::lock(&self.rendezvous);
         // Not being signed in is what every sign-out looks like; keep the reason.

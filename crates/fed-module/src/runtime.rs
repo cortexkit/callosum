@@ -625,6 +625,20 @@ fn serialize_unreachable<S: serde::Serializer>(
 }
 
 impl RendezvousHealth {
+    /// Whether this computer is signed in, so that it can get relay pipes now or
+    /// as soon as the account service answers again.
+    fn signed_in(self) -> bool {
+        match self {
+            Self::Connected | Self::Unreachable | Self::Refused | Self::ProxyFault(_) => true,
+            Self::Disabled
+            | Self::NotEnrolled
+            | Self::AccountDeleted
+            | Self::DeviceRemoved
+            | Self::WaitingForApproval
+            | Self::AccountKeyMismatch => false,
+        }
+    }
+
     /// The one-line reason while this computer is signed out of an account it
     /// had joined. That is a normal state, not a failure.
     fn signed_out_summary(self) -> Option<&'static str> {

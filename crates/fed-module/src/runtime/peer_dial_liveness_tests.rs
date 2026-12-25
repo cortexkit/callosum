@@ -9,7 +9,7 @@
 use super::*;
 
 #[tokio::test]
-async fn ordinary_sweep_skips_relay_when_signed_out_and_can_retry_when_connected() {
+async fn ordinary_sweep_skips_the_relay_only_while_signed_out() {
     let (root, mut shared) = catalog_test_shared("offline-relay-sweep", Vec::new());
     let peer = loop {
         let key = DeviceKeypair::generate().unwrap().public();
@@ -58,11 +58,15 @@ async fn ordinary_sweep_skips_relay_when_signed_out_and_can_retry_when_connected
             assert!(matches!(outcome.unwrap(), DialAttempt::Backoff));
         }
     }
-    shared.health.set_rendezvous(RendezvousHealth::Connected);
-    tokio::select! {
-        biased;
-        request = timeout(Duration::from_secs(30), relay_requests.recv()) => assert!(request.unwrap().is_some()),
-        _ = manager.next_connection(&candidates) => panic!("the connected sweep did not ask for a grant"),
+    // A service that can't be reached right now may be back within the wait
+    // for the grant, as after a short loss of the network.
+    for signed_in in [RendezvousHealth::Unreachable, RendezvousHealth::Connected] {
+        shared.health.set_rendezvous(signed_in);
+        tokio::select! {
+            biased;
+            request = timeout(Duration::from_secs(30), relay_requests.recv()) => assert!(request.unwrap().is_some()),
+            _ = manager.next_connection(&candidates) => panic!("{signed_in:?}: the sweep did not ask for a grant"),
+        }
     }
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).unwrap();
