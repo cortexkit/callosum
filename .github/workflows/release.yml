@@ -271,9 +271,42 @@ jobs:
           path: target/release-assets/
           if-no-files-found: error
 
+  # The tests run a program that was built on the computer that runs it. This one
+  # starts the finished, signed program on the oldest macOS that CortexKit supports.
+  start-on-oldest-macos:
+    name: Start the macOS program on macOS 15
+    needs: [verify, build]
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: build-darwin-arm64
+          path: package
+
+      - name: Check Apple's approval and start it like a download
+        working-directory: package
+        shell: bash
+        env:
+          REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          set -euxo pipefail
+          sw_vers
+          shasum -a 256 --check ck-callosum-darwin-arm64.zip.sha256
+          unzip -q ck-callosum-darwin-arm64.zip
+          # A browser marks what it downloads. The system then asks Apple about the
+          # program before its first start.
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" ck-callosum
+          codesign --verify --strict --verbose=2 ck-callosum
+          # A plain program can't carry Apple's ticket, so this asks Apple for it.
+          codesign --test-requirement='=notarized' --check-notarization --verify --verbose=2 ck-callosum
+          ./ck-callosum --version | grep -F "(${REVISION:0:12})"
+          ./ck-callosum --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
+          ./ck-callosum --help > /dev/null
+
   assemble:
     name: Verify all assets and generate the release manifest
-    needs: [verify, build]
+    needs: [verify, build, start-on-oldest-macos]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
