@@ -417,7 +417,7 @@ pub(super) fn rendezvous_direct_candidates(
 }
 
 impl RawConnection {
-    fn accepted_tcp(
+    pub(super) fn accepted_tcp(
         stream: BoxedSessionStream,
         noise: NoiseSession,
         remote_endpoint: RemoteEndpoint,
@@ -1357,13 +1357,14 @@ impl ConnectionManager {
         drop(self.local_subnets.borrow_and_update());
         let candidates =
             CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
-        let dialable = self.dialable_candidates(&candidates);
+        let mut dialable = self.dialable_candidates(&candidates);
         if dialable.is_empty() {
             if self.outbound_preparations.is_empty() && !self.attempted_dial_endpoints.is_empty() {
                 return self.sleep_dormant_after_failed_dial(dormant).await;
             }
             return self.wait_dormant_without_candidates(dormant).await;
         }
+        self.skip_offline_relay(&mut dialable);
         self.begin_dial_sweep();
 
         let peer = self.peer();
@@ -1806,6 +1807,18 @@ impl ConnectionManager {
         candidates
     }
 
+    fn skip_offline_relay(&self, candidates: &mut Vec<DirectCandidate>) {
+        let shared = &self.runtime.shared;
+        // A stored relay candidate can outlive an account session. Skip it at
+        // dial time so a relay-only sweep backs off instead of parking until
+        // an address changes, and can retry when account control reconnects.
+        if shared.relay_control.is_some() && !shared.health.account_connected() {
+            candidates.retain(|candidate| {
+                candidate.kind != DirectCandidateKind::Rendezvous(CandidateKind::Relay)
+            });
+        }
+    }
+
     fn reset_for_local_network_change(&mut self) {
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.attempted_dial_endpoints.clear();
@@ -1847,7 +1860,7 @@ impl ConnectionManager {
     }
 
     pub(super) async fn next_connection(&mut self, set: &CandidateSet) -> DialAttempt {
-        let candidates = self.dialable_candidates(set);
+        let mut candidates = self.dialable_candidates(set);
         let peer = self.peer();
         let peer_name = peer.name.clone();
         let peer_key = peer.public_key;
@@ -1935,6 +1948,7 @@ impl ConnectionManager {
             }
         }
 
+        self.skip_offline_relay(&mut candidates);
         self.begin_dial_sweep();
         self.runtime
             .shared
@@ -2310,7 +2324,7 @@ impl ConnectionManager {
         );
         self.runtime.shared.leaf_bridges.note_ordinary_session(
             self.peer().public_key,
-            Some((&session.handle, &session.negotiated)),
+            Some((&session.handle, &session.negotiated, session.carrier)),
         );
         *active = Some(session);
         self.runtime.shared.register_active_peer(self.peer());

@@ -4656,6 +4656,7 @@ pub fn build_runtimes_with_control(
     let _ = shared.remote_pairing.set(router.remote_pairing());
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
     router.inner.grant_publisher.attach(&control);
+    shared.leaf_bridges.attach_runtime(&control);
     let mut runtimes = Vec::new();
     for peer in &shared.profile.peers {
         runtimes

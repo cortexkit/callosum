@@ -4733,11 +4733,13 @@ A refused or failed bridge is a typed error and leaves no port listening:
 | `fed_not_hub` | the fingerprint is not this computer's current `peer` hub (`hub_read`) |
 | `fed_bridge_unsupported` | the ordinary session with the hub is down or did not negotiate `leaf-bridge-v1` |
 | `fed_bridge_unavailable` | the hub refused, every dial failed, or `bridge_ready` did not arrive |
-| `fed_busy` | the hub already has two serving bridges or two pending reverse relay admissions for this computer |
+| `fed_busy` | the hub already has two serving bridges or two pending reverse bridge admissions for this computer |
 
-Callosum tries the hub's direct candidates first, then a relay pipe: it opens the
-pipe itself when its key is the lower one, and otherwise asks the hub computer,
-over their ordinary session, to open it (fed-wire §3.9). The
+Callosum tries the hub's direct candidates first. If none connects, it asks the
+hub to dial back first when their ordinary session is direct, or tries an
+eligible relay pipe itself first when the session is relayed. The hub can dial
+back directly in either key order; only the lower-key computer can open a relay
+pipe (fed-wire §3.9). The
 `test-vectors/leaf-bridge-v1/ops.json` vectors pin these bodies.
 
 ## Local pairing identity discovery: `callosum.paired_devices_read`
@@ -5341,3 +5343,4 @@ the test-vector set that publishes them.
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |
 | `app-version-v1` | Added the optional `app_version` to the rows of phones, simulators and apps in `callosum.devices_read` and `callosum.devices_watch`: the version that the device named last, and when. Rows without it keep their bytes. |
+| Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
