@@ -17,6 +17,7 @@
 pub mod account_deletion;
 pub mod approvals;
 pub mod capabilities;
+mod computer_ids;
 pub mod control;
 mod coordinator;
 /// Shared dial and hello mechanisms for hosts that own their session driver.
@@ -51,11 +52,13 @@ mod work;
 /// Verifies the list of signing keys that [`enrollment::SigningKeyList`] returns.
 pub use cortexkit_trust;
 
+pub use computer_ids::{computer_with_id, ComputerId};
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
 pub use fed_core::app_version::{AppVersion, BadAppVersion};
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
+pub use fed_core::cpair::MachineId;
 pub use fed_core::session::OlderSide;
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;

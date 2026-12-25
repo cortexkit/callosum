@@ -589,9 +589,11 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
     })
     .await;
     server.unwrap();
-    assert!(
-        session.is_ok(),
-        "a mismatched name must not refuse a session"
+    let session = session.expect("a mismatched name must not refuse a session");
+    assert_eq!(
+        session.announced_machine_id().map(hex::encode),
+        announcement.machine_id,
+        "the app can still ask what the computer said"
     );
     assert_eq!(
         engine.peer_machine_id(key).await.unwrap(),

@@ -14,6 +14,7 @@ use fed_core::{
         translate_snapshot, validate_class_a, CatalogError, CatalogNegotiation, RemoteModule,
         WireExecutionMode, WireOpKind,
     },
+    cpair::MachineId,
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     session::{
         call_cancel_header, call_header, AnswerDeadline, NegotiatedSession, OutboundFrame,
@@ -613,6 +614,22 @@ impl OriginSession {
     /// may have been updated or have the exchange switched off meanwhile.
     pub fn is_quantum_safe(&self) -> bool {
         self.origin.negotiated.quantum_safe
+    }
+
+    /// The machine id in the hello of this session, if it had one. It's the
+    /// computer's own word, so it only serves to show a name, by the rule of
+    /// [`computer_with_id`](crate::computer_with_id). Keep it with the pairing,
+    /// apart from an id that the pairing carried.
+    pub fn announced_machine_id(&self) -> Option<MachineId> {
+        let announced = self
+            .origin
+            .negotiated
+            .peer_announcement
+            .machine_id
+            .as_ref()?;
+        let mut id = MachineId::default();
+        hex::decode_to_slice(announced, &mut id).ok()?;
+        Some(id)
     }
 
     fn peer_announces(&self, wanted: &str) -> bool {
