@@ -319,7 +319,8 @@ the one in front of you. The two computers must already be paired.
   fingerprint or full 64-hex-digit public key also works. For the computer you're
   on, write `this-computer`. If two devices share a name, the command refuses it
   and shows both fingerprints; pass a fingerprint instead. To remove another
-  device, add `--account-file <sign-in token file>`; the command shows that
+  device, sign in once more with `ck account human-token --output <file>`, then add
+  `--account-file <file>` and delete the file afterwards. The command shows that
   device's name and platform. Either way, it asks you to retype a 12-digit code.
   If your account requires approval, the removal then waits until another of your
   computers approves it. To stop a pending removal, run `ck callosum devices

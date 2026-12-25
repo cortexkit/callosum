@@ -408,8 +408,9 @@ async fn removal(
                 .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
         } else {
             if account_file.is_none() {
-                return Err(CliError::usage(
-                    "other-computer removal requires --account-file",
+                return Err(CliError::new(
+                    EXIT_FAILURE,
+                    removal_needs_sign_in(&public.fingerprint(), params.rotate_token),
                 ));
             }
             let binding = crate::store::enrollment_cli_account_binding(&store)
@@ -462,6 +463,20 @@ async fn removal(
         .await
         .map_err(ops_error)?;
     print_reply(output, &reply)
+}
+
+/// What to do when the sign-in file for another device's removal is missing.
+fn removal_needs_sign_in(fingerprint: &str, rotate_token: bool) -> String {
+    let rotate = if rotate_token { " --rotate-token" } else { "" };
+    format!(
+        "removing another device needs a fresh sign-in. Save one in a file, then name the file:
+
+  ck account human-token --output sign-in.txt
+  ck callosum devices remove {fingerprint}{rotate} --account-file sign-in.txt
+
+The first command signs in with GitHub. For another way, add --method google, apple, passkey
+or email. Without a browser on this computer, add --paste. Delete the file afterwards."
+    )
 }
 
 #[cfg(test)]
@@ -820,6 +835,47 @@ mod tests {
                 "{shown}"
             );
             assert!(shown.contains(&other_hex), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_another_device_without_a_sign_in_says_how_to_get_one() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own_device = DeviceKeypair::generate().unwrap();
+        f.store
+            .record_public_key(own_device.public(), own_device.cloud_signing_public_hex())
+            .unwrap();
+        let own_ed = own_device.cloud_signing_public_hex().unwrap();
+        let other = DeviceKeypair::generate().unwrap();
+        let other_ed = other.cloud_signing_public_hex().unwrap();
+        seed_removal_registry(
+            &f,
+            &[
+                (
+                    own_device.public(),
+                    "This computer",
+                    "linux",
+                    own_ed.as_str(),
+                ),
+                (other.public(), "Old laptop", "linux", other_ed.as_str()),
+            ],
+        );
+        for rotate in ["", " --rotate-token"] {
+            let mut args: Vec<OsString> = vec!["Old laptop".into(), "--store".into()];
+            args.push(f.path.clone().into_os_string());
+            args.extend(rotate.split_whitespace().map(OsString::from));
+            let ops = Ops::new(Vec::new());
+            let error = execute(&ops, "remove", &args, &b""[..], Vec::new())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(ops.calls.lock().unwrap().is_empty());
+            let again = format!(
+                "\n  ck account human-token --output sign-in.txt\n  \
+                 ck callosum devices remove {}{rotate} --account-file sign-in.txt\n",
+                other.public().fingerprint()
+            );
+            assert!(error.contains(&again), "{error}");
         }
     }
 

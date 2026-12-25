@@ -1107,7 +1107,7 @@ fn join_notices_text(notices: &[crate::store::DeviceJoinedNoticeRow]) -> String 
         let _ = write!(
             text,
             "  {name} ({system}), joined on {joined}
-    You don't know it? Remove it with `ck callosum devices remove {fingerprint} --account-file <file>`.
+    You don't know it? Remove it with `ck callosum devices remove {fingerprint}`.
     You do? Hide this with `ck callosum devices ack {fingerprint}`.
 "
         );

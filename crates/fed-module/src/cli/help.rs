@@ -332,7 +332,8 @@ by two devices is refused with both fingerprints; pass a fingerprint instead.
 
   <device>               Name, fingerprint or full public key of a device in your account.
   --rotate-token         Replace the target device's sign-in token instead of removing it.
-  --account-file <file>  Read the account token from an owner-only file when removing another device.
+  --account-file <file>  A fresh sign-in, needed for another device than this computer. Save it
+                         with 'ck account human-token --output <file>', and delete it afterwards.
   --store <store-path>   Use this store instead of the default for a new removal.
   --removal <removal>    Confirm a removal using its reference from devices list.
                          Verify it's you when this computer asks."),

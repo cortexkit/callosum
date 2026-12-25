@@ -454,7 +454,7 @@ fn a_new_device_is_shown_once_in_words_with_both_answers() {
         let fingerprint = device.fingerprint();
         format!(
             "  {heading}
-    You don't know it? Remove it with `ck callosum devices remove {fingerprint} --account-file <file>`.
+    You don't know it? Remove it with `ck callosum devices remove {fingerprint}`.
     You do? Hide this with `ck callosum devices ack {fingerprint}`.
 "
         )
