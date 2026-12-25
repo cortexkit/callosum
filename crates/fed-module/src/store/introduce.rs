@@ -128,6 +128,19 @@ pub(crate) struct Commit {
     pub replaced: Option<PublicKey>,
 }
 
+/// What the hello of an introduced computer says about its machine id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntroducedMachine {
+    /// It's the one that was introduced, or that was settled before.
+    Proven,
+    /// The hello names none, for example because the computer couldn't read it
+    /// just then. The pairing stays, still unproven.
+    Missing,
+    /// Another one: the pairing must end. Its introduction is already refused
+    /// as `changed`.
+    Another,
+}
+
 /// Who introduced a computer that is paired here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct IntroducedBy {
@@ -413,6 +426,25 @@ pub(super) fn paired_by_code_tx(
         }
     }
     Ok(())
+}
+
+/// Whether the roster row of this computer, which was at `version` before, has
+/// changed only once since, by the grant of an introduction that still stands.
+pub(super) fn only_introduced_since(
+    conn: &rusqlite::Connection,
+    device_hex: &str,
+    version: u64,
+) -> rusqlite::Result<bool> {
+    let Some(next) = version.checked_add(1) else {
+        return Ok(false);
+    };
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
+             WHERE peer_pubkey_hex = ?1 AND r.roster_version = ?2
+                 AND i.pairing_generation = r.ceremony_counter)",
+        rusqlite::params![device_hex, sql_integer(next)?],
+        |row| row.get(0),
+    )
 }
 
 /// Every open introduction of a computer that is paired here now has found its
@@ -1388,13 +1420,14 @@ impl FedStore {
         self.store.with_conn(introduced_computers_conn)
     }
 
-    /// The computers that are paired here now, for `computer_links`.
-    pub(crate) fn introduction_links(&self) -> Result<Vec<PublicKey>, StoreError> {
+    /// The computers that are paired here now, each with the generation of its
+    /// pairing, for `computer_links`.
+    pub(crate) fn introduction_links(&self) -> Result<Vec<(PublicKey, u64)>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             Ok(working_computers(&tx, None)?
                 .into_iter()
-                .map(|(key, _)| key)
+                .map(|(key, working)| (key, working.generation))
                 .collect())
         })
     }
@@ -1430,15 +1463,14 @@ impl FedStore {
     }
 
     /// Check the machine id in the authenticated hello of an introduced
-    /// computer. `Ok(false)` means that the pairing must end; its introduction
-    /// is then already refused as `changed`.
+    /// computer.
     pub(crate) fn introduced_machine_check(
         &self,
         peer: PublicKey,
         announced: Option<&str>,
         now: u64,
-    ) -> Result<bool, StoreError> {
-        let kept = with_maybe_write_transaction(self, |tx| {
+    ) -> Result<IntroducedMachine, StoreError> {
+        let machine = with_maybe_write_transaction(self, |tx| {
             let hex = peer.to_hex();
             let row = tx
                 .query_row(
@@ -1456,14 +1488,17 @@ impl FedStore {
                 )
                 .optional()?;
             let Some((bound, introduction, introducer)) = row else {
-                return Ok((true, false));
+                return Ok((IntroducedMachine::Proven, false));
             };
-            if bound.is_some() && bound.as_deref() == announced {
+            if announced.is_none() {
+                return Ok((IntroducedMachine::Missing, false));
+            }
+            if bound.as_deref() == announced {
                 tx.execute(
                     "UPDATE introduced_computers SET machine_proven = 1 WHERE peer_pubkey_hex = ?1",
                     [&hex],
                 )?;
-                return Ok((true, true));
+                return Ok((IntroducedMachine::Proven, true));
             }
             tx.execute(
                 "UPDATE introductions_received SET state = 'refused', reason = 'changed'
@@ -1479,12 +1514,12 @@ impl FedStore {
                     "machine_id": bound, "announced": announced}),
                 now,
             )?;
-            Ok((false, true))
+            Ok((IntroducedMachine::Another, true))
         })?;
-        if !kept {
+        if machine == IntroducedMachine::Another {
             self.management_signals.introductions_changed();
         }
-        Ok(kept)
+        Ok(machine)
     }
 }
 

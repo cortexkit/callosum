@@ -769,6 +769,55 @@
             }
         }
     }
+    /// An introduced computer that can't read its machine id for a moment stays
+    /// paired and proves itself with a later hello. Until then it gets nothing.
+    /// Another id ends the pairing.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn an_introduced_computer_that_names_no_machine_id_stays_paired_and_is_refused() {
+        let remote = DeviceKeypair::generate().unwrap();
+        let key = remote.public();
+        for (later, stays) in [(ID_X, true), (ID_Y, false)] {
+            let mut node = node("introduced-id", None, &[(key, Some(ID_X))]);
+            rusqlite::Connection::open(store_path(&node.root))
+                .unwrap()
+                .execute(
+                    "INSERT INTO introduced_computers (peer_pubkey_hex, pairing_generation,
+                         introducer_key, introducer_pairing_id, introduction_id)
+                     SELECT peer_pubkey_hex, ceremony_counter, ?2, 'a:1', ?3 FROM roster
+                     WHERE peer_pubkey_hex = ?1",
+                    [key.to_hex(), "0a".repeat(32), "0b".repeat(16)],
+                )
+                .unwrap();
+            let store = Arc::clone(&node.shared.store);
+            let manager = node.manager_for(key);
+            let nameless =
+                fed_core::session::encode_hello(&remote_params(), &HelloAnnouncement::default());
+            for _ in 0..2 {
+                let (prepared, headers) =
+                    frames_after_hello(&manager, &node.keypair, &remote, nameless.clone()).await;
+                assert!(!prepared);
+                assert_single_bye(&headers, MACHINE_UNPROVEN_BYE);
+                assert!(store
+                    .roster_entry(key)
+                    .unwrap()
+                    .is_some_and(|entry| entry.effective_verified()));
+                assert!(store.introduced_machine_unproven(key).unwrap());
+            }
+            let (prepared, _) = session(
+                &manager,
+                &node.keypair,
+                &remote,
+                RemoteHello::Announce(announce(Some(later), None, None)),
+            )
+            .await;
+            assert_eq!(prepared, stays);
+            assert!(!store.introduced_machine_unproven(key).unwrap());
+            assert_eq!(store.roster_entry(key).unwrap().is_some(), stays);
+            node.stop();
+        }
+    }
+
     /// A hello over a bound is refused with `bye {code:"fed_limits_unsupported"}`
     /// before the close, so the remote learns why rather than seeing a drop.
     #[cfg(test)]

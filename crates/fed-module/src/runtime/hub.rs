@@ -390,10 +390,23 @@ impl RendezvousRuntime {
 
     /// Choose the hub right after a pairing without asking again, if the store
     /// finds that the person's yes to the pairing covers it.
+    ///
+    /// At the safety level Locked nothing here goes without a question, because
+    /// only the Alfonso app may change the hub then, and the question is what
+    /// checks that.
     pub(crate) async fn hub_set_after_pairing(
         &self,
         fingerprint: String,
     ) -> subc_client_rs::HandlerOutcome {
+        let not_covered = || {
+            crate::sharing::error(
+                "fed_hub_confirmation_required",
+                "the pairing doesn't cover this hub choice; confirm it",
+            )
+        };
+        if self.shared.store.kept_yeses.locked().await {
+            return not_covered();
+        }
         let lookup = self.clone();
         let target = match crate::blocking::run_blocking("hub target lookup", move || {
             lookup.hub_target(Some(fingerprint))
@@ -406,17 +419,12 @@ impl RendezvousRuntime {
                 return crate::sharing::error("fed_target_unavailable", "could not read hub target")
             }
         };
-        self.commit_target(target, |store, own, peer| {
+        self.commit_target(target, move |store, own, peer| {
             use crate::hub::AfterPairingChoice;
             match store.hub_set_after_pairing(own, peer, unix_now_ms())? {
                 AfterPairingChoice::AlreadySelected => Ok(Committed::Unchanged),
                 AfterPairingChoice::Chosen => Ok(Committed::Changed),
-                AfterPairingChoice::ConfirmationRequired => {
-                    Ok(Committed::Refused(crate::sharing::error(
-                        "fed_hub_confirmation_required",
-                        "the pairing doesn't cover this hub choice; confirm it",
-                    )))
-                }
+                AfterPairingChoice::ConfirmationRequired => Ok(Committed::Refused(not_covered())),
             }
         })
         .await

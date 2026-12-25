@@ -6,7 +6,7 @@
 //! computer joins the other one by itself. If both have something, the person
 //! decides, with the two commands printed here.
 
-use super::computer_pair::{hub_conflict_lines, PairOps};
+use super::computer_pair::{hub_choices, hub_conflict_lines, PairOps};
 use super::*;
 use std::future::Future;
 use std::io;
@@ -119,12 +119,18 @@ pub(super) async fn settle(
         Some("not_now") => {
             writeln!(output, "Checking whether {name} joins this computer…")?;
             output.flush()?;
-            let settled = tokio::select! {
-                settled = joined_by_other(ops, fingerprint) => settled,
-                () = interrupted => false,
+            let main = tokio::select! {
+                main = settled_main(ops, fingerprint) => main,
+                () = interrupted => None,
             };
-            if settled {
-                return writeln!(output, "{name} joined. This computer is the main computer.");
+            match main {
+                Some(Main::This) => {
+                    return writeln!(output, "{name} joined. This computer is the main computer.");
+                }
+                Some(Main::Other) => {
+                    return writeln!(output, "{name} is the main computer now.");
+                }
+                None => {}
             }
         }
         // No `ck`, or an older one that can't do this.
@@ -175,26 +181,52 @@ async fn follow(
     }
 }
 
-/// Whether the other computer joins this one within [`JOINED_BY_OTHER_WAIT`].
-async fn joined_by_other(ops: &impl PairOps, fingerprint: &str) -> bool {
-    let joined = async {
+/// The main computer of the two, once they agree.
+enum Main {
+    This,
+    Other,
+}
+
+/// Which of the two is the main computer according to one read of the
+/// inventory. `None` while that is open.
+///
+/// The conflict between the two alone doesn't say it: it also ends when this
+/// computer joins the other one, for example in the Alfonso app, and when the
+/// two are unpaired.
+fn main_of_the_two(inventory: &Value, fingerprint: &str) -> Option<Main> {
+    let main = inventory["hub"]["fingerprint"].as_str()?;
+    if main == fingerprint {
+        return Some(Main::Other);
+    }
+    let still_paired = hub_choices(inventory)
+        .iter()
+        .any(|computer| computer["fingerprint"].as_str() == Some(fingerprint));
+    (inventory["self"]["fingerprint"].as_str() == Some(main)
+        && still_paired
+        && hub_conflict_lines(inventory, fingerprint).is_none())
+    .then_some(Main::This)
+}
+
+/// Wait up to [`JOINED_BY_OTHER_WAIT`] until one of the two is the main computer.
+async fn settled_main(ops: &impl PairOps, fingerprint: &str) -> Option<Main> {
+    let settled = async {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            // A failed read says nothing about the other computer; ask again.
+            // A failed read says nothing about the two computers; ask again.
             let Ok(inventory) = ops
                 .call("callosum.devices_read", serde_json::json!({}))
                 .await
             else {
                 continue;
             };
-            if hub_conflict_lines(&inventory, fingerprint).is_none() {
-                return;
+            if let Some(main) = main_of_the_two(&inventory, fingerprint) {
+                return main;
             }
         }
     };
-    tokio::time::timeout(JOINED_BY_OTHER_WAIT, joined)
+    tokio::time::timeout(JOINED_BY_OTHER_WAIT, settled)
         .await
-        .is_ok()
+        .ok()
 }
 
 #[cfg(test)]

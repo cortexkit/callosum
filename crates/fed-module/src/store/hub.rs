@@ -27,12 +27,16 @@ fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>
     ).optional()
 }
 
+/// Another choice than the stored one starts as not made with `after_pairing`.
+/// A new pin for the same choice doesn't change how it was made.
 fn write(conn: &rusqlite::Connection, hub: &HubAnnouncement) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO hub (singleton, kind, fingerprint, generation, set_by, spki_sha256, leaf_port)
          VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(singleton) DO UPDATE SET
          kind = excluded.kind, fingerprint = excluded.fingerprint, generation = excluded.generation,
-         set_by = excluded.set_by, spki_sha256 = excluded.spki_sha256, leaf_port = excluded.leaf_port",
+         set_by = excluded.set_by, spki_sha256 = excluded.spki_sha256, leaf_port = excluded.leaf_port,
+         after_pairing = after_pairing AND fingerprint IS excluded.fingerprint
+             AND generation = excluded.generation AND set_by = excluded.set_by",
         rusqlite::params![hub.choice.kind, hub.choice.fingerprint, sql_integer(hub.choice.generation)?,
             hub.choice.set_by, hub.pin.as_ref().map(|pin| &pin.spki_sha256),
             hub.pin.as_ref().map(|pin| pin.leaf_port)],
@@ -106,9 +110,14 @@ fn choose(
     )
 }
 
-/// Whether a person on this computer confirmed the pairing with `peer_key` so
-/// lately that the hub between the two needs no second question. A computer
-/// that another one introduced has no such row: nobody was asked about it here.
+/// Whether a person on this computer confirmed the pairing with `peer_key` by
+/// code so lately that the hub between the two needs no second question.
+///
+/// It must be the pairing that exists now. A computer can be unpaired and come
+/// back within minutes because another one introduced it, and that pairing isn't
+/// the one that the person confirmed. The evidence of a pairing by code names its
+/// window, goes away with the pairing, and is out of date once the pairing's row
+/// has changed.
 fn just_paired_by_person(
     conn: &rusqlite::Connection,
     peer_key: &str,
@@ -118,9 +127,14 @@ fn just_paired_by_person(
     conn.query_row(
         // A time after `now` means that the clock was set back since, so
         // nobody knows how long ago the pairing was.
-        "SELECT EXISTS(SELECT 1 FROM cpair_windows WHERE target_pubkey_hex = ?1
-             AND state = 'granted' AND end_detail != ?4
-             AND ended_at_ms > ?2 AND ended_at_ms <= ?3)",
+        "SELECT EXISTS(SELECT 1 FROM cpair_windows w
+             JOIN cpair_peer_evidence e ON e.window_id = w.id
+                 AND e.peer_pubkey_hex = w.target_pubkey_hex
+             JOIN roster r ON r.peer_pubkey_hex = e.peer_pubkey_hex
+                 AND r.roster_version = e.roster_version
+             WHERE w.target_pubkey_hex = ?1
+             AND w.state = 'granted' AND w.end_detail != ?4
+             AND w.ended_at_ms > ?2 AND w.ended_at_ms <= ?3)",
         rusqlite::params![
             peer_key,
             sql_integer(since)?,
@@ -347,11 +361,14 @@ impl FedStore {
     /// of the person's yes to the pairing. Only two moves are covered:
     ///
     /// - `peer`: this computer still names itself, by its very first choice,
-    ///   and no other computer has joined it. So the change concerns nobody
-    ///   but the two that were paired.
-    /// - `None`, back to this computer: it has just joined the other one, but
-    ///   the other one names this one at the same time. Without a step back
-    ///   both would wait for each other.
+    ///   no other computer has joined it, and the other one has announced that
+    ///   it names itself, too. So the change concerns nobody but the two that
+    ///   were paired. A computer that uses a third one runs no hub that this
+    ///   one could use.
+    /// - `None`, back to this computer: it has just joined the other one in
+    ///   this very way, but the other one names this one at the same time.
+    ///   Without a step back both would wait for each other. A choice that a
+    ///   person confirmed is never taken back like that.
     pub(crate) fn hub_set_after_pairing(
         &self,
         own: &str,
@@ -370,13 +387,17 @@ impl FedStore {
             }
             let covered = match peer {
                 Some(peer) => {
-                    let nobody_joined: bool =
-                        tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM hub_joined)", [], |row| {
-                            row.get(0)
-                        })?;
+                    let (nobody_joined, names_itself): (bool, bool) = tx.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM hub_joined),
+                                EXISTS(SELECT 1 FROM hub_peer_choices
+                                    WHERE peer_key_hex = ?1 AND fingerprint = ?2)",
+                        [&peer.to_hex(), &target],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
                     choice.fingerprint.as_deref() == Some(own)
                         && (choice.generation, choice.set_by.as_str()) == (1, own)
                         && nobody_joined
+                        && names_itself
                         && may_be_hub(&tx, peer)?
                         && just_paired_by_person(&tx, &peer.to_hex(), now)?
                 }
@@ -391,7 +412,13 @@ impl FedStore {
                         PublicKey::from_hex(key)
                             .is_ok_and(|key| choice.fingerprint == Some(key.fingerprint()))
                     });
-                    (choice.generation, choice.set_by.as_str()) == (2, own)
+                    let joined_this_way: bool = tx.query_row(
+                        "SELECT after_pairing FROM hub WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    joined_this_way
+                        && (choice.generation, choice.set_by.as_str()) == (2, own)
                         && match chosen {
                             Some(key) => just_paired_by_person(&tx, &key, now)?,
                             None => false,
@@ -402,6 +429,7 @@ impl FedStore {
                 return Ok(AfterPairingChoice::ConfirmationRequired);
             }
             choose(&tx, old, Some(&target), own)?;
+            tx.execute("UPDATE hub SET after_pairing = 1 WHERE singleton = 1", [])?;
             tx.commit()?;
             Ok(AfterPairingChoice::Chosen)
         })?;

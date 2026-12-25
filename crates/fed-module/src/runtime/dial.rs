@@ -777,6 +777,8 @@ impl ConnectionManager {
             winning_transport: None,
             has_connected_before: false,
             withdrawn: false,
+            refused_for_now: AtomicBool::new(false),
+            refused_backoff: DIAL_BACKOFF_INITIAL,
             restore_hold_logged: false,
             relay_dials: tokio::task::JoinSet::new(),
             relay_pipes: HashMap::new(),
@@ -1047,7 +1049,12 @@ impl ConnectionManager {
                     &self.live_offers,
                 )
                 .await;
-                let raw = match self.next_connection(&candidates).await {
+                let attempt = if self.refused_for_now.swap(false, Ordering::Relaxed) {
+                    self.pause_after_refusal().await
+                } else {
+                    self.next_connection(&candidates).await
+                };
+                let raw = match attempt {
                     DialAttempt::Prepared(prepared) => {
                         self.admit_prepared(&mut active, &mut dormant, *prepared)
                             .await;
@@ -1134,6 +1141,9 @@ impl ConnectionManager {
                         "session with a peer closed");
                     self.take_active_session(&mut active);
                     let class = self.after_session_close(&reason, current_carrier).await;
+                    if !self.refused_for_now.load(Ordering::Relaxed) {
+                        self.refused_backoff = DIAL_BACKOFF_INITIAL;
+                    }
                     if matches!(
                         class,
                         SessionCloseClass::Dormant | SessionCloseClass::Rotation
@@ -3028,6 +3038,7 @@ impl ConnectionManager {
         let ended = task.await;
         let mut gate_reason = reason;
         if let Ok(ended) = &ended {
+            self.note_refusal(ended);
             self.runtime
                 .shared
                 .health
@@ -3171,6 +3182,7 @@ impl ConnectionManager {
         carrier: CarrierKind,
         mode: ProviderStopMode,
     ) -> SessionCloseClass {
+        self.note_refusal(reason);
         self.runtime
             .shared
             .health
@@ -3629,6 +3641,20 @@ impl ConnectionManager {
             Err(EchoError::Unsupported | EchoError::Replaced) => heard_lately,
             Err(EchoError::Unanswered | EchoError::Closed) => false,
         }
+    }
+
+    fn note_refusal(&self, ended: &CloseReason) {
+        if matches!(ended, CloseReason::PeerBye { code } if code == MACHINE_UNPROVEN_BYE) {
+            self.refused_for_now.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The pause of a failed dial, for a session that the peer refused after it
+    /// had opened here.
+    async fn pause_after_refusal(&mut self) -> DialAttempt {
+        self.backoff = self.refused_backoff;
+        self.refused_backoff = (self.refused_backoff * 2).min(DIAL_BACKOFF_CAP);
+        self.sleep_after_failed_dial().await
     }
 
     /// Wait out the backoff after a failed dial. Ends early with a connection

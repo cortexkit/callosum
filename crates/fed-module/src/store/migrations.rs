@@ -2390,4 +2390,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // Whether the hub choice was made with `after_pairing`, on the strength of
+    // the yes to a pairing. Only such a choice may be taken back without a
+    // question. Nobody knows how an older choice was made, so it doesn't count.
+    Migration {
+        version: HUB_AFTER_PAIRING_SCHEMA,
+        statements: "
+            ALTER TABLE hub ADD COLUMN after_pairing INTEGER NOT NULL DEFAULT 0
+                CHECK (after_pairing IN (0, 1));
+        ",
+    },
 ];

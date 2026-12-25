@@ -857,7 +857,7 @@ fn eligible_hub(device: &Value) -> bool {
     device["device_class"] == "computer" && device["trust"] == "verified"
 }
 
-fn hub_choices(inventory: &Value) -> Vec<Value> {
+pub(super) fn hub_choices(inventory: &Value) -> Vec<Value> {
     let mut devices: Vec<_> = inventory["devices"]
         .as_array()
         .into_iter()

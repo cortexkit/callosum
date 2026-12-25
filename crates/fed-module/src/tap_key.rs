@@ -3,7 +3,9 @@
 //!
 //! The first key, the approval key, signs once that the second one belongs to
 //! the same device. That signature is the person's yes, so none of the calls
-//! here asks. Nothing that Connected Devices checks itself accepts the second
+//! here asks. The second key signs the same statement, which shows that the
+//! device really has it. Otherwise a device could register the key of another
+//! one and end it there, or keep the other device from registering it. Nothing that Connected Devices checks itself accepts the second
 //! key: it goes to the guards of this computer in a list of its own, and they
 //! decide what it is enough for.
 //!
@@ -51,18 +53,20 @@ struct Statement {
     v: String,
 }
 
-/// A well-formed statement and its signature. Whether the signature is that of
-/// the registered first key is decided where that key is read.
+/// A well-formed statement and the signatures of both keys. Whether the first
+/// one is that of the registered first key is decided where that key is read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SignedTapKey {
     approval_key_fingerprint: String,
     public_key: [u8; 65],
     statement: Vec<u8>,
     signature: Vec<u8>,
+    tap_key_signature: Vec<u8>,
 }
 
 impl SignedTapKey {
-    /// Read `statement` and `signature` from a call's parameters.
+    /// Read `statement`, `signature` and `tap_key_signature` from a call's
+    /// parameters.
     fn from_params(params: &Map<String, Value>) -> Result<Self, &'static str> {
         let bytes = |name: &str| {
             params
@@ -70,13 +74,21 @@ impl SignedTapKey {
                 .and_then(Value::as_str)
                 .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
         };
-        let (Some(statement), Some(signature)) = (bytes("statement"), bytes("signature")) else {
-            return Err("statement and signature must be unpadded base64url");
+        let (Some(statement), Some(signature), Some(tap_key_signature)) = (
+            bytes("statement"),
+            bytes("signature"),
+            bytes("tap_key_signature"),
+        ) else {
+            return Err("statement, signature and tap_key_signature must be unpadded base64url");
         };
-        Self::parse(statement, signature)
+        Self::parse(statement, signature, tap_key_signature)
     }
 
-    fn parse(statement: Vec<u8>, signature: Vec<u8>) -> Result<Self, &'static str> {
+    fn parse(
+        statement: Vec<u8>,
+        signature: Vec<u8>,
+        tap_key_signature: Vec<u8>,
+    ) -> Result<Self, &'static str> {
         const MALFORMED: &str = "the statement is not a canonical ck-tap-key/v1 statement";
         if statement.len() > MAX_STATEMENT_BYTES {
             return Err(MALFORMED);
@@ -107,6 +119,7 @@ impl SignedTapKey {
             public_key,
             statement,
             signature,
+            tap_key_signature,
         })
     }
 
@@ -123,12 +136,18 @@ impl SignedTapKey {
         first.verify(&self.statement, Some(&self.signature))
     }
 
+    /// Whether the second key itself signed the statement that names it.
+    pub(crate) fn signed_by_itself(&self) -> bool {
+        ApprovalKey::parse(&self.public_key)
+            .is_some_and(|key| key.verify(&self.statement, Some(&self.tap_key_signature)))
+    }
+
     fn fingerprint(&self) -> String {
         key_fingerprint(&self.public_key)
     }
 }
 
-/// The exact bytes that the first key signs.
+/// The exact bytes that both keys sign.
 fn statement_bytes(approval_key_fingerprint: &str, tap_public_key: &[u8]) -> Vec<u8> {
     serde_jcs::to_vec(&json!({
         "approval_key_fingerprint": approval_key_fingerprint,
@@ -192,6 +211,10 @@ impl From<TapKeyRefusal> for Refused {
             TapKeyRefusal::Signature => {
                 refused("the approval key did not sign this statement", "signature")
             }
+            TapKeyRefusal::TapKeySignature => refused(
+                "the second key did not sign this statement",
+                "tap_key_signature",
+            ),
             TapKeyRefusal::FirstKey => {
                 Self::invalid("this key is or was an approval key on this computer")
             }
@@ -200,9 +223,9 @@ impl From<TapKeyRefusal> for Refused {
                 message: "an Android second key must come with its certificates",
                 reason: None,
             },
-            TapKeyRefusal::CertificatesUnexpected => {
-                Self::invalid("params must be exactly {statement, signature}, without chain")
-            }
+            TapKeyRefusal::CertificatesUnexpected => Self::invalid(
+                "params must be exactly {statement, signature, tap_key_signature}, without chain",
+            ),
             TapKeyRefusal::NoKeyList => Self {
                 code: "attestation_unavailable",
                 message: "Google's list of withdrawn keys could not be loaded; try again later",
@@ -265,12 +288,15 @@ async fn register(
     params: &Value,
 ) -> Result<Value, Refused> {
     let Some(params) = params.as_object().filter(|params| {
-        params
-            .keys()
-            .all(|name| matches!(name.as_str(), "statement" | "signature" | "chain"))
+        params.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "statement" | "signature" | "tap_key_signature" | "chain"
+            )
+        })
     }) else {
         return Err(Refused::invalid(
-            "params must be {statement, signature}, for an Android phone with chain",
+            "params must be {statement, signature, tap_key_signature}, for an Android phone with chain",
         ));
     };
     let request = SignedTapKey::from_params(params).map_err(Refused::invalid)?;
@@ -421,12 +447,15 @@ async fn local_register(
     params: &Value,
 ) -> Result<Value, Refused> {
     let Some(params) = params.as_object().filter(|params| {
-        params
-            .keys()
-            .all(|name| matches!(name.as_str(), "statement" | "signature"))
+        params.keys().all(|name| {
+            matches!(
+                name.as_str(),
+                "statement" | "signature" | "tap_key_signature"
+            )
+        })
     }) else {
         return Err(Refused::invalid(
-            "params must be exactly {statement, signature}",
+            "params must be exactly {statement, signature, tap_key_signature}",
         ));
     };
     let signed = SignedTapKey::from_params(params).map_err(Refused::invalid)?;
@@ -484,21 +513,24 @@ pub(crate) mod fixture {
         signature.to_der().as_bytes().to_vec()
     }
 
-    /// The parameters for the second key `tap` of the first key `first`.
-    pub(crate) fn params(first: &[u8], tap: &[u8], sign: impl FnOnce(&[u8]) -> Vec<u8>) -> Value {
-        let statement = statement_bytes(&key_fingerprint(first), tap);
-        let signature = sign(&statement);
+    /// The parameters for the second key `tap` of the first key `first`, which
+    /// signs with `sign_first`.
+    pub(crate) fn params(
+        first: &[u8],
+        tap: u8,
+        sign_first: impl FnOnce(&[u8]) -> Vec<u8>,
+    ) -> Value {
+        let statement = statement_bytes(&key_fingerprint(first), &public_key(tap));
         json!({
-            "statement": URL_SAFE_NO_PAD.encode(statement),
-            "signature": URL_SAFE_NO_PAD.encode(signature),
+            "statement": URL_SAFE_NO_PAD.encode(&statement),
+            "signature": URL_SAFE_NO_PAD.encode(sign_first(&statement)),
+            "tap_key_signature": URL_SAFE_NO_PAD.encode(sign(tap, &statement)),
         })
     }
 
     /// The same for two P-256 keys, already read.
     pub(crate) fn signed(first: u8, tap: u8) -> SignedTapKey {
-        let params = params(&public_key(first), &public_key(tap), |bytes| {
-            sign(first, bytes)
-        });
+        let params = params(&public_key(first), tap, |bytes| sign(first, bytes));
         SignedTapKey::from_params(params.as_object().unwrap()).unwrap()
     }
 }
