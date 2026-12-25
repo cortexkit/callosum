@@ -1,0 +1,34 @@
+{
+  "calls": [
+    {
+      "method": "callosum.fleet_deny_sign",
+      "params": {
+        "payload_b64url": "eyJjb21wdXRlcnMiOiJmbGVldCIsImRlbnlfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMSIsImlzc3VlciI6InBsZXh1cyIsImtpbmQiOiJkZW55LXBheWxvYWQvdjEiLCJyb3dzIjpbeyJhY3Rpb25zIjpbeyJpZCI6InRvb2w6c2F2ZV9ub3RlIiwibGFiZWwiOiJVc2Ugc2F2ZV9ub3RlIn1dLCJob2xkZXIiOnsia2luZCI6ImV2ZXJ5X2FnZW50In0sInN1YmplY3QiOnsiaWQiOiJAZXhhbXBsZS9wbHVnaW4tbWFpbCIsImtpbmQiOiJwYWNrYWdlIn19XX0",
+        "record": {
+          "computers": "fleet",
+          "fleet_id": "fleet-example",
+          "id": "00000000000000000000000000000001",
+          "issued_at_ms": 1800000000000,
+          "issuer": "plexus",
+          "kind": "fleet-deny/v1",
+          "payload_digest": "b6f42ece6fc074e03da714fdebcd50c6befb5d7f4d80e107794bcc27f88ac492"
+        }
+      }
+    },
+    {
+      "method": "callosum.fleet_deny_sign",
+      "params": {
+        "payload_b64url": "eyJjb21wdXRlcnMiOiJmbGVldCIsImRlbnlfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMiIsImlzc3VlciI6InBsZXh1cyIsImtpbmQiOiJkZW55LXBheWxvYWQvdjEiLCJyb3dzIjpbeyJhY3Rpb25zIjpbeyJpZCI6ImVtYWlsLnNlbmQiLCJsYWJlbCI6IlNlbmQgZW1haWwifV0sImhvbGRlciI6eyJhZ2VudF9pZCI6ImFnZW50X2NlZGFyIiwia2luZCI6ImFnZW50In0sInJlc291cmNlIjp7ImtleSI6ImV4YWN0OnByZXNzQGV4YW1wbGUuY29tIiwia2luZCI6ImVtYWlsIiwibGFiZWwiOiJwcmVzc0BleGFtcGxlLmNvbSJ9LCJzdWJqZWN0Ijp7ImlkIjoiQGV4YW1wbGUvcGx1Z2luLW1haWwiLCJraW5kIjoicGFja2FnZSJ9fV19",
+        "record": {
+          "computers": "fleet",
+          "fleet_id": "fleet-example",
+          "id": "00000000000000000000000000000002",
+          "issued_at_ms": 1800000000000,
+          "issuer": "plexus",
+          "kind": "fleet-deny/v1",
+          "payload_digest": "150b74d1c46ec5d204e26d875385c9f1d530572de559f40ef882285b56c318a8"
+        }
+      }
+    }
+  ]
+}

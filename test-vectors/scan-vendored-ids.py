@@ -2138,6 +2138,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "cases.json": "8bd1160a0768ccfce20b7f90f11a1d198fa1bf5e91def066c02ab230591a5658",
         }.items()
     },
+    "crates/fed-module/tests/fixtures/plexus-shared-dont-allow-writing-v1/fleet-deny-sign.json": {
+        "sha256": "bf0194bf659aade969a37b89206597ed0772b3b5126410930173d0d6f9eb5918",
+        "source_repo": "plexus (sample set shared-dont-allow-writing-v1)",
+        "source_path": "crates/plexus-module/tests/fixtures/shared-dont-allow-writing-v1/fleet-deny-sign.json",
+    },
     **{
         f"crates/fed-module/tests/fixtures/plexus-fleet-guard-replies-v1/{name}": {
             "sha256": digest,

@@ -93,9 +93,9 @@ struct RevokeRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DenyRequest {
-    record: Box<RawValue>,
-    payload_b64url: String,
+pub(super) struct DenyRequest {
+    pub record: Box<RawValue>,
+    pub payload_b64url: String,
 }
 
 #[derive(Deserialize)]

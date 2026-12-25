@@ -163,6 +163,36 @@ fn service_connections_hears_that_it_has_all_records() {
     assert_eq!(result(&exchange), json!({}));
 }
 
+/// Its calls for a "Don't allow" that counts on all computers. Its `rules.add`
+/// samples and the page that shows the rule don't concern the carrier.
+#[test]
+fn service_connections_asks_for_the_signature_of_a_dont_allow() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/plexus-shared-dont-allow-writing-v1/fleet-deny-sign.json"
+    ))
+    .unwrap();
+    let calls = recorded["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        assert_eq!(call["method"], super::super::management::DENY_SIGN);
+        let request: super::super::management::DenyRequest =
+            super::super::management::params(call.to_string().as_bytes())
+                .unwrap_or_else(|_| panic!("{call}"));
+        let payload = URL_SAFE_NO_PAD.decode(&request.payload_b64url).unwrap();
+        let (record, id) = super::super::protocol::check_deny(
+            &request.record,
+            &payload,
+            "plexus",
+            COMPUTER,
+            "fleet-example",
+            NOW_MS,
+        )
+        .unwrap();
+        assert_eq!(id, call["params"]["record"]["id"]);
+        assert!(matches!(record, Record::Deny(_)));
+    }
+}
+
 /// Service Connections says this until it has asked for all records once.
 #[test]
 fn a_refusal_names_the_guards_reason() {
