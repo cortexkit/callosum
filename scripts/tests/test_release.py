@@ -429,7 +429,7 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
 
     def test_release_packs_macos_as_an_app_with_the_shared_action(self):
         steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
-        app_action = "cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e"
+        app_action = "cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0"
         build_steps = [i for i, step in enumerate(steps) if step.get("uses") == app_action]
         self.assertEqual(len(build_steps), 2)
         build, check = build_steps

@@ -16,10 +16,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Set to the oldest public core daemon that can run this release. The page that
-  # older ones show for a QR code doesn't know a phone that comes through the
-  # account.
-  CALLOSUM_REQUIRES_CORE: '0.25.22'
+  # The oldest core that can run this release. Older ones can't place a program that
+  # comes as a macOS app.
+  CALLOSUM_REQUIRES_CORE: '0.25.36'
 
 jobs:
   verify:
@@ -231,7 +230,7 @@ jobs:
 
       - name: Make, sign and notarize the macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           module-id: callosum
           program: target/release/ck-callosum
@@ -244,7 +243,7 @@ jobs:
 
       - name: Check the finished macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
         with:
           mode: check
           module-id: callosum
@@ -318,16 +317,18 @@ jobs:
           set -euxo pipefail
           sw_vers
           shasum -a 256 --check ck-callosum-darwin-arm64.zip.sha256
-          unzip -q ck-callosum-darwin-arm64.zip
+          # As the installer does, because unzip can lose what the signature covers.
+          ditto -x -k ck-callosum-darwin-arm64.zip .
+          app='Connected Devices.app'
+          program="$app/Contents/MacOS/ck-callosum"
           # A browser marks what it downloads. The system then asks Apple about the
-          # program before its first start.
-          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" ck-callosum
-          codesign --verify --strict --verbose=2 ck-callosum
-          # A plain program can't carry Apple's ticket, so this asks Apple for it.
-          codesign --test-requirement='=notarized' --check-notarization --verify --verbose=2 ck-callosum
-          ./ck-callosum --version | grep -F "(${REVISION:0:12})"
-          ./ck-callosum --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
-          ./ck-callosum --help > /dev/null
+          # app before its first start.
+          xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          spctl --assess --type execute --verbose=2 "$app"
+          "$program" --version | grep -F "(${REVISION:0:12})"
+          "$program" --manifest | python3 -c 'import json, sys; json.load(sys.stdin)'
+          "$program" --help > /dev/null
 
   assemble:
     name: Verify all assets and generate the release manifest
