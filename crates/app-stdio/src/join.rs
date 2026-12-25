@@ -190,6 +190,7 @@ mod tests {
                     stage: "enrollment",
                     status: 401,
                     code: code.map(Into::into),
+                    retry: None,
                 },
                 &join(),
             );

@@ -247,6 +247,8 @@ impl Http {
             } else {
                 early_cleanup
             };
+            let named = fields.and_then(|map| map.get("retry_after_s")?.as_u64());
+            let named = retry.max(named.unwrap_or(0));
             // Only a 503 that names a wait means "not now".
             let wait = (retry > 0 && status == 503).then(|| Duration::from_secs(retry));
             return Err(StartFailure {
@@ -255,6 +257,8 @@ impl Http {
                     stage,
                     status,
                     code: code.filter(|code| is_error_code(code)).map(str::to_owned),
+                    retry: (named > 0 && matches!(status, 429 | 503))
+                        .then(|| Duration::from_secs(named)),
                 },
                 cleanup,
             });
@@ -593,6 +597,60 @@ mod tests {
             let error = result.await.map(|reply| reply.value).unwrap_err();
             assert_eq!(error.to_string(), expected, "{body}");
             assert!(!format!("{error:?}").contains("test-bearer"), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_refusal_says_how_long_the_service_asks_to_wait() {
+        for (status, body, expected) in [
+            // The cooldown after a declined request comes in the body alone.
+            (
+                "429 Too Many Requests",
+                r#"{"error":"enrollment_cooldown","retry_after_s":86400}"#,
+                Some(86_400),
+            ),
+            (
+                "429 Too Many Requests\r\nRetry-After: 60",
+                r#"{"error":"rate_limited"}"#,
+                Some(60),
+            ),
+            (
+                "503 Service Unavailable\r\nRetry-After: 60",
+                r#"{"error":"approval_unavailable","retry_after_s":90}"#,
+                Some(90),
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":"pending_limit"}"#,
+                None,
+            ),
+            (
+                "429 Too Many Requests",
+                r#"{"error":"pending_limit","retry_after_s":"soon"}"#,
+                None,
+            ),
+            (
+                "409 Conflict\r\nRetry-After: 60",
+                r#"{"error":"enroll_limit","retry_after_s":60}"#,
+                None,
+            ),
+        ] {
+            let http = with_reply(status, body.into()).await;
+            let refused = http
+                .start_request(
+                    "v1/device/enroll",
+                    "test-token",
+                    None,
+                    &Value::Null,
+                    |_| Ok(()),
+                    "enrollment",
+                )
+                .await
+                .map_err(|failure| failure.error);
+            let Err(EnrollmentError::StartRefusal { retry, .. }) = refused else {
+                panic!("expected a refusal of {body}");
+            };
+            assert_eq!(retry, expected.map(Duration::from_secs), "{status}: {body}");
         }
     }
 

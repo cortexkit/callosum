@@ -310,6 +310,10 @@ pub enum EnrollmentError {
         /// characters of `a-z`, `0-9` and `_`. Nothing else of the reply is
         /// kept, because the service's text could repeat a token sent to it.
         code: Option<String>,
+        /// How long the service asks to wait before the next sign-in, for example
+        /// up to a day after a declined request. Only with status 429 or 503, and
+        /// only if the service named a time. Nothing here waits for a 429.
+        retry: Option<Duration>,
     },
     /// This attempt cannot be continued, and its pending request was removed.
     Terminal {
@@ -361,6 +365,7 @@ impl std::fmt::Display for EnrollmentError {
                 stage,
                 status,
                 code,
+                ..
             } => match (status, code.as_deref()) {
                 (409, Some("enroll_limit")) => f.write_str(
                     "your account has no room for another device. Remove one you don't use, \

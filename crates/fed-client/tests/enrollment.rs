@@ -1440,6 +1440,7 @@ fn a_person_reads_what_to_do_when_the_account_cannot_take_the_device() {
             stage: "enrollment",
             status: 409,
             code: Some(code.into()),
+            retry: None,
         };
         let text = refused.to_string();
         assert!(text.starts_with(says) && text.contains(code), "{text}");
