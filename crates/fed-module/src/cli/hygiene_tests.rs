@@ -487,7 +487,7 @@ fn a_new_device_is_shown_once_in_words_with_both_answers() {
     );
 }
 
-/// The printed commands have to work as they are, once the file is filled in.
+/// The printed commands have to work as they are. The removal then says how to sign in.
 #[test]
 fn the_commands_beside_a_new_device_are_accepted() {
     let root = temp_root("join-notice-commands");
@@ -518,13 +518,7 @@ fn the_commands_beside_a_new_device_are_accepted() {
         .is_empty());
     assert_eq!(
         command("remove"),
-        [
-            "devices",
-            "remove",
-            &device.fingerprint(),
-            "--account-file",
-            "<file>"
-        ]
+        ["devices", "remove", &device.fingerprint()]
     );
     drop(store);
     fs::remove_dir_all(root).unwrap();

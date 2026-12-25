@@ -1829,7 +1829,9 @@ fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
         f.path.clone().into_os_string(),
     ];
     let error = run(&args, false).unwrap_err();
-    assert!(error.to_string().contains("requires --account-file"));
+    assert!(error
+        .to_string()
+        .contains("ck account human-token --output sign-in.txt"));
     let error = match confirm_registry_target(
         &f.path,
         &f.credential,
