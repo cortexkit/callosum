@@ -343,8 +343,8 @@ pub struct FleetCarrier {
     hub: Option<Arc<hub::FleetHub>>,
     signer: Option<Arc<dyn FleetSigner>>,
     identity_read: tokio::sync::Mutex<()>,
-    /// Asks for an early fleet read, after one that failed or a change that
-    /// another fleet can come with.
+    /// Asks for an early fleet read: one failed, or the pairings, the main
+    /// computer or its member list changed, which can mean another fleet.
     identity_wanted: tokio::sync::Notify,
     /// The fleet this computer is in, for readers. Only [`Self::set_fleet`]
     /// changes it, with `fence` held.

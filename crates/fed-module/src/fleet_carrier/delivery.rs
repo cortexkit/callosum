@@ -19,9 +19,10 @@ use super::{
 };
 use crate::blocking::run_blocking;
 
-/// The vault doesn't announce a change of the fleet. The pause between two
-/// reads begins with the first value after everything that can come with such a
-/// change, and doubles up to the second one.
+/// The vault doesn't announce that this computer is in another fleet, so it's
+/// asked again and again. The pause starts at the first value and doubles up to
+/// the second one. A change of the pairings, of the main computer or of its
+/// member list starts it anew, because the fleet can change with them.
 const FLEET_REFRESH: Duration = Duration::from_secs(5);
 const FLEET_REFRESH_MAX: Duration = Duration::from_secs(300);
 const IDENTITY_RETRY: Duration = Duration::from_secs(1);
@@ -62,8 +63,8 @@ impl FleetCarrier {
         }
     }
 
-    /// Read the fleet every five minutes, more often after a change that can
-    /// come with another fleet, and soon again after a read that failed.
+    /// Read the fleet with the pauses of [`FLEET_REFRESH`], and soon again after
+    /// a read that failed.
     async fn refresh_identity(self: &Arc<Self>) {
         let mut pause = FLEET_REFRESH;
         let mut backoff = IDENTITY_RETRY;
