@@ -3085,12 +3085,12 @@ impl PeerDispatch {
 
 /// A call to another LOCAL module's management operation, made as this module.
 ///
-/// The caller's principal is not chosen here. The SDK attaches the consumer
-/// identity the module supervisor launched this process with (`SUBC_MODULE_ID`,
-/// plus the launch nonce read once through `subc_client_rs::launch_nonce()`) to
-/// the route it opens, and the daemon stamps a route that proves that launch as
-/// `reserved:<module id>`. A process started without them, for example by hand,
-/// is an anonymous direct caller, and a grant-scoped operation then refuses it.
+/// The caller's principal is not chosen here. The SDK proves to the daemon that the
+/// connection comes from the process that the daemon started as this module: with a
+/// claim from the registration channel, or, where the daemon gives none, with the
+/// launch nonce. The daemon then stamps the routes as `reserved:<module id>`. A
+/// process started without either, for example by hand, is an anonymous direct
+/// caller, and a grant-scoped operation then refuses it.
 #[async_trait::async_trait]
 pub trait LocalManagementCall: Send + Sync {
     /// Send `body` to `module_id`'s management surface and return the

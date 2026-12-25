@@ -20,7 +20,10 @@ use std::{
 use cortexkit_tls::proxy::{self, ConnectOptions, ProxyError, ProxyStream};
 pub use cortexkit_tls::Fault;
 use rustls::ClientConfig;
-use tokio::time::Instant;
+use tokio::{
+    sync::watch,
+    time::{timeout, Instant},
+};
 use tokio_tungstenite::{
     client_async_tls_with_config,
     tungstenite::{
@@ -61,6 +64,33 @@ fn http_config() -> ClientConfig {
     config
 }
 
+static PROXY_PROVIDED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+
+/// An app on Android tells the library which proxy the current network has
+/// (`LinkProperties.getHttpProxy()`): before anything else that this library does,
+/// and again whenever the network changes. "No proxy" has to be said, too.
+///
+/// Until the first call no connection to the internet is opened: the account
+/// connection waits and reports
+/// [`ControlStatus::ProxyNotProvided`](crate::control::ControlStatus::ProxyNotProvided),
+/// and every single request fails. A later call counts for new connections and
+/// doesn't close open ones. On other systems it only checks the setting.
+pub fn provide_proxy(setting: proxy::Provided) -> Result<(), ProxyError> {
+    proxy::provide(setting)?;
+    PROXY_PROVIDED.send_replace(());
+    Ok(())
+}
+
+/// Returns when `known` says that the proxy setting is there.
+pub(crate) async fn proxy_provided(known: fn() -> bool) {
+    let mut provided = PROXY_PROVIDED.subscribe();
+    while !known() {
+        // Look again now and then, because an app can also tell `cortexkit-tls`
+        // itself, and then nothing arrives here.
+        let _ = timeout(Duration::from_secs(1), provided.changed()).await;
+    }
+}
+
 /// The ending `.invalid` never belongs to a real computer (RFC 6761).
 const NO_SUCH_PROXY: &str = "http://unusable-proxy-setting.invalid:80";
 
@@ -69,7 +99,13 @@ fn http_proxy() -> reqwest::Proxy {
     // Loopback stays direct, so a cleartext request to a service on this
     // computer never leaves it through a proxy.
     reqwest::Proxy::custom(|url| {
-        let proxy = proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)?;
+        // Ask before the lookup, which can't tell "no proxy" from "not provided
+        // yet" and would let the request go out directly.
+        let known = proxy::setting_known();
+        let found = proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?);
+        let Some(proxy) = found else {
+            return (!known).then(|| NO_SUCH_PROXY.to_owned());
+        };
         // reqwest connects directly if it can't read a proxy's address, for
         // example one with a broken international name.
         let address = proxy.url();

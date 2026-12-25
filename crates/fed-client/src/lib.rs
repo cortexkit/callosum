@@ -56,10 +56,12 @@ pub use computer_ids::{computer_with_id, ComputerId};
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
+pub use cortexkit_tls::proxy::{Provided as ProvidedProxy, ProxyError};
 pub use fed_core::app_version::{AppVersion, BadAppVersion};
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
 pub use fed_core::cpair::MachineId;
 pub use fed_core::session::OlderSide;
+pub use internet::provide_proxy;
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
 pub use link_check::LinkCheck;

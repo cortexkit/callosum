@@ -66,6 +66,10 @@ pub enum ControlStatus {
     /// means that the proxy that is set can't be used: its address can't be
     /// understood, its kind isn't supported, or it doesn't answer as a proxy.
     ProxyFault(Fault),
+    /// Only on Android: the app hasn't told the library yet which proxy the
+    /// network has, so nothing is connected. It goes on by itself after
+    /// [`provide_proxy`](crate::provide_proxy).
+    ProxyNotProvided,
     /// The service or local credential repeatedly refused a connection.
     Refused,
     /// This library and the service share no version of their protocol. The
@@ -261,6 +265,8 @@ pub struct ControlClient<'a, H> {
     credentials: Arc<dyn ControlCredentials>,
     host: &'a H,
     shutdown: &'a CancellationToken,
+    /// Always true except on Android, so tests replace it.
+    pub(crate) proxy_setting_known: fn() -> bool,
 }
 
 impl<'a, H: ControlHooks> ControlClient<'a, H> {
@@ -280,6 +286,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             credentials,
             host,
             shutdown,
+            proxy_setting_known: cortexkit_tls::proxy::setting_known,
         }
     }
 
@@ -400,6 +407,14 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             loop {
                 if self.shutdown.is_cancelled() {
                     return None;
+                }
+                if !(self.proxy_setting_known)() {
+                    renewal_enabled.send_replace(false);
+                    self.host.status(ControlStatus::ProxyNotProvided);
+                    tokio::select! {
+                        () = crate::internet::proxy_provided(self.proxy_setting_known) => {}
+                        () = self.shutdown.cancelled() => return None,
+                    }
                 }
                 // A write that races the credential read must wake the engine.
                 if let Some(changes) = &mut enrollment_changes {

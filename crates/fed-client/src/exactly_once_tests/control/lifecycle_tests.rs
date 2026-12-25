@@ -268,6 +268,52 @@ async fn control_pending_gate_is_signal_driven_with_a_slow_fallback() {
     .unwrap();
 }
 
+/// Going out directly would pass by a proxy that the network insists on, and
+/// "unreachable" would send the person looking for a fault in the network.
+#[tokio::test]
+async fn control_waits_until_the_app_names_the_networks_proxy() {
+    static KNOWN: AtomicBool = AtomicBool::new(false);
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let renewal = cloud.renewal();
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let mut client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        cloud.changing_credentials(false),
+        &host,
+        &stop,
+    );
+    client.proxy_setting_known = || KNOWN.load(Ordering::Acquire);
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        assert_eq!(reports.recv().await, Some(ControlStatus::ProxyNotProvided));
+        tokio::time::pause();
+        assert!(
+            timeout(Duration::from_secs(20), reports.recv())
+                .await
+                .is_err(),
+            "it went on without knowing the proxy"
+        );
+        tokio::time::resume();
+        KNOWN.store(true, Ordering::Release);
+        cortexkit_fed_client::provide_proxy(cortexkit_fed_client::ProvidedProxy::None).unwrap();
+        let _ws = cloud.accept_hello().await;
+        assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), script);
+    })
+    .await
+    .unwrap();
+}
+
 /// The app hears it at the first refusal, and the loop goes on, because the
 /// service may speak an older version again.
 #[tokio::test]
