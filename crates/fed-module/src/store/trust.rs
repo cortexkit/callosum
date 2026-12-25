@@ -449,11 +449,13 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // vault material and must not resume from a restore.
         // The record of a removal describes the credential this computer had
         // then: restored, it would sign out a later sign-in. The pairings it
-        // left behind are named by ids that only this store issued.
+        // left behind are named by ids that only this store issued. Whether it
+        // stands outside the shared permissions belongs to that removal, too.
         rows.retain(|row| {
             !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
                 matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
                     | super::REMOVED_FROM_ACCOUNT
+                    | super::OUTSIDE_SHARED_PERMISSIONS
                     | super::PAIRINGS_BEFORE_REJOIN))
         });
     }

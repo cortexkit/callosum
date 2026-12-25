@@ -39,6 +39,10 @@ pub(crate) struct PairedDevices {
     tombstones: Vec<PairedTombstone>,
     #[serde(skip_serializing_if = "Option::is_none")]
     self_app: Option<PairedApprovalKey>,
+    /// Whether to say that this computer was removed from its account and that
+    /// the permissions shared between a person's computers don't count here.
+    #[serde(skip)]
+    removed_from_account: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -230,6 +234,9 @@ async fn read_reply(
     if let Some(self_app) = snapshot.self_app {
         reply["self_app"] = serde_json::json!(self_app);
     }
+    if snapshot.removed_from_account {
+        reply["self"]["removed_from_account"] = true.into();
+    }
     if let Err(reason) = validate_reply(&reply, module_id) {
         tracing::warn!(target: "callosum", reason, "paired device snapshot violates reply contract");
         return Err(HandlerOutcome::Error {
@@ -252,6 +259,11 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
     let tombstones = reply["tombstones"].as_array().ok_or("tombstones_shape")?;
     if !lowercase_hex(self_key, 64) {
         return Err("self_key_hex");
+    }
+    match reply["self"].get("removed_from_account") {
+        None => {}
+        Some(Value::Bool(true)) if module_id != "ckbus" => {}
+        Some(_) => return Err("self_removed_from_account"),
     }
     if let Some(app) = reply.get("self_app") {
         if !app["approval_key_fingerprint"]
@@ -405,8 +417,8 @@ pub async fn handle_watch_value(
 
 /// The watch re-reads when an input can have changed: a roster, tombstone,
 /// registry or approval key write (the pairing signal), a sharing switch (the device
-/// configuration signal), or a catalog change that alters a module's sharing
-/// declarations. `backstop` covers writes by another process.
+/// configuration signal), this computer's removal from its account and its
+/// return, or a catalog change that alters a module's sharing declarations. `backstop` covers writes by another process.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_watch<E, EF>(
     runtime: Option<&Arc<RendezvousRuntime>>,
@@ -495,6 +507,8 @@ pub(crate) fn read_devices(
         self_app: snapshot
             .local_approval_key
             .map(|key| PairedApprovalKey::new(key, include_sharing)),
+        // Only the vault decides by it, so ck-bus doesn't get it.
+        removed_from_account: include_sharing && snapshot.outside_shared_permissions,
     }))
 }
 

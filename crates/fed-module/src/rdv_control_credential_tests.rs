@@ -1060,6 +1060,8 @@ async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sig
         .unwrap()
         .unwrap();
     assert_eq!(record["account_id"], REMOVED_ACCOUNT);
+    let outside = || control.shared.store.outside_shared_permissions().unwrap();
+    assert!(outside(), "another device removed this computer");
     let (status, summary, metrics) = control.shared.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(metrics["account"], "device_removed");
@@ -1086,6 +1088,7 @@ async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sig
         .publish_sign_in(next.clone(), control.pin.clone())
         .unwrap();
     assert_eq!(secrets.signed_out().unwrap(), None);
+    assert!(!outside(), "it's back in the same account");
     let socket = control.accept().await;
     assert!(!secrets.sign_out_removed_computer(&control.token));
     assert_eq!(secrets.token().unwrap(), next);
@@ -1134,6 +1137,8 @@ async fn a_replaced_token_is_checked_once_per_refusal_and_kept() {
     assert_eq!(control.http.count(), 3);
     assert_eq!(secrets.token().unwrap(), control.token);
     assert_eq!(secrets.signed_out().unwrap(), None);
+    // A refused token and no answer say nothing about a removal.
+    assert!(!control.shared.store.outside_shared_permissions().unwrap());
     assert!(control.root.join("device-token.json").exists());
     drop((socket, secrets));
     control.stop().await;

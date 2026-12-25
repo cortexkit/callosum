@@ -398,7 +398,7 @@ async fn fleet_carrier_failed_store_read_never_tells_a_guard_that_it_is_caught_u
     run.await.unwrap();
 }
 
-fn queue(carrier: &FleetCarrier, record: &Record, lost_by_hub: bool) -> QueuedDeny {
+pub(super) fn queue(carrier: &FleetCarrier, record: &Record, lost_by_hub: bool) -> QueuedDeny {
     carrier
         .store
         .fleet_queue_deny(FleetDenyWrite {

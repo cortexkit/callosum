@@ -104,13 +104,15 @@ impl RendezvousRuntime {
     }
 
     /// The signals raised when `paired_devices_read` can change: roster,
-    /// tombstone and registry writes, sharing switch writes, and catalog
-    /// changes, which carry each module's sharing declarations.
+    /// tombstone and registry writes, sharing switch writes, this computer's
+    /// removal from its account and its return, and catalog changes, which
+    /// carry each module's sharing declarations.
     pub(crate) fn paired_devices_change_signals(&self) -> crate::devices_watch::ChangeSignals {
         let signals = &self.shared.store.management_signals;
         crate::devices_watch::ChangeSignals::default()
             .with(signals.subscribe_pairing())
             .with(signals.device_configuration_changes())
+            .with(signals.subscribe_shared_permissions())
             .with(self.shared.catalog_tx.subscribe())
     }
 

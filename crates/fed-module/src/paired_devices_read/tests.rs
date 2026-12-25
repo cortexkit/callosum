@@ -2635,7 +2635,95 @@ async fn vectors_match_production() {
     }
 
     cases.extend(phone_proof_cases().await);
-    check_approval_key_vectors(&cases, 7);
+    if check_approval_key_vectors(&cases, 7) {
+        return;
+    }
+
+    cases.extend(removed_from_account_cases().await);
+    check_approval_key_vectors(&cases, 8);
+}
+
+#[tokio::test]
+async fn watch_tells_a_removal_from_the_account_and_its_end_once_each() {
+    let _ = removed_from_account_cases().await;
+}
+
+async fn removed_from_account_cases() -> [Value; 3] {
+    const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let sign_in = |fixture: &Fixture, account: &str| {
+        fixture
+            .store
+            .set_sign_in_fields(&[("account_id", json!(account))])
+            .unwrap();
+    };
+    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    fixture.pair(key(1), Some(DeviceClass::Computer));
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let ckbus_view = || async {
+        response(
+            handle_value(
+                Some(&fixture.runtime()),
+                Some(&fixture.keypair),
+                Some(&ckbus),
+                &request(),
+            )
+            .await,
+        )
+    };
+    let ckbus_before = ckbus_view().await;
+    let (mut received, ended, task) = watch_approval_keys(&fixture);
+    let before = key_notice(&mut received, "starting the watch").await;
+    assert_eq!(before["self"].as_object().unwrap().len(), 1);
+    let mut outside = before.clone();
+    outside["self"]["removed_from_account"] = json!(true);
+
+    fixture.store.record_removed_computer(HOME, 1).unwrap();
+    let removed = key_notice(&mut received, "the removal").await;
+    assert_eq!(removed, outside);
+    let ckbus_read = ckbus_view().await;
+    assert_eq!(ckbus_read, ckbus_before, "it's for the vault only");
+
+    // Neither changes anything, so the next notice is that of the way back.
+    sign_in(&fixture, "01ARZ3NDEKTSV4RRFFQ69G5FB1");
+    fixture.store.management_signals.pairing_changed();
+    assert_eq!(fixture.read().await, outside);
+    sign_in(&fixture, HOME);
+    let back = key_notice(&mut received, "the same account's sign-in").await;
+    assert_eq!(back, before);
+
+    fixture.store.vault_answered_group(Some("group-1")).unwrap();
+    fixture.store.record_removed_computer(HOME, 2).unwrap();
+    assert_eq!(key_notice(&mut received, "the next removal").await, outside);
+    fixture.store.vault_answered_group(Some("group-2")).unwrap();
+    assert_eq!(key_notice(&mut received, "another group").await, before);
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    [
+        json!({"name":"removed_from_account_read", "request":request(), "reply":removed}),
+        json!({"name":"removed_from_account_ckbus_read", "caller":"reserved:ckbus", "request":request(), "reply":ckbus_read}),
+        json!({"name":"removed_from_account_watch", "request":watch_request(), "notices":[before, removed, back]}),
+    ]
+}
+
+#[test]
+fn a_removal_from_the_account_is_true_or_absent_and_only_for_the_vault() {
+    for (caller, value, valid) in [
+        ("claustrum", json!(true), true),
+        ("claustrum", json!(false), false),
+        ("claustrum", Value::Null, false),
+        ("ckbus", json!(true), false),
+    ] {
+        let mut reply = contract_reply();
+        reply["self"]["removed_from_account"] = value.clone();
+        reply["devices"] = json!([]);
+        assert_eq!(
+            validate_reply(&reply, caller).is_ok(),
+            valid,
+            "{caller} {value}"
+        );
+    }
 }
 
 /// The published `test-vectors/paired-devices` sets before version 7 don't have

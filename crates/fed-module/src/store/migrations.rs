@@ -2432,4 +2432,18 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // Whether this computer stands outside the permissions that count on all of
+    // a person's computers, and why. A computer that is signed out by a removal
+    // now was removed before this was recorded, and nobody knows which group it
+    // was in.
+    Migration {
+        version: OUTSIDE_SHARED_PERMISSIONS_SCHEMA,
+        statements: "
+            INSERT INTO fed_enrollment_state (name, value_json)
+                SELECT 'outside_shared_permissions',
+                       json_object('account_id', json_extract(value_json, '$.account_id'),
+                                   'group', 'unknown')
+                  FROM fed_enrollment_state WHERE name = 'removed_from_account';
+        ",
+    },
 ];

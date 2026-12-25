@@ -1,0 +1,87 @@
+{
+  "caller": "a guard",
+  "cases": [
+    {
+      "name": "before_the_removal",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [
+          {
+            "box_id": "0000000000000000000000000000000b",
+            "paired": true,
+            "public_keys_b64url": [
+              "iEuIV_TqoWE8YVBNs01L6vNGUXoOMd483dTZtCAdnQs"
+            ]
+          }
+        ],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": "fixture-fleet"
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "removed",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [
+          {
+            "box_id": "0000000000000000000000000000000b",
+            "paired": true,
+            "public_keys_b64url": [
+              "iEuIV_TqoWE8YVBNs01L6vNGUXoOMd483dTZtCAdnQs"
+            ]
+          }
+        ],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": null
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "back_in_the_account",
+      "reply": {
+        "box_id": "0000000000000000000000000000000a",
+        "computers": [
+          {
+            "box_id": "0000000000000000000000000000000b",
+            "paired": true,
+            "public_keys_b64url": [
+              "iEuIV_TqoWE8YVBNs01L6vNGUXoOMd483dTZtCAdnQs"
+            ]
+          }
+        ],
+        "devices": [
+          {
+            "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "registered_at_ms": 100
+          }
+        ],
+        "fleet_id": "fixture-fleet"
+      },
+      "request": {
+        "method": "callosum.fleet_keybook_read",
+        "params": {}
+      }
+    }
+  ],
+  "version": 1
+}

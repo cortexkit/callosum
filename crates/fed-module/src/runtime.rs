@@ -2887,6 +2887,7 @@ source_files!(
         "fleet_carrier/membership_tests.rs",
         "fleet_carrier/status_vectors_tests.rs",
         "fleet_carrier/publish_tests.rs",
+        "fleet_carrier/removed_tests.rs",
         "fleet_carrier/tests.rs",
         "fleet_carrier/settings_tests.rs",
         "fleet_carrier/settings_samples_tests.rs",

@@ -174,7 +174,7 @@ impl FedStore {
         &self,
         fields: &[(&str, serde_json::Value)],
     ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
+        let ended = with_write_transaction(self, |tx| {
             let join = crate::pair_join::RESULT_FIELD;
             // Only a new sign-in (enroll or login) comes through this writer, so an
             // active join result here names an enrollment it replaces. Device-token
@@ -188,8 +188,16 @@ impl FedStore {
                 write_fields(tx, &[(PAIRINGS_BEFORE_REJOIN, pairings)])?;
             }
             clear_sign_out_records(tx)?;
-            write_fields(tx, fields)
-        })
+            let account = fields.iter().find(|(name, _)| *name == "account_id");
+            let ended =
+                super::shared_permissions::end_by_sign_in(tx, account.map(|(_, value)| value))?;
+            write_fields(tx, fields)?;
+            Ok(ended)
+        })?;
+        if ended {
+            self.management_signals.shared_permissions_changed();
+        }
+        Ok(())
     }
 
     pub(crate) fn record_deleted_account(
@@ -208,20 +216,27 @@ impl FedStore {
 
     /// Record that this computer was removed from an account, which it may join
     /// again. Because that account can come back, its signing key stays pinned
-    /// here: a join of the same account must present the same key.
+    /// here: a join of the same account must present the same key. From now on
+    /// this computer stands outside the shared permissions
+    /// (`store::shared_permissions`).
     pub(crate) fn record_removed_computer(
         &self,
         account_id: &str,
         removed_at_ms: u64,
     ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
+        let began = with_write_transaction(self, |tx| {
             let mut record =
                 serde_json::json!({"account_id": account_id, "removed_at_ms": removed_at_ms});
             if let Some(pin) = read_field(tx, "account_signing_key")? {
                 record["account_signing_key"] = pin;
             }
-            record_sign_out(tx, REMOVED_FROM_ACCOUNT, record)
-        })
+            record_sign_out(tx, REMOVED_FROM_ACCOUNT, record)?;
+            super::shared_permissions::begin(tx, account_id, &self.vault_group)
+        })?;
+        if began {
+            self.management_signals.shared_permissions_changed();
+        }
+        Ok(())
     }
 
     /// Forget the signing key that the record of a removal keeps, if the record
@@ -385,7 +400,7 @@ fn record_sign_out(
     write_fields(conn, &[(name, record)])
 }
 
-fn write_fields(
+pub(super) fn write_fields(
     conn: &rusqlite::Connection,
     fields: &[(&str, serde_json::Value)],
 ) -> rusqlite::Result<()> {

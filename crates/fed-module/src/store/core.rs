@@ -178,6 +178,7 @@ impl FedStore {
         let result = Self {
             store,
             management_signals: crate::management_watch::Signals::default(),
+            vault_group: Default::default(),
             remote_vault_fence: std::sync::Mutex::new(()),
             first_apps: Default::default(),
             kept_yeses: Default::default(),
