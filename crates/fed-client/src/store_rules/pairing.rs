@@ -507,6 +507,9 @@ where
     let store = files.open();
     pair(&rule, &*store, unnamed, None);
     pair(&rule, &*store, named, Some(&own));
+    if machine_name(&rule, &*store, named).is_none() {
+        return; // This store keeps no machine names.
+    }
     for name in [own, others] {
         for target in [unnamed, named, unpaired] {
             rule.ok(
