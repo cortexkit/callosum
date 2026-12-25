@@ -83,13 +83,20 @@ impl Work {
     {
         let registration = self.register()?;
         let scoped_registration = scope.map(Self::register).transpose()?;
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        // Tokio builds its whole task for each type of work that it's given. In
+        // an app that was over 100 KB, so it always gets this one type.
+        let work: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let _ = answer.send(work());
+        });
         tokio::task::spawn_blocking(move || {
             let _registration = registration;
             let _scoped_registration = scoped_registration;
-            work()
+            work();
         })
         .await
-        .map_err(CoordinatorError::TaskFailed)
+        .map_err(CoordinatorError::TaskFailed)?;
+        Ok(answered.await.expect("work that ended has sent its answer"))
     }
 
     pub(crate) async fn run_origin_task<T, F>(

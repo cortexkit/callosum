@@ -51,6 +51,7 @@ mod signaling;
 pub(crate) mod state;
 pub(crate) mod wire;
 
+pub use cortexkit_tls::Fault;
 pub use engine::{
     ControlClient, ControlCredential, ControlCredentials, ControlHooks, ControlStatus,
 };
