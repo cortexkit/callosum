@@ -69,7 +69,7 @@ async fn ordinary_sweep_skips_the_relay_only_while_signed_out() {
         }
     }
     shared.shutdown.cancel();
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
