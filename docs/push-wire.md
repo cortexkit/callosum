@@ -5037,7 +5037,7 @@ Admit only `reserved:callosum` on your local management surface:
 | --- | --- |
 | `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. Revokes, denies and lifts come before grants, and a deny before its lift. A lift comes even if its deny isn't here yet, and again with the deny when that arrives. If a call goes unanswered, your deliveries pause for 5 seconds, doubling to 10 minutes while that lasts. |
 | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, denies and lifts, preserving the original container bytes. Connected Devices puts back the ones that a hub has lost. |
-| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes, denies, lifts and settings addressed here, and until no revoke or deny issued in your name is held for an unknown signer. Lifts have two exceptions, described below. Another guard's records don't hold yours up. On a computer that was removed from its account it isn't sent, and after the return it waits for the other computers ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). If the bucket is unreachable, keep restored fleet grants suspended. |
+| `fleet.records_caught_up {through, fleet_id, request?}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes, denies, lifts and settings addressed here, and until no revoke or deny issued in your name is held for an unknown signer. Lifts have two exceptions, described below. Another guard's records don't hold yours up. On a computer that was removed from its account it isn't sent, and after the return it waits for the other computers ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). `request` is the name of your newest `callosum.fleet_resync` that this answers, and is absent if that had none. If the bucket is unreachable, keep restored fleet grants suspended. |
 
 A lift holds up "caught up" less than a revoke or a deny does:
 
@@ -5153,10 +5153,21 @@ wrapper.
   guard keeps it. After any other refusal by the vault Connected Devices tries again,
   so the record stays queued. A vault that doesn't know denies yet, for example, signs
   them after its update.
-- `callosum.fleet_resync {}` replies `{}` and requests full redelivery, including
+- `callosum.fleet_resync {request?}` replies `{}` and requests full redelivery, including
   grants already answered. Use it after a store restore or loss. Connected
   Devices accepts `seq` from the start again and takes a fresh snapshot of the
   record bucket for the `fleet.records_caught_up` checks above.
+
+  `request` is a name that you choose, 1 to 64 characters of `A-Z a-z 0-9 - _ .`. The
+  `fleet.records_caught_up` that answers carries the same `request`, so you can tell it
+  from one that was on its way before you asked. Send it only if Connected Devices has
+  `fleet-resync-request/v1` in its manifest's `capabilities.provides`; an older one
+  refuses it with `fed_bad_request`. The name is kept in memory only. After a restart of
+  Connected Devices "caught up" comes without it, and you ask again.
+
+  Each call begins the delivery anew, also while one is under way. So if you ask again
+  because no answer came, count the wait from the last delivery that you got and not
+  from your question. Otherwise a long delivery never reaches its end.
 
 ### A computer that was removed from its account
 
@@ -5511,5 +5522,6 @@ the test-vector set that publishes them.
 | `app-version-v1` | Added the optional `app_version` to the rows of phones, simulators and apps in `callosum.devices_read` and `callosum.devices_watch`: the version that the device named last, and when. Rows without it keep their bytes. |
 | `leaf-bridge-away-v1` | Added `detail.reason` to `fed_bridge_unsupported` of `callosum.leaf_bridge_open` while there is no session with the hub. The code is unchanged. |
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
+| Named `callosum.fleet_resync` | `callosum.fleet_resync` takes an optional `request`, and the `fleet.records_caught_up` that answers it carries the same one. Without it both keep their bytes. Announced as `fleet-resync-request/v1`. |
 | Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |

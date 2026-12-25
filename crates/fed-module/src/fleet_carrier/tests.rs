@@ -517,6 +517,7 @@ impl Fixture {
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
             lines: Mutex::default(),
+            resyncs: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),
@@ -1087,6 +1088,58 @@ async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() 
         fixture.next_call("fleet.records_caught_up").await,
         json!({"through":1, "fleet_id":lease.id})
     );
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// A guard that has just asked must not take a "caught up" for the answer that was
+/// on its way before.
+#[tokio::test]
+async fn caught_up_names_the_question_that_it_answers() {
+    let mut fixture = Fixture::new();
+    let mut client = status_vectors_tests::Client::new(&fixture, "reserved:test-guard").await;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(fixture.carrier.clone().run(stop.clone()));
+    let unnamed = fixture.next_call("fleet.records_caught_up").await;
+    assert!(unnamed.get("request").is_none(), "nobody has asked");
+    for (params, expected) in [
+        (json!({"request": "first_1-a.B"}), Some("first_1-a.B")),
+        (json!({"request": "second"}), Some("second")),
+        (json!({}), None),
+    ] {
+        let taken = client
+            .reply(
+                &json!({"method": RESYNC, "params": params}),
+                subc_protocol::FrameType::Response,
+            )
+            .await;
+        assert_eq!(taken, json!({}));
+        let told = fixture.next_call("fleet.records_caught_up").await;
+        assert_eq!(told.get("request").and_then(Value::as_str), expected);
+        assert_eq!(told["fleet_id"], FLEET);
+    }
+    for bad in ["", "a b", &"x".repeat(65)] {
+        let error = client
+            .reply(
+                &json!({"method": RESYNC, "params": {"request": bad}}),
+                subc_protocol::FrameType::Error,
+            )
+            .await;
+        assert_eq!(error["code"], "fed_bad_request", "{bad:?}");
+    }
+    // The next process of the guard hasn't asked anything.
+    client
+        .reply(
+            &json!({"method": RESYNC, "params": {"request": "old-process"}}),
+            subc_protocol::FrameType::Response,
+        )
+        .await;
+    fixture.next_call("fleet.records_caught_up").await;
+    fixture
+        .guards
+        .send_modify(|guards| guards.get_mut(ISSUER).unwrap().pin.spawn += 1);
+    let told = fixture.next_call("fleet.records_caught_up").await;
+    assert!(told.get("request").is_none());
     stop.cancel();
     task.await.unwrap();
 }

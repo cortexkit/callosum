@@ -87,6 +87,24 @@ struct Empty {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResyncRequest {
+    request: Option<String>,
+}
+
+impl ResyncRequest {
+    fn name(self) -> Result<Option<String>, Error> {
+        let is_plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
+        match self.request {
+            Some(name) if !(1..=64).contains(&name.len()) || !name.bytes().all(is_plain) => Err(
+                Error::bad("request must be 1 to 64 characters of A-Z a-z 0-9 - _ ."),
+            ),
+            name => Ok(name),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RevokeRequest {
     record: Box<RawValue>,
 }
@@ -259,7 +277,7 @@ async fn handle_request(
             Ok(Some(json!({"queued":true,"record_id":id})))
         }
         RESYNC => {
-            let _: Empty = params(request)?;
+            let name = params::<ResyncRequest>(request)?.name()?;
             let carrier = carrier.clone();
             run_blocking("resync fleet guard", move || {
                 carrier.with_live(&lease, &guard, || {
@@ -267,6 +285,10 @@ async fn handle_request(
                         .store
                         .fleet_resync_guard(&lease.id, &guard.module)
                         .map_err(Error::backend)?;
+                    // After the store has forgotten the guard's answers and before
+                    // the next cut is asked for, so a cut that knows this name
+                    // delivers everything anew.
+                    carrier.name_resync(&guard, name);
                     carrier.recut();
                     carrier.signal();
                     Ok(())

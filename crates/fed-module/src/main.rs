@@ -380,6 +380,10 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         "push-seal/v3".into(),
         // Fleet denies and their lifts are signed, delivered and published.
         "fleet-deny/v1".into(),
+        // `callosum.fleet_resync` takes a `request` name, and the
+        // `fleet.records_caught_up` that answers it carries the same one. A
+        // guard sends the name only if this is announced.
+        "fleet-resync-request/v1".into(),
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
@@ -4055,6 +4059,7 @@ mod tests {
             "signature-list/v1",
             "push-seal/v3",
             "fleet-deny/v1",
+            "fleet-resync-request/v1",
             "hub-set-after-pairing/v1",
             "presence-request/v1",
             "presence-request-any/v1",

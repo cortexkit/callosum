@@ -399,6 +399,9 @@ pub struct FleetCarrier {
     /// What computers that come back to the account and the others say to each
     /// other, known only while a watch is live.
     lines: Mutex<Option<catch_up::Lines>>,
+    /// The newest name that each guard gave to a question for all its records,
+    /// with the process that asked.
+    resyncs: Mutex<BTreeMap<String, (String, String)>>,
     /// Asks for a check of this computer's own lines.
     lines_wanted: tokio::sync::Notify,
     /// Asks for a check that the hub still holds every guard's records.
@@ -461,6 +464,7 @@ impl FleetCarrier {
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
             lines: Mutex::default(),
+            resyncs: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),
@@ -522,6 +526,16 @@ impl FleetCarrier {
         self.queued_records
             .send_modify(|rev| *rev = rev.wrapping_add(1));
         self.queued_publication();
+    }
+
+    /// Remember how `guard` named its question for all its records, or that the
+    /// newest one had no name.
+    fn name_resync(&self, guard: &Guard, name: Option<String>) {
+        let mut resyncs = self.resyncs.lock().unwrap_or_else(|p| p.into_inner());
+        match name {
+            Some(name) => resyncs.insert(guard.module.clone(), (guard.token(), name)),
+            None => resyncs.remove(&guard.module),
+        };
     }
 
     fn recut(&self) {

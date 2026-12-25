@@ -229,6 +229,14 @@ impl FleetCarrier {
             let registrations = guards.borrow_and_update().clone();
             if let Some(lease) = self.active() {
                 cuts += 1;
+                // Taken before the cut: "caught up" may only name a question that
+                // was there before the reading that answers it began.
+                let resyncs = self
+                    .resyncs
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let resyncs = Arc::new(resyncs);
                 let run = async {
                     let link = bucket.link(&lease.id);
                     let footing = self.read_footing(link.clone()).await?;
@@ -237,7 +245,8 @@ impl FleetCarrier {
                         return Err("the hub connection changed before the cut".into());
                     }
                     let inventory = (cuts, inventory.clone());
-                    self.record_cut(&lease, &registrations, cut, inventory, footing)
+                    let start = CutStart { footing, resyncs };
+                    self.record_cut(&lease, &registrations, cut, inventory, start)
                         .await
                 };
                 tokio::select! {
@@ -342,8 +351,12 @@ impl FleetCarrier {
         guards: &Guards,
         cut: super::BucketCut,
         inventory: (u64, Arc<Mutex<Inventory>>),
-        mut footing: Footing,
+        start: CutStart,
     ) -> Result<(), String> {
+        let CutStart {
+            mut footing,
+            resyncs,
+        } = start;
         let through = cut.through;
         let mut changes = cut.changes;
         let hub_keys = HubKeys::new(self, footing.link.clone(), &cut.entries);
@@ -426,8 +439,11 @@ impl FleetCarrier {
                         continue;
                     }
                     lane.busy = true;
-                    let footing = footing.clone();
-                    work.spawn(carrier.tell_caught_up(lease, guard.clone(), through, footing));
+                    let start = CutStart {
+                        footing: footing.clone(),
+                        resyncs: resyncs.clone(),
+                    };
+                    work.spawn(carrier.tell_caught_up(lease, guard.clone(), through, start));
                 }
             }
             if self.settings_available() {
@@ -545,7 +561,7 @@ impl FleetCarrier {
         lease: FleetLease,
         guard: Guard,
         through: u64,
-        footing: Footing,
+        start: CutStart,
     ) -> Result<Done, String> {
         // A watch can wait silently for a lost bucket to return.
         // Require a live read before telling a guard its records are caught up.
@@ -554,7 +570,7 @@ impl FleetCarrier {
         // That read took time, and this computer can have been removed from its
         // account, or its hub can have changed, since the check before it.
         let now = self.read_footing(bucket.link(&lease.id)).await?;
-        if now.link != footing.link || !footing.allows_caught_up(&now) {
+        if now.link != start.footing.link || !start.footing.allows_caught_up(&now) {
             return Ok(Done::CaughtUp {
                 module: guard.module,
                 sent: None,
@@ -562,7 +578,12 @@ impl FleetCarrier {
         }
         // The guard may adopt a new fleet while this call is in flight; naming
         // the cut's fleet lets it ignore a caught-up that belongs to the old one.
-        let params = json!({"through":through, "fleet_id":lease.id});
+        let mut params = json!({"through":through, "fleet_id":lease.id});
+        if let Some((asked_by, name)) = start.resyncs.get(&guard.module) {
+            if *asked_by == guard.token() {
+                params["request"] = json!(name);
+            }
+        }
         let sent = self
             .caller
             .call(&guard, "fleet.records_caught_up", params)
@@ -653,6 +674,13 @@ impl FleetCarrier {
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
     }
+}
+
+/// What was known before a cut began.
+struct CutStart {
+    footing: Footing,
+    /// As in [`FleetCarrier::resyncs`].
+    resyncs: Arc<BTreeMap<String, (String, String)>>,
 }
 
 /// What one guard is doing. A guard that doesn't answer is left alone for a
