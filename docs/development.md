@@ -322,10 +322,10 @@ jobs run `cargo test --locked --workspace --all-targets`. Each Windows
 architecture has two jobs with native Windows Rust, not WSL. `libraries` runs the
 unit tests of the libraries (`cargo test --locked --workspace --lib`), and
 `programs` runs `cargo clippy --locked --workspace --all-targets -- -D warnings`,
-every other test target and the documentation tests. Every
-job has a 180-minute timeout, and the Windows Cargo cache is SHA-pinned and keyed
-by runner OS, architecture, lockfile, compiler version and part. The Release workflow
-builds assets only for a commit whose push CI passed all of them (see
+every other test target and the documentation tests. Every test
+job has a 180-minute timeout. No job caches build artifacts: dependencies are at
+most two and a half minutes of a build, and the lockfile changes too often for a
+cache to be found. The Release workflow builds assets only for a commit whose push CI passed all of them (see
 `docs/release.md`).
 
 A unit test of `fed-module`'s library that opens a new store gets a copy of one
@@ -338,8 +338,8 @@ programs open their stores as in production.
 which checks the whole workflow, so failures on Windows block landing too. Run
 both scripts with `WATCH_CI_WORKFLOW=ci.yml` in this repository; their default is
 `tests.yml`. The train precondition checker
-(`scripts/check-train-preconditions.sh`) enforces the Windows cache rules and
-the shared trigger, condition, concurrency and timeout rules. It accepts a
+(`scripts/check-train-preconditions.sh`) enforces the shared trigger, condition,
+concurrency and timeout rules. It accepts a
 `github.event_name` condition only on the Release workflow's tag-only publish job.
 
 The normal test command does not run the `#[ignore]` daemon end-to-end suites.

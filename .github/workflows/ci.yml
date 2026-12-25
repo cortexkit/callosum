@@ -38,8 +38,8 @@ concurrency:
   cancel-in-progress: true
 
 # No step pushes to the repository, writes to issues or pull requests, or
-# makes a release; the steps only read it. Caches and the uploaded report
-# artifacts use the runner's own token, not this one.
+# makes a release; the steps only read it. The uploaded report artifacts use the
+# runner's own token, not this one.
 permissions:
   contents: read
 
@@ -129,24 +129,6 @@ jobs:
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
-
-      - name: Record Rust compiler version
-        id: rustc-version
-        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/registry/index
-            callosum/target
-            subconscious/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
-            ${{ runner.os }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       # `cargo fmt --all` follows path dependencies out of the workspace, so a
       # future path dependency would get checked (and by hand, rewritten) and
@@ -320,23 +302,6 @@ jobs:
             echo "::error::expected a native $RUST_TARGET runner and toolchain, got $RUNNER_ARCH and $rust_host"
             exit 1
           fi
-
-      - name: Record Rust compiler version
-        id: rustc-version
-        run: echo "version=$(rustc -V | cut -d ' ' -f 2)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache Rust build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/registry/index
-            callosum/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-${{ matrix.part }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-${{ matrix.part }}-
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Clippy
         if: matrix.part == 'programs'
