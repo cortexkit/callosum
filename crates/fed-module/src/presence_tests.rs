@@ -244,11 +244,6 @@ pub(crate) fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value 
     json!({"request_id": notice["request_id"], "statement": statement, "signature": STANDARD.encode(signature.to_der())})
 }
 
-#[tokio::test]
-async fn desktop_approval_presence_requires_the_apps_current_key_not_phone_proof() {
-    let _ = desktop_app_presence_cases().await;
-}
-
 pub(crate) async fn desktop_app_presence_cases() -> Value {
     let f = Fixture::new();
     let app = f.phone;
@@ -365,11 +360,6 @@ async fn the_second_key_confirms_nothing() {
         assert!(matches!(verdict(0x5a), Ok(Answer::Approve)));
         assert_eq!(verdict(TAP).err().as_deref(), Some("Signature"));
     }
-}
-
-#[tokio::test]
-async fn desktop_approval_presence_uses_registered_rsa_and_rejects_bad_signatures() {
-    let _ = desktop_rsa_presence_cases().await;
 }
 
 pub(crate) async fn desktop_rsa_presence_cases() -> Value {
@@ -2964,11 +2954,6 @@ async fn unavailable_cases(f: &Fixture) -> Value {
         unavailable("bad_request")
     );
     Value::Object(cases)
-}
-
-#[tokio::test]
-async fn presence_request_unavailable_reasons() {
-    unavailable_cases(&Fixture::new()).await;
 }
 
 #[tokio::test]

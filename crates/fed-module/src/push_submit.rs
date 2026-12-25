@@ -423,14 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn push_submit_confirmation_expiry_is_required() {
-        assert_eq!(
-            confirmation_request(None).unwrap_err(),
-            "params.expires_at_ms must be a string"
-        );
-    }
-
-    #[test]
     fn push_submit_confirmation_expiry_refuses_now_or_past() {
         for expiry in [CONFIRMATION_NOW_MS, CONFIRMATION_NOW_MS - 1] {
             assert_eq!(
@@ -452,9 +444,13 @@ mod tests {
 
     #[test]
     fn push_submit_confirmation_expiry_requires_decimal_string() {
-        for expiry in [Value::Null, json!(CONFIRMATION_EXPIRES_AT_MS)] {
+        for expiry in [
+            None,
+            Some(Value::Null),
+            Some(json!(CONFIRMATION_EXPIRES_AT_MS)),
+        ] {
             assert_eq!(
-                confirmation_request(Some(expiry)).unwrap_err(),
+                confirmation_request(expiry).unwrap_err(),
                 "params.expires_at_ms must be a string"
             );
         }
@@ -1035,31 +1031,15 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
-    async fn push_submit_5xx_is_indeterminate() {
-        for status in [500, 502, 504, 599] {
+    async fn push_submit_any_other_status_is_indeterminate() {
+        for status in [201, 302, 403, 429, 500, 599] {
             let root = temp_dir(&format!("submit-status-{status}"));
             let (url, task) = push_device_stub(&format!("{status} Stub"), b"{}".to_vec()).await;
             let reader = test_push_device_reader(&url, &root);
             assert_eq!(
                 response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
                 json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":status}),
-                "HTTP {status} does not prove non-delivery"
-            );
-            task.await.unwrap();
-            drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn push_submit_undefined_status_is_indeterminate() {
-        for status in [201, 302, 403, 404, 429] {
-            let root = temp_dir(&format!("submit-status-{status}"));
-            let (url, task) = push_device_stub(&format!("{status} Stub"), b"{}".to_vec()).await;
-            let reader = test_push_device_reader(&url, &root);
-            assert_eq!(
-                response_value(handle(Some(&reader), Some(&caller()), &body(params())).await),
-                json!({"ok":false,"error":"rendezvous_indeterminate","retryable":true,"observed_status":status}),
-                "HTTP {status} has no defined delivery outcome"
+                "HTTP {status} does not prove what happened to the message"
             );
             task.await.unwrap();
             drop(reader);

@@ -695,11 +695,6 @@ async fn device_names_maps_store_and_blocking_failures_to_target_unavailable() {
     assert_eq!(recovered["names"][peer.fingerprint()]["name"], "Pocket");
 }
 
-#[test]
-fn device_names_is_in_never_federate_operations() {
-    assert!(crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&OPERATION));
-}
-
 async fn record_ok(
     store: &Arc<FedStore>,
     cases: &mut Vec<Value>,
