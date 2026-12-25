@@ -12,9 +12,17 @@ init_gates || exit 1
 # build ck-subc, and hand the test its path.
 subc_root="${SUBCONSCIOUS_ROOT:-$(cd .. && pwd)/subconscious}"
 subc_target="${CALLOSUM_SUBC_TARGET_DIR:-$subc_root/target}"
-export CALLOSUM_OPERATOR_TEST_DAEMON="$subc_target/debug/ck-subc-under-test"
-run_gate operator-test-daemon cargo build --locked --manifest-path "$subc_root/Cargo.toml" \
-    --target-dir "$subc_target" -p subc-core --features test-support --bin ck-subc-under-test || :
+# The tests get a copy. One suite builds the same program again with other
+# features beside it, and cargo then replaces the one in the target directory
+# while another suite is reading it.
+export CALLOSUM_OPERATOR_TEST_DAEMON="$subc_target/operator-test/ck-subc-under-test"
+build_operator_test_daemon() {
+    cargo build --locked --manifest-path "$subc_root/Cargo.toml" \
+        --target-dir "$subc_target" -p subc-core --features test-support --bin ck-subc-under-test &&
+        mkdir -p "$subc_target/operator-test" &&
+        cp "$subc_target/debug/ck-subc-under-test" "$CALLOSUM_OPERATOR_TEST_DAEMON"
+}
+run_gate operator-test-daemon build_operator_test_daemon || :
 # The test gates keep their temporary files in RAM on Linux. The build server
 # is shared, and its disk was starved in measured runs: IO pressure "full" at
 # 16-27% (every task on the host stalled on IO that share of the time), and

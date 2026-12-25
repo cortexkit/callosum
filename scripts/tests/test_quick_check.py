@@ -178,6 +178,10 @@ if name in ("cargo", "rustc"):
     if os.environ.get("CALLOSUM_IN_JOB") != "1" and os.environ.get("CALLOSUM_LOCAL") != "1":
         sys.exit("compiler invoked on submitting machine")
     print(name + " mock-version")
+if name == "cargo" and "ck-subc-under-test" in args:
+    built = pathlib.Path(args[args.index("--target-dir") + 1]) / "debug" / "ck-subc-under-test"
+    built.parent.mkdir(parents=True, exist_ok=True)
+    built.touch()
 if name == "cargo" and "--ignored" in args:
     if os.environ.get("EMPTY_SUITE_MATCH", "NEVER MATCH") in " ".join(args):
         print("running 0 tests")
