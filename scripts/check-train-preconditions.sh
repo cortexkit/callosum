@@ -39,6 +39,14 @@ parse = workflow_gates.parse_workflow_text
 
 DEFAULT_BRANCH = "master"
 PUBLISH_TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
+# The release workflow never runs for a branch push. Started by hand it builds the
+# packages, and a tag publishes the ones that were tested, so these jobs, with exactly
+# these conditions, belong to one of its two triggers.
+RELEASE_JOBS = {
+    "build": "github.event_name == 'workflow_dispatch'",
+    "tested": PUBLISH_TAG_CONDITION,
+    "publish": PUBLISH_TAG_CONDITION,
+}
 # Anything that differs between a train push and a master push, or between
 # events. `github.ref` also covers `github.ref_name` and `github.ref_type`.
 PATH_DEPENDENT = re.compile(
@@ -109,9 +117,7 @@ def check(path, doc):
             if cond is None:
                 continue
             text = str(cond)
-            if tag_push_only and job_name == "publish" and where == "job" and text.strip() == PUBLISH_TAG_CONDITION:
-                # Only tag pushes may publish a release. A rehearsal must not
-                # start the write-enabled job, and neither event is a train push.
+            if tag_push_only and where == "job" and text.strip() == RELEASE_JOBS.get(job_name):
                 continue
             if PATH_DEPENDENT.search(text):
                 failures.append(f"{path}: job {job_name} {where} is path-dependent: {text.strip()!r}")
@@ -239,8 +245,14 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 jobs:
-""" + RELEASE_PUBLISH_JOB
+  build:
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 15
+    steps:
+      - run: echo build
+""" + RELEASE_PUBLISH_JOB.replace("publish", "tested") + RELEASE_PUBLISH_JOB
 PLANTED["job publish job is path-dependent"] = CLEAN + RELEASE_PUBLISH_JOB
+PLANTED["job build job is path-dependent"] = TAG_RELEASE.replace("'workflow_dispatch'", "'push'")
 PLANTED[f"job test job is path-dependent: {PUBLISH_TAG_CONDITION!r}"] = CLEAN.replace(
     "  test:\n", f"  test:\n    if: {PUBLISH_TAG_CONDITION}\n"
 )
