@@ -3896,7 +3896,10 @@ mod join_flow {
                 sign_in(&h, token);
                 let (code, reply) = call(&h, MATERIAL, material_params()).await.unwrap_err();
                 assert_eq!(code, REFUSED);
-                assert_eq!(reply["detail"], json!({"reason": "already_joined"}));
+                assert_eq!(
+                    reply["detail"],
+                    json!({"reason": "already_joined", "account_id": ACCOUNT})
+                );
                 assert_eq!(
                     reply["message"],
                     "this computer has already joined an account"
@@ -3933,7 +3936,11 @@ mod join_flow {
         #[tokio::test]
         async fn an_expired_token_is_judged_by_the_service_alone() {
             for (refusal, expected, reason) in [
-                (None, REFUSED, json!({"reason": "already_joined"})),
+                (
+                    None,
+                    REFUSED,
+                    json!({"reason": "already_joined", "account_id": ACCOUNT}),
+                ),
                 (
                     Some("device_token_expired"),
                     "fed_target_unavailable",

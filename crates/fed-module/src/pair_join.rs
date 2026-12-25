@@ -456,8 +456,18 @@ fn credential_present(context: &Context) -> Result<bool, JoinError> {
     }
 }
 
-fn already_joined() -> JoinError {
-    refused(AlreadyJoined, "this computer has already joined an account")
+/// Names the account, so that `ck account` can add only the account key when the person signs in
+/// to that same account.
+fn already_joined(context: &Context) -> JoinError {
+    let account = match read_field::<String>(context, "account_id") {
+        Ok(account) => account,
+        Err(error) => return error,
+    };
+    JoinError::Refused(
+        AlreadyJoined,
+        "this computer has already joined an account".into(),
+        account.map(|account| json!({ "account_id": account })),
+    )
 }
 
 /// Clears the way for a join: a sign-in can be left here although the account no longer has
@@ -477,14 +487,14 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
         }
         // Any other refusal, such as a replaced token, doesn't prove that the account no
         // longer has this computer.
-        _ => return Err(already_joined()),
+        _ => return Err(already_joined(context)),
     };
     context
         .sign_out(credential, reason)
         .await
         .map_err(unavailable)?;
     if credential_present(context)? {
-        return Err(already_joined());
+        return Err(already_joined(context));
     }
     Ok(())
 }
@@ -694,7 +704,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
         ));
     }
     if credential_present(context)? {
-        return Err(already_joined());
+        return Err(already_joined(context));
     }
     let machine = view
         .machine

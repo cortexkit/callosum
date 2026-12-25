@@ -1525,7 +1525,7 @@ this closed list. `detail` keeps its other members, such as `enrollment_id`.
 
 | `detail.reason` | Meaning |
 | --- | --- |
-| `already_joined` | This computer is signed in to an account. |
+| `already_joined` | This computer is signed in to an account. `join_material` and `join_adopt` name it in `detail.account_id`, so `ck account` can add only the account key if the person signs in to that same account. Older versions leave `account_id` out. |
 | `already_waiting` | An enrollment is already saved here and waits for approval. |
 | `no_machine_key` | The vault has no account machine key under that id, or doesn't let callosum read it. |
 | `no_material` | No join material or proofs are kept here for this step. |

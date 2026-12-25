@@ -43,9 +43,12 @@ impl RendezvousRuntime {
                     .store
                     .management_signals
                     .device_removed_changed();
-            } else {
+            } else if entry.effective_verified() {
                 tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
                     "a paired device is in the account again");
+            } else {
+                tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                    "a device joined the account again after it was removed; it has to be paired again");
             }
             self.reconcile_refreshed_roster_entry_blocking(*pubkey, entry.clone());
         }
