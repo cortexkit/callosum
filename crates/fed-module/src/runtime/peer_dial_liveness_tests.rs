@@ -9,6 +9,66 @@
 use super::*;
 
 #[tokio::test]
+async fn ordinary_sweep_skips_relay_when_signed_out_and_can_retry_when_connected() {
+    let (root, mut shared) = catalog_test_shared("offline-relay-sweep", Vec::new());
+    let peer = loop {
+        let key = DeviceKeypair::generate().unwrap().public();
+        if lower_pubkey_initiates(shared.keypair.public(), key) {
+            break Arc::new(peer_for_tombstone_test(key));
+        }
+    };
+    let (control, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+    Arc::get_mut(&mut shared).unwrap().relay_control = Some(control);
+    shared.health.set_rendezvous(RendezvousHealth::NotEnrolled);
+    let entry = RosterEntry::local(LocalTrust::Verified, 1);
+    shared
+        .store
+        .roster_commit(peer.public_key, entry.clone())
+        .unwrap();
+    let admission = PeerAdmission::seed_verified_fixture(PeerAdmission::new_for_peer(
+        peer.public_key,
+        Arc::clone(&shared.health),
+        peer.name.clone(),
+        DEFAULT_MAX_BODY_BYTES,
+    ));
+    admission.publish_roster_entry(entry);
+    let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let mut manager = ConnectionManager::new(PeerRuntime {
+        shared: Arc::clone(&shared),
+        peer,
+        origin: PeerOrigin::StaticProfile,
+        admission,
+        mutating_lane: Arc::new(Mutex::new(())),
+        accepted_rx,
+        control_rx,
+    });
+    let candidates = CandidateSet {
+        direct: vec![DirectCandidate {
+            source: CandidateSource::PersistedDiscovery,
+            kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+            provenance: None,
+            addr: None,
+        }],
+    };
+    tokio::select! {
+        biased;
+        _ = relay_requests.recv() => panic!("a signed-out ordinary dial asked for a relay grant"),
+        outcome = timeout(Duration::from_secs(30), manager.next_connection(&candidates)) => {
+            assert!(matches!(outcome.unwrap(), DialAttempt::Backoff));
+        }
+    }
+    shared.health.set_rendezvous(RendezvousHealth::Connected);
+    tokio::select! {
+        biased;
+        request = timeout(Duration::from_secs(30), relay_requests.recv()) => assert!(request.unwrap().is_some()),
+        _ = manager.next_connection(&candidates) => panic!("the connected sweep did not ask for a grant"),
+    }
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn later_direct_candidate_starts_before_slow_noise_leg_closes() {
     let fixture = dormant_relay_test_manager("staggered-direct-dial");
     let stalled = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

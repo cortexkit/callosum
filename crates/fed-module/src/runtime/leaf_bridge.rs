@@ -6,9 +6,9 @@
 //! own leaf port and sends `bridge_ready`. The bridging computer opens the
 //! bridge for `callosum.leaf_bridge_open`, then gives ck-bus a loopback port
 //! that accepts one connection. Which computer dials follows the ordinary
-//! dial rules: a direct candidate from the bridging computer first; then a
-//! relay pipe, which only the lower-key computer may open, so a higher-key
-//! bridging computer asks the hub computer to dial it with `bridge_request`.
+//! dial rules: either side may dial directly, but only the lower-key
+//! computer may open a relay pipe. The bridging computer can ask the hub
+//! to dial back with `bridge_request`.
 //!
 //! A bridge touches no call, ledger, catalog or subscription state, and
 //! counts toward none of their limits.
@@ -26,6 +26,13 @@ use fed_core::{
     transport::RecordReader,
 };
 use std::future::Future;
+use tokio::time::Instant as TokioInstant;
+
+const BRIDGE_OPEN_BOUND: Duration = Duration::from_secs(44);
+const BRIDGE_DIRECT_BOUND: Duration = Duration::from_secs(5);
+const BRIDGE_RELAY_BOUND: Duration = Duration::from_secs(10);
+// Leave time for the refusal or bridge_ready to arrive before the request expires.
+const BRIDGE_REVERSE_SETUP_BOUND: Duration = Duration::from_secs(20);
 
 /// The bridging computer's refusal of `callosum.leaf_bridge_open`. Each code
 /// is answered to ck-bus as a typed error; a refused bridge never leaves a
@@ -117,7 +124,7 @@ struct BridgeState {
     pending: HashMap<String, PendingRequest>,
     /// The ordinary session to each peer whose hellos negotiated
     /// `leaf-bridge-v1`, used to send `bridge_request`.
-    ordinary: HashMap<PublicKey, SessionHandle>,
+    ordinary: HashMap<PublicKey, (SessionHandle, CarrierKind)>,
     /// Cancelled when a peer is unpaired, removed or withdrawn, ending every
     /// bridge to it. An entry lives only while a bridge to the peer holds it.
     stops: HashMap<PublicKey, StopEntry>,
@@ -162,6 +169,7 @@ impl Drop for StopHold {
 #[derive(Default)]
 pub struct LeafBridges {
     state: StdMutex<BridgeState>,
+    runtime: std::sync::OnceLock<std::sync::Weak<RendezvousRuntime>>,
     #[cfg(test)]
     test_relay_dial: StdMutex<Option<TestRelayDial>>,
     #[cfg(test)]
@@ -214,6 +222,10 @@ impl Drop for ReversePreparation {
 }
 
 impl LeafBridges {
+    pub(super) fn attach_runtime(&self, runtime: &Arc<RendezvousRuntime>) {
+        let _ = self.runtime.set(Arc::downgrade(runtime));
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BridgeState> {
         crate::lock_poison::lock(&self.state)
     }
@@ -223,12 +235,12 @@ impl LeafBridges {
     pub(super) fn note_ordinary_session(
         &self,
         peer: PublicKey,
-        session: Option<(&SessionHandle, &NegotiatedSession)>,
+        session: Option<(&SessionHandle, &NegotiatedSession, CarrierKind)>,
     ) {
         let mut state = self.lock();
         match session {
-            Some((handle, negotiated)) if negotiated.peer_supports_leaf_bridge() => {
-                state.ordinary.insert(peer, handle.clone());
+            Some((handle, negotiated, carrier)) if negotiated.peer_supports_leaf_bridge() => {
+                state.ordinary.insert(peer, (handle.clone(), carrier));
             }
             _ => {
                 state.ordinary.remove(&peer);
@@ -236,11 +248,11 @@ impl LeafBridges {
         }
     }
 
-    fn ordinary_session(&self, peer: PublicKey) -> Option<SessionHandle> {
+    fn ordinary_session(&self, peer: PublicKey) -> Option<(SessionHandle, CarrierKind)> {
         self.lock()
             .ordinary
             .get(&peer)
-            .filter(|handle| !handle.is_closed())
+            .filter(|(handle, _)| !handle.is_closed())
             .cloned()
     }
 
@@ -382,16 +394,14 @@ impl LeafBridges {
 
 /// Resolves when a bridge to `peer` must end: shutdown, the peer's tombstone
 /// or membership loss, or its unpairing or withdrawal.
-fn bridge_stop(
-    shared: &Shared,
-    admission: &PeerAdmission,
-    peer: PublicKey,
-) -> impl Future<Output = ()> + Send + 'static {
+type BridgeStop = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+fn bridge_stop(shared: &Shared, admission: &PeerAdmission, peer: PublicKey) -> BridgeStop {
     let shutdown = shared.shutdown.clone();
     let tombstone = admission.tombstone_token();
     let membership = admission.membership_token();
     let (unpaired, hold) = shared.leaf_bridges.stop_token(peer);
-    async move {
+    Box::pin(async move {
         // Owned by the future, so the peer's entry goes when the bridge ends.
         let _hold = hold;
         tokio::select! {
@@ -400,7 +410,7 @@ fn bridge_stop(
             () = membership.cancelled() => {}
             () = unpaired.cancelled() => {}
         }
-    }
+    })
 }
 
 /// The hello a bridge's dialer sends. A bridge carries no calls, so it
@@ -574,6 +584,7 @@ pub(super) async fn prepare(
                 port,
                 slot,
                 mint_bridge_id(),
+                None,
             ));
         }
         Err(code) => {
@@ -635,6 +646,7 @@ async fn serve_hub_bridge(
     leaf_port: u16,
     slot: ServingSlot,
     bridge_id: String,
+    stop: Option<BridgeStop>,
 ) {
     let mut reader = RecordReader::new();
     // Frames that arrived with the hellos are still checked: the bridging
@@ -661,7 +673,7 @@ async fn serve_hub_bridge(
             barrier.wait().await;
         }
     }
-    let stop = bridge_stop(&shared, &admission, peer);
+    let stop = stop.unwrap_or_else(|| bridge_stop(&shared, &admission, peer));
     // Unpairing may have closed the old stop token before we registered.
     // Check the roster now; later unpairing will cancel the registered token.
     if !paired_bridge_peer(&admission) {
@@ -831,11 +843,8 @@ async fn append_bridge_audit(shared: &Arc<Shared>, event: crate::store::AuditEve
     .await;
 }
 
-/// The hub computer's answer to `bridge_request` on an ordinary session: on
-/// admission it opens the relay pipe itself and dials the bridge, carrying
-/// the request's `bridge_id`; otherwise it answers `bridge_refused`. Only
-/// the lower-key computer may open a relay pipe, so a hub computer whose key
-/// is the higher one refuses.
+/// Admit and dial a requested bridge in its own task, keeping store reads
+/// and connection setup off the ordinary session's frame loop.
 pub(super) async fn on_request(
     shared: Arc<Shared>,
     admission: Arc<PeerAdmission>,
@@ -843,11 +852,6 @@ pub(super) async fn on_request(
     bridge_id: String,
     session: SessionHandle,
 ) {
-    let own = shared.keypair.public();
-    if !lower_pubkey_initiates(own, peer.public_key) || !relay_dial_possible(&shared) {
-        send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
-        return;
-    }
     let Some(preparation) = shared.leaf_bridges.reverse_preparation(peer.public_key) else {
         // Use the ordinary session's bounded queue instead of spawning a
         // waiter for every request that arrived while at capacity.
@@ -859,10 +863,38 @@ pub(super) async fn on_request(
         .leaf_bridges
         .test_reverse_admissions
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let deadline = TokioInstant::now() + BRIDGE_REVERSE_SETUP_BOUND;
     tokio::spawn(async move {
-        // Admission reads the hub row, so it runs here, off the session's
-        // frame loop, and the read itself goes to the blocking pool.
-        let hub = stored_hub(&shared, Some(Arc::clone(&preparation))).await;
+        let own = shared.keypair.public();
+        let runtime = shared
+            .leaf_bridges
+            .runtime
+            .get()
+            .and_then(std::sync::Weak::upgrade);
+        let direct = if let Some(runtime) = &runtime {
+            let candidates = bridge_direct_candidates(
+                RendezvousRuntime::clone(runtime),
+                peer.public_key,
+                Some(Arc::clone(&preparation)),
+            );
+            tokio::time::timeout_at(deadline, candidates)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let relay = lower_pubkey_initiates(own, peer.public_key) && relay_dial_possible(&shared);
+        if (direct.is_empty() && !relay) || TokioInstant::now() >= deadline {
+            send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
+            return;
+        }
+        let hub = tokio::time::timeout_at(
+            deadline,
+            stored_hub(&shared, Some(Arc::clone(&preparation))),
+        )
+        .await
+        .ok()
+        .flatten();
         let admitted =
             hub_admission(&admission, &own.fingerprint(), hub.as_ref()).and_then(|port| {
                 shared
@@ -879,35 +911,43 @@ pub(super) async fn on_request(
             }
         };
         drop(preparation);
-        let dialed = dial_relay(&shared, Arc::clone(&admission), &peer).await;
-        let Some(mut raw) = dialed.filter(|raw| raw.noise.is_initiator()) else {
+        let mut stop = bridge_stop(&shared, &admission, peer.public_key);
+        // A withdrawal before stop registration may already have cancelled
+        // the old token, so check the live admission again before dialing.
+        if !paired_bridge_peer(&admission)
+            || runtime
+                .as_ref()
+                .is_some_and(|runtime| !runtime.bridge_peer_listed(peer.public_key, &admission))
+        {
+            drop(slot);
+            send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
+            return;
+        }
+        let dial = async {
+            let raw = dial_bridge_candidates(&shared, &admission, &peer, direct, relay).await?;
+            bridge_dialer_hello(&shared, &peer, raw, Some(&bridge_id)).await
+        };
+        let dialed = tokio::select! {
+            biased;
+            () = &mut stop => None,
+            result = tokio::time::timeout_at(deadline, dial) => result.ok().flatten(),
+        };
+        let Some(DialedBridge { stream, noise }) = dialed else {
+            // Return serving capacity before waiting for a congested session.
+            drop(slot);
             send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
             return;
         };
-        let hello = exchange_leaf_bridge_hello(
-            &mut raw.stream,
-            &mut raw.noise,
-            &bridge_hello_params(&shared),
-            Some(&bridge_id),
-        )
-        .await;
-        match hello {
-            Ok(negotiated) => log_bridge_hello(peer.public_key, &negotiated),
-            Err(error) => {
-                let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
-                send_refused(&session, &bridge_id, BYE_BRIDGE_UNAVAILABLE).await;
-                return;
-            }
-        }
         serve_hub_bridge(
             shared,
             admission,
             peer.public_key,
-            raw.stream,
-            raw.noise,
+            stream,
+            noise,
             port,
             slot,
             bridge_id,
+            Some(stop),
         )
         .await;
     });
@@ -932,41 +972,94 @@ fn relay_dial_possible(shared: &Shared) -> bool {
     if crate::lock_poison::lock(&shared.leaf_bridges.test_relay_dial).is_some() {
         return true;
     }
-    shared.relay_control.is_some()
+    shared.relay_control.is_some() && shared.health.account_connected()
 }
 
-/// Open a relay pipe to `peer` as its opener, which makes this computer the
-/// Noise initiator. The caller has checked that this computer's key is the
-/// lower one, as only that side may open a relay pipe.
-async fn dial_relay(
-    shared: &Arc<Shared>,
-    admission: Arc<PeerAdmission>,
+async fn bridge_direct_candidates(
+    runtime: RendezvousRuntime,
+    key: PublicKey,
+    preparation: Option<Arc<ReversePreparation>>,
+) -> Vec<DirectCandidate> {
+    run_blocking("leaf bridge candidates", move || {
+        // A cancelled or timed-out await must not free a blocking-read slot.
+        let _preparation = preparation;
+        runtime.peer_direct_candidates(key)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|candidate| candidate.addr.is_some())
+    .collect()
+}
+
+/// The caller checks key order before allowing a relay leg. The sweep
+/// gives direct candidates a head start when both carriers are available.
+async fn dial_bridge_candidates(
+    shared: &Shared,
+    admission: &Arc<PeerAdmission>,
     peer: &BridgePeer,
+    mut candidates: Vec<DirectCandidate>,
+    relay: bool,
 ) -> Option<RawConnection> {
     #[cfg(test)]
-    {
+    if relay && candidates.is_empty() {
         let dial = crate::lock_poison::lock(&shared.leaf_bridges.test_relay_dial).clone();
         if let Some(dial) = dial {
             return dial(peer.public_key).await;
         }
     }
-    let control = shared.relay_control.clone()?;
-    let relay = DirectCandidate {
-        source: CandidateSource::PersistedDiscovery,
-        kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
-        provenance: None,
-        addr: None,
-    };
+    let control = (relay && shared.health.account_connected())
+        .then(|| shared.relay_control.clone())
+        .flatten();
+    if control.is_some() {
+        candidates.push(DirectCandidate {
+            source: CandidateSource::PersistedDiscovery,
+            kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+            provenance: None,
+            addr: None,
+        });
+    }
     ConnectionManager::dial_candidates_with(
         Arc::clone(&shared.keypair),
         Arc::clone(&shared.store),
         peer.public_key,
         peer.name.clone(),
-        &[relay],
-        (Some(control), shared.shutdown.clone()),
-        admission,
+        &candidates,
+        (control, shared.shutdown.clone()),
+        Arc::clone(admission),
     )
     .await
+}
+
+async fn bridge_dialer_hello(
+    shared: &Shared,
+    peer: &BridgePeer,
+    mut raw: RawConnection,
+    bridge_id: Option<&str>,
+) -> Option<DialedBridge> {
+    if !raw.noise.is_initiator() {
+        return None;
+    }
+    match exchange_leaf_bridge_hello(
+        &mut raw.stream,
+        &mut raw.noise,
+        &bridge_hello_params(shared),
+        bridge_id,
+    )
+    .await
+    {
+        Ok(negotiated) => log_bridge_hello(peer.public_key, &negotiated),
+        Err(error) => {
+            let _ = send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
+            return None;
+        }
+    }
+    Some(DialedBridge {
+        stream: raw.stream,
+        noise: raw.noise,
+    })
 }
 
 impl RendezvousRuntime {
@@ -975,21 +1068,28 @@ impl RendezvousRuntime {
     /// sent `bridge_ready`. The port accepts one connection within
     /// [`BRIDGE_ACCEPT_WINDOW`] and then closes.
     pub async fn leaf_bridge_open(&self, fingerprint: &str) -> Result<u16, LeafBridgeRefusal> {
+        let deadline = TokioInstant::now() + BRIDGE_OPEN_BOUND;
         let runtime = self.clone();
         let target = fingerprint.to_string();
-        let resolved = run_blocking("leaf bridge target", move || {
-            runtime.leaf_bridge_target(&target)
-        })
+        let resolved = tokio::time::timeout_at(
+            deadline,
+            run_blocking("leaf bridge target", move || {
+                runtime.leaf_bridge_target(&target)
+            }),
+        )
         .await
+        .map_err(|_| LeafBridgeRefusal::Unavailable)?
         .map_err(|_| LeafBridgeRefusal::Unavailable)??;
         let (peer, admission) = resolved;
         let shared = Arc::clone(&self.shared);
-        let session = shared
+        let (session, carrier) = shared
             .leaf_bridges
             .ordinary_session(peer.public_key)
             .ok_or(LeafBridgeRefusal::Unsupported)?;
 
-        let (stream, noise, reader) = self.dial_bridge(&peer, &admission, &session).await?;
+        let (stream, noise, reader) = self
+            .dial_bridge(&peer, &admission, (&session, carrier), deadline)
+            .await?;
         let stop = bridge_stop(&shared, &admission, peer.public_key);
         // Unpairing, revoking or withdrawing the hub while the dial ran found
         // no stop token to cancel, because none was registered yet. Each of
@@ -1002,9 +1102,13 @@ impl RendezvousRuntime {
             // dropping `stop` releases its hold on the peer's stop entry.
             return Err(LeafBridgeRefusal::Unavailable);
         }
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-            .await
-            .map_err(|_| LeafBridgeRefusal::Unavailable)?;
+        let listener = tokio::time::timeout_at(
+            deadline,
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)),
+        )
+        .await
+        .map_err(|_| LeafBridgeRefusal::Unavailable)?
+        .map_err(|_| LeafBridgeRefusal::Unavailable)?;
         let port = listener
             .local_addr()
             .map_err(|_| LeafBridgeRefusal::Unavailable)?
@@ -1082,96 +1186,100 @@ impl RendezvousRuntime {
         ))
     }
 
-    /// Reach the hub computer and wait for `bridge_ready`: a direct candidate
-    /// first, then a relay pipe this computer opens when its key is the
-    /// lower one, else a `bridge_request` the hub computer answers by
-    /// dialing.
+    /// Reach the hub computer and wait for `bridge_ready`. If direct dialing
+    /// fails, a direct ordinary session favors asking the hub to dial back;
+    /// a relayed session favors opening a pipe ourselves when permitted.
     async fn dial_bridge(
         &self,
         peer: &BridgePeer,
         admission: &Arc<PeerAdmission>,
-        session: &SessionHandle,
+        (session, carrier): (&SessionHandle, CarrierKind),
+        deadline: TokioInstant,
     ) -> Result<(BoxedSessionStream, NoiseSession, RecordReader), LeafBridgeRefusal> {
         let shared = &self.shared;
-        let runtime = self.clone();
-        let key = peer.public_key;
-        let direct: Vec<DirectCandidate> = run_blocking("leaf bridge candidates", move || {
-            runtime.peer_direct_candidates(key)
-        })
+        let direct = async {
+            let candidates = bridge_direct_candidates(self.clone(), peer.public_key, None).await;
+            dial_bridge_candidates(shared, admission, peer, candidates, false).await
+        };
+        let raw = tokio::time::timeout_at(
+            deadline.min(TokioInstant::now() + BRIDGE_DIRECT_BOUND),
+            direct,
+        )
         .await
         .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|candidate| candidate.addr.is_some())
-        .collect();
-        let mut dialed = if direct.is_empty() {
-            None
+        .flatten();
+        let DialedBridge {
+            mut stream,
+            mut noise,
+        } = if let Some(raw) = raw {
+            tokio::time::timeout_at(deadline, bridge_dialer_hello(shared, peer, raw, None))
+                .await
+                .ok()
+                .flatten()
+                .ok_or(LeafBridgeRefusal::Unavailable)?
         } else {
-            ConnectionManager::dial_candidates_with(
-                Arc::clone(&shared.keypair),
-                Arc::clone(&shared.store),
-                peer.public_key,
-                peer.name.clone(),
-                &direct,
-                (None, shared.shutdown.clone()),
-                Arc::clone(admission),
-            )
-            .await
-        };
-        let own = shared.keypair.public();
-        if dialed.is_none()
-            && lower_pubkey_initiates(own, peer.public_key)
-            && relay_dial_possible(shared)
-        {
-            dialed = dial_relay(shared, Arc::clone(admission), peer).await;
-        }
-        let (mut stream, mut noise) = match dialed {
-            Some(mut raw) if raw.noise.is_initiator() => {
-                let hello = exchange_leaf_bridge_hello(
-                    &mut raw.stream,
-                    &mut raw.noise,
-                    &bridge_hello_params(shared),
-                    None,
-                )
-                .await;
-                match hello {
-                    Ok(negotiated) => log_bridge_hello(peer.public_key, &negotiated),
-                    Err(error) => {
-                        let _ =
-                            send_hello_refusal_bye(&mut raw.stream, &mut raw.noise, &error).await;
-                        return Err(LeafBridgeRefusal::Unavailable);
-                    }
-                }
-                (raw.stream, raw.noise)
-            }
-            Some(_) => return Err(LeafBridgeRefusal::Unavailable),
-            None if lower_pubkey_initiates(own, peer.public_key) => {
-                return Err(LeafBridgeRefusal::Unavailable)
-            }
-            None => {
-                let dialed = self.request_bridge(peer.public_key, session).await?;
-                (dialed.stream, dialed.noise)
-            }
+            self.dial_bridge_fallback(peer, admission, (session, carrier), deadline)
+                .await?
         };
         let mut reader = RecordReader::new();
         let ready = await_bridge_ready(
             &mut stream,
             &mut noise,
             &mut reader,
-            tokio::time::Instant::now() + BRIDGE_READY_WAIT,
+            deadline.min(TokioInstant::now() + BRIDGE_READY_WAIT),
         )
         .await;
         match ready {
             Ok(()) => Ok((stream, noise, reader)),
             Err(BridgeSetupError::Bye(code)) => Err(LeafBridgeRefusal::from_code(&code)),
             Err(BridgeSetupError::Violation(what)) => {
-                let _ = send_bye_bounded(&mut stream, &mut noise, "fed_protocol_violation", &what)
-                    .await;
+                let _ = tokio::time::timeout_at(
+                    deadline,
+                    send_bye_bounded(&mut stream, &mut noise, "fed_protocol_violation", &what),
+                )
+                .await;
                 Err(LeafBridgeRefusal::Unavailable)
             }
             Err(_) => Err(LeafBridgeRefusal::Unavailable),
         }
+    }
+
+    async fn dial_bridge_fallback(
+        &self,
+        peer: &BridgePeer,
+        admission: &Arc<PeerAdmission>,
+        (session, carrier): (&SessionHandle, CarrierKind),
+        deadline: TokioInstant,
+    ) -> Result<DialedBridge, LeafBridgeRefusal> {
+        let shared = &self.shared;
+        let relay = async {
+            if !lower_pubkey_initiates(shared.keypair.public(), peer.public_key)
+                || !relay_dial_possible(shared)
+            {
+                return None;
+            }
+            let dial = dial_bridge_candidates(shared, admission, peer, Vec::new(), true);
+            tokio::time::timeout_at(deadline.min(TokioInstant::now() + BRIDGE_RELAY_BOUND), dial)
+                .await
+                .ok()
+                .flatten()
+        };
+        let request = self.request_bridge(peer.public_key, session, deadline);
+        let raw = if carrier == CarrierKind::Tcp {
+            match request.await {
+                Ok(dialed) => return Ok(dialed),
+                Err(refusal) => relay.await.ok_or(refusal)?,
+            }
+        } else if let Some(raw) = relay.await {
+            raw
+        } else {
+            return request.await;
+        };
+        tokio::time::timeout_at(deadline, bridge_dialer_hello(shared, peer, raw, None))
+            .await
+            .ok()
+            .flatten()
+            .ok_or(LeafBridgeRefusal::Unavailable)
     }
 
     /// Ask the hub computer to dial the bridge, and wait for its connection
@@ -1180,9 +1288,14 @@ impl RendezvousRuntime {
         &self,
         peer: PublicKey,
         session: &SessionHandle,
+        deadline: TokioInstant,
     ) -> Result<DialedBridge, LeafBridgeRefusal> {
         let bridges = &self.shared.leaf_bridges;
-        let expires_at = tokio::time::Instant::now() + BRIDGE_REQUEST_TTL;
+        let now = TokioInstant::now();
+        if now >= deadline {
+            return Err(LeafBridgeRefusal::Unavailable);
+        }
+        let expires_at = deadline.min(now + BRIDGE_REQUEST_TTL);
         let (bridge_id, answer) = bridges.register_request(peer, expires_at);
         let header_json =
             bridge_request_header(&bridge_id).map_err(|_| LeafBridgeRefusal::Unavailable)?;
