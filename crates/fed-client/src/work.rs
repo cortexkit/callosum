@@ -84,8 +84,8 @@ impl Work {
         let registration = self.register()?;
         let scoped_registration = scope.map(Self::register).transpose()?;
         let (answer, answered) = tokio::sync::oneshot::channel();
-        // Tokio builds its whole task for each type of work that it's given. In
-        // an app that was over 100 KB, so it always gets this one type.
+        // Each closure type handed to Tokio compiles another copy of its task
+        // code into the app, over 100 KB in all. A box is one type for every work.
         let work: Box<dyn FnOnce() + Send> = Box::new(move || {
             let _ = answer.send(work());
         });
