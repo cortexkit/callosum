@@ -58,3 +58,5 @@ mod two_daemon_e2e;
 mod vault_transport_guards;
 mod wan_acceptance;
 mod wan_mutating;
+#[cfg(windows)]
+mod windows_program_info;

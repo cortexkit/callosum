@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,6 +17,12 @@ struct HeadResolution {
 }
 
 fn main() {
+    // What Windows shows for the program: its name, version and icon.
+    embed(&Program {
+        file: "ck-callosum",
+        description: module_name("callosum"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     let manifest_dir =
         PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let lock_path = workspace_lock_path(&manifest_dir).expect("workspace Cargo.lock must exist");

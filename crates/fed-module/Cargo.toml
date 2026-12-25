@@ -114,6 +114,7 @@ hostname = "0.4"
 qrcode = { version = "0.14", default-features = false }
 
 [build-dependencies]
+cortexkit-windows-program-info = "0.1"
 sha2 = { workspace = true }
 
 # Serve mode re-raises SIGTERM after its logged teardown so the supervisor
@@ -147,7 +148,9 @@ cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "tes
 fed-app-stdio = { path = "../app-stdio" }
 snow = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
-cortexkit-test-support = "0.1.1"
+cortexkit-test-support = "0.1.19"
+# The build script is compiled into the integration tests on every system.
+cortexkit-windows-program-info = "0.1"
 # The end-to-end rigs spawn `ck-subc` with tokio::process. The feature was
 # reaching this crate through the now-removed subc-core dev-dep's own tokio
 # features; a test target's requirements are declared here, not inherited.
