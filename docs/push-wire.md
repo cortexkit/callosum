@@ -3875,6 +3875,7 @@ it.
 | `callosum.fleet_resync` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_record_status` | reserved:cingulate or direct caller | Never federated |
 | `callosum.fleet_record_status_watch` | reserved:cingulate or direct caller | Never federated |
+| `callosum.fleet_computers_read` | Direct caller (desktop app, `ck` terminal app) | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -5339,6 +5340,39 @@ others has the newest version.
 whatever their form or value is, and never counts them as a broken result. The bucket
 `fleet-records` has no such keys.
 
+#### What a computer tells the others about its service
+
+Each computer keeps one more key of its own in the bucket `fleet-record-results`, on the hub
+that it reads:
+
+| Key | Written by | Meaning |
+| --- | --- | --- |
+| `reads.<box id>` | the computer with this box id | "The CortexKit service here can read these forms of shared settings." |
+
+The value is a JSON object in exactly this form, without spaces between its parts:
+`{"reads":["fleet-setting-list/v1"]}`. The words are those that the service named in its last
+`HELLO_ACK`, in `subc_capabilities`, and that begin with `fleet-setting`. Its other capabilities
+aren't passed on. There are at most 16 words of at most 64 printable ASCII characters (space to
+`~`), sorted by their bytes, each one once. `{"reads":[]}` means that the service named no such
+word.
+
+- **When it's written:** whenever the hub has something else at this key. So a computer writes
+  after its start, after a new connection to its service, which can be another version by then,
+  and after a change of the hub or of the group. While it is outside its account, it writes
+  nothing.
+- **How it's read:** a value of any other form, or of more than 2,048 bytes, counts as if the
+  computer had said nothing. A word that the reader doesn't know is valid.
+- **A computer that is off** counts with what it left on this hub. On a new hub it has said
+  nothing until it is back.
+
+Nobody deletes these keys. After a step back to a Connected Devices without them, the last value
+stays, although the service may be older by then. A setting that such a service can't read is
+then refused there, `callosum.fleet_record_status` shows that, and the person can sign that
+setting alone.
+
+**Keys that begin with `reads.` aren't results either,** and they have nothing to do with the
+waiting after a return. Whoever reads this bucket passes over them.
+
 ### Second keys in the key book
 
 A device can have a second key, which signs without asking the person
@@ -5394,6 +5428,46 @@ Treat a `state` that you don't know as one without an answer.
 `callosum.fleet_record_status_watch` takes the same parameters and sends the
 same bare status object initially and on change. Both status operations are local
 and admit only `reserved:cingulate` or the direct caller.
+
+### Which computers can read a list of settings
+
+A person can confirm several shared settings with one signature. An older CortexKit service
+refuses such a list, and an app sees only the service of its own computer. So it asks Connected
+Devices about the others with `callosum.fleet_computers_read`, if that has
+`fleet-computers-read/v1` in its manifest's `capabilities.provides`. `params` must be exactly
+`{}`. The operation is a query without a watch, is never federated, and admits only the direct
+caller. The reply is a bare object:
+
+```json
+{"complete": true, "computers": [{"machine_id": "<32 hex>", "reads": ["fleet-setting-list/v1"]}]}
+```
+
+**The rule for a reader:** sign one list only if `complete` is `true` and every row has
+`fleet-setting-list/v1` in `reads`; otherwise, and when the read fails, sign one by one.
+
+| Member | Meaning |
+| --- | --- |
+| `computers` | This computer and every other one in the account's signed device list whose machine id is known here, sorted by `machine_id`. |
+| `reads` | The forms of shared settings that the computer's service said it can read, sorted. Absent if it hasn't said anything here, for example because its Connected Devices is older or because it hasn't been on since the hub changed. `[]` if it said something, but named none. Ignore words that you don't know. |
+| `complete` | Whether `computers` certainly has all of the person's computers. |
+
+`complete` is `false` if this computer is signed out or
+[outside its account](#a-computer-that-was-removed-from-its-account), if no device list has
+arrived since the last sign-in, if a row of that list couldn't be read, if the list doesn't have
+this computer, or if a computer in it isn't paired here, because only a pairing tells its machine
+id. Signed out or outside its account, a computer lists only itself.
+
+What another computer said comes from the hub
+([the keys](#what-a-computer-tells-the-others-about-its-service)). While the hub can't be
+reached, the rows of the others have no `reads`.
+
+| Error | When |
+| --- | --- |
+| `fed_not_authorized` | Any caller other than the direct one. |
+| `fed_bad_request` | `params` is missing or isn't `{}`. |
+| `fed_not_ready` | Connected Devices is still starting, or its store can't be read now. |
+
+Samples: [`fleet-computers-v1`](../test-vectors/fleet-computers-v1/README.md).
 
 ## Local producer operation: `callosum.push_submit`
 
@@ -5566,5 +5640,6 @@ the test-vector set that publishes them.
 | Named `callosum.fleet_resync` | `callosum.fleet_resync` takes an optional `request`, and the `fleet.records_caught_up` that answers it carries the same one. Without it both keep their bytes. Announced as `fleet-resync-request/v1`. |
 | Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
+| `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |

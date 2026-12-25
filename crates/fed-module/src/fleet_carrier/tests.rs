@@ -41,6 +41,8 @@ mod membership_tests;
 mod publish_tests;
 #[path = "removed_tests.rs"]
 mod removed_tests;
+#[path = "service_reads_tests.rs"]
+mod service_reads_tests;
 #[path = "settings_samples_tests.rs"]
 mod settings_samples_tests;
 #[path = "settings_tests.rs"]
@@ -467,6 +469,7 @@ struct Fixture {
     bucket: Arc<MemoryBucket>,
     guards: watch::Sender<Guards>,
     approvals_takes_taps: watch::Sender<bool>,
+    service_reads: watch::Sender<Option<Reads>>,
     calls: mpsc::UnboundedReceiver<(String, Value)>,
     _dir: TestDir,
 }
@@ -497,6 +500,7 @@ impl Fixture {
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
+        let (service_reads, service_receiver) = watch::channel(None);
         let bucket = Arc::new(MemoryBucket::new());
         let carrier = Arc::new(FleetCarrier {
             store,
@@ -506,6 +510,7 @@ impl Fixture {
             connections: Arc::new(NobodyConnected),
             guards: receiver,
             approvals_takes_taps: approvals_receiver,
+            service_reads: service_receiver,
             caller: Arc::new(FakeGuard(sender)),
             settings_daemon: None,
             identity: Arc::new(FakeIdentity(fleet.into())),
@@ -522,6 +527,7 @@ impl Fixture {
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
             lines: Mutex::default(),
+            broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
@@ -540,6 +546,7 @@ impl Fixture {
             bucket,
             guards,
             approvals_takes_taps,
+            service_reads,
             calls,
             _dir: dir,
         }

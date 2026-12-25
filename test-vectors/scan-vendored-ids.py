@@ -357,6 +357,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated push-submit-vectors-v3.5)",
         "source_path": "crates/fed-module/src/push_submit.rs",
     },
+    "test-vectors/fleet-computers-v1/README.md": {
+        "sha256": "56e253db07d5e44662d472c46c560507a153e38c258b0ce5d461fce1d9f5d222",
+        "source_repo": "callosum (fleet-computers-v1 vectors)",
+        "source_path": "test-vectors/fleet-computers-v1/README.md",
+    },
+    "test-vectors/fleet-computers-v1/SHA256SUMS": {
+        "sha256": "e1b76ba31240a5d552b25cd4a89c419f2a00a6c394515c0872ab3e377cf52e4b",
+        "source_repo": "callosum (fleet-computers-v1 vectors)",
+        "source_path": "test-vectors/fleet-computers-v1/SHA256SUMS",
+    },
+    "test-vectors/fleet-computers-v1/cases.json": {
+        "sha256": "8df379e6501c9b89916f8c6093029bd2d977e751e9415b7c210bed5e1dcf0271",
+        "source_repo": "callosum (production-generated fleet-computers-v1 vectors)",
+        "source_path": "crates/fed-module/src/fleet_carrier/service_reads_tests.rs",
+    },
     "test-vectors/fleet-record-status-v1/README.md": {
         "sha256": "ec9d33fbfedd33d9e17373ad9493a233f3de7367ba10ec8a527738f46eade460",
         "source_repo": "callosum (fleet-record-status-v1 vectors)",

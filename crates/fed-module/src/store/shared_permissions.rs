@@ -21,6 +21,10 @@ pub(crate) const OUTSIDE_SHARED_PERMISSIONS: &str = "outside_shared_permissions"
 /// computer has read what the others have.
 pub(crate) const CATCHING_UP_AFTER_RETURN: &str = "catching_up_after_return";
 
+/// Kept in the enrollment state table while the stored device list of the account came after the
+/// last sign-in and every row of it could be read.
+pub(crate) const DEVICE_LIST_IS_WHOLE: &str = "device_list_is_whole";
+
 /// The group that this computer was in when it was removed.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +76,16 @@ pub(crate) struct SharedStanding {
     /// The other computers in the account of the return. `None` if that isn't known, and while
     /// this computer isn't catching up.
     pub other_computers: Option<Vec<PublicKey>>,
+}
+
+/// The account's computers by its device list.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AccountComputers {
+    /// Those besides this one, whether they are paired here or not.
+    pub others: Vec<PublicKey>,
+    /// Whether no computer can be missing: the list came after the last sign-in, every row of it
+    /// could be read, and it has this computer.
+    pub is_whole: bool,
 }
 
 /// The vault's last answer about the group in this run: `Some(None)` for "in no group", and
@@ -162,6 +176,14 @@ fn other_computers(
     if !super::pairing::bound(conn)? {
         return Ok(None);
     }
+    listed_computers(conn, own)
+}
+
+/// The computers besides `own` in the stored device list. `None` if a key in it can't be read.
+fn listed_computers(
+    conn: &rusqlite::Connection,
+    own: PublicKey,
+) -> rusqlite::Result<Option<Vec<PublicKey>>> {
     let mut others = Vec::new();
     let mut query = conn.prepare_cached(
         "SELECT d.peer_pubkey_hex, p.capabilities FROM qr_account_devices d
@@ -185,9 +207,33 @@ fn other_computers(
     Ok(Some(others))
 }
 
+fn account_computers(conn: &rusqlite::Connection) -> rusqlite::Result<Option<AccountComputers>> {
+    if is_outside(conn)? || !super::pairing::bound(conn)? {
+        return Ok(None);
+    }
+    let Some(own) = own_key(conn)? else {
+        return Ok(None);
+    };
+    let Some(others) = listed_computers(conn, own)? else {
+        return Ok(None);
+    };
+    let has_own: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qr_account_devices WHERE peer_pubkey_hex = ?1)",
+        [own.to_hex()],
+        |row| row.get(0),
+    )?;
+    let is_whole = has_own && read_field(conn, DEVICE_LIST_IS_WHOLE)?.is_some();
+    Ok(Some(AccountComputers { others, is_whole }))
+}
+
 /// Note that a device list of the account in force was stored in this transaction. `complete` is
 /// whether every row of it could be read: one that couldn't may be another computer.
 pub(super) fn note_device_list(tx: &rusqlite::Connection, complete: bool) -> rusqlite::Result<()> {
+    if !complete {
+        delete(tx, DEVICE_LIST_IS_WHOLE)?;
+    } else if read_field(tx, DEVICE_LIST_IS_WHOLE)?.is_none() {
+        write_fields(tx, &[(DEVICE_LIST_IS_WHOLE, true.into())])?;
+    }
     let Some(mut state) = catching_up(tx)? else {
         return Ok(());
     };
@@ -225,8 +271,9 @@ pub(super) fn end_by_sign_in(
     tx: &rusqlite::Connection,
     account_id: Option<&serde_json::Value>,
 ) -> rusqlite::Result<bool> {
+    // The device list that is stored now came before this sign-in.
+    delete(tx, DEVICE_LIST_IS_WHOLE)?;
     let Some(outside) = read_field(tx, OUTSIDE_SHARED_PERMISSIONS)? else {
-        // The device list that is stored now came before this sign-in.
         if let Some(mut state) = catching_up(tx)?.filter(|state| state.list_is_known) {
             state.list_is_known = false;
             write_catching_up(tx, &state)?;
@@ -272,6 +319,12 @@ impl FedStore {
                 other_computers,
             })
         })
+    }
+
+    /// `None` while this computer is signed out or outside its account, and before the account's
+    /// device list has arrived.
+    pub(crate) fn account_computers(&self) -> Result<Option<AccountComputers>, StoreError> {
+        self.store.with_read(account_computers)
     }
 
     /// End the catching up that has this nonce. A later one, after another removal, stays.

@@ -121,7 +121,8 @@ pub(crate) use enrollment::{DELETED_ACCOUNT, PAIRINGS_BEFORE_REJOIN, REMOVED_FRO
 #[path = "store/shared_permissions.rs"]
 mod shared_permissions;
 pub(crate) use shared_permissions::{
-    ConnectedHub, SharedStanding, CATCHING_UP_AFTER_RETURN, OUTSIDE_SHARED_PERMISSIONS,
+    ConnectedHub, SharedStanding, CATCHING_UP_AFTER_RETURN, DEVICE_LIST_IS_WHOLE,
+    OUTSIDE_SHARED_PERMISSIONS,
 };
 
 /// Counter block size: one durable write per 1024 mints.

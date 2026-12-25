@@ -1,0 +1,195 @@
+{
+  "cases": [
+    {
+      "caller": "direct",
+      "name": "only_computer",
+      "reply": {
+        "complete": true,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "other_never_said",
+      "reply": {
+        "complete": true,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          },
+          {
+            "machine_id": "0000000000000000000000000000000b"
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "other_reads_no_list",
+      "reply": {
+        "complete": true,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          },
+          {
+            "machine_id": "0000000000000000000000000000000b",
+            "reads": []
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "both_read_lists",
+      "reply": {
+        "complete": true,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          },
+          {
+            "machine_id": "0000000000000000000000000000000b",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "other_with_an_unknown_word",
+      "reply": {
+        "complete": true,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          },
+          {
+            "machine_id": "0000000000000000000000000000000b",
+            "reads": [
+              "fleet-setting-later/v9",
+              "fleet-setting-list/v1"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "a_computer_not_paired_here",
+      "reply": {
+        "complete": false,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          },
+          {
+            "machine_id": "0000000000000000000000000000000b",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "signed_out",
+      "reply": {
+        "complete": false,
+        "computers": [
+          {
+            "machine_id": "0000000000000000000000000000000a",
+            "reads": [
+              "fleet-setting-list/v1"
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "params must be an empty object"
+      },
+      "name": "params_not_empty",
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {
+          "machine_id": "0000000000000000000000000000000a"
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "wrong_caller",
+      "request": {
+        "method": "callosum.fleet_computers_read",
+        "params": {}
+      }
+    }
+  ],
+  "line": {
+    "bucket": "fleet-record-results",
+    "key": "reads.0000000000000000000000000000000a",
+    "value": "{\"reads\":[\"fleet-setting-list/v1\"]}"
+  },
+  "version": "fleet-computers-v1"
+}

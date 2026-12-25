@@ -24,8 +24,8 @@ use fed_core::identity::PublicKey;
 use serde_json::Value;
 
 use super::{
-    protocol::id_hex, publish::PublishError, BucketEntry, FleetBucket, FleetCarrier, FleetLease,
-    HubLink,
+    protocol::id_hex, publish::PublishError, service_reads::ReadsLines, BucketEntry, FleetBucket,
+    FleetCarrier, FleetLease, HubLink,
 };
 use crate::{
     blocking::run_blocking,
@@ -127,6 +127,8 @@ pub(super) struct Lines {
     requests: BTreeMap<String, Line>,
     /// By the box ids of the returned computer and of the one that answers.
     answers: BTreeMap<(String, String), Line>,
+    /// What the CortexKit service of each computer can read. No part of the catching up.
+    pub(super) reads: ReadsLines,
 }
 
 fn value_of(nonce: &str) -> Vec<u8> {
@@ -199,21 +201,32 @@ impl<'a> LinesWatch<'a> {
             link,
             ..Lines::default()
         };
-        entries.retain(|entry| !lines.apply(entry));
+        entries.retain(|entry| !lines.apply(entry) && !lines.reads.apply(entry));
         *carrier.lines.lock().unwrap_or_else(|p| p.into_inner()) = Some(lines);
         let watch = Self(carrier);
         watch.tell();
+        carrier.log_broken_reads();
         watch
     }
 
     /// Takes the lines out of a batch of changes.
     pub(super) fn follow(&self, entries: &mut Vec<BucketEntry>) {
-        let before = entries.len();
+        let (mut catch_up, mut reads) = (false, false);
         if let Some(lines) = &mut *self.0.lines.lock().unwrap_or_else(|p| p.into_inner()) {
-            entries.retain(|entry| !lines.apply(entry));
+            entries.retain(|entry| {
+                let (is_catch_up, is_reads) = (lines.apply(entry), lines.reads.apply(entry));
+                catch_up |= is_catch_up;
+                reads |= is_reads;
+                !is_catch_up && !is_reads
+            });
         }
-        if entries.len() != before {
+        if catch_up {
             self.tell();
+        } else if reads {
+            self.0.lines_wanted.notify_one();
+        }
+        if reads {
+            self.0.log_broken_reads();
         }
     }
 
@@ -231,10 +244,10 @@ impl Drop for LinesWatch<'_> {
 }
 
 /// The other computers that are paired here, with their box ids.
-struct Paired(Vec<(PublicKey, String)>);
+pub(super) struct Paired(Vec<(PublicKey, String)>);
 
 impl Paired {
-    fn box_id(&self, computer: &PublicKey) -> Option<&String> {
+    pub(super) fn box_id(&self, computer: &PublicKey) -> Option<&String> {
         let (_, id) = self.0.iter().find(|(key, _)| key == computer)?;
         Some(id)
     }
@@ -315,7 +328,7 @@ impl FleetCarrier {
         Ok((has_witness || all_were_away()).then_some(answers))
     }
 
-    fn paired_box_ids(&self) -> Result<Paired, String> {
+    pub(super) fn paired_box_ids(&self) -> Result<Paired, String> {
         let computers = self
             .store
             .paired_computers(|id| id != self.machine, false)
@@ -328,7 +341,7 @@ impl FleetCarrier {
         ))
     }
 
-    fn lines_over(&self, link: Option<&HubLink>) -> Option<Lines> {
+    pub(super) fn lines_over(&self, link: Option<&HubLink>) -> Option<Lines> {
         let lines = self.lines.lock().unwrap_or_else(|p| p.into_inner());
         lines
             .clone()
@@ -342,14 +355,24 @@ impl FleetCarrier {
         let mut standing = signals.subscribe_shared_permissions();
         let mut hub = signals.subscribe_hub();
         let mut pairing = signals.subscribe_pairing();
+        let mut service = self.service_reads.clone();
         loop {
             let mut retry = None;
+            service.borrow_and_update();
             if let Some(lease) = self.active() {
-                let kept = tokio::select! {
-                    biased;
-                    () = lease.cancelled.cancelled() => Ok(()),
-                    kept = self.keep_lines(&lease, bucket.as_ref()) => kept,
+                let keep = async {
+                    let reads = self.keep_own_reads(&lease, bucket.as_ref()).await;
+                    (reads, self.keep_lines(&lease, bucket.as_ref()).await)
                 };
+                let (reads, kept) = tokio::select! {
+                    biased;
+                    () = lease.cancelled.cancelled() => (Ok(()), Ok(())),
+                    kept = keep => kept,
+                };
+                if let Err(error) = reads {
+                    tracing::debug!(target: "runtime", %error, "could not tell the person's other computers what the CortexKit service here can read; trying again soon");
+                    retry = Some(LINES_RETRY);
+                }
                 if let Err(error) = kept {
                     tracing::debug!(target: "runtime", %error, "could not finish catching up a computer that came back to the account; trying again soon");
                     retry = Some(LINES_RETRY);
@@ -360,6 +383,7 @@ impl FleetCarrier {
                 _ = standing.changed() => {},
                 _ = hub.changed() => {},
                 _ = pairing.changed() => {},
+                Ok(()) = service.changed() => {},
                 () = async {
                     match retry {
                         Some(delay) => tokio::time::sleep(delay).await,
