@@ -7,7 +7,7 @@ pub(crate) struct HubInventory {
     pub(crate) conflicts: BTreeMap<String, String>,
 }
 
-fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>> {
+pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>> {
     conn.query_row(
         "SELECT kind, fingerprint, generation, set_by, spki_sha256, leaf_port FROM hub WHERE singleton = 1",
         [],
@@ -245,6 +245,20 @@ impl FedStore {
         #[cfg(test)]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(read)
+    }
+
+    /// The computers that have named the same hub as this one since they were
+    /// paired. Until the next choice that is the hub they use.
+    pub(crate) fn hub_joined(&self) -> Result<Vec<PublicKey>, StoreError> {
+        let keys: Vec<String> = self.store.with_read(|conn| {
+            conn.prepare_cached("SELECT peer_key_hex FROM hub_joined")?
+                .query_map([], |row| row.get(0))?
+                .collect()
+        })?;
+        Ok(keys
+            .iter()
+            .filter_map(|key| PublicKey::from_hex(key).ok())
+            .collect())
     }
 
     pub(crate) fn hub_inventory(&self) -> Result<HubInventory, StoreError> {

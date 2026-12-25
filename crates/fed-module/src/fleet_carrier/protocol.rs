@@ -27,7 +27,14 @@ pub(super) fn held_by_guards(kind: Kind) -> bool {
     )
 }
 
-/// The same question about a record's key in the bucket.
+/// Whether a record of this kind ends or forbids a permission, or ends such a
+/// ban. This computer keeps these for the whole group: a lost grant only leaves
+/// a permission out, but without a lost revoke or deny one counts that mustn't.
+pub(super) fn is_removal(kind: Kind) -> bool {
+    matches!(kind, Kind::Revoke | Kind::Deny | Kind::DenyLift)
+}
+
+/// Whether the record under this key of the bucket is one that guards keep.
 pub(super) fn key_held_by_guards(key: &str) -> bool {
     ["grant.", "revoke.", "deny.", "lift."]
         .iter()

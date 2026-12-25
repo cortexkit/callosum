@@ -12,10 +12,11 @@ use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+    catch_up::{Footing, LinesWatch},
     inventory::{Delivery, Inventory, Sweep, DELIVERY_RETRY},
     protocol::{key_held_by_guards, Meta},
     settings::{DeliveryError, SettingsAttempt, SettingsSweep},
-    Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards,
+    Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards, HubLink,
 };
 use crate::blocking::run_blocking;
 
@@ -50,6 +51,7 @@ impl FleetCarrier {
                     self.drive_hub(),
                     self.drive_outbox(),
                     self.drive_republish(),
+                    self.drive_lines(),
                     self.track_keys(),
                     self.membership.run(),
                 );
@@ -218,27 +220,39 @@ impl FleetCarrier {
         let Some(bucket) = &self.bucket else { return };
         let mut requested = self.cut_requested.subscribe();
         let mut guards = self.guards.clone();
+        let mut standing = self.store.management_signals.subscribe_shared_permissions();
         let mut cuts = 0;
         let inventory = Arc::<Mutex<Inventory>>::default();
         loop {
             requested.borrow_and_update();
+            standing.borrow_and_update();
             let registrations = guards.borrow_and_update().clone();
             if let Some(lease) = self.active() {
                 cuts += 1;
                 let run = async {
+                    let link = bucket.link(&lease.id);
+                    let footing = self.read_footing(link.clone()).await?;
                     let cut = bucket.watch(&lease.id, Bucket::Records, "").await?;
-                    self.record_cut(&lease, &registrations, cut, (cuts, inventory.clone()))
+                    if bucket.link(&lease.id) != link {
+                        return Err("the hub connection changed before the cut".into());
+                    }
+                    let inventory = (cuts, inventory.clone());
+                    self.record_cut(&lease, &registrations, cut, inventory, footing)
                         .await
                 };
                 tokio::select! {
                     biased;
                     _ = requested.changed() => continue,
                     _ = guards.changed() => continue,
+                    _ = standing.changed() => continue,
                     () = lease.cancelled.cancelled() => continue,
-                    result = run => if let Err(error) = result { log_records_watch_end(&error); },
+                    result = run => match result {
+                        Ok(()) => continue,
+                        Err(error) => log_records_watch_end(&error),
+                    },
                 }
             }
-            tokio::select! { _ = requested.changed() => {}, _ = guards.changed() => {}, () = tokio::time::sleep(REOPEN) => {} }
+            tokio::select! { _ = requested.changed() => {}, _ = guards.changed() => {}, _ = standing.changed() => {}, () = tokio::time::sleep(REOPEN) => {} }
         }
     }
 
@@ -249,7 +263,12 @@ impl FleetCarrier {
             requested.borrow_and_update();
             if let Some(lease) = self.active() {
                 let run = async {
-                    let cut = bucket.watch(&lease.id, Bucket::Results, "").await?;
+                    let link = bucket.link(&lease.id);
+                    let mut cut = bucket.watch(&lease.id, Bucket::Results, "").await?;
+                    if bucket.link(&lease.id) != link {
+                        return Err("the hub connection changed before the cut".into());
+                    }
+                    let lines = LinesWatch::new(self, link, &mut cut.entries);
                     self.observe_results(&lease, cut.entries).await?;
                     let mut changes = cut.changes;
                     while let Some(entry) = changes.next().await {
@@ -262,7 +281,10 @@ impl FleetCarrier {
                                 None => break None,
                             }
                         };
-                        self.observe_results(&lease, batch).await?;
+                        lines.follow(&mut batch);
+                        if !batch.is_empty() {
+                            self.observe_results(&lease, batch).await?;
+                        }
                         if let Some(end) = end {
                             return end;
                         }
@@ -313,16 +335,18 @@ impl FleetCarrier {
     /// Follow the record bucket from one cut until its watch ends, handing
     /// each guard its records. Guards and the daemon work on their own, so a
     /// guard that hangs holds up neither the others nor the reading of the hub.
+    /// Returns without an error if a fresh cut has to begin at once.
     async fn record_cut(
         self: &Arc<Self>,
         lease: &FleetLease,
         guards: &Guards,
         cut: super::BucketCut,
         inventory: (u64, Arc<Mutex<Inventory>>),
+        mut footing: Footing,
     ) -> Result<(), String> {
         let through = cut.through;
         let mut changes = cut.changes;
-        let hub_keys = HubKeys::new(self, &cut.entries);
+        let hub_keys = HubKeys::new(self, footing.link.clone(), &cut.entries);
         let mut loaded = Some(cut.entries);
         let mut updates = Vec::new();
         let mut lanes = BTreeMap::<String, GuardLane>::new();
@@ -335,6 +359,13 @@ impl FleetCarrier {
             while let Some(next) = changes.next().now_or_never() {
                 updates.push(hub_keys.follow(next)?);
             }
+            // "Caught up" is sent only after a guard has answered all of the cut,
+            // so this is the end of the catching up after a return.
+            if let Some(nonce) = footing.to_finish().filter(|_| all_told(guards, &lanes)) {
+                self.finish_catching_up(nonce).await?;
+                footing.finished();
+                self.lines_wanted.notify_one();
+            }
             let swept_at = Instant::now();
             let sweep = self
                 .sweep_records(
@@ -346,6 +377,7 @@ impl FleetCarrier {
                     settings.busy || lanes.values().any(|lane| lane.busy),
                 )
                 .await?;
+            let now = self.read_footing(footing.link.clone()).await?;
             if sweep.changed {
                 self.signal();
             }
@@ -355,7 +387,14 @@ impl FleetCarrier {
                 updates.push(hub_keys.follow(next)?);
                 continue;
             }
+            if !footing.carries(&now) {
+                return Ok(());
+            }
             let mut wake = Instant::now() + sweep.next_check;
+            if let Some(next) = now.next_check() {
+                wake = wake.min(swept_at + next);
+            }
+            let tells_caught_up = footing.allows_caught_up(&now);
             let mut offered = BTreeMap::<String, Vec<Delivery>>::new();
             for delivery in sweep.deliveries {
                 offered
@@ -378,13 +417,17 @@ impl FleetCarrier {
                 if !batch.is_empty() {
                     lane.busy = true;
                     work.spawn(carrier.deliver_batch(lease, guard.module.clone(), batch));
-                } else if !lane.caught_up && !sweep.blocked.contains(&guard.module) {
+                } else if tells_caught_up
+                    && !lane.caught_up
+                    && !sweep.blocked.contains(&guard.module)
+                {
                     if let Some(until) = lane.caught_up_pause.until() {
                         wake = wake.min(until);
                         continue;
                     }
                     lane.busy = true;
-                    work.spawn(carrier.tell_caught_up(lease, guard.clone(), through));
+                    let footing = footing.clone();
+                    work.spawn(carrier.tell_caught_up(lease, guard.clone(), through, footing));
                 }
             }
             if self.settings_available() {
@@ -410,7 +453,11 @@ impl FleetCarrier {
                             self.signal();
                         }
                         Done::CaughtUp { module, sent } => {
-                            lanes.entry(module).or_default().finish_caught_up(&sent);
+                            let lane = lanes.entry(module).or_default();
+                            match sent {
+                                Some(sent) => lane.finish_caught_up(&sent),
+                                None => lane.busy = false,
+                            }
                         }
                         Done::Settings(attempt, result) => settings.finish(attempt, result),
                     }
@@ -498,11 +545,21 @@ impl FleetCarrier {
         lease: FleetLease,
         guard: Guard,
         through: u64,
+        footing: Footing,
     ) -> Result<Done, String> {
         // A watch can wait silently for a lost bucket to return.
         // Require a live read before telling a guard its records are caught up.
         let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
         bucket.get(&lease.id, Bucket::Records, "revoke").await?;
+        // That read took time, and this computer can have been removed from its
+        // account, or its hub can have changed, since the check before it.
+        let now = self.read_footing(bucket.link(&lease.id)).await?;
+        if now.link != footing.link || !footing.allows_caught_up(&now) {
+            return Ok(Done::CaughtUp {
+                module: guard.module,
+                sent: None,
+            });
+        }
         // The guard may adopt a new fleet while this call is in flight; naming
         // the cut's fleet lets it ignore a caught-up that belongs to the old one.
         let params = json!({"through":through, "fleet_id":lease.id});
@@ -515,8 +572,16 @@ impl FleetCarrier {
         }
         Ok(Done::CaughtUp {
             module: guard.module,
-            sent: sent.map(drop),
+            sent: Some(sent.map(drop)),
         })
+    }
+
+    async fn finish_catching_up(self: &Arc<Self>, nonce: String) -> Result<(), String> {
+        let store = self.store.clone();
+        run_blocking("end catching up", move || store.finish_catching_up(&nonce))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
     }
 
     pub(super) fn begin_delivery(
@@ -603,6 +668,13 @@ struct GuardLane {
     /// Holds back only the next caught-up. A guard that refuses one is there, so
     /// a new record goes out at once.
     caught_up_pause: Pause,
+}
+
+/// Whether there is a ready guard, and every one has heard that it has all records.
+fn all_told(guards: &Guards, lanes: &BTreeMap<String, GuardLane>) -> bool {
+    let mut ready = guards.values().filter(|guard| guard.ready).peekable();
+    ready.peek().is_some()
+        && ready.all(|guard| lanes.get(&guard.module).is_some_and(|lane| lane.caught_up))
 }
 
 /// A wait that doubles with each failure in a row.
@@ -712,7 +784,8 @@ enum Done {
     },
     CaughtUp {
         module: String,
-        sent: Result<(), GuardError>,
+        /// `None` if it wasn't sent, because it no longer held.
+        sent: Option<Result<(), GuardError>>,
     },
     Settings(SettingsAttempt, Result<(), DeliveryError>),
 }
@@ -721,27 +794,36 @@ enum Done {
 /// as a cut is followed.
 struct HubKeys<'a>(&'a FleetCarrier);
 
+pub(super) struct HeldKeys {
+    /// The link that the cut came over.
+    pub link: Option<HubLink>,
+    pub keys: BTreeSet<String>,
+}
+
 impl<'a> HubKeys<'a> {
-    fn new(carrier: &'a FleetCarrier, entries: &[BucketEntry]) -> Self {
+    fn new(carrier: &'a FleetCarrier, link: Option<HubLink>, entries: &[BucketEntry]) -> Self {
         let keys = entries
             .iter()
             .filter(|entry| entry.bytes.is_some() && key_held_by_guards(&entry.key))
             .map(|entry| entry.key.clone())
             .collect();
-        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(keys);
+        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldKeys { link, keys });
         carrier.republish.notify_one();
+        carrier.lines_wanted.notify_one();
         Self(carrier)
     }
 
     fn follow(&self, next: Option<Result<BucketEntry, String>>) -> Result<BucketEntry, String> {
         let entry = next.ok_or("fleet records watch ended")??;
         if key_held_by_guards(&entry.key) {
-            let mut keys = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
-            let keys = keys.get_or_insert_default();
+            let mut held = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(held) = held.as_mut() else {
+                return Ok(entry);
+            };
             if entry.bytes.is_some() {
-                keys.insert(entry.key.clone());
+                held.keys.insert(entry.key.clone());
             } else {
-                keys.remove(&entry.key);
+                held.keys.remove(&entry.key);
                 self.0.republish.notify_one();
             }
         }

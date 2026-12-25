@@ -753,6 +753,9 @@ impl FedStore {
                 }
             }
             pairing::snapshot(tx, rows, names, binding)?;
+            if pairing::binding_matches(tx, binding)? {
+                shared_permissions::note_device_list(tx, retained.is_empty())?;
+            }
             let own_name = own
                 .filter(|own| present.contains(own))
                 .and_then(|own| names.iter().find(|(key, _)| *key == own).copied());

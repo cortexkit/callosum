@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
+    inventory::judge_removal,
     protocol::{decode_any, decode_held, held_by_guards, Meta},
     status::verify_slot,
     Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
@@ -484,8 +485,9 @@ impl FleetCarrier {
         Ok(signed)
     }
 
-    /// Put back records the hub lost and a guard here still holds: hourly, when
-    /// a key is deleted, and after every new cut or guard change.
+    /// Put back records the hub lacks and this computer or a guard here still
+    /// has: hourly, when a key is deleted, and after every new cut or guard
+    /// change.
     pub(super) async fn drive_republish(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
         if self.signer.is_none() {
@@ -495,15 +497,19 @@ impl FleetCarrier {
         loop {
             let registrations = guards.borrow_and_update().clone();
             let outcome = if let Some(lease) = self.active() {
-                let passes = registrations
+                let guards = registrations
                     .values()
                     .map(|guard| self.republish_held(&lease, bucket.as_ref(), guard));
+                let pass = async {
+                    let kept = self.put_back_removals(&lease, bucket.as_ref()).await;
+                    let held = futures_util::future::join_all(guards).await;
+                    kept?;
+                    held.into_iter().try_for_each(|pass| pass.map(drop))
+                };
                 tokio::select! {
                     biased;
                     () = lease.cancelled.cancelled() => continue,
-                    passes = futures_util::future::join_all(passes) => {
-                        passes.into_iter().collect::<Result<(), String>>()
-                    }
+                    outcome = pass => outcome,
                 }
             } else {
                 Ok(())
@@ -526,20 +532,77 @@ impl FleetCarrier {
     /// Whether the hub lacks a key, or `None` while no watch can tell.
     pub(super) fn hub_lacks(&self, key: &str) -> Option<bool> {
         let keys = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
-        keys.as_ref().map(|keys| !keys.contains(key))
+        keys.as_ref().map(|held| !held.keys.contains(key))
     }
 
-    async fn republish_held(
+    /// Put back the revokes, denies and lifts that this computer has seen on any
+    /// hub of its group and that this one lacks. The guards here hold only those
+    /// that name this computer. Returns whether the hub certainly has all of them.
+    pub(super) async fn put_back_removals(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        bucket: &dyn FleetBucket,
+    ) -> Result<bool, String> {
+        let (store, fleet) = (self.store.clone(), lease.id.clone());
+        let kept = run_blocking("read kept removals", move || store.fleet_removals(&fleet))
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+        for (key, hash, verified) in kept {
+            match self.hub_lacks(&key) {
+                Some(true) => {}
+                Some(false) => continue,
+                // The next cut asks again.
+                None => return Ok(false),
+            }
+            let (carrier, lease_, key_) = (self.clone(), lease.clone(), key.clone());
+            let container = run_blocking("read a kept removal", move || {
+                let container = carrier
+                    .store
+                    .fleet_removal_container(&lease_.id, &key_, &hash)
+                    .map_err(|error| error.to_string())?;
+                // The signer's key can have come since, and show a forgery. Its
+                // key in the bucket belongs to the genuine record.
+                let now = fed_core::time::now_ms();
+                let refused = match &container {
+                    Some(bytes) if !verified => {
+                        judge_removal(&lease_, &carrier.book()?, now, &carrier.machine, bytes)
+                            .is_none()
+                    }
+                    _ => false,
+                };
+                Ok::<_, String>(container.filter(|_| !refused))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            let Some(container) = container else { continue };
+            match bucket
+                .create_or_same(&lease.id, Bucket::Records, &key, container)
+                .await
+            {
+                Ok(()) | Err(BucketWriteError::DifferentBytes) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Put back what this guard holds and the hub lacks. Returns whether the
+    /// guard named everything and the hub certainly has all of it.
+    pub(super) async fn republish_held(
         &self,
         lease: &FleetLease,
         bucket: &dyn FleetBucket,
         guard: &Guard,
-    ) -> Result<(), String> {
-        let holds_records = guard.kinds.iter().any(|kind| held_by_guards(*kind));
-        // The next cut asks again.
-        if !guard.ready || !holds_records || self.hub_lacks("").is_none() {
-            return Ok(());
+    ) -> Result<bool, String> {
+        if !guard.kinds.iter().any(|kind| held_by_guards(*kind)) {
+            return Ok(true);
         }
+        // The next cut asks again.
+        if !guard.ready || self.hub_lacks("").is_none() {
+            return Ok(false);
+        }
+        let mut complete = true;
         let mut cursors = BTreeSet::new();
         let mut params = json!({});
         loop {
@@ -547,7 +610,7 @@ impl FleetCarrier {
                 Ok(reply) => reply,
                 Err(error) => {
                     tracing::debug!(target: "runtime", guard = %guard.module, %error, "could not read held fleet records");
-                    return Ok(());
+                    return Ok(false);
                 }
             };
             for entry in reply["containers_b64url"].as_array().into_iter().flatten() {
@@ -570,21 +633,22 @@ impl FleetCarrier {
                 match self.hub_lacks(&key) {
                     Some(true) => {}
                     Some(false) => continue,
-                    None => return Ok(()),
+                    None => return Ok(false),
                 }
                 match bucket
                     .create_or_same(&lease.id, Bucket::Records, &key, bytes)
                     .await
                 {
-                    Ok(()) | Err(BucketWriteError::Race | BucketWriteError::DifferentBytes) => {}
+                    Ok(()) | Err(BucketWriteError::DifferentBytes) => {}
+                    Err(BucketWriteError::Race) => complete = false,
                     Err(error) => return Err(error.to_string()),
                 }
             }
             let Some(cursor) = reply["next_cursor"].as_str() else {
-                return Ok(());
+                return Ok(complete);
             };
             if !cursors.insert(cursor.to_owned()) {
-                return Ok(());
+                return Ok(false);
             }
             params = json!({"cursor":cursor});
         }

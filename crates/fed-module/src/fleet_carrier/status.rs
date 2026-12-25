@@ -65,6 +65,12 @@ impl Results {
         self.raw.insert(entry.key, bytes);
     }
 
+    /// Whether there is no result from any computer.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.confirmed.is_empty()
+    }
+
     pub(super) fn recheck(&mut self, lease: &FleetLease, keys: &FleetKeyBook) {
         let raw = std::mem::take(&mut self.raw);
         for (slot, bytes) in &raw {

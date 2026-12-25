@@ -7,6 +7,19 @@ pub(crate) struct SeenFleetContainer<'a> {
     pub record: Option<(&'a str, &'a str, &'a str, &'a [u8])>,
 }
 
+/// A revoke, deny or lift that this computer has seen on a hub of its group.
+pub(crate) struct FleetRemoval<'a> {
+    pub key: &'a str,
+    pub hash: &'a str,
+    pub container: &'a [u8],
+    /// Whether its signature was checked here.
+    pub is_checked: bool,
+}
+
+/// How many containers of one group are kept whose signature can't be checked here. Anyone who
+/// can write the hub can make them.
+const UNVERIFIED_REMOVALS: i64 = 256;
+
 pub(crate) struct FleetReportWrite<'a> {
     pub answer: &'a cortexkit_fleet_records::result::ResultRecord,
     pub answer_bytes: &'a [u8],
@@ -226,6 +239,77 @@ impl FedStore {
             }
             tx.commit()?;
             Ok(changed != 0)
+        })
+    }
+
+    /// Keep these for good, in one transaction. One that is known already only becomes verified.
+    pub(crate) fn fleet_keep_removals(
+        &self,
+        fleet: &str,
+        removals: &[FleetRemoval<'_>],
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            let mut verified = tx.prepare(
+                "INSERT INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
+                 VALUES (?1, ?2, ?3, ?4, 1)
+                 ON CONFLICT(fleet_id, bucket_key, container_hash) DO UPDATE SET verified = 1
+                 WHERE verified = 0",
+            )?;
+            let mut unverified = tx.prepare(
+                "INSERT OR IGNORE INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
+                 SELECT ?1, ?2, ?3, ?4, 0 WHERE (
+                     SELECT COUNT(*) FROM fleet_removals WHERE fleet_id = ?1 AND verified = 0) < ?5",
+            )?;
+            for row in removals {
+                let (key, hash, container) = (row.key, row.hash, row.container);
+                if row.is_checked {
+                    verified.execute(rusqlite::params![fleet, key, hash, container])?;
+                } else {
+                    unverified.execute(rusqlite::params![
+                        fleet,
+                        key,
+                        hash,
+                        container,
+                        UNVERIFIED_REMOVALS
+                    ])?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// The key and hash of every kept removal, and whether it is verified. Those come first, so
+    /// that a genuine one takes its key before a forged one can.
+    pub(crate) fn fleet_removals(
+        &self,
+        fleet: &str,
+    ) -> Result<Vec<(String, String, bool)>, StoreError> {
+        self.store.with_read(|conn| {
+            conn.prepare_cached(
+                "SELECT bucket_key, container_hash, verified FROM fleet_removals WHERE fleet_id = ?1
+                 ORDER BY verified DESC, bucket_key, container_hash",
+            )?
+            .query_map([fleet], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect()
+        })
+    }
+
+    pub(crate) fn fleet_removal_container(
+        &self,
+        fleet: &str,
+        key: &str,
+        hash: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT container FROM fleet_removals
+                 WHERE fleet_id = ?1 AND bucket_key = ?2 AND container_hash = ?3",
+                [fleet, key, hash],
+                |row| row.get(0),
+            )
+            .optional()
         })
     }
 
@@ -721,7 +805,12 @@ impl FedStore {
     pub(crate) fn fleet_drop_others(&self, fleet: Option<&str>) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            for table in ["fleet_outbox", "fleet_answers", "fleet_containers_seen"] {
+            for table in [
+                "fleet_outbox",
+                "fleet_answers",
+                "fleet_containers_seen",
+                "fleet_removals",
+            ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE ?1 IS NULL OR fleet_id != ?1"),
                     [fleet],

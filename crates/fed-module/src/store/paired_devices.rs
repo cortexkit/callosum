@@ -49,6 +49,7 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
         DROP TRIGGER presence_opt_in_key_replace;
         DROP TABLE presence_opt_ins;
         DROP TABLE fleet_record_keys_seen;
+        DROP TABLE fleet_removals;
         DROP TABLE fleet_outbox;
         DROP TABLE fleet_answers;
         DROP TABLE fleet_containers_seen;
