@@ -45,6 +45,8 @@ struct Checked {
     /// For a revoke, deny or lift of this fleet that isn't refused, whether its
     /// signature was checked.
     removal: Option<bool>,
+    /// A verified grant or revoke that names only other computers.
+    for_others: bool,
     /// When a container from the future is worth checking again.
     recheck_at_ms: Option<u64>,
 }
@@ -212,6 +214,9 @@ pub(super) struct Sweep {
     /// Revokes, denies and lifts first, so that nothing that ends or forbids a
     /// permission waits behind grants.
     pub deliveries: Vec<Delivery>,
+    /// Grants and revokes for other computers only, for the guards that list
+    /// them, in the same order. No guard waits for these.
+    pub for_others: Vec<Delivery>,
     pub settings: SettingsSweep,
     pub next_check: Duration,
     pub changed: bool,
@@ -224,6 +229,8 @@ pub(super) struct Delivery {
     pub bytes: Vec<u8>,
     pub record: Vec<u8>,
     kind: Kind,
+    /// The record names only other computers, so no answer about it counts here.
+    pub for_others: bool,
     /// For a lift, the containers of the denies it names, as far as they are
     /// here. The lift is due again once one of them is handed over.
     pub lifted: Vec<String>,
@@ -307,6 +314,26 @@ impl FleetCarrier {
                     continue;
                 }
                 let guard = guards.get(&record.issuer);
+                let ready = guard.filter(|guard| guard.ready && guard.kinds.contains(&record.kind));
+                let delivered =
+                    |guard: &Guard| marks.delivered_to(&slot.hash) == Some(guard.token().as_str());
+                let delivery = |guard: &Guard| Delivery {
+                    hash: slot.hash.clone(),
+                    guard: guard.clone(),
+                    bytes: slot.bytes.clone(),
+                    record: record.canonical.clone(),
+                    kind: record.kind,
+                    for_others: checked.for_others,
+                    lifted: Vec::new(),
+                };
+                if checked.for_others {
+                    if let Some(guard) = ready.filter(|guard| guard.takes_others) {
+                        if !delivered(guard) {
+                            sweep.for_others.push(delivery(guard));
+                        }
+                    }
+                    continue;
+                }
                 if checked.outcome != "deliver" {
                     // A held lift holds up nobody. Without it a deny stays in
                     // force, which is safe, and a lift signed after its phone
@@ -336,20 +363,9 @@ impl FleetCarrier {
                 if record.kind == Kind::Deny {
                     denies.insert((id.clone(), digest.clone()), slot.hash.clone());
                 }
-                let Some(guard) =
-                    guard.filter(|guard| guard.ready && guard.kinds.contains(&record.kind))
-                else {
-                    continue;
-                };
-                if !answered || marks.delivered_to(&slot.hash) != Some(guard.token().as_str()) {
-                    sweep.deliveries.push(Delivery {
-                        hash: slot.hash.clone(),
-                        guard: guard.clone(),
-                        bytes: slot.bytes.clone(),
-                        record: record.canonical.clone(),
-                        kind: record.kind,
-                        lifted: Vec::new(),
-                    });
+                let Some(guard) = ready else { continue };
+                if !answered || !delivered(guard) {
+                    sweep.deliveries.push(delivery(guard));
                 }
             }
         }
@@ -363,6 +379,7 @@ impl FleetCarrier {
             }
         }
         sweep.deliveries.sort_by_key(Delivery::order);
+        sweep.for_others.sort_by_key(Delivery::order);
         Ok(sweep)
     }
 
@@ -393,6 +410,7 @@ impl FleetCarrier {
             record: None,
             wire: None,
             removal: None,
+            for_others: false,
             recheck_at_ms: None,
         };
         let Some(record) = record else {
@@ -418,14 +436,20 @@ impl FleetCarrier {
             "not_addressed" => judge_removal(lease, book, now, &self.machine, bytes),
             _ => Some(false),
         };
+        let named = (outcome == "not_addressed"
+            && matches!(record.kind(), Kind::Grant | Kind::Revoke))
+        .then(|| decide_for_named(lease, book, now, &self.machine, bytes, &record))
+        .flatten();
         Ok(Checked {
             outcome,
             rejected: false,
             dropped: false,
             wire,
             removal,
-            recheck_at_ms: (outcome == "issued_in_future")
-                .then(|| meta.issued_at_ms.saturating_sub(CLOCK_SKEW_MS)),
+            for_others: matches!(named, Some(Decision::Deliver(_))),
+            recheck_at_ms: (outcome == "issued_in_future"
+                || matches!(named, Some(Decision::Hold(Refusal::IssuedInFuture))))
+            .then(|| meta.issued_at_ms.saturating_sub(CLOCK_SKEW_MS)),
             record: Some(CheckedRecord {
                 id: meta.id.into(),
                 digest: fingerprint(&canonical),
@@ -607,16 +631,28 @@ pub(super) fn judge_removal(
     bytes: &[u8],
 ) -> Option<bool> {
     let record = decode_record(bytes).filter(|record| is_removal(record.kind()))?;
-    // `cortexkit-fleet-records` looks at the signature only for a computer that the record names.
-    let machine = match Meta::from_record(&record)?.computers {
-        Some(Computers::Listed(ids)) => ids.first()?,
-        _ => own,
-    };
-    match decide(lease, book, now, machine, bytes).0 {
+    match decide_for_named(lease, book, now, own, bytes, &record)? {
         Decision::Deliver(_) => Some(true),
         Decision::Hold(_) => Some(false),
         Decision::Ignore(_) | Decision::Drop(_) => None,
     }
+}
+
+/// What a computer that the record names would say about it. `cortexkit-fleet-records`
+/// looks at the signature only for such a computer.
+fn decide_for_named(
+    lease: &FleetLease,
+    book: &FleetKeyBook,
+    now: u64,
+    own: &str,
+    bytes: &[u8],
+    record: &Record,
+) -> Option<Decision> {
+    let machine = match Meta::from_record(record)?.computers {
+        Some(Computers::Listed(ids)) => ids.first()?,
+        _ => own,
+    };
+    Some(decide(lease, book, now, machine, bytes).0)
 }
 
 /// What a stored answer says about its record.

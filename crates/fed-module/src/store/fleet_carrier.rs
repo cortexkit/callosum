@@ -348,7 +348,8 @@ impl FedStore {
 
     /// Delete the rows of containers the hub no longer holds, given every one
     /// it does hold. A container handed to a guard keeps its row until the
-    /// guard has answered and the answer is published. Settings change often
+    /// guard has answered and the answer is published, unless it is for other
+    /// computers only, which no guard answers. Settings change often
     /// and never come back, so a replaced one goes with its answer, unless it
     /// was delivered after `settings_since_ms`: an app can still be showing
     /// it. Answers about every other record stay, with the revision their next
@@ -384,7 +385,7 @@ impl FedStore {
                        AND o.record_id = s.record_id AND o.record_digest = s.record_digest)
                    AND CASE WHEN bucket_key LIKE 'setting.%'
                        THEN delivered_at_ms IS NULL OR delivered_at_ms <= ?3
-                       ELSE delivered_to IS NULL OR EXISTS (SELECT 1 FROM fleet_answers a WHERE a.fleet_id = ?1
+                       ELSE delivered_to IS NULL OR outcome = 'not_addressed' OR EXISTS (SELECT 1 FROM fleet_answers a WHERE a.fleet_id = ?1
                            AND a.record_id = s.record_id AND a.record_digest = s.record_digest) END",
                 rusqlite::params![fleet, live, since],
             )?;
@@ -440,7 +441,8 @@ impl FedStore {
         self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind IN ('revoke', 'deny') AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4
-                 UNION ALL SELECT record FROM fleet_containers_seen WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4 AND delivered_to = ?5 LIMIT 1",
+                 UNION ALL SELECT record FROM fleet_containers_seen WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4 AND delivered_to = ?5
+                     AND outcome != 'not_addressed' LIMIT 1",
                 rusqlite::params![fleet, id, digest, issuer, incarnation], |row| row.get(0),
             ).optional()
         })
@@ -794,6 +796,13 @@ impl FedStore {
         self.store.with_conn(|conn| {
             conn.execute(
                 "UPDATE fleet_answers SET seq = NULL, answered_by = '' WHERE fleet_id = ?1 AND issuer = ?2",
+                rusqlite::params![fleet, issuer],
+            )?;
+            // Nobody answers a record for other computers, so only the delivery says
+            // that the guard has it.
+            conn.execute(
+                "UPDATE fleet_containers_seen SET delivered_to = NULL
+                 WHERE fleet_id = ?1 AND issuer = ?2 AND outcome = 'not_addressed'",
                 rusqlite::params![fleet, issuer],
             )?;
             Ok(())

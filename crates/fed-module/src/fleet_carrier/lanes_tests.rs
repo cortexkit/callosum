@@ -551,3 +551,100 @@ async fn fleet_carrier_replaced_setting_has_a_status_for_a_week_after_its_delive
         assert_eq!(carrier.store.fleet_row_counts().unwrap(), rows);
     }
 }
+
+/// A guard can list the permissions that the person's other computers have. It gets those
+/// records too, but nothing that counts here waits for them.
+#[tokio::test(start_paused = true)]
+async fn a_guard_that_lists_them_gets_the_records_for_other_computers_after_its_own() {
+    let lanes = Lanes::new(Guarded::default());
+    let change_guard = |change: fn(&mut Guard)| {
+        let guards = &lanes.fixture.guards;
+        guards.send_modify(|guards| change(guards.get_mut(ISSUER).unwrap()));
+    };
+    change_guard(|guard| guard.takes_others = true);
+    let own = [grant(1, &[SELF], ISSUER), grant(2, &[SELF, OTHER], ISSUER)];
+    let others = grant(3, &[OTHER], ISSUER);
+    let ended = revoke(50, Computers::Listed(vec![OTHER.into()]), &id(&others));
+    for record in own.iter().chain([&others, &ended]) {
+        lanes.stage(record);
+    }
+    // This guard didn't ask for them.
+    lanes.stage(&grant(4, &[OTHER], OTHER_GUARD));
+    // Nobody here knows who signed this one.
+    let unknown = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
+    stage_record(&lanes.fixture, &grant(5, &[OTHER], ISSUER), &unknown);
+
+    let (stop, run) = lanes.run();
+    let guarded = lanes.guarded.clone();
+    let count = |record: &Record| {
+        let delivered = guarded.delivered(ISSUER);
+        delivered.iter().filter(|got| **got == id(record)).count()
+    };
+    until("the other computer's grant arrives", || count(&others) == 1).await;
+    until("the other guard is caught up", || {
+        guarded.caught_up(OTHER_GUARD)
+    })
+    .await;
+    let calls: Vec<_> = guarded
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, method, _)| module == ISSUER && method != "fleet.records_held")
+        .map(|(_, method, id)| (method.clone(), id.clone()))
+        .collect();
+    let deliver = |record| ("fleet.record_deliver".to_owned(), id(record));
+    let expected = [
+        deliver(&own[0]),
+        deliver(&own[1]),
+        ("fleet.records_caught_up".to_owned(), String::new()),
+        deliver(&ended),
+        deliver(&others),
+    ];
+    assert_eq!(calls, expected);
+    // Nobody reported on any of them. Those that count here are sent again for that.
+    tokio::time::sleep(Duration::from_secs(1800)).await;
+    assert!(own.iter().all(|record| count(record) > 1));
+    assert_eq!((count(&ended), count(&others)), (1, 1));
+    assert_eq!(guarded.delivered(OTHER_GUARD), Vec::<String>::new());
+
+    // It counts nowhere on this computer, whatever the guard says.
+    let carrier = &lanes.fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let guard = lanes.fixture.guards.borrow()[ISSUER].clone();
+    let applied = report(&others, 1, State::Applied);
+    assert!(carrier.report(&lease, &guard, applied).await.is_err());
+
+    let late = grant(6, &[OTHER], ISSUER);
+    lanes.stage(&late);
+    until("a new one follows at once", || count(&late) == 1).await;
+
+    carrier.store.fleet_resync_guard(FLEET, ISSUER).unwrap();
+    carrier.recut();
+    until("a guard that asks again gets them again", || {
+        [&ended, &others, &late]
+            .iter()
+            .all(|record| count(record) == 2)
+    })
+    .await;
+    change_guard(|guard| guard.pin.spawn += 1);
+    until("a restarted guard gets them again", || {
+        [&ended, &others, &late]
+            .iter()
+            .all(|record| count(record) == 3)
+    })
+    .await;
+
+    // Nobody answers such a record, so its row ends with it on the hub.
+    let rows = carrier.store.fleet_row_counts().unwrap().0;
+    let key = records::bucket_key(&others).unwrap();
+    let entry = (FLEET.to_owned(), Bucket::Records, key);
+    lanes.fixture.bucket.entries.lock().unwrap().remove(&entry);
+    carrier.recut();
+    until("its row is gone", || {
+        carrier.store.fleet_row_counts().unwrap().0 == rows - 1
+    })
+    .await;
+    stop.cancel();
+    run.await.unwrap();
+}

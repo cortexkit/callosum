@@ -408,13 +408,8 @@ impl FleetCarrier {
                 wake = wake.min(swept_at + next);
             }
             let tells_caught_up = footing.allows_caught_up(&now);
-            let mut offered = BTreeMap::<String, Vec<Delivery>>::new();
-            for delivery in sweep.deliveries {
-                offered
-                    .entry(delivery.guard.module.clone())
-                    .or_default()
-                    .push(delivery);
-            }
+            let mut offered = by_guard(sweep.deliveries);
+            let mut for_others = by_guard(sweep.for_others);
             for guard in guards.values().filter(|guard| guard.ready) {
                 let lane = lanes.entry(guard.module.clone()).or_default();
                 if lane.busy {
@@ -425,12 +420,10 @@ impl FleetCarrier {
                     continue;
                 }
                 let offered = offered.remove(&guard.module).unwrap_or_default();
-                let batch = lane.next_batch(offered);
+                let mut batch = lane.next_batch(offered);
                 let (carrier, lease) = (self.clone(), lease.clone());
-                if !batch.is_empty() {
-                    lane.busy = true;
-                    work.spawn(carrier.deliver_batch(lease, guard.module.clone(), batch));
-                } else if tells_caught_up
+                if batch.is_empty()
+                    && tells_caught_up
                     && !lane.caught_up
                     && !sweep.blocked.contains(&guard.module)
                 {
@@ -444,6 +437,15 @@ impl FleetCarrier {
                         resyncs: resyncs.clone(),
                     };
                     work.spawn(carrier.tell_caught_up(lease, guard.clone(), through, start));
+                    continue;
+                }
+                if batch.is_empty() {
+                    // Everything that counts here has gone out.
+                    batch = lane.next_batch(for_others.remove(&guard.module).unwrap_or_default());
+                }
+                if !batch.is_empty() {
+                    lane.busy = true;
+                    work.spawn(carrier.deliver_batch(lease, guard.module.clone(), batch));
                 }
             }
             if self.settings_available() {
@@ -531,7 +533,8 @@ impl FleetCarrier {
         let mut attempted = Vec::new();
         let mut answered = true;
         for delivery in batch {
-            let _receipt = self.begin_delivery(&lease, &delivery);
+            // Without a receipt, a report about the record is refused.
+            let _receipt = (!delivery.for_others).then(|| self.begin_delivery(&lease, &delivery));
             let params = json!({"container_b64url":URL_SAFE_NO_PAD.encode(&delivery.bytes)});
             match self
                 .caller
@@ -674,6 +677,17 @@ impl FleetCarrier {
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
     }
+}
+
+fn by_guard(deliveries: Vec<Delivery>) -> BTreeMap<String, Vec<Delivery>> {
+    let mut guards = BTreeMap::<String, Vec<Delivery>>::new();
+    for delivery in deliveries {
+        guards
+            .entry(delivery.guard.module.clone())
+            .or_default()
+            .push(delivery);
+    }
+    guards
 }
 
 /// What was known before a cut began.

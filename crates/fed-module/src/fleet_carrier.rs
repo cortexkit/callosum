@@ -42,6 +42,9 @@ const ROLE: &str = "fleet-guard/v1";
 /// The capability of a module that tells the second keys of devices, which sign
 /// without asking the person, from the first ones.
 const TAP_CAPABILITY: &str = "fleet-guard-tap/v1";
+/// The capability of a guard that also takes grants and revokes which name only
+/// other computers, to list them. They count nowhere on this computer.
+const OTHERS_CAPABILITY: &str = "fleet-guard-others/v1";
 /// Reads the key book, too, to check signed answers on its cards. It needn't be
 /// a guard for that.
 const APPROVALS_MODULE: &str = "cingulate";
@@ -60,6 +63,8 @@ pub struct Guard {
     ready: bool,
     /// Whether the key book for this guard has the second keys of devices.
     takes_taps: bool,
+    /// Whether it also takes grants and revokes for other computers only.
+    takes_others: bool,
 }
 
 impl Guard {
@@ -74,16 +79,18 @@ fn is_live_entry(entry: &CatalogEntry) -> bool {
     entry.nonce_verified && matches!(entry.state, None | Some(CatalogState::Running))
 }
 
-fn takes_taps(entry: &CatalogEntry) -> bool {
+fn provides(entry: &CatalogEntry, capability: &str) -> bool {
     entry
         .capabilities
         .as_ref()
-        .is_some_and(|caps| caps.provides.iter().any(|name| name == TAP_CAPABILITY))
+        .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
 }
 
 pub(crate) fn approvals_takes_taps(entries: &[CatalogEntry]) -> bool {
     entries.iter().any(|entry| {
-        entry.module_id == APPROVALS_MODULE && is_live_entry(entry) && takes_taps(entry)
+        entry.module_id == APPROVALS_MODULE
+            && is_live_entry(entry)
+            && provides(entry, TAP_CAPABILITY)
     })
 }
 
@@ -119,7 +126,8 @@ pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
                     module,
                     kinds,
                     ready: entry.ready,
-                    takes_taps: takes_taps(entry),
+                    takes_taps: provides(entry, TAP_CAPABILITY),
+                    takes_others: provides(entry, OTHERS_CAPABILITY),
                     pin: RouteTargetPin {
                         incarnation: entry.incarnation.clone()?,
                         spawn: entry.spawn?,

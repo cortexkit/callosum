@@ -5072,6 +5072,29 @@ has, `callosum.fleet_record_status` shows it as `waiting`.
 A guard that doesn't declare `fleet-deny/v1` or `fleet-deny-lift/v1` isn't sent records of
 that kind. It isn't told that it is caught up while there is one for it here.
 
+### Records for other computers
+
+A record that names only other computers has no effect here, so your guard doesn't get
+it. If you show the person which permissions their other computers have, list
+`fleet-guard-others/v1` in the `capabilities.provides` of your manifest. You then also
+get the grants and revokes in your name that don't name this computer, with the same
+`fleet.record_deliver` call:
+
+- **They come last.** First you get everything that counts here, then
+  `fleet.records_caught_up`, then these, revokes before grants. While something else
+  holds up your "caught up", they come before it. It never waits for them and says
+  nothing about them.
+- **Which computers a record names** stands in the record (`computers`). Keep these
+  records apart from those you enforce: such a grant allows nothing here.
+- **Answer the call with `{}`** and don't report a result. A report about one is
+  refused.
+- **You get each one once** for each start of your module, and again after
+  `callosum.fleet_resync`. After an error it comes again ten minutes later.
+- Connected Devices has checked the signature. A record whose signer isn't known here
+  comes once the signer is.
+- Denies and lifts for other computers aren't sent, and in `fleet.records_held` you name
+  only records for this computer.
+
 ### Operations your guard calls
 
 Send requests as `{"method": "…", "params": {...}}`. Connected Devices sends
@@ -5542,5 +5565,6 @@ the test-vector set that publishes them.
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
 | Named `callosum.fleet_resync` | `callosum.fleet_resync` takes an optional `request`, and the `fleet.records_caught_up` that answers it carries the same one. Without it both keep their bytes. Announced as `fleet-resync-request/v1`. |
 | Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
+| Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |

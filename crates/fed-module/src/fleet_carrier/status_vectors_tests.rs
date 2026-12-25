@@ -1056,6 +1056,7 @@ async fn fleet_revoke_sign_samples() -> Value {
                 kinds: PERMISSIONS.to_vec(),
                 ready: true,
                 takes_taps: false,
+                takes_others: false,
             },
         );
     });

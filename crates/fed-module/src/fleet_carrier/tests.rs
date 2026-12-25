@@ -142,7 +142,7 @@ fn fleet_carrier_guard_registry_uses_live_nonce_verified_spawns() {
 }
 
 #[test]
-fn a_reader_gets_second_keys_only_if_its_live_registration_provides_the_capability() {
+fn a_guard_gets_second_keys_and_others_records_only_if_its_live_registration_asks() {
     let entry = |module: &str, provides: &[&str]| {
         let declaration = json!({"kinds":[GRANT]});
         let mut entry = CatalogEntry::new(module, vec![], vec![])
@@ -161,9 +161,12 @@ fn a_reader_gets_second_keys_only_if_its_live_registration_provides_the_capabili
     let guards = guard_registry(&[
         entry("with", &["other/v1", "fleet-guard-tap/v1"]),
         entry("without", &["fleet-guard-tap/v2"]),
+        entry("lists", &["fleet-guard-others/v1"]),
     ]);
-    assert!(guards["with"].takes_taps);
-    assert!(!guards["without"].takes_taps);
+    let takes = |name: &str| (guards[name].takes_taps, guards[name].takes_others);
+    assert_eq!(takes("with"), (true, false));
+    assert_eq!(takes("without"), (false, false));
+    assert_eq!(takes("lists"), (false, true));
 
     let mut approvals = entry("cingulate", &["fleet-guard-tap/v1"]);
     approvals.role_declarations.clear();
@@ -490,6 +493,7 @@ impl Fixture {
             kinds: PERMISSIONS.to_vec(),
             ready: true,
             takes_taps: false,
+            takes_others: false,
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
