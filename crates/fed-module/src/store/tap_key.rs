@@ -2,7 +2,7 @@
 //!
 //! It signs everyday lasting permissions without asking the person, and counts
 //! only for the guards that choose to accept it. The first key signs once that
-//! the second one belongs to the device.
+//! the second one belongs to the device, and the second one signs that, too.
 //!
 //! It is in the row of its first key, so it ends with that row, and a trigger
 //! clears it when another first key takes the row over. Its removal is recorded
@@ -33,6 +33,9 @@ pub(crate) enum TapKeyRefusal {
     /// The statement names another first key than the registered one.
     OtherApprovalKey,
     Signature,
+    /// The second key didn't sign the statement, so nothing shows that the
+    /// device has it.
+    TapKeySignature,
     /// The key is or was a first key here, of any device.
     FirstKey,
     /// The first key came with certificates, so this one must, too.
@@ -141,6 +144,7 @@ fn refusal(
         (true, false) => Some(TapKeyRefusal::CertificatesMissing),
         (false, true) => Some(TapKeyRefusal::CertificatesUnexpected),
         _ if !request.signed_by(&first) => Some(TapKeyRefusal::Signature),
+        _ if !request.signed_by_itself() => Some(TapKeyRefusal::TapKeySignature),
         _ => is_or_was_first(conn, request.public_key())?.then_some(TapKeyRefusal::FirstKey),
     })
 }

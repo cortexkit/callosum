@@ -1668,8 +1668,9 @@ change nothing.
 
 **The second key.** A device with an approval key can register one more key that
 signs without asking the person, for everyday lasting permissions only. No check
-in this section accepts it. `callosum.tap_key_register {"statement", "signature"}`
-carries a statement that the approval key signed, and
+in this section accepts it.
+`callosum.tap_key_register {"statement", "signature", "tap_key_signature"}` carries
+a statement that the approval key and the second key both signed, and
 `callosum.tap_key_status {}` reads the registration; push-wire.md ("A second key
 that signs without asking") has both. An Android phone adds the second key's
 `chain`, whose attestation challenge is `SHA-256("cktap-attest-v1" || k)` with the

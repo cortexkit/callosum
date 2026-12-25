@@ -3592,7 +3592,9 @@ A lasting everyday permission counts on all of a person's computers, and a
 device signs it once. The approval key ("first key") asks for Face ID or the like
 at every signature, which is too much for that. So a device that has a first key
 can register one more, which signs without asking. The first key signs for it
-once, and that signature is the person's yes: none of these operations asks.
+once, and that signature is the person's yes: none of these operations asks. The
+second key signs the same statement, which shows that the device has it: a device
+can know the public key of another one, but must not be able to register it.
 
 Connected Devices itself accepts the first key alone: for settings answers, for
 confirmations (`callosum.presence_answer`) and for everything else that needs an
@@ -3615,19 +3617,22 @@ members:
   key is an RSA key. It must not be the first key.
 - The first key signs the exact bytes, in the form that it uses for settings
   answers: ASN.1 DER for P-256, 256 bytes of PKCS#1 v1.5 for RSA, both with
-  SHA-256.
+  SHA-256. That is `signature`.
+- The second key signs the same bytes, always as ASN.1 DER ECDSA P-256 with
+  SHA-256. That is `tap_key_signature`. Every device sends it, an Android phone,
+  too, beside its `chain`.
 
-It names no computer, no pairing and no date. The device keeps statement and
-signature and sends the same two to every computer, also to one that is paired
-later. A new first key needs a new statement.
+It names no computer, no pairing and no date. The device keeps the statement and
+both signatures and sends the same three to every computer, also to one that is
+paired later. A new first key needs a new statement.
 
-- `callosum.tap_key_register {statement, signature}` (change), from an Android
-  phone also with `chain`, replies
+- `callosum.tap_key_register {statement, signature, tap_key_signature}` (change),
+  from an Android phone also with `chain`, replies
   `{state, fingerprint, computer, device_fingerprint, pairing_id}`. `state` is
   `registered`, `already_registered` or `replaced`.
 - `callosum.tap_key_status {}` (read) replies with the same members. `state` is
   `registered`, or `none` without `fingerprint`.
-- `callosum.local_tap_key_register {statement, signature}` (change) replies
+- `callosum.local_tap_key_register {statement, signature, tap_key_signature}` (change) replies
   `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>}`.
 - `callosum.local_tap_key_status {}` (read) replies `{"registered":false}` or the
   reply above.
@@ -3635,9 +3640,9 @@ later. A new first key needs a new statement.
 A paired phone or app calls the first two over its own session, with the caller
 rule of `callosum.consent_key_status`. Alfonso on this computer calls the local
 ones on the route with the daemon's `operator_app: alfonso-desktop` stamp.
-`statement` and `signature` are unpadded base64url. `fingerprint` is SHA-256 of
-the second key's 65 bytes. The other three members are those of
-`callosum.consent_key_status`. A device sees in its catalog whether a computer has the
+`statement`, `signature` and `tap_key_signature` are required, as unpadded
+base64url. `fingerprint` is SHA-256 of the second key's 65 bytes. The other
+three members are those of `callosum.consent_key_status`. A device sees in its catalog whether a computer has the
 operations.
 
 The same key again answers `already_registered` and changes nothing. Another key
@@ -3653,8 +3658,8 @@ the first key, so neither chain passes for the other. From every other device a
 
 | `code` | Meaning |
 | --- | --- |
-| `tap_key_invalid` | A malformed statement, signature text or `chain`, another member, or a key that is or was a first key here. |
-| `tap_key_refused` | `detail.reason` says why: `no_approval_key` (this computer holds no first key for this device now), `other_approval_key` (the statement names another one) or `signature`. |
+| `tap_key_invalid` | A malformed statement or `chain`, a missing or malformed `signature` or `tap_key_signature`, another member, or a key that is or was a first key here. |
+| `tap_key_refused` | `detail.reason` says why: `no_approval_key` (this computer holds no first key for this device now), `other_approval_key` (the statement names another one), `signature` (the first key didn't sign the statement) or `tap_key_signature` (the second key didn't). |
 | `tap_key_unavailable` | The store couldn't be read, or the session's pairing is no longer the current one. Try again. |
 | `attestation_required`, `attestation_refused`, `attestation_unavailable` | Android only, as for `callosum.consent_key_register`. The reason `person_check` means here that the key does ask the person, or that the hardware doesn't vouch for the opposite. |
 
@@ -5300,7 +5305,7 @@ the test-vector set that publishes them.
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
 | `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |
 | `device-names-v1` | Added `callosum.device_names`, a local-only query for `reserved:cingulate` that returns the display-filtered names and classes of paired devices for 1 to 100 fingerprints. |
-| `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. Grants signed with it reach their guard, which can answer `waiting` with the new reason `needs_check`. |
+| `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. Both keys sign the statement: the registrations require `tap_key_signature` beside `signature`. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. Grants signed with it reach their guard, which can answer `waiting` with the new reason `needs_check`. |
 | Phone-acknowledged sealing keys | The phone supplies its own sealing key in `push.sender_key_ack`; the service's key is used only for older apps without an acknowledged key (§2, §7.2). Clarified that authenticated payload text is for display, not for taking action on an item (§6). |
 | `push-targets-v2` | Added `complete` beside `targets`. An unreadable removal state still withholds the phone and now makes the list incomplete, whether the read fails before or after the hosted lookups. |
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
