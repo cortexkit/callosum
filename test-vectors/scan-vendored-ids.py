@@ -2141,7 +2141,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
         f"crates/fed-module/tests/fixtures/plexus-fleet-guard-replies-v1/{name}": {
             "sha256": digest,
-            "source_repo": "plexus (fleet-guard-replies-v1, before its tag)",
+            "source_repo": "plexus (tag fleet-guard-replies-v1)",
             "source_path": f"crates/plexus-module/tests/fixtures/fleet-guard-replies-v1/{name}",
         }
         for name, digest in {
