@@ -196,7 +196,10 @@ if name == "cargo" and "--ignored" in args:
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TRACE=str(self.trace), TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
                         SUBCONSCIOUS_ROOT=str(sibling))
-        for key in ("CALLOSUM_IN_JOB", "CALLOSUM_LOCAL", "CALLOSUM_QUICK_BASE_SHA", "MOCK_JOB_DEPTH"):
+        # In a build job, CALLOSUM_SUBC_TARGET_DIR names the real build folder, and
+        # the cargo stand-in above writes there.
+        for key in ("CALLOSUM_IN_JOB", "CALLOSUM_LOCAL", "CALLOSUM_QUICK_BASE_SHA", "MOCK_JOB_DEPTH",
+                    "CALLOSUM_SUBC_TARGET_DIR"):
             self.env.pop(key, None)
 
     def run_gate(self, script, *args, fail="NEVER MATCH"):

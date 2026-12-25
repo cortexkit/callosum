@@ -20,7 +20,7 @@ build_operator_test_daemon() {
     cargo build --locked --manifest-path "$subc_root/Cargo.toml" \
         --target-dir "$subc_target" -p subc-core --features test-support --bin ck-subc-under-test &&
         mkdir -p "$subc_target/operator-test" &&
-        cp "$subc_target/debug/ck-subc-under-test" "$CALLOSUM_OPERATOR_TEST_DAEMON"
+        install -m 755 "$subc_target/debug/ck-subc-under-test" "$CALLOSUM_OPERATOR_TEST_DAEMON"
 }
 run_gate operator-test-daemon build_operator_test_daemon || :
 # The test gates keep their temporary files in RAM on Linux. The build server
