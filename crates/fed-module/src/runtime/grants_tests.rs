@@ -470,8 +470,11 @@ impl Device {
         }
     }
 
-    async fn finish(self) {
+    async fn finish(mut self) {
         self.shared.shutdown.cancel();
+        // The device hangs up, too. A closing session waits up to two seconds
+        // for that, and these tests end more than fifty sessions.
+        self.harness.peer_stream = tokio::io::duplex(1).0;
         timeout(Duration::from_secs(30), self.task)
             .await
             .unwrap()

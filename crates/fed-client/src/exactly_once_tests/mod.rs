@@ -3122,7 +3122,7 @@ async fn leaf_rekey_routes_watch_end_read_before_its_bye() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
     assert_leaf_startup_recovery(false).await;
     assert_leaf_startup_recovery(true).await;

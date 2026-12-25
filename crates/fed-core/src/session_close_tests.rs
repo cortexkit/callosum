@@ -1038,7 +1038,7 @@ async fn driver_behind_wire() -> (
 /// Noise message boundaries carry no meaning (fed-wire §5): a reply is
 /// delivered before the malformed frame behind it closes the session,
 /// whether or not the two share a record.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn frames_before_a_malformed_frame_arrive_whatever_the_record_boundaries() {
     for coalesced in [false, true] {
         let (mut wire, mut noise, _handle, mut events, task) = driver_behind_wire().await;

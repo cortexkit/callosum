@@ -259,7 +259,7 @@ mod leaf_bridge {
         event
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ordinary_session_refuses_bridge_ready_and_unnegotiated_bridge_frames() {
         let ready =
             ordinary_session_event(&[FEATURE_LEAF_BRIDGE_V1], &frame(&bridge_ready_header())).await;
