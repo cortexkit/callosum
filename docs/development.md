@@ -243,9 +243,9 @@ end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
 The macOS release ZIP (`ck-callosum-darwin-arm64.zip`) holds
 `Connected Devices.app` with `ck-callosum` and `THIRD-PARTY-NOTICES.md` inside it
 and nothing beside it, while the other four release ZIPs hold the executable and
-`THIRD-PARTY-NOTICES.md` at their root. `scripts/deploy-local.sh --package` signs
-a plain program again and therefore refuses a package that holds an app, because
-apps are installed by `ck upgrade`; for a package without an app:
+`THIRD-PARTY-NOTICES.md` at their root. `scripts/deploy-local.sh --package`
+installs the plain program from either kind, signed again with your own identity.
+It takes the program out of the app, because only `ck upgrade` installs apps:
 
 ```sh
 scripts/deploy-local.sh --package <folder>/<package>.zip

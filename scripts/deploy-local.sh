@@ -20,12 +20,11 @@
 # Usage: scripts/deploy-local.sh --package <ck-callosum-darwin-arm64.zip>
 #        scripts/deploy-local.sh
 #
-# With --package, nothing is compiled here: the program comes from a package
-# that holds a plain program, with its .sha256 beside it, and is only signed
-# again with the local identity. A package holding an app is refused because an
-# app's program can't be signed apart from its app; apps are installed by
-# `ck upgrade`. Prefer a plain package, because a release build takes several
-# minutes on all cores. The checkout may be in any state; the program names its
+# With --package, nothing is compiled here: the program comes from a package,
+# with its .sha256 beside it, and is only signed again with the local identity.
+# From a package that holds an app, the program is taken out of the app and
+# installed as a plain one; only `ck upgrade` installs apps. Prefer a package,
+# because a release build takes several minutes on all cores. The checkout may be in any state; the program names its
 # own commit, which must be on origin.
 #
 # Without it, the script builds HEAD and requires a clean tree on local master,
@@ -162,18 +161,6 @@ case "$#:${1:-}" in
 esac
 [ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
 
-if [ -n "$package" ]; then
-  # Stop before reading the keychain, unpacking or touching the installed program:
-  # a program taken out of an app loses the signature that names its Info.plist,
-  # and macOS kills a copy of it.
-  package_entries="$(unzip -Z1 "$package")" || fail "could not read the package's file list"
-  while IFS= read -r entry; do
-    case "$entry" in
-      *.app/*) fail "this package holds an app, whose program cannot be re-signed alone; apps are installed by ck upgrade" ;;
-    esac
-  done <<< "$package_entries"
-fi
-
 sign_identity="${CK_CALLOSUM_SIGN_IDENTITY:-}"
 if [ -z "$sign_identity" ]; then
   identities="$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | sort -u)"
@@ -185,9 +172,18 @@ if [ -n "$package" ]; then
   (cd "$(dirname "$package")" && shasum -a 256 -c "$(basename "$package").sha256" >/dev/null) \
     || fail "the package doesn't match its .sha256 file, or that file is missing"
   unpacked="$(mktemp -d "${TMPDIR:-/tmp}/deploy-local-package.XXXXXX")"
-  unzip -q "$package" ck-callosum -d "$unpacked" || fail "the package has no ck-callosum"
-  release_bin="${unpacked}/ck-callosum"
-  codesign --verify --strict "$release_bin" || fail "the packaged program's signature isn't valid"
+  unzip -q "$package" -d "$unpacked" || fail "could not unpack the package"
+  app="${unpacked}/Connected Devices.app"
+  if [ -d "$app" ]; then
+    # The signature of an app's program names files around it, so macOS kills a
+    # plain copy. The new signature below doesn't name them.
+    codesign --verify --strict --deep "$app" || fail "the packaged app's signature isn't valid"
+    release_bin="${app}/Contents/MacOS/ck-callosum"
+  else
+    release_bin="${unpacked}/ck-callosum"
+    codesign --verify --strict "$release_bin" || fail "the packaged program's signature isn't valid"
+  fi
+  [ -f "$release_bin" ] || fail "the package has no ck-callosum"
   head="$("$release_bin" --manifest | python3 -c '
 import json, re, sys
 commit = json.load(sys.stdin)["provenance"]["build_git_sha"]

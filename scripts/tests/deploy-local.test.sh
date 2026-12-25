@@ -55,7 +55,7 @@ BIN
   lldb) exit 1 ;;
   codesign)
     echo "$*" >>"$CK_TEST_DIR/codesign-log"
-    [ "$CK_TEST_CASE$1" != package_unsigned--verify ] || exit 1
+    case "$CK_TEST_CASE$1" in package*_unsigned--verify) exit 1 ;; esac
     case "$*" in *-dv*) printf 'flags=0x10000(runtime)\nIdentifier=ck-callosum\nTeamIdentifier=TEST\n' >&2 ;; esac ;;
   sleep) : ;;
   ck)
@@ -99,7 +99,7 @@ PY
         if [ "$CK_TEST_CASE" = flaky_reads ] && [ ! -e "$CK_TEST_DIR/status-failed-once" ]; then
           touch "$CK_TEST_DIR/status-failed-once"; exit 1
         fi
-        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads || "$CK_TEST_CASE" = package ]]; then
+        if [[ "$CK_TEST_CASE" = temp || "$CK_TEST_CASE" = master || "$CK_TEST_CASE" = ahead || "$CK_TEST_CASE" = flaky_reads || "$CK_TEST_CASE" = package || "$CK_TEST_CASE" = package_app ]]; then
           printf 'callosum — running, healthy\n  pid 123 · started\n'
         else printf 'callosum — running, degraded\n  pid 123 · started\n'; fi ;;
     esac ;;
@@ -169,7 +169,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
     package.write("ck-callosum")
 ' "$package")
     (cd "$CK_TEST_DIR/packages" && shasum -a 256 "$(basename "$package")" >"$package.sha256")
-    if [ "$1" = package_app ]; then
+    if [[ "$1" = package_app* ]]; then
       mkdir -p "$CK_TEST_DIR/packages/app-content/Connected Devices.app/Contents/MacOS" \
         "$CK_TEST_DIR/packages/app-content/Connected Devices.app/Contents/Resources"
       cp "$CK_TEST_DIR/packages/content/ck-callosum" \
@@ -190,7 +190,6 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
     arguments=(--package "$package") ;;
   esac
   local sign_identity=TEST
-  if [ "$1" = package_app ]; then sign_identity=""; fi
   HOME="$CK_TEST_DIR/home" XDG_DATA_HOME="$CK_TEST_DIR/home/.local/share" \
     CK_CALLOSUM_SIGN_IDENTITY="$sign_identity" BASH_ENV="$CK_TEST_DIR/env" \
     PATH="$scratch/bin:$PATH" bash "$repo/scripts/deploy-local.sh" ${arguments[@]+"${arguments[@]}"} >"$CK_TEST_DIR/output" 2>&1 || status=$?
@@ -222,22 +221,12 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
         || ! grep -q 'on no origin branch' "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: an unpublished commit kept or wrote a development placement record"; failed=1; return
       fi ;;
-    package)
-      test_name=deploy_local_places_a_package_without_building
+    package|package_app)
+      test_name="deploy_local_places_a_$1_without_building"
       if [ "$status" != 0 ] || [ -e "$repo/target" ] \
         || ! grep -q 'packaged binary' "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" \
         || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:%040d\nrestart' 1)" ]; then
         echo "FAIL $test_name: the packaged program wasn't placed, or something was built"; failed=1; return
-      fi ;;
-    package_app)
-      test_name=deploy_local_refuses_a_package_holding_an_app
-      if [ "$status" = 0 ] || [ -e "$CK_TEST_DIR/lifecycle" ] || [ -e "$CK_TEST_DIR/codesign-log" ] \
-        || [ -e "$repo/target" ] \
-        || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ]; then
-        echo "FAIL $test_name: an app package changed the machine or was placed"; failed=1; return
-      fi
-      if ! grep -q 'apps are installed by ck upgrade' "$CK_TEST_DIR/output"; then
-        echo "FAIL $test_name: refusal did not point to ck upgrade: $(<"$CK_TEST_DIR/output")"; failed=1; return
       fi ;;
     package_*)
       test_name="deploy_local_refuses_$1"
@@ -312,6 +301,7 @@ run_case package 7
 run_case package_app 7
 run_case package_changed 7
 run_case package_unsigned 7
+run_case package_app_unsigned 7
 run_case package_unpublished 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 21 mocked tests passed'
+echo 'deploy-local: 22 mocked tests passed'
