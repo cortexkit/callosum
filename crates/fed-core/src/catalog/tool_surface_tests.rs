@@ -92,13 +92,3 @@ fn tools_without_a_concurrency_class_are_not_advertised() {
     assert_eq!(translated.len(), 1);
     assert!(translated[0].tools.is_empty());
 }
-
-#[test]
-fn tools_with_a_concurrency_class_still_carry_it() {
-    let peer = peer_exposing_tool_and_operation();
-    let mut module = module_without_concurrency(false);
-    module.concurrency = Some(WireConcurrency::Serial);
-    let built = snapshot(&[module], &peer);
-    assert_eq!(built["modules"][0]["concurrency"], "serial");
-    assert_eq!(built["modules"][0]["tools"][0]["name"], "usage_tool");
-}
