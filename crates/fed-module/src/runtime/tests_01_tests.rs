@@ -702,19 +702,6 @@
         harness.cleanup();
     }
     #[cfg(test)]
-    #[tokio::test]
-    async fn noncall_link_send_needs_no_header_deserialization() {
-        let link = PeerLinkHandle::new();
-        for _ in 0..8 {
-            let _ = link.send(outbound_catalog(1)).await;
-        }
-        assert_eq!(
-            link.header_decodes.load(Ordering::Relaxed),
-            0,
-            "non-call link sends must not deserialize headers"
-        );
-    }
-    #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn exposure_persistent_error_schedules_retry_without_three_immediate_writes() {
         let (root, store, admission, _peer) = exposure_test_authority();

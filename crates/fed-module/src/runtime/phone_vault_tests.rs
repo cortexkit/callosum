@@ -585,30 +585,21 @@ async fn secret_home_dispatches_only_for_vault_approver_classes() {
     }
 }
 
+/// Only a phone may use the vault's approver operations, and only those.
 #[tokio::test]
-async fn phone_vault_sim_and_unknown_refused_before_dispatch() {
-    for class in [Some(DeviceClass::Sim), None] {
+async fn phone_vault_refuses_other_classes_and_other_operations_before_dispatch() {
+    for (class, operation) in [
+        (Some(DeviceClass::Sim), "secret.deposit"),
+        (None, "secret.deposit"),
+        (Some(DeviceClass::Computer), "secret.deposit"),
+        (Some(DeviceClass::Computer), "secret.approve"),
+        (Some(DeviceClass::Phone), "secret.read"),
+    ] {
         let mut peer = VaultPeer::new(class, true).await;
-        assert_refused(&peer.call(1, "secret.deposit").await);
-        assert_eq!(peer.dispatch.dispatched_calls(), 0);
+        assert_refused(&peer.call(1, operation).await);
+        assert_eq!(peer.dispatch.dispatched_calls(), 0, "{class:?} {operation}");
         peer.cleanup();
     }
-}
-
-#[tokio::test]
-async fn phone_vault_computer_refused_before_dispatch() {
-    let mut peer = VaultPeer::new(Some(DeviceClass::Computer), true).await;
-    assert_refused(&peer.call(1, "secret.approve").await);
-    assert_eq!(peer.dispatch.dispatched_calls(), 0);
-    peer.cleanup();
-}
-
-#[tokio::test]
-async fn computer_exposed_to_secret_deposit_is_refused() {
-    let mut peer = VaultPeer::new(Some(DeviceClass::Computer), true).await;
-    assert_refused(&peer.call(1, "secret.deposit").await);
-    assert_eq!(peer.dispatch.dispatched_calls(), 0);
-    peer.cleanup();
 }
 
 #[tokio::test]
@@ -870,14 +861,6 @@ pub(crate) async fn desktop_held_vault_exchanges() -> serde_json::Value {
         "held": {"request": request, "reply": String::from_utf8(held.body).unwrap()},
         "cleared": {"request": request, "reply": String::from_utf8(cleared.body).unwrap()},
     })
-}
-
-#[tokio::test]
-async fn phone_vault_unlisted_operation_refused_before_dispatch() {
-    let mut peer = VaultPeer::new(Some(DeviceClass::Phone), true).await;
-    assert_refused(&peer.call(1, "secret.read").await);
-    assert_eq!(peer.dispatch.dispatched_calls(), 0);
-    peer.cleanup();
 }
 
 #[tokio::test]

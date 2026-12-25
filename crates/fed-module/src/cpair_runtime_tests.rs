@@ -1152,23 +1152,6 @@ fn cpair_grant_publication_timeout_sends_granted_and_warns_once() {
     });
 }
 
-#[tokio::test]
-async fn cpair_grant_publication_does_not_report_withdrawn_grant() {
-    let (a, b) = ordered_keys();
-    let key = a.public();
-    let computer = Computer::with_policy_watch(b, &[(key, "Computer A")], 0xbb, None, false).await;
-    let (id, mut peer) = scripted_dialer_with_code(&computer, &a).await;
-    confirm_scripted(&computer, id, &mut peer).await;
-    computer
-        .wait_window(id, |row| row.state == CpairState::Granted)
-        .await;
-    computer.store.roster_delete(key).unwrap();
-    assert_eq!(
-        recv_terminal(&mut peer).await,
-        CpairFrame::Bye(ByeCode::Failed)
-    );
-}
-
 /// The peer is told a withdrawn grant failed, and this computer's watchers
 /// see the same failure, now and after a restart, not `paired`.
 #[tokio::test]

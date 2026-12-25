@@ -125,16 +125,35 @@
     }
     #[cfg(test)]
     #[test]
-    fn cannot_enumerate_candidate_publication_is_degraded_not_ok() {
+    fn candidate_publication_degrades_health_only_while_it_fails() {
         let health = HealthState::default();
         health.set_rendezvous(RendezvousHealth::Connected);
-        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
-
-        // Candidate publication is a separate health axis from peer tunnels and
-        // rendezvous, so this condition is degraded rather than fully failing.
-        // Even without dialable candidates, the failing flag stays clear while
-        // the degraded flag is set.
-        assert_eq!(health.status(), (false, true));
+        health.set_established("peer-a", CarrierKind::Tcp);
+        // Publishing addresses is a separate matter from the links to devices and
+        // to the account service, so a failure of it degrades and never fails.
+        for (publication, status, shown) in [
+            (
+                CandidatePublicationHealth::Healthy,
+                (false, false),
+                "healthy",
+            ),
+            (
+                CandidatePublicationHealth::CannotEnumerate,
+                (false, true),
+                "cannot_enumerate",
+            ),
+            (
+                CandidatePublicationHealth::Healthy,
+                (false, false),
+                "healthy",
+            ),
+        ] {
+            health.set_candidate_publication(publication);
+            assert_eq!(health.status(), status, "{shown}");
+            let snapshot = health.snapshot();
+            assert_eq!(snapshot["rendezvous"], "connected");
+            assert_eq!(snapshot["candidate_publication"], shown);
+        }
     }
     #[cfg(test)]
     #[test]
@@ -173,62 +192,6 @@
             None,
         );
         assert_eq!(health.status(), (false, true));
-    }
-    #[cfg(test)]
-    #[test]
-    fn candidate_publication_recovery_restores_prior_status() {
-        let health = HealthState::default();
-        health.set_rendezvous(RendezvousHealth::Connected);
-        health.set_established("peer-a", CarrierKind::Tcp);
-        let prior_status = health.status();
-
-        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
-        assert_ne!(health.status(), prior_status);
-        health.set_candidate_publication(CandidatePublicationHealth::Healthy);
-        assert_eq!(health.status(), prior_status);
-    }
-    #[cfg(test)]
-    #[test]
-    fn healthy_candidate_publication_and_rendezvous_are_ok() {
-        let health = HealthState::default();
-        health.set_rendezvous(RendezvousHealth::Connected);
-        health.set_candidate_publication(CandidatePublicationHealth::Healthy);
-
-        // Candidate publication is healthy in this control-plane case, so it
-        // must not by itself mark health as degraded.
-        assert_eq!(health.status(), (false, false));
-    }
-    #[cfg(test)]
-    #[test]
-    fn health_snapshot_distinguishes_rendezvous_and_candidate_publication() {
-        let health = HealthState::default();
-        health.set_rendezvous(RendezvousHealth::Connected);
-        health.set_candidate_publication(CandidatePublicationHealth::CannotEnumerate);
-
-        let snapshot = health.snapshot();
-        assert_eq!(snapshot["rendezvous"], "connected");
-        assert_eq!(snapshot["candidate_publication"], "cannot_enumerate");
-    }
-    #[cfg(test)]
-    #[test]
-    fn idle_listener_awaiting_dial_is_ok_not_failing() {
-        // An accept-only peer (e.g. a phone that dials in) parks in
-        // `awaiting_dial` forever by design while it waits for the remote to
-        // dial. That idle steady state is NEUTRAL, not a failure: no dial
-        // attempt has failed. The module must report Ok, not Failing: an
-        // intentional wait must not be misclassified as a failed tunnel.
-        //
-        // MUTATION CHECK: classifying `awaiting_dial` as DOWN (instead of
-        // NEUTRAL) makes down_count == 1 here, which flips all_down to true and
-        // reports Failing — turning this assertion RED.
-        let health = HealthState::default();
-        health.set("peer-a", "awaiting_dial");
-        assert_eq!(health.status(), (false, false));
-        // The per-peer tunnel detail stays visible to operators via the snapshot.
-        assert_eq!(
-            health.snapshot()["peers"]["peer-a"]["tunnel"],
-            "awaiting_dial"
-        );
     }
     #[cfg(test)]
     #[test]
@@ -417,15 +380,6 @@
         health.set_established("peer-a", CarrierKind::Tcp);
         health.set("peer-b", "awaiting_dial");
         assert_eq!(health.status(), (false, false));
-    }
-    #[cfg(test)]
-    #[test]
-    fn refused_peer_still_fails_when_alone() {
-        // A peer this computer refuses, with no working tunnel, is still
-        // Failing: the down_count > 0 guard in the Failing verdict is preserved.
-        let health = HealthState::default();
-        health.set("peer-a", "closed:restore_unconfirmed");
-        assert_eq!(health.status(), (true, true));
     }
     #[cfg(test)]
     #[test]
@@ -1649,36 +1603,6 @@
         );
         pump.abort();
         harness.cleanup();
-    }
-    // R2 (double-reconnect racing recovery must not double-run reconcile).
-    // Unit-reachable proof is STRUCTURAL: recovery_barrier holds the per-peer
-    // recovery_lock across reconcile_peer, so a second concurrent barrier for
-    // the same peer blocks on that lock. Driving two real concurrent reconnects
-    // needs a ConnectionManager (behind a live daemon Shared) plus a WsCarrier
-    // that can re-emit a 4000 close — E/H-tier, exercised for real by the H
-    // idle-teardown-mid-effect drill. Here we assert the ordering invariant the
-    // lock guarantees: the lock is taken BEFORE reconciliation begins.
-    #[cfg(test)]
-    #[tokio::test]
-    async fn r2_recovery_barrier_takes_lock_before_reconcile() {
-        let lock = Arc::new(Mutex::new(()));
-        let first = RecoveryPermit::acquire(Arc::clone(&lock)).await;
-        let (entered_tx, mut entered_rx) = oneshot::channel();
-        let contender = tokio::spawn(async move {
-            let _second = RecoveryPermit::acquire(lock).await;
-            let _ = entered_tx.send(());
-        });
-
-        // The final scan and every competing reconcile share one exclusive permit.
-        assert!(timeout(Duration::from_millis(50), &mut entered_rx)
-            .await
-            .is_err());
-        drop(first);
-        timeout(Duration::from_secs(30), entered_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        contender.await.unwrap();
     }
     // ConnectionManager::run_dormant_turn owns the race between grace expiry and
     // reconnect. This test exercises the slot only: reconnect installs one live

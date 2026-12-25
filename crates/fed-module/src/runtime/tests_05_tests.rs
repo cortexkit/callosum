@@ -1837,6 +1837,8 @@
     #[test]
     fn local_receiver_overload_is_explicit_but_keeps_unknown_outcomes() {
         for carrier in [CarrierKind::Tcp, CarrierKind::RelayWs] {
+            let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::WARN);
+            let _current = log.start();
             assert_eq!(
                 classify_close(
                     &CloseReason::LocalOverload {
@@ -1846,20 +1848,15 @@
                 ),
                 SessionCloseClass::Partition,
             );
+            let records = log.records();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0].target, "runtime");
+            assert!(
+                records[0].message.contains("local receiver overload")
+                    && records[0].message.contains("session_events"),
+                "{records:?}"
+            );
         }
-        let source = crate::runtime::SOURCE;
-        let classifier = source
-            .split("fn classify_close(")
-            .nth(1)
-            .unwrap()
-            .split("fn activation_recovery_for_next_session(")
-            .next()
-            .unwrap();
-        assert!(classifier.contains("CloseReason::LocalOverload { queue } =>"));
-        assert!(classifier.contains("tracing::warn!"));
-        assert!(classifier.contains("target: \"runtime\""));
-        assert!(classifier.contains("queue,")
-            && classifier.contains("federation session closed due to local receiver overload"));
     }
     #[cfg(test)]
     fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {

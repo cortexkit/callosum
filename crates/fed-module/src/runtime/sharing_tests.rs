@@ -1484,17 +1484,25 @@ async fn named_sharing_class_consumed_and_never_federate_ceilings_apply_at_final
     );
     toggle(&f, peer, true).await;
     let snapshot = harness.admission.authority_snapshot();
-    for op in [phone_op, crate::SHARING_SET_OPERATION] {
-        assert!(harness
-            .admission
-            .final_start(
-                session.peer(),
-                CallSurfaceKind::Management,
-                "claustrum",
-                op,
-                &snapshot
-            )
-            .is_none());
+    for (op, starts) in [
+        (VAULT_OPERATIONS[0], true),
+        (phone_op, false),
+        (crate::SHARING_SET_OPERATION, false),
+    ] {
+        assert_eq!(
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Management,
+                    "claustrum",
+                    op,
+                    &snapshot
+                )
+                .is_some(),
+            starts,
+            "{op}"
+        );
     }
     harness
         .admission

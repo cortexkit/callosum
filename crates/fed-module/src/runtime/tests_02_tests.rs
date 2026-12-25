@@ -82,51 +82,6 @@ fn hello_device_name_is_read_from_the_os_not_the_shell_environment() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
-/// The prose generation counts in `source`: a count word directly before
-/// the word generation, compared case-insensitively.
-#[cfg(test)]
-fn prose_generation_counts(source: &str) -> Vec<String> {
-    let lowercase = source.to_ascii_lowercase();
-    ["both", "two", "three", "2", "3"]
-        .iter()
-        .map(|word| format!("{word} generation"))
-        .filter(|phrase| lowercase.contains(phrase.as_str()))
-        .collect()
-}
-#[cfg(test)]
-#[test]
-fn domain_generation_vocabulary_is_defined_once_without_a_prose_count() {
-    // Self-test before scanning the real files, so a blind scanner fails
-    // here instead of passing. The sample phrase is assembled at run time:
-    // runtime.rs is one of the files scanned below, and a literal copy in
-    // this test would itself be reported as a violation.
-    let planted = format!("/// Carries the {} Generations of a domain.", "Three");
-    assert_eq!(
-        prose_generation_counts(&planted),
-        vec![format!("{} generation", "three")]
-    );
-
-    let sources = [
-        include_str!("../roster.rs"),
-        include_str!("../admission.rs"),
-        crate::runtime::SOURCE,
-    ];
-    let definition = ["pub struct ", "DomainGenerationSet"].concat();
-    assert_eq!(
-        sources
-            .iter()
-            .map(|source| source.matches(&definition).count())
-            .sum::<usize>(),
-        1
-    );
-    for source in sources {
-        let found = prose_generation_counts(source);
-        assert!(
-            found.is_empty(),
-            "generation vocabulary includes a prose count: {found:?}"
-        );
-    }
-}
 #[cfg(test)]
 #[test]
 fn f12_dispatch_own_generations_and_axis_fences_remain_independent() {

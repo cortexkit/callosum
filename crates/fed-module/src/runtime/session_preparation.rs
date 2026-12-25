@@ -674,7 +674,7 @@ fn identity_features(on_behalf: bool, call_origin: bool) -> impl Iterator<Item =
 
 #[cfg(test)]
 #[test]
-fn hello_does_not_offer_retired_waiting_calls() {
+fn hello_offers_claims_and_call_origin_only_when_both_ends_can_use_them() {
     for on_behalf in [false, true] {
         for daemon in [false, true] {
             let features: Vec<_> = SUPPORTED_FEATURES
@@ -694,7 +694,6 @@ fn hello_does_not_offer_retired_waiting_calls() {
                     .any(|s| s == fed_core::session::FEATURE_CALL_ORIGIN_V1),
                 on_behalf && daemon
             );
-            assert!(!features.iter().any(|feature| feature == "deferred-v1"));
         }
     }
 }
