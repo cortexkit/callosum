@@ -501,6 +501,61 @@ async fn a_side_that_ends_an_introduced_pairing_for_the_machine_id_tells_the_int
     assert!(!b.paired(&c), "A neither opens nor commits again");
 }
 
+/// H asks B more than B can remember and never reads an answer. A's
+/// introduction needs an answer from B as well, because B has told A its state
+/// already, on an earlier session.
+#[tokio::test]
+async fn unread_answers_for_one_computer_stop_no_introduction_of_another() {
+    let keys = [0x20, 0x40, 0x60, 0x70].map(|seed| keypair(seed).public());
+    let [a, b, c, h] = [0x20, 0x40, 0x60, 0x70].map(|seed| Node::new(seed, &keys));
+    let nothing = PairingAllows::default();
+    b.rig.pair_by_code(a.key(), &machine(0xa0), BOTH);
+    c.rig.pair_by_code(a.key(), &machine(0xa0), BOTH);
+    b.rig.pair_by_code(h.key(), &machine(0xd0), nothing);
+    h.rig.pair_by_code(b.key(), &machine(0xb0), nothing);
+    a.rig.pair_by_code(b.key(), &machine(0xb0), nothing);
+    a.rig.pair_by_code(c.key(), &machine(0xc0), nothing);
+    let ab = connect(&a, &b).await;
+    until("B agrees", || {
+        a.made()
+            .sides()
+            .iter()
+            .any(|(side, _)| side.state == Some(State::Accepted))
+    })
+    .await;
+    drop(ab);
+
+    let hb = connect(&h, &b).await;
+    let from_h = crate::lock_poison::lock(&b.hub.controls)[&h.key()].clone();
+    drop(hb);
+    let owed_to_h = || {
+        let live = b.hub.introductions.lock();
+        live.owed
+            .keys()
+            .filter(|at| at.introducer == h.key())
+            .count()
+    };
+    for n in 0..u32::try_from(MAX_OWED).unwrap() {
+        let mut id = [9; 16];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        assert!(
+            b.hub
+                .introduction_frame(&from_h, IntroduceFrame::Cancel(id))
+                .await
+        );
+    }
+    assert_eq!(owed_to_h(), MAX_OWED_PER_COMPUTER);
+
+    let _ab = connect(&a, &b).await;
+    let _ac = connect(&a, &c).await;
+    until("both are paired", || b.paired(&c) && c.paired(&b)).await;
+
+    // Nobody will take the answers once the pairing is over.
+    b.rig.unpair(h.key());
+    b.hub.introductions.wake.notify_one();
+    until("the answers are gone", || owed_to_h() == 0).await;
+}
+
 #[tokio::test]
 async fn a_question_that_nobody_can_answer_is_asked_when_a_device_connects() {
     let [a, b, c] = star(false, true);
@@ -923,7 +978,12 @@ mod vectors {
 
     async fn devices_read(node: &Node) -> Value {
         let store = Arc::clone(&node.rig.fixture.store);
-        let computers = store.introduction_links().unwrap();
+        let computers: Vec<_> = store
+            .introduction_links()
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         let fixture = InventoryFixture::with_named_peers(
             "introduce-vectors",
             &computers

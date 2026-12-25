@@ -1388,13 +1388,14 @@ impl FedStore {
         self.store.with_conn(introduced_computers_conn)
     }
 
-    /// The computers that are paired here now, for `computer_links`.
-    pub(crate) fn introduction_links(&self) -> Result<Vec<PublicKey>, StoreError> {
+    /// The computers that are paired here now, each with the generation of its
+    /// pairing, for `computer_links`.
+    pub(crate) fn introduction_links(&self) -> Result<Vec<(PublicKey, u64)>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             Ok(working_computers(&tx, None)?
                 .into_iter()
-                .map(|(key, _)| key)
+                .map(|(key, working)| (key, working.generation))
                 .collect())
         })
     }
