@@ -57,13 +57,16 @@ impl RendezvousRuntime {
             .map(|(key, _)| *key)
             .collect();
         let durable = self.durable_tombstones_failing_closed(&candidates);
-        // A device restored from a backup and not yet confirmed by the
-        // account gets no pushes, as it gets no sessions.
         let mut complete = true;
         let targets = select_push_targets(entries, &self.shared.profile, |key| {
-            if self.router.transiently_tombstoned(key)
-                || self.shared.roster.restore_unconfirmed(key)
-            {
+            if self.router.transiently_tombstoned(key) {
+                return true;
+            }
+            // A device restored from a backup and not yet confirmed by the
+            // account gets no pushes, as it gets no sessions. It isn't gone,
+            // though, so the list must not say that nobody is missing.
+            if self.shared.roster.restore_unconfirmed(key) {
+                complete = false;
                 return true;
             }
             match durable.get(&key) {

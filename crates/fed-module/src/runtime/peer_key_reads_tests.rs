@@ -179,7 +179,7 @@ async fn push_targets_read_is_incomplete_when_no_phone_can_be_cleared() {
 }
 
 /// A phone restored from a backup and not yet confirmed by the account gets
-/// no pushes, as it gets no sessions.
+/// no pushes, as it gets no sessions. It can come back, so the list isn't complete.
 #[tokio::test]
 async fn push_targets_read_skips_restored_devices_still_held() {
     let phones: Vec<PublicKey> = (0..2)
@@ -189,11 +189,8 @@ async fn push_targets_read_skips_restored_devices_still_held() {
     node.shared
         .roster
         .set_restore_unconfirmed(std::collections::HashSet::from([phones[0]]));
-    node.shared
-        .store
-        .corrupt_rdv_supersession_for_test(phones[0]);
     let PushTargetRoster { targets, complete } = node.runtime.push_targets_read().unwrap();
-    assert!(complete, "a phone already held is not a candidate");
+    assert!(!complete, "a held phone isn't gone");
     assert_eq!(
         targets
             .iter()

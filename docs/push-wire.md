@@ -3789,9 +3789,10 @@ After the hosted lookups, callosum checks the returned targets against the
 current roster and tombstones again. It drops a target that no longer qualifies
 and does not add phones newly paired during the lookup. If the removal state
 of a candidate phone cannot be read in either pass, callosum leaves that phone
-out and returns `"complete":false`. A held, suspended, pending, or removed phone,
-or one the service says is no longer in the account, does not by itself make a
-list incomplete. A hosted lookup failure is an error on the phone's entry, not
+out and returns `"complete":false`. It does the same for a phone restored from a
+backup that the account hasn't confirmed yet, because that phone can come back
+without a new pairing. A suspended, pending, or removed phone, or one the service
+says is no longer in the account, does not by itself make a list incomplete. A hosted lookup failure is an error on the phone's entry, not
 an unreadable local removal state. An empty list still carries `complete`; it
 can be empty because there are no candidates or because none could be cleared.
 Only a complete list can establish that a missing phone is gone (§7.2, §7.3).
