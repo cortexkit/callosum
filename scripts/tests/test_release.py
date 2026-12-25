@@ -270,12 +270,11 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
-    def assemble(self, name, *, floor="1.2.3", dry_run=False):
+    def assemble(self, name, *, floor="1.2.3"):
         output = self.root / name
         with patch.object(assets, "SCRIPTS", self.root / "scripts"), \
              patch.dict(os.environ, {"CALLOSUM_REQUIRES_CORE": floor}):
-            assets.assemble(argparse.Namespace(directory=self.built, output=output, revision=REVISION,
-                                                dry_run=dry_run))
+            assets.assemble(argparse.Namespace(directory=self.built, output=output, revision=REVISION))
         return output
 
     def test_module_page_and_checksum_are_release_assets(self):
@@ -311,17 +310,14 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             self.assemble("missing-floor", floor="")
         with self.assertRaisesRegex(ValueError, "MAJOR.MINOR.PATCH"):
             self.assemble("bad-floor", floor="v1.2.3")
-        dry = self.assemble("dry", floor="", dry_run=True)
         public = self.assemble("public")
         stores = json.loads((ROOT / "scripts/release/stores.json").read_bytes())
         manifest = {"binaries": {"ck-callosum": {"reports": REVISION[:12]}}, "stores": stores}
-        self.assertEqual(json.loads((dry / "release-manifest.json").read_bytes()), manifest)
         self.assertEqual(json.loads((public / "release-manifest.json").read_bytes()),
                          {**manifest, "requires_core": "1.2.3"})
         expected = {f"ck-callosum-{target}.zip{suffix}" for target in TARGETS for suffix in ("", ".sha256")}
         expected.update({"module-callosum.md", "module-callosum.md.sha256", "release-manifest.json"})
-        for output in (dry, public):
-            self.assertEqual({path.name for path in output.iterdir()}, expected)
+        self.assertEqual({path.name for path in public.iterdir()}, expected)
 
     def test_manifest_reports_what_a_verified_program_prints(self):
         # `ck setup` refuses a download whose --version output lacks this value.
@@ -381,6 +377,34 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
                     self.assertIn(job["name"], str(failure.exception))
                     step["conclusion"] = "success"
         assets.check_ci(jobs)
+
+    def test_a_tag_publishes_the_one_tested_run_or_the_one_it_names(self):
+        def tested(*runs, message=""):
+            return assets.tested_run([{"databaseId": run} for run in runs], message)
+
+        self.assertEqual(tested(7), 7)
+        self.assertEqual(tested(7, 8, message="v0.1.0\n\nTested-Run: 8\n"), 8)
+        for runs, message, problem in (
+            ((), "", "found \\[\\]"),
+            ((7, 8), "Callosum 0.1.0", "found \\[7, 8\\]"),
+            ((7,), "Tested-Run: 9", "names \\[9\\]"),
+            ((7, 8), "Tested-Run: 7\nTested-Run: 8", "names \\[7, 8\\]"),
+        ):
+            with self.subTest(runs=runs, message=message), self.assertRaisesRegex(ValueError, problem):
+                tested(*runs, message=message)
+
+    def test_a_tag_builds_nothing(self):
+        jobs = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]
+        tag = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
+        needs = {name: [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
+                 for name, job in jobs.items()}
+        self.assertEqual({name for name, job in jobs.items() if job.get("if") == tag}, {"tested", "publish"})
+        self.assertEqual(jobs["build"]["if"], "github.event_name == 'workflow_dispatch'")
+        # A job is skipped with the jobs it needs, so these come with every build and never with a tag.
+        for name in ("start-on-oldest-macos", "assemble"):
+            self.assertIn("build", needs[name])
+            self.assertNotIn("if", jobs[name])
+        self.assertEqual((needs["tested"], needs["publish"]), (["verify"], ["verify", "tested"]))
 
     def test_windows_ci_parts_cover_every_target(self):
         rows = WORKFLOW_PARSER(str(ROOT / ".github/workflows/ci.yml"))["jobs"]["windows-test"][

@@ -245,18 +245,33 @@ def verify_target(args):
     path.with_suffix(".zip.sha256").write_bytes(checksum(path))
 
 
-def core_floor(dry_run):
+def core_floor():
     floor = os.environ.get("CALLOSUM_REQUIRES_CORE", "")
-    if not floor and dry_run:
-        return None
     if not re.fullmatch(TRIPLET, floor):
         raise ValueError("CALLOSUM_REQUIRES_CORE must be set to the confirmed MAJOR.MINOR.PATCH floor before publishing")
     return floor
 
 
+def tested_run(runs, message):
+    """Which of a commit's finished package runs a tag publishes. Each run signs and
+    packs anew, so two runs of one commit hold different files, and only the person who
+    tags knows which ones were tried."""
+    runs = [run["databaseId"] for run in runs]
+    named = [int(run) for run in re.findall(r"^Tested-Run: ([0-9]+)$", message, re.MULTILINE)]
+    if len(named) == 1 and named[0] in runs:
+        return named[0]
+    if named:
+        raise ValueError(f"the tag names {named} as the tested run, but this commit has {runs}")
+    if len(runs) != 1:
+        raise ValueError(f"expected one finished package run of this commit, found {runs}; "
+                         "start the Release workflow by hand and try its packages first, or name "
+                         "the tested one in the tag's message: Tested-Run: <id>")
+    return runs[0]
+
+
 def assemble(args):
     validate_revision(args.revision)
-    floor = core_floor(args.dry_run)
+    floor = core_floor()
     archives = [archive_path(args.directory, target) for target in TARGETS]
     files = {path.name for path in archives} | {f"{path.name}.sha256" for path in archives}
     actual = {path.name for path in args.directory.iterdir()}
@@ -288,9 +303,8 @@ def assemble(args):
     manifest: dict[str, object] = {
         "binaries": {BINARY: {"reports": reported_commit(args.revision)}},
         "stores": STORES,
+        "requires_core": floor,
     }
-    if floor is not None:
-        manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(files) + 3} files in {args.output}")
 
@@ -303,6 +317,8 @@ def main():
     commands.add_parser("check-features")
     commands.add_parser("check-floor")
     commands.add_parser("check-ci")
+    tested = commands.add_parser("tested-run")
+    tested.add_argument("message")
     packaging = commands.add_parser("pack")
     packaging.add_argument("source", type=Path)
     packaging.add_argument("directory", type=Path)
@@ -320,7 +336,6 @@ def main():
     assembly.add_argument("directory", type=Path)
     assembly.add_argument("output", type=Path)
     assembly.add_argument("revision")
-    assembly.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "release-version":
@@ -328,9 +343,11 @@ def main():
         elif args.command == "check-features":
             check_features()
         elif args.command == "check-floor":
-            print(f"requires_core: {core_floor(dry_run=False)}")
+            print(f"requires_core: {core_floor()}")
         elif args.command == "check-ci":
             check_ci(json.load(sys.stdin)["jobs"])
+        elif args.command == "tested-run":
+            print(tested_run(json.load(sys.stdin), args.message))
         elif args.command == "pack":
             pack(args)
         elif args.command == "verify-binary":

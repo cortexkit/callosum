@@ -1,11 +1,14 @@
 name: Release
 
+# Started by hand, this builds, signs and assembles the packages of a commit, and
+# publishes nothing. People install and try those. A version tag on the same commit
+# then publishes exactly those files: it builds nothing again, because nobody would
+# have tried what came out.
 on:
   push:
     # Only version tags: the sample sets have tags of their own, and some of
     # those names start with a v, too.
     tags: ['v[0-9]*']
-  # Rehearse build, signing and assembly without writing to GitHub Releases.
   workflow_dispatch:
 
 permissions:
@@ -65,9 +68,7 @@ jobs:
           REVISION: ${{ steps.source.outputs.revision }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            python3 scripts/release/assets.py check-floor
-          fi
+          python3 scripts/release/assets.py check-floor
           if ! git merge-base --is-ancestor "$REVISION" origin/master; then
             echo "::error::$REVISION has not landed on origin/master"
             exit 1
@@ -88,6 +89,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
+    if: github.event_name == 'workflow_dispatch'
     needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -351,12 +353,75 @@ jobs:
         shell: bash
         env:
           RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION"
+
+      # So that a missing docs address or change note shows long before the tag.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244
+        with:
+          module-id: callosum
+          version: ${{ needs.verify.outputs.version }}
+          page: docs/module/callosum.md
+          manifest: release-assets/release-manifest.json
+          first-version: 0.1.0
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-text
+          path: release-text/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-assets
+          path: release-assets/
+          if-no-files-found: error
+
+  tested:
+    name: Take the packages that were tested
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+
+      - name: Fetch them from the run that built this commit
+        shell: bash
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          flags=()
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            flags+=(--dry-run)
+          message=""
+          read -r type sha < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
+            --jq '.object.type + " " + .object.sha')
+          if [[ "$type" == tag ]]; then
+            message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .message)
           fi
-          python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION" "${flags[@]}"
+          run=$(gh run list --workflow release.yml --commit "$RELEASE_REVISION" --event workflow_dispatch \
+            --status success --limit 100 --json databaseId |
+            python3 scripts/release/assets.py tested-run "$message")
+          echo "Publishing the packages of run $run"
+          gh run download "$run" --name release-assets --dir tested-assets
+
+      # Assembling them again checks each ZIP and must give the very same folder.
+      - name: Verify inventory, checksums and manifest inputs
+        shell: bash
+        env:
+          RELEASE_REVISION: ${{ needs.verify.outputs.revision }}
+        run: |
+          mkdir built-assets
+          cp tested-assets/*.zip tested-assets/*.zip.sha256 built-assets/
+          python3 scripts/release/assets.py assemble built-assets release-assets "$RELEASE_REVISION"
+          diff -r tested-assets release-assets
 
       # A tag whose docs address doesn't answer stops here, before any draft exists.
       - name: Write the release's title and text
@@ -384,7 +449,7 @@ jobs:
   publish:
     name: Verify uploaded draft and publish release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [verify, assemble]
+    needs: [verify, tested]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

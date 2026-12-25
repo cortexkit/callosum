@@ -1,20 +1,25 @@
 # Cutting a Callosum release
 
 1. Set `CALLOSUM_REQUIRES_CORE` in the Release workflow to the oldest supported
-   public core daemon version (`MAJOR.MINOR.PATCH`). A tagged build refuses to
+   public core daemon version (`MAJOR.MINOR.PATCH`). The workflow refuses to
    run while it is empty.
-2. Land the release commit on `master` and wait for its push CI to pass the
-   native tests on all five targets and on macOS 15, including the Linux x64 two-daemon loopback
-   tests. Tagged builds and manual rehearsals (a `workflow_dispatch` run) both
-   require that commit to be on `origin/master` with these test results before
-   they build release assets. A rehearsal uploads workflow artifacts but does
-   not create a GitHub release.
-3. For every version after 0.1.0, write what changed for the people who use
+2. For every version after 0.1.0, write what changed for the people who use
    Callosum in `.cortexkit/release-notes/v<version>.md`, as a few Markdown lines.
    It has to be part of the release commit. The release's title and first
-   sentence come from `docs/module/callosum.md`, whose public address must answer.
-4. Tag that commit `v<version>`, matching the `fed-module` crate version (for
-   example, `v0.1.0`), and push the tag. If a draft is left after verification
+   sentence come from `docs/module/callosum.md`, whose public address must answer
+   before step 4.
+3. Land the release commit on `master` and wait for its push CI to pass the
+   native tests on all five targets and on macOS 15, including the Linux x64 two-daemon loopback
+   tests.
+4. Start the Release workflow by hand on `master` (a `workflow_dispatch` run). It
+   requires the commit to be on `origin/master` with these test results, builds and
+   signs the packages, and keeps them as the run's artifact `release-assets`. It
+   publishes nothing. Install and try exactly these packages.
+5. Tag that commit `v<version>`, matching the `fed-module` crate version (for
+   example, `v0.1.0`), and push the tag. The tag builds nothing: it checks the
+   packages of that run once more and publishes them. If the commit has more than one
+   finished run, name the tested one in the message of an annotated tag, on a line of
+   its own: `Tested-Run: <run id>`. If a draft is left after verification
    fails, investigate the failure before rerunning; do not publish it by hand.
 
 The workflow builds only `ck-callosum` on native runners for macOS ARM64, Linux
