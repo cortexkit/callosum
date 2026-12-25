@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Producer-real vector generator for `callosum.identity_read`.
 //!
 //! This starts the real subc daemon and the real callosum module, then invokes
@@ -8,15 +6,13 @@
 //! binary and binds a loopback port.
 //!
 //! Run locally with:
-//! `cargo test -p fed-module --test identity_read_e2e -- --ignored --nocapture`
+//! `cargo test -p fed-module --test it -- --ignored --nocapture identity_read_e2e::`
 //!
 //! `--nocapture` is required to see the `IDENTITY_READ_VECTOR` line.
 
-mod common;
-
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 
-use common::{
+use crate::common::{
     catalog_modules, ckdev_callosum, ckdev_subc_with_config_store, connect_consumer, control_rpc,
     fed_init, rig_profile, start_daemon_with_config_store, unique_temp_dir,
     wait_for_callosum_address, DaemonRig,
@@ -126,13 +122,14 @@ fn assert_lower_hex(value: &str, field: &str, width: usize) {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn identity_read_returns_producer_real_vector() {
-    // A cargo test process can inherit a supervisor identity from an outer
-    // managed module. Clear it because this test process is the local consumer.
-    // Process-global: safe only while this binary holds a single test and
-    // nothing else in it reads these variables; a second test here inherits
-    // the race.
-    std::env::remove_var("SUBC_MODULE_ID");
-    std::env::remove_var("SUBC_LAUNCH_NONCE");
+    // This test process is the local consumer. Started inside a managed module,
+    // it would inherit that module's identity and present it to the daemon.
+    for name in ["SUBC_MODULE_ID", "SUBC_LAUNCH_NONCE"] {
+        assert!(
+            std::env::var_os(name).is_none(),
+            "run this without a supervised module identity: {name} is set"
+        );
+    }
 
     let rig = start_identity_rig().await;
 

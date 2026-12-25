@@ -242,7 +242,7 @@ if name == "cargo" and "--ignored" in args:
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
         suites = [call[-1].removesuffix("::") for call in calls if "it" in call]
         self.assertEqual(sorted(suites), sorted(self.daemon_suites()))
-        self.assertEqual(len(calls), len(suites) + 1, "the other one is identity_read_e2e")
+        self.assertEqual(len(calls), len(suites), "every daemon suite is a module of `it`")
 
     def daemon_suites(self):
         """Every integration module with an ignored test, so that a new one

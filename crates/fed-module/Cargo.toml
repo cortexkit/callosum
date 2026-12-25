@@ -34,6 +34,9 @@ required-features = ["fault-hooks"]
 name = "ck-callosum-test-provider"
 path = "tests/support/forwarded_provider.rs"
 required-features = ["fault-hooks"]
+# It holds no unit tests; without this, every test run links an empty test
+# program for it. The rigs still get the program itself.
+test = false
 
 [features]
 default = []

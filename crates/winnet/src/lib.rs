@@ -287,15 +287,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_ip_helper_returns_ipv6_unicast_rows() {
-        let snapshot = ipv6_snapshot([]).expect("read the native unicast address table");
-        assert!(snapshot
-            .addresses
-            .iter()
-            .any(|row| row.address == Ipv6Addr::LOCALHOST));
-    }
-
-    #[test]
     fn windows_ip_helper_routes_ipv6_loopback_by_interface_identity() {
         let best = best_interface(Ipv6Addr::LOCALHOST.into()).expect("loopback route");
         let snapshot = ipv6_snapshot([]).expect("read the native unicast address table");

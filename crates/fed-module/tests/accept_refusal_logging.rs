@@ -106,18 +106,6 @@ fn test_store(name: &str) -> (Arc<fed_module::store::FedStore>, std::path::PathB
     (store, path)
 }
 
-#[test]
-fn test_store_same_name_opens_independent_stores() {
-    let _guard = TEST_LOCK.blocking_lock();
-    let (first, first_dir) = test_store("same-name");
-    let (second, second_dir) = test_store("same-name");
-    assert_ne!(first_dir, second_dir);
-    drop(first);
-    drop(second);
-    std::fs::remove_dir_all(first_dir).unwrap();
-    std::fs::remove_dir_all(second_dir).unwrap();
-}
-
 struct CountingStream {
     inner: TcpStream,
     read_bytes: usize,

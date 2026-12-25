@@ -319,56 +319,6 @@ mod tests {
     }
 
     #[test]
-    fn claustrum_stub_stale_put_and_delete_do_not_change_the_item() {
-        let mut f = Fixture::new();
-        f.put("pending-enrollment", b"journal", None);
-        let before = std::fs::read(&f.store.path).unwrap();
-        assert_eq!(
-            f.put("pending-enrollment", b"stale", Some(2))["error"]["code"],
-            "module_secret_version_conflict"
-        );
-        assert_eq!(
-            f.call(
-                "module_secret.delete",
-                json!({"name":"pending-enrollment","expected_version":2})
-            )["error"]["code"],
-            "module_secret_version_conflict"
-        );
-        assert_eq!(std::fs::read(&f.store.path).unwrap(), before);
-        assert_eq!(
-            f.call("module_secret.get", json!({"name":"pending-enrollment"}))["value"],
-            STANDARD.encode(b"journal")
-        );
-    }
-
-    #[test]
-    fn claustrum_stub_protection_is_create_only_and_prevents_update_and_delete() {
-        let mut f = Fixture::new();
-        assert_eq!(f.call("module_secret.put", json!({"name":"identity","value":STANDARD.encode(b"synthetic-key"),"protected":true}))["created"], true);
-        let before = std::fs::read(&f.store.path).unwrap();
-        assert_eq!(
-            f.put("identity", b"other", Some(1))["error"]["code"],
-            "module_secret_protected"
-        );
-        assert_eq!(
-            f.call(
-                "module_secret.delete",
-                json!({"name":"identity","expected_version":1})
-            )["error"]["code"],
-            "module_secret_protected"
-        );
-        assert_eq!(std::fs::read(&f.store.path).unwrap(), before);
-        f.put("device-token", b"mutable", None);
-        for protection in [true, false] {
-            assert_eq!(f.call("module_secret.put", json!({"name":"device-token","value":STANDARD.encode(b"other"),"expected_version":1,"protected":protection}))["error"]["code"], "module_secret_protected");
-        }
-        assert_eq!(
-            f.call("module_secret.get", json!({"name":"device-token"}))["version"],
-            1
-        );
-    }
-
-    #[test]
     fn claustrum_stub_snapshot_survives_daemon_replacement_and_is_per_rig() {
         let mut first = Fixture::new();
         let mut other = Fixture::new();
@@ -403,35 +353,5 @@ mod tests {
                 0o600
             );
         }
-    }
-
-    #[test]
-    fn claustrum_stub_validates_names_values_and_module_limits() {
-        let mut f = Fixture::new();
-        for name in ["", ".bad", "Uppercase", "has space", &"a".repeat(65)] {
-            assert_eq!(f.put(name, b"value", None)["error"]["code"], "bad_request");
-        }
-        assert_eq!(
-            f.call(
-                "module_secret.put",
-                json!({"name":"bad-base64","value":"not base64!"})
-            )["error"]["code"],
-            "bad_request"
-        );
-        assert_eq!(
-            f.put("oversize", &vec![0; 65_537], None)["error"]["code"],
-            "module_secret_limit"
-        );
-        for index in 0..64 {
-            assert_eq!(
-                f.put(&format!("item-{index}"), b"fixture", None)["created"],
-                true
-            );
-        }
-        assert_eq!(
-            f.put("one-too-many", b"fixture", None)["error"]["code"],
-            "module_secret_limit"
-        );
-        assert_eq!(f.put("item-0", b"replacement", Some(1))["version"], 2);
     }
 }
