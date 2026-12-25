@@ -1160,6 +1160,21 @@ async fn a_bridge_goes_to_the_port_that_the_hub_has_now() {
     wait_until(|| sessions.generation() == told + 1).await;
 }
 
+/// A hub can come back with a new key on the port that it had.
+#[tokio::test]
+async fn a_bridge_tells_the_other_computers_of_the_hubs_new_key() {
+    let mut pair = pair("new-hub-key", true, true).await;
+    let shared = Arc::clone(&pair.hub.shared);
+    let mut pin = shared.store.hub_read().unwrap().unwrap().pin.unwrap();
+    pin.spki_sha256 = "e".repeat(64);
+    let answer: Arc<dyn crate::subc::LocalManagementCall> = Arc::new(Ckbus(Ok(pin.to_wire())));
+    *shared.leaf_bridges.test_ckbus.lock().unwrap() = Some(answer);
+    let told = shared.health.own_record_sessions().generation();
+    pair.connected().await;
+    wait_until(|| shared.store.hub_read().unwrap().unwrap().pin.as_ref() == Some(&pin)).await;
+    wait_until(|| shared.health.own_record_sessions().generation() == told + 1).await;
+}
+
 /// While ck-bus doesn't answer, for example because it restarts, a bridge uses
 /// the last known port. Once ck-bus says that it has no hub, it uses none.
 #[tokio::test]

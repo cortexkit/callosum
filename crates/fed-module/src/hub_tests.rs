@@ -1891,6 +1891,50 @@ async fn hub_becoming_the_hub_retries_a_missing_pin_on_a_short_backoff() {
     task.await.unwrap();
 }
 
+/// A hub that is chosen once more can get a new key. Until ck-bus is ready to name
+/// it, the stored one mustn't pass for the answer.
+#[tokio::test(start_paused = true)]
+async fn hub_chosen_again_asks_for_its_new_pin_until_ckbus_answers() {
+    let f = crate::sharing::tests::setup(peer());
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let new_pin = HubPin {
+        spki_sha256: "e".repeat(64),
+        ..pin()
+    };
+    let not_ready = json!("not ready");
+    let (task, mut reads, mut waits) = start_scripted_hub_refresh(
+        &f,
+        vec![
+            pin().to_wire(),
+            not_ready.clone(),
+            not_ready,
+            new_pin.to_wire(),
+        ],
+    );
+    next_ckbus_read(&mut reads).await;
+    next_hub_event(&mut waits).await;
+    let mut revision = f.shared.store.management_signals.subscribe_hub();
+    let stored = |f: &crate::devices_read::fixture::InventoryFixture| {
+        f.shared.store.hub_read().unwrap().unwrap().pin
+    };
+    assert_eq!(stored(&f), Some(pin()));
+
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    revision.borrow_and_update();
+    let chosen = next_ckbus_read(&mut reads).await;
+    for after in [1, 3] {
+        assert_eq!(
+            next_ckbus_read(&mut reads).await,
+            chosen + std::time::Duration::from_secs(after)
+        );
+    }
+    revision.changed().await.unwrap();
+    assert_eq!(stored(&f), Some(new_pin));
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
 #[test]
 fn hub_revision_follows_commits_and_ignores_failed_or_unchanged_writes() {
     let peer = peer();

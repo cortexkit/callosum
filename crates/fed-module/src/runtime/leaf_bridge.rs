@@ -665,15 +665,17 @@ async fn current_leaf_port(shared: &Arc<Shared>, known: u16) -> Option<u16> {
     let port = pin.as_ref().map(|pin| pin.leaf_port);
     if port != Some(known) {
         tracing::info!(target: "runtime", "ck-bus named another port for its hub, or no hub any more");
-        // In a task of its own, so that a bridge that ends meanwhile can't cut it
-        // off between the store and the other computers.
-        let shared = Arc::clone(shared);
-        tokio::spawn(async move {
-            if let Err(error) = super::hub::publish_hub_pin(&shared, pin).await {
-                tracing::warn!(target: "runtime", %error, "could not store the new port of this computer's hub");
-            }
-        });
     }
+    // In a task of its own, so that a bridge that ends meanwhile can't cut it
+    // off between the store and the other computers. Also with the same port:
+    // the hub's key can be a new one, and then the other computers' leaves
+    // refuse it until they hear of it.
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move {
+        if let Err(error) = super::hub::publish_hub_pin(&shared, pin).await {
+            tracing::warn!(target: "runtime", %error, "could not store the port and key of this computer's hub");
+        }
+    });
     port
 }
 

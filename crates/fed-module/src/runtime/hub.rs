@@ -1,15 +1,16 @@
 use super::*;
 use crate::hub::UnconfirmedSelfChoice;
-use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
+use fed_core::frame::{HubAnnouncement, HubPin};
 use serde_json::{json, Value};
 
 const HUB_PIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
-/// After ck-bus registers again, or this computer becomes the hub, ck-bus may
-/// not have set up its hub yet and answer that it has none. A read that leaves
-/// the pin missing then is retried after each of these delays in turn, and
-/// only then every [`HUB_PIN_RETRY_INTERVAL`], so the pin returns within
-/// seconds of ck-bus being ready.
+/// After ck-bus registers again, or the choice of this computer as the hub is
+/// new, ck-bus may not have set up its hub yet and answer that it has none or
+/// isn't ready. A read that fails or leaves the pin missing then is retried
+/// after each of these delays in turn, and only then every
+/// [`HUB_PIN_RETRY_INTERVAL`], so the pin is right within seconds of ck-bus
+/// being ready.
 const HUB_PIN_FAST_RETRIES: [Duration; 6] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -89,7 +90,7 @@ pub(super) async fn publish_hub_pin(shared: &Shared, pin: Option<HubPin>) -> Res
 }
 
 /// Store commits wake the refresh when a local choice or a peer's hello changes
-/// the hub. Retry if the state read fails or a self-hub pin is missing.
+/// the hub. Retry if a read fails or a self-hub pin is missing.
 pub fn spawn_hub_pin_refresh(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
     let client: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
     tokio::spawn(run_hub_pin_refresh(shared, client))
@@ -122,6 +123,9 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
     let mut catalog_changed = true;
     // ck-bus registered again since the last successful state read.
     let mut ckbus_reregistered = false;
+    // The last read failed, so the stored pin may be the one of an earlier hub:
+    // a computer that becomes the hub again gets a new one.
+    let mut unconfirmed = false;
     // The next delay in `HUB_PIN_FAST_RETRIES`, while that schedule runs.
     let mut fast_retry: Option<usize> = None;
     loop {
@@ -139,27 +143,25 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
             ),
         };
         let choice = hub.as_ref().map(|hub| hub.choice.clone());
-        let names_self = |choice: &Option<HubChoice>| {
-            choice.as_ref().and_then(|c| c.fingerprint.as_deref()) == Some(own.as_str())
-        };
-        let is_self = names_self(&choice);
+        let is_self = choice.as_ref().and_then(|c| c.fingerprint.as_deref()) == Some(own.as_str());
         let missing = hub.as_ref().is_none_or(|hub| hub.pin.is_none());
-        let became_self = choice_known && is_self && !names_self(&previous_choice);
-        if is_self && (ckbus_reregistered || became_self) {
+        let chosen_anew = choice_known && choice != previous_choice;
+        if is_self && (ckbus_reregistered || chosen_anew) {
             fast_retry = Some(0);
-        } else if !missing {
+        } else if !missing && !unconfirmed {
             // The pin is back: nothing is left to retry quickly.
             fast_retry = None;
         }
         if is_self
             && (catalog_changed
                 || choice != previous_choice
-                || (missing && tokio::time::Instant::now() >= next_read))
+                || ((missing || unconfirmed) && tokio::time::Instant::now() >= next_read))
         {
             let read = tokio::select! {
                 () = shared.shutdown.cancelled() => return,
                 read = refresh_hub_identity(&shared, client.as_ref()) => read,
             };
+            unconfirmed = read.is_err();
             // Log each new failure reason once, and the recovery, so a reply the
             // reader can't decode is visible rather than a silent retry.
             match read {
@@ -208,7 +210,7 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
                 if changed.is_err() { return; }
             }
             () = tokio::time::sleep_until(state_retry_at.unwrap_or(next_read)),
-                if state_retry_at.is_some() || (is_self && missing) => {}
+                if state_retry_at.is_some() || (is_self && (missing || unconfirmed)) => {}
         }
     }
 }
