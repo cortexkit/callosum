@@ -413,11 +413,14 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
 
 /// Keep the offers alongside the outcome so a missing feature can be traced
 /// to the side that omitted it, even when negotiation filters the peer's list.
+/// `hello_ms` counts from when the authenticated connection reached the peer's
+/// manager, so it has no part of the dial or the handshake.
 pub(super) fn log_settled_hello(
     peer: &Peer,
     negotiated: &NegotiatedSession,
     ours: &HelloParams,
     remote_endpoint: &RemoteEndpoint,
+    hello_ms: u64,
 ) {
     let display_features = |features: &[String]| -> Vec<String> {
         features
@@ -430,7 +433,7 @@ pub(super) fn log_settled_hello(
         features = %settled_features(negotiated).join(", "), address = %remote_endpoint,
         attempt_id = ours.connection_attempt_id.as_deref(),
         peer_attempt_id = negotiated.peer_connection_attempt_id.as_deref(),
-        is_quantum_safe = negotiated.quantum_safe,
+        is_quantum_safe = negotiated.quantum_safe, hello_ms,
         offered_features = ?display_features(&ours.features),
         peer_offered_features = ?display_features(&negotiated.peer_offered_features),
         "the hello with a peer settled the features of the session");

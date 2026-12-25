@@ -305,6 +305,7 @@ impl SessionPreparation {
     }
 
     pub(super) async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
+        let started = tokio::time::Instant::now();
         let peer = self.peer();
         let limits = self.shared.link_limits();
         if !self.admission.new_session_allowed() {
@@ -507,7 +508,13 @@ impl SessionPreparation {
         }
 
         let settled_hello_log = SettledHelloLog::new(&self.admission);
-        log_settled_hello(peer, &negotiated, &ours, &raw.remote_endpoint);
+        log_settled_hello(
+            peer,
+            &negotiated,
+            &ours,
+            &raw.remote_endpoint,
+            started.elapsed().as_millis() as u64,
+        );
         if matches!(
             self.admission.roster_entry().map(|entry| entry.provenance),
             Some(Provenance::OrgGrant(OrgMembership::Member))

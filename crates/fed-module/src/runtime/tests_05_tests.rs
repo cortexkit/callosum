@@ -1986,7 +1986,7 @@
         ];
         let endpoint = RemoteEndpoint::Outbound("192.168.1.33:7841".parse().unwrap());
         let mark = crate::rdv_control::install_test_logger();
-        log_settled_hello(&peer, &negotiated, &ours, &endpoint);
+        log_settled_hello(&peer, &negotiated, &ours, &endpoint, 12);
         let matching: Vec<_> = crate::rdv_control::test_records_since(mark)
             .into_iter()
             .filter(|r| r.message.contains(&peer.name))
@@ -1995,7 +1995,7 @@
         assert_eq!(matching[0].level, tracing::Level::INFO);
         assert_eq!(matching[0].target, "runtime");
         assert_eq!(matching[0].message, format!(
-            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt is_quantum_safe=false offered_features={:?} peer_offered_features={:?}",
+            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt is_quantum_safe=false hello_ms=12 offered_features={:?} peer_offered_features={:?}",
             peer.public_key.fingerprint(),
             r#"["mgmt-v1", "effects-v1"]"#,
             r#"["mgmt-v1", "effects-v1", "on-behalf-v1", "deferred-v1", "future-feature"]"#,
@@ -2012,7 +2012,7 @@
         negotiated.peer_features = ours.features.clone();
         negotiated.peer_offered_features = ours.features.clone();
         let mark = crate::rdv_control::install_test_logger();
-        log_settled_hello(&peer, &negotiated, &ours, &endpoint);
+        log_settled_hello(&peer, &negotiated, &ours, &endpoint, 12);
         let line = crate::rdv_control::test_records_since(mark)
             .into_iter()
             .find(|r| r.message.contains(&peer.name))
