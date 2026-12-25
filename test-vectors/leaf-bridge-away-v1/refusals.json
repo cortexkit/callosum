@@ -1,0 +1,19 @@
+{
+  "description": "callosum.leaf_bridge_open while this computer has no session with the hub computer (push-wire, Leaf bridges). The code is the one of leaf-bridge-v1; detail.reason says why.",
+  "refusals": [
+    {
+      "code": "fed_bridge_unsupported",
+      "detail": {
+        "reason": "signed_out"
+      },
+      "message": "this computer is not connected to the hub computer"
+    },
+    {
+      "code": "fed_bridge_unsupported",
+      "detail": {
+        "reason": "peer_away"
+      },
+      "message": "this computer is not connected to the hub computer"
+    }
+  ]
+}

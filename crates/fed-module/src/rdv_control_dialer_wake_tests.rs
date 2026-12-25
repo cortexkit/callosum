@@ -59,6 +59,8 @@ impl Waiting {
                 &root,
             )
         });
+        // Signed in; without that, the dialer leaves the relay out.
+        shared.health.set_rendezvous(RendezvousHealth::Connected);
         let (peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
         for peer in peers {
             runtime.spawn_peer_runtime(peer);

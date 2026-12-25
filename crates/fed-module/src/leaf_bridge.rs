@@ -20,7 +20,15 @@ pub fn refusal(code: &str, message: &str) -> HandlerOutcome {
 }
 
 fn refused(refusal_kind: LeafBridgeRefusal) -> HandlerOutcome {
-    refusal(refusal_kind.code(), refusal_kind.message())
+    let (code, message) = (refusal_kind.code(), refusal_kind.message());
+    match refusal_kind {
+        LeafBridgeRefusal::Away(why) => HandlerOutcome::ErrorWithDetail {
+            code: code.into(),
+            message: message.into(),
+            detail: json!({ "reason": why.as_str() }),
+        },
+        _ => refusal(code, message),
+    }
 }
 
 /// The caller check, before any parameter or state is read.

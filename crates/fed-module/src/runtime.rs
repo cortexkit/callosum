@@ -639,6 +639,15 @@ impl RendezvousHealth {
         }
     }
 
+    /// Whether a sign-in is what this computer needs. Waiting for an approval,
+    /// for example, isn't.
+    fn signed_out(self) -> bool {
+        matches!(
+            self,
+            Self::NotEnrolled | Self::AccountDeleted | Self::DeviceRemoved
+        )
+    }
+
     /// The one-line reason while this computer is signed out of an account it
     /// had joined. That is a normal state, not a failure.
     fn signed_out_summary(self) -> Option<&'static str> {
@@ -2738,7 +2747,7 @@ pub use hub::spawn_hub_pin_refresh;
 mod leaf_bridge;
 #[cfg(test)]
 pub(crate) use hub::{read_hub_identity, refresh_hub_identity, run_hub_pin_refresh_with_idle};
-pub use leaf_bridge::{LeafBridgeRefusal, LeafBridges};
+pub use leaf_bridge::{HubAway, LeafBridgeRefusal, LeafBridges};
 
 mod listener;
 pub(crate) use listener::inspect_listener_stream;

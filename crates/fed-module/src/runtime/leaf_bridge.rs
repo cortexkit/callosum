@@ -41,9 +41,12 @@ const BRIDGE_REVERSE_SETUP_BOUND: Duration = Duration::from_secs(20);
 pub enum LeafBridgeRefusal {
     /// The fingerprint is not this computer's current peer hub.
     NotHub,
-    /// The ordinary session with the hub computer is down or did not
-    /// negotiate `leaf-bridge-v1`.
+    /// The ordinary session with the hub computer did not negotiate
+    /// `leaf-bridge-v1`.
     Unsupported,
+    /// There is no ordinary session with the hub computer now. ck-bus gets the
+    /// code of `Unsupported` with the reason, so that it can tell a person.
+    Away(HubAway),
     /// The hub computer refused, every dial failed, or `bridge_ready` never
     /// came.
     Unavailable,
@@ -51,11 +54,32 @@ pub enum LeafBridgeRefusal {
     Busy,
 }
 
+/// Why this computer isn't connected to the hub computer, as far as it can
+/// know that itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubAway {
+    /// This computer is signed out, so it reaches the hub computer only over a
+    /// direct connection.
+    SignedOut,
+    /// Everything else: the hub computer is off, signed out itself, or out of
+    /// reach.
+    PeerAway,
+}
+
+impl HubAway {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SignedOut => "signed_out",
+            Self::PeerAway => "peer_away",
+        }
+    }
+}
+
 impl LeafBridgeRefusal {
     pub fn code(self) -> &'static str {
         match self {
             Self::NotHub => "fed_not_hub",
-            Self::Unsupported => "fed_bridge_unsupported",
+            Self::Unsupported | Self::Away(_) => "fed_bridge_unsupported",
             Self::Unavailable => BYE_BRIDGE_UNAVAILABLE,
             Self::Busy => BYE_BUSY,
         }
@@ -65,6 +89,7 @@ impl LeafBridgeRefusal {
         match self {
             Self::NotHub => "the fingerprint is not this computer's current peer hub",
             Self::Unsupported => "the session with the hub computer does not support leaf bridges",
+            Self::Away(_) => "this computer is not connected to the hub computer",
             Self::Unavailable => "the hub computer could not open a leaf bridge",
             Self::Busy => "the hub computer already carries the most bridges for this computer",
         }
@@ -122,9 +147,9 @@ struct BridgeState {
     reverse_preparing: HashMap<PublicKey, usize>,
     /// This computer's outstanding `bridge_request`s, by `bridge_id`.
     pending: HashMap<String, PendingRequest>,
-    /// The ordinary session to each peer whose hellos negotiated
-    /// `leaf-bridge-v1`, used to send `bridge_request`.
-    ordinary: HashMap<PublicKey, (SessionHandle, CarrierKind)>,
+    /// The ordinary session to each connected peer, used to send
+    /// `bridge_request` if its hellos negotiated `leaf-bridge-v1`.
+    ordinary: HashMap<PublicKey, OrdinarySession>,
     /// Cancelled when a peer is unpaired, removed or withdrawn, ending every
     /// bridge to it. An entry lives only while a bridge to the peer holds it.
     stops: HashMap<PublicKey, StopEntry>,
@@ -166,6 +191,13 @@ impl Drop for StopHold {
 }
 
 /// Process-wide leaf bridge bookkeeping, shared by every peer.
+struct OrdinarySession {
+    handle: SessionHandle,
+    carrier: CarrierKind,
+    /// Its hellos negotiated `leaf-bridge-v1`.
+    bridges: bool,
+}
+
 #[derive(Default)]
 pub struct LeafBridges {
     state: StdMutex<BridgeState>,
@@ -230,8 +262,7 @@ impl LeafBridges {
         crate::lock_poison::lock(&self.state)
     }
 
-    /// Record the ordinary session to `peer`, or its end. Only a session
-    /// whose hellos negotiated `leaf-bridge-v1` is kept.
+    /// Record the ordinary session to `peer`, or its end.
     pub(super) fn note_ordinary_session(
         &self,
         peer: PublicKey,
@@ -239,21 +270,40 @@ impl LeafBridges {
     ) {
         let mut state = self.lock();
         match session {
-            Some((handle, negotiated, carrier)) if negotiated.peer_supports_leaf_bridge() => {
-                state.ordinary.insert(peer, (handle.clone(), carrier));
+            Some((handle, negotiated, carrier)) => {
+                state.ordinary.insert(
+                    peer,
+                    OrdinarySession {
+                        handle: handle.clone(),
+                        carrier,
+                        bridges: negotiated.peer_supports_leaf_bridge(),
+                    },
+                );
             }
-            _ => {
+            None => {
                 state.ordinary.remove(&peer);
             }
         }
     }
 
-    fn ordinary_session(&self, peer: PublicKey) -> Option<(SessionHandle, CarrierKind)> {
-        self.lock()
-            .ordinary
-            .get(&peer)
-            .filter(|(handle, _)| !handle.is_closed())
-            .cloned()
+    /// The session over which `peer` can be asked for a bridge. `signed_out`,
+    /// about this computer, tells the reason when there is no session.
+    fn ordinary_session(
+        &self,
+        peer: PublicKey,
+        signed_out: bool,
+    ) -> Result<(SessionHandle, CarrierKind), LeafBridgeRefusal> {
+        match self.lock().ordinary.get(&peer) {
+            Some(session) if !session.handle.is_closed() => session
+                .bridges
+                .then(|| (session.handle.clone(), session.carrier))
+                .ok_or(LeafBridgeRefusal::Unsupported),
+            _ => Err(LeafBridgeRefusal::Away(if signed_out {
+                HubAway::SignedOut
+            } else {
+                HubAway::PeerAway
+            })),
+        }
     }
 
     pub(super) fn serving_slot(self: &Arc<Self>, peer: PublicKey) -> Option<ServingSlot> {
@@ -1082,8 +1132,7 @@ impl RendezvousRuntime {
         let shared = Arc::clone(&self.shared);
         let (session, carrier) = shared
             .leaf_bridges
-            .ordinary_session(peer.public_key)
-            .ok_or(LeafBridgeRefusal::Unsupported)?;
+            .ordinary_session(peer.public_key, shared.health.signed_out())?;
 
         let (stream, noise, reader) = self
             .dial_bridge(&peer, &admission, (&session, carrier), deadline)

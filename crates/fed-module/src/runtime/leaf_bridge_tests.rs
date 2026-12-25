@@ -1373,11 +1373,32 @@ async fn hub_refuses_a_peer_that_is_not_a_computer() {
 #[tokio::test]
 async fn bridge_open_needs_a_negotiated_ordinary_session_to_the_hub() {
     let pair = pair("no-session", true, true).await;
-    pair.bridging
-        .shared
+    let shared = &pair.bridging.shared;
+    let hub = pair.hub.key();
+    shared
         .leaf_bridges
-        .note_ordinary_session(pair.hub.key(), None);
+        .lock()
+        .ordinary
+        .get_mut(&hub)
+        .unwrap()
+        .bridges = false;
     assert_eq!(pair.open().await, Err(LeafBridgeRefusal::Unsupported));
+    shared.leaf_bridges.note_ordinary_session(hub, None);
+    for (account, why) in [
+        (RendezvousHealth::Connected, HubAway::PeerAway),
+        (RendezvousHealth::Unreachable, HubAway::PeerAway),
+        // It can't sign in while it waits for the approval.
+        (RendezvousHealth::WaitingForApproval, HubAway::PeerAway),
+        (RendezvousHealth::NotEnrolled, HubAway::SignedOut),
+        (RendezvousHealth::DeviceRemoved, HubAway::SignedOut),
+    ] {
+        shared.health.set_rendezvous(account);
+        assert_eq!(
+            pair.open().await,
+            Err(LeafBridgeRefusal::Away(why)),
+            "{account:?}"
+        );
+    }
     let other = DeviceKeypair::generate().unwrap().public().fingerprint();
     assert_eq!(
         pair.bridging.runtime.leaf_bridge_open(&other).await,

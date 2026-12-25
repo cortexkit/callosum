@@ -950,6 +950,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated effect-status-running-v1 vectors)",
         "source_path": "crates/fed-core/tests/it/effect_status_running.rs",
     },
+    "test-vectors/leaf-bridge-away-v1/README.md": {
+        "sha256": "4cdc71f21012fc0918ea6e6ae433c00798760830219cc0d2946c2cf478baf4d9",
+        "source_repo": "callosum (production-generated leaf-bridge-away-v1 vectors)",
+        "source_path": "test-vectors/leaf-bridge-away-v1/README.md",
+    },
+    "test-vectors/leaf-bridge-away-v1/SHA256SUMS": {
+        "sha256": "d517f8872557c5bd8148f7a7261cb907f30c2adceddc0b282a18ffc246568ae5",
+        "source_repo": "callosum (production-generated leaf-bridge-away-v1 vectors)",
+        "source_path": "test-vectors/leaf-bridge-away-v1/SHA256SUMS",
+    },
+    "test-vectors/leaf-bridge-away-v1/refusals.json": {
+        "sha256": "8c1f03318d4b11e3723ca12880fc7ab3ec592b7aa045e88ae1430cd1a7af59a1",
+        "source_repo": "callosum (production-generated leaf-bridge-away-v1 vectors)",
+        "source_path": "crates/fed-module/src/leaf_bridge_tests.rs",
+    },
     "test-vectors/leaf-bridge-v1/README.md": {
         "sha256": "abe6725475e6d01431cd6768ffd2b2a1f54f95877dcd1e4394a1a37b1690b8b6",
         "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",

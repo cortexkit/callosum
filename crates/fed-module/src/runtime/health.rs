@@ -1047,6 +1047,10 @@ impl HealthState {
         *crate::lock_poison::lock(&self.rendezvous) == RendezvousHealth::Connected
     }
 
+    pub(super) fn signed_out(&self) -> bool {
+        crate::lock_poison::lock(&self.rendezvous).signed_out()
+    }
+
     pub(super) fn signed_in(&self) -> bool {
         crate::lock_poison::lock(&self.rendezvous).signed_in()
     }

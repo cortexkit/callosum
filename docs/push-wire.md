@@ -4731,7 +4731,7 @@ A refused or failed bridge is a typed error and leaves no port listening:
 | `fed_bad_request` | params are not exactly `{"fingerprint":"<32 lowercase hex>"}` |
 | `fed_not_ready` | peer runtimes are not ready |
 | `fed_not_hub` | the fingerprint is not this computer's current `peer` hub (`hub_read`) |
-| `fed_bridge_unsupported` | the ordinary session with the hub is down or did not negotiate `leaf-bridge-v1` |
+| `fed_bridge_unsupported` | the ordinary session with the hub is down (then with `detail.reason`, see below) or did not negotiate `leaf-bridge-v1` |
 | `fed_bridge_unavailable` | the hub refused, every dial failed, or `bridge_ready` did not arrive |
 | `fed_busy` | the hub already has two serving bridges or two pending reverse bridge admissions for this computer |
 
@@ -4741,6 +4741,18 @@ eligible relay pipe itself first when the session is relayed. The hub can dial
 back directly in either key order; only the lower-key computer can open a relay
 pipe (fed-wire §3.9). The
 `test-vectors/leaf-bridge-v1/ops.json` vectors pin these bodies.
+
+While there is no session with the hub, `fed_bridge_unsupported` says why in
+`detail.reason`, so that ck-bus can tell a person what to do:
+
+| `detail.reason` | meaning |
+| --- | --- |
+| `signed_out` | this computer isn't signed in to an account, also after it was removed from one or the account was deleted; it only reaches the hub over a direct connection |
+| `peer_away` | anything else; whether the hub computer is off or signed out itself can't be known here |
+
+Treat a missing or unknown reason like `peer_away`. The
+[`leaf-bridge-away-v1`](../test-vectors/leaf-bridge-away-v1/README.md) vectors pin
+both bodies.
 
 ## Local pairing identity discovery: `callosum.paired_devices_read`
 
@@ -5343,4 +5355,5 @@ the test-vector set that publishes them.
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |
 | `app-version-v1` | Added the optional `app_version` to the rows of phones, simulators and apps in `callosum.devices_read` and `callosum.devices_watch`: the version that the device named last, and when. Rows without it keep their bytes. |
+| `leaf-bridge-away-v1` | Added `detail.reason` to `fed_bridge_unsupported` of `callosum.leaf_bridge_open` while there is no session with the hub. The code is unchanged. |
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |

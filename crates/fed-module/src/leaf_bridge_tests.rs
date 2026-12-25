@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime::LeafBridgeRefusal;
+use crate::runtime::{HubAway, LeafBridgeRefusal};
 
 const HUB: &str = "0123456789abcdef0123456789abcdef";
 
@@ -115,5 +115,39 @@ fn leaf_bridge_v1_ops_vectors_match_the_production_builders() {
         committed == bytes,
         "ops.json differs from the production builders; regenerate with \
          LEAF_BRIDGE_VECTOR_OUTPUT=<dir> cargo test -p fed-module --lib leaf_bridge_v1_ops"
+    );
+}
+
+/// The refusals that say why the hub computer isn't connected.
+fn away_vectors() -> Value {
+    let refusals = [HubAway::SignedOut, HubAway::PeerAway].map(|why| {
+        match refused(LeafBridgeRefusal::Away(why)) {
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } => json!({"code": code, "message": message, "detail": detail}),
+            other => panic!("{other:?}"),
+        }
+    });
+    json!({
+        "description": "callosum.leaf_bridge_open while this computer has no session with the hub computer (push-wire, Leaf bridges). The code is the one of leaf-bridge-v1; detail.reason says why.",
+        "refusals": refusals,
+    })
+}
+
+#[test]
+fn leaf_bridge_away_vectors_match_the_production_builders() {
+    let mut bytes = serde_json::to_vec_pretty(&away_vectors()).unwrap();
+    bytes.push(b'\n');
+    if let Some(dir) = std::env::var_os("LEAF_BRIDGE_AWAY_VECTOR_OUTPUT") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("refusals.json"), &bytes).unwrap();
+        return;
+    }
+    let committed = std::fs::read("../../test-vectors/leaf-bridge-away-v1/refusals.json").unwrap();
+    assert!(
+        committed == bytes,
+        "refusals.json differs from the production builders"
     );
 }
