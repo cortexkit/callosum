@@ -7,7 +7,7 @@ pub(crate) struct HubInventory {
     pub(crate) conflicts: BTreeMap<String, String>,
 }
 
-fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>> {
+pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAnnouncement>> {
     conn.query_row(
         "SELECT kind, fingerprint, generation, set_by, spki_sha256, leaf_port FROM hub WHERE singleton = 1",
         [],

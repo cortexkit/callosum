@@ -5027,7 +5027,7 @@ Admit only `reserved:callosum` on your local management surface:
 | --- | --- |
 | `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. Revokes, denies and lifts come before grants, and a deny before its lift. A lift comes even if its deny isn't here yet, and again with the deny when that arrives. If a call goes unanswered, your deliveries pause for 5 seconds, doubling to 10 minutes while that lasts. |
 | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, denies and lifts, preserving the original container bytes. Connected Devices puts back the ones that a hub has lost. |
-| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes, denies, lifts and settings addressed here, and until no revoke or deny issued in your name is held for an unknown signer. Lifts have two exceptions, described below. Another guard's records don't hold yours up. If the bucket is unreachable, keep restored fleet grants suspended. |
+| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes, denies, lifts and settings addressed here, and until no revoke or deny issued in your name is held for an unknown signer. Lifts have two exceptions, described below. Another guard's records don't hold yours up. On a computer that was removed from its account it isn't sent, and after the return it waits for the other computers ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). If the bucket is unreachable, keep restored fleet grants suspended. |
 
 A lift holds up "caught up" less than a revoke or a deny does:
 
@@ -5183,10 +5183,43 @@ While the computer stands outside:
   `{"code": "computer_removed", "class": "permanent"}`. The record stays queued, and
   Connected Devices tries again every hour. When the computer is back, it tries the
   whole queue at once.
-- Records are still delivered to your guard.
+- Records are still delivered to your guard, but it isn't told
+  `fleet.records_caught_up`.
 
 Both watches send the change when it begins and when it ends. Samples of the key book
 are in [`key-book-removed-v1`](../test-vectors/key-book-removed-v1/README.md).
+
+### When "caught up" comes after a removal
+
+`fleet.records_caught_up` means "you have everything that this computer's hub has". A
+hub is the computer (or service) whose record bucket this computer reads. After a
+return that isn't enough: while the computer was away, the person can have taken a
+permission away on another computer. So pause all shared permissions when the computer
+is back, and let them count again with the next `fleet.records_caught_up` for your
+current fleet. Connected Devices then sends it by these rules:
+
+- **While the computer is outside,** it is never sent, whatever you have answered.
+- **After a return** Connected Devices reads the whole record bucket afresh and sends it
+  again, also if you heard it before. As always, you must have answered that reading's
+  revokes, denies, lifts and settings first.
+- **After a return by a sign-in,** a reading of *another* computer's hub counts. A reading
+  of this computer's *own* hub doesn't: its records are as old as the removal. You then get
+  records, but no "caught up", until the computer is connected to another computer's hub.
+  If Connected Devices can't tell whose hub the connection goes to, it doesn't count either.
+- **If this is the only computer in the account,** its own hub counts at once. Only the
+  account's signed device list can say so, and only one that arrived after the sign-in and
+  whose rows could all be read.
+- **Once every ready guard was told,** the waiting is over, and the computer's own hub counts
+  again as on any other computer.
+
+The waiting survives a restart. A trust backup doesn't carry it. A new removal ends it, because
+the computer is outside again, and a later return starts it anew. A sign-in to a different
+account doesn't end it. A return because the vault names another group doesn't start it: this
+computer never had that group's records, so there is nothing old to mistake for new.
+
+After ten minutes of waiting the module's health has the status `ok` with this summary:
+"This computer was away from your account. Permissions for all your computers count here again
+when it's joined with your other computers."
 
 ### Second keys in the key book
 

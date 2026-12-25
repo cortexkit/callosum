@@ -2828,6 +2828,7 @@ macro_rules! source_files {
 source_files!(
     production: [
         "fleet_carrier.rs",
+        "fleet_carrier/catch_up.rs",
         "fleet_carrier/delivery.rs",
         "fleet_carrier/hub.rs",
         "fleet_carrier/keybook.rs",
@@ -2889,6 +2890,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "fleet_carrier/catch_up_tests.rs",
         "fleet_carrier/departed_tests.rs",
         "fleet_carrier/guard_replies_tests.rs",
         "fleet_carrier/deny_tests.rs",

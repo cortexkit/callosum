@@ -277,6 +277,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
                 OUTSIDE_SHARED_PERMISSIONS,
                 serde_json::json!({"account_id": "a", "group": "unknown"}),
             ),
+            (CATCHING_UP_AFTER_RETURN, serde_json::json!({"nonce": "n"})),
         ])
         .unwrap();
     drop(store);

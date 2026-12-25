@@ -1,5 +1,6 @@
 //! Local carriage of signed fleet records. Only guards decide permission effects.
 
+mod catch_up;
 mod delivery;
 mod hub;
 mod inventory;
@@ -149,6 +150,16 @@ pub struct BucketCut {
     pub changes: BoxStream<'static, Result<BucketEntry, String>>,
 }
 
+/// One connection to one hub. After a change of either, the next one is another link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubLink {
+    /// Never used again by this process.
+    pub number: u64,
+    /// The hub that the connection's credential names, by the SHA-256 of its certificate key.
+    /// `None` if the credential doesn't say.
+    pub hub: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum BucketWriteError {
     Unavailable(String),
@@ -196,6 +207,8 @@ pub trait FleetBucket: Send + Sync {
         bytes: Vec<u8>,
         expected_revision: u64,
     ) -> Result<(), BucketWriteError>;
+    /// The link that requests for this fleet go over now.
+    fn link(&self, fleet: &str) -> Option<HubLink>;
     /// The initial entries and stream start at the same cut, without a gap.
     async fn watch(&self, fleet: &str, bucket: Bucket, prefix: &str) -> Result<BucketCut, String>;
 }

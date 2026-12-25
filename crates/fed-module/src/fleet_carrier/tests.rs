@@ -19,6 +19,8 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "catch_up_tests.rs"]
+mod catch_up_tests;
 #[path = "deny_samples_tests.rs"]
 mod deny_samples_tests;
 #[path = "deny_tests.rs"]
@@ -623,6 +625,7 @@ struct MemoryBucket {
     updates: broadcast::Sender<(BucketKey, BucketEntry)>,
     down: std::sync::atomic::AtomicBool,
     race: Mutex<Option<Vec<u8>>>,
+    link: Mutex<HubLink>,
     gets: Mutex<Vec<String>>,
 }
 
@@ -633,6 +636,10 @@ impl MemoryBucket {
             updates: broadcast::channel(1024).0,
             down: std::sync::atomic::AtomicBool::new(false),
             race: Mutex::default(),
+            link: Mutex::new(HubLink {
+                number: 1,
+                hub: None,
+            }),
             gets: Mutex::default(),
         }
     }
@@ -674,6 +681,10 @@ impl MemoryBucket {
 
 #[async_trait::async_trait]
 impl FleetBucket for MemoryBucket {
+    fn link(&self, _: &str) -> Option<HubLink> {
+        Some(self.link.lock().unwrap().clone())
+    }
+
     async fn get(
         &self,
         fleet: &str,

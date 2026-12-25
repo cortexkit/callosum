@@ -2897,6 +2897,11 @@ impl ModuleHandler for FedModuleHandler {
         let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
         if let Some(carrier) = self.state.fleet_carrier.get() {
             metrics["fleet_containers_dropped"] = serde_json::json!(carrier.dropped_containers());
+            // Not a fault, so the status stays as it is, and anything else to
+            // say about this module goes first.
+            if summary.is_none() {
+                summary = carrier.waits_for_other_computers().await.map(str::to_owned);
+            }
         }
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);

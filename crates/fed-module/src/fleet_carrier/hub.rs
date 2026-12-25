@@ -1,4 +1,11 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use cortexkit_bus_client::{
     BucketItem, BucketWatch, BusClientOptions, ConnectionState, CreateOutcome, Error, HubBucket,
@@ -6,11 +13,14 @@ use cortexkit_bus_client::{
 };
 use tokio::sync::watch;
 
-use super::{Bucket, BucketCut, BucketEntry, BucketWriteError, FleetBucket, FleetCarrier};
+use super::{Bucket, BucketCut, BucketEntry, BucketWriteError, FleetBucket, FleetCarrier, HubLink};
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const INITIAL_RETRY: Duration = Duration::from_secs(30);
 const MAX_RETRY: Duration = Duration::from_secs(600);
+
+/// The number of the next link to a hub.
+static NEXT_LINK: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct FleetHub {
     consumer: Arc<subc_client_rs::SubcConsumer>,
@@ -48,10 +58,17 @@ impl HubConnection for HubClient {
         let mut changes = self.connection_changes();
         state.borrow_and_update();
         changes.borrow_and_update();
+        // Read after the receivers were marked: a client that has moved to another hub since
+        // tells `changes`, and that ends this session.
+        let link = HubLink {
+            number: NEXT_LINK.fetch_add(1, Ordering::Relaxed),
+            hub: self.hub().map(|hub| hub.id().to_owned()),
+        };
         Some(Session {
             client: self.clone(),
             state,
             changes,
+            link,
             fleet,
         })
     }
@@ -62,10 +79,15 @@ struct Session {
     client: Arc<HubClient>,
     state: watch::Receiver<ConnectionState>,
     changes: watch::Receiver<u64>,
+    link: HubLink,
     fleet: String,
 }
 
 impl Session {
+    fn is_over(&self) -> bool {
+        self.state.has_changed().unwrap_or(true) || self.changes.has_changed().unwrap_or(true)
+    }
+
     async fn changed(&mut self) {
         tokio::select! {
             _ = self.state.changed() => {},
@@ -281,6 +303,11 @@ async fn next(
 
 #[async_trait::async_trait]
 impl FleetBucket for FleetHub {
+    fn link(&self, fleet: &str) -> Option<HubLink> {
+        let session = self.session(fleet).ok()?;
+        (!session.is_over()).then_some(session.link)
+    }
+
     async fn get(
         &self,
         fleet: &str,
