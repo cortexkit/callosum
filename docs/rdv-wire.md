@@ -2527,7 +2527,10 @@ DO→device, signed (envelope `{type:"signed", key_id, payload, sig_hex}`;
 on a `<row>` and on a `tombstone`. It is a canonical decimal string holding a
 u64: the strict-total lineage watermark (`row_generation +
 tombstone_generation`). It is distinct from a tombstone's `generation`, which
-counts revocations only. A `<row>` carries `supersession_generation` and a
+counts revocations only. It also rises, with the same `enrollment_id`, whenever a
+device changes its candidates, its name or its capabilities. So a higher value
+orders rows and tombstones, but doesn't mean that the device joined again; only a
+new `enrollment_id` does. A `<row>` carries `supersession_generation` and a
 non-empty `enrollment_id` together or neither; a row with only one of the two
 is refused. A `tombstone` that carries `supersession_generation` must carry a
 non-empty `enrollment_id`. A tombstone without `supersession_generation` is

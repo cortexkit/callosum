@@ -456,6 +456,47 @@ fn the_right_machine_id_is_checked_once() {
     assert_eq!(check(&machine(0xee)), IntroducedMachine::Proven);
 }
 
+/// An introduction can wait for days, for the person or for a computer that's
+/// switched off. Meanwhile the service raises the supersession generation for
+/// every change of the other computer's addresses.
+#[test]
+fn new_addresses_of_the_introduced_computer_end_nothing() {
+    use fed_core::rdv::{DecimalString, RegistryRow};
+    let (rig, _, c, at) = receiver();
+    let listed = |generation: u64| {
+        let row = RegistryRow {
+            x25519_pubkey_hex: c.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: "Computer C".into(),
+            platform: "macos".into(),
+            capabilities: vec!["fed-serve".into()],
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: "enrollment-1".into(),
+            supersession_generation: Some(DecimalString::from(generation)),
+        };
+        rig.store()
+            .rdv_apply_authoritative_registry_row_bound(
+                (c, &[][..], Some(generation), Some("enrollment-1"), false),
+                2,
+                Some("macos"),
+                Some("Computer C"),
+                rig.store().qr_account_binding().unwrap().as_deref(),
+                Some(&row.ed25519_pubkey_hex),
+                Some(&row),
+            )
+            .unwrap();
+    };
+    listed(1);
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    listed(3);
+    assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+    listed(5);
+    assert_eq!(rig.commit(at).granted, Some(c));
+}
+
 #[test]
 fn a_late_commit_after_a_change_pairs_nobody() {
     type Change = fn(&mut Rig, PublicKey, PublicKey, u64);

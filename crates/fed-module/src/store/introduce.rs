@@ -700,11 +700,12 @@ fn running_conn(
 // The introduced.
 
 /// What the account and the roster say about a computer. A yes is good only
-/// while all of it stays as it was when the computer was first found.
+/// while all of it stays as it was when the computer was first found. That can
+/// take days, so nothing here may change with the computer's addresses, as its
+/// supersession generation does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Pins {
     enrollment_id: Option<String>,
-    supersession: Option<String>,
     lineage: Option<String>,
     roster_version: u64,
 }
@@ -726,7 +727,7 @@ fn account_computer(
     let hex = key.to_hex();
     let record = conn
         .query_row(
-            "SELECT platform, capabilities, registry_name, enrollment_id, supersession_generation
+            "SELECT platform, capabilities, registry_name, enrollment_id
              FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1 AND capabilities IS NOT NULL",
             [&hex],
             |row| {
@@ -735,12 +736,11 @@ fn account_computer(
                     super::rendezvous::registry_row_serves(row, 1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get(3)?,
-                    row.get(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((platform, serves, name, enrollment_id, supersession)) = record else {
+    let Some((platform, serves, name, enrollment_id)) = record else {
         return Ok(None);
     };
     if !serves || !COMPUTER_PLATFORMS.contains(&platform.as_str()) {
@@ -762,7 +762,6 @@ fn account_computer(
         ),
         pins: Pins {
             enrollment_id,
-            supersession,
             lineage,
             roster_version,
         },
@@ -792,8 +791,8 @@ struct Received {
 macro_rules! received_columns {
     () => {
         "introducer_key, introducer_generation, introduction_id, device_key, machine_id,
-         pinned, pinned_enrollment_id, pinned_supersession, pinned_lineage, pinned_roster_version,
-         person_said_yes, state, reason"
+         pinned, pinned_enrollment_id, pinned_lineage, pinned_roster_version, person_said_yes,
+         state, reason"
     };
 }
 
@@ -809,15 +808,14 @@ fn received_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Received> {
         pins: if row.get(5)? {
             Some(Pins {
                 enrollment_id: row.get(6)?,
-                supersession: row.get(7)?,
-                lineage: row.get(8)?,
-                roster_version: sql_unsigned(row, 9)?,
+                lineage: row.get(7)?,
+                roster_version: sql_unsigned(row, 8)?,
             })
         } else {
             None
         },
-        person_said_yes: row.get(10)?,
-        state: state_columns(row, 11)?.ok_or(rusqlite::Error::InvalidQuery)?,
+        person_said_yes: row.get(9)?,
+        state: state_columns(row, 10)?.ok_or(rusqlite::Error::InvalidQuery)?,
     })
 }
 
@@ -967,14 +965,13 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
             let (key, generation, id) = row.at.params()?;
             tx.execute(
                 "UPDATE introductions_received SET pinned = 1, pinned_enrollment_id = ?4,
-                     pinned_supersession = ?5, pinned_lineage = ?6, pinned_roster_version = ?7
+                     pinned_lineage = ?5, pinned_roster_version = ?6
                  WHERE introducer_key = ?1 AND introducer_generation = ?2 AND introduction_id = ?3",
                 rusqlite::params![
                     key,
                     generation,
                     id,
                     found.pins.enrollment_id,
-                    found.pins.supersession,
                     found.pins.lineage,
                     sql_integer(found.pins.roster_version)?
                 ],
