@@ -159,7 +159,7 @@ async fn a_removed_computer_still_queues_revokes_and_denies_for_its_group() {
     assert_eq!(queued.len(), 2);
 }
 
-/// The vault's answer to a signing request while it takes this computer for removed.
+/// The vault's answer to a signing request while this computer is removed from its account.
 struct RemovedAnswer;
 
 #[async_trait::async_trait]
@@ -172,7 +172,7 @@ impl LocalManagementCall for RemovedAnswer {
     }
 }
 
-/// A vault that refuses while it takes this computer for removed, and lists what
+/// A vault that refuses while this computer is removed from its account, and lists what
 /// it was asked to sign.
 struct Vault {
     inner: MemorySigner,

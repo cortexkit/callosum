@@ -419,7 +419,8 @@ pub async fn handle_watch_value(
 /// registry or approval key write (the pairing signal), a sharing switch (the device
 /// configuration signal), this computer's removal from its account and its
 /// return, or a catalog change that alters a module's sharing declarations.
-/// `backstop` covers writes by another process.
+/// It also re-reads every `backstop`, because writes by another process raise
+/// no signal here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_watch<E, EF>(
     runtime: Option<&Arc<RendezvousRuntime>>,
