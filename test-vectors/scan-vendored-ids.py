@@ -2666,7 +2666,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/introduce-v1/README.md",
     },
     "test-vectors/introduce-v1/SHA256SUMS": {
-        "sha256": "82624bc02133b7d4728b3e32cba63a91b2732693fb9838400232fc24a000f210",
+        "sha256": "600943e4d6ca200a697ab9d37edb7b5a0ab44f244c961046960def8ed243c1ea",
         "source_repo": "callosum (production-generated introduce-v1 vectors)",
         "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
     },
@@ -2676,7 +2676,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
     },
     "test-vectors/introduce-v1/operations.json": {
-        "sha256": "2333b439d6b52e173cc26d67e78ae6a8dfae252a863593a77a157eeb4b06f224",
+        "sha256": "29af4917dce3937689218407031353113c45dcac513cfd79a60989da8532fa8d",
         "source_repo": "callosum (production-generated introduce-v1 vectors)",
         "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
     },
