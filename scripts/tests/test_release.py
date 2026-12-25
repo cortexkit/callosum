@@ -352,12 +352,16 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         self.assertFalse((self.root / "corrupt").exists())
 
     def test_release_requires_every_native_suite_and_the_loopback_step(self):
-        names = ["Test (ubuntu)", "Test (darwin-arm64)", "Test (linux-arm64)",
-                 "Test (macos-15)", "Test (windows-x64)", "Test (windows-arm64)"]
-        jobs = [{"name": name, "conclusion": "success", "steps": [{"name": "Test", "conclusion": "success"}]}
-                for name in names]
-        loopback = {"name": "Two-daemon e2e (loopback)", "conclusion": "success"}
-        jobs[0]["steps"].append(loopback)
+        programs = ("Clippy", "Test", "Documentation tests")
+        suites = {"Test (ubuntu)": ("Test", "Two-daemon e2e (loopback)"),
+                  "Test (darwin-arm64)": ("Test",), "Test (linux-arm64)": ("Test",),
+                  "Test (macos-15)": ("Test",),
+                  "Test (windows-x64, libraries)": ("Test",), "Test (windows-x64, programs)": programs,
+                  "Test (windows-arm64, libraries)": ("Test",), "Test (windows-arm64, programs)": programs}
+        names = list(suites)
+        jobs = [{"name": name, "conclusion": "success",
+                 "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+                for name, steps in suites.items()]
         assets.check_ci(jobs)
         for index, name in enumerate(names):
             with self.subTest(job=name):
@@ -368,9 +372,28 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         with self.assertRaisesRegex(ValueError, "windows-arm64"):
             assets.check_ci(jobs)
         jobs[-1]["conclusion"] = "success"
-        loopback["conclusion"] = "skipped"
-        with self.assertRaisesRegex(ValueError, "ubuntu"):
-            assets.check_ci(jobs)
+        for job in jobs:
+            for step in job["steps"]:
+                with self.subTest(job=job["name"], skipped=step["name"]):
+                    step["conclusion"] = "skipped"
+                    with self.assertRaisesRegex(ValueError, "native CI did not pass") as failure:
+                        assets.check_ci(jobs)
+                    self.assertIn(job["name"], str(failure.exception))
+                    step["conclusion"] = "success"
+        assets.check_ci(jobs)
+
+    def test_windows_ci_parts_cover_every_target(self):
+        rows = WORKFLOW_PARSER(str(ROOT / ".github/workflows/ci.yml"))["jobs"]["windows-test"][
+            "strategy"]["matrix"]["include"]
+        parts = {(row["target"], row["part"]): row["tests"] for row in rows}
+        self.assertEqual(len(rows), len(parts))
+        self.assertEqual(parts, {
+            (target, part): tests for target in ("windows-x64", "windows-arm64")
+            for part, tests in (("libraries", "--lib"), ("programs", "--bins --examples --test '*'"))})
+        # Neither selection runs benchmarks, so there mustn't be any.
+        for manifest in ROOT.glob("crates/*/Cargo.toml"):
+            self.assertNotIn("[[bench]]", manifest.read_text())
+            self.assertFalse((manifest.parent / "benches").exists(), manifest)
 
     def test_release_matrix_matches_ci_native_runners(self):
         release = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]
