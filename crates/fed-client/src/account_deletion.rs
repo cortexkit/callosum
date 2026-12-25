@@ -31,12 +31,25 @@ pub struct DeletionSignIn {
 
 /// Parse a completed `/v1/login/poll` or `/v1/login/verify` reply. A browser
 /// redirect is not a completion reply and cannot supply the attestation.
+///
+/// Give it a refusal's body as well: a person who signs in another way than before
+/// gets [`DeletionError::AddressHasAccount`], and nothing was deleted or opened.
 pub fn parse_deletion_sign_in(body: &[u8]) -> Result<DeletionSignIn, DeletionError> {
     #[derive(Deserialize)]
     struct Complete {
         status: String,
         account_jwt: String,
         attestation: String,
+    }
+    #[derive(Deserialize)]
+    struct Refused {
+        error: String,
+        methods: Vec<String>,
+    }
+    if let Ok(Refused { error, methods }) = decode(body) {
+        if error == "address_has_account" {
+            return Err(DeletionError::AddressHasAccount { methods });
+        }
     }
     let reply: Complete = decode(body)?;
     if reply.status != "complete" || reply.account_jwt.is_empty() || reply.attestation.is_empty() {
@@ -83,6 +96,13 @@ pub struct DeletionReadReply {
 #[non_exhaustive]
 pub enum DeletionError {
     StepUpRequired,
+    /// This way of signing in has no account, but its confirmed address belongs
+    /// to one that opens with `methods` (`github`, `google`, `apple`, `passkey`,
+    /// `email`; pass over a name you don't know). This sign-in is used up: the
+    /// person begins again with one of those ways.
+    AddressHasAccount {
+        methods: Vec<String>,
+    },
     OrgAdminRequired {
         orgs: Vec<String>,
     },
@@ -110,6 +130,9 @@ impl fmt::Display for DeletionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StepUpRequired => f.write_str("fresh account deletion sign-in required"),
+            Self::AddressHasAccount { .. } => {
+                f.write_str("the address belongs to an account with another way to sign in")
+            }
             Self::OrgAdminRequired { .. } => {
                 f.write_str("deletion would leave an organization without its only admin")
             }

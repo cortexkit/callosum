@@ -73,6 +73,26 @@ fn account_deletion_view_validates_required_nullable_fields_and_decimal_strings(
 }
 
 #[test]
+fn a_sign_in_with_another_way_names_the_ways_of_the_account() {
+    let refused = parse_deletion_sign_in(
+        br#"{"error":"address_has_account","methods":["github","passkey"]}"#,
+    );
+    assert_eq!(
+        refused.err(),
+        Some(DeletionError::AddressHasAccount {
+            methods: vec!["github".into(), "passkey".into()]
+        })
+    );
+    for other in [
+        r#"{"error":"bad_request","methods":[]}"#,
+        r#"{"error":"address_has_account"}"#,
+    ] {
+        let refused = parse_deletion_sign_in(other.as_bytes());
+        assert_eq!(refused.err(), Some(DeletionError::InvalidReply), "{other}");
+    }
+}
+
+#[test]
 fn account_deletion_account_vectors() {
     let vectors: Value = serde_json::from_str(ACCOUNT).unwrap();
     for case in vectors["cases"].as_array().unwrap() {
