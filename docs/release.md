@@ -4,7 +4,7 @@
    public core daemon version (`MAJOR.MINOR.PATCH`). A tagged build refuses to
    run while it is empty.
 2. Land the release commit on `master` and wait for its push CI to pass the
-   native tests on all five targets, including the Linux x64 two-daemon loopback
+   native tests on all five targets and on macOS 15, including the Linux x64 two-daemon loopback
    tests. Tagged builds and manual rehearsals (a `workflow_dispatch` run) both
    require that commit to be on `origin/master` with these test results before
    they build release assets. A rehearsal uploads workflow artifacts but does

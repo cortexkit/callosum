@@ -205,6 +205,11 @@ jobs:
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+          # The oldest macOS that CortexKit supports. The release starts its
+          # finished program there, too.
+          - target: macos-15
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu

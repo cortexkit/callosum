@@ -353,7 +353,7 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
 
     def test_release_requires_every_native_suite_and_the_loopback_step(self):
         names = ["Test (ubuntu)", "Test (darwin-arm64)", "Test (linux-arm64)",
-                 "Test (windows-x64)", "Test (windows-arm64)"]
+                 "Test (macos-15)", "Test (windows-x64)", "Test (windows-arm64)"]
         jobs = [{"name": name, "conclusion": "success", "steps": [{"name": "Test", "conclusion": "success"}]}
                 for name in names]
         loopback = {"name": "Two-daemon e2e (loopback)", "conclusion": "success"}
@@ -379,6 +379,9 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         self.assertEqual(set(builds), set(TARGETS))
         tested = {row["target"]: row for name in ("arm64-test", "windows-test")
                   for row in ci[name]["strategy"]["matrix"]["include"]}
+        oldest_macos = tested.pop("macos-15")
+        self.assertEqual(oldest_macos["runner"], release["start-on-oldest-macos"]["runs-on"])
+        self.assertEqual(oldest_macos["rust_target"], builds["darwin-arm64"]["rust_target"])
         self.assertEqual(set(tested), set(TARGETS) - {"linux-x64"})
         self.assertEqual(tested["windows-arm64"]["runner"], "windows-11-arm")
         self.assertEqual(tested["linux-arm64"]["runner"], "ubuntu-24.04-arm")

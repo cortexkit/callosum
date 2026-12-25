@@ -312,7 +312,8 @@ still run through `scripts/e2e-remote.sh`.
 triggers as `Test (ubuntu)`, including pushes to `train/**` and `master`:
 `Test (windows-x64)` on `windows-latest`, `Test (windows-arm64)` on
 `windows-11-arm`, `Test (linux-arm64)` on `ubuntu-24.04-arm` and
-`Test (darwin-arm64)` on `macos-latest`. Each job first checks that the runner's
+`Test (darwin-arm64)` on `macos-latest`. `Test (macos-15)` runs the macOS tests
+again on the oldest macOS that CortexKit supports. Each job first checks that the runner's
 architecture and Rust host match its target, so nothing is cross-compiled.
 `Test (ubuntu)` also runs formatting, the path-dependency and internal-file
 checks, Clippy in the dev and release profiles, the vendored vector scan, and
@@ -321,7 +322,7 @@ jobs run `cargo test --locked --workspace --all-targets`. The Windows jobs run `
 and `cargo test --locked --workspace` with native Windows Rust, not WSL. Every
 job has a 180-minute timeout, and the Windows Cargo cache is SHA-pinned and keyed
 by runner OS, architecture, lockfile and compiler version. The Release workflow
-builds assets only for a commit whose push CI passed all five (see
+builds assets only for a commit whose push CI passed all six (see
 `docs/release.md`).
 
 `scripts/train-push.sh` delegates the landing verdict to `scripts/watch-ci.sh`,

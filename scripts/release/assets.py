@@ -153,6 +153,7 @@ def check_features():
 
 def check_ci(jobs):
     required = {f"Test ({target})": {"Test"} for target in TARGETS if target != "linux-x64"}
+    required["Test (macos-15)"] = {"Test"}
     required["Test (ubuntu)"] = {"Test", "Two-daemon e2e (loopback)"}
     for job in jobs:
         name = job["name"]

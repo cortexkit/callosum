@@ -18,7 +18,7 @@ concurrency:
 env:
   # The oldest core that can run this release. Older ones can't place a program that
   # comes as a macOS app.
-  CALLOSUM_REQUIRES_CORE: '0.25.36'
+  CALLOSUM_REQUIRES_CORE: '0.25.37'
 
 jobs:
   verify:
@@ -59,7 +59,7 @@ jobs:
           version=$(python3 scripts/release/assets.py release-version "${flags[@]}")
           printf 'revision=%s\nversion=%s\n' "$revision" "$version" >> "$GITHUB_OUTPUT"
 
-      - name: Require passing native push CI for all five targets
+      - name: Require passing native push CI for all targets and the oldest macOS
         shell: bash
         env:
           REVISION: ${{ steps.source.outputs.revision }}
@@ -83,7 +83,7 @@ jobs:
               exit 0
             fi
           done
-          echo "::error::no successful ci.yml push run for $REVISION passed all five native suites"
+          echo "::error::no successful ci.yml push run for $REVISION passed every native suite"
           exit 1
 
   build:
