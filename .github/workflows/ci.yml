@@ -236,8 +236,11 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace --all-targets --no-fail-fast
 
+  # Two jobs for each architecture. Compiling and running fed-module's library
+  # tests takes longer than everything else, so the rest has a job of its own.
+  # `--lib` and the other selection together are every target of the workspace.
   windows-test:
-    name: Test (${{ matrix.target }})
+    name: Test (${{ matrix.target }}, ${{ matrix.part }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
@@ -245,10 +248,26 @@ jobs:
       matrix:
         include:
           - target: windows-x64
+            part: libraries
+            tests: --lib
+            runner: windows-latest
+            arch: X64
+            rust_target: x86_64-pc-windows-msvc
+          - target: windows-x64
+            part: programs
+            tests: --bins --examples --test '*'
             runner: windows-latest
             arch: X64
             rust_target: x86_64-pc-windows-msvc
           - target: windows-arm64
+            part: libraries
+            tests: --lib
+            runner: windows-11-arm
+            arch: ARM64
+            rust_target: aarch64-pc-windows-msvc
+          - target: windows-arm64
+            part: programs
+            tests: --bins --examples --test '*'
             runner: windows-11-arm
             arch: ARM64
             rust_target: aarch64-pc-windows-msvc
@@ -307,23 +326,42 @@ jobs:
             ~/.cargo/registry/src
             ~/.cargo/registry/index
             callosum/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-${{ github.sha }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-${{ matrix.part }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-test-
+            ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}-${{ matrix.part }}-
             ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
 
       - name: Clippy
+        if: matrix.part == 'programs'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # The user's folder for temporary files is on a drive where a flush takes
+      # 3 to 5 ms, against 0.1 ms on the drive with the checkout. A folder there
+      # lets every user in, and the daemon refuses a connection file that others
+      # could read, so only this user gets access, as in the user's own folder.
+      - name: Put the tests' temporary files on the faster drive
+        shell: pwsh
+        run: |
+          $folder = "$env:RUNNER_TEMP\tests"
+          New-Item -ItemType Directory $folder | Out-Null
+          icacls $folder /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          icacls $folder
+          "TMP=$folder", "TEMP=$folder" | Add-Content $env:GITHUB_ENV
 
       # Daemon-rig suites are ignored and require a sibling ck-subc build;
       # this job runs the non-ignored suite against native Windows APIs.
       - name: Test
-        run: cargo test --locked --workspace --no-fail-fast
+        run: cargo test --locked --workspace ${{ matrix.tests }} --no-fail-fast
+
+      - name: Documentation tests
+        if: matrix.part == 'programs'
+        run: cargo test --locked --workspace --doc --no-fail-fast
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: ${{ matrix.target }}-test-logs
+          name: ${{ matrix.target }}-${{ matrix.part }}-test-logs
           path: ${{ runner.temp }}/*.json
           if-no-files-found: ignore
 
