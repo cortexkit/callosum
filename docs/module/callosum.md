@@ -404,9 +404,12 @@ refuse it with `ck callosum devices cancel removal <id>` (or
   up to 60 seconds between attempts.
 
 Connected Devices uses your computer's proxy to reach your CortexKit account;
-devices on the same network connect directly without it. It doesn't run proxy
-setup scripts (PAC). Run `ck health callosum` to see if the proxy is why
-Connected Devices can't reach your account.
+devices connect to each other directly without it. If your router forwards a port
+for these connections, Connected Devices also asks the CortexKit cloud directly
+whether the port can be reached, because a proxy would hide your real address. To
+stop that, turn off **Router port mapping (UPnP)**. Connected Devices doesn't run
+proxy setup scripts (PAC). Run `ck health callosum` to see if the proxy is why it
+can't reach your account.
 
 ### When it starts using your local network
 

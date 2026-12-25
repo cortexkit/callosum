@@ -61,13 +61,23 @@ fn http_config() -> ClientConfig {
     config
 }
 
+/// The ending `.invalid` never belongs to a real computer (RFC 6761).
+const NO_SUCH_PROXY: &str = "http://unusable-proxy-setting.invalid:80";
+
 fn http_proxy() -> reqwest::Proxy {
     // Installing a custom proxy also turns off reqwest's own proxy discovery.
     // Loopback stays direct, so a cleartext request to a service on this
     // computer never leaves it through a proxy.
     reqwest::Proxy::custom(|url| {
         let proxy = proxy::for_target(url.scheme(), url.host_str()?, url.port_or_known_default()?)?;
-        Some(proxy.url())
+        // reqwest connects directly if it can't read a proxy's address, for
+        // example one with a broken international name.
+        let address = proxy.url();
+        Some(if reqwest::Url::parse(&address).is_ok() {
+            address
+        } else {
+            NO_SUCH_PROXY.to_owned()
+        })
     })
 }
 
@@ -111,7 +121,7 @@ pub(crate) fn proxy_failure(error: &ProxyError) -> &'static str {
         Fault::ProxyUnreachable => "the network proxy didn't answer or couldn't be reached",
         Fault::ProxyRefused => "the network proxy refused the connection",
         Fault::ProxyWantsSignIn => "the network proxy wants a sign-in",
-        _ => "the network proxy could not connect to the server",
+        _ => "the proxy set on this computer can't be used",
     }
 }
 

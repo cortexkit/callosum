@@ -500,6 +500,52 @@ async fn child_cannot_reach_target_through_proxy() {
     assert!(ws_error.source().unwrap().is::<ProxyError>());
 }
 
+/// A wrong setting must not lead around the proxy. `reqwest` doesn't say why the
+/// address can't be used, so only the WebSocket is asked for the reason.
+#[test]
+fn a_proxy_setting_that_cannot_be_used_is_an_error_not_a_direct_connection() {
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let port = target.local_addr().unwrap().port();
+    for (setting, expected) in [
+        ("socks4://127.0.0.1:1080", Fault::Other),
+        ("http://127.0.0.1:port", Fault::Other),
+        ("http://xn--a:3128", Fault::ProxyUnreachable),
+    ] {
+        let mut command = child_command(
+            "child_has_an_unusable_proxy_setting",
+            &port.to_string(),
+            None,
+        );
+        command
+            .env("HTTPS_PROXY", setting)
+            .env("CK_FED_CLIENT_TEST_PROXY_FAULT", expected.as_str());
+        run_child(command);
+        assert_eq!(
+            target.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "{setting}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "runs as a child process with its own proxy settings"]
+async fn child_has_an_unusable_proxy_setting() {
+    let expected = std::env::var("CK_FED_CLIENT_TEST_PROXY_FAULT").unwrap();
+    let port = ports()[0];
+    let http_error = https_at(http_client_builder(), PROXY_TARGET, port)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        fault(&http_error),
+        Fault::ProxyUnreachable,
+        "{http_error:?}"
+    );
+    let ws_error = websocket_at(PROXY_TARGET, port).await.unwrap_err();
+    assert_eq!(fault(&ws_error).as_str(), expected, "{ws_error:?}");
+}
+
 #[test]
 fn a_silent_proxy_is_reported_before_the_websocket_deadline() {
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();

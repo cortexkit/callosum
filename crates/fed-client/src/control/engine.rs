@@ -62,7 +62,9 @@ pub enum ControlStatus {
     Connected,
     /// The control socket is not connected.
     Unreachable,
-    /// The proxy prevented two or more consecutive connections.
+    /// The proxy prevented two or more consecutive connections. [`Fault::Other`]
+    /// means that the proxy that is set can't be used: its address can't be
+    /// understood, its kind isn't supported, or it doesn't answer as a proxy.
     ProxyFault(Fault),
     /// The service or local credential repeatedly refused a connection.
     Refused,
@@ -500,14 +502,8 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     Err(error @ ControlError::Proxy(_)) => Some(cortexkit_tls::fault(error)),
                     _ => None,
                 };
-                let classified = fault.filter(|fault| {
-                    matches!(
-                        fault,
-                        Fault::ProxyUnreachable | Fault::ProxyRefused | Fault::ProxyWantsSignIn
-                    )
-                });
                 let last_report = proxy_faults.reported;
-                let report = proxy_faults.observe(classified);
+                let report = proxy_faults.observe(fault);
                 if let Some(fault) = report.filter(|fault| Some(*fault) != last_report) {
                     tracing::warn!(target: "rdv-control", proxy_code = fault.as_str(), "the network proxy blocked the connection to the CortexKit account service");
                 }
@@ -541,7 +537,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                             self.host.credential_error(true);
                         }
                         let refused = deterministic_refusal.observe(&error);
-                        if let Some(repeated_failures) = classified
+                        if let Some(repeated_failures) = fault
                             .is_none()
                             .then(|| reconnect_failures.failed(Instant::now()))
                             .flatten()

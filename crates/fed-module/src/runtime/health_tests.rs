@@ -134,6 +134,10 @@ async fn health_summary_names_proxy_fault_without_changing_unreachable_metrics()
             Fault::ProxyWantsSignIn,
             "Can't reach your CortexKit account: the network's proxy wants a sign-in",
         ),
+        (
+            Fault::Other,
+            "Can't reach your CortexKit account: the proxy set on this computer can't be used",
+        ),
     ] {
         health.set_rendezvous(RendezvousHealth::ProxyFault(fault));
         let report = health.report_async().await;

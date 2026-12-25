@@ -1638,6 +1638,7 @@ impl HealthState {
                     Fault::ProxyUnreachable => Some("can't reach your CortexKit account: the network's proxy doesn't answer"),
                     Fault::ProxyRefused => Some("can't reach your CortexKit account: the network's proxy refused the connection"),
                     Fault::ProxyWantsSignIn => Some("can't reach your CortexKit account: the network's proxy wants a sign-in"),
+                    Fault::Other => Some("can't reach your CortexKit account: the proxy set on this computer can't be used"),
                     _ => None,
                 }
             }
