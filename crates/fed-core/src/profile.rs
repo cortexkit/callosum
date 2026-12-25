@@ -95,6 +95,8 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "manage.clear_condition",
     "manage.revoke_grant",
     "manage.sync_resolve",
+    "manage.set_this_computer_only",
+    "manage.secret_set_this_computer_only",
     "push.secrets_read",
 ];
 
@@ -113,6 +115,8 @@ pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &[
     "manage.clear_condition",
     "manage.revoke_grant",
     "manage.sync_resolve",
+    "manage.set_this_computer_only",
+    "manage.secret_set_this_computer_only",
     "push.secrets_read",
 ];
 
@@ -2111,6 +2115,8 @@ mod tests {
                 "manage.clear_condition",
                 "manage.revoke_grant",
                 "manage.sync_resolve",
+                "manage.set_this_computer_only",
+                "manage.secret_set_this_computer_only",
                 "push.secrets_read",
             ]
         );

@@ -1538,7 +1538,8 @@ except for these management operations for roster phones and apps:
 `recovery.passkey_seal_phone`, `connect.describe`, `key.deposit`,
 `connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
 `manage.set_plan`, `manage.set_charge_basis`, `manage.clear_condition`,
-`manage.revoke_grant`, `manage.sync_resolve`, and `push.secrets_read`. Phones
+`manage.revoke_grant`, `manage.sync_resolve`, `manage.set_this_computer_only`,
+`manage.secret_set_this_computer_only`, and `push.secrets_read`. Phones
 deposit sealed secrets and post signed approvals straight to the vault, ask any
 vault which computer holds the account's secrets, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
