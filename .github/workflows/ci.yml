@@ -50,6 +50,10 @@ env:
   # shut down in the middle of it. Line tables keep the lines in a backtrace,
   # need less memory and disk, and compile faster.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Two thirds of the time of the library tests is waiting, for a session to
+  # close or a retry to come. The runners have 3 or 4 processors, and one thread
+  # for each leaves them mostly idle.
+  RUST_TEST_THREADS: 8
 
 jobs:
   test:
@@ -192,6 +196,9 @@ jobs:
         run: cargo test --locked --workspace --all-targets --no-fail-fast
 
       - name: Two-daemon e2e (loopback)
+        env:
+          # Each of these tests starts two daemons.
+          RUST_TEST_THREADS: 4
         run: 'cargo test --locked -p fed-module --test it -- --ignored --nocapture two_daemon_e2e::'
 
   arm64-test:
