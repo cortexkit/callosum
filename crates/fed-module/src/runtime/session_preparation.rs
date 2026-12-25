@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::IntroducedMachine;
 
 pub(super) struct SettledHelloLog(Arc<PeerAdmission>);
 
@@ -143,48 +144,67 @@ impl SessionPreparation {
     }
 
     /// The first ordinary hello of a computer that another one introduced must
-    /// carry the machine id that it was introduced with. Otherwise its pairing
-    /// ends here, before it gets a catalog or a share. Until then no other
-    /// kind of session with it is served. If the store can't be read, the
-    /// session is refused and the next one checks again.
-    async fn introduced_machine_admitted(&self, negotiated: &NegotiatedSession) -> bool {
+    /// carry the machine id that it was introduced with. If it carries another
+    /// one, the pairing ends here, before the computer gets a catalog or a
+    /// share. If it carries none, or the store can't be read, the session is
+    /// refused and the next one checks again. Until the id has come, no other
+    /// kind of session is served either.
+    ///
+    /// The error is the code and the message of the goodbye.
+    async fn introduced_machine_admitted(
+        &self,
+        negotiated: &NegotiatedSession,
+    ) -> Result<(), (&'static str, &'static str)> {
+        const TRY_AGAIN: (&str, &str) = (
+            MACHINE_UNPROVEN_BYE,
+            "this computer hasn't named the machine id yet that it was introduced with; try again later",
+        );
         let store = Arc::clone(&self.shared.store);
         let peer = self.peer().public_key;
         let ordinary = negotiated.peer_session_kind == fed_core::share::SessionKind::Ordinary;
         let announced = negotiated.peer_announcement.machine_id.clone();
         let checked = run_blocking("machine id of an introduced computer", move || {
             if !store.introduced_machine_unproven(peer)? {
-                return Ok((true, false));
+                return Ok(IntroducedMachine::Proven);
             }
             if !ordinary {
-                return Ok((false, false));
+                return Ok(IntroducedMachine::Missing);
             }
-            if store.introduced_machine_check(peer, announced.as_deref(), unix_now_ms())? {
-                return Ok((true, false));
+            let machine =
+                store.introduced_machine_check(peer, announced.as_deref(), unix_now_ms())?;
+            if machine == IntroducedMachine::Another {
+                store.end_introduced_pairing(peer)?;
             }
-            store.end_introduced_pairing(peer)?;
-            Ok::<_, StoreError>((false, true))
+            Ok::<_, StoreError>(machine)
         })
         .await;
         match checked {
-            Ok(Ok((admitted, ended))) => {
-                if ended {
-                    tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
-                        name = %self.peer().name,
-                        "unpaired an introduced computer: it named another machine id than the computer that introduced it");
-                    self.shared
-                        .store
-                        .management_signals
-                        .notify_device_configuration();
-                }
-                admitted
+            Ok(Ok(IntroducedMachine::Proven)) => Ok(()),
+            Ok(Ok(IntroducedMachine::Missing)) => {
+                tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
+                    name = %self.peer().name,
+                    "refusing a session with an introduced computer: it hasn't named its machine id yet");
+                Err(TRY_AGAIN)
+            }
+            Ok(Ok(IntroducedMachine::Another)) => {
+                tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
+                    name = %self.peer().name,
+                    "unpaired an introduced computer: it named another machine id than the computer that introduced it");
+                self.shared
+                    .store
+                    .management_signals
+                    .notify_device_configuration();
+                Err((
+                    "fed_goodbye",
+                    "this computer isn't the one that was introduced",
+                ))
             }
             Ok(Err(error)) => {
                 tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
                     "could not check the machine id of an introduced computer; refusing the session");
-                false
+                Err(TRY_AGAIN)
             }
-            Err(_) => false,
+            Err(_) => Err(TRY_AGAIN),
         }
     }
 
@@ -467,16 +487,10 @@ impl SessionPreparation {
             }
         };
 
-        if !self.introduced_machine_admitted(&negotiated).await {
+        if let Err((code, message)) = self.introduced_machine_admitted(&negotiated).await {
             log_undelivered_bye(
                 &peer.name,
-                send_bye_bounded(
-                    &mut raw.stream,
-                    &mut raw.noise,
-                    "fed_goodbye",
-                    "this computer isn't the one that was introduced",
-                )
-                .await,
+                send_bye_bounded(&mut raw.stream, &mut raw.noise, code, message).await,
             );
             return None;
         }

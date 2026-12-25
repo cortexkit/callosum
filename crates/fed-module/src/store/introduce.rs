@@ -128,6 +128,19 @@ pub(crate) struct Commit {
     pub replaced: Option<PublicKey>,
 }
 
+/// What the hello of an introduced computer says about its machine id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntroducedMachine {
+    /// It's the one that was introduced, or that was settled before.
+    Proven,
+    /// The hello names none, for example because the computer couldn't read it
+    /// just then. The pairing stays, still unproven.
+    Missing,
+    /// Another one: the pairing must end. Its introduction is already refused
+    /// as `changed`.
+    Another,
+}
+
 /// Who introduced a computer that is paired here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct IntroducedBy {
@@ -1431,15 +1444,14 @@ impl FedStore {
     }
 
     /// Check the machine id in the authenticated hello of an introduced
-    /// computer. `Ok(false)` means that the pairing must end; its introduction
-    /// is then already refused as `changed`.
+    /// computer.
     pub(crate) fn introduced_machine_check(
         &self,
         peer: PublicKey,
         announced: Option<&str>,
         now: u64,
-    ) -> Result<bool, StoreError> {
-        let kept = with_maybe_write_transaction(self, |tx| {
+    ) -> Result<IntroducedMachine, StoreError> {
+        let machine = with_maybe_write_transaction(self, |tx| {
             let hex = peer.to_hex();
             let row = tx
                 .query_row(
@@ -1457,14 +1469,17 @@ impl FedStore {
                 )
                 .optional()?;
             let Some((bound, introduction, introducer)) = row else {
-                return Ok((true, false));
+                return Ok((IntroducedMachine::Proven, false));
             };
-            if bound.is_some() && bound.as_deref() == announced {
+            if announced.is_none() {
+                return Ok((IntroducedMachine::Missing, false));
+            }
+            if bound.as_deref() == announced {
                 tx.execute(
                     "UPDATE introduced_computers SET machine_proven = 1 WHERE peer_pubkey_hex = ?1",
                     [&hex],
                 )?;
-                return Ok((true, true));
+                return Ok((IntroducedMachine::Proven, true));
             }
             tx.execute(
                 "UPDATE introductions_received SET state = 'refused', reason = 'changed'
@@ -1480,12 +1495,12 @@ impl FedStore {
                     "machine_id": bound, "announced": announced}),
                 now,
             )?;
-            Ok((false, true))
+            Ok((IntroducedMachine::Another, true))
         })?;
-        if !kept {
+        if machine == IntroducedMachine::Another {
             self.management_signals.introductions_changed();
         }
-        Ok(kept)
+        Ok(machine)
     }
 }
 

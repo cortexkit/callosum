@@ -390,11 +390,17 @@ fn a_wrong_machine_id_ends_the_pairing_without_a_mark() {
     let now = now_unix_ms();
     let store = rig.store();
     assert!(store.introduced_machine_unproven(c).unwrap());
-    for wrong in [None, Some(machine(0xee))] {
-        assert!(!store
-            .introduced_machine_check(c, wrong.as_ref().map(MachineId::as_str), now)
-            .unwrap());
-    }
+    // A missing id says nothing: the pairing stays, and stays unproven.
+    let check = |id: Option<&MachineId>| {
+        store
+            .introduced_machine_check(c, id.map(MachineId::as_str), now)
+            .unwrap()
+    };
+    assert_eq!(check(None), IntroducedMachine::Missing);
+    assert!(rig.paired(c) && store.introduced_machine_unproven(c).unwrap());
+    assert_eq!(store.introduction_state(at).unwrap(), State::Paired);
+
+    assert_eq!(check(Some(&machine(0xee))), IntroducedMachine::Another);
     assert_eq!(
         store.introduction_state(at).unwrap(),
         refused(Refused::Changed)
@@ -419,14 +425,15 @@ fn the_right_machine_id_is_checked_once() {
     rig.commit(at);
     let store = rig.store();
     let now = now_unix_ms();
-    assert!(store
-        .introduced_machine_check(c, Some(machine(0xc0).as_str()), now)
-        .unwrap());
+    let check = |id: &MachineId| {
+        store
+            .introduced_machine_check(c, Some(id.as_str()), now)
+            .unwrap()
+    };
+    assert_eq!(check(&machine(0xc0)), IntroducedMachine::Proven);
     assert!(!store.introduced_machine_unproven(c).unwrap());
     // Afterwards the ordinary rule for a changed machine id applies.
-    assert!(store
-        .introduced_machine_check(c, Some(machine(0xee).as_str()), now)
-        .unwrap());
+    assert_eq!(check(&machine(0xee)), IntroducedMachine::Proven);
 }
 
 #[test]

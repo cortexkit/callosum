@@ -351,7 +351,10 @@ async fn failed_dial_backoff_ends_when_an_inbound_hello_finishes() {
     } = dormant_relay_test_manager("failed-dial-backoff-hello");
     shared
         .store
-        .roster_commit(peer_key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+        .roster_commit(
+            peer_key.public(),
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
         .unwrap();
     let (inbound, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
     manager.start_preparation(inbound);
@@ -387,7 +390,10 @@ async fn failed_outbound_hello_backs_off_before_the_next_dial() {
     } = dormant_relay_test_manager("failed-outbound-hello");
     shared
         .store
-        .roster_commit(peer_key.public(), RosterEntry::local(LocalTrust::Verified, 1))
+        .roster_commit(
+            peer_key.public(),
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
         .unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -745,5 +751,78 @@ async fn dormant_peer_that_comes_online_is_dialed_again_at_once() {
 
     shared.shutdown.cancel();
     turns.await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A computer that never learns its own machine id gets the same goodbye on
+/// every session. The session was open on this side each time, so the manager
+/// must still pause, and longer each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_refuses_every_session_for_the_machine_id_is_dialled_with_growing_pauses() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("machine-unproven-pause");
+    shared
+        .store
+        .roster_commit(
+            peer_key.public(),
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut peer = (*manager.runtime.peer).clone();
+    peer.address = Some(listener.local_addr().unwrap().to_string());
+    manager.runtime.peer = Arc::new(peer);
+    let local = shared.keypair.public();
+    let turns = tokio::spawn(manager.run());
+
+    let peer_key = Arc::new(peer_key);
+    let mut dialled = Vec::new();
+    for _ in 0..3 {
+        let (mut stream, _) = timeout(Duration::from_secs(30), listener.accept())
+            .await
+            .expect("the peer wasn't dialled again")
+            .unwrap();
+        dialled.push(Instant::now());
+        let mut noise = respond(&mut stream, peer_key.clone(), &[local])
+            .await
+            .unwrap();
+        let ours = HelloParams {
+            max_subscriptions: 16,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_in_flight: 16,
+            keepalive_interval_ms: 60_000,
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            ledger_epoch: uuid::Uuid::new_v4().to_string(),
+            device_name: "peer".into(),
+            features: Vec::new(),
+            connection_attempt_id: None,
+            quantum_safe_link: true,
+        };
+        fed_core::session::exchange_hello(&mut stream, &mut noise, &ours)
+            .await
+            .unwrap();
+        fed_core::session::send_bye_bounded(&mut stream, &mut noise, MACHINE_UNPROVEN_BYE, "")
+            .await
+            .unwrap();
+        // The other side closes once it has read the goodbye.
+        let mut rest = Vec::new();
+        let _ = timeout(Duration::from_secs(30), stream.read_to_end(&mut rest)).await;
+    }
+    // One and two seconds, each up to a fifth shorter.
+    for (pause, at_least) in dialled.windows(2).zip([800, 1_600]) {
+        let pause = pause[1] - pause[0];
+        assert!(pause >= Duration::from_millis(at_least), "{pause:?}");
+    }
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), turns)
+        .await
+        .unwrap()
+        .unwrap();
     std::fs::remove_dir_all(root).ok();
 }

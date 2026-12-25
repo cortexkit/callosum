@@ -73,8 +73,8 @@ pub(crate) use remote_pair::{
 #[path = "store/introduce.rs"]
 mod introduce;
 pub(crate) use introduce::{
-    IntroducedBy, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal, QuestionAnswer,
-    ReceivedId,
+    IntroducedBy, IntroducedMachine, IntroductionQuestion, Made, MadeEnd, MadeSide, MakeRefusal,
+    QuestionAnswer, ReceivedId,
 };
 
 #[cfg(test)]

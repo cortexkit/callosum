@@ -1065,9 +1065,19 @@ switched off for that computer stays off.
 
 **The machine id is proven at the first session.** The first authenticated
 ordinary hello of the introduced computer MUST carry the machine id that A named.
-Otherwise the receiver ends the pairing before it sends a catalog or serves a
-share, says so in its log and audit, and reports `refused` with `changed` to A.
-Until then it serves that computer no other kind of session.
+
+- **Another id:** the receiver ends the pairing before it sends a catalog or
+  serves a share, says so in its log and audit, and reports `refused` with
+  `changed` to A.
+- **No id:** the receiver refuses this session with
+  `bye {code:"fed_machine_unproven"}` directly after the hello. The pairing
+  stays, still unproven, and the next hello is checked again. The receiver sends
+  the same if it can't check the id just then.
+
+Until the id has come, the receiver serves that computer no session of any kind.
+A computer that gets `fed_machine_unproven` waits before it dials again as after a
+failed dial (§2.1), although its session was open for a moment. The pause grows
+from one such end to the next.
 
 **The mark.** Unpairing a computer by hand, or a no to the question, leaves a mark
 for its key on that side. A marked computer is never accepted without a question,

@@ -484,9 +484,12 @@ async fn a_side_that_ends_an_introduced_pairing_for_the_machine_id_tells_the_int
     drop(ab);
     // C's first hello names another machine than A did, while A is away.
     let store = b.rig.store();
-    assert!(!store
-        .introduced_machine_check(c.key(), Some("ee"), fed_core::time::now_ms())
-        .unwrap());
+    assert_eq!(
+        store
+            .introduced_machine_check(c.key(), Some("ee"), fed_core::time::now_ms())
+            .unwrap(),
+        crate::store::IntroducedMachine::Another
+    );
     store.end_introduced_pairing(c.key()).unwrap();
     assert!(!b.paired(&c));
     let _ab = connect(&a, &b).await;
