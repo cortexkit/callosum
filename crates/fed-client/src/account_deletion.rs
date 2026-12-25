@@ -32,8 +32,9 @@ pub struct DeletionSignIn {
 /// Parse a completed `/v1/login/poll` or `/v1/login/verify` reply. A browser
 /// redirect is not a completion reply and cannot supply the attestation.
 ///
-/// Give it a refusal's body as well: a person who signs in another way than before
-/// gets [`DeletionError::AddressHasAccount`], and nothing was deleted or opened.
+/// Give it a refusal's body as well. [`DeletionError::AddressHasAccount`] then says
+/// that the person's account opens with a different way of signing in than the one
+/// they chose now. Nothing was deleted or opened.
 pub fn parse_deletion_sign_in(body: &[u8]) -> Result<DeletionSignIn, DeletionError> {
     #[derive(Deserialize)]
     struct Complete {
