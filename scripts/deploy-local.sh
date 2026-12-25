@@ -20,9 +20,11 @@
 # Usage: scripts/deploy-local.sh --package <ck-callosum-darwin-arm64.zip>
 #        scripts/deploy-local.sh
 #
-# With --package, nothing is compiled here: the program comes from a package of
-# the release workflow, with its .sha256 beside it, and is only signed again
-# with the local identity. Prefer it, because a release build takes several
+# With --package, nothing is compiled here: the program comes from a package
+# that holds a plain program, with its .sha256 beside it, and is only signed
+# again with the local identity. A package holding an app is refused because an
+# app's program can't be signed apart from its app; apps are installed by
+# `ck upgrade`. Prefer a plain package, because a release build takes several
 # minutes on all cores. The checkout may be in any state; the program names its
 # own commit, which must be on origin.
 #
@@ -159,6 +161,18 @@ case "$#:${1:-}" in
   *) fail "usage: deploy-local.sh [--package <ck-callosum-darwin-arm64.zip>]" ;;
 esac
 [ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
+
+if [ -n "$package" ]; then
+  # Stop before reading the keychain, unpacking or touching the installed program:
+  # a program taken out of an app loses the signature that names its Info.plist,
+  # and macOS kills a copy of it.
+  package_entries="$(unzip -Z1 "$package")" || fail "could not read the package's file list"
+  while IFS= read -r entry; do
+    case "$entry" in
+      *.app/*) fail "this package holds an app, whose program cannot be re-signed alone; apps are installed by ck upgrade" ;;
+    esac
+  done <<< "$package_entries"
+fi
 
 sign_identity="${CK_CALLOSUM_SIGN_IDENTITY:-}"
 if [ -z "$sign_identity" ]; then

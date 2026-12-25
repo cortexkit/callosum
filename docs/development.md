@@ -240,10 +240,15 @@ working tree and resolves the base before submitting the job. Session,
 call-path, store/schema and test-harness changes also select the daemon
 end-to-end suites. The protected paths are in `scripts/lib/quick_check.py`.
 
-To deploy on macOS, take the program that the release workflow built:
+The macOS release ZIP (`ck-callosum-darwin-arm64.zip`) holds
+`Connected Devices.app` with `ck-callosum` and `THIRD-PARTY-NOTICES.md` inside it
+and nothing beside it, while the other four release ZIPs hold the executable and
+`THIRD-PARTY-NOTICES.md` at their root. `scripts/deploy-local.sh --package` signs
+a plain program again and therefore refuses a package that holds an app, because
+apps are installed by `ck upgrade`; for a package without an app:
 
 ```sh
-scripts/deploy-local.sh --package <folder>/ck-callosum-darwin-arm64.zip
+scripts/deploy-local.sh --package <folder>/<package>.zip
 ```
 
 The `.sha256` file has to lie beside the package, and the commit that the

@@ -219,19 +219,40 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Sign, package and notarize the macOS archive
+      - name: Write the App Store Connect key
         if: runner.os == 'macOS'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
-          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           : "${APP_STORE_CONNECT_API_KEY:?missing App Store Connect API key}"
-          export APP_STORE_CONNECT_API_KEY_PATH="$RUNNER_TEMP/notary-key.p8"
           umask 077
-          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$APP_STORE_CONNECT_API_KEY_PATH"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/notary-key.p8"
           unset APP_STORE_CONNECT_API_KEY
-          bash scripts/release/macos-sign-notarize.sh target/release target/release-assets "$RELEASE_TARGET"
+
+      - name: Make, sign and notarize the macOS app
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          module-id: callosum
+          program: target/release/ck-callosum
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/release/THIRD-PARTY-NOTICES.md
+          output: target/release-assets
+          api-key-path: ${{ runner.temp }}/notary-key.p8
+          api-key-id: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          api-issuer-id: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+
+      - name: Check the finished macOS app
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e
+        with:
+          mode: check
+          module-id: callosum
+          archive: target/release-assets/ck-callosum-darwin-arm64.zip
+          version: ${{ needs.verify.outputs.version }}
+          notices: target/release/THIRD-PARTY-NOTICES.md
+          # The ZIP must be signed by this Apple team.
+          team-id: 5R5846NBPW
 
       - name: Remove signing credentials
         if: always() && runner.os == 'macOS'
@@ -268,7 +289,11 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: build-${{ matrix.target }}
-          path: target/release-assets/
+          # The app step also leaves Connected Devices.app beside the ZIP, and
+          # the assemble job expects only the ZIPs and their checksums.
+          path: |
+            target/release-assets/*.zip
+            target/release-assets/*.zip.sha256
           if-no-files-found: error
 
   # The tests run a program that was built on the computer that runs it. This one
