@@ -135,7 +135,9 @@ fn locate_store(root: &Path) -> Option<PathBuf> {
 }
 /// Open one session, call the probe, and return the route identity the
 /// local handler was bound with. Retryable Noise I/O failures retain their
-/// actual error text rather than being mistaken for an observed identity.
+/// actual error text rather than being mistaken for an observed identity. So
+/// does the refusal of a call that met the change of the class: the daemon
+/// closes the routes of the old class, and the call never reached the probe.
 async fn observe_session_stamp(
     rig: &crate::common::serving_peer::ServingPeerRig,
     received: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -186,11 +188,16 @@ async fn observe_session_stamp(
         match peer.read(TIMEOUT).await {
             ReadOutcome::Frame(frame) => {
                 if let fed_core::frame::FedHeader::CallFrame { kind, .. } = frame.header {
+                    let body = String::from_utf8_lossy(&frame.body);
+                    if kind == fed_core::frame::CallFrameKind::Error
+                        && body.contains("fed_target_unavailable")
+                    {
+                        return Err(format!("the call never reached the probe: {body}"));
+                    }
                     assert_eq!(
                         kind,
                         fed_core::frame::CallFrameKind::Response,
-                        "probe refused: {}",
-                        String::from_utf8_lossy(&frame.body)
+                        "probe refused: {body}"
                     );
                     break;
                 }

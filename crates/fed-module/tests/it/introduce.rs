@@ -10,7 +10,9 @@ use crate::common::{
 use crate::remote_pairing::{call, seed_registry, start_computer_configured};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fed_core::{
-    frame::{subscription_header, CallFrameKind, CallSurface, FedFrame, FedHeader},
+    frame::{
+        subscription_header, CallFrameKind, CallSurface, FedFrame, FedHeader, HelloAnnouncement,
+    },
     identity::{DeviceKeypair, PublicKey},
 };
 use fed_module::DEVICES_READ_OPERATION;
@@ -156,6 +158,37 @@ fn row<'a>(devices: &'a Value, computer: &Computer) -> Option<&'a Value> {
         .unwrap()
         .iter()
         .find(|row| row["fingerprint"] == computer.fingerprint() && row["trust"] == "verified")
+}
+
+/// Connect with the key in `key`, name `machine_id` in the hello, and return the
+/// code with which the computer refuses the session.
+async fn goodbye(
+    address: &str,
+    key: &Path,
+    computer: &Computer,
+    machine_id: Option<String>,
+) -> String {
+    let mut peer = ConformancePeer::dial(
+        address,
+        key,
+        &computer.public().to_hex(),
+        hello_params(
+            &uuid::Uuid::new_v4().to_string(),
+            &["mgmt-v1"],
+            &uuid::Uuid::new_v4().to_string(),
+        ),
+    )
+    .await;
+    peer.try_hello_announcing(&HelloAnnouncement {
+        machine_id,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    match peer.read(WAIT).await {
+        ReadOutcome::Bye(code) => code,
+        other => panic!("the session wasn't refused: {other:?}"),
+    }
 }
 
 async fn frame(peer: &mut ConformancePeer, wanted: impl Fn(&FedHeader) -> bool) -> FedFrame {
@@ -363,22 +396,23 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     })
     .await;
 
-    // Somebody has the laptop's key, but its hello doesn't name the laptop's
-    // machine id. The server ends the pairing, and the studio learns why.
     let laptop_key = server_rig.rig.join("laptop.key");
     laptop.key.save(&laptop_key).unwrap();
-    let mut other = ConformancePeer::dial(
-        &server_address,
-        &laptop_key,
-        &server.public().to_hex(),
-        hello_params(
-            &uuid::Uuid::new_v4().to_string(),
-            &["mgmt-v1"],
-            &uuid::Uuid::new_v4().to_string(),
-        ),
-    )
-    .await;
-    let _ = other.try_hello().await;
+
+    // A hello without a machine id settles nothing: the pairing stays.
+    assert_eq!(
+        goodbye(&server_address, &laptop_key, &server, None).await,
+        "fed_machine_unproven"
+    );
+    let devices = call(&server_client, DEVICES_READ_OPERATION, json!({}))
+        .await
+        .unwrap();
+    assert!(row(&devices, &laptop).is_some(), "{devices:#}");
+
+    // Somebody has the laptop's key, but on another computer. The server ends
+    // the pairing, and the studio learns why.
+    let another = uuid::Uuid::new_v4().simple().to_string();
+    goodbye(&server_address, &laptop_key, &server, Some(another)).await;
     until("the server unpaired it", &server_client, |devices| {
         row(devices, &laptop).is_none()
     })

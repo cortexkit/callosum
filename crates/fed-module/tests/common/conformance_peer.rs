@@ -11,12 +11,13 @@ use std::{
 
 use fed_core::{
     frame::{
-        encode_frame, CallSurface, EffectRef, FedFrame, FedHeader, FrameAssembler, HelloHeader,
+        encode_frame, CallSurface, EffectRef, FedFrame, FedHeader, FrameAssembler,
+        HelloAnnouncement, HelloHeader,
     },
     identity::{DeviceKeypair, PublicKey},
     session::{
         bye_header, call_header, catalog_header, effect_status_header, encode_hello,
-        exchange_hello, exchange_share_hello, keepalive_header, HelloError, HelloParams,
+        exchange_hello_announcing, exchange_share_hello, keepalive_header, HelloError, HelloParams,
         NegotiatedSession,
     },
     transport::{initiate, NoiseSession, RecordReader, TransportError},
@@ -130,9 +131,17 @@ impl ConformancePeer {
     /// [`Self::hello`], returning a failed exchange instead of panicking. A
     /// server that never answers still panics.
     pub(crate) async fn try_hello(&mut self) -> Result<&NegotiatedSession, HelloError> {
+        self.try_hello_announcing(&HelloAnnouncement::default())
+            .await
+    }
+
+    pub(crate) async fn try_hello_announcing(
+        &mut self,
+        announce: &HelloAnnouncement,
+    ) -> Result<&NegotiatedSession, HelloError> {
         let negotiated = tokio::time::timeout(
             HANG_TIMEOUT,
-            exchange_hello(&mut self.stream, &mut self.noise, &self.ours),
+            exchange_hello_announcing(&mut self.stream, &mut self.noise, &self.ours, announce),
         )
         .await
         .expect("timed out awaiting fed hello exchange")?;
