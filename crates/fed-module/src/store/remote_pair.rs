@@ -88,8 +88,10 @@ pub(crate) struct RemotePairDevice {
     pub name: Option<String>,
     pub platform: String,
     pub class: Option<Class>,
+    /// New whenever the device joins the account again. The supersession
+    /// generation isn't kept, because it also rises when the device changes its
+    /// addresses, which mustn't end an attempt.
     enrollment_id: String,
-    supersession: String,
 }
 
 fn registered_device(
@@ -102,7 +104,7 @@ fn registered_device(
     let hex = key.to_hex();
     let record = conn
         .query_row(
-            "SELECT platform, enrollment_id, supersession_generation, capabilities
+            "SELECT platform, enrollment_id, capabilities
          FROM rdv_registry_platform WHERE peer_pubkey_hex = ?1 AND enrollment_id IS NOT NULL
          AND supersession_generation IS NOT NULL AND capabilities IS NOT NULL",
             [&hex],
@@ -110,13 +112,12 @@ fn registered_device(
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get(1)?,
-                    row.get(2)?,
-                    super::rendezvous::registry_row_serves(row, 3)?,
+                    super::rendezvous::registry_row_serves(row, 2)?,
                 ))
             },
         )
         .optional()?;
-    let Some((platform, enrollment_id, supersession, serves)) = record else {
+    let Some((platform, enrollment_id, serves)) = record else {
         return Ok(None);
     };
     let class = match platform.as_str() {
@@ -130,7 +131,6 @@ fn registered_device(
         platform,
         class,
         enrollment_id,
-        supersession,
     }))
 }
 
@@ -609,10 +609,10 @@ impl FedStore {
             let deadline_ms = now + wire::WINDOW_LIFETIME_S * 1000;
             tx.execute(
                 "INSERT INTO remote_pair_windows (window_id, confirmer, confirmer_generation, session_id,
-                        device, enrollment_id, supersession, roster_version, class, profile, profile_digest, opened_ms, deadline_ms)
-                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        device, enrollment_id, roster_version, class, profile, profile_digest, opened_ms, deadline_ms)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 rusqlite::params![request.id, confirmer_hex, sql_integer(request.confirmer_generation)?, request.session_id,
-                    device_hex, device.enrollment_id, device.supersession, sql_integer(roster_version)?,
+                    device_hex, device.enrollment_id, sql_integer(roster_version)?,
                      request.class.as_str(), profile.as_ref().map(|p| p.name.as_str()),
                      profile.as_ref().map(|p| p.digest), sql_integer(now)?, sql_integer(deadline_ms)?],
             )?;
@@ -847,7 +847,6 @@ impl FedStore {
             let Some(device) = registered_device(tx, grant.authenticated_key)?.filter(|device| {
                 device.key == window.device.key
                     && device.enrollment_id == window.device.enrollment_id
-                    && device.supersession == window.device.supersession
             }) else {
                 return Ok((Err(RefusalCode::NotAccountDevice), false));
             };

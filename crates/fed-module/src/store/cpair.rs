@@ -100,7 +100,6 @@ pub struct CpairWindow {
     pub role: Role,
     pub pinned_roster_version: u64,
     pub pinned_enrollment_id: Option<String>,
-    pub pinned_supersession_generation: Option<String>,
     pub opened_at_ms: u64,
     pub expires_at_ms: u64,
     pub state: CpairState,
@@ -182,16 +181,15 @@ impl From<bool> for PairingAllows {
 macro_rules! cpair_columns {
     () => {
         "id, generation, target_pubkey_hex, target_name, role, pinned_roster_version,
-         pinned_enrollment_id, pinned_supersession_generation, opened_at_ms, expires_at_ms,
-         state, hold_token, owner, claimed_at_ms, own_machine_id, peer_machine_id, end_detail,
-         hold_expires_at_ms"
+         pinned_enrollment_id, opened_at_ms, expires_at_ms, state, hold_token, owner,
+         claimed_at_ms, own_machine_id, peer_machine_id, end_detail, hold_expires_at_ms"
     };
 }
 
 fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
     let target: String = row.get(2)?;
     let role: String = row.get(4)?;
-    let state: String = row.get(10)?;
+    let state: String = row.get(9)?;
     Ok(CpairWindow {
         id: row.get(0)?,
         generation: row.get(1)?,
@@ -204,17 +202,16 @@ fn cpair_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CpairWindow> {
         },
         pinned_roster_version: sql_unsigned(row, 5)?,
         pinned_enrollment_id: row.get(6)?,
-        pinned_supersession_generation: row.get(7)?,
-        opened_at_ms: sql_unsigned(row, 8)?,
-        expires_at_ms: sql_unsigned(row, 9)?,
+        opened_at_ms: sql_unsigned(row, 7)?,
+        expires_at_ms: sql_unsigned(row, 8)?,
         state: CpairState::parse(&state)?,
-        hold_token: row.get(11)?,
-        owner: row.get(12)?,
-        claimed_at_ms: sql_optional_unsigned(row, 13)?,
-        own_machine_id: row.get(14)?,
-        peer_machine_id: row.get(15)?,
-        end_detail: row.get(16)?,
-        hold_expires_at_ms: sql_optional_unsigned(row, 17)?,
+        hold_token: row.get(10)?,
+        owner: row.get(11)?,
+        claimed_at_ms: sql_optional_unsigned(row, 12)?,
+        own_machine_id: row.get(13)?,
+        peer_machine_id: row.get(14)?,
+        end_detail: row.get(15)?,
+        hold_expires_at_ms: sql_optional_unsigned(row, 16)?,
         old_device: None,
     })
 }
@@ -501,13 +498,14 @@ fn target_is_live(conn: &rusqlite::Connection, target: PublicKey) -> rusqlite::R
     Ok(pairing::live_device(conn, target)?.is_some())
 }
 
-/// The registry coordinates the grant compares against: the roster row's
-/// version (0 without a row), and the target's re-enrollment id and
-/// supersession generation (absent until the registry supersedes a key).
+/// What the grant compares against: the roster row's version (0 without a row)
+/// and the id of the target's enrollment in the account. A device that joins the
+/// account again gets a new id. The supersession generation doesn't belong here,
+/// because it also rises when the device changes its addresses.
 fn coordinates(
     conn: &rusqlite::Connection,
     target: PublicKey,
-) -> rusqlite::Result<(u64, Option<String>, Option<String>)> {
+) -> rusqlite::Result<(u64, Option<String>)> {
     let hex = target.to_hex();
     let version: u64 = conn
         .query_row(
@@ -517,18 +515,14 @@ fn coordinates(
         )
         .optional()?
         .unwrap_or(0);
-    let lineage: Option<(String, String)> = conn
+    let enrollment = conn
         .query_row(
-            "SELECT reenrollment_enrollment_id, superseded_through_generation
-             FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
+            "SELECT reenrollment_enrollment_id FROM rdv_supersession WHERE peer_pubkey_hex = ?1",
             [&hex],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| row.get(0),
         )
         .optional()?;
-    Ok(match lineage {
-        Some((enrollment, generation)) => (version, Some(enrollment), Some(generation)),
-        None => (version, None, None),
-    })
+    Ok((version, enrollment))
 }
 
 impl FedStore {
@@ -555,7 +549,7 @@ impl FedStore {
             if let Some(older) = cpair_active_conn(tx)? {
                 end_window(tx, &older, CpairState::Expired, "here", now)?;
             }
-            let (version, enrollment, supersession) = coordinates(tx, target)?;
+            let (version, enrollment) = coordinates(tx, target)?;
             let generation: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(generation), 0) + 1 FROM cpair_windows",
                 [],
@@ -563,9 +557,9 @@ impl FedStore {
             )?;
             tx.execute(
                 "INSERT INTO cpair_windows (generation, target_pubkey_hex, target_name, role,
-                     pinned_roster_version, pinned_enrollment_id, pinned_supersession_generation,
-                     opened_at_ms, expires_at_ms, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open')",
+                     pinned_roster_version, pinned_enrollment_id, opened_at_ms, expires_at_ms,
+                     state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
                 rusqlite::params![
                     generation,
                     target.to_hex(),
@@ -573,7 +567,6 @@ impl FedStore {
                     role.as_str(),
                     sql_integer(version)?,
                     enrollment,
-                    supersession,
                     sql_integer(now)?,
                     sql_integer(now.saturating_add(WINDOW_LIFETIME_MS))?,
                 ],
@@ -924,19 +917,15 @@ impl FedStore {
                 return Ok(Err("the confirmation deadline passed"));
             }
             let hex = peer.to_hex();
-            let (roster_version, enrollment, supersession) = coordinates(tx, peer)?;
+            let (roster_version, enrollment) = coordinates(tx, peer)?;
             let introduced =
                 super::introduce::only_introduced_since(tx, &hex, row.pinned_roster_version)?;
             let refusal = if row.target != peer {
                 Some("the session's key isn't the window's target")
-            } else if (enrollment, supersession)
-                != (
-                    row.pinned_enrollment_id.clone(),
-                    row.pinned_supersession_generation.clone(),
-                )
+            } else if enrollment != row.pinned_enrollment_id
                 || (roster_version != row.pinned_roster_version && !introduced)
             {
-                Some("the device was re-enrolled, superseded or re-paired")
+                Some("the device was re-enrolled or re-paired")
             } else if !pairing::bound(tx)? || !target_is_live(tx, peer)? {
                 Some("the device is no longer a live account device")
             } else {
