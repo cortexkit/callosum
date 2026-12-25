@@ -203,7 +203,7 @@ fn it_logs_one_info_line_when_it_starts_and_one_when_it_clears() {
         .all(|record| record.level == tracing::Level::INFO));
     assert!(records[0]
         .message
-        .starts_with("macOS refuses ck-callosum the local network"));
+        .starts_with("macOS refuses Connected Devices the local network"));
     assert!(records[1].message.ends_with("detail=\"a send worked\""));
 }
 

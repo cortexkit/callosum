@@ -430,8 +430,8 @@ It still connects to the CortexKit cloud if you're signed in.
 
 When these start, your computer may ask for permission:
 
-- **macOS** asks whether `ck-callosum` may find devices on local networks. If
-  you say no, phones on the same network still connect directly, but this
+- **macOS** asks whether "Connected Devices" may find devices on local networks.
+  If you say no, phones on the same network still connect directly, but this
   computer can't announce itself, use your router or connect directly to
   another computer. You can change it in System Settings, under Privacy &
   Security, Local Network. If it stays refused for a minute, Connected Devices
@@ -517,8 +517,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
 - **Permission to use the local network.** The first time Connected Devices
-  uses the local network, macOS can ask whether `ck-callosum` may find devices
-  on local networks, and Windows can ask whether to allow incoming connections.
+  uses the local network, macOS can ask whether "Connected Devices" may find
+  devices on local networks, and Windows can ask whether to allow incoming connections.
   Neither asks before you pair a device or open a QR code. See
   [When it starts using your local network](#when-it-starts-using-your-local-network)
   for what declining means.

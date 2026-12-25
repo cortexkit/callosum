@@ -22,21 +22,23 @@ x64 and ARM64, and Windows x64 and ARM64. It checks that
 test features and debug information are absent and that the archived binary
 reports the expected version and commit prefix. The build remaps compiler
 source paths off the build machine, and the release rejects any archive whose
-binary still contains a user home, CI or checkout path. The macOS binaries use a
-Developer ID Application signature, hardened runtime and the `ck-callosum`
-identifier. Apple must accept each macOS ZIP for notarization; Gatekeeper can
-look up its ticket online.
+binary still contains a user home, CI or checkout path. On macOS the shared step
+`macos-module-app` packs the program into `Connected Devices.app`, signs it with a
+Developer ID Application signature, hardened runtime and the identifier
+`io.cortexkit.callosum`, and has Apple notarize it. A separate job then starts the
+finished app on macOS 15, the oldest macOS that CortexKit supports. The release
+stops if it doesn't start.
 
 Windows builds link the C runtime statically, and the release rejects Visual C++ runtime DLL imports.
 
-Each ZIP contains exactly two files at its root: the executable and
+The macOS ZIP contains only the app, with the notices inside it. Each of the
+others contains exactly two files at its root: the executable and
 `THIRD-PARTY-NOTICES.md`. The release workflow generates the notices for each
 target from the production Cargo dependencies and the Rust standard library.
 Use `licenses/components.json` and its accompanying license texts for
 shipped components that do not come from Cargo dependencies or the toolchain.
 The workflow checks the notices in the finished ZIP against a fresh copy
 before checksumming it.
-Only the executable is signed on macOS; Apple notarizes the complete ZIP.
 
 Each ZIP has a separate SHA-256 checksum file. `release-manifest.json` tells
 `ck setup` the minimum core daemon version and the commit prefix that

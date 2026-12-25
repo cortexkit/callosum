@@ -12,7 +12,8 @@ Every computer needs the subc daemon (`ck-subc`, from the CortexKit
 subconscious project) and callosum (`ck-callosum`). A computer that serves
 calls also needs the modules it exposes.
 
-Install `ck-callosum` from a release archive, or build it from source:
+Install callosum with `ck setup`, which takes it from a release archive, or build
+it from source:
 
 ```sh
 cargo build --release -p fed-module --bin ck-callosum
@@ -24,6 +25,11 @@ The subc wire crates and the shared CortexKit crates (`cortexkit-store`,
 One binary has two roles, chosen by its arguments. The subc daemon supervises
 it with `--subc` (serve mode). Any other invocation is the operator CLI. Place
 it in the CortexKit bin directory, `~/.local/share/cortexkit/bin/ck-callosum`.
+On macOS a release archive holds the app `Connected Devices.app` with the program
+inside, because macOS asks for permissions under an app's name. `ck setup` and
+`ck upgrade` put the app into `~/.local/share/cortexkit/apps/callosum/` and a link
+to its program into the bin directory. Don't copy the program out of the app: its
+signature covers the whole app, and macOS ends a copy at once.
 The umbrella `ck` command finds it there, and the `program` path in
 `subc.jsonc` (§4) points there.
 
@@ -516,8 +522,8 @@ default, but only while it has a paired device:
 | Router port mapping (UPnP) | the first device is paired | the last device is removed |
 
 So a computer with no paired device uses none of the three, and a dial to its
-listen port is refused. When they start, macOS may ask whether `ck-callosum`
-may find devices on local networks (incoming connections work without it), and
+listen port is refused. When they start, macOS may ask whether "Connected
+Devices" may find devices on local networks (incoming connections work without it), and
 the Windows firewall may ask about incoming connections.
 
 Turn off **Announce on the local network** in desktop Settings to
