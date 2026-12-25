@@ -906,24 +906,72 @@ async fn set_after_pairing(f: &InventoryFixture, selector: Value) -> HandlerOutc
     .await
 }
 
+/// The answer about this computer's safety level.
+struct Level(Result<subc_client_rs::ConfigSafetyLevelsResponse, String>);
+
+#[async_trait::async_trait]
+impl crate::kept_yes::SafetyLevels for Level {
+    async fn read(&self) -> Result<subc_client_rs::ConfigSafetyLevelsResponse, String> {
+        self.0.clone()
+    }
+}
+
+/// The settings match `matches` exactly, or none of the levels, and then
+/// `nearest` the most.
+fn level(
+    matches: Option<subc_client_rs::SafetyLevel>,
+    nearest: Option<subc_client_rs::SafetyLevel>,
+) -> Arc<Level> {
+    Arc::new(Level(Ok(subc_client_rs::ConfigSafetyLevelsResponse::new(
+        Vec::new(),
+        true,
+        matches,
+        nearest,
+        Vec::new(),
+    ))))
+}
+
+fn balanced() -> Arc<Level> {
+    level(Some(subc_client_rs::SafetyLevel::Balanced), None)
+}
+
 /// The pairing with `computer` that a person here confirmed `ago_ms` ago.
 fn confirmed_pairing(f: &InventoryFixture, computer: PublicKey, ago_ms: i64, end_detail: &str) {
     let ended = i64::try_from(fed_core::time::now_ms()).unwrap() - ago_ms;
-    rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
-        .unwrap()
-        .execute(
-            "INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
+    let conn = rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db")).unwrap();
+    conn.execute(
+        "INSERT INTO cpair_windows (generation, target_pubkey_hex, role, pinned_roster_version,
                  opened_at_ms, expires_at_ms, state, end_detail, ended_at_ms)
              VALUES ((SELECT COALESCE(MAX(generation), 0) + 1 FROM cpair_windows), ?1, 'dialer', 0,
                  1, 2, 'granted', ?2, ?3)",
-            rusqlite::params![computer.to_hex(), end_detail, ended],
-        )
-        .unwrap();
+        rusqlite::params![computer.to_hex(), end_detail, ended],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO cpair_peer_evidence (peer_pubkey_hex, window_id, generation, attempt,
+             roster_version)
+         SELECT peer_pubkey_hex, ?2, 1, 'attempt', roster_version FROM roster
+         WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![computer.to_hex(), conn.last_insert_rowid()],
+    )
+    .unwrap();
 }
 
-/// This computer is its own hub since its setup, and `peer()` is paired.
+/// `peer()` says that it is its own hub.
+fn peer_names_itself(f: &InventoryFixture) {
+    let own = peer().fingerprint();
+    receive(f, peer(), announcement(&own, 1, &own));
+}
+
+/// This computer and `peer()` are paired, and each is its own hub since its
+/// setup. The safety level is Balanced.
 fn paired_with_own_hub(name: &str) -> InventoryFixture {
+    paired_at_level(name, balanced())
+}
+
+fn paired_at_level(name: &str, level: Arc<Level>) -> InventoryFixture {
     let f = InventoryFixture::new(name, peer());
+    f.shared.store.install_safety_levels(level);
     let own = f.runtime.own_fingerprint();
     f.shared.store.hub_set_self_unconfirmed(&own).unwrap();
     add_hub_test_roster_row(&f, DeviceClass::Computer, LocalTrust::Verified);
@@ -931,6 +979,7 @@ fn paired_with_own_hub(name: &str) -> InventoryFixture {
         peer(),
         f.shared.store.roster_entry(peer()).unwrap().unwrap(),
     );
+    peer_names_itself(&f);
     f
 }
 
@@ -974,7 +1023,7 @@ async fn hub_after_pairing_asks_when_the_yes_to_the_pairing_does_not_cover_it() 
     let other = PublicKey::from_hex(&"43".repeat(32)).unwrap();
     let five_minutes = i64::try_from(AFTER_PAIRING_LIFETIME.as_millis()).unwrap();
     type Prepare = Box<dyn Fn(&InventoryFixture)>;
-    let cases: [(&str, Prepare); 7] = [
+    let cases: [(&str, Prepare); 9] = [
         ("no-pairing-by-code", Box::new(|_| {})),
         (
             "too-long-ago",
@@ -998,6 +1047,21 @@ async fn hub_after_pairing_asks_when_the_yes_to_the_pairing_does_not_cover_it() 
                 confirmed_pairing(f, peer(), 1_000, "prompt");
                 let own = f.runtime.own_fingerprint();
                 f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+            }),
+        ),
+        (
+            "the-other-one-has-announced-nothing",
+            Box::new(|f| {
+                confirmed_pairing(f, peer(), 1_000, "prompt");
+                receive(f, peer(), None);
+            }),
+        ),
+        (
+            "the-other-one-uses-a-third-one",
+            Box::new(|f| {
+                confirmed_pairing(f, peer(), 1_000, "prompt");
+                let third = announcement(&"c".repeat(32), 2, &peer().fingerprint());
+                receive(f, peer(), third);
             }),
         ),
         (
@@ -1025,6 +1089,62 @@ async fn hub_after_pairing_asks_when_the_yes_to_the_pairing_does_not_cover_it() 
         let refused = set_after_pairing(&f, json!({"fingerprint": peer().fingerprint()})).await;
         assert_eq!(code(refused), "fed_hub_confirmation_required", "{name}");
         assert_eq!(f.shared.store.hub_read().unwrap(), before, "{name}");
+    }
+}
+
+/// A choice that a person confirmed looks the same as one made after a pairing:
+/// the second one, made on this computer. Only the latter may be taken back
+/// without a question.
+#[tokio::test]
+async fn hub_after_pairing_never_takes_back_a_choice_that_a_person_confirmed() {
+    let f = paired_with_own_hub("hub-after-pairing-confirmed");
+    confirmed_pairing(&f, peer(), 1_000, "prompt");
+    let own = f.runtime.own_fingerprint();
+    let confirmed = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"fingerprint": peer().fingerprint()}}),
+        |_| async { Ok(()) },
+    )
+    .await;
+    assert_hub_set_succeeded(confirmed);
+    receive(&f, peer(), announcement(&own, 2, &peer().fingerprint()));
+    let before = f.shared.store.hub_read().unwrap();
+    assert_eq!(
+        code(set_after_pairing(&f, json!({"self": true})).await),
+        "fed_hub_confirmation_required"
+    );
+    assert_eq!(f.shared.store.hub_read().unwrap(), before);
+}
+
+#[tokio::test]
+async fn hub_after_pairing_always_asks_at_the_locked_level_or_without_a_known_one() {
+    use subc_client_rs::SafetyLevel::{Careful, Locked};
+    let unreadable = Arc::new(Level(Err("the daemon doesn't answer".into())));
+    for (name, level, asks) in [
+        ("locked", level(Some(Locked), None), true),
+        ("nearly-locked", level(None, Some(Locked)), true),
+        ("no-level", level(None, None), true),
+        ("unreadable", unreadable, true),
+        ("careful", level(Some(Careful), None), false),
+        ("nearly-careful", level(None, Some(Careful)), false),
+    ] {
+        let f = paired_at_level(&format!("hub-after-pairing-{name}"), level);
+        confirmed_pairing(&f, peer(), 1_000, "prompt");
+        let before = f.shared.store.hub_read().unwrap();
+        // The first one is in place already.
+        for selector in [
+            json!({"self": true}),
+            json!({"fingerprint": peer().fingerprint()}),
+        ] {
+            let answer = set_after_pairing(&f, selector).await;
+            if asks {
+                assert_eq!(code(answer), "fed_hub_confirmation_required", "{name}");
+                assert_eq!(f.shared.store.hub_read().unwrap(), before, "{name}");
+            } else {
+                assert_hub_set_succeeded(answer);
+            }
+        }
     }
 }
 
@@ -2312,6 +2432,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
 
     let mut cases = serde_json::Map::new();
     let lone = InventoryFixture::new("hub-set-vectors-lone", peer);
+    lone.shared.store.install_safety_levels(balanced());
     cases.insert(
         "setup_self".into(),
         sample(Some(&lone), setup.clone(), no_prompt).await,
@@ -2328,6 +2449,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
         sample(Some(&lone), join.clone(), no_prompt).await,
     );
     confirmed_pairing(&lone, peer, 1_000, "prompt");
+    peer_names_itself(&lone);
     cases.insert(
         "after_pairing_joins".into(),
         sample(Some(&lone), join, no_prompt).await,

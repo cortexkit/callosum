@@ -17,11 +17,12 @@ macro_rules! recording {
 }
 
 /// Both computers of a pairing, each with its own hub until `settles_after`
-/// reads of the inventory.
+/// reads of the inventory. From then on `settled` is what the inventory says.
 struct Pair {
     recording: Option<&'static str>,
     keeps_running: bool,
     settles_after: Option<usize>,
+    settled: Value,
     reads: Mutex<usize>,
     held: Mutex<Option<mpsc::Sender<Value>>>,
 }
@@ -32,6 +33,7 @@ impl Pair {
             recording,
             keeps_running: false,
             settles_after: None,
+            settled: inventory(false),
             reads: Mutex::new(0),
             held: Mutex::new(None),
         }
@@ -58,9 +60,11 @@ impl PairOps for Pair {
         assert_eq!(method, "callosum.devices_read");
         let mut reads = self.reads.lock().unwrap();
         *reads += 1;
-        Ok(inventory(
-            self.settles_after.is_none_or(|after| *reads <= after),
-        ))
+        Ok(if self.settles_after.is_none_or(|after| *reads <= after) {
+            inventory(true)
+        } else {
+            self.settled.clone()
+        })
     }
 
     async fn watch(&self, _window_id: i64) -> Result<mpsc::Receiver<Value>, (String, String)> {
@@ -149,6 +153,39 @@ async fn hub_join_waits_for_an_empty_computer_before_it_leaves_the_choice_to_the
         settled(&pair, std::future::pending()).await,
         format!("{checking}Studio joined. This computer is the main computer.\n")
     );
+}
+
+/// The conflict between the two computers can also end without the other one
+/// joining this one.
+#[tokio::test(start_paused = true)]
+async fn hub_join_calls_this_computer_the_main_one_only_if_the_inventory_says_so() {
+    let mut joined_the_other = inventory(false);
+    joined_the_other["hub"]["fingerprint"] = STUDIO.into();
+    let mut unpaired = inventory(false);
+    unpaired["devices"] = serde_json::json!([]);
+    let mut removed = inventory(false);
+    removed["devices"][0]["trust"] = "tombstoned".into();
+    let mut a_third_one = inventory(false);
+    a_third_one["hub"]["fingerprint"] = "44444444444444444444444444444444".into();
+    let mut nothing_known = inventory(false);
+    nothing_known["hub"] = Value::Null;
+    let main = "Studio is the main computer now.\n".to_owned();
+    for (name, settled_inventory, expected) in [
+        ("this one joined the other", joined_the_other, main),
+        ("unpaired", unpaired, choice()),
+        ("removed from the account", removed, choice()),
+        ("a third computer", a_third_one, choice()),
+        ("no main computer", nothing_known, choice()),
+    ] {
+        let mut pair = Pair::new(Some(recording!("stdin-closed")));
+        pair.settles_after = Some(0);
+        pair.settled = settled_inventory;
+        assert_eq!(
+            settled(&pair, std::future::pending()).await,
+            format!("Checking whether Studio joins this computer…\n{expected}"),
+            "{name}"
+        );
+    }
 }
 
 /// Without a `ck`, or with an older one that prints nothing.

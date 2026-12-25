@@ -1214,7 +1214,7 @@ async fn local_config_consent_refuses_the_second_key() {
     let status = register_local(&fixture, &first);
     let request = json!({
         "method": crate::tap_key::LOCAL_REGISTER,
-        "params": params(&first, &public_key(TAP), signed_low_s_p256),
+        "params": params(&first, TAP, signed_low_s_p256),
     });
     let reply = crate::tap_key::handle(
         fixture.store.clone(),

@@ -833,9 +833,11 @@ impl FedStore {
     /// window must still be consumed by this attempt, at its generation,
     /// naming `peer`, inside the confirmation deadline; the target's registry
     /// coordinates must equal those pinned at opening, and it must still be a
-    /// live account device. Then the peer is rostered verified, class
-    /// `computer`, with the machine id from this session's transcript, and
-    /// the window is granted, recording `confirmed_with` (`prompt` or
+    /// live account device. One change since the opening doesn't count: another
+    /// computer introduced the target meanwhile. That pairing is replaced,
+    /// because here a person confirms the same computer. Then the peer is
+    /// rostered verified, class `computer`, with the machine id from this
+    /// session's transcript, and the window is granted, recording `confirmed_with` (`prompt` or
     /// `typed`). Any refusal ends the window and writes nothing to the roster:
     /// `expired` past the deadline, `failed {machine_already_paired}` if another
     /// row has the machine id, `failed {device_changed}` otherwise. The
@@ -921,14 +923,18 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Expired, "here", now)?;
                 return Ok(Err("the confirmation deadline passed"));
             }
+            let hex = peer.to_hex();
+            let (roster_version, enrollment, supersession) = coordinates(tx, peer)?;
+            let introduced =
+                super::introduce::only_introduced_since(tx, &hex, row.pinned_roster_version)?;
             let refusal = if row.target != peer {
                 Some("the session's key isn't the window's target")
-            } else if coordinates(tx, peer)?
+            } else if (enrollment, supersession)
                 != (
-                    row.pinned_roster_version,
                     row.pinned_enrollment_id.clone(),
                     row.pinned_supersession_generation.clone(),
                 )
+                || (roster_version != row.pinned_roster_version && !introduced)
             {
                 Some("the device was re-enrolled, superseded or re-paired")
             } else if !pairing::bound(tx)? || !target_is_live(tx, peer)? {
@@ -940,8 +946,8 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
                 return Ok(Err(reason));
             }
-            let hex = peer.to_hex();
             if device.is_some()
+                && !introduced
                 && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
                     [&hex],
@@ -969,7 +975,7 @@ impl FedStore {
                 tx,
                 &hex,
                 row.pinned_enrollment_id.as_deref(),
-                row.pinned_roster_version,
+                roster_version,
                 Some(peer_machine_id),
             )
             .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;

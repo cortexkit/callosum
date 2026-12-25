@@ -2647,17 +2647,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/computers_read_tests.rs",
     },
     "test-vectors/tap-key-v1/README.md": {
-        "sha256": "154ef34830ff09744cddbaea6a5ec913c2f279e18a460a05fcaa249dc4c54fa3",
+        "sha256": "dfe3b65f16c889ef7902f4e3ba19b0d01979692c13149e443e4203d75c4552bd",
         "source_repo": "callosum (production-generated tap-key-v1 vectors)",
         "source_path": "test-vectors/tap-key-v1/README.md",
     },
     "test-vectors/tap-key-v1/SHA256SUMS": {
-        "sha256": "bcd02cdd786186fea5489fd3805d7d74c8ec1c40fa5dcd3939854ebf526e3dc5",
+        "sha256": "6b1db2094f6cb656afc5df09187a3bb8b156dcb4641457cb8139bfed9550db7d",
         "source_repo": "callosum (production-generated tap-key-v1 vectors)",
         "source_path": "test-vectors/tap-key-v1/SHA256SUMS",
     },
     "test-vectors/tap-key-v1/cases.json": {
-        "sha256": "827dab186089b535c0d5ebbfc6bcf8271e2e4cdc11cbdfd36489baa5076cc7d9",
+        "sha256": "dc2df733e6cd5ad81f09640122407a6c87af82c6e5d9549faa3a62ffa977c7a2",
         "source_repo": "callosum (production-generated tap-key-v1 vectors)",
         "source_path": "crates/fed-module/src/tap_key_tests.rs",
     },

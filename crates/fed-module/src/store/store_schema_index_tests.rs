@@ -182,6 +182,36 @@ fn v48_upgrade_reads_existing_outcomes_as_non_binary() {
 }
 
 #[test]
+fn a_hub_choice_from_before_after_pairing_was_recorded_counts_as_made_without_it() {
+    let dir = temp_dir("schema-hub-after-pairing");
+    let old = open_sqlite(&descriptor(&dir)).unwrap();
+    let before = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == HUB_AFTER_PAIRING_SCHEMA)
+        .unwrap();
+    old.migrate("fed", &MIGRATIONS[..before]).unwrap();
+    old.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO hub (singleton, kind, fingerprint, generation, set_by)
+             VALUES (1, 'computer', ?1, 2, ?2)",
+            ["1".repeat(32), "2".repeat(32)],
+        )
+    })
+    .unwrap();
+    drop(old);
+    let upgraded = FedStore::open(&descriptor(&dir)).unwrap();
+    let kept: (i64, bool) = upgraded
+        .store
+        .with_conn(|conn| {
+            conn.query_row("SELECT generation, after_pairing FROM hub", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+        .unwrap();
+    assert_eq!(kept, (2, false));
+}
+
+#[test]
 fn v46_failure_rolls_back_indexes_and_can_retry() {
     let (_dir, store) = v45_store("schema-v46-rollback");
     store

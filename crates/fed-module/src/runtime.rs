@@ -169,6 +169,10 @@ const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = crate::backoff::EXPOSURE_RECOVERY.initial;
 const EXPOSURE_RECOVERY_RETRY_CAP: Duration = crate::backoff::EXPOSURE_RECOVERY.cap;
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
+/// The goodbye to an introduced computer whose machine id isn't proven yet and
+/// whose hello doesn't settle it. The pairing stays, and the computer tries
+/// again after a pause.
+const MACHINE_UNPROVEN_BYE: &str = "fed_machine_unproven";
 const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 
 /// Audit retention: a background worker prunes old audit rows in bounded
@@ -1908,6 +1912,14 @@ struct ConnectionManager {
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
     withdrawn: bool,
+    /// The peer ended the last session with [`MACHINE_UNPROVEN_BYE`]. This side
+    /// had opened it, which resets `backoff`, and an ended session is dialled
+    /// again at once, so without a pause of its own the two would connect in a
+    /// tight loop.
+    refused_for_now: AtomicBool,
+    /// The pause before the next dial after such an end. It grows until a
+    /// session ends in another way.
+    refused_backoff: Duration,
     /// The restored-device hold has been logged for this peer, so each
     /// refused turn does not log it again.
     restore_hold_logged: bool,

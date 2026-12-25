@@ -7,15 +7,20 @@ files come from Callosum's production code.
 
 `cases.json`:
 
-- `statements` has the statement and its signature for a P-256 and for an RSA
+- `statements` has the statement and its two signatures for a P-256 and for an RSA
   first key. `statement_text` is what `params.statement` decodes to: the exact
-  bytes that the first key signs. `params` goes to `callosum.tap_key_register`
+  bytes that both keys sign. `params.signature` is that of the first key, and
+  `params.tap_key_signature` that of the second one, which shows that the device
+  has it. `params` goes to `callosum.tap_key_register`
   and `callosum.local_tap_key_register` unchanged, on every computer.
 - `paired` has the calls of paired devices. The cases of one `device` run one
   after the other. `phone` is an iPhone; it registers its first key after
   `no_approval_key`. `app` is a desktop app whose first key is an RSA key.
   `android` is a phone whose Android proof is accepted and whose first key was
   registered with certificates, so its second key needs a `chain`, too.
+- `no_tap_key_signature` leaves the second key's signature out. In
+  `tap_key_signature` (`paired` and `local`) another key made it, as if the
+  device knew only the public half of the second key.
 - In each `refused_...` case of `android` one thing is wrong with the
   certificates. `refused_asks_the_person` is a key that asks, and
   `refused_asks_nobody_only_in_software` one for which the hardware doesn't

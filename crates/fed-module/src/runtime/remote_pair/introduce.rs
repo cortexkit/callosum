@@ -40,9 +40,14 @@ const ASK_DEADLINE: Duration = Duration::from_secs(300);
 /// its person in front of it, who knows what is going on.
 const FRESHLY_PAIRED_MS: u64 = 10 * 60 * 1000;
 
-/// The most answers that can wait to be sent, so that a computer that asks
-/// without reading can't fill the memory.
-const MAX_OWED: usize = 2048;
+/// The most answers that can wait to be sent to one computer, so that one that
+/// asks without reading can't fill the memory. A computer that behaves needs one
+/// for each introduction that it makes to this one, and an account has at most
+/// [`MAX_LINKS`] devices.
+const MAX_OWED_PER_COMPUTER: usize = 64;
+/// The most of them for all computers together: enough for a whole account, so
+/// that no computer can take the place of another one.
+const MAX_OWED: usize = MAX_OWED_PER_COMPUTER * MAX_LINKS;
 
 /// What one session with a computer has been told and has said.
 #[derive(Default)]
@@ -540,13 +545,26 @@ impl RemotePairHub {
             }
         }
 
+        // A pairing by code can replace the one that a session was opened under.
+        // What the person allowed counts for the new one alone, so that session
+        // makes room for the next.
+        for (key, generation) in &computers {
+            if let Some(rotate) = controls
+                .get(key)
+                .filter(|control| control.generation < *generation)
+                .and_then(|control| control.rotate.as_ref())
+            {
+                rotate.request();
+            }
+        }
+
         let mut links: Vec<_> = computers
             .iter()
-            .map(|key| fingerprint_bytes(*key))
+            .map(|(key, _)| fingerprint_bytes(*key))
             .collect();
         links.sort_unstable();
         links.truncate(MAX_LINKS);
-        self.forget_gone(&received);
+        self.forget_gone(&computers, &received);
         let mut queues = Vec::new();
         for control in controls.into_values() {
             let frames = self.frames_for(&control, links.clone(), &made, &machine_ids, &received);
@@ -567,13 +585,14 @@ impl RemotePairHub {
         })
     }
 
-    /// Forget what was noted about introductions that aren't stored any more.
-    fn forget_gone(&self, received: &[(ReceivedId, State)]) {
+    /// Forget what was noted about introductions that aren't stored any more, and
+    /// the answers for a pairing that is over: no session will ever take them.
+    fn forget_gone(&self, computers: &[(PublicKey, u64)], received: &[(ReceivedId, State)]) {
         let stored: HashSet<_> = received.iter().map(|(at, _)| *at).collect();
-        self.introductions
-            .lock()
-            .reported
-            .retain(|at, _| stored.contains(at));
+        let mut live = self.introductions.lock();
+        live.reported.retain(|at, _| stored.contains(at));
+        live.owed
+            .retain(|at, _| computers.contains(&(at.introducer, at.generation)));
     }
 
     /// What this session has to be told now, in order.
@@ -853,7 +872,14 @@ impl RemotePairHub {
         // repeats its frame.
         if let Some(state) = state {
             let mut live = self.introductions.lock();
-            if live.owed.len() < MAX_OWED {
+            let of_this_computer = live
+                .owed
+                .keys()
+                .filter(|owed| owed.introducer == at.introducer)
+                .count();
+            if live.owed.contains_key(&at)
+                || (of_this_computer < MAX_OWED_PER_COMPUTER && live.owed.len() < MAX_OWED)
+            {
                 live.owed.insert(at, state);
             }
         }
@@ -1026,7 +1052,12 @@ impl RemotePairHub {
         &self,
         connected: impl Fn(PublicKey) -> bool,
     ) -> Result<Vec<MissingLink>, cortexkit_store::StoreError> {
-        let computers = self.store.introduction_links()?;
+        let computers: Vec<_> = self
+            .store
+            .introduction_links()?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         let made = self.store.introductions_made(fed_core::time::now_ms())?;
         let ready = self.introduction_controls();
         let links = self.introductions.lock().links.clone();

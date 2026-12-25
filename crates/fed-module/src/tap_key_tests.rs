@@ -33,15 +33,19 @@ fn tap_status() -> Value {
 
 /// The registration of the second key `tap` for the P-256 first key `first`.
 fn by_p256(first: u8, tap: u8) -> Value {
-    tap_register(params(&point(first), &point(tap), |bytes| {
-        sign(first, bytes)
-    }))
+    tap_register(params(&point(first), tap, |bytes| sign(first, bytes)))
+}
+
+/// The same from a device that knows only the public half of `tap`. All that it
+/// can sign with is its own key.
+fn without_holding(first: u8, tap: u8) -> Value {
+    let mut request = by_p256(first, tap);
+    request["params"]["tap_key_signature"] = request["params"]["signature"].clone();
+    request
 }
 
 fn rsa_params(tap: u8) -> Value {
-    params(rsa::SPKI, &point(tap), |bytes| {
-        rsa::sign(bytes, false).to_vec()
-    })
+    params(rsa::SPKI, tap, |bytes| rsa::sign(bytes, false).to_vec())
 }
 
 /// Any paired device's call, where `Fixture::call` is only for its phone.
@@ -200,16 +204,20 @@ async fn a_phone_registers_and_replaces_its_second_key_without_touching_the_firs
         short(call(&fixture, phone, by_p256(2, TAP)).await),
         refused("other_approval_key")
     );
-    let unsigned = tap_register(params(&point(1), &point(TAP), |bytes| sign(2, bytes)));
+    let unsigned = tap_register(params(&point(1), TAP, |bytes| sign(2, bytes)));
     assert_eq!(
         short(call(&fixture, phone, unsigned).await),
         refused("signature")
     );
     // A second key can't bring in a further one.
-    let by_tap = tap_register(params(&point(1), &point(TAP), |bytes| sign(TAP + 1, bytes)));
+    let by_tap = tap_register(params(&point(1), TAP, |bytes| sign(TAP + 1, bytes)));
     assert_eq!(
         short(call(&fixture, phone, by_tap).await),
         refused("signature")
+    );
+    assert_eq!(
+        short(call(&fixture, phone, without_holding(1, TAP)).await),
+        refused("tap_key_signature")
     );
     assert_eq!(
         call(&fixture, phone, tap_status()).await,
@@ -235,6 +243,7 @@ async fn malformed_statements_and_other_members_are_refused_as_invalid() {
         json!({
             "statement": URL_SAFE_NO_PAD.encode(statement),
             "signature": URL_SAFE_NO_PAD.encode(sign(1, statement.as_bytes())),
+            "tap_key_signature": URL_SAFE_NO_PAD.encode(sign(TAP, statement.as_bytes())),
         })
     };
     let first = key_fingerprint(&point(1));
@@ -255,7 +264,21 @@ async fn malformed_statements_and_other_members_are_refused_as_invalid() {
         params[name] = value;
         params
     };
+    let mut from_the_first_key_alone = good.clone();
+    from_the_first_key_alone
+        .as_object_mut()
+        .unwrap()
+        .remove("tap_key_signature");
     for (name, params) in [
+        ("no signature of the second key", from_the_first_key_alone),
+        (
+            "a padded signature of the second key",
+            changed("tap_key_signature", json!("AA==")),
+        ),
+        (
+            "a number as the signature of the second key",
+            changed("tap_key_signature", json!(1)),
+        ),
         ("a space", text(&right.replace(':', ": "))),
         (
             "another order",
@@ -312,7 +335,10 @@ async fn malformed_statements_and_other_members_are_refused_as_invalid() {
             )),
         ),
         ("no JSON", text("tap")),
-        ("no signature", json!({"statement": good["statement"]})),
+        (
+            "no signature",
+            json!({"statement": good["statement"], "tap_key_signature": good["tap_key_signature"]}),
+        ),
         ("a padded signature", changed("signature", json!("AA=="))),
         ("a number", changed("signature", json!(1))),
         ("another member", changed("confirm", json!("x"))),
@@ -395,9 +421,7 @@ async fn desktop_apps_register_a_second_key_for_an_rsa_first_key() {
         (&json!("registered"), &json!(fingerprint))
     );
     assert_eq!(reply["device_fingerprint"], app.fingerprint());
-    let wrong = params(rsa::SPKI, &point(TAP + 1), |bytes| {
-        rsa::sign(bytes, true).to_vec()
-    });
+    let wrong = params(rsa::SPKI, TAP + 1, |bytes| rsa::sign(bytes, true).to_vec());
     assert_eq!(
         short(call(&fixture, app, tap_register(wrong)).await),
         refused("signature")
@@ -406,7 +430,7 @@ async fn desktop_apps_register_a_second_key_for_an_rsa_first_key() {
     // The local app has its own place, with keys of its own.
     let register = |params: Value| json!({"method": LOCAL_REGISTER, "params": params});
     let status = json!({"method": LOCAL_STATUS, "params": {}});
-    let local = params(&point(9), &point(TAP + 2), |bytes| sign(9, bytes));
+    let local = params(&point(9), TAP + 2, |bytes| sign(9, bytes));
     let refusal = |reason| json!({"code": "fed_tap_key_refused", "reason": reason});
     assert_eq!(
         short(local_call(&fixture, true, &register(local.clone())).await),
@@ -431,15 +455,20 @@ async fn desktop_apps_register_a_second_key_for_an_rsa_first_key() {
         short(local_call(&fixture, true, &register(chained)).await)["code"],
         "fed_tap_key_invalid"
     );
-    let other = params(&point(8), &point(TAP + 3), |bytes| sign(8, bytes));
+    let other = params(&point(8), TAP + 3, |bytes| sign(8, bytes));
     assert_eq!(
         short(local_call(&fixture, true, &register(other)).await),
         refusal("other_approval_key")
     );
-    let unsigned = params(&point(9), &point(TAP + 3), |bytes| sign(8, bytes));
+    let unsigned = params(&point(9), TAP + 3, |bytes| sign(8, bytes));
     assert_eq!(
         short(local_call(&fixture, true, &register(unsigned)).await),
         refusal("signature")
+    );
+    let not_held = register(without_holding(9, TAP + 3)["params"].clone());
+    assert_eq!(
+        short(local_call(&fixture, true, &not_held).await),
+        refusal("tap_key_signature")
     );
     for request in [&register(local), &status] {
         assert_eq!(
@@ -502,6 +531,45 @@ async fn a_key_never_changes_between_first_and_second() {
     }
     let kept = call(&fixture, phone, tap_status()).await.1;
     assert_eq!(kept["fingerprint"], key_fingerprint(&point(TAP + 1)));
+}
+
+/// A device knows the public keys of others. If it could register one as its own
+/// second key and then replace it, everything that the key signed before would
+/// stop counting.
+#[tokio::test]
+async fn a_device_cannot_end_the_second_key_of_another_one() {
+    let fixture = Fixture::new("tap-shared");
+    let phone = fixture.phone;
+    let (app, voucher) = app_and_voucher(&fixture);
+    vouch(&fixture, app, voucher, &point(5));
+    assert!(call(&fixture, phone, register(&public_key(1))).await.0);
+    assert!(call(&fixture, phone, by_p256(1, TAP)).await.0);
+    let book =
+        || fixture.store.fleet_keys().unwrap().tap_devices[&key_fingerprint(&point(TAP))].clone();
+    let before = book();
+    assert_eq!(
+        short(call(&fixture, app, without_holding(5, TAP)).await),
+        refused("tap_key_signature")
+    );
+    let own = call(&fixture, app, by_p256(5, TAP + 1)).await;
+    assert_eq!(own.1["state"], "registered", "nothing was there to replace");
+    assert_eq!(book(), before);
+}
+
+/// A key that was a second one never becomes an approval key. So a device must
+/// not be able to spend another one's approval key before that one registers it.
+#[tokio::test]
+async fn a_device_cannot_keep_another_one_from_registering_its_approval_key() {
+    let fixture = Fixture::new("tap-squat");
+    let (app, voucher) = app_and_voucher(&fixture);
+    vouch(&fixture, app, voucher, &point(5));
+    assert_eq!(
+        short(call(&fixture, app, without_holding(5, 1)).await),
+        refused("tap_key_signature")
+    );
+    crate::store::rdv_cli_unpair_device(&fixture.root.join("store.db"), app).unwrap();
+    let answer = call(&fixture, fixture.phone, register(&public_key(1))).await;
+    assert!(answer.0, "{answer:?}");
 }
 
 /// A settings answer of a paired phone, signed with its second key.
@@ -774,14 +842,18 @@ async fn tap_key_vectors_match_production() {
     };
     let mut first_member = by_p256(1, TAP);
     first_member["params"]["confirm"] = json!("x");
-    let as_first = tap_register(params(&point(1), &point(1), |bytes| sign(1, bytes)));
-    let unsigned = tap_register(params(&point(1), &point(TAP), |bytes| sign(2, bytes)));
+    let as_first = tap_register(params(&point(1), 1, |bytes| sign(1, bytes)));
+    let unsigned = tap_register(params(&point(1), TAP, |bytes| sign(2, bytes)));
     let spaced = statements[0]["statement_text"].as_str().unwrap();
     let spaced = spaced.replace(',', ", ");
     let not_canonical = tap_register(json!({
         "statement": URL_SAFE_NO_PAD.encode(&spaced),
         "signature": URL_SAFE_NO_PAD.encode(sign(1, spaced.as_bytes())),
+        "tap_key_signature": URL_SAFE_NO_PAD.encode(sign(TAP, spaced.as_bytes())),
     }));
+    let mut one_signature = by_p256(1, TAP);
+    let members = one_signature["params"].as_object_mut().unwrap();
+    members.remove("tap_key_signature");
     let mut chained = by_p256(1, TAP);
     chained["params"]["chain"] = json!(["AA"]);
     let reply = paired(&fixture, "phone", "no_approval_key", phone, by_p256(1, TAP)).await;
@@ -803,6 +875,12 @@ async fn tap_key_vectors_match_production() {
         ("a_chain_from_an_iphone", chained, "tap_key_invalid"),
         ("other_approval_key", by_p256(2, TAP), "other_approval_key"),
         ("signature", unsigned, "signature"),
+        ("no_tap_key_signature", one_signature, "tap_key_invalid"),
+        (
+            "tap_key_signature",
+            without_holding(1, TAP),
+            "tap_key_signature",
+        ),
     ] {
         let reply = paired(&fixture, "phone", name, phone, request).await;
         let words = [&reply["state"], &reply["detail"]["reason"], &reply["code"]];
@@ -893,10 +971,9 @@ async fn tap_key_vectors_match_production() {
     let mut local = Vec::new();
     let local_register = |params: Value| json!({"method": LOCAL_REGISTER, "params": params});
     let status = json!({"method": LOCAL_STATUS, "params": {}});
+    let not_held = local_register(without_holding(9, 0x91)["params"].clone());
     let by = |first: u8, signer: u8| {
-        local_register(params(&point(first), &point(0x91), |bytes| {
-            sign(signer, bytes)
-        }))
+        local_register(params(&point(first), 0x91, |bytes| sign(signer, bytes)))
     };
     let mut member = by(9, 9);
     member["params"]["chain"] = json!(["AA"]);
@@ -909,6 +986,7 @@ async fn tap_key_vectors_match_production() {
         ("another_member", true, member, "fed_tap_key_invalid"),
         ("other_approval_key", true, by(8, 8), "fed_tap_key_refused"),
         ("signature", true, by(9, 8), "fed_tap_key_refused"),
+        ("tap_key_signature", true, not_held, "fed_tap_key_refused"),
         ("another_route", false, by(9, 9), "fed_operator_app_only"),
         (
             "status_on_another_route",

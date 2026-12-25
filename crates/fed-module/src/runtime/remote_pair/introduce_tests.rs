@@ -203,9 +203,9 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
     let (ha, hb) = (ha.unwrap(), hb.unwrap());
     let introduce = ha.peer_supports_introductions();
     assert_eq!(introduce, both_know);
-    let (da, handle_a, mut events_a) = SessionDriver::new(sa, na, ha, pa);
-    let (db, handle_b, mut events_b) = SessionDriver::new(sb, nb, hb, pb);
-    let control = |node: &Node, peer: &Node, handle| Control {
+    let (mut da, handle_a, mut events_a) = SessionDriver::new(sa, na, ha, pa);
+    let (mut db, handle_b, mut events_b) = SessionDriver::new(sb, nb, hb, pb);
+    let control = |node: &Node, peer: &Node, handle, rotate| Control {
         key: peer.key(),
         name: "computer".into(),
         generation: node.rig.generation(peer.key()),
@@ -220,9 +220,12 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         approval_key: false,
         rsa_approval_key: false,
         introduce,
-        rotate: None,
+        rotate: Some(rotate),
     };
-    let (ca, cb) = (control(a, b, handle_a), control(b, a, handle_b));
+    let ca = control(a, b, handle_a, da.rekey_trigger());
+    let cb = control(b, a, handle_b, db.rekey_trigger());
+    ca.observe_driver(&mut da);
+    cb.observe_driver(&mut db);
     let pump = |hub: Arc<RemotePairHub>, control: Control, frame| async move {
         if let SessionEvent::Frame(frame) = frame {
             if let FedHeader::Introduce(frame) = frame.header {
@@ -451,6 +454,25 @@ async fn a_commit_that_reached_one_side_only_is_repeated() {
     until("A knows", || a.made().ended == Some(MadeEnd::Paired)).await;
 }
 
+/// The introduction is faster than the person, and B and C already have a session
+/// when the person confirms the code. It belongs to the introduced pairing.
+#[tokio::test]
+async fn a_pairing_by_code_that_replaces_an_introduced_one_gets_a_session_of_its_own() {
+    let [a, b, c] = star(true, true);
+    let window = b.rig.code_window(c.key());
+    let _ab = connect(&a, &b).await;
+    let _ac = connect(&a, &c).await;
+    until("both are paired", || b.paired(&c) && c.paired(&b)).await;
+    let _bc = connect(&b, &c).await;
+    let old = crate::lock_poison::lock(&b.hub.controls)[&c.key()].clone();
+    tokio::time::sleep(QUIET).await;
+    assert!(!old.ended.is_cancelled());
+
+    b.rig.code_grant(&window, &machine(0xc0), BOTH);
+    assert!(b.rig.generation(c.key()) > old.generation);
+    until("the old session makes room", || old.ended.is_cancelled()).await;
+}
+
 #[tokio::test]
 async fn an_older_version_gets_nothing_and_the_page_says_so() {
     let [a, b, c] = star(true, true);
@@ -484,9 +506,12 @@ async fn a_side_that_ends_an_introduced_pairing_for_the_machine_id_tells_the_int
     drop(ab);
     // C's first hello names another machine than A did, while A is away.
     let store = b.rig.store();
-    assert!(!store
-        .introduced_machine_check(c.key(), Some("ee"), fed_core::time::now_ms())
-        .unwrap());
+    assert_eq!(
+        store
+            .introduced_machine_check(c.key(), Some("ee"), fed_core::time::now_ms())
+            .unwrap(),
+        crate::store::IntroducedMachine::Another
+    );
     store.end_introduced_pairing(c.key()).unwrap();
     assert!(!b.paired(&c));
     let _ab = connect(&a, &b).await;
@@ -499,6 +524,61 @@ async fn a_side_that_ends_an_introduced_pairing_for_the_machine_id_tells_the_int
     .await;
     tokio::time::sleep(QUIET).await;
     assert!(!b.paired(&c), "A neither opens nor commits again");
+}
+
+/// H asks B more than B can remember and never reads an answer. A's
+/// introduction needs an answer from B as well, because B has told A its state
+/// already, on an earlier session.
+#[tokio::test]
+async fn unread_answers_for_one_computer_stop_no_introduction_of_another() {
+    let keys = [0x20, 0x40, 0x60, 0x70].map(|seed| keypair(seed).public());
+    let [a, b, c, h] = [0x20, 0x40, 0x60, 0x70].map(|seed| Node::new(seed, &keys));
+    let nothing = PairingAllows::default();
+    b.rig.pair_by_code(a.key(), &machine(0xa0), BOTH);
+    c.rig.pair_by_code(a.key(), &machine(0xa0), BOTH);
+    b.rig.pair_by_code(h.key(), &machine(0xd0), nothing);
+    h.rig.pair_by_code(b.key(), &machine(0xb0), nothing);
+    a.rig.pair_by_code(b.key(), &machine(0xb0), nothing);
+    a.rig.pair_by_code(c.key(), &machine(0xc0), nothing);
+    let ab = connect(&a, &b).await;
+    until("B agrees", || {
+        a.made()
+            .sides()
+            .iter()
+            .any(|(side, _)| side.state == Some(State::Accepted))
+    })
+    .await;
+    drop(ab);
+
+    let hb = connect(&h, &b).await;
+    let from_h = crate::lock_poison::lock(&b.hub.controls)[&h.key()].clone();
+    drop(hb);
+    let owed_to_h = || {
+        let live = b.hub.introductions.lock();
+        live.owed
+            .keys()
+            .filter(|at| at.introducer == h.key())
+            .count()
+    };
+    for n in 0..u32::try_from(MAX_OWED).unwrap() {
+        let mut id = [9; 16];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        assert!(
+            b.hub
+                .introduction_frame(&from_h, IntroduceFrame::Cancel(id))
+                .await
+        );
+    }
+    assert_eq!(owed_to_h(), MAX_OWED_PER_COMPUTER);
+
+    let _ab = connect(&a, &b).await;
+    let _ac = connect(&a, &c).await;
+    until("both are paired", || b.paired(&c) && c.paired(&b)).await;
+
+    // Nobody will take the answers once the pairing is over.
+    b.rig.unpair(h.key());
+    b.hub.introductions.wake.notify_one();
+    until("the answers are gone", || owed_to_h() == 0).await;
 }
 
 #[tokio::test]
@@ -923,7 +1003,12 @@ mod vectors {
 
     async fn devices_read(node: &Node) -> Value {
         let store = Arc::clone(&node.rig.fixture.store);
-        let computers = store.introduction_links().unwrap();
+        let computers: Vec<_> = store
+            .introduction_links()
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
         let fixture = InventoryFixture::with_named_peers(
             "introduce-vectors",
             &computers

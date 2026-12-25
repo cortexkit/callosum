@@ -18,7 +18,7 @@ use std::{
 };
 
 use fed_core::{identity::PublicKey, time::now_ms};
-use subc_client_rs::{ConfigSafetyLevelsResponse, ConsumerOptions, ModuleHandle};
+use subc_client_rs::{ConfigSafetyLevelsResponse, ConsumerOptions, ModuleHandle, SafetyLevel};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -215,9 +215,19 @@ impl KeptYeses {
         };
         read.inspect_err(|error| {
             tracing::warn!(target: "callosum", %error,
-                "could not read this computer's safety level; a pairing's confirmation won't stand for Alfonso's next steps");
+                "could not read this computer's safety level; a pairing's confirmation won't stand for the steps after it");
         })
         .ok()
+    }
+
+    /// Whether this computer is at the safety level Locked. Settings that match
+    /// no level exactly count as the level they are nearest to. If nobody can
+    /// say which one that is, this is `true`.
+    pub(crate) async fn locked(&self) -> bool {
+        self.read_level()
+            .await
+            .and_then(|level| level.matches.or(level.nearest))
+            .is_none_or(|level| level == SafetyLevel::Locked)
     }
 
     /// The person said yes in the question of `window_id`. This must be called
