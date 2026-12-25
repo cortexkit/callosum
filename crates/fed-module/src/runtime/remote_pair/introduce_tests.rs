@@ -193,6 +193,7 @@ async fn connect_versions(a: &Node, b: &Node, both_know: bool) -> Link {
         device_name: "computer".into(),
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     };
     let pa = hello(&[frames::FEATURE]);
     let pb = hello(if both_know { &[frames::FEATURE] } else { &[] });

@@ -699,6 +699,7 @@ mod tests {
             device_name: name.to_owned(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         };
         let (local_params, remote_params) = (params("local"), params("remote"));
         let (negotiated, peer_hello) = timeout(guard, async {

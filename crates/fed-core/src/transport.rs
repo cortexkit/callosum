@@ -1656,6 +1656,7 @@ mod tests {
             features: vec![],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         };
         for (id, file) in [
             ("pairing_result_on_plain_ik", &replaced),

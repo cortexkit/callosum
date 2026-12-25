@@ -815,3 +815,73 @@ async fn devices_local_network_vectors_match_production() {
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
     }
 }
+
+/// Pair the fixture's phone in the store too, where the version is kept.
+fn pair_in_store(fixture: &InventoryFixture, peer: PublicKey) -> i64 {
+    let store = &fixture.shared.store;
+    let entry = store
+        .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    // An upsert never writes the class; only a pairing does.
+    let path = fixture.store_root.as_ref().unwrap().join("store.db");
+    crate::store::roster_cli_set_class(&path, peer, entry.roster_version, None, "phone").unwrap();
+    store.roster_ceremony_counter(peer).unwrap().unwrap()
+}
+
+/// The published samples of a device's row with and without `app_version`. The
+/// watch sends the same bodies, and one more when only the version changes.
+#[tokio::test]
+async fn app_version_row_vectors_match_production() {
+    const SEEN_MS: u64 = 1_795_876_800_000;
+    let fixture = local_network_fixture();
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let counter = pair_in_store(&fixture, peer);
+    let record = |build: &str, seen_ms| {
+        let named = fed_core::app_version::AppVersion::new("1.1", build).unwrap();
+        let store = &fixture.shared.store;
+        store.record_app_version(peer, counter, &named, seen_ms)
+    };
+    let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
+    let mut notice = async || {
+        tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .expect("each change sends a snapshot")
+            .unwrap()
+    };
+
+    let unknown = notice().await;
+    assert_eq!(unknown, devices_read_reply(&fixture).await);
+    let unknown = local_network_sample(&unknown);
+    assert!(unknown["devices"][0].get("app_version").is_none());
+
+    assert!(record("553", SEEN_MS).unwrap());
+    let known = notice().await;
+    assert_eq!(known, devices_read_reply(&fixture).await);
+    let known = local_network_sample(&known);
+    let mut expected = unknown.clone();
+    expected["devices"][0]["app_version"] =
+        json!({"version": "1.1", "build": "553", "seen_ms": SEEN_MS});
+    assert_eq!(known, expected, "only the member comes");
+
+    assert!(record("554", SEEN_MS + 1).unwrap());
+    let updated: Value = serde_json::from_slice(&notice().await).unwrap();
+    assert_eq!(updated["devices"][0]["app_version"]["build"], "554");
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+
+    let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+    let cases = json!({"cases": [
+        {"name": "known", "request": request, "reply": known},
+        {"name": "unknown", "request": request, "reply": unknown},
+    ]});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("APP_VERSION_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("devices-read.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/app-version-v1/devices-read.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}

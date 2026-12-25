@@ -74,6 +74,8 @@ pub(crate) struct DeviceMetadata {
     pub pairing_release_build: bool,
     /// Only for a phone that sent an Android proof in its current pairing.
     pub android_proof: Option<crate::android_proof::ProofState>,
+    /// What the device said about itself last. Never decide anything by it.
+    pub app_version: Option<SeenAppVersion>,
     /// Unix milliseconds of this device's current enrollment in the account,
     /// read from its enrollment ULID; `None` when unknown or not in the list.
     pub account_joined_ms: Option<u64>,
@@ -436,6 +438,7 @@ impl FedStore {
                         pairing_release_build: attested.query_row([&hex], |row| row.get(0))?,
                         android_proof: super::android_proof::stored_proof_conn(&snapshot, &hex)?
                             .map(|proof| proof.state),
+                        app_version: super::app_version::seen_conn(&snapshot, &hex)?,
                         account_joined_ms,
                     })
                 })

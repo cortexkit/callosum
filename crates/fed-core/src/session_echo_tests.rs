@@ -254,6 +254,7 @@ mod echo {
             peer_session_kind: SessionKind::Ordinary,
             peer_bridge_id: None,
             quantum_safe: false,
+            peer_app_version: None,
         };
         assert!(negotiated.peer_supports_echo());
         for kind in [SessionKind::Share, SessionKind::LeafBridge] {

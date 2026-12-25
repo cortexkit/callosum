@@ -38,6 +38,7 @@ async fn origin_smoke_listening_role() {
         features: vec![],
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     };
     // Binding before the daemon starts proves that its single address-bearing
     // peer entry, rather than an inbound connection, initiates this session.

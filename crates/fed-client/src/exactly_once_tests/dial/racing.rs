@@ -216,6 +216,22 @@ fn addresses(count: usize) -> Vec<(&'static str, Site)> {
         .collect()
 }
 
+/// The app sets its version once in the configuration, and every session that
+/// is dialed with it names that version.
+#[tokio::test(start_paused = true)]
+async fn leaf_dial_names_the_app_version_of_the_configuration() {
+    let named = crate::AppVersion::new("1.1", "553").unwrap();
+    for app_version in [None, Some(named)] {
+        let mut rig = Rig::new(&[("good", Site::Computer)]);
+        assert_eq!(rig.config.app_version, None, "nothing is sent by default");
+        rig.config.app_version = app_version.clone();
+        for _ in 0..2 {
+            let (peer, _) = rig.connect().await;
+            assert_eq!(peer.hello.peer_app_version, app_version);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn leaf_race_a_dead_first_address_costs_only_the_stagger() {
     let mut rig = Rig::new(&[("dead", Site::Dead), ("good", Site::Computer)]);

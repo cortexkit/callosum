@@ -1228,6 +1228,7 @@ mod tests {
                 .collect(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
 

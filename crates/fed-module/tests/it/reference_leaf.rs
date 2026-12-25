@@ -472,6 +472,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     let mut config = LeafDialConfig {
         identity: d.clone(),
         device_name: "Reference Leaf".into(),
+        app_version: None,
         peer: t.public(),
         direct: vec![address.clone()].into(),
         relay: None,

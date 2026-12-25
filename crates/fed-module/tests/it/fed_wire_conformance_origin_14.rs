@@ -51,6 +51,7 @@ impl Fixture {
             features: vec!["effects-v1".into()],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         };
         let peer = ListeningPeer::bind(&keys.peer_key, &keys.origin_pub, hello).await;
         let profile = keys.origin_fixture(

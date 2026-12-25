@@ -2907,6 +2907,7 @@ source_files!(
         "runtime/join_error_tests.rs",
         "runtime/n1_identity_tests_01_tests.rs",
         "runtime/hub_announcement_tests.rs",
+        "runtime/app_version_tests.rs",
         "runtime/leaf_bridge_tests.rs",
         "runtime/own_key_watch_tests_01_tests.rs",
         "runtime/peer_dial_liveness_tests.rs",

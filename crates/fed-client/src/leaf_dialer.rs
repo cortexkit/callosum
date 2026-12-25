@@ -7,6 +7,7 @@ use std::{
 
 use async_trait::async_trait;
 use fed_core::{
+    app_version::AppVersion,
     identity::{CloudSigner, IdentityProvider, PublicKey},
     pairing::remote_pairing_trial,
     profile::{DEFAULT_MAX_BODY_BYTES, MIN_MAX_BODY_BYTES},
@@ -56,6 +57,11 @@ pub struct LeafDialConfig {
     pub identity: Arc<dyn IdentityProvider>,
     /// Local device display name sent in hello.
     pub device_name: String,
+    /// The version of your app, which the computer shows a person beside this
+    /// device. Set it to what your users see, such as `1.1` with build `553`.
+    /// Without it, the computer keeps showing the last one it was told. It is
+    /// only for display: the computer decides nothing by it.
+    pub app_version: Option<AppVersion>,
     /// The pinned public key expected in the Noise handshake.
     pub peer: PublicKey,
     /// Direct TCP addresses, in preference order.
@@ -83,12 +89,13 @@ pub struct LeafDialConfig {
 }
 
 impl LeafDialConfig {
-    /// A configuration without any address or relay, with the default body
-    /// limit of 16 MiB.
+    /// A configuration without any address, relay or app version, with the
+    /// default body limit of 16 MiB.
     pub fn new(identity: Arc<dyn IdentityProvider>, device_name: String, peer: PublicKey) -> Self {
         Self {
             identity,
             device_name,
+            app_version: None,
             peer,
             direct: DirectAddresses::default(),
             relay: None,
@@ -413,6 +420,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let admitted = move || self.leaf_peer_admitted(config.peer);
         let hello = LeafHello {
             device_name: config.device_name.clone(),
+            app_version: config.app_version.clone(),
             max_body_bytes: config
                 .max_body_bytes
                 .clamp(MIN_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES),

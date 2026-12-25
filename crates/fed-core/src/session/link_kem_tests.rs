@@ -67,6 +67,7 @@ fn sample_hello(name: &str, incarnation: &str) -> Vec<u8> {
             features: vec!["mgmt-v1".into(), "effects-v1".into()],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         },
         &HelloAnnouncement::default(),
     )

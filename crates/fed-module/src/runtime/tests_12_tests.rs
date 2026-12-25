@@ -367,6 +367,7 @@
                 peer_session_kind: Default::default(),
                 peer_bridge_id: None,
                 quantum_safe: false,
+                peer_app_version: None,
             },
             demand_gate,
         };

@@ -509,6 +509,7 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
     let ordinary = LeafDialConfig {
         identity: Arc::new(fixture.leaf.clone()),
         device_name: "leaf".into(),
+        app_version: None,
         peer: target.key,
         direct: target.direct.clone().into(),
         relay: None,

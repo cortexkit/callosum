@@ -3,6 +3,7 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use fed_core::{
+    app_version::AppVersion,
     frame::{ConfirmedRange, EffectRef, FedHeader},
     identity::PublicKey,
     profile::{
@@ -147,6 +148,7 @@ pub(crate) struct LeafHello {
     pub(crate) device_name: String,
     /// The largest body the computer may send.
     pub(crate) max_body_bytes: u64,
+    pub(crate) app_version: Option<AppVersion>,
 }
 
 impl<S: ClientStore> ClientCoordinator<S> {
@@ -167,6 +169,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let hello = LeafHello {
             device_name,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            app_version: None,
         };
         self.open_leaf_with_attempt(stream, noise, hello, None, None)
             .await
@@ -260,6 +263,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .to_vec(),
             connection_attempt_id: attempt_id,
             quantum_safe_link: true,
+            app_version: hello.app_version,
         };
         let negotiated = exchange_admitted_hello(&mut stream, &mut noise, &ours, None, |_| {
             self.leaf_peer_admitted(peer)

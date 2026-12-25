@@ -54,6 +54,7 @@ pub use cortexkit_trust;
 pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
+pub use fed_core::app_version::{AppVersion, BadAppVersion};
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
 pub use fed_core::session::OlderSide;
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};

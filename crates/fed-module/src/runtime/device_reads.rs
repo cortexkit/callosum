@@ -304,6 +304,9 @@ impl RendezvousRuntime {
                 if let Some(proof) = metadata.android_proof.filter(|_| !tombstoned) {
                     device["proof"] = proof.to_json();
                 }
+                if let Some(app_version) = &metadata.app_version {
+                    device["app_version"] = serde_json::json!(app_version);
+                }
             }
             devices.push(device);
         }

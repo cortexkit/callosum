@@ -1811,7 +1811,8 @@ Example reply (timestamps and addresses are illustrative):
     "last_seen_unix_ms": 1792500001000,
     "away_since_ms": null,
     "subscriptions_live": 2,
-    "release_build": true
+    "release_build": true,
+    "app_version": {"version": "1.1", "build": "553", "seen_ms": 1792500000000}
   }],
   "self": {
     "fingerprint": "fedcba9876543210fedcba9876543210",
@@ -1991,6 +1992,28 @@ pairing: `{"state","reason"}` with the states and reasons of
 iPhones, simulators, apps and computers never have it, and a phone without a
 proof neither. `callosum.devices_watch` sends a notice when it changes.
 [`android-proof-v1`](../test-vectors/android-proof-v1) has a row for each state.
+
+`app_version` is the version that a phone, simulator or app named last when it
+connected (fed-wire §6): `{"version","build","seen_ms"}`. Show it to a person as
+`1.1 (553)`. It is only what the app says about itself, so never decide anything
+by it.
+
+- `version` and `build` are strings of 1 to 32 characters from
+  `A-Z a-z 0-9 . _ + -`.
+- `seen_ms` is a Unix time in milliseconds: when the device last connected with
+  this version. It can be up to an hour too old, because Callosum doesn't store
+  the same version again within an hour. For the time of the last contact there
+  is `last_seen_unix_ms`.
+- The member is absent when nothing is known: for a computer, and for a device
+  that hasn't named a version since it was paired. It is never `null`.
+- It outlives a restart. An app that stops naming its version keeps the last
+  one.
+- Callosum forgets it when the device is unpaired, paired again, removed from
+  the account or no longer trusted here, and when a trust backup is restored.
+  The device names it again the next time it connects.
+
+[`app-version-v1`](../test-vectors/app-version-v1/README.md) has a row with it and
+one without.
 
 `self.fingerprint` is this computer's own static-key fingerprint (32 lowercase
 hex), from the same key the WAN listener serves with. `self.account_name` is
@@ -2468,7 +2491,7 @@ Each notice is a complete inventory snapshot, byte for byte the reply body
 After that callosum re-reads the inventory once a second and sends a fresh
 snapshot when a device appears or leaves, or when any device's `trust`,
 `tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`,
-`pairing` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
+`pairing`, `app_version` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
 changed since the last notice. When a conflict ends, the next snapshot omits
 its `hub_conflict` member. When macOS's refusal of the local network appears or
 ends, the next snapshot adds or omits `self.local_network` and its
@@ -5317,3 +5340,4 @@ the test-vector set that publishes them.
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |
+| `app-version-v1` | Added the optional `app_version` to the rows of phones, simulators and apps in `callosum.devices_read` and `callosum.devices_watch`: the version that the device named last, and when. Rows without it keep their bytes. |
