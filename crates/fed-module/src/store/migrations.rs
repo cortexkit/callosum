@@ -2446,4 +2446,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                   FROM fed_enrollment_state WHERE name = 'removed_from_account';
         ",
     },
+    // Every revoke, deny and lift that this computer has seen on a hub of its
+    // group. No guard here holds one that names only other computers, so after
+    // a change of the hub nobody else could put it on the new one.
+    Migration {
+        version: FLEET_REMOVALS_SCHEMA,
+        statements: "
+            CREATE TABLE fleet_removals (
+                fleet_id TEXT NOT NULL,
+                bucket_key TEXT NOT NULL,
+                container_hash TEXT NOT NULL,
+                container BLOB NOT NULL,
+                -- 0 while its signature can't be checked here.
+                verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+                PRIMARY KEY (fleet_id, bucket_key, container_hash)
+            ) WITHOUT ROWID;
+        ",
+    },
 ];

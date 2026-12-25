@@ -29,6 +29,8 @@ mod deny_tests;
 mod departed_tests;
 #[path = "guard_replies_tests.rs"]
 mod guard_replies_tests;
+#[path = "kept_removals_tests.rs"]
+mod kept_removals_tests;
 #[path = "lanes_tests.rs"]
 mod lanes_tests;
 #[path = "membership_tests.rs"]

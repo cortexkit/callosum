@@ -5015,6 +5015,16 @@ A deny signed by a computer still counts after that computer has left. A lift si
 a device that was removed later still counts, too; one signed at or after the removal
 doesn't.
 
+The person can make another computer the main one, and its bucket starts empty. So every
+Connected Devices keeps each revoke, deny and lift of its group that it has seen on a hub,
+also one that names only other computers, and puts back what the current hub lacks. It does
+so after each complete reading of the bucket, before it asks its guards for the records that
+they hold (`fleet.records_held`). A container under the same key is left as it is. A record
+with a wrong signature isn't kept. One whose signer isn't known here is, up to 256 for each
+group, because another computer may know the key. Grants and settings aren't kept in this way.
+Leaving the group clears these records, a removal from the account doesn't, and a trust
+backup doesn't carry them.
+
 A Connected Devices that carries denies and lifts has `fleet-deny/v1` in its manifest's
 `capabilities.provides`. An older one doesn't deliver either
 kind until it is updated.

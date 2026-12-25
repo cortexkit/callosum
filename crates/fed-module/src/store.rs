@@ -164,6 +164,7 @@ const INTRODUCTIONS_SCHEMA: u32 = 110;
 const HUB_AFTER_PAIRING_SCHEMA: u32 = 111;
 const APP_VERSIONS_SCHEMA: u32 = 112;
 const OUTSIDE_SHARED_PERMISSIONS_SCHEMA: u32 = 113;
+const FLEET_REMOVALS_SCHEMA: u32 = 114;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -603,6 +604,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "fleet_containers_seen",
     "fleet_answers",
     "fleet_outbox",
+    // Read again from the hub. A restored computer mustn't speak for a group
+    // that it may have left since the backup.
+    "fleet_removals",
     "device_access_replays",
     // What a phone or an app said about itself, for display. It says so again
     // when it connects.
@@ -2490,7 +2494,7 @@ use send_log::*;
 
 mod fleet_carrier;
 pub(crate) use fleet_carrier::{
-    FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetReportWrite, QueuedDeny,
+    FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
     SeenFleetContainer,
 };
 mod trust;

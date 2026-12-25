@@ -11,17 +11,20 @@ use std::{
 };
 
 use cortexkit_fleet_records::{
-    bucket_key, fingerprint, result::State, Context, Kind, Record, Refusal,
+    bucket_key, fingerprint, result::State, Computers, Context, Kind, Record, Refusal,
 };
 use subc_protocol::fleet_settings::FleetDeliverRecord;
 
 use super::{
     keybook::FleetKeyBook,
-    protocol::{decode_record, lacks_deny, prefilter, Decision, Meta, CLOCK_SKEW_MS, PERMISSIONS},
+    protocol::{
+        decode_record, is_removal, lacks_deny, prefilter, Decision, Meta, CLOCK_SKEW_MS,
+        PERMISSIONS,
+    },
     settings::{self, SettingDelivery, SettingsSweep},
     BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
 };
-use crate::store::SeenFleetContainer;
+use crate::store::{FleetRemoval, SeenFleetContainer};
 
 /// How long an unanswered delivery waits before it is repeated.
 pub(super) const DELIVERY_RETRY: Duration = Duration::from_secs(600);
@@ -39,6 +42,9 @@ struct Checked {
     record: Option<CheckedRecord>,
     /// A verified daemon setting in the form the daemon takes.
     wire: Option<FleetDeliverRecord>,
+    /// For a revoke, deny or lift of this fleet that isn't refused, whether its
+    /// signature was checked.
+    removal: Option<bool>,
     /// When a container from the future is worth checking again.
     recheck_at_ms: Option<u64>,
 }
@@ -60,6 +66,8 @@ struct Slot {
     checked: Option<Checked>,
     /// The outcome the store holds for this container.
     recorded: Option<&'static str>,
+    /// The last [`Checked::removal`] that the store was given.
+    kept: Option<bool>,
 }
 
 impl Slot {
@@ -121,16 +129,18 @@ impl Inventory {
                 let index = slots.iter().position(|slot| slot.hash == hash)?;
                 Some(slots.swap_remove(index))
             });
-            slots.push(Slot {
+            let mut slot = checked.unwrap_or(Slot {
+                bytes,
+                hash,
                 in_cut: true,
-                ..checked.unwrap_or(Slot {
-                    bytes,
-                    hash,
-                    in_cut: true,
-                    checked: None,
-                    recorded: None,
-                })
+                checked: None,
+                recorded: None,
+                kept: None,
             });
+            slot.in_cut = true;
+            // The store can have had no room for one that isn't verified.
+            slot.kept = slot.kept.filter(|verified| *verified);
+            slots.push(slot);
         }
         self.prune = true;
     }
@@ -175,6 +185,7 @@ impl Inventory {
             in_cut,
             checked: None,
             recorded: None,
+            kept: None,
         });
     }
 
@@ -365,32 +376,7 @@ impl FleetCarrier {
     ) -> Result<Checked, String> {
         #[cfg(test)]
         self.checks.fetch_add(1, Ordering::SeqCst);
-        let decide = |keys| {
-            prefilter(
-                bytes,
-                Context {
-                    expected_kinds: PERMISSIONS,
-                    fleet_id: &lease.id,
-                    machine_id: &self.machine,
-                    now_ms: now,
-                    keys: &keys,
-                    first_apply: false,
-                },
-            )
-        };
-        let (mut decision, mut payload) = decide(book.current_records());
-        if matches!(
-            decision,
-            Decision::Hold(Refusal::SignerUnknown) | Decision::Drop(Refusal::SignatureInvalid)
-        ) {
-            // The signer may have left. An old key that doesn't fit proves
-            // nothing: the computer can have changed its key after leaving, so
-            // the first decision stands and its removal is still held.
-            let departed = decide(book.records());
-            if departed.0 != Decision::Drop(Refusal::SignatureInvalid) {
-                (decision, payload) = departed;
-            }
-        }
+        let (decision, payload) = decide(lease, book, now, &self.machine, bytes);
         let (record, outcome, dropped) = match decision {
             Decision::Deliver(record) => (Some(record), "deliver", false),
             Decision::Hold(reason) => (decode_record(bytes), reason.code(), false),
@@ -406,6 +392,7 @@ impl FleetCarrier {
             dropped,
             record: None,
             wire: None,
+            removal: None,
             recheck_at_ms: None,
         };
         let Some(record) = record else {
@@ -425,11 +412,18 @@ impl FleetCarrier {
         } else {
             None
         };
+        let removal = match outcome {
+            _ if !is_removal(record.kind()) => None,
+            "deliver" => Some(true),
+            "not_addressed" => judge_removal(lease, book, now, &self.machine, bytes),
+            _ => Some(false),
+        };
         Ok(Checked {
             outcome,
             rejected: false,
             dropped: false,
             wire,
+            removal,
             recheck_at_ms: (outcome == "issued_in_future")
                 .then(|| meta.issued_at_ms.saturating_sub(CLOCK_SKEW_MS)),
             record: Some(CheckedRecord {
@@ -480,6 +474,7 @@ impl FleetCarrier {
                 .fleet_seen(&lease.id, &rows)
                 .map_err(|error| error.to_string())?
         };
+        self.keep_removals(lease, inventory)?;
         for slot in inventory.slots.values_mut().flatten() {
             slot.recorded = slot.checked.as_ref().map(|checked| checked.outcome);
         }
@@ -501,6 +496,39 @@ impl FleetCarrier {
             inventory.prune = false;
         }
         Ok(changed)
+    }
+
+    /// Keep the revokes, denies and lifts that the store doesn't have yet, for
+    /// the next hub that lacks them.
+    fn keep_removals(&self, lease: &FleetLease, inventory: &mut Inventory) -> Result<(), String> {
+        let is_new = |slot: &Slot| {
+            let removal = slot.checked.as_ref().and_then(|checked| checked.removal);
+            // `None`, not verified, verified: only a step up is news.
+            removal.filter(|_| slot.kept < removal)
+        };
+        let mut rows = Vec::new();
+        for (key, slots) in &inventory.slots {
+            for slot in slots {
+                if let Some(verified) = is_new(slot) {
+                    rows.push(FleetRemoval {
+                        key,
+                        hash: &slot.hash,
+                        container: &slot.bytes,
+                        is_checked: verified,
+                    });
+                }
+            }
+        }
+        if rows.is_empty() {
+            return Ok(());
+        }
+        self.while_current(lease, || self.store.fleet_keep_removals(&lease.id, &rows))
+            .unwrap_or(Ok(()))
+            .map_err(|error| error.to_string())?;
+        for slot in inventory.slots.values_mut().flatten() {
+            slot.kept = is_new(slot).or(slot.kept);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -529,6 +557,65 @@ impl FleetCarrier {
             inventory.apply(entry.clone());
         }
         self.sweep(lease, guards, &mut inventory, book.clone())
+    }
+}
+
+/// What this computer says about a container that is meant for `machine`.
+fn decide(
+    lease: &FleetLease,
+    book: &FleetKeyBook,
+    now: u64,
+    machine: &str,
+    bytes: &[u8],
+) -> (Decision, Option<Vec<u8>>) {
+    let with = |keys| {
+        prefilter(
+            bytes,
+            Context {
+                expected_kinds: PERMISSIONS,
+                fleet_id: &lease.id,
+                machine_id: machine,
+                now_ms: now,
+                keys: &keys,
+                first_apply: false,
+            },
+        )
+    };
+    let decided = with(book.current_records());
+    if matches!(
+        decided.0,
+        Decision::Hold(Refusal::SignerUnknown) | Decision::Drop(Refusal::SignatureInvalid)
+    ) {
+        // The signer may have left. An old key that doesn't fit proves
+        // nothing: the computer can have changed its key after leaving, so
+        // the first decision stands and its removal is still held.
+        let departed = with(book.records());
+        if departed.0 != Decision::Drop(Refusal::SignatureInvalid) {
+            return departed;
+        }
+    }
+    decided
+}
+
+/// Whether the signature of a revoke, deny or lift of this fleet was checked, whichever
+/// computers it names. `None` if it is refused or something else.
+pub(super) fn judge_removal(
+    lease: &FleetLease,
+    book: &FleetKeyBook,
+    now: u64,
+    own: &str,
+    bytes: &[u8],
+) -> Option<bool> {
+    let record = decode_record(bytes).filter(|record| is_removal(record.kind()))?;
+    // The library looks at the signature only for a computer that the record names.
+    let machine = match Meta::from_record(&record)?.computers {
+        Some(Computers::Listed(ids)) => ids.first()?,
+        _ => own,
+    };
+    match decide(lease, book, now, machine, bytes).0 {
+        Decision::Deliver(_) => Some(true),
+        Decision::Hold(_) => Some(false),
+        Decision::Ignore(_) | Decision::Drop(_) => None,
     }
 }
 

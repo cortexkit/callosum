@@ -29,15 +29,15 @@ fn key(byte: u8) -> PublicKey {
 }
 
 /// This computer with two guards, and the hub that its bus client is connected to.
-struct Computer {
-    fixture: Fixture,
+pub(super) struct Computer {
+    pub(super) fixture: Fixture,
     guarded: Arc<Guarded>,
-    device: p256::ecdsa::SigningKey,
+    pub(super) device: p256::ecdsa::SigningKey,
     run: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
 }
 
 impl Computer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let new = Self::in_dir(TestDir::new("catch-up"));
         new.store().record_public_key(key(OWN_KEY), None).unwrap();
         let point = new.device.verifying_key().to_encoded_point(false);
@@ -57,7 +57,9 @@ impl Computer {
     fn in_dir(dir: TestDir) -> Self {
         let mut fixture = Fixture::in_dir(dir, FLEET, SELF, ISSUER);
         let guarded = Arc::new(Guarded::default());
-        Arc::get_mut(&mut fixture.carrier).unwrap().caller = guarded.clone();
+        let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
+        carrier.caller = guarded.clone();
+        carrier.signer = Some(Arc::new(MemorySigner(SigningKey::from_bytes(&[40; 32]))));
         fixture.guards.send_modify(|guards| {
             let mut other = guards[ISSUER].clone();
             other.module = OTHER_GUARD.into();
@@ -71,19 +73,19 @@ impl Computer {
         }
     }
 
-    fn start(&mut self) {
+    pub(super) fn start(&mut self) {
         let stop = CancellationToken::new();
         let run = tokio::spawn(self.fixture.carrier.clone().run(stop.clone()));
         self.run = Some((stop, run));
     }
 
-    async fn stop(&mut self) {
+    pub(super) async fn stop(&mut self) {
         let (stop, run) = self.run.take().unwrap();
         stop.cancel();
         run.await.unwrap();
     }
 
-    async fn restart(mut self) -> Self {
+    pub(super) async fn restart(mut self) -> Self {
         self.stop().await;
         let link = self.fixture.bucket.link.lock().unwrap().clone();
         let Fixture {
@@ -104,7 +106,7 @@ impl Computer {
         again
     }
 
-    fn store(&self) -> &Arc<FedStore> {
+    pub(super) fn store(&self) -> &Arc<FedStore> {
         &self.fixture.carrier.store
     }
 
@@ -150,12 +152,12 @@ impl Computer {
         self.fixture.carrier.recut();
     }
 
-    fn use_own_hub(&self) {
+    pub(super) fn use_own_hub(&self) {
         self.choose(OWN_KEY, Some(OWN_HUB));
         self.connect(Some(OWN_HUB));
     }
 
-    fn use_others_hub(&self) {
+    pub(super) fn use_others_hub(&self) {
         self.choose(OTHER_KEY, Some(OTHERS_HUB));
         self.connect(Some(OTHERS_HUB));
     }
@@ -222,7 +224,7 @@ impl Computer {
         told(ISSUER).min(told(OTHER_GUARD))
     }
 
-    async fn told_again(&self, what: &str, before: usize) {
+    pub(super) async fn told_again(&self, what: &str, before: usize) {
         until(what, || self.times_told() > before).await;
     }
 
@@ -231,7 +233,7 @@ impl Computer {
         assert_eq!(self.times_told(), before, "{what}");
     }
 
-    fn stage(&self, record: &Record) {
+    pub(super) fn stage(&self, record: &Record) {
         stage_record(&self.fixture, record, &self.device);
     }
 

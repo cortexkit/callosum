@@ -2895,6 +2895,7 @@ source_files!(
         "fleet_carrier/guard_replies_tests.rs",
         "fleet_carrier/deny_tests.rs",
         "fleet_carrier/deny_samples_tests.rs",
+        "fleet_carrier/kept_removals_tests.rs",
         "fleet_carrier/membership_tests.rs",
         "fleet_carrier/status_vectors_tests.rs",
         "fleet_carrier/publish_tests.rs",
