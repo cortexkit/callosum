@@ -256,7 +256,8 @@ def tested_run(runs, message):
     """Which of a commit's finished package runs a tag publishes. Each run signs and
     packs anew, so two runs of one commit hold different files, and only the person who
     tags knows which ones were tried."""
-    runs = [run["databaseId"] for run in runs]
+    # The run-name in release.yml. A rehearsal passes on the packages of another run.
+    runs = [run["databaseId"] for run in runs if run["displayTitle"] != "Rehearse publishing"]
     named = [int(run) for run in re.findall(r"^Tested-Run: ([0-9]+)$", message, re.MULTILINE)]
     if len(named) == 1 and named[0] in runs:
         return named[0]

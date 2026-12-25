@@ -1,15 +1,24 @@
 name: Release
+# A tag looks for the run that built the packages and must not take a rehearsal for it.
+run-name: ${{ inputs.rehearse_publishing && 'Rehearse publishing' || 'Release' }}
 
 # Started by hand, this builds, signs and assembles the packages of a commit, and
 # publishes nothing. People install and try those. A version tag on the same commit
 # then publishes exactly those files: it builds nothing again, because nobody would
-# have tried what came out.
+# have tried what came out. A fault in the tag's half would need a new commit and so new,
+# untried packages. `rehearse_publishing` runs that half before the tag, up to a draft
+# that nobody outside sees, and deletes the draft.
 on:
   push:
     # Only version tags: the sample sets have tags of their own, and some of
     # those names start with a v, too.
     tags: ['v[0-9]*']
   workflow_dispatch:
+    inputs:
+      rehearse_publishing:
+        description: Try publishing this commit's finished packages, without publishing them
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -89,7 +98,7 @@ jobs:
 
   build:
     name: Build ${{ matrix.target }}
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing
     needs: verify
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -380,7 +389,7 @@ jobs:
 
   tested:
     name: Take the packages that were tested
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' || inputs.rehearse_publishing
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -401,13 +410,15 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           message=""
-          read -r type sha < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
-            --jq '.object.type + " " + .object.sha')
-          if [[ "$type" == tag ]]; then
-            message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .message)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            read -r type sha < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
+              --jq '.object.type + " " + .object.sha')
+            if [[ "$type" == tag ]]; then
+              message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .message)
+            fi
           fi
           run=$(gh run list --workflow release.yml --commit "$RELEASE_REVISION" --event workflow_dispatch \
-            --status success --limit 100 --json databaseId |
+            --status success --limit 100 --json databaseId,displayTitle |
             python3 scripts/release/assets.py tested-run "$message")
           echo "Publishing the packages of run $run"
           gh run download "$run" --name release-assets --dir tested-assets
@@ -448,7 +459,7 @@ jobs:
 
   publish:
     name: Verify uploaded draft and publish release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' || inputs.rehearse_publishing
     needs: [verify, tested]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -473,10 +484,21 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           title=$(<release-text/title.txt)
-          gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
+          release="$GITHUB_REF_NAME"
+          target=(--verify-tag)
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            release="rehearsal-$GITHUB_RUN_ID"
+            target=(--target "$RELEASE_REVISION")
+            trap 'gh release delete "$release" --yes' EXIT
+          fi
+          gh release create "$release" release-assets/* --draft "${target[@]}" \
             --title "$title" --notes-file release-text/text.md
-          gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
+          gh release download "$release" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            echo "The draft holds the tested files. This was a rehearsal, so it's deleted now."
+            exit 0
+          fi
           tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)
           if [[ "$tag_revision" != "$RELEASE_REVISION" ]]; then
             echo "::error::tag $GITHUB_REF_NAME no longer refers to $RELEASE_REVISION; leaving the release as a draft"

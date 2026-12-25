@@ -38,12 +38,12 @@ spec.loader.exec_module(workflow_gates)
 parse = workflow_gates.parse_workflow_text
 
 DEFAULT_BRANCH = "master"
-PUBLISH_TAG_CONDITION = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
+PUBLISH_TAG_CONDITION = "github.event_name == 'push' || inputs.rehearse_publishing"
 # The release workflow never runs for a branch push. Started by hand it builds the
-# packages, and a tag publishes the ones that were tested, so these jobs, with exactly
-# these conditions, belong to one of its two triggers.
+# packages, and a tag publishes the ones that were tested. That second half can be
+# rehearsed. So these jobs, with exactly these conditions, belong to one of the two.
 RELEASE_JOBS = {
-    "build": "github.event_name == 'workflow_dispatch'",
+    "build": "github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing",
     "tested": PUBLISH_TAG_CONDITION,
     "publish": PUBLISH_TAG_CONDITION,
 }
@@ -246,11 +246,11 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing
     timeout-minutes: 15
     steps:
       - run: echo build
-""" + RELEASE_PUBLISH_JOB.replace("publish", "tested") + RELEASE_PUBLISH_JOB
+""" + RELEASE_PUBLISH_JOB.replace("  publish:", "  tested:") + RELEASE_PUBLISH_JOB
 PLANTED["job publish job is path-dependent"] = CLEAN + RELEASE_PUBLISH_JOB
 PLANTED["job build job is path-dependent"] = TAG_RELEASE.replace("'workflow_dispatch'", "'push'")
 PLANTED[f"job test job is path-dependent: {PUBLISH_TAG_CONDITION!r}"] = CLEAN.replace(

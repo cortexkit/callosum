@@ -380,7 +380,9 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
 
     def test_a_tag_publishes_the_one_tested_run_or_the_one_it_names(self):
         def tested(*runs, message=""):
-            return assets.tested_run([{"databaseId": run} for run in runs], message)
+            rehearsal = {"databaseId": 99, "displayTitle": "Rehearse publishing"}
+            return assets.tested_run(
+                [rehearsal, *({"databaseId": run, "displayTitle": "Release"} for run in runs)], message)
 
         self.assertEqual(tested(7), 7)
         self.assertEqual(tested(7, 8, message="v0.1.0\n\nTested-Run: 8\n"), 8)
@@ -388,18 +390,22 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             ((), "", "found \\[\\]"),
             ((7, 8), "Callosum 0.1.0", "found \\[7, 8\\]"),
             ((7,), "Tested-Run: 9", "names \\[9\\]"),
+            ((7,), "Tested-Run: 99", "names \\[99\\]"),
             ((7, 8), "Tested-Run: 7\nTested-Run: 8", "names \\[7, 8\\]"),
         ):
             with self.subTest(runs=runs, message=message), self.assertRaisesRegex(ValueError, problem):
                 tested(*runs, message=message)
 
     def test_a_tag_builds_nothing(self):
-        jobs = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]
-        tag = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
+        workflow = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))
+        jobs = workflow["jobs"]
+        tag = "github.event_name == 'push' || inputs.rehearse_publishing"
+        self.assertIn("'Rehearse publishing'", workflow["run-name"])
         needs = {name: [job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs", [])
                  for name, job in jobs.items()}
         self.assertEqual({name for name, job in jobs.items() if job.get("if") == tag}, {"tested", "publish"})
-        self.assertEqual(jobs["build"]["if"], "github.event_name == 'workflow_dispatch'")
+        self.assertEqual(jobs["build"]["if"],
+                         "github.event_name == 'workflow_dispatch' && !inputs.rehearse_publishing")
         # A job is skipped with the jobs it needs, so these come with every build and never with a tag.
         for name in ("start-on-oldest-macos", "assemble"):
             self.assertIn("build", needs[name])
@@ -781,7 +787,7 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
     def test_draft_is_published_only_after_download_and_tag_checks(self):
         workflow = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))
         publish = workflow["jobs"]["publish"]
-        self.assertEqual(publish["if"], "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')")
+        self.assertEqual(publish["if"], "github.event_name == 'push' || inputs.rehearse_publishing")
         self.assertEqual(workflow["permissions"]["contents"], "read")
         self.assertEqual(publish["permissions"]["contents"], "write")
         step = next(step for step in publish["steps"] if "run" in step)
@@ -794,6 +800,10 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
         (text / "text.md").write_text("mock text\n")
         self.tool("gh", '''case "$1 $2" in
   'release create')
+    if [ "$3" = rehearsal-7 ]; then
+      [ "$5 $6 $7" = "--draft --target $RELEASE_REVISION" ] && touch draft
+      exit
+    fi
     [ "$3" = v0.1.0 ] && [ "$5 $6" = '--draft --verify-tag' ] &&
       [ "$7 $8" = '--title Connected Devices (Callosum) 0.1.0' ] &&
       [ "$9 ${10}" = '--notes-file release-text/text.md' ] && [ -s "${10}" ]
@@ -805,6 +815,7 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
     fi
     ;;
   'api repos/test/repo/commits/refs%2Ftags%2Fv0.1.0') printf '%s\\n' "$MOCK_TAG_REVISION" ;;
+  'release delete') [ "$3 $4" = 'rehearsal-7 --yes' ] && rm draft ;;
   'release edit') [ "$4" = --draft=false ] && touch published ;;
   *) exit 98 ;;
 esac
@@ -813,11 +824,24 @@ esac
             with self.subTest(corrupt=corrupt, revision=revision):
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
                                         cwd=self.root, capture_output=True, text=True, timeout=15,
-                                        env=dict(self.env, GITHUB_REF_NAME="v0.1.0", GITHUB_REPOSITORY="test/repo",
+                                        env=dict(self.env, GITHUB_EVENT_NAME="push", RELEASE_REVISION=REVISION,
+                                                 GITHUB_REF_NAME="v0.1.0", GITHUB_REPOSITORY="test/repo",
                                                  MOCK_CORRUPT=corrupt, MOCK_TAG_REVISION=revision))
                 published = corrupt == "0" and revision == REVISION
                 self.assertEqual(result.returncode == 0, published, result.stderr + result.stdout)
                 self.assertEqual((self.root / "published").exists(), published)
+                shutil.rmtree(self.root / "draft-assets")
+        (self.root / "published").unlink()
+        for corrupt in ("0", "1"):
+            with self.subTest(rehearsal=True, corrupt=corrupt):
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+                                        cwd=self.root, capture_output=True, text=True, timeout=15,
+                                        env=dict(self.env, GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_RUN_ID="7",
+                                                 RELEASE_REVISION=REVISION, GITHUB_REF_NAME="master",
+                                                 GITHUB_REPOSITORY="test/repo", MOCK_CORRUPT=corrupt))
+                self.assertEqual(result.returncode == 0, corrupt == "0", result.stderr + result.stdout)
+                self.assertFalse((self.root / "draft").exists())
+                self.assertFalse((self.root / "published").exists())
                 shutil.rmtree(self.root / "draft-assets")
 
 

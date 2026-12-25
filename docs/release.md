@@ -15,7 +15,11 @@
    requires the commit to be on `origin/master` with these test results, builds and
    signs the packages, and keeps them as the run's artifact `release-assets`. It
    publishes nothing. Install and try exactly these packages.
-5. Tag that commit `v<version>`, matching the `fed-module` crate version (for
+5. Start it again with `rehearse_publishing`. That does with these packages what the
+   tag will do, up to a draft release that only maintainers see, and deletes the draft.
+   Do it before the packages are tried: a fault found here needs a new commit, and so
+   new packages.
+6. Tag that commit `v<version>`, matching the `fed-module` crate version (for
    example, `v0.1.0`), and push the tag. The tag builds nothing: it checks the
    packages of that run once more and publishes them. If the commit has more than one
    finished run, name the tested one in the message of an annotated tag, on a line of
