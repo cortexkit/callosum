@@ -4249,6 +4249,7 @@ mod tests {
         *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
         assert!(handler.state.pairing_qr.set(pairing).is_ok());
         let state = Arc::clone(&handler.state);
+        let teardown = Arc::clone(&state.registration_teardown);
         drop(handler);
 
         let mut module = ModuleHarness::start(
@@ -4398,6 +4399,9 @@ mod tests {
         assert_eq!(audit_rows, vec!["declined"; 3]);
 
         drop(conn);
+        // When the connection ends, the handler waits until the program's main has
+        // finished the teardown. No main runs in this test.
+        teardown.finished.cancel();
         module.shutdown().await;
         drop(store);
         std::fs::remove_dir_all(root).ok();
@@ -4820,6 +4824,9 @@ mod tests {
                 assert_eq!(code, outcome, "the logged outcome is the code sent");
             }
         }
+        // When the connection ends, the handler waits until the program's main has
+        // finished the teardown. No main runs in this test.
+        state.registration_teardown.finished.cancel();
         module.shutdown().await;
 
         let records = captured.records();

@@ -17,9 +17,7 @@
 #   3. workflow and job concurrency groups include the branch -- otherwise one
 #      branch's run can cancel the other branch's in-flight check;
 #   4. every job has a bounded timeout -- otherwise a stuck runner can occupy
-#      its slot indefinitely;
-#   5. the CI test jobs cache Rust artifacts by lockfile, compiler, and OS --
-#      otherwise repeated checks rebuild without a safe, versioned cache key.
+#      its slot indefinitely.
 #
 # Conditions are READ from parsed YAML, not grepped: a folded `if: >-` puts
 # the condition on the lines below the key, and a line scan returns clean on
@@ -93,23 +91,6 @@ def check(path, doc):
                 f"{path}: job {job_name} lacks bounded timeout-minutes (must be an integer from 1 to 360)"
             )
 
-        if job_name in ("test", "windows-test"):
-            cache_steps = [
-                step for step in job.get("steps") or []
-                if isinstance(step, dict) and str(step.get("uses", "")).startswith("actions/cache@")
-            ]
-            rust_cache = any(
-                re.fullmatch(r"actions/cache@[0-9a-fA-F]{40}", str(step.get("uses", "")))
-                and "Cargo.lock" in str((step.get("with") or {}).get("key", ""))
-                and "runner.os" in str((step.get("with") or {}).get("key", ""))
-                and "steps.rustc-version.outputs.version" in str((step.get("with") or {}).get("key", ""))
-                for step in cache_steps
-            )
-            if not rust_cache:
-                failures.append(
-                    f"{path}: job {job_name} lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS"
-                )
-
         steps = [s for s in job.get("steps") or [] if isinstance(s, dict)]
         sites = [("job", job.get("if"))]
         sites += [(f"step '{s.get('name', s.get('uses', '?'))}'", s.get("if")) for s in steps]
@@ -157,25 +138,8 @@ jobs:
   test:
     timeout-minutes: 45
     steps:
-      - name: Rust toolchain
-        id: rustc-version
-        run: rustc --version
-      - name: Cargo cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: target
-          key: ${{ runner.os }}-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
       - run: true
 """
-# This YAML fragment is the valid cache step in the accepted sample above. The
-# checker builds a second sample without it and must reject that test job.
-CARGO_CACHE_STEP = """      - name: Cargo cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: target
-          key: ${{ runner.os }}-${{ hashFiles('callosum/Cargo.lock') }}-${{ steps.rustc-version.outputs.version }}
-"""
-CLEAN_WINDOWS = CLEAN.replace("  test:\n", "  windows-test:\n")
 PLANTED = {
     "lacks 'train/**'": CLEAN.replace(', "train/**"', ""),
     f"lacks '{DEFAULT_BRANCH}'": CLEAN.replace("master, ", ""),
@@ -188,12 +152,6 @@ PLANTED = {
     ),
     "does not key on github.ref": CLEAN.replace("ci-${{ github.ref }}", "ci"),
     "job test lacks bounded timeout-minutes": CLEAN.replace("    timeout-minutes: 45\n", ""),
-    "job test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS": CLEAN.replace(
-        CARGO_CACHE_STEP, ""
-    ),
-    "job windows-test lacks a SHA-pinned Cargo cache keyed on Cargo.lock, rustc version, and OS": CLEAN_WINDOWS.replace(
-        CARGO_CACHE_STEP, ""
-    ),
     "push trigger filters on paths --": CLEAN.replace(
         '    branches: [master, "train/**"]\n', '    branches: [master, "train/**"]\n    paths: ["crates/**"]\n'
     ),
@@ -214,7 +172,7 @@ PLANTED = {
     ),
 }
 # A scheduled workflow has no push trigger to widen, and its trigger selects
-# its tier, so only the timeout, cache and condition rules apply to it. Keep
+# its tier, so only the timeout and condition rules apply to it. Keep
 # those jobs unconditional so a branch or event condition cannot skip a run.
 SCHEDULE_ONLY = """
 on:
@@ -257,8 +215,7 @@ PLANTED[f"job test job is path-dependent: {PUBLISH_TAG_CONDITION!r}"] = CLEAN.re
     "  test:\n", f"  test:\n    if: {PUBLISH_TAG_CONDITION}\n"
 )
 blind = []
-for name, clean in (("planted:clean", CLEAN), ("planted:windows", CLEAN_WINDOWS),
-                    ("planted:schedule-only", SCHEDULE_ONLY), ("planted:tag-release", TAG_RELEASE)):
+for name, clean in (("planted:clean", CLEAN), ("planted:schedule-only", SCHEDULE_ONLY), ("planted:tag-release", TAG_RELEASE)):
     clean_failures, _ = check(name, parse(clean))
     if clean_failures:
         blind.append(f"clean control refused: {clean_failures}")

@@ -253,7 +253,7 @@ mod share {
         encode_share_hello(&params, &HelloAnnouncement::default());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ordinary_session_refuses_every_share_frame() {
         for frame in [
             encode_frame(&share_ready_header(), &[]).unwrap(),
@@ -1029,7 +1029,7 @@ mod share {
 
     /// The committed vectors equal what the production builders and decoders
     /// produce today, byte for byte, so either side drifting fails here.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn share_v1_vectors_match_the_production_builders() {
         for (name, generated) in generated_vector_files().await {
             let committed = std::fs::read_to_string(vector_path(name))

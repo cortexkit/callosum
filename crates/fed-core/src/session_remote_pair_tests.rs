@@ -1,4 +1,4 @@
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn remote_pair_control_needs_both_offers_and_an_ordinary_session() {
     let feature = [crate::remote_pair::FEATURE];
     for (alice_offers, bob_offers, share, allowed) in [
@@ -57,7 +57,7 @@ async fn remote_pair_control_needs_both_offers_and_an_ordinary_session() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn approval_key_control_needs_both_offers_and_an_ordinary_session() {
     use crate::approval_key::{Frame, FEATURE};
     for (alice_offers, bob_offers, share) in [
@@ -138,7 +138,7 @@ async fn rsa_approval_key_requires_both_features_from_both_hellos() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn introduction_frames_need_both_offers_and_an_ordinary_session() {
     use crate::introduce::{Frame, FEATURE};
     for (alice_offers, bob_offers, share) in [

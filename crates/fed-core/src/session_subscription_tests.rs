@@ -179,7 +179,7 @@ async fn subscription_assert_protocol_close(
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn subscription_feature_gate_and_bidirectional_frames() {
     for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
         for negotiated in [false, true] {
@@ -240,7 +240,7 @@ async fn subscription_feature_gate_and_bidirectional_frames() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn subscription_ids_increase_even_after_refusal() {
     for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
         for rejected in [0, 1, 2] {

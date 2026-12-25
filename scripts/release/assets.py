@@ -157,6 +157,7 @@ def check_ci(jobs):
         required[f"Test ({target}, libraries)"] = {"Test"}
         required[f"Test ({target}, programs)"] = {"Clippy", "Test", "Documentation tests"}
     required["Test (macos-15)"] = {"Test"}
+    required["Checks (ubuntu)"] = {"Format check", "Clippy", "Clippy (release profile)"}
     required["Test (ubuntu)"] = {"Test", "Two-daemon e2e (loopback)"}
     for job in jobs:
         name = job["name"]

@@ -6827,7 +6827,7 @@ mod tests {
         driver_task.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rekey_message_threshold_notifies_both_roles_once_without_closing() {
         for initiator in [true, false] {
             let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
@@ -6880,7 +6880,7 @@ mod tests {
     /// the driver's own triggers, on either role, and a second request (or
     /// the driver's own trigger afterwards) raises no second one. Once the
     /// driver has stopped, the trigger reports it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn requested_rekey_notifies_once_and_the_trigger_dies_with_the_driver() {
         for initiator in [true, false] {
             let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
@@ -7982,7 +7982,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn violation_close_sends_bye_and_reports() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
@@ -8021,7 +8021,7 @@ mod tests {
 
     include!("session_remote_pair_tests.rs");
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pairing_result_after_hello_gets_protocol_violation_bye_and_close() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
@@ -8089,7 +8089,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn malformed_confirmation_ranges_use_existing_violation_bye() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((mut sa, mut na, _ra), (sb, nb, rb)) = establish_pair(carrier).await;
@@ -9615,7 +9615,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn claims_unnegotiated_header_closes_before_a_call_is_delivered() {
         for carrier in [CarrierKind::Tcp, CarrierKind::Ws] {
             let ((mut sender, mut noise, _), (stream, session, negotiated)) =

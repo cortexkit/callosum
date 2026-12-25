@@ -1856,16 +1856,16 @@
             Duration::from_secs(60),
             2,
         );
+        // The failed prune gives the store back first and only then asks to be
+        // woken by the next append. An append in between wakes nobody, and the
+        // worker tries again after its poll interval.
         tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if failed.load(AtomicOrdering::SeqCst) {
-                    break;
-                }
+            while !(failed.load(AtomicOrdering::SeqCst) && store.next_audit_append_wakes()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("fault hook did not fire");
+        .expect("the prune did not fail");
         assert_eq!(store.audit_len().unwrap(), 1_200);
 
         // A notifier or prune failure cannot make the next committed append

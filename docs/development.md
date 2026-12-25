@@ -315,18 +315,18 @@ triggers as `Test (ubuntu)`, including pushes to `train/**` and `master`:
 `Test (darwin-arm64)` on `macos-latest`. `Test (macos-15)` runs the macOS tests
 again on the oldest macOS that CortexKit supports. Each job first checks that the runner's
 architecture and Rust host match its target, so nothing is cross-compiled.
-`Test (ubuntu)` also runs formatting, the path-dependency and internal-file
-checks, Clippy in the dev and release profiles, the vendored vector scan, and
-the two-daemon loopback suite (`two_daemon_e2e::`). The macOS and Linux ARM64
+`Test (ubuntu)` also runs the two-daemon loopback suite (`two_daemon_e2e::`).
+`Checks (ubuntu)` runs formatting, the path-dependency and internal-file checks,
+Clippy in the dev and release profiles and the vendored vector scan. The macOS and Linux ARM64
 jobs run `cargo test --locked --workspace --all-targets`. Each Windows
 architecture has two jobs with native Windows Rust, not WSL. `libraries` runs the
 unit tests of the libraries (`cargo test --locked --workspace --lib`), and
 `programs` runs `cargo clippy --locked --workspace --all-targets -- -D warnings`,
-every other test target and the documentation tests. Every
-job has a 180-minute timeout, and the Windows Cargo cache is SHA-pinned and keyed
-by runner OS, architecture, lockfile, compiler version and part. The Release workflow
-builds assets only for a commit whose push CI passed all of them (see
-`docs/release.md`).
+every other test target and the documentation tests. Every test
+job has a 180-minute timeout. No job caches build artifacts: dependencies are at
+most two and a half minutes of a build, and the lockfile changes too often for a
+cache to be found. The Release workflow builds assets only for a commit whose
+push CI passed all of them (see `docs/release.md`).
 
 A unit test of `fed-module`'s library that opens a new store gets a copy of one
 that has run every migration, and none of its stores waits for the disk after a
@@ -338,9 +338,10 @@ programs open their stores as in production.
 which checks the whole workflow, so failures on Windows block landing too. Run
 both scripts with `WATCH_CI_WORKFLOW=ci.yml` in this repository; their default is
 `tests.yml`. The train precondition checker
-(`scripts/check-train-preconditions.sh`) enforces the Windows cache rules and
-the shared trigger, condition, concurrency and timeout rules. It accepts a
-`github.event_name` condition only on the Release workflow's tag-only publish job.
+(`scripts/check-train-preconditions.sh`) enforces the shared trigger, condition,
+concurrency and timeout rules. It accepts a
+`github.event_name` condition only on those jobs of the Release workflow that belong
+to a run by hand or to a tag.
 
 The normal test command does not run the `#[ignore]` daemon end-to-end suites.
 They need a `ck-subc` build from a sibling `subconscious` checkout and POSIX

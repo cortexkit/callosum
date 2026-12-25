@@ -333,6 +333,9 @@ async fn identity_unavailable_serves_health_but_refuses_management_until_ready()
         let value: Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(value["code"], expected);
     }
+    // When the connection ends, the handler waits until the program's main has
+    // finished the teardown. No main runs in this test.
+    state.registration_teardown.finished.cancel();
     module.shutdown().await;
     let _ = std::fs::remove_dir_all(root);
 }
