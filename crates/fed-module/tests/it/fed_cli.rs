@@ -353,12 +353,14 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
     assert!(top.status.success(), "{top:?}");
     let stdout = String::from_utf8(top.stdout).unwrap();
     assert!(
-        stdout.contains("remote-pair   Manage pairing through another computer."),
+        stdout.contains(
+            "remote-pair   Add a phone or Alfonso to another of your computers from here."
+        ),
         "{stdout}"
     );
     assert!(
         stdout.contains(
-            "vault-hold    Manage vault access for a remotely paired phone or desktop app."
+            "vault-hold    Let a device added through another computer use sign-ins and keys here."
         ),
         "{stdout}"
     );

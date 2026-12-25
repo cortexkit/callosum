@@ -386,29 +386,32 @@ On the confirming computer, approve an offer to pair an already paired phone or 
   set-profile   Set or clear the profile for a device class."),
         _ => ("", " <command>\n       ck callosum --version\n       ck callosum --manifest
 
-Manage access between paired computers and phones.
+Connected Devices links your computers, your phones and Alfonso. To add this computer
+to your account first, run: ck account login --pair
 
-Commands:
-  add-peer      Record an unverified device by public key without granting access.
-  audit         Show recent audit records.
-  devices       Show join notices or manage pending device requests.
-  enroll        Enroll this computer or resume a pending enrollment.
-  expose        View or change which tools and operations paired devices can access.
-  fingerprint   Show this computer's public key fingerprint.
-  hub           View or change the hub computer.
-  introduce     Pair two of this computer's computers with each other.
-  join          Give ck account this computer's half when it joins an account.
-  login         Sign in this computer with an existing device token.
-  pair          Pair a device or verify the release build on a paired phone.
-  peer          Manage a paired device's access profile.
-  rename        Change this computer's name in Connected Devices.
-  remote-pair   Manage pairing through another computer.
-  roster        View or update the device trust roster.
-  share         Turn a named share on or off for a paired device.
-  trust         Save or restore trust settings.
+Everyday commands:
+  pair          Pair a phone, Alfonso or another computer with this one.
   unpair        Unpair a device from this computer.
-  vault-hold    Manage vault access for a remotely paired phone or desktop app.
-  withdraw      Withdraw this computer's pending enrollment.
+  devices       List your devices, and approve or remove one.
+  share         Turn a sharing switch on or off for a paired computer.
+  expose        Show or change what each paired device may use here.
+  introduce     Pair two of this computer's computers with each other.
+  rename        Change this computer's name in Connected Devices.
+  hub           Show or choose your main computer.
+
+More commands:
+  add-peer      Record an unverified device by public key without granting access.
+  audit         Show the latest records of device calls.
+  enroll        Add this computer to your account from saved sign-in files.
+  fingerprint   Show this computer's fingerprint.
+  join          Used by ck account when it adds this computer to your account.
+  login         Repair this computer's sign-in with a device token you already have.
+  peer          Give a paired device another permission group.
+  remote-pair   Add a phone or Alfonso to another of your computers from here.
+  roster        Show or repair the list of trusted device keys.
+  trust         Save or restore the records of your paired devices.
+  vault-hold    Let a device added through another computer use sign-ins and keys here.
+  withdraw      Give up adding this computer to your account.
 
   --version, -V           Print the version and build commit.
   --manifest              Print the registration manifest as JSON and exit."),

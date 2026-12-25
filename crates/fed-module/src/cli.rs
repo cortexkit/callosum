@@ -69,7 +69,7 @@ pub fn run_from_env() -> ExitCode {
 /// The one line `ck` lists for this domain. `ck` runs `ck-callosum --ck-domain`
 /// and hands `ck callosum <args>` to this binary only when that exits 0 and
 /// prints exactly one non-empty line.
-const CK_DOMAIN_HEADLINE: &str = "federation with paired computers and phones";
+const CK_DOMAIN_HEADLINE: &str = "Connected Devices: pair your computers, phones and Alfonso";
 
 /// The one line `ck-callosum --version` prints: the crate version and the
 /// first 12 hex digits of the commit `build.rs` stamped into the binary. A copy
