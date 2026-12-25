@@ -12,11 +12,11 @@ use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    catch_up::Footing,
+    catch_up::{Footing, LinesWatch},
     inventory::{Delivery, Inventory, Sweep, DELIVERY_RETRY},
     protocol::{key_held_by_guards, Meta},
     settings::{DeliveryError, SettingsAttempt, SettingsSweep},
-    Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards,
+    Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards, HubLink,
 };
 use crate::blocking::run_blocking;
 
@@ -51,6 +51,7 @@ impl FleetCarrier {
                     self.drive_hub(),
                     self.drive_outbox(),
                     self.drive_republish(),
+                    self.drive_lines(),
                     self.track_keys(),
                     self.membership.run(),
                 );
@@ -262,7 +263,12 @@ impl FleetCarrier {
             requested.borrow_and_update();
             if let Some(lease) = self.active() {
                 let run = async {
-                    let cut = bucket.watch(&lease.id, Bucket::Results, "").await?;
+                    let link = bucket.link(&lease.id);
+                    let mut cut = bucket.watch(&lease.id, Bucket::Results, "").await?;
+                    if bucket.link(&lease.id) != link {
+                        return Err("the hub connection changed before the cut".into());
+                    }
+                    let lines = LinesWatch::new(self, link, &mut cut.entries);
                     self.observe_results(&lease, cut.entries).await?;
                     let mut changes = cut.changes;
                     while let Some(entry) = changes.next().await {
@@ -275,7 +281,10 @@ impl FleetCarrier {
                                 None => break None,
                             }
                         };
-                        self.observe_results(&lease, batch).await?;
+                        lines.follow(&mut batch);
+                        if !batch.is_empty() {
+                            self.observe_results(&lease, batch).await?;
+                        }
                         if let Some(end) = end {
                             return end;
                         }
@@ -337,7 +346,7 @@ impl FleetCarrier {
     ) -> Result<(), String> {
         let through = cut.through;
         let mut changes = cut.changes;
-        let hub_keys = HubKeys::new(self, &cut.entries);
+        let hub_keys = HubKeys::new(self, footing.link.clone(), &cut.entries);
         let mut loaded = Some(cut.entries);
         let mut updates = Vec::new();
         let mut lanes = BTreeMap::<String, GuardLane>::new();
@@ -355,6 +364,7 @@ impl FleetCarrier {
             if let Some(nonce) = footing.to_finish().filter(|_| all_told(guards, &lanes)) {
                 self.finish_catching_up(nonce).await?;
                 footing.finished();
+                self.lines_wanted.notify_one();
             }
             let swept_at = Instant::now();
             let sweep = self
@@ -784,27 +794,36 @@ enum Done {
 /// as a cut is followed.
 struct HubKeys<'a>(&'a FleetCarrier);
 
+pub(super) struct HeldKeys {
+    /// The link that the cut came over.
+    pub link: Option<HubLink>,
+    pub keys: BTreeSet<String>,
+}
+
 impl<'a> HubKeys<'a> {
-    fn new(carrier: &'a FleetCarrier, entries: &[BucketEntry]) -> Self {
+    fn new(carrier: &'a FleetCarrier, link: Option<HubLink>, entries: &[BucketEntry]) -> Self {
         let keys = entries
             .iter()
             .filter(|entry| entry.bytes.is_some() && key_held_by_guards(&entry.key))
             .map(|entry| entry.key.clone())
             .collect();
-        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(keys);
+        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldKeys { link, keys });
         carrier.republish.notify_one();
+        carrier.lines_wanted.notify_one();
         Self(carrier)
     }
 
     fn follow(&self, next: Option<Result<BucketEntry, String>>) -> Result<BucketEntry, String> {
         let entry = next.ok_or("fleet records watch ended")??;
         if key_held_by_guards(&entry.key) {
-            let mut keys = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
-            let keys = keys.get_or_insert_default();
+            let mut held = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(held) = held.as_mut() else {
+                return Ok(entry);
+            };
             if entry.bytes.is_some() {
-                keys.insert(entry.key.clone());
+                held.keys.insert(entry.key.clone());
             } else {
-                keys.remove(&entry.key);
+                held.keys.remove(&entry.key);
                 self.0.republish.notify_one();
             }
         }

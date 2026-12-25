@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{
+    catch_up_lines_tests::ANSWER,
     lanes_tests::{until, Guarded, OTHER_GUARD},
     status_vectors_tests::{pair_computer, revoke, stage_record},
     *,
@@ -14,39 +15,46 @@ use fed_core::{
     rdv::{DecimalString, RegistryRow, FED_SERVE_CAPABILITY},
 };
 
-const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+pub(super) const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const STRANGERS: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
-const OWN_KEY: u8 = 9;
-const OTHER_KEY: u8 = 2;
-const OWN_HUB: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+pub(super) const OWN_KEY: u8 = 9;
+pub(super) const OTHER_KEY: u8 = 2;
+pub(super) const OWN_HUB: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHERS_HUB: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 /// How long a test waits for something that must not happen. Its clock is simulated.
 const LONG: Duration = Duration::from_secs(30 * 60);
 
-fn key(byte: u8) -> PublicKey {
+pub(super) fn key(byte: u8) -> PublicKey {
     PublicKey::try_from_bytes([byte; 32]).unwrap()
+}
+
+/// The key with which the other computer signs its records.
+pub(super) fn others_signer() -> SigningKey {
+    SigningKey::from_bytes(&[41; 32])
 }
 
 /// This computer with two guards, and the hub that its bus client is connected to.
 pub(super) struct Computer {
     pub(super) fixture: Fixture,
-    guarded: Arc<Guarded>,
+    pub(super) guarded: Arc<Guarded>,
     pub(super) device: p256::ecdsa::SigningKey,
+    pub(super) own: u8,
     run: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
 }
 
 impl Computer {
     pub(super) fn new() -> Self {
-        let new = Self::in_dir(TestDir::new("catch-up"));
+        let new = Self::in_dir(TestDir::new("catch-up"), SELF, Guarded::default());
         new.store().record_public_key(key(OWN_KEY), None).unwrap();
-        let point = new.device.verifying_key().to_encoded_point(false);
-        let approval = crate::approval_public_key::ApprovalKey::parse(point.as_bytes()).unwrap();
-        new.store()
-            .local_approval_key_register(None, approval, || 37, || true)
-            .unwrap()
-            .unwrap();
-        pair_computer(new.store(), &new.path(), OTHER, OTHER_KEY, None);
+        new.know_the_device();
+        pair_computer(
+            new.store(),
+            &new.path(),
+            OTHER,
+            OTHER_KEY,
+            Some(others_signer().verifying_key().to_bytes()),
+        );
         new.sign_in(HOME);
         new.store()
             .qr_select_vault_credential(true, fed_core::time::now_ms())
@@ -54,9 +62,19 @@ impl Computer {
         new
     }
 
-    fn in_dir(dir: TestDir) -> Self {
-        let mut fixture = Fixture::in_dir(dir, FLEET, SELF, ISSUER);
-        let guarded = Arc::new(Guarded::default());
+    /// The device whose key signs the records of these tests.
+    pub(super) fn know_the_device(&self) {
+        let point = self.device.verifying_key().to_encoded_point(false);
+        let approval = crate::approval_public_key::ApprovalKey::parse(point.as_bytes()).unwrap();
+        self.store()
+            .local_approval_key_register(None, approval, || 37, || true)
+            .unwrap()
+            .unwrap();
+    }
+
+    pub(super) fn in_dir(dir: TestDir, machine: &str, guarded: Guarded) -> Self {
+        let mut fixture = Fixture::in_dir(dir, FLEET, machine, ISSUER);
+        let guarded = Arc::new(guarded);
         let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
         carrier.caller = guarded.clone();
         carrier.signer = Some(Arc::new(MemorySigner(SigningKey::from_bytes(&[40; 32]))));
@@ -69,6 +87,7 @@ impl Computer {
             fixture,
             guarded,
             device: p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap(),
+            own: OWN_KEY,
             run: None,
         }
     }
@@ -100,7 +119,7 @@ impl Computer {
         drop((carrier, bucket, guards, calls));
         // A read on a blocking thread can still hold it.
         until("the store is closed", || store.strong_count() == 0).await;
-        let mut again = Self::in_dir(dir);
+        let mut again = Self::in_dir(dir, SELF, Guarded::default());
         *again.fixture.bucket.link.lock().unwrap() = link;
         again.start();
         again
@@ -110,11 +129,11 @@ impl Computer {
         &self.fixture.carrier.store
     }
 
-    fn path(&self) -> std::path::PathBuf {
+    pub(super) fn path(&self) -> std::path::PathBuf {
         self.fixture._dir.join("store.db")
     }
 
-    fn sign_in(&self, account: &str) {
+    pub(super) fn sign_in(&self, account: &str) {
         let pin = fed_core::rdv::AccountSigningKeyPair::from_seed(account, [7; 32]).pin();
         self.store()
             .set_sign_in_fields(&[
@@ -124,12 +143,12 @@ impl Computer {
             .unwrap();
     }
 
-    fn remove(&self, account: &str) {
+    pub(super) fn remove(&self, account: &str) {
         self.store().record_removed_computer(account, 1).unwrap();
     }
 
     /// The person's choice of the hub, with the pin that came with it.
-    fn choose(&self, hub: u8, pin: Option<&str>) {
+    pub(super) fn choose(&self, hub: u8, pin: Option<&str>) {
         rusqlite::Connection::open(self.path())
             .unwrap()
             .execute(
@@ -143,7 +162,7 @@ impl Computer {
     }
 
     /// The bus client connects to this hub, over a new connection.
-    fn connect(&self, hub: Option<&str>) {
+    pub(super) fn connect(&self, hub: Option<&str>) {
         {
             let mut link = self.fixture.bucket.link.lock().unwrap();
             link.number += 1;
@@ -164,7 +183,7 @@ impl Computer {
 
     /// The account's device list arrives. It has this computer, a phone and `computers`.
     /// `unreadable` are devices whose rows couldn't be read.
-    fn list(&self, computers: &[u8], unreadable: &[u8]) {
+    pub(super) fn list(&self, computers: &[u8], unreadable: &[u8]) {
         let row = |byte: u8, platform: &str, capabilities: &[&str]| RegistryRow {
             x25519_pubkey_hex: key(byte).to_hex(),
             ed25519_pubkey_hex: "22".repeat(32),
@@ -182,7 +201,7 @@ impl Computer {
         for &computer in computers {
             listed.push((computer, row(computer, "macos", &[FED_SERVE_CAPABILITY])));
         }
-        let mut rows = vec![(key(OWN_KEY), &[][..], None, None, false)];
+        let mut rows = vec![(key(self.own), &[][..], None, None, false)];
         rows.extend(
             listed
                 .iter()
@@ -206,14 +225,14 @@ impl Computer {
                 &[],
                 binding.as_deref(),
                 &[],
-                Some(key(OWN_KEY)),
+                Some(key(self.own)),
                 Some(&verified),
                 &retained,
             )
             .unwrap();
     }
 
-    fn times_told(&self) -> usize {
+    pub(super) fn times_told(&self) -> usize {
         let calls = self.guarded.calls.lock().unwrap();
         let told = |module: &str| {
             calls
@@ -228,7 +247,7 @@ impl Computer {
         until(what, || self.times_told() > before).await;
     }
 
-    async fn never_told(&self, what: &str, before: usize) {
+    pub(super) async fn never_told(&self, what: &str, before: usize) {
         tokio::time::sleep(LONG).await;
         assert_eq!(self.times_told(), before, "{what}");
     }
@@ -237,7 +256,7 @@ impl Computer {
         stage_record(&self.fixture, record, &self.device);
     }
 
-    async fn answer(&self, record: &Record) {
+    pub(super) async fn answer(&self, record: &Record) {
         until("the record is delivered", || {
             self.guarded
                 .delivered(ISSUER)
@@ -256,13 +275,19 @@ impl Computer {
             .unwrap();
     }
 
-    fn catching_up(&self) -> Option<Value> {
+    /// The other computer, which wasn't away, says that its records are on the hub.
+    fn others_answer(&self) {
+        let nonce = self.catching_up().unwrap()["nonce"].clone();
+        self.write_line(ANSWER, &json!({ "nonce": nonce }).to_string());
+    }
+
+    pub(super) fn catching_up(&self) -> Option<Value> {
         self.store()
             .enrollment_field(CATCHING_UP_AFTER_RETURN)
             .unwrap()
     }
 
-    async fn is_done(&self) {
+    pub(super) async fn is_done(&self) {
         until("the catching up ends", || self.catching_up().is_none()).await;
     }
 }
@@ -281,6 +306,8 @@ async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_i
     computer.never_told("it stands outside", 0).await;
 
     computer.sign_in(HOME);
+    computer.never_told("nobody has answered", 0).await;
+    computer.others_answer();
     computer.told_again("it's back", 0).await;
     computer.is_done().await;
     // Removed again while the same connection is up, and back again.
@@ -288,12 +315,13 @@ async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_i
     let told = computer.times_told();
     computer.never_told("it stands outside again", told).await;
     computer.sign_in(HOME);
+    computer.others_answer();
     computer.told_again("it's back again", told).await;
     computer.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_returned_computers_own_hub_counts_only_after_another_computers_hub_was_read() {
+async fn a_returned_computers_own_hub_counts_only_after_another_computer_was_heard() {
     let mut computer = Computer::new();
     computer.use_own_hub();
     computer.remove(HOME);
@@ -322,6 +350,8 @@ async fn a_returned_computers_own_hub_counts_only_after_another_computers_hub_wa
     let record = revoke(1, Computers::Fleet, &"9".repeat(32));
     computer.stage(&record);
     computer.use_others_hub();
+    computer.never_told("nobody has answered there", 0).await;
+    computer.others_answer();
     tokio::time::sleep(LONG).await;
     assert_eq!(
         computer.times_told(),
@@ -386,7 +416,9 @@ async fn only_the_connection_says_whose_hub_a_cut_came_from() {
     computer.list(&[OTHER_KEY], &[]);
     computer.start();
     computer.never_told("it reads its own hub", 0).await;
+    // Its records are on the hub that the choice names.
     computer.choose(OTHER_KEY, None);
+    computer.others_answer();
     computer.never_told("only the choice has changed", 0).await;
     computer.choose(OTHER_KEY, Some(OTHERS_HUB));
     computer

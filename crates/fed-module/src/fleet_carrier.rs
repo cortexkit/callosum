@@ -13,7 +13,7 @@ mod settings;
 mod status;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -207,6 +207,17 @@ pub trait FleetBucket: Send + Sync {
         bytes: Vec<u8>,
         expected_revision: u64,
     ) -> Result<(), BucketWriteError>;
+    /// Write one of this computer's own keys in the result bucket, over exactly
+    /// this link: create it if `expected` is `None`, else replace the value of
+    /// that revision. Without a `value` the key is deleted.
+    async fn put_own_result_key(
+        &self,
+        fleet: &str,
+        link: &HubLink,
+        key: &str,
+        expected: Option<u64>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), BucketWriteError>;
     /// The link that requests for this fleet go over now.
     fn link(&self, fleet: &str) -> Option<HubLink>;
     /// The initial entries and stream start at the same cut, without a gap.
@@ -247,6 +258,17 @@ impl std::fmt::Display for GuardError {
 #[async_trait::async_trait]
 pub trait GuardCaller: Send + Sync {
     async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, GuardError>;
+}
+
+/// Which paired computers have a session with this one now.
+pub trait Connections: Send + Sync {
+    fn is_connected(&self, computer: fed_core::identity::PublicKey) -> bool;
+}
+
+impl Connections for RendezvousRuntime {
+    fn is_connected(&self, computer: fed_core::identity::PublicKey) -> bool {
+        self.peer_connection(computer).connected
+    }
 }
 
 #[async_trait::async_trait]
@@ -346,6 +368,7 @@ pub struct FleetCarrier {
     machine: String,
     report_time: fn() -> u64,
     runtime: Option<Arc<RendezvousRuntime>>,
+    connections: Arc<dyn Connections>,
     guards: watch::Receiver<Guards>,
     approvals_takes_taps: watch::Receiver<bool>,
     caller: Arc<dyn GuardCaller>,
@@ -372,7 +395,12 @@ pub struct FleetCarrier {
     delivering: Mutex<BTreeMap<String, delivery::InFlight>>,
     /// The keys of grants, revokes, denies and lifts the hub holds, known only
     /// while a watch is live.
-    hub_keys: Mutex<Option<BTreeSet<String>>>,
+    hub_keys: Mutex<Option<delivery::HeldKeys>>,
+    /// What computers that come back to the account and the others say to each
+    /// other, known only while a watch is live.
+    lines: Mutex<Option<catch_up::Lines>>,
+    /// Asks for a check of this computer's own lines.
+    lines_wanted: tokio::sync::Notify,
     /// Asks for a check that the hub still holds every guard's records.
     republish: tokio::sync::Notify,
     /// Counts changes a status can show.
@@ -413,6 +441,7 @@ impl FleetCarrier {
             store,
             machine,
             report_time: fed_core::time::now_ms,
+            connections: runtime.clone(),
             runtime: Some(runtime),
             guards,
             approvals_takes_taps,
@@ -431,6 +460,8 @@ impl FleetCarrier {
             results: Mutex::default(),
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
+            lines: Mutex::default(),
+            lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),
             records_wanted: watch::Sender::new(0),

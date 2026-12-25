@@ -2890,6 +2890,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "fleet_carrier/catch_up_lines_tests.rs",
         "fleet_carrier/catch_up_tests.rs",
         "fleet_carrier/departed_tests.rs",
         "fleet_carrier/guard_replies_tests.rs",

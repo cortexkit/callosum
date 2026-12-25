@@ -19,6 +19,8 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "catch_up_lines_tests.rs"]
+mod catch_up_lines_tests;
 #[path = "catch_up_tests.rs"]
 mod catch_up_tests;
 #[path = "deny_samples_tests.rs"]
@@ -496,6 +498,7 @@ impl Fixture {
             machine: machine.into(),
             report_time: fed_core::time::now_ms,
             runtime: None,
+            connections: Arc::new(NobodyConnected),
             guards: receiver,
             approvals_takes_taps: approvals_receiver,
             caller: Arc::new(FakeGuard(sender)),
@@ -513,6 +516,8 @@ impl Fixture {
             results: Mutex::default(),
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
+            lines: Mutex::default(),
+            lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),
             queued: watch::Sender::new(0),
@@ -579,6 +584,13 @@ struct FakeIdentity(String);
 impl FleetIdentity for FakeIdentity {
     async fn current(&self) -> Result<Option<String>, String> {
         Ok(Some(self.0.clone()))
+    }
+}
+
+struct NobodyConnected;
+impl Connections for NobodyConnected {
+    fn is_connected(&self, _: fed_core::identity::PublicKey) -> bool {
+        false
     }
 }
 
@@ -683,6 +695,34 @@ impl MemoryBucket {
 
 #[async_trait::async_trait]
 impl FleetBucket for MemoryBucket {
+    async fn put_own_result_key(
+        &self,
+        fleet: &str,
+        link: &HubLink,
+        key: &str,
+        expected: Option<u64>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), BucketWriteError> {
+        if self.link(fleet).as_ref() != Some(link) {
+            return Err(BucketWriteError::Unavailable("another link".into()));
+        }
+        let key = (fleet.to_owned(), Bucket::Results, key.to_owned());
+        let mut entries = self.entries.lock().unwrap();
+        let present = entries.get(&key).filter(|entry| entry.bytes.is_some());
+        if present.map(|entry| entry.revision) != expected {
+            return Err(BucketWriteError::Race);
+        }
+        let last = entries.values().map(|entry| entry.revision).max();
+        let entry = BucketEntry {
+            key: key.2.clone(),
+            revision: last.unwrap_or(0) + 1,
+            bytes: value,
+        };
+        entries.insert(key.clone(), entry.clone());
+        let _ = self.updates.send((key, entry));
+        Ok(())
+    }
+
     fn link(&self, _: &str) -> Option<HubLink> {
         Some(self.link.lock().unwrap().clone())
     }

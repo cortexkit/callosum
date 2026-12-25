@@ -303,6 +303,39 @@ async fn next(
 
 #[async_trait::async_trait]
 impl FleetBucket for FleetHub {
+    async fn put_own_result_key(
+        &self,
+        fleet: &str,
+        link: &HubLink,
+        key: &str,
+        expected: Option<u64>,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), BucketWriteError> {
+        let session = self.session(fleet)?;
+        if session.link != *link {
+            return Err(BucketWriteError::Unavailable(
+                "the hub connection changed before the write".into(),
+            ));
+        }
+        let bucket = session.bucket(Bucket::Results);
+        let write = async {
+            match (expected, value) {
+                (None, Some(value)) => bucket.create(key, value).await.map(drop),
+                (Some(expected), Some(value)) => {
+                    bucket.update(key, value, expected).await.map(drop)
+                }
+                (expected, None) => {
+                    let read = bucket.read(key).await?;
+                    if Some(read.position.revision()) != expected {
+                        return Err(Error::WrongLastRevision);
+                    }
+                    bucket.delete_at(&read.position).await.map(drop)
+                }
+            }
+        };
+        session.request(write).await.map_err(map_cas)
+    }
+
     fn link(&self, fleet: &str) -> Option<HubLink> {
         let session = self.session(fleet).ok()?;
         (!session.is_over()).then_some(session.link)

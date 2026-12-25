@@ -69,8 +69,9 @@ pub(crate) struct SharedStanding {
     pub outside: bool,
     pub catching_up: Option<CatchingUp>,
     pub hub: ConnectedHub,
-    /// The account of the return has no other computer. Known only while catching up.
-    pub only_computer: bool,
+    /// The other computers in the account of the return. `None` if that isn't known, and while
+    /// this computer isn't catching up.
+    pub other_computers: Option<Vec<PublicKey>>,
 }
 
 /// The vault's last answer about the group in this run: `Some(None)` for "in no group", and
@@ -147,17 +148,21 @@ fn own_key(conn: &rusqlite::Connection) -> rusqlite::Result<Option<PublicKey>> {
     Ok(own.and_then(|own| PublicKey::from_hex(&own).ok()))
 }
 
-/// Whether the account of the return has no other computer. No list, one from before the
-/// sign-in, and one of a different account all mean "not known", which counts as no.
-fn is_only_computer(conn: &rusqlite::Connection, state: &CatchingUp) -> rusqlite::Result<bool> {
+/// The other computers in the account of the return, by its device list. No list, one from before
+/// the sign-in, and one of a different account all mean "not known".
+fn other_computers(
+    conn: &rusqlite::Connection,
+    state: &CatchingUp,
+) -> rusqlite::Result<Option<Vec<PublicKey>>> {
     let in_its_account =
         read_field(conn, "account_id")?.is_some_and(|account| account == state.account_id.as_str());
     let Some(own) = own_key(conn)?.filter(|_| state.list_is_known && in_its_account) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !super::pairing::bound(conn)? {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut others = Vec::new();
     let mut query = conn.prepare_cached(
         "SELECT d.peer_pubkey_hex, p.capabilities FROM qr_account_devices d
          LEFT JOIN rdv_registry_platform p USING (peer_pubkey_hex)
@@ -167,13 +172,17 @@ fn is_only_computer(conn: &rusqlite::Connection, state: &CatchingUp) -> rusqlite
     while let Some(row) = rows.next()? {
         // A computer counts as another one even if it isn't paired here: the person may have
         // taken permissions away on it.
+        let key: String = row.get(0)?;
         if super::rendezvous::registry_row_serves(row, 1)?
-            && !super::rendezvous::rdv_is_tombstoned_conn(conn, &row.get::<_, String>(0)?)?
+            && !super::rendezvous::rdv_is_tombstoned_conn(conn, &key)?
         {
-            return Ok(false);
+            let Ok(key) = PublicKey::from_hex(&key) else {
+                return Ok(None);
+            };
+            others.push(key);
         }
     }
-    Ok(true)
+    Ok(Some(others))
 }
 
 /// Note that a device list of the account in force was stored in this transaction. `complete` is
@@ -252,15 +261,15 @@ impl FedStore {
     ) -> Result<SharedStanding, StoreError> {
         self.store.with_read(|conn| {
             let catching_up = catching_up(conn)?;
-            let only_computer = match &catching_up {
-                Some(state) => is_only_computer(conn, state)?,
-                None => false,
+            let other_computers = match &catching_up {
+                Some(state) => other_computers(conn, state)?,
+                None => None,
             };
             Ok(SharedStanding {
                 outside: is_outside(conn)?,
                 catching_up,
                 hub: connected_hub(conn, connected)?,
-                only_computer,
+                other_computers,
             })
         })
     }

@@ -9,7 +9,7 @@ use super::{
 use p256::ecdsa::Signature;
 
 /// A container whose signer says `named`, made with `key`.
-fn signed(
+pub(super) fn signed(
     record: &Record,
     named: &p256::ecdsa::SigningKey,
     key: &p256::ecdsa::SigningKey,

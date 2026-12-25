@@ -5212,15 +5212,17 @@ current fleet. Connected Devices then sends it by these rules:
 - **After a return** Connected Devices reads the whole record bucket afresh and sends it
   again, also if you heard it before. As always, you must have answered that reading's
   revokes, denies, lifts and settings first.
-- **After a return by a sign-in,** a reading of *another* computer's hub counts. A reading
-  of this computer's *own* hub doesn't: its records are as old as the removal. You then get
-  records, but no "caught up", until the computer is connected to another computer's hub.
-  If Connected Devices can't tell whose hub the connection goes to, it doesn't count either.
-- **If this is the only computer in the account,** its own hub counts at once. Only the
+- **After a return by a sign-in,** the reading counts only if the hub certainly has what the
+  other computers did meanwhile. The hub alone can't say so. This computer's own hub is as old
+  as the removal, and the owner of another hub can have been away as well. So the computer asks
+  the others ([below](#how-a-returned-computer-asks-the-others)), and until enough of them have
+  answered you get records, but no "caught up". If Connected Devices can't tell whose hub the
+  connection goes to, it doesn't count either.
+- **If this is the only computer in the account,** its hub counts at once. Only the
   account's signed device list can say so, and only one that arrived after the sign-in and
   whose rows could all be read.
-- **Once every ready guard was told,** the waiting is over, and the computer's own hub counts
-  again as on any other computer.
+- **Once every ready guard was told,** the waiting is over, and any hub counts again as on
+  any other computer.
 
 The waiting survives a restart. A trust backup doesn't carry it. A new removal ends it, because
 the computer is outside again, and a later return starts it anew. A sign-in to a different
@@ -5229,7 +5231,61 @@ computer never had that group's records, so there is nothing old to mistake for 
 
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
-when it's joined with your other computers."
+when this computer has heard from another one of yours that has the newest version."
+
+#### How a returned computer asks the others
+
+A returned computer asks with a key in the `fleet-record-results` bucket of the hub that it
+reads, whether that is its own hub or another computer's. The keys stand next to the results:
+
+| Key | Written and deleted by | Meaning |
+| --- | --- | --- |
+| `catch-up.<box id of the returned computer>` | the returned computer | "I was away. Put on this hub what you have." |
+| `catch-up-<box id of the returned computer>.<box id of the answering computer>` | the answering computer | "Everything that I have is on this hub." |
+
+Both have the value `{"nonce":"<32 lowercase hex>"}`, in exactly this form. The nonce is new
+for each return, so an answer to an earlier return doesn't count. A box id is a computer's
+machine id, 32 lowercase hex characters. The hub lets a computer write only those keys of this
+bucket that end in its own box id, so no computer can answer for another one.
+
+**Answering.** A computer that sees such a request first puts on the hub what the hub lacks:
+the revokes, denies and lifts that it has seen, then the records that its guards hold
+(`fleet.records_held`), then its own revokes and denies that still wait for a signature. Then
+it answers. If the hub didn't confirm one of these writes, if a guard didn't answer or wasn't
+ready, or if the connection changed meanwhile, it doesn't answer and starts again after a
+while. It answers a nonce once, and deletes its answer when the request is gone or has another
+nonce. An answer that is left over because its computer was off does no harm. A computer that is
+outside its account doesn't answer.
+
+**Which answers are enough.** An answer says "my records are here", not "and nobody has more":
+the computer that answers can have been away, too. It then has a request of its own on the same
+hub, and writes that before its first answer. An answer from a computer *without* a request is
+one from a computer that wasn't away, or that has caught up since. The returned computer needs
+one of these two:
+
+- at least one answer from a computer without a request, or
+- an answer from every other computer in the account's device list, if all of them have a
+  request. Then all of them were away, and nobody can know more than they do together.
+
+On its own hub it also needs an answer from every computer that is connected to it now and uses
+that hub. A computer that is off isn't waited for: it brings its records when it comes back, as
+to any other hub. When it has these answers, the returned computer reads the whole record bucket
+again, and that reading leads to `fleet.records_caught_up`, if the same still holds at that
+moment. Then, and also when a new removal ends the waiting, it deletes its own answers and after
+them its request.
+
+An example with three computers. A and B were removed and are back, and B uses A's hub. C wasn't
+away, took a permission away meanwhile, and is off now. A and B answer each other, but both have
+a request, so both go on waiting. If C comes, it puts its revoke on A's hub and answers, and A
+and B are done once their guards have answered that revoke. If the person removes C from the
+account instead, A and B are the only ones, both were away, and both are done.
+
+A Connected Devices without this never answers, so a returned computer waits until one of the
+others has the newest version.
+
+**Keys that begin with `catch-up` aren't results.** Whoever reads this bucket passes over them,
+whatever their form or value is, and never counts them as a broken result. The bucket
+`fleet-records` has no such keys.
 
 ### Second keys in the key book
 
@@ -5455,4 +5511,5 @@ the test-vector set that publishes them.
 | `app-version-v1` | Added the optional `app_version` to the rows of phones, simulators and apps in `callosum.devices_read` and `callosum.devices_watch`: the version that the device named last, and when. Rows without it keep their bytes. |
 | `leaf-bridge-away-v1` | Added `detail.reason` to `fed_bridge_unsupported` of `callosum.leaf_bridge_open` while there is no session with the hub. The code is unchanged. |
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
+| Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
