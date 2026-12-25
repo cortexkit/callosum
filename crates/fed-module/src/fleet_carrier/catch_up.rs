@@ -4,8 +4,8 @@
 //! mean that nothing which was taken away elsewhere can still be missing here. While this
 //! computer stands outside the shared permissions nothing is said. After its return a reading of
 //! the record bucket (a "cut" in this module) counts only if the hub certainly has what the other
-//! computers did meanwhile. No hub has that by itself: this computer's own one is as old as its
-//! removal, and the owner of another one can have been away as well.
+//! computers did meanwhile. No hub has that by itself: this computer's own hub is as old as its
+//! removal, and the owner of another hub can have been away as well.
 //!
 //! So the returned computer asks for it with a line in the result bucket of the hub that it
 //! reads, `catch-up.<its box id>`, and each other computer answers there with

@@ -521,7 +521,7 @@ where
         ("a computer that was paired without a name", unnamed),
         ("a computer that was paired with a name", named),
     ] {
-        // A lost key breaks another rule.
+        // A store that lost the key breaks `a_grant_saves_the_key_and_deletes_the_receipt`.
         let is_kept = is_saved(&rule, &*store, target);
         let name = machine_name(&rule, &*store, target);
         rule.check(name == Some(own) || !is_kept, || {

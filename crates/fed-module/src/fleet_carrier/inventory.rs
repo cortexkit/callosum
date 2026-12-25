@@ -607,7 +607,7 @@ pub(super) fn judge_removal(
     bytes: &[u8],
 ) -> Option<bool> {
     let record = decode_record(bytes).filter(|record| is_removal(record.kind()))?;
-    // The library looks at the signature only for a computer that the record names.
+    // `cortexkit-fleet-records` looks at the signature only for a computer that the record names.
     let machine = match Meta::from_record(&record)?.computers {
         Some(Computers::Listed(ids)) => ids.first()?,
         _ => own,

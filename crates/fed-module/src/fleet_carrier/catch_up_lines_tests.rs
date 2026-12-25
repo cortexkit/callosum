@@ -498,7 +498,7 @@ async fn the_lines_go_when_a_new_removal_ends_the_catching_up() {
     other.stop().await;
 }
 
-/// A version that doesn't know the lines gives every entry to `Results::observe`.
+/// A Callosum from before these lines gives every entry to `Results::observe`.
 #[test]
 fn a_reader_of_results_passes_over_the_lines() {
     let fixture = Fixture::new();
