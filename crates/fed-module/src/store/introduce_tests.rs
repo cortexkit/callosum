@@ -938,6 +938,43 @@ fn a_person_can_introduce_again_and_unpairing_ends_it() {
     assert!(made(&rig).is_empty());
 }
 
+/// The person confirmed only the pairing by code, and that one is over.
+#[test]
+fn a_computer_that_came_back_through_an_introduction_needs_the_question_about_the_hub() {
+    use crate::hub::AfterPairingChoice;
+    let (a, c) = (key(0x0a), key(0x0c));
+    let rig = Rig::new(&[a, c]);
+    let own = rig.own().fingerprint();
+    rig.store().hub_set_self_unconfirmed(&own).unwrap();
+    let choose = || {
+        // It has said that it is its own hub.
+        rig.sql(
+            "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)",
+            &[&c.to_hex(), &c.fingerprint()],
+        );
+        rig.store()
+            .hub_set_after_pairing(&own, Some(c), now_unix_ms())
+            .unwrap()
+    };
+    let generation = rig.pair_by_code(a, &machine(0xa0), ALL);
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    rig.unpair(c);
+    let at = ReceivedId {
+        introducer: a,
+        generation,
+        id: [1; 16],
+    };
+    assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON);
+    rig.answer(at, QuestionAnswer::Yes);
+    assert_eq!(rig.commit(at).granted, Some(c));
+    assert_eq!(choose(), AfterPairingChoice::ConfirmationRequired);
+
+    // The same computer, paired by code again.
+    rig.unpair(c);
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    assert_eq!(choose(), AfterPairingChoice::Chosen);
+}
+
 #[test]
 fn a_removed_introducer_still_names_the_computers_that_came_through_it() {
     let (rig, a, c, at) = receiver();

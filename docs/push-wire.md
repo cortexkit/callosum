@@ -4613,19 +4613,28 @@ pairing. It goes through only if all of this is true:
   through an introduction (fed-wire §3.12) doesn't count.
 - This computer is still its own hub by its very first choice.
 - No other computer has joined it.
+- The other computer has announced that it is its own hub. If it has announced
+  nothing yet, or uses a third computer, a person decides.
+- The pairing that the person confirmed is the one that exists now. A computer that
+  was unpaired and then came back through an introduction doesn't count.
+- This computer's safety level is known and isn't Locked. At Locked only the
+  Alfonso app may change the hub, and the question is what checks that.
 
 Callosum can't tell whether this computer has a Fonso, project or workspace of its
 own. A caller sends `after_pairing` only if it has checked that there is none.
 
 `{"self":true,"after_pairing":true}` steps back to this computer. It goes through
-only if this computer has just joined the other one in this way, the other one
-names this computer as its hub, and the same five minutes haven't passed. Two
-computers that join each other at the same moment need that: one of them steps back.
+only if this computer has just joined the other one in this way, that is, with
+`after_pairing`, the other one names this computer as its hub, the same five minutes
+of the same pairing haven't passed, and the safety level isn't Locked. A choice that
+a person confirmed is never taken back without a question. Two computers that join
+each other at the same moment need the step back: one of them takes it.
 
 `after_pairing` never prompts. If the pairing doesn't cover the choice, the answer is
 `fed_hub_confirmation_required` and nothing changes; the caller can then ask in the
-ordinary way, without `after_pairing`. If the choice is already in place, the answer
-is `{}`. `after_pairing` is valid only as `true` with exactly one of `fingerprint` and
+ordinary way, without `after_pairing`. At the safety level Locked, or if the level
+can't be read, that is always the answer. Otherwise, if the choice is already in
+place, the answer is `{}`. `after_pairing` is valid only as `true` with exactly one of `fingerprint` and
 `self: true`; all other uses return `fed_bad_request`. A Connected Devices that takes
 it has `hub-set-after-pairing/v1` in its manifest's `capabilities.provides`. An older
 one refuses it with `fed_bad_request`.

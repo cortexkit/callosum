@@ -151,6 +151,7 @@ const WAITING_CARD_SCHEMA: u32 = 107;
 const TAP_KEY_SCHEMA: u32 = 108;
 const FLEET_DENY_SCHEMA: u32 = 109;
 const INTRODUCTIONS_SCHEMA: u32 = 110;
+const HUB_AFTER_PAIRING_SCHEMA: u32 = 111;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 

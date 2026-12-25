@@ -7,7 +7,8 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // Both legacy fixtures begin with the current schema, then rewind the
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
-        "DROP TRIGGER introductions_roster_delete;
+        "ALTER TABLE hub DROP COLUMN after_pairing;
+         DROP TRIGGER introductions_roster_delete;
          DROP TRIGGER introductions_roster_repair;
          DROP TRIGGER introductions_roster_withdrawn;
          DROP TRIGGER introductions_tombstone;
