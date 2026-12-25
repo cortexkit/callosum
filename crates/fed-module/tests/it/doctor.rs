@@ -59,6 +59,7 @@ fn doctor_v1_conformance() {
             "output.valid",
             "check.read_only",
             "check.full",
+            "check.unasked_members",
             "fix.stale_digest",
             "fix.module_running",
             "fix.no_presence_prompt",

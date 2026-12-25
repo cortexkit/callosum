@@ -14,13 +14,13 @@ use std::{
 
 use cortexkit_doctor::{
     module::{self, CheckError, FixOutcome, PreflightError},
+    store::{Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, Severity,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
 
-const STORE_IN_USE_SUMMARY: &str = "Connected Devices' store is in use, so this check skipped it.";
 const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so it won't start. Restore Connected Devices from Backup & Restore in Alfonso.";
 const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
 const STORE_WAL_LARGE_SUMMARY: &str = "Connected Devices' store has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
@@ -83,7 +83,6 @@ fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
 struct DoctorPaths {
     store: PathBuf,
     wal: PathBuf,
-    shm: PathBuf,
     retirements: PathBuf,
     catalog: PathBuf,
 }
@@ -94,7 +93,6 @@ impl DoctorPaths {
         let store = module_dir.join("store.db");
         Self {
             wal: module_dir.join("store.db-wal"),
-            shm: module_dir.join("store.db-shm"),
             retirements: module_dir.join(store::ROSTER_RETIREMENTS_JOURNAL),
             catalog: module_dir.join(store::ENGRAM_CATALOG),
             store,
@@ -105,86 +103,20 @@ impl DoctorPaths {
 fn check_at(data_home: &Path, mode: Mode) -> Vec<Finding> {
     let paths = DoctorPaths::new(data_home);
     let mut findings = Vec::new();
-    let store_metadata = match fs::symlink_metadata(&paths.store) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => {
-            findings.push(no_fix_finding(
-                "store.unreadable",
-                Severity::Error,
-                STORE_UNREADABLE_SUMMARY,
-                Vec::new(),
-            ));
-            check_non_store_findings(&paths, true, &mut findings);
-            return findings;
-        }
-    };
 
-    let Some(store_metadata) = store_metadata else {
-        check_non_store_findings(&paths, false, &mut findings);
-        return findings;
-    };
-
-    let in_use = sidecar_present(&paths.wal) || sidecar_present(&paths.shm);
-    if in_use {
-        findings.push(no_fix_finding(
-            "store.in_use",
-            Severity::Info,
-            STORE_IN_USE_SUMMARY,
-            Vec::new(),
-        ));
-    }
-
-    let mut connection = None;
-    let mut store_version = None;
-    if !in_use {
-        if !store_metadata.is_file() || !has_sqlite_header(&paths.store) {
-            findings.push(no_fix_finding(
-                "store.unreadable",
-                Severity::Error,
-                STORE_UNREADABLE_SUMMARY,
-                Vec::new(),
-            ));
-        } else {
-            match open_immutable(&paths.store) {
-                Ok(opened) => match store::current_schema_version(&opened) {
-                    Ok(version) => {
-                        store_version = Some(version);
-                        if version as usize > STORE_SCHEMA_VERSION {
-                            findings.push(no_fix_finding(
-                                "store.newer_than_program",
-                                Severity::Error,
-                                STORE_NEWER_SUMMARY,
-                                vec![
-                                    evidence(
-                                        "store_version",
-                                        EvidenceValue::Version(version.to_string()),
-                                    ),
-                                    evidence(
-                                        "build_version",
-                                        EvidenceValue::Version(STORE_SCHEMA_VERSION.to_string()),
-                                    ),
-                                ],
-                            ));
-                        }
-                        connection = Some(opened);
-                    }
-                    Err(_) => findings.push(no_fix_finding(
-                        "store.unreadable",
-                        Severity::Error,
-                        STORE_UNREADABLE_SUMMARY,
-                        Vec::new(),
-                    )),
-                },
-                Err(_) => findings.push(no_fix_finding(
-                    "store.unreadable",
-                    Severity::Error,
-                    STORE_UNREADABLE_SUMMARY,
-                    Vec::new(),
-                )),
+    // Leftover `-wal` and `-shm` files say nothing about whether the store is in
+    // use. `Store` asks the operating system before and after reading and hands
+    // back a URI that changes no file, or the finding to report when it won't read.
+    let (mut store_quick, store_full) =
+        match Store::new(&paths.store).read(|uri| read_store(uri, &paths.store, mode)) {
+            Ok(None) => {
+                check_non_store_findings(&paths, false, &mut findings);
+                return findings;
             }
-        }
-    }
+            Ok(Some(readings)) => readings,
+            Err(not_read) => (vec![not_read.finding()], Vec::new()),
+        };
+    findings.append(&mut store_quick);
 
     if let Some(wal_bytes) =
         regular_file_len(&paths.wal).filter(|bytes| *bytes >= WAL_LARGE_THRESHOLD_BYTES)
@@ -198,47 +130,93 @@ fn check_at(data_home: &Path, mode: Mode) -> Vec<Finding> {
     }
 
     check_non_store_findings(&paths, true, &mut findings);
+    findings.extend(store_full);
+    findings
+}
 
+/// Reads what the store says about itself through `Store`'s URI and returns its
+/// `(quick, full)` findings. The connection closes before this returns so that
+/// `Store` re-checks the store afterwards with nothing of ours holding it open;
+/// if that re-check finds a holder or a changed file, `Store` discards both lists.
+fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Finding>) {
+    // Checked before opening SQLite: closing a separate file descriptor would
+    // also release this process's POSIX locks on the store.
+    if !has_sqlite_header(store_path) {
+        return (vec![store_unreadable_finding()], Vec::new());
+    }
+
+    let opened = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .and_then(|connection| {
+        connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        connection.execute_batch(READ_PRAGMAS)?;
+        Ok(connection)
+    });
+    let Ok(connection) = opened else {
+        return (vec![store_unreadable_finding()], Vec::new());
+    };
+    let Ok(version) = store::current_schema_version(&connection) else {
+        drop(connection);
+        return (vec![store_unreadable_finding()], Vec::new());
+    };
+
+    let mut quick = Vec::new();
+    if version as usize > STORE_SCHEMA_VERSION {
+        quick.push(no_fix_finding(
+            "store.newer_than_program",
+            Severity::Error,
+            STORE_NEWER_SUMMARY,
+            vec![
+                evidence("store_version", EvidenceValue::Version(version.to_string())),
+                evidence(
+                    "build_version",
+                    EvidenceValue::Version(STORE_SCHEMA_VERSION.to_string()),
+                ),
+            ],
+        ));
+    }
+
+    let mut full = Vec::new();
     if mode == Mode::Full {
-        if let Some(connection) = connection {
-            if integrity_failed(&connection) {
-                findings.push(no_fix_finding(
-                    "store.corrupt",
-                    Severity::Error,
-                    STORE_CORRUPT_SUMMARY,
-                    Vec::new(),
-                ));
-            }
-            // A newer schema may have changed the audit tables. This build can
-            // verify only the schema it knows, while SQLite's integrity check
-            // remains meaningful for either version.
-            if store_version.is_some_and(|version| version as usize <= STORE_SCHEMA_VERSION) {
-                match store::verify_audit_chain_connection(&connection) {
-                    Ok(AuditChainState::BrokenAt { row_id }) => {
-                        let audit_evidence = u64::try_from(row_id).map_or_else(
-                            |_| Vec::new(),
-                            |row| numeric_evidence("row_id", EvidenceValue::Count(row)),
-                        );
-                        findings.push(no_fix_finding(
-                            "audit.chain_broken",
-                            Severity::Error,
-                            AUDIT_CHAIN_BROKEN_SUMMARY,
-                            audit_evidence,
-                        ));
-                    }
-                    Ok(_) => {}
-                    Err(_) => findings.push(no_fix_finding(
+        if integrity_failed(&connection) {
+            full.push(no_fix_finding(
+                "store.corrupt",
+                Severity::Error,
+                STORE_CORRUPT_SUMMARY,
+                Vec::new(),
+            ));
+        }
+        // A newer schema may have changed the audit tables. This build can
+        // verify only the schema it knows, while SQLite's integrity check
+        // remains meaningful for either version.
+        if (version as usize) <= STORE_SCHEMA_VERSION {
+            match store::verify_audit_chain_connection(&connection) {
+                Ok(AuditChainState::BrokenAt { row_id }) => {
+                    let audit_evidence = u64::try_from(row_id).map_or_else(
+                        |_| Vec::new(),
+                        |row| numeric_evidence("row_id", EvidenceValue::Count(row)),
+                    );
+                    full.push(no_fix_finding(
                         "audit.chain_broken",
                         Severity::Error,
                         AUDIT_CHAIN_BROKEN_SUMMARY,
-                        Vec::new(),
-                    )),
+                        audit_evidence,
+                    ));
                 }
+                Ok(_) => {}
+                Err(_) => full.push(no_fix_finding(
+                    "audit.chain_broken",
+                    Severity::Error,
+                    AUDIT_CHAIN_BROKEN_SUMMARY,
+                    Vec::new(),
+                )),
             }
         }
     }
-
-    findings
+    drop(connection);
+    (quick, full)
 }
 
 fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &mut Vec<Finding>) {
@@ -290,15 +268,6 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
     }
 }
 
-fn sidecar_present(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        // An inaccessible sidecar cannot prove that opening SQLite is safe.
-        Err(_) => true,
-    }
-}
-
 fn regular_file_len(path: &Path) -> Option<u64> {
     fs::symlink_metadata(path)
         .ok()
@@ -307,8 +276,9 @@ fn regular_file_len(path: &Path) -> Option<u64> {
 }
 
 /// Read the complete SQLite header, including the `user_version` bytes at
-/// 60–63. Callosum's serving schema version is instead recorded in its schema
-/// table and is read through the immutable connection.
+/// 60–63. A zero-length file is accepted by SQLite as an empty database, so
+/// check the header bytes explicitly. Callosum's serving schema version is
+/// recorded in its schema table and is read through the read-only connection.
 fn has_sqlite_header(path: &Path) -> bool {
     let mut header = [0_u8; 100];
     File::open(path)
@@ -317,26 +287,12 @@ fn has_sqlite_header(path: &Path) -> bool {
         && header[..16] == b"SQLite format 3\0"[..]
 }
 
-/// SQLite URI escaping keeps query delimiters in real paths from changing the
-/// immutable flag. Encoded paths also work for Windows drive letters and for
-/// Unix names that are not UTF-8.
-fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
-    use std::fmt::Write as _;
-
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'.' | b'_' | b'-') {
-            uri.push(char::from(byte));
-        } else {
-            write!(uri, "%{byte:02X}").expect("writing to a String cannot fail");
-        }
-    }
-    uri.push_str("?immutable=1");
-    Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+fn store_unreadable_finding() -> Finding {
+    no_fix_finding(
+        "store.unreadable",
+        Severity::Error,
+        STORE_UNREADABLE_SUMMARY,
+        Vec::new(),
     )
 }
 

@@ -1,6 +1,12 @@
 use super::*;
 use crate::store::{AuditEvent, FedStore, TestDir};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Write},
+    process::{Child, Command, Stdio},
+    time::SystemTime,
+};
 
 struct Fixture {
     _temp: TestDir,
@@ -69,6 +75,164 @@ fn evidence_value<'a>(finding: &'a Finding, name: &str) -> &'a EvidenceValue {
         .value()
 }
 
+fn shm_path(store: &Path) -> PathBuf {
+    let mut path = store.as_os_str().to_os_string();
+    path.push("-shm");
+    PathBuf::from(path)
+}
+
+/// Files and directories in `folder` with their bytes and modification times,
+/// so a test can tell that a check created, removed or rewrote nothing.
+/// Contents are `None` only where Windows refuses to read bytes that another
+/// process holds a lock on.
+fn folder_snapshot(folder: &Path) -> BTreeMap<PathBuf, (Option<SystemTime>, Option<Vec<u8>>)> {
+    let mut paths: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.push(folder.to_path_buf());
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|path| {
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let contents = if metadata.is_dir() {
+                Some(Vec::new())
+            } else {
+                match fs::read(&path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) if cfg!(windows) && error.raw_os_error() == Some(33) => None,
+                    Err(error) => panic!("{}: {error}", path.display()),
+                }
+            };
+            (path, (metadata.modified().ok(), contents))
+        })
+        .collect()
+}
+
+const HOLDER_ROLE_ENV: &str = "CK_CALLOSUM_DOCTOR_HOLDER_ROLE";
+const HOLDER_STORE_ENV: &str = "CK_CALLOSUM_DOCTOR_HOLDER_STORE";
+const HOLDER_TEST_NAME: &str = "doctor::tests::doctor_store_holder_process";
+
+fn holder_command(role: &str, store: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", HOLDER_TEST_NAME, "--nocapture"])
+        .env(HOLDER_ROLE_ENV, role)
+        .env(HOLDER_STORE_ENV, store);
+    command
+}
+
+/// Runs a store holder in a separate process, because lock checks on Unix and
+/// Windows do not report a lock that this same process holds.
+struct HolderProcess {
+    child: Child,
+    // Kept open until after the child exits so it never sees a broken pipe.
+    _stdout: std::process::ChildStdout,
+}
+
+impl HolderProcess {
+    fn start(role: &str, store: &Path) -> Self {
+        let mut child = holder_command(role, store)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap();
+            assert!(read > 0, "holder {role} exited before it became ready");
+            // Skip the test harness's own stdout lines before our marker.
+            if line.trim() == "ready" {
+                break;
+            }
+        }
+        Self {
+            child,
+            _stdout: reader.into_inner(),
+        }
+    }
+
+    fn stop(mut self) {
+        drop(self.child.stdin.take());
+        assert!(
+            self.child.wait().unwrap().success(),
+            "holder did not exit cleanly"
+        );
+    }
+}
+
+impl Drop for HolderProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts a process that opens the store in WAL mode, commits a row and exits
+/// without closing its connection, leaving `-wal` and `-shm` behind with nobody
+/// holding them.
+fn leave_sidecars_from_exited_process(store: &Path) {
+    let output = holder_command("exit-with-wal", store)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "exited-store child failed: {output:?}"
+    );
+}
+
+/// Not a test of its own: other tests re-run this test binary as a child
+/// process in the role named by `HOLDER_ROLE_ENV`.
+#[test]
+fn doctor_store_holder_process() {
+    let Ok(role) = std::env::var(HOLDER_ROLE_ENV) else {
+        return;
+    };
+    let store_path = PathBuf::from(std::env::var_os(HOLDER_STORE_ENV).unwrap());
+    match role.as_str() {
+        // Holds the module's exclusive lease and its store open.
+        "module" => {
+            let store = FedStore::open(&descriptor(&store_path)).unwrap();
+            println!("ready");
+            std::io::stdout().flush().unwrap();
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            drop(store);
+        }
+        // A person with `sqlite3` or a backup: SQLite open, no module lease.
+        "sqlite" => {
+            let connection = Connection::open(&store_path).unwrap();
+            connection
+                .execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
+                .unwrap();
+            println!("ready");
+            std::io::stdout().flush().unwrap();
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            connection.execute_batch("ROLLBACK;").unwrap();
+        }
+        // Commits to `-wal` and exits without closing SQLite, so no clean-up
+        // checkpoint or `-wal` removal runs.
+        "exit-with-wal" => {
+            let connection = Connection::open(&store_path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL;
+                     CREATE TABLE IF NOT EXISTS doctor_leftover_wal(value INTEGER);
+                     INSERT INTO doctor_leftover_wal VALUES (1);",
+                )
+                .unwrap();
+            std::process::exit(0);
+        }
+        _ => panic!("unknown holder role {role}"),
+    }
+}
+
 #[test]
 fn fresh_install_has_no_findings() {
     let fixture = Fixture::new("fresh");
@@ -95,16 +259,174 @@ fn unreadable_store_is_reported_only_when_the_header_is_not_sqlite() {
 }
 
 #[test]
-fn sidecars_suppress_all_sqlite_opens_and_deep_findings() {
-    let fixture = Fixture::migrated("in-use");
-    fs::write(&fixture.paths.wal, b"active").unwrap();
-    fs::write(&fixture.paths.shm, b"active").unwrap();
-    // A bad header and an inserted future schema would both be observed if the
-    // doctor incorrectly opened the database after seeing the sidecars.
-    fs::write(&fixture.paths.store, b"not a sqlite store").unwrap();
+fn leftover_sidecars_from_an_ended_process_do_not_hide_a_sound_store() {
+    let fixture = Fixture::migrated("leftover-sound");
+    leave_sidecars_from_exited_process(&fixture.paths.store);
 
+    let wal_len = fs::metadata(&fixture.paths.wal).unwrap().len();
+    assert!(wal_len > 0, "leftover -wal must hold committed frames");
+    assert!(shm_path(&fixture.paths.store).exists());
+
+    let module_dir = fixture.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
+    assert!(fixture.check(Mode::Quick).is_empty());
+    assert!(fixture.check(Mode::Full).is_empty());
+    assert_eq!(folder_snapshot(module_dir), before);
+}
+
+#[test]
+fn leftover_sidecars_from_an_ended_process_do_not_hide_store_damage() {
+    // Header damage is reported as `store.unreadable` in quick and full modes.
+    // Leave sidecars behind first and keep the file over 512 bytes so `Store`
+    // still hands out its log-reading URI rather than refusing on sizes.
+    let header_damage = Fixture::migrated("leftover-header-damage");
+    leave_sidecars_from_exited_process(&header_damage.paths.store);
+    {
+        use std::io::Seek as _;
+        let mut store = fs::OpenOptions::new()
+            .write(true)
+            .open(&header_damage.paths.store)
+            .unwrap();
+        assert!(store.metadata().unwrap().len() >= 512);
+        store.seek(std::io::SeekFrom::Start(0)).unwrap();
+        std::io::Write::write_all(&mut store, b"not a sqlite store").unwrap();
+    }
+
+    assert!(fs::metadata(&header_damage.paths.wal).unwrap().len() > 0);
+    assert!(shm_path(&header_damage.paths.store).exists());
+    let module_dir = header_damage.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
+
+    let quick_with = header_damage.check(Mode::Quick);
+    let full_with = header_damage.check(Mode::Full);
+    assert_eq!(ids(&quick_with), vec!["store.unreadable"], "{quick_with:?}");
+    assert_eq!(full_with, quick_with);
+    assert_eq!(folder_snapshot(module_dir), before);
+
+    fs::remove_file(&header_damage.paths.wal).unwrap();
+    fs::remove_file(shm_path(&header_damage.paths.store)).unwrap();
+    assert_eq!(header_damage.check(Mode::Quick), quick_with);
+    assert_eq!(header_damage.check(Mode::Full), full_with);
+
+    // Payload page damage keeps the schema readable and fails integrity_check.
+    let page_damage = Fixture::migrated("leftover-payload-damage");
+    let (page_size, payload_leaf) = {
+        let connection = Connection::open(&page_damage.paths.store).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE doctor_payload(payload TEXT);
+                 WITH RECURSIVE n(value) AS (
+                     VALUES(1) UNION ALL SELECT value + 1 FROM n WHERE value < 200
+                 )
+                 INSERT INTO doctor_payload
+                 SELECT printf('%0512d', value) FROM n;",
+            )
+            .unwrap();
+        let page_size: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let payload_leaf: i64 = connection
+            .query_row(
+                "SELECT pageno FROM dbstat
+                 WHERE name = 'doctor_payload' AND pagetype = 'leaf' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (page_size, payload_leaf)
+    };
+    {
+        let mut store = fs::OpenOptions::new()
+            .write(true)
+            .open(&page_damage.paths.store)
+            .unwrap();
+        std::io::Seek::seek(
+            &mut store,
+            std::io::SeekFrom::Start(u64::try_from((payload_leaf - 1) * page_size).unwrap()),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut store, &[0xff; 32]).unwrap();
+    }
+
+    let full_without = page_damage.check(Mode::Full);
+    assert_eq!(
+        ids(&full_without),
+        vec!["store.corrupt"],
+        "{full_without:?}"
+    );
+
+    leave_sidecars_from_exited_process(&page_damage.paths.store);
+    assert!(fs::metadata(&page_damage.paths.wal).unwrap().len() > 0);
+    assert!(shm_path(&page_damage.paths.store).exists());
+
+    let module_dir = page_damage.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
+    assert_eq!(page_damage.check(Mode::Full), full_without);
+    assert_eq!(folder_snapshot(module_dir), before);
+}
+
+#[test]
+fn store_held_open_is_in_use_and_never_changed() {
+    // Another process holding the module's store and its exclusive lease.
+    let module_held = Fixture::migrated("held-by-module");
+    let holder = HolderProcess::start("module", &module_held.paths.store);
+    let module_dir = module_held.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = module_held.check(mode);
+        assert_eq!(ids(&findings), vec!["store.in_use"], "{findings:?}");
+        let store_in_use = finding(&findings, "store.in_use");
+        assert_eq!(store_in_use.severity(), Severity::Info);
+        assert_eq!(store_in_use.fix().class(), cortexkit_doctor::FixClass::None);
+    }
+    assert_eq!(folder_snapshot(module_dir), before);
+    holder.stop();
+    assert!(module_held.check(Mode::Full).is_empty());
+
+    // Another process holding a SQLite connection open without the lease.
+    let sqlite_held = Fixture::migrated("held-by-sqlite");
+    let holder = HolderProcess::start("sqlite", &sqlite_held.paths.store);
+    let module_dir = sqlite_held.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
+    for mode in [Mode::Quick, Mode::Full] {
+        let findings = sqlite_held.check(mode);
+        assert_eq!(ids(&findings), vec!["store.in_use"], "{findings:?}");
+        assert_eq!(
+            finding(&findings, "store.in_use").severity(),
+            Severity::Info
+        );
+    }
+    assert_eq!(folder_snapshot(module_dir), before);
+    holder.stop();
+    assert!(!ids(&sqlite_held.check(Mode::Full)).contains(&"store.in_use"));
+}
+
+#[test]
+fn store_in_use_suppresses_schema_and_deep_findings() {
+    let fixture = Fixture::migrated("in-use-suppresses-store");
+    let store_version = STORE_SCHEMA_VERSION as u32 + 1;
+    Connection::open(&fixture.paths.store)
+        .unwrap()
+        .execute(
+            "INSERT INTO cortexkit_schema_version VALUES ('fed', ?1, 0)",
+            [store_version],
+        )
+        .unwrap();
+
+    let holder = HolderProcess::start("sqlite", &fixture.paths.store);
+    let module_dir = fixture.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
+
+    // The future schema row would be reported if the store were opened.
     assert_eq!(ids(&fixture.check(Mode::Quick)), vec!["store.in_use"]);
     assert_eq!(ids(&fixture.check(Mode::Full)), vec!["store.in_use"]);
+    assert_eq!(folder_snapshot(module_dir), before);
+
+    holder.stop();
+    assert_eq!(
+        ids(&fixture.check(Mode::Quick)),
+        vec!["store.newer_than_program"]
+    );
 }
 
 #[test]
@@ -135,12 +457,19 @@ fn newer_fed_schema_reports_store_and_build_versions() {
 
 #[test]
 fn large_wal_uses_metadata_and_small_wal_does_not_trigger() {
+    // Neither store has a `-shm` file, so a non-empty `-wal` can't be read
+    // without SQLite creating `-shm`: the store is `store.not_checked`, while
+    // the size warning still comes from file metadata alone.
     let large = Fixture::migrated("large-wal");
     let wal = File::create(&large.paths.wal).unwrap();
     wal.set_len(WAL_LARGE_THRESHOLD_BYTES).unwrap();
     drop(wal);
     let findings = large.check(Mode::Quick);
-    assert_eq!(ids(&findings), vec!["store.in_use", "store.wal_large"]);
+    assert_eq!(ids(&findings), vec!["store.not_checked", "store.wal_large"]);
+    assert_eq!(
+        finding(&findings, "store.not_checked").severity(),
+        Severity::Info
+    );
     assert_eq!(
         evidence_value(finding(&findings, "store.wal_large"), "wal_bytes"),
         &EvidenceValue::Bytes(WAL_LARGE_THRESHOLD_BYTES)
@@ -148,7 +477,12 @@ fn large_wal_uses_metadata_and_small_wal_does_not_trigger() {
 
     let small = Fixture::migrated("small-wal");
     fs::write(&small.paths.wal, b"small").unwrap();
-    assert_eq!(ids(&small.check(Mode::Quick)), vec!["store.in_use"]);
+    let findings = small.check(Mode::Quick);
+    assert_eq!(ids(&findings), vec!["store.not_checked"]);
+    assert_eq!(
+        finding(&findings, "store.not_checked").severity(),
+        Severity::Info
+    );
 }
 
 #[test]
@@ -296,19 +630,15 @@ fn full_check_reports_the_first_broken_audit_row() {
 fn check_does_not_change_the_store_or_create_sidecars() {
     let fixture = Fixture::migrated("read-only");
     fs::remove_file(&fixture.paths.catalog).unwrap();
-    let store_before = fs::read(&fixture.paths.store).unwrap();
-    let journal_before = fs::read(&fixture.paths.retirements).unwrap();
+    let module_dir = fixture.paths.store.parent().unwrap();
+    let before = folder_snapshot(module_dir);
 
     assert_eq!(ids(&fixture.check(Mode::Quick)), vec![ENGRAM_CATALOG_ID]);
     assert_eq!(ids(&fixture.check(Mode::Full)), vec![ENGRAM_CATALOG_ID]);
 
-    assert_eq!(fs::read(&fixture.paths.store).unwrap(), store_before);
-    assert_eq!(
-        fs::read(&fixture.paths.retirements).unwrap(),
-        journal_before
-    );
+    assert_eq!(folder_snapshot(module_dir), before);
     assert!(!fixture.paths.wal.exists());
-    assert!(!fixture.paths.shm.exists());
+    assert!(!shm_path(&fixture.paths.store).exists());
     assert!(!fixture.paths.catalog.exists());
 }
 
@@ -321,7 +651,6 @@ fn sqlite_uri_escapes_path_delimiters() {
 #[test]
 fn summaries_fit_the_wire_limit() {
     for summary in [
-        STORE_IN_USE_SUMMARY,
         STORE_UNREADABLE_SUMMARY,
         STORE_NEWER_SUMMARY,
         STORE_WAL_LARGE_SUMMARY,

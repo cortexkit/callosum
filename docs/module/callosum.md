@@ -65,11 +65,14 @@ because only it creates the store.
 - a damaged record of removed devices;
 - a missing or out-of-date backup description, which restarting Connected
   Devices writes again;
-- whether Connected Devices is running and its store therefore cannot be
-  inspected safely.
+- a store that is or may be in use and so was not inspected, or a store that
+  nobody has in use but that cannot be read without changing its files.
 
 A full doctor check also verifies the store's integrity and the audit log's
 tamper-evident chain. A fresh installation with no store is not a fault.
+Write-ahead log and shared-memory files left behind by a stopped module do not
+keep the store from being checked; the check asks the operating system whether
+anything holds the store open rather than looking for those files.
 
 ### Join your account
 
