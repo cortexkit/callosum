@@ -335,6 +335,14 @@ jobs:
         if: matrix.part == 'programs'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
+      # The user's folder for temporary files is on the system drive, which is
+      # slow to write to. The runner's own folder is on the drive with the
+      # checkout.
+      - name: Put the tests' temporary files on the runner's drive
+        run: |
+          mkdir -p "$RUNNER_TEMP/tests"
+          printf 'TMP=%s\nTEMP=%s\n' "$RUNNER_TEMP\\tests" "$RUNNER_TEMP\\tests" >> "$GITHUB_ENV"
+
       # Daemon-rig suites are ignored and require a sibling ck-subc build;
       # this job runs the non-ignored suite against native Windows APIs.
       - name: Test
