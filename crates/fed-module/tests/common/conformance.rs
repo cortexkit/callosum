@@ -62,6 +62,7 @@ pub(crate) mod serving {
             features: features.iter().map(|feature| feature.to_string()).collect(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
     pub(crate) async fn dial(rig: &ServingPeerRig, params: HelloParams) -> ConformancePeer {
@@ -305,6 +306,7 @@ pub(crate) mod effects {
             features: vec![FEATURE_EFFECTS_V1.into()],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
 

@@ -218,6 +218,7 @@ impl Rig {
             device_name: name.into(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         };
         let (tp, cp) = (hello("target"), hello("confirmer"));
         let (tn, cn) = tokio::join!(
@@ -2201,6 +2202,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
         features: Vec::new(),
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     };
     exchange_hello(&mut stream, &mut noise, &hello)
         .await

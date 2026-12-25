@@ -42,6 +42,7 @@ mod share {
             features: vec![FEATURE_MGMT_V1.to_string(), FEATURE_EFFECTS_V1.to_string()],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
 

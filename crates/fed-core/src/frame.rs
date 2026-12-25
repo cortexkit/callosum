@@ -18,6 +18,7 @@ use serde_json::Value;
 use zeroize::Zeroize as _;
 
 use crate::{
+    app_version::AppVersion,
     bridge::{valid_bridge_id, BRIDGE_REFUSAL_CODES, SESSION_KIND_LEAF_BRIDGE},
     share::{
         never_ran_allowed, valid_share_id, SessionKind, ShareResultKind, SESSION_KIND_SHARE,
@@ -477,6 +478,9 @@ pub struct HelloHeader {
     /// fed-wire §3.11 optional `link_kem`, exactly as received. What it must
     /// hold depends on the sender's Noise role, so the hello exchange checks it.
     pub link_kem: Option<HelloLinkKem>,
+    /// fed-wire §6 optional `app_version`. A malformed one is `None`, as if it
+    /// were absent, and never refuses the hello.
+    pub app_version: Option<AppVersion>,
 }
 
 /// A received `link_kem` (fed-wire §3.11). It carries a secret of this one
@@ -1331,6 +1335,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
             session_kind: obj.get("session_kind").cloned(),
             bridge_id: obj.get("bridge_id").cloned(),
             link_kem,
+            app_version: obj.get("app_version").and_then(AppVersion::from_wire),
         }),
         "share_ready" | "share_call" | "share_result" => {
             parse_share_header(type_name, obj, share_v2)?
@@ -3468,6 +3473,7 @@ mod tests {
             session_kind: None,
             bridge_id: None,
             link_kem: None,
+            app_version: None,
         };
         hello.validate_ranges().expect("baseline valid");
 

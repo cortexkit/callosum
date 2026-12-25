@@ -1,0 +1,493 @@
+{
+  "cases": [
+    {
+      "app_version": {
+        "build": "553",
+        "version": "1.1"
+      },
+      "header": {
+        "app_version": {
+          "build": "553",
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "phone_with_app_version"
+    },
+    {
+      "app_version": {
+        "build": "55555555555555555555555555555555",
+        "version": "1.2.3-beta_4+Example.0123456789A"
+      },
+      "header": {
+        "app_version": {
+          "build": "55555555555555555555555555555555",
+          "version": "1.2.3-beta_4+Example.0123456789A"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "phone_with_longest_app_version"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "phone_without_app_version"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": null,
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_null"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": "1.1 (553)",
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_string"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": 1.1,
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_number"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": [
+          "1.1",
+          "553"
+        ],
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_array"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {},
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_empty_object"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_version_missing"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_build_missing"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553",
+          "channel": "beta",
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_unknown_member"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553",
+          "version": null
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_version_null"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": 553,
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_build_number"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553",
+          "version": ""
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_version_empty"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "",
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_build_empty"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553",
+          "version": "1.1 beta"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_version_space"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553\n",
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_build_newline"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553",
+          "version": "1.1é"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_version_not_ascii"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "553",
+          "version": "111111111111111111111111111111111"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_version_33_characters"
+    },
+    {
+      "app_version": null,
+      "header": {
+        "app_version": {
+          "build": "555555555555555555555555555555555",
+          "version": "1.1"
+        },
+        "device_name": "Example phone",
+        "features": [
+          "mgmt-v1",
+          "effects-v1",
+          "echo-v1"
+        ],
+        "incarnation": "6f0a6e2e-33c1-4d9a-8a55-0b1f7f1c0a01",
+        "keepalive_interval_ms": 15000,
+        "ledger_epoch": "9b1d5c2e-0f3a-4e7b-8c6d-1a2b3c4d5e6f",
+        "max_body_bytes": 16777216,
+        "max_in_flight": 64,
+        "type": "hello",
+        "versions": [
+          1
+        ]
+      },
+      "name": "ignored_build_33_characters"
+    }
+  ]
+}

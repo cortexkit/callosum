@@ -1878,6 +1878,7 @@
             peer_session_kind: Default::default(),
             peer_bridge_id: None,
             quantum_safe: false,
+            peer_app_version: None,
         }
     }
     #[cfg(test)]
@@ -1984,6 +1985,8 @@
             "deferred-v1".into(),
             "future-\u{200b}feature\n".into(),
         ];
+        negotiated.peer_app_version =
+            Some(fed_core::app_version::AppVersion::new("1.1", "553").unwrap());
         let endpoint = RemoteEndpoint::Outbound("192.168.1.33:7841".parse().unwrap());
         let mark = crate::rdv_control::install_test_logger();
         log_settled_hello(&peer, &negotiated, &ours, &endpoint, 12);
@@ -1995,7 +1998,7 @@
         assert_eq!(matching[0].level, tracing::Level::INFO);
         assert_eq!(matching[0].target, "runtime");
         assert_eq!(matching[0].message, format!(
-            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt is_quantum_safe=false hello_ms=12 offered_features={:?} peer_offered_features={:?}",
+            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt is_quantum_safe=false hello_ms=12 app_version=1.1 app_build_version=553 offered_features={:?} peer_offered_features={:?}",
             peer.public_key.fingerprint(),
             r#"["mgmt-v1", "effects-v1"]"#,
             r#"["mgmt-v1", "effects-v1", "on-behalf-v1", "deferred-v1", "future-feature"]"#,
@@ -2011,6 +2014,7 @@
         .collect();
         negotiated.peer_features = ours.features.clone();
         negotiated.peer_offered_features = ours.features.clone();
+        negotiated.peer_app_version = None;
         let mark = crate::rdv_control::install_test_logger();
         log_settled_hello(&peer, &negotiated, &ours, &endpoint, 12);
         let line = crate::rdv_control::test_records_since(mark)
@@ -2020,6 +2024,7 @@
         assert!(line.message.contains(
             r#" features="mgmt-v1, effects-v1, on-behalf-v1" "#
         ), "{}", line.message);
+        assert!(!line.message.contains("app_"), "{}", line.message);
     }
     #[cfg(test)]
     fn outbound_catalog(generation: u64) -> OutboundFrame {

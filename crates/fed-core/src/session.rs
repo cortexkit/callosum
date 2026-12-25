@@ -33,6 +33,7 @@ use tokio::{
 #[cfg(test)]
 use crate::transport::{read_outer_record, write_outer_record};
 use crate::{
+    app_version::AppVersion,
     frame::{
         checked_frame_lengths, encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef,
         EffectStatusKind, EffectStatusListItem, FedFrame, FedHeader, FrameAssembler,
@@ -46,6 +47,8 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+mod app_version_tests;
 mod hello_exchange;
 use hello_exchange::{exchange_hellos, ExchangedHellos, PeerRequirement};
 mod link_kem;
@@ -224,6 +227,10 @@ pub struct NegotiatedSession {
     /// Whether the hellos carried the second key exchange (fed-wire §3.11), so
     /// that everything behind them is under keys that ML-KEM protects as well.
     pub quantum_safe: bool,
+    /// The version that the peer's ordinary hello named (fed-wire §6). It is
+    /// what the peer says about itself, for display only. `None` for every
+    /// other session kind, and when the member was malformed.
+    pub peer_app_version: Option<AppVersion>,
 }
 
 impl NegotiatedSession {
@@ -343,6 +350,7 @@ pub fn encode_share_hello(params: &HelloParams, announce: &HelloAnnouncement) ->
     let mut hello: serde_json::Value =
         serde_json::from_slice(&encode_hello(params, announce)).expect("our hello is JSON");
     hello["session_kind"] = serde_json::Value::String(SESSION_KIND_SHARE.to_string());
+    remove_app_version(&mut hello);
     serde_json::to_vec(&hello).expect("hello serialization cannot fail")
 }
 
@@ -361,6 +369,7 @@ pub fn encode_leaf_bridge_hello(params: &HelloParams, bridge_id: Option<&str>) -
             .expect("our hello is JSON");
     hello["session_kind"] =
         serde_json::Value::String(crate::bridge::SESSION_KIND_LEAF_BRIDGE.to_string());
+    remove_app_version(&mut hello);
     if let Some(bridge_id) = bridge_id {
         assert!(
             crate::bridge::valid_bridge_id(bridge_id),
@@ -369,6 +378,13 @@ pub fn encode_leaf_bridge_hello(params: &HelloParams, bridge_id: Option<&str>) -
         hello["bridge_id"] = serde_json::Value::String(bridge_id.to_string());
     }
     serde_json::to_vec(&hello).expect("hello serialization cannot fail")
+}
+
+/// Only an ordinary hello names the app's version (fed-wire §6).
+fn remove_app_version(hello: &mut serde_json::Value) {
+    if let Some(members) = hello.as_object_mut() {
+        members.remove("app_version");
+    }
 }
 
 /// Our side's hello parameters (profile + store facts).
@@ -387,6 +403,9 @@ pub struct HelloParams {
     /// §3.11). Off, it behaves as a version that doesn't know it: it offers
     /// nothing when it accepts and ignores an offer when it dials.
     pub quantum_safe_link: bool,
+    /// The version of this phone or app. A computer sends none. Only an
+    /// ordinary hello carries it, whatever stands here.
+    pub app_version: Option<AppVersion>,
 }
 
 /// Build our hello header: the negotiation parameters plus the optional
@@ -443,6 +462,9 @@ impl HelloParams {
         }
         if let Some(hub) = &announce.hub {
             hello["hub"] = hub.to_wire();
+        }
+        if let Some(app_version) = &self.app_version {
+            hello["app_version"] = app_version.to_wire();
         }
         serde_json::to_vec(&hello).expect("hello serialization cannot fail")
     }
@@ -1369,6 +1391,9 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         theirs.announcement().map_err(|e| limits(e.to_string()))?
     };
+    let peer_app_version = theirs
+        .app_version
+        .filter(|_| peer_session_kind == SessionKind::Ordinary);
     let negotiated = NegotiatedSession {
         version,
         peer_max_body_bytes: theirs.max_body_bytes,
@@ -1437,6 +1462,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         peer_session_kind,
         peer_bridge_id,
         quantum_safe,
+        peer_app_version,
     };
     // Parsing and negotiation can run without yielding to the deadline timer.
     if Instant::now() >= deadline {
@@ -4441,6 +4467,7 @@ mod tests {
                 .collect(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
 
@@ -9151,6 +9178,7 @@ mod tests {
             features: vec![FEATURE_MGMT_V1.to_string(), FEATURE_EFFECTS_V1.to_string()],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
 

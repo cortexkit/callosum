@@ -158,6 +158,7 @@ async fn observe_session_stamp(
             features: vec![],
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         },
     )
     .await;

@@ -54,6 +54,7 @@
     mod consent_keys {
         include!("store_consent_key_tests.rs");
         include!("gone_device_tests.rs");
+        include!("app_version_tests.rs");
         include!("join_notice_tests.rs");
     }
     #[cfg(test)]

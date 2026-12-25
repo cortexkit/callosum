@@ -734,6 +734,7 @@ fn hello(name: &str, incarnation: &str, epoch: &str, supports_effects: bool) -> 
             .collect(),
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     }
 }
 
@@ -2566,6 +2567,7 @@ fn leaf_hello() -> crate::leaf_session::LeafHello {
     crate::leaf_session::LeafHello {
         device_name: "leaf".into(),
         max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
+        app_version: None,
     }
 }
 

@@ -30,6 +30,7 @@ fn params() -> HelloParams {
         features: vec!["mgmt-v1".into(), "subscribe-v1".into()],
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     }
 }
 fn fixture() -> PathBuf {

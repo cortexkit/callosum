@@ -419,6 +419,7 @@ fn bridge_hello_params(shared: &Shared) -> HelloParams {
         quantum_safe_link: shared
             .link_limits()
             .is_none_or(|limits| limits.quantum_safe_link),
+        app_version: None,
     }
 }
 

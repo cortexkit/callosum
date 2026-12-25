@@ -50,6 +50,7 @@ async fn serving_smoke_handshake_and_exposed_call() {
             features: vec![], // r3: no effects-v1
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         },
     )
     .await;
@@ -128,6 +129,7 @@ async fn listening_peer_reuses_listener_and_key_for_concurrent_sessions() {
         features: vec!["effects-v1".into()],
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     };
     let peer = ListeningPeer::bind(&path, &client.public().to_hex(), params.clone()).await;
     let connect = |address| {

@@ -2400,4 +2400,36 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 CHECK (after_pairing IN (0, 1));
         ",
     },
+    // The version that a paired phone or app named last, for display only.
+    // Unpairing, a new pairing and what the account says about a device also
+    // write from outside the daemon, so triggers delete the row in the same
+    // commit, whichever writer ran.
+    Migration {
+        version: APP_VERSIONS_SCHEMA,
+        statements: "
+            CREATE TABLE app_versions (
+                peer_pubkey_hex TEXT PRIMARY KEY NOT NULL
+                    CHECK (length(peer_pubkey_hex) = 64
+                        AND peer_pubkey_hex NOT GLOB '*[^0-9a-f]*'),
+                version TEXT NOT NULL CHECK (length(version) BETWEEN 1 AND 32),
+                build TEXT NOT NULL CHECK (length(build) BETWEEN 1 AND 32),
+                seen_ms INTEGER NOT NULL
+                    CHECK (typeof(seen_ms) = 'integer' AND seen_ms >= 0)
+            );
+            CREATE TRIGGER app_version_roster_delete AFTER DELETE ON roster BEGIN
+                DELETE FROM app_versions WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER app_version_roster_change
+            AFTER UPDATE OF ceremony_counter, provenance, device_class, gone_from_account ON roster
+            WHEN OLD.ceremony_counter IS NOT NEW.ceremony_counter
+                OR OLD.provenance IS NOT NEW.provenance
+                OR OLD.device_class IS NOT NEW.device_class
+                OR (OLD.gone_from_account = 0 AND NEW.gone_from_account = 1) BEGIN
+                DELETE FROM app_versions WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER app_version_tombstone AFTER INSERT ON rdv_tombstones BEGIN
+                DELETE FROM app_versions WHERE peer_pubkey_hex = NEW.x25519_pubkey_hex;
+            END;
+        ",
+    },
 ];

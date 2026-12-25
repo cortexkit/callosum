@@ -1023,6 +1023,7 @@ async fn first_ordinary_dial(computer: &Computer, remote: &DeviceKeypair) {
                 features: Vec::new(),
                 connection_attempt_id: None,
                 quantum_safe_link: true,
+                app_version: None,
             },
         )
         .await

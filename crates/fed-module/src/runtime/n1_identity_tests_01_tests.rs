@@ -362,6 +362,7 @@
                 .collect(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         }
     }
     /// What the hand-driven remote sends as its hello.
@@ -1839,4 +1840,9 @@
     #[cfg(test)]
     mod hub_announcements {
         include!("hub_announcement_tests.rs");
+    }
+
+    #[cfg(test)]
+    mod app_versions {
+        include!("app_version_tests.rs");
     }

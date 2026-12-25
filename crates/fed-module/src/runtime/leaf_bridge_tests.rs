@@ -317,6 +317,7 @@ async fn ordinary_session(bridging: &Computer, hub: &Computer) {
         ],
         connection_attempt_id: None,
         quantum_safe_link: true,
+        app_version: None,
     };
     let (mut a, mut b) = noise_pair(&bridging.keypair, &hub.keypair, CarrierKind::Tcp).await;
     let (ours_a, ours_b) = (params("bridging"), params("hub"));

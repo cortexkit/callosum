@@ -304,6 +304,35 @@ impl SessionPreparation {
         }
     }
 
+    /// Keep the version that a phone or an app named, for display. Nothing
+    /// depends on it, so a failure is only logged and the session goes on.
+    async fn record_app_version(
+        &self,
+        captured_ceremony_counter: Option<i64>,
+        negotiated: &NegotiatedSession,
+    ) {
+        let (Some(captured), Some(app_version)) = (
+            captured_ceremony_counter,
+            negotiated.peer_app_version.clone(),
+        ) else {
+            return;
+        };
+        let store = Arc::clone(&self.shared.store);
+        let peer = self.peer().public_key;
+        let recorded = run_blocking("app version of a peer", move || {
+            store.record_app_version(peer, captured, &app_version, unix_now_ms())
+        })
+        .await;
+        let error = match recorded {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(failed) => failed.to_string(),
+        };
+        tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
+            name = %self.peer().name, %error,
+            "could not store the app version that a peer named");
+    }
+
     pub(super) async fn prepare_session(&self, mut raw: RawConnection) -> Option<PreparedSession> {
         let started = tokio::time::Instant::now();
         let peer = self.peer();
@@ -418,6 +447,7 @@ impl SessionPreparation {
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
             quantum_safe_link: limits.is_none_or(|limits| limits.quantum_safe_link),
+            app_version: None,
         };
         // Captured BEFORE the peer's hello is read, so every fact this session
         // writes was announced after the capture. A pairing ceremony between
@@ -447,7 +477,7 @@ impl SessionPreparation {
         };
 
         use cortexkit_fed_client::dial::{exchange_admitted_hello, AdmittedHelloError};
-        let negotiated = match exchange_admitted_hello(
+        let mut negotiated = match exchange_admitted_hello(
             &mut raw.stream,
             &mut raw.noise,
             &ours,
@@ -507,6 +537,13 @@ impl SessionPreparation {
             return None;
         }
 
+        let class = self
+            .admission
+            .roster_entry()
+            .and_then(|entry| entry.device_class);
+        if !class.is_some_and(DeviceClass::names_app_version) {
+            negotiated.peer_app_version = None;
+        }
         let settled_hello_log = SettledHelloLog::new(&self.admission);
         log_settled_hello(
             peer,
@@ -576,6 +613,8 @@ impl SessionPreparation {
         self.record_peer_announcement(captured_ceremony_counter, &negotiated.peer_announcement)
             .await
             .ok()?;
+        self.record_app_version(captured_ceremony_counter, &negotiated)
+            .await;
 
         let local_is_initiator = raw.noise.is_initiator();
         let candidate = SessionCandidate {

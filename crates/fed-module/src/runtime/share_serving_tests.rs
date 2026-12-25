@@ -1059,6 +1059,41 @@ async fn share_limits_refuse_overlap_ninth_call_and_new_admission_during_drain()
     h.cleanup();
 }
 
+/// Only the ordinary session of a phone names its version. The same phone's
+/// share session stores nothing, whatever its hello says.
+#[tokio::test]
+async fn a_share_session_stores_no_app_version() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    let mut entry = h.admission.roster_entry().unwrap();
+    entry.device_class = Some(DeviceClass::Phone);
+    h.commit_access_fixture_roster(entry);
+    let key = h.phone_keypair.public();
+    let store = Arc::clone(&context.shared.store);
+    let counter = store.roster_ceremony_counter(key).unwrap().unwrap();
+    let named = fed_core::app_version::AppVersion::new("1.1", "553").unwrap();
+    assert!(store.record_app_version(key, counter, &named, 1).unwrap());
+    let mut phone = Phone::open_with_stream(
+        &context,
+        &h.phone_keypair,
+        false,
+        Some("share"),
+        &HelloAnnouncement::default(),
+        &[FEATURE_MGMT_V1],
+        |stream, hello| {
+            hello.app_version = Some(fed_core::app_version::AppVersion::new("1.2", "600").unwrap());
+            Box::new(stream)
+        },
+    )
+    .await;
+    phone.ready().await;
+    let devices = store.devices_metadata_many(&[key], key).unwrap().devices;
+    let seen = devices[0].app_version.as_ref().unwrap();
+    assert_eq!((seen.build.as_str(), seen.seen_ms), ("553", 1));
+    drop(session);
+    h.cleanup();
+}
+
 #[tokio::test]
 async fn share_unavailable_boot_sweep_omits_feature_and_refuses_hello() {
     let mut h = Harness::new(&[]).await;

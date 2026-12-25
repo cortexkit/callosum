@@ -100,6 +100,15 @@ impl DeviceClass {
             .any(|class| class.as_str() == name)
     }
 
+    /// Whether a device of this class is a phone or an app, which name their
+    /// own version in the hello (fed-wire §6, `app_version`).
+    pub(crate) fn names_app_version(self) -> bool {
+        match self {
+            Self::Phone | Self::Sim | Self::App => true,
+            Self::Computer => false,
+        }
+    }
+
     /// Whether this class may call `operation` from the fixed vault list.
     /// Desktop apps approve like phones, but the package-review and
     /// Sign-ins and keys operations were approved for phones only.

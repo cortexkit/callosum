@@ -434,6 +434,8 @@ pub(super) fn log_settled_hello(
         attempt_id = ours.connection_attempt_id.as_deref(),
         peer_attempt_id = negotiated.peer_connection_attempt_id.as_deref(),
         is_quantum_safe = negotiated.quantum_safe, hello_ms,
+        app_version = negotiated.peer_app_version.as_ref().map(|named| named.version()),
+        app_build_version = negotiated.peer_app_version.as_ref().map(|named| named.build()),
         offered_features = ?display_features(&ours.features),
         peer_offered_features = ?display_features(&negotiated.peer_offered_features),
         "the hello with a peer settled the features of the session");

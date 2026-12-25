@@ -803,6 +803,7 @@ async fn a_peer_that_refuses_every_session_for_the_machine_id_is_dialled_with_gr
             features: Vec::new(),
             connection_attempt_id: None,
             quantum_safe_link: true,
+            app_version: None,
         };
         fed_core::session::exchange_hello(&mut stream, &mut noise, &ours)
             .await

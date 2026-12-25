@@ -99,6 +99,10 @@ pub(crate) use consent_key::{
     LostApprovalKey, PhoneKeyRegistration, PresenceCandidate, PresenceDevice,
 };
 
+#[path = "store/app_version.rs"]
+mod app_version;
+pub(crate) use app_version::SeenAppVersion;
+
 #[path = "store/tap_key.rs"]
 mod tap_key;
 pub(crate) use tap_key::{TapKey, TapKeyRefusal, TapKeyRegistration};
@@ -152,6 +156,7 @@ const TAP_KEY_SCHEMA: u32 = 108;
 const FLEET_DENY_SCHEMA: u32 = 109;
 const INTRODUCTIONS_SCHEMA: u32 = 110;
 const HUB_AFTER_PAIRING_SCHEMA: u32 = 111;
+const APP_VERSIONS_SCHEMA: u32 = 112;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -592,6 +597,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "fleet_answers",
     "fleet_outbox",
     "device_access_replays",
+    // What a phone or an app said about itself, for display. It says so again
+    // when it connects.
+    "app_versions",
     // The open settings cards of this computer's Approvals.
     "waiting_cards",
     // Written fresh by the import itself after this table set is cleared.
@@ -2511,6 +2519,7 @@ macro_rules! source_files {
 source_files!(
     production: [
         "store/android_proof.rs",
+        "store/app_version.rs",
         "store/audit.rs",
         "store/authority.rs",
         "store/consent_key.rs",
@@ -2550,6 +2559,7 @@ source_files!(
         "store/store_android_proof_tests.rs",
         "store/store_consent_key_tests.rs",
         "store/gone_device_tests.rs",
+        "store/app_version_tests.rs",
         "store/join_notice_tests.rs",
         "store/forget_answers_tests.rs",
         "store/device_access.rs",
