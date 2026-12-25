@@ -1435,6 +1435,12 @@ impl Computer {
     /// A signed snapshot that lists this computer and `devices`, none of which
     /// was ever removed.
     async fn observe_account(&self, devices: &[(PublicKey, &str, &str)]) {
+        self.observe_account_at(1, devices).await;
+    }
+
+    /// The same, after the service raised every device's supersession
+    /// generation to `generation`, as it does when a device changes its addresses.
+    async fn observe_account_at(&self, generation: u64, devices: &[(PublicKey, &str, &str)]) {
         use fed_core::rdv::{DecimalString, RegistryRow};
         let row = |key: PublicKey, name: &str, platform: &str| RegistryRow {
             x25519_pubkey_hex: key.to_hex(),
@@ -1451,7 +1457,7 @@ impl Computer {
             online: true,
             reenrolled_after_tombstone: false,
             enrollment_id: format!("enrollment-{}", &key.to_hex()[..8]),
-            supersession_generation: Some(DecimalString::from(1)),
+            supersession_generation: Some(DecimalString::from(generation)),
         };
         let mut rows = vec![row(self.key(), "This computer", "linux")];
         rows.extend(
@@ -2029,7 +2035,7 @@ async fn grant_is_refused_when_the_pinned_coordinates_change() {
 /// supersession lineage and the target's liveness.
 #[tokio::test]
 async fn store_grant_compares_lineage_and_liveness() {
-    for change in ["supersession", "tombstone"] {
+    for change in ["enrollment", "tombstone"] {
         let (a, b) = pair().await;
         // B was enrolled once already, so the window pins a lineage.
         rusqlite::Connection::open(&a.store_path)
@@ -2045,7 +2051,6 @@ async fn store_grant_compares_lineage_and_liveness() {
             .unwrap()
             .unwrap();
         assert_eq!(window.pinned_enrollment_id.as_deref(), Some("enrollment-1"));
-        assert_eq!(window.pinned_supersession_generation.as_deref(), Some("1"));
         assert!(a
             .store
             .cpair_take_ownership(window.id, window.generation, "a1", None, now_ms())
@@ -2056,11 +2061,10 @@ async fn store_grant_compares_lineage_and_liveness() {
             .unwrap());
         let conn = rusqlite::Connection::open(&a.store_path).unwrap();
         match change {
-            // Superseded again under the same enrollment id: only the pinned
-            // supersession generation tells.
-            "supersession" => conn
+            "enrollment" => conn
                 .execute(
-                    "UPDATE rdv_supersession SET superseded_through_generation = '2'
+                    "UPDATE rdv_supersession SET superseded_through_generation = '2',
+                         reenrollment_enrollment_id = 'enrollment-2'
                      WHERE peer_pubkey_hex = ?1",
                     [b.key().to_hex()],
                 )
@@ -2092,6 +2096,47 @@ async fn store_grant_compares_lineage_and_liveness() {
         assert_eq!(row.end_detail.as_deref(), Some("device_changed"));
         assert_eq!(a.roster(b.key()), None, "{change}");
     }
+}
+
+/// The other computer changes its addresses while somebody confirms the pairing,
+/// as in the first seconds after it joined the account. It's still the same
+/// enrollment, so the pairing succeeds.
+#[tokio::test]
+async fn a_computer_that_changes_its_addresses_meanwhile_is_paired() {
+    let (a, b) = pair().await;
+    let listed = [(b.key(), "Computer B", "linux")];
+    a.observe_account(&listed).await;
+    let window = a
+        .store
+        .cpair_open(a.key(), b.key(), now_ms())
+        .unwrap()
+        .unwrap();
+    assert!(a
+        .store
+        .cpair_take_ownership(window.id, window.generation, "a1", None, now_ms())
+        .unwrap());
+    assert!(a
+        .store
+        .cpair_consume(window.id, window.generation, "a1")
+        .unwrap());
+    a.observe_account_at(3, &listed).await;
+    let known = a.store.rdv_supersession_for(b.key()).unwrap().unwrap();
+    assert_eq!(known.superseded_through_generation, 3);
+    let outcome = a
+        .store
+        .cpair_grant(
+            window.id,
+            window.generation,
+            "a1",
+            b.key(),
+            &a.mid,
+            &b.mid,
+            "prompt",
+            false,
+            now_ms(),
+        )
+        .unwrap();
+    assert_eq!(outcome, CpairGrantOutcome::Granted);
 }
 
 /// A question that this computer isn't set up to ask fails the attempt, and
