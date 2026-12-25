@@ -54,6 +54,17 @@ needs no question. Everything under "Ask first" does.
    and the test runs against the fix, which looks like a pass.
 5. **Commit, and deliver with an item → test list.** Name anything you didn't run.
 
+## Writing a test
+
+- **Before you add a test, look for the one that already calls this function,** and
+  add a row to it. A new test for each changed value costs a store and seconds in
+  every run.
+- **A test that something is refused also shows the same call going through,** with
+  exactly one thing different, and names the error code. Otherwise it can pass
+  because something else refused the call.
+- **A case function runs in one test only.** If the test of the published samples
+  runs it, it needs no test of its own.
+
 ## Pre-approved, don't ask
 
 - **Fixtures for a type you changed:** add the new field to struct literals and

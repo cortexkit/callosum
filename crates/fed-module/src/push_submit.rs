@@ -307,8 +307,20 @@ pub(super) async fn handle_value(
         .as_str()
         .filter(|kind| PUSH_KINDS.contains(kind))
         .unwrap_or("unknown");
-    tracing::info!(target: "callosum", kind, outcome = code, target_fingerprint = target_fingerprint(value), "push submit");
+    tracing::info!(target: "callosum", kind, outcome = code, sealed_version = sealed_version(value), target_fingerprint = target_fingerprint(value), "push submit");
     result
+}
+
+/// The first byte of the sealed payload, for logs: 3 for one that a recording of
+/// today's traffic can't open later. 0 if the request carries no payload.
+fn sealed_version(value: &Value) -> u8 {
+    value["params"]["sealed_payload_base64"]
+        .as_str()
+        .and_then(|encoded| {
+            let start = encoded.get(..4)?;
+            base64::engine::general_purpose::STANDARD.decode(start).ok()
+        })
+        .map_or(0, |start| start[0])
 }
 
 /// The first 8 hex digits of the SHA-256 of the target key, for logs, or
@@ -709,6 +721,21 @@ mod tests {
         }
         for p in invalid() {
             assert!(request(&body(p.clone())).is_err(), "accepted {p}");
+        }
+    }
+
+    #[test]
+    fn the_log_names_the_version_of_a_sealed_payload() {
+        for version in [2, 3] {
+            let params = sealed_params(&[version; 200]);
+            assert_eq!(sealed_version(&json!({"params": params})), version);
+        }
+        for params in [
+            json!({}),
+            json!({"sealed_payload_base64": "Ag"}),
+            json!({"sealed_payload_base64": "é!!!"}),
+        ] {
+            assert_eq!(sealed_version(&json!({"params": params})), 0);
         }
     }
 
