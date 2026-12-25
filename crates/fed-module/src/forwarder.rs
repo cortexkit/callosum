@@ -5952,16 +5952,10 @@ mod tests {
     }
 
     fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
-        temp_store_at(
-            tag,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        )
-    }
-
-    fn temp_store_at(tag: &str, nanos: u128) -> (Arc<FedStore>, std::path::PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         // Wall-clock readings can repeat across tests that share a tag. The
         // process-wide sequence keeps their stores and lease files independent.
         static NEXT_TEMP_STORE: AtomicUsize = AtomicUsize::new(0);
@@ -5975,21 +5969,6 @@ mod tests {
             Arc::new(FedStore::open(&store_descriptor(&dir)).unwrap()),
             dir,
         )
-    }
-
-    #[test]
-    fn temp_store_same_tag_and_timestamp_open_independent_stores() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let (first, first_dir) = temp_store_at("same-instant", nanos);
-        let (second, second_dir) = temp_store_at("same-instant", nanos);
-        assert_ne!(first_dir, second_dir);
-        drop(first);
-        drop(second);
-        std::fs::remove_dir_all(first_dir).unwrap();
-        std::fs::remove_dir_all(second_dir).unwrap();
     }
 
     // `StoreError::Lease` is a public variant, so match it structurally rather
@@ -6058,7 +6037,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn profile_with_verified_expose(entries: &str, _verified: bool) -> Profile {
+    fn profile_with_expose(entries: &str) -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
             .public();
@@ -6078,10 +6057,6 @@ mod tests {
             }}"#
         );
         Profile::parse(&json, own).unwrap()
-    }
-
-    fn profile_with_expose(entries: &str) -> Profile {
-        profile_with_verified_expose(entries, true)
     }
 
     fn test_peer() -> Profile {
@@ -7006,28 +6981,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn module_error_without_message_keeps_code_only_audit_detail() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
-        let module_error = br#"{"code":"ledger_tool_failed"}"#;
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.to_vec(),
-        )));
-        let (store, dir) = temp_store("module-error-code-only");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = rx.recv().await.expect("module error must get a terminal");
-        assert_eq!(frame.kind, "error");
-        assert_eq!(frame.body, module_error);
-        assert_eq!(
-            audit_details(&dir, &effect(1)),
-            vec![Some("ledger_tool_failed".to_string())]
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
     async fn pure_success_writes_a_summary_only_when_flushed() {
         let profile = test_peer();
         let peer = &profile.peers[0];
@@ -7735,65 +7688,110 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Each refused call differs in one point from a call that goes through, so
+    /// nothing but that point can be what refuses it.
     #[tokio::test]
-    async fn unverified_management_exposure_is_refused_before_dispatch() {
-        let profile = profile_with_verified_expose(
-            r#"{ "module": "stub", "operation": "usage.get" }"#,
-            false,
-        );
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("unverified-management-refuse");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        let mut unverified_call = management_call(1, "stub", "usage.get");
-        unverified_call.authority_snapshot.effective_verified = false;
-        fwd.on_call(peer, unverified_call).await;
-        let frame = rx.recv().await.unwrap();
-        assert_eq!(error_code(&frame), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn unverified_peer_with_authored_expose_is_still_refused_before_dispatch() {
-        let profile =
-            profile_with_verified_expose(r#"{ "module": "stub", "tool": "stub_echo" }"#, false);
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("unverified-refuse");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        assert!(peer.exposed_modules(false, &peer.expose, None).is_empty());
-        let mut unverified_call = call(1, "stub", "stub_echo");
-        unverified_call.authority_snapshot.effective_verified = false;
-        fwd.on_call(peer, unverified_call).await;
-        let frame = rx.recv().await.unwrap();
-        assert_eq!(error_code(&frame), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn unknown_module_is_refused_before_tool_check() {
+    async fn only_what_is_exposed_to_a_verified_peer_reaches_its_module() {
+        let tool = ExposeEntry::Tool {
+            module: "m".into(),
+            tool: "x".into(),
+        };
+        let operation = ExposeEntry::Operation {
+            module: "m".into(),
+            operation: "x".into(),
+        };
+        let own_operation = ExposeEntry::Operation {
+            module: "callosum".into(),
+            operation: "callosum.health".into(),
+        };
+        let unverified = |mut request: InboundCall| {
+            request.authority_snapshot.effective_verified = false;
+            request
+        };
+        let without_mgmt_v1 = |mut request: InboundCall| {
+            request.peer_mgmt_v1 = false;
+            request
+        };
+        let not_exposed = Some("fed_not_exposed");
+        let cases = [
+            ("a tool", &tool, call(1, "m", "x"), None),
+            (
+                "an operation",
+                &operation,
+                management_call(2, "m", "x"),
+                None,
+            ),
+            (
+                "an operation of this module",
+                &own_operation,
+                management_call(3, "callosum", "callosum.health"),
+                None,
+            ),
+            (
+                "a tool of a module that is not listed",
+                &tool,
+                call(4, "other", "x"),
+                Some("fed_unknown_module"),
+            ),
+            (
+                "another operation",
+                &operation,
+                management_call(5, "m", "y"),
+                not_exposed,
+            ),
+            (
+                "an operation with the name of a tool",
+                &tool,
+                management_call(6, "m", "x"),
+                not_exposed,
+            ),
+            (
+                "a tool with the name of an operation",
+                &operation,
+                call(7, "m", "x"),
+                not_exposed,
+            ),
+            (
+                "a tool, called by an unverified peer",
+                &tool,
+                unverified(call(8, "m", "x")),
+                not_exposed,
+            ),
+            (
+                "an operation, called by an unverified peer",
+                &operation,
+                unverified(management_call(9, "m", "x")),
+                not_exposed,
+            ),
+            (
+                "an operation, called without mgmt-v1",
+                &operation,
+                without_mgmt_v1(management_call(10, "m", "x")),
+                Some("fed_bad_call"),
+            ),
+        ];
         let profile = test_peer();
-        let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
             body: vec![],
             binary: false,
         }));
-        let (store, dir) = temp_store("unknown-module");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "aft", "read")).await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_unknown_module");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        let (store, dir) = temp_store("exposed-to-a-verified-peer");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
+        for (case, exposed, mut request, refusal) in cases {
+            request.authority_snapshot.static_expose = Arc::from([exposed.clone()]);
+            let before = dispatch.calls.load(Ordering::SeqCst);
+            fwd.on_call(&profile.peers[0], request).await;
+            let frame = recv_frame(&mut rx, case).await;
+            match refusal {
+                Some(code) => assert_eq!(error_code(&frame), code, "{case}"),
+                None => assert_eq!(frame.kind, "response", "{case}"),
+            }
+            assert_eq!(
+                dispatch.calls.load(Ordering::SeqCst) - before,
+                usize::from(refusal.is_none()),
+                "{case}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -9776,167 +9774,72 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A module's own error goes back to the peer byte for byte, whatever it
+    /// holds. The audit row keeps only a code and a message, cut to the limit
+    /// between two characters.
     #[tokio::test]
-    async fn malformed_module_error_body_is_fail_open_and_records_no_detail() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
-        let module_error = br#"not-json"#;
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.to_vec(),
-        )));
-        let (store, dir) = temp_store("module-error-malformed");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
-            .await
-            .expect("malformed body must not suppress the terminal")
-            .expect("malformed body still gets a terminal");
-        assert_eq!(frame.kind, "error");
-        assert_eq!(frame.body, module_error);
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn code_less_module_error_body_is_fail_open_and_records_no_detail() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
-        let module_error = br#"{"message":"only a message"}"#;
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.to_vec(),
-        )));
-        let (store, dir) = temp_store("module-error-code-less");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
-            .await
-            .expect("code-less body must not suppress the terminal")
-            .expect("code-less body still gets a terminal");
-        assert_eq!(frame.kind, "error");
-        assert_eq!(frame.body, module_error);
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn non_string_module_error_code_is_fail_open_and_records_no_detail() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
-        let module_error = br#"{"code":42,"message":"not a code"}"#;
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.to_vec(),
-        )));
-        let (store, dir) = temp_store("module-error-non-string-code");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
-            .await
-            .expect("non-string code must not suppress the terminal")
-            .expect("non-string code still gets a terminal");
-        assert_eq!(frame.kind, "error");
-        assert_eq!(frame.body, module_error);
-        assert_eq!(audit_details(&dir, &effect(1)), vec![None]);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn overlong_module_error_code_is_truncated_in_audit() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
-        let code = "x".repeat(AUDIT_DETAIL_MAX_BYTES + 17);
-        let module_error = serde_json::json!({"code": code});
-        let module_error = serde_json::to_vec(&module_error).unwrap();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.clone(),
-        )));
-        let (store, dir) = temp_store("module-error-long-code");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
-            .await
-            .expect("long code must not suppress the terminal")
-            .expect("long code still gets a terminal");
-        assert_eq!(frame.kind, "error");
-        assert_eq!(frame.body, module_error);
-        assert_eq!(
-            audit_details(&dir, &effect(1)),
-            vec![Some("x".repeat(AUDIT_DETAIL_MAX_BYTES))]
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn long_module_error_message_preserves_code_and_utf8_boundary() {
-        let profile = test_peer();
-        let peer = &profile.peers[0];
-        let code = "c".repeat(AUDIT_DETAIL_CODE_MAX_BYTES + 17);
+    async fn module_errors_are_relayed_verbatim_and_audited_with_a_bounded_detail() {
+        let error = |value: serde_json::Value| serde_json::to_vec(&value).unwrap();
         let message_budget =
             AUDIT_DETAIL_MAX_BYTES - AUDIT_DETAIL_CODE_MAX_BYTES - AUDIT_DETAIL_SEPARATOR.len();
-        let message = format!(
-            "{}é{}",
-            "m".repeat(message_budget - 1),
-            "m".repeat(AUDIT_DETAIL_MAX_BYTES),
-        );
-        let module_error =
-            serde_json::to_vec(&serde_json::json!({"code": code, "message": message})).unwrap();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.clone(),
-        )));
-        let (store, dir) = temp_store("module-error-long-message");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
-            .await
-            .expect("long message must not suppress the terminal")
-            .expect("long message still gets a terminal");
-        assert_eq!(frame.kind, "error");
-        assert_eq!(frame.body, module_error);
-        assert_eq!(
-            audit_details(&dir, &effect(1)),
-            vec![Some(format!(
-                "{}{}{}",
-                "c".repeat(AUDIT_DETAIL_CODE_MAX_BYTES),
-                AUDIT_DETAIL_SEPARATOR,
-                "m".repeat(message_budget - 1),
-            ))]
-        );
-        assert!(
-            audit_details(&dir, &effect(1))[0]
-                .as_ref()
-                .expect("message detail")
-                .len()
-                <= AUDIT_DETAIL_MAX_BYTES
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn multibyte_module_error_code_truncates_at_utf8_boundary() {
+        let cases = [
+            ("not JSON", b"not-json".to_vec(), None),
+            ("no code", br#"{"message":"only a message"}"#.to_vec(), None),
+            (
+                "a code that is no string",
+                br#"{"code":42,"message":"not a code"}"#.to_vec(),
+                None,
+            ),
+            (
+                "no message",
+                br#"{"code":"ledger_tool_failed"}"#.to_vec(),
+                Some("ledger_tool_failed".to_string()),
+            ),
+            (
+                "a code over the limit",
+                error(serde_json::json!({"code": "x".repeat(AUDIT_DETAIL_MAX_BYTES + 17)})),
+                Some("x".repeat(AUDIT_DETAIL_MAX_BYTES)),
+            ),
+            (
+                "a two-byte character across the limit",
+                error(
+                    serde_json::json!({"code": format!("{}é", "x".repeat(AUDIT_DETAIL_MAX_BYTES - 1))}),
+                ),
+                Some("x".repeat(AUDIT_DETAIL_MAX_BYTES - 1)),
+            ),
+            (
+                "a long code and a long message",
+                error(serde_json::json!({
+                    "code": "c".repeat(AUDIT_DETAIL_CODE_MAX_BYTES + 17),
+                    "message": format!(
+                        "{}é{}",
+                        "m".repeat(message_budget - 1),
+                        "m".repeat(AUDIT_DETAIL_MAX_BYTES),
+                    ),
+                })),
+                Some(format!(
+                    "{}{AUDIT_DETAIL_SEPARATOR}{}",
+                    "c".repeat(AUDIT_DETAIL_CODE_MAX_BYTES),
+                    "m".repeat(message_budget - 1),
+                )),
+            ),
+        ];
         let profile = test_peer();
-        let peer = &profile.peers[0];
-        let code = format!("{}é", "x".repeat(AUDIT_DETAIL_MAX_BYTES - 1));
-        assert_eq!(code.len(), AUDIT_DETAIL_MAX_BYTES + 1);
-        let module_error = serde_json::to_vec(&serde_json::json!({"code": code})).unwrap();
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
-            module_error.clone(),
-        )));
-        let (store, dir) = temp_store("module-error-multibyte-code");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(peer, call(1, "stub", "stub_echo")).await;
-        tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
-            .await
-            .expect("multibyte code must not suppress the terminal")
-            .expect("multibyte code still gets a terminal");
-        assert_eq!(
-            audit_details(&dir, &effect(1)),
-            vec![Some("x".repeat(AUDIT_DETAIL_MAX_BYTES - 1))]
-        );
+        let (store, dir) = temp_store("module-errors");
+        for (seq, (case, body, detail)) in (1..).zip(cases) {
+            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::ModuleError(
+                body.clone(),
+            )));
+            let (fwd, mut rx) = forwarder(dispatch, Arc::clone(&store), 4);
+            fwd.on_call(&profile.peers[0], call(seq, "stub", "stub_echo"))
+                .await;
+            let frame = tokio::time::timeout(TERMINAL_HANG_GUARD, rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the call never ended"))
+                .unwrap();
+            assert_eq!((frame.kind, frame.body), ("error", body), "{case}");
+            assert_eq!(audit_details(&dir, &effect(seq)), [detail], "{case}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -11223,25 +11126,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn management_surface_requires_mgmt_v1() {
-        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("mgmt-gate");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        let mut inbound = management_call_with_boot_snapshot(peer, 1, "quota", "usage.get");
-        inbound.peer_mgmt_v1 = false;
-        fwd.on_call(peer, inbound).await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_bad_call");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
     async fn management_surface_canonicalizes_unknown_fields_and_dispatches_on_the_operation_axis()
     {
         let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
@@ -11284,246 +11168,45 @@ mod tests {
         request
     }
 
+    /// Operations for this computer's own modules and its operator stay refused to
+    /// every peer, even if an expose list names them. The names come from the
+    /// published caller table, so an operation that the table calls never
+    /// federated but `NEVER_FEDERATE_MANAGEMENT_OPERATIONS` leaves out fails here
+    /// instead of becoming callable by a peer.
     #[tokio::test]
-    async fn federated_identity_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::IDENTITY_READ_OPERATION
-        ));
+    async fn every_never_federated_operation_is_refused_even_when_exposed() {
+        let documented: std::collections::BTreeSet<&str> =
+            include_str!("../../../docs/push-wire.md")
+                .lines()
+                .filter(|line| line.ends_with("| Never federated |"))
+                .map(|line| line.split('`').nth(1).expect("the row names its operation"))
+                .collect();
+        assert_eq!(
+            documented,
+            NEVER_FEDERATE_MANAGEMENT_OPERATIONS
+                .iter()
+                .copied()
+                .collect(),
+            "the published caller table and the refused list name different operations"
+        );
+        let profile = profile_with_expose(
+            &documented
+                .iter()
+                .map(|op| format!(r#"{{ "module": "callosum", "operation": "{op}" }}"#))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         let peer = &profile.peers[0];
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
             body: vec![],
             binary: false,
         }));
-        let (store, dir) = temp_store("never-federate-identity-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "callosum", crate::IDENTITY_READ_OPERATION),
-        )
-        .await;
-
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn federated_account_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::ACCOUNT_READ_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-account-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "callosum", crate::ACCOUNT_READ_OPERATION),
-        )
-        .await;
-
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn federated_push_device_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::PUSH_DEVICE_READ_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-push-device-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(
-                peer,
-                1,
-                "callosum",
-                crate::PUSH_DEVICE_READ_OPERATION,
-            ),
-        )
-        .await;
-
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn federated_push_targets_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::PUSH_TARGETS_READ_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-push-targets-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(
-                peer,
-                1,
-                "callosum",
-                crate::PUSH_TARGETS_READ_OPERATION,
-            ),
-        )
-        .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn federated_paired_devices_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::PAIRED_DEVICES_READ_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-paired-devices-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(
-                peer,
-                1,
-                "callosum",
-                crate::PAIRED_DEVICES_READ_OPERATION,
-            ),
-        )
-        .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn federated_devices_read_and_watch_are_refused_even_when_exposed() {
-        for op in [
-            crate::PAIRED_DEVICES_WATCH_OPERATION,
-            crate::PEER_KEYS_WATCH_OPERATION,
-            crate::device_approvals::READ,
-            crate::device_approvals::ANSWER,
-            crate::DEVICES_READ_OPERATION,
-            crate::DEVICE_NAMES_OPERATION,
-            crate::DEVICES_WATCH_OPERATION,
-            crate::computers_read::OPERATION,
-            crate::local_approval_key::REGISTER,
-            crate::local_approval_key::STATUS,
-            crate::local_approval_key::REMOVE,
-            crate::vault_approval_key::REGISTER,
-            crate::vault_approval_key::REMOVE,
-            crate::tap_key::LOCAL_REGISTER,
-            crate::tap_key::LOCAL_STATUS,
-        ] {
-            let profile = profile_with_expose(&format!(
-                r#"{{ "module": "callosum", "operation": "{op}" }}"#
-            ));
-            let peer = &profile.peers[0];
-            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-                body: vec![],
-                binary: false,
-            }));
-            let (store, dir) = temp_store("never-federate-devices-read");
-            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
+        let (store, dir) = temp_store("never-federate");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
+        for (seq, op) in (1..).zip(documented) {
             fwd.on_call(
                 peer,
-                management_call_with_boot_snapshot(peer, 1, "callosum", op),
-            )
-            .await;
-            assert_eq!(
-                error_code(&rx.recv().await.unwrap()),
-                "fed_not_exposed",
-                "{op}"
-            );
-            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
-
-    #[tokio::test]
-    async fn federated_pairing_qr_operations_are_refused_even_when_exposed() {
-        for op in [
-            crate::PAIRING_QR_OPEN_OPERATION,
-            crate::PAIRING_QR_WATCH_OPERATION,
-            crate::PAIRING_QR_CONFIRM_OPERATION,
-            crate::PAIRING_QR_CANCEL_OPERATION,
-        ] {
-            let profile = profile_with_expose(&format!(
-                r#"{{ "module": "callosum", "operation": "{op}" }}"#
-            ));
-            let peer = &profile.peers[0];
-            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-                body: vec![],
-                binary: false,
-            }));
-            let (store, dir) = temp_store("never-federate-pairing-qr");
-            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
-            fwd.on_call(
-                peer,
-                management_call_with_boot_snapshot(peer, 1, "callosum", op),
-            )
-            .await;
-            assert_eq!(
-                error_code(&rx.recv().await.unwrap()),
-                "fed_not_exposed",
-                "{op}"
-            );
-            assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
-
-    #[tokio::test]
-    async fn federated_computer_pairing_operations_are_refused_even_when_exposed() {
-        for op in [
-            crate::SHARING_SET_OPERATION,
-            crate::trust_management::SET_CLASS,
-            crate::trust_management::SET_PROFILE,
-            crate::trust_management::EXPOSE_EDIT,
-            crate::PAIRING_CANDIDATES_READ_OPERATION,
-            crate::UNPAIR_OPERATION,
-            crate::PAIRING_COMPUTER_OPEN_OPERATION,
-            crate::PAIRING_COMPUTER_WATCH_OPERATION,
-            crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
-            crate::PAIRING_CANCEL_OPERATION,
-        ] {
-            let profile = profile_with_expose(&format!(
-                r#"{{ "module": "callosum", "operation": "{op}" }}"#
-            ));
-            let peer = &profile.peers[0];
-            let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-                body: vec![],
-                binary: false,
-            }));
-            let (store, dir) = temp_store("never-federate-computer-pairing");
-            let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
-            fwd.on_call(
-                peer,
-                management_call_with_boot_snapshot(peer, 1, "callosum", op),
+                management_call_with_boot_snapshot(peer, seq, "callosum", op),
             )
             .await;
             assert_eq!(
@@ -11532,101 +11215,7 @@ mod tests {
                 "{op}"
             );
             assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0, "{op}");
-            std::fs::remove_dir_all(&dir).ok();
         }
-    }
-
-    #[tokio::test]
-    async fn federated_push_submit_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            crate::PUSH_SUBMIT_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-push-submit");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "callosum", crate::PUSH_SUBMIT_OPERATION),
-        )
-        .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A remote peer can never ask this node for another machine's sealing
-    /// keys, even when an operator's expose list names the operation.
-    #[tokio::test]
-    async fn federated_peer_keys_read_is_refused_even_when_exposed() {
-        let profile = profile_with_expose(&format!(
-            r#"{{ "module": "callosum", "operation": "{}" }}"#,
-            PEER_KEYS_READ_OPERATION
-        ));
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-peer-keys-read");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "callosum", PEER_KEYS_READ_OPERATION),
-        )
-        .await;
-
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn never_federate_deny_list_keeps_other_exposed_management_operations_available() {
-        let profile =
-            profile_with_expose(r#"{ "module": "callosum", "operation": "callosum.health" }"#);
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("never-federate-specific");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "callosum", "callosum.health"),
-        )
-        .await;
-
-        let _ = rx.recv().await.unwrap();
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn unexposed_management_operation_is_refused_with_zero_dispatch_calls() {
-        let profile = profile_with_expose(r#"{ "module": "quota", "operation": "usage.get" }"#);
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("mgmt-refuse");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        fwd.on_call(
-            peer,
-            management_call_with_boot_snapshot(peer, 1, "quota", "usage.set"),
-        )
-        .await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -11822,44 +11411,6 @@ mod tests {
             (FinalStartRefusal::plain("fed_not_exposed"), message)
         );
         std::fs::remove_dir_all(dir).ok();
-    }
-
-    #[tokio::test]
-    async fn cross_axis_confusion_refuses_management_calls_with_tool_exposure_only() {
-        let profile = profile_with_expose(r#"{ "module": "m", "tool": "x" }"#);
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("axis-mgmt");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        let mut request = management_call(1, "m", "x");
-        request.authority_snapshot.static_expose = peer.expose.clone().into();
-        fwd.on_call(peer, request).await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn cross_axis_confusion_refuses_tool_calls_with_operation_exposure_only() {
-        let profile = profile_with_expose(r#"{ "module": "m", "operation": "x" }"#);
-        let peer = &profile.peers[0];
-        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
-            body: vec![],
-            binary: false,
-        }));
-        let (store, dir) = temp_store("axis-tool");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 4);
-
-        let mut request = call(1, "m", "x");
-        request.authority_snapshot.static_expose = peer.expose.clone().into();
-        fwd.on_call(peer, request).await;
-        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_not_exposed");
-        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

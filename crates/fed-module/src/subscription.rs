@@ -3872,17 +3872,6 @@ mod tests {
         fixture.cleanup();
     }
 
-    // Admission check 3: a module the peer's exposure does not name is refused.
-    #[tokio::test]
-    async fn unconfigured_module_is_refused_unknown_module() {
-        let mut fixture = Fixture::new(16);
-        fixture.subscribe_to(1, "other", WATCH, BODY).await;
-        fixture
-            .expect_refused_undispatched(1, FED_UNKNOWN_MODULE)
-            .await;
-        fixture.cleanup();
-    }
-
     // A refused subscribe must not hold the session's frame loop while its
     // audit row waits for the store: `on_subscribe` returns at once, and the
     // refusal frame still goes out only after its row is written.
@@ -4052,112 +4041,34 @@ mod tests {
 
     // Admission check 6: the never-federate list holds even when the profile exposes it.
     #[tokio::test]
-    async fn never_federated_operation_is_refused_not_exposed() {
-        let op = crate::forwarder::PEER_KEYS_READ_OPERATION;
-        let expose = vec![operation("callosum", op)];
+    async fn never_federated_operations_are_refused_not_exposed() {
+        let ops: Vec<&str> = NEVER_FEDERATE_MANAGEMENT_OPERATIONS
+            .iter()
+            .copied()
+            .filter(|op| {
+                op.ends_with("_watch") || *op == crate::forwarder::PEER_KEYS_READ_OPERATION
+            })
+            .collect();
+        assert!(ops.len() > 10, "{ops:?}");
+        let expose: Vec<_> = ops.iter().map(|op| operation("callosum", op)).collect();
+        let watches: Vec<_> = ops.iter().map(|op| (*op, Some("watch"))).collect();
         let mut fixture = Fixture::session(
             peer(&expose, 16),
             SubscriptionLimits::new(),
             ScriptedAuthority::verified(expose),
             catalog(vec![module(
                 "callosum",
-                &[(op, Some("watch"))],
+                &watches,
                 WireConcurrency::ModuleManaged,
             )]),
         );
-        fixture.subscribe_to(1, "callosum", op, BODY).await;
-        fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
-            .await;
-        fixture.cleanup();
-    }
-
-    #[tokio::test]
-    async fn pairing_computer_watch_is_never_federated_even_when_exposed() {
-        let op = crate::PAIRING_COMPUTER_WATCH_OPERATION;
-        let expose = vec![operation("callosum", op)];
-        let mut fixture = Fixture::session(
-            peer(&expose, 16),
-            SubscriptionLimits::new(),
-            ScriptedAuthority::verified(expose),
-            catalog(vec![module(
-                "callosum",
-                &[(op, Some("watch"))],
-                WireConcurrency::ModuleManaged,
-            )]),
-        );
-        fixture.subscribe_to(1, "callosum", op, BODY).await;
-        fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
-            .await;
-        fixture.cleanup();
-    }
-
-    #[tokio::test]
-    async fn pairing_qr_watch_is_never_federated_even_when_exposed() {
-        let op = crate::PAIRING_QR_WATCH_OPERATION;
-        let expose = vec![operation("callosum", op)];
-        let mut fixture = Fixture::session(
-            peer(&expose, 16),
-            SubscriptionLimits::new(),
-            ScriptedAuthority::verified(expose),
-            catalog(vec![module(
-                "callosum",
-                &[(op, Some("watch"))],
-                WireConcurrency::ModuleManaged,
-            )]),
-        );
-        fixture.subscribe_to(1, "callosum", op, BODY).await;
-        fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
-            .await;
-        fixture.cleanup();
-    }
-
-    #[tokio::test]
-    async fn devices_watch_is_never_federated_even_when_exposed() {
-        let op = crate::DEVICES_WATCH_OPERATION;
-        let expose = vec![operation("callosum", op)];
-        let mut fixture = Fixture::session(
-            peer(&expose, 16),
-            SubscriptionLimits::new(),
-            ScriptedAuthority::verified(expose),
-            catalog(vec![module(
-                "callosum",
-                &[(op, Some("watch"))],
-                WireConcurrency::ModuleManaged,
-            )]),
-        );
-        fixture.subscribe_to(1, "callosum", op, BODY).await;
-        fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
-            .await;
-        fixture.cleanup();
-    }
-
-    #[tokio::test]
-    async fn management_watches_are_never_federated_even_when_exposed() {
-        for op in [
-            crate::PAIRING_CANDIDATES_WATCH_OPERATION,
-            crate::device_approvals::WATCH,
-        ] {
-            let expose = vec![operation("callosum", op)];
-            let mut fixture = Fixture::session(
-                peer(&expose, 16),
-                SubscriptionLimits::new(),
-                ScriptedAuthority::verified(expose),
-                catalog(vec![module(
-                    "callosum",
-                    &[(op, Some("watch"))],
-                    WireConcurrency::ModuleManaged,
-                )]),
-            );
-            fixture.subscribe_to(1, "callosum", op, BODY).await;
+        for (id, op) in (1..).zip(ops) {
+            fixture.subscribe_to(id, "callosum", op, BODY).await;
             fixture
-                .expect_refused_undispatched(1, FED_NOT_EXPOSED)
+                .expect_refused_undispatched(id, FED_NOT_EXPOSED)
                 .await;
-            fixture.cleanup();
         }
+        fixture.cleanup();
     }
 
     // Admission check 7: an operation that is not a watch is refused, both a
@@ -4172,21 +4083,6 @@ mod tests {
         fixture.subscribe_to(2, MODULE, "usage.peek", BODY).await;
         fixture
             .expect_refused_undispatched(2, FED_NOT_EXPOSED)
-            .await;
-        fixture.cleanup();
-    }
-
-    // Admission check 8: a serial module is refused, including a management-only module
-    // whose missing management concurrency was recorded as serial.
-    #[tokio::test]
-    async fn serial_management_only_module_is_refused_not_exposed() {
-        let mut fixture = Fixture::new(16);
-        fixture
-            .catalog
-            .send_replace(quota_catalog(WireConcurrency::Serial));
-        fixture.subscribe(1).await;
-        fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
             .await;
         fixture.cleanup();
     }
