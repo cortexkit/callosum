@@ -4671,7 +4671,9 @@ or hub update. The ckbus operation returns `{spki_sha256, leaf_port}`, the SHA-2
 hub's TLS public key (its SubjectPublicKeyInfo) and the local port ckbus
 listens on for leaf links, or `{"hub":null}`. An absent module or operation means no pin yet, not a health
 failure. A failed read retains the last known pin, if any; only an explicit
-`{"hub":null}` withdraws it. The hub announces its pin in its authenticated hello
+`{"hub":null}` withdraws it. ckbus can move its hub to another port while it
+runs, so Callosum also reads the operation for each leaf bridge, before it
+connects to the hub, and waits up to 2 seconds for the answer. The hub announces its pin in its authenticated hello
 (§6 of fed-wire), and only its own session can withdraw the pin held by a peer.
 
 `reserved:ckbus` also calls `callosum.account_pin_read {}` to obtain

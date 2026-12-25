@@ -68,6 +68,12 @@ pub(crate) async fn refresh_hub_identity(
     // Failed reads never replace a known authority. Explicit hub:null is a
     // successful read and therefore withdraws the stored pin.
     let pin = read_hub_identity(client).await?;
+    publish_hub_pin(shared, pin).await
+}
+
+/// Store the pin that ck-bus named for its own hub, and tell every connected
+/// computer if it is another one than before.
+pub(super) async fn publish_hub_pin(shared: &Shared, pin: Option<HubPin>) -> Result<(), String> {
     let store = Arc::clone(&shared.store);
     let own = shared.keypair.public().fingerprint();
     let changed = crate::blocking::run_blocking("local hub pin publication", move || {

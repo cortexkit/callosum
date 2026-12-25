@@ -816,6 +816,78 @@ async fn a_refused_leaf_port_closes_the_bridge_once_the_leaf_speaks() {
     assert!(pair.leaf.try_recv().is_err());
 }
 
+/// ck-bus on the hub computer. It answers `ckbus.hub_identity_read` with this.
+struct Ckbus(Result<serde_json::Value, String>);
+
+#[async_trait::async_trait]
+impl crate::subc::LocalManagementCall for Ckbus {
+    async fn call_management(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        _: Duration,
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!(module, "ckbus");
+        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(request["method"], "ckbus.hub_identity_read");
+        self.0
+            .clone()
+            .map(|reply| serde_json::to_vec(&serde_json::json!({"result": reply})).unwrap())
+    }
+}
+
+/// ck-bus moved its hub, and another program accepts connections on the old
+/// port. The next bridge finds the hub all the same, and the other computers
+/// hear of the new port.
+#[tokio::test]
+async fn a_bridge_goes_to_the_port_that_the_hub_has_now() {
+    let mut pair = pair("moved-hub", true, true).await;
+    let here = pair.hub.shared.store.hub_read().unwrap().unwrap().pin;
+    let (other_program, mut wrong) = listen().await;
+    pair.hub.be_hub(Some(other_program.port()));
+    let told = pair.hub.shared.health.own_record_sessions().generation();
+    let ckbus = |answer| {
+        let answer: Arc<dyn crate::subc::LocalManagementCall> = Arc::new(Ckbus(answer));
+        *pair.hub.shared.leaf_bridges.test_ckbus.lock().unwrap() = Some(answer);
+    };
+    ckbus(Ok(here.as_ref().unwrap().to_wire()));
+
+    let (_, mut ckbus_side, mut leaf) = pair.connected().await;
+    carry(&mut ckbus_side, &mut leaf, &pattern(5_000, 3)).await;
+    assert!(wrong.try_recv().is_err());
+    let store = Arc::clone(&pair.hub.shared.store);
+    wait_until(|| store.hub_read().unwrap().unwrap().pin == here).await;
+    let sessions = pair.hub.shared.health.own_record_sessions();
+    wait_until(|| sessions.generation() == told + 1).await;
+}
+
+/// While ck-bus doesn't answer, for example because it restarts, a bridge uses
+/// the last known port. Once ck-bus says that it has no hub, it uses none.
+#[tokio::test]
+async fn a_bridge_without_a_new_port_uses_the_last_one_until_the_hub_is_gone() {
+    let mut pair = pair("silent-ckbus", true, true).await;
+    let known = pair.hub.shared.store.hub_read().unwrap().unwrap().pin;
+    let shared = Arc::clone(&pair.hub.shared);
+    let ckbus = |answer| {
+        let answer: Arc<dyn crate::subc::LocalManagementCall> = Arc::new(Ckbus(answer));
+        *shared.leaf_bridges.test_ckbus.lock().unwrap() = Some(answer);
+    };
+    ckbus(Err("restarting".into()));
+    let (_, mut ckbus_side, mut leaf) = pair.connected().await;
+    carry(&mut ckbus_side, &mut leaf, &pattern(5_000, 3)).await;
+    assert_eq!(shared.store.hub_read().unwrap().unwrap().pin, known);
+
+    ckbus(Ok(serde_json::json!({"hub": null})));
+    let port = pair.open().await.expect("the bridge opens");
+    let mut late = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    late.write_all(GREETING).await.unwrap();
+    closes(&mut late).await;
+    assert!(pair.leaf.try_recv().is_err());
+    wait_until(|| shared.store.hub_read().unwrap().unwrap().pin.is_none()).await;
+}
+
 #[tokio::test]
 async fn hub_admission_refusals_answer_typed_byes() {
     let mut pair = pair("admission", false, true).await;

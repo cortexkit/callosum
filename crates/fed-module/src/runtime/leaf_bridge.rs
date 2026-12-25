@@ -170,6 +170,9 @@ pub struct LeafBridges {
     test_before_audit_append: StdMutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
     test_reverse_admissions: std::sync::atomic::AtomicUsize,
+    /// Answers for ck-bus on this computer.
+    #[cfg(test)]
+    test_ckbus: StdMutex<Option<Arc<dyn crate::subc::LocalManagementCall>>>,
 }
 
 /// One of a peer's [`BRIDGES_PER_PEER_MAX`] slots on the hub computer,
@@ -578,6 +581,40 @@ pub(super) async fn prepare(
     }
 }
 
+/// How long a bridge waits for ck-bus to name the port that its hub has now.
+const HUB_PORT_READ: Duration = Duration::from_secs(2);
+
+/// The leaf port of this computer's hub now, or `None` if ck-bus says that it
+/// has no hub. ck-bus moves its hub to another port when a different program,
+/// such as the hub of somebody else on this computer, holds the old one, and it
+/// doesn't announce that. A connection to the old port could even succeed there.
+/// Without an answer it is `known`, the port that ck-bus named last.
+async fn current_leaf_port(shared: &Arc<Shared>, known: u16) -> Option<u16> {
+    let ckbus: Arc<dyn crate::subc::LocalManagementCall> = shared.dispatch.clone();
+    #[cfg(test)]
+    let ckbus = crate::lock_poison::lock(&shared.leaf_bridges.test_ckbus)
+        .clone()
+        .unwrap_or(ckbus);
+    let Ok(Ok(pin)) =
+        tokio::time::timeout(HUB_PORT_READ, super::hub::read_hub_identity(ckbus.as_ref())).await
+    else {
+        return Some(known);
+    };
+    let port = pin.as_ref().map(|pin| pin.leaf_port);
+    if port != Some(known) {
+        tracing::info!(target: "runtime", "ck-bus named another port for its hub, or no hub any more");
+        // In a task of its own, so that a bridge that ends meanwhile can't cut it
+        // off between the store and the other computers.
+        let shared = Arc::clone(shared);
+        tokio::spawn(async move {
+            if let Err(error) = super::hub::publish_hub_pin(&shared, pin).await {
+                tracing::warn!(target: "runtime", %error, "could not store the new port of this computer's hub");
+            }
+        });
+    }
+    port
+}
+
 /// The hub computer's side after admission: send `bridge_ready`, wait for the
 /// leaf's first bytes, and only then connect to the leaf port and carry bytes.
 ///
@@ -630,13 +667,18 @@ async fn serve_hub_bridge(
         return;
     }
     tokio::pin!(stop);
-    let first = tokio::select! {
+    let (first, leaf_port) = tokio::select! {
         biased;
-        () = &mut stop => false,
-        first = tokio::time::timeout(
-            BRIDGE_FIRST_BYTES_WAIT,
-            hub_await_first_leaf_bytes(&mut stream, &mut noise, &mut reader),
-        ) => matches!(first, Ok(Ok(()))),
+        () = &mut stop => (false, None),
+        (first, port) = async {
+            tokio::join!(
+                tokio::time::timeout(
+                    BRIDGE_FIRST_BYTES_WAIT,
+                    hub_await_first_leaf_bytes(&mut stream, &mut noise, &mut reader),
+                ),
+                current_leaf_port(&shared, leaf_port),
+            )
+        } => (matches!(first, Ok(Ok(()))), port),
     };
     if !first {
         tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
@@ -648,7 +690,10 @@ async fn serve_hub_bridge(
         () = &mut stop => return,
         connected = tokio::time::timeout(
             BRIDGE_LEAF_CONNECT,
-            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, leaf_port)),
+            async {
+                let port = leaf_port.ok_or(std::io::ErrorKind::NotConnected)?;
+                TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await
+            },
         ) => connected,
     };
     let leaf = match connected {
