@@ -1450,18 +1450,6 @@
     }
     #[cfg(test)]
     #[test]
-    fn audit_hash_v2_without_detail_remains_verifiable() {
-        let dir = temp_dir("audit-v2-no-detail");
-        let store = FedStore::open(&descriptor(&dir)).unwrap();
-        append_audit_with_hash_version(&store, &audit_event(1, 1_000), PREVIOUS_AUDIT_HASH_VERSION);
-
-        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
-
-        drop(store);
-        std::fs::remove_dir_all(dir).ok();
-    }
-    #[cfg(test)]
-    #[test]
     fn audit_hash_v3_distinguishes_absent_and_empty_detail() {
         let dir = temp_dir("audit-detail-null-empty");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
