@@ -1317,21 +1317,6 @@ async fn run_module(
     if let Some(registry) = shared.dispatch.presence() {
         let _ = handler_state.presence.set(Arc::clone(registry));
     }
-    if let Some(machine_id) = handle.machine_id() {
-        let carrier = fleet_carrier::FleetCarrier::connected(
-            store.clone(),
-            machine_id.as_str().into(),
-            rendezvous_runtime.clone(),
-            shared.catalog.fleet_guards(),
-            shared.catalog.approvals_takes_taps(),
-            handler_state.service_reads.subscribe(),
-            shared.dispatch.clone(),
-            shared.catalog.entorhinal_registration(),
-            handle.clone(),
-        );
-        let _ = handler_state.fleet_carrier.set(carrier.clone());
-        tokio::spawn(carrier.run(shutdown.clone()));
-    }
     // A listen address that cannot be opened leaves startup going with no
     // listener: `bound_listener` is then empty, so nothing announces the
     // address that some other program may hold.
@@ -1347,12 +1332,28 @@ async fn run_module(
     )
     .await?;
     // Only now, with every pairing loaded: until then the local lists of devices
-    // answer that this module isn't ready. Earlier they would be empty, and a
-    // reader would take that for the news that nobody is paired any more.
+    // and the key book for guards answer that this module isn't ready. Earlier
+    // they would name no device as paired, and a reader would take that for the
+    // news that nobody is paired any more.
     *handler_state
         .peer_keys
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
+    if let Some(machine_id) = handle.machine_id() {
+        let carrier = fleet_carrier::FleetCarrier::connected(
+            store.clone(),
+            machine_id.as_str().into(),
+            rendezvous_runtime.clone(),
+            shared.catalog.fleet_guards(),
+            shared.catalog.approvals_takes_taps(),
+            handler_state.service_reads.subscribe(),
+            shared.dispatch.clone(),
+            shared.catalog.entorhinal_registration(),
+            handle.clone(),
+        );
+        let _ = handler_state.fleet_carrier.set(carrier.clone());
+        tokio::spawn(carrier.run(shutdown.clone()));
+    }
     rendezvous_runtime
         .initialize_federated_scopes(handle.clone())
         .await?;

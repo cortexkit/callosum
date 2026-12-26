@@ -360,9 +360,10 @@ fn identity_vault_bootstrap_follows_registration_and_precedes_runtime() {
     assert!(consumer < identity && identity < runtime);
 }
 
-/// The lists of paired devices answer `fed_not_ready` until every pairing is
-/// loaded. Published before that, they would be empty for a moment, and a reader
-/// would take that for the news that nobody is paired any more.
+/// The lists of paired devices and the key book for guards answer `fed_not_ready`
+/// until every pairing is loaded. Published before that, they would name no device
+/// as paired for a moment, and a reader would take that for the news that nobody is
+/// paired any more.
 #[test]
 fn local_device_lists_open_only_after_the_roster_is_loaded() {
     let source = crate::source_scan::code(include_str!("main.rs"));
@@ -374,10 +375,10 @@ fn local_device_lists_open_only_after_the_roster_is_loaded() {
         .unwrap()
         .0;
     let loaded = startup.find("} = replay_roster_then_bind(").unwrap();
-    let opened: Vec<_> = startup
-        .match_indices(".peer_keys\n")
-        .map(|(at, _)| at)
-        .collect();
-    assert_eq!(opened.len(), 1, "one place opens the lists");
-    assert!(loaded < opened[0]);
+    // The key book for guards names the paired computers, too.
+    for opens in [".peer_keys\n", ".fleet_carrier.set("] {
+        let opened: Vec<_> = startup.match_indices(opens).map(|(at, _)| at).collect();
+        assert_eq!(opened.len(), 1, "{opens} is in one place");
+        assert!(loaded < opened[0], "{opens} comes before the pairings");
+    }
 }
