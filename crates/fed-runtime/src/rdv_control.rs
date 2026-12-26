@@ -362,14 +362,19 @@ impl ControlHooks for CallosumControl<'_> {
         false
     }
 
-    async fn device_removed(&self, _account: &str, bearer: &str) -> bool {
+    async fn device_removed(
+        &self,
+        _account: &str,
+        bearer: &str,
+        replaced_by: Option<cortexkit_fed_client::renewal::ReplacedBy>,
+    ) -> bool {
         let Ok(secrets) = self.shared.secrets() else {
             return false;
         };
         let health = Arc::clone(&self.shared.health);
         let bearer = bearer.to_owned();
         crate::blocking::run_blocking("removed computer sign-out", move || {
-            if secrets.sign_out_removed_computer(&bearer) {
+            if secrets.sign_out_removed_computer(&bearer, replaced_by.as_ref()) {
                 health.set_rendezvous(RendezvousHealth::DeviceRemoved);
             }
             // The local operation that found the removal may have signed out

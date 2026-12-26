@@ -198,6 +198,38 @@ struct RenewReply {
     token_expires_at_ms: DecimalString,
 }
 
+/// Another computer of the account that took this computer's place, from the
+/// optional `replaced_by` member of a 401 `device_removed` refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplacedBy {
+    /// Display-filtered name of the other computer, `None` when the account has
+    /// no name for it or the filtered name is blank.
+    pub name: Option<String>,
+    /// Service time when the other computer said it took this computer's place.
+    pub at_ms: u64,
+}
+
+#[derive(Deserialize)]
+struct RawReplacedBy {
+    #[serde(default)]
+    name: Option<String>,
+    at_ms: DecimalString,
+}
+
+/// Read `replaced_by` leniently: anything missing or unreadable is a plain
+/// removal (`None`), never an unreadable refusal. The name is filtered for
+/// display as names from outside the computer are filtered.
+fn parse_replaced_by(value: Option<serde_json::Value>) -> Option<ReplacedBy> {
+    let raw: RawReplacedBy = serde_json::from_value(value?).ok()?;
+    let at_ms = raw.at_ms.parse_u64().ok()?;
+    let name = raw
+        .name
+        .map(|name| fed_core::pairing::display_safe(&name))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    Some(ReplacedBy { name, at_ms })
+}
+
 mod failure {
     use super::{Duration, ProviderError, TransportFailure};
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,6 +286,9 @@ mod failure {
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Failure {
         Terminal(String),
+        /// 401 `device_removed`: a removal, carrying `replaced_by` when that
+        /// member was present and readable, and `None` otherwise.
+        Removed(Option<super::ReplacedBy>),
         /// This device can never complete a renewal with its current credential
         /// and configuration: the control URL has no usable renewal endpoint, or
         /// the token is bound to a different key, or the device key has no signing
@@ -474,6 +509,8 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
     struct Refusal {
         error: String,
         retry_after_s: Option<u64>,
+        #[serde(default)]
+        replaced_by: Option<serde_json::Value>,
     }
     let refusal: Refusal = decode_json(&reply.body, decode(json_site), decode(schema_site))
         .map_err(|failure| match failure {
@@ -489,15 +526,19 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
         "renew.refusal"
     };
     let reason = RetryReason::http(refusal_site, reply.status, Some(&refusal.error));
+    let replaced_by = if reply.status == 401 && refusal.error == "device_removed" {
+        parse_replaced_by(refusal.replaced_by)
+    } else {
+        None
+    };
     match (reply.status, refusal.error.as_str()) {
         (401, "auth_failed" | "revoked") if challenge_step => Err(Failure::Terminal(refusal.error)),
         // The signature is only checked on the renew POST. The challenge
         // endpoint has no proof to refuse, so the same code there is an
         // unknown refusal and backs off like one.
         (401, "signature_invalid") if !challenge_step => Err(Failure::Terminal(refusal.error)),
-        (401, "device_removed") | (403, "account_not_active" | "account_deleted") => {
-            Err(Failure::Terminal(refusal.error))
-        }
+        (401, "device_removed") => Err(Failure::Removed(replaced_by)),
+        (403, "account_not_active" | "account_deleted") => Err(Failure::Terminal(refusal.error)),
         (409, "challenge_expired" | "challenge_spent") => Err(Failure::FreshChallenge(reason)),
         // Throttling, an unavailable account check and every unknown
         // refusal honour a server delay alike: the header first, then the
@@ -601,6 +642,7 @@ impl TerminalReason {
 pub(crate) fn renewal_reply_terminal(reply: HttpReply, challenge: bool) -> Option<TerminalReason> {
     match parse_reply::<serde_json::Value>(reply, challenge) {
         Err(Failure::Terminal(code)) => Some(TerminalReason::from_renewal_refusal(code)),
+        Err(Failure::Removed(_)) => Some(TerminalReason::DeviceRemoved),
         _ => None,
     }
 }
@@ -626,6 +668,9 @@ pub struct CheckedCredential {
     pub account_id: String,
     /// The bearer itself. It is a secret and is never logged.
     pub device_token: String,
+    /// The replacement named by the removal refusal, when there was one and it
+    /// could be read. `None` for a plain removal.
+    pub replaced_by: Option<ReplacedBy>,
 }
 
 impl std::fmt::Debug for CheckedCredential {
@@ -967,10 +1012,22 @@ impl Renewal {
         let checked = CheckedCredential {
             account_id,
             device_token,
+            replaced_by: None,
         };
         let status = reply.status;
         match parse_reply::<Challenge>(reply, true) {
             Ok(_) => Ok(CredentialStanding::Accepted),
+            Err(Failure::Removed(replaced_by)) => {
+                let refusal =
+                    RetryReason::http("challenge.refusal", status, Some("device_removed"));
+                state.refusal = Some(refusal);
+                let checked = CheckedCredential {
+                    replaced_by,
+                    ..checked
+                };
+                self.record_terminal(TerminalReason::DeviceRemoved, checked.clone());
+                Ok(CredentialStanding::Removed(checked))
+            }
             Err(Failure::Terminal(code)) => {
                 let refusal = RetryReason::http("challenge.refusal", status, Some(&code));
                 let reason = TerminalReason::from_renewal_refusal(code);
@@ -1215,6 +1272,24 @@ impl Renewal {
                 tracing::error!(target: "rdv-renew", reason = site, peer_id = %self.identity.public_key().fingerprint(), "rendezvous device credential renewal cannot run on this device; renewal stops until the credential changes");
                 CheckOutcome::Provider(error)
             }
+            Err(Failure::Removed(replaced_by)) => {
+                state.refusal = Some(RetryReason::http(
+                    "renew.refusal",
+                    401,
+                    Some("device_removed"),
+                ));
+                state.failed_attempts = state.failed_attempts.saturating_add(1);
+                tracing::error!(target: "rdv-renew", code = "device_removed", "rendezvous device credential renewal refused");
+                self.record_terminal(
+                    TerminalReason::DeviceRemoved,
+                    CheckedCredential {
+                        account_id: old.account_id,
+                        device_token: token,
+                        replaced_by,
+                    },
+                );
+                CheckOutcome::Terminal
+            }
             Err(Failure::Terminal(code)) => {
                 state.refusal = Some(RetryReason::http(
                     "renew.refusal",
@@ -1232,6 +1307,7 @@ impl Renewal {
                     CheckedCredential {
                         account_id: old.account_id,
                         device_token: token,
+                        replaced_by: None,
                     },
                 );
                 CheckOutcome::Terminal

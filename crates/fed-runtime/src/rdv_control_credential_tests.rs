@@ -1106,8 +1106,78 @@ async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sig
     assert_eq!(secrets.signed_out().unwrap(), None);
     assert!(!outside(), "it's back in the same account");
     let socket = control.accept().await;
-    assert!(!secrets.sign_out_removed_computer(&control.token));
+    assert!(!secrets.sign_out_removed_computer(&control.token, None));
     assert_eq!(secrets.token().unwrap(), next);
+    drop((socket, secrets));
+    control.stop().await;
+}
+
+#[tokio::test]
+async fn a_replaced_computer_signs_out_stores_the_row_and_reports_healthy() {
+    let control = start_signed_in_control("replaced-while-connected").await;
+    let secrets = control.shared.secrets().unwrap();
+    control
+        .shared
+        .health
+        .attach_audit_store(&control.shared.store);
+    control.http.push(Ok(crate::rdv_renew::tests::reply(
+        401,
+        serde_json::json!({
+            "error": "device_removed",
+            "replaced_by": {"name": "Studio", "at_ms": "1798286400000"}
+        }),
+    )));
+    SignedInControl::close_revoked(control.accept().await).await;
+    timeout(Duration::from_secs(30), async {
+        while control.shared.health.snapshot()["rendezvous"] != "device_removed" {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the replacement removal must reach health");
+
+    assert_eq!(
+        control.http.count(),
+        1,
+        "one standing check for one refusal"
+    );
+    assert!(secrets
+        .optional_authentication_credential()
+        .unwrap()
+        .is_none());
+    assert!(!control.root.join("device-token.json").exists());
+    assert!(control
+        .shared
+        .store
+        .enrollment_field("removed_from_account")
+        .unwrap()
+        .is_some());
+    let row = control.shared.store.replacement().unwrap().unwrap();
+    assert_eq!(row.by.as_deref(), Some("Studio"));
+    assert_eq!(row.at_ms, 1_798_286_400_000);
+    assert_eq!(row.state, crate::store::ReplacementState::Replaced);
+    let (status, summary, metrics) = control.shared.health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(
+        summary.as_deref(),
+        Some("This computer was replaced by Studio on 26 December. Its Fonsos work there now.")
+    );
+    assert_eq!(metrics["account"], "device_removed");
+
+    // A new sign-in connects again, and the replacement row stays `replaced`.
+    let next = device_token(&control.shared.keypair, REMOVED_ACCOUNT, SECOND_SIGN_IN);
+    secrets
+        .publish_sign_in(next.clone(), control.pin.clone())
+        .unwrap();
+    let socket = control.accept().await;
+    assert_eq!(
+        control.shared.store.replacement().unwrap().unwrap().id,
+        row.id
+    );
+    assert_eq!(
+        control.shared.store.replacement().unwrap().unwrap().state,
+        crate::store::ReplacementState::Replaced
+    );
     drop((socket, secrets));
     control.stop().await;
 }
@@ -1173,7 +1243,7 @@ fn an_interrupted_sign_out_is_finished_at_the_next_start() {
     let bearer = h.path.with_extension("bearer");
     std::fs::copy(&h.path, &bearer).unwrap();
     let account = h.secrets.account_id().unwrap().unwrap();
-    assert!(h.secrets.sign_out_removed_computer(&token));
+    assert!(h.secrets.sign_out_removed_computer(&token, None));
     // The record was written and the bearer not yet removed when the process died.
     std::fs::copy(&bearer, &h.path).unwrap();
     let store = h.secrets.store_for_test();
@@ -1257,7 +1327,7 @@ fn a_sign_out_in_an_older_store_does_not_end_a_newer_sign_in() {
         if deleted {
             assert!(h.secrets.sign_out_deleted_account(REMOVED_ACCOUNT));
         } else {
-            assert!(h.secrets.sign_out_removed_computer(&first));
+            assert!(h.secrets.sign_out_removed_computer(&first, None));
         }
         // The later sign-in, which this store knows nothing about. Another account has another key.
         let next = device_token(&h.keypair, account, SECOND_SIGN_IN);
@@ -1307,7 +1377,7 @@ fn a_sign_out_without_its_sign_in_is_compared_by_time() {
         h.secrets
             .publish_sign_in(first.clone(), pin.clone())
             .unwrap();
-        assert!(h.secrets.sign_out_removed_computer(&first));
+        assert!(h.secrets.sign_out_removed_computer(&first, None));
         let store = h.secrets.store_for_test();
         let mut record = store
             .enrollment_field("removed_from_account")
@@ -1348,7 +1418,7 @@ fn a_sign_out_that_cannot_be_recorded_keeps_the_bearer() {
             _ => rusqlite::hooks::Authorization::Allow,
         })
         .unwrap();
-    assert!(h.secrets.sign_out_removed_computer(&token));
+    assert!(h.secrets.sign_out_removed_computer(&token, None));
     store
         .observe_sql_for_test(|_| rusqlite::hooks::Authorization::Allow)
         .unwrap();

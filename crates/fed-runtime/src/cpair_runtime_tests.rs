@@ -1421,7 +1421,7 @@ impl Computer {
 
     fn rejoin_after_removal(&self) {
         self.sign_in_again(
-            |secrets| assert!(secrets.sign_out_removed_computer(&secrets.token().unwrap())),
+            |secrets| assert!(secrets.sign_out_removed_computer(&secrets.token().unwrap(), None)),
             "after-removal",
         );
     }

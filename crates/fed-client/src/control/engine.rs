@@ -207,12 +207,18 @@ pub trait ControlHooks: Send + Sync {
 
     /// The service said that this device was removed from its account. `bearer`
     /// is the credential it was asked about: a host that signs out must leave a
-    /// credential installed meanwhile alone, even for the same account. Return
-    /// `true` once no credential is left, to keep watching for a new sign-in.
-    /// After `false`, the runner goes on as it does after any other refusal. By
-    /// default this reports [`TerminalReason::DeviceRemoved`] to
+    /// credential installed meanwhile alone, even for the same account.
+    /// `replaced_by` carries the replacement when the refusal named one.
+    /// Return `true` once no credential is left, to keep watching for a new
+    /// sign-in. After `false`, the runner goes on as it does after any other
+    /// refusal. By default this reports [`TerminalReason::DeviceRemoved`] to
     /// [`Self::terminal`]. It is called once for each removal the service reports.
-    async fn device_removed(&self, account: &str, _bearer: &str) -> bool {
+    async fn device_removed(
+        &self,
+        account: &str,
+        _bearer: &str,
+        _replaced_by: Option<crate::renewal::ReplacedBy>,
+    ) -> bool {
         self.terminal(account, TerminalReason::DeviceRemoved).await
     }
 
@@ -369,6 +375,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                     .device_removed(
                                         &credential.account_id,
                                         &credential.device_token,
+                                        credential.replaced_by.clone(),
                                     )
                                     .await
                             }

@@ -1161,27 +1161,38 @@ impl HealthState {
     ) -> (HealthStatus, Option<String>, serde_json::Value) {
         // The snapshot takes several std mutexes; keep it off async workers.
         let health = Arc::clone(self);
-        let (issues, signed_out, metrics) = run_blocking("health snapshot", move || {
-            let rendezvous = *crate::lock_poison::lock(&health.rendezvous);
-            (
-                health.issues(),
-                rendezvous.signed_out_summary(),
-                health.snapshot(),
-            )
-        })
-        .await
-        .unwrap_or_else(|error| {
-            let mut issues = HealthIssues::default();
-            issues.degraded[0] = Some(CHECK_FAILED.into());
-            (
-                issues,
-                None,
-                serde_json::json!({"error": error.to_string()}),
-            )
-        });
+        let (issues, signed_out, metrics, replacement) =
+            run_blocking("health snapshot", move || {
+                let rendezvous = *crate::lock_poison::lock(&health.rendezvous);
+                let replacement = health
+                    .audit_store()
+                    .and_then(|store| store.replacement().ok().flatten())
+                    .and_then(|row| crate::replacement::health_summary(&row));
+                (
+                    health.issues(),
+                    rendezvous.signed_out_summary(),
+                    health.snapshot(),
+                    replacement,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| {
+                let mut issues = HealthIssues::default();
+                issues.degraded[0] = Some(CHECK_FAILED.into());
+                (
+                    issues,
+                    None,
+                    serde_json::json!({"error": error.to_string()}),
+                    None,
+                )
+            });
         let identity = *crate::lock_poison::lock(&self.identity_error);
         if let Some(sentence) = identity.and_then(IdentityBoot::needs_the_person) {
             return (HealthStatus::Failing, Some(sentence.into()), metrics);
+        }
+        if let Some(summary) = replacement {
+            // Replaced is not a fault: its Fonsos work on the other computer now.
+            return (HealthStatus::Ok, Some(summary), metrics);
         }
         let identity_ready = self.identity_ready();
         let status = if issues.failing.is_some() {
