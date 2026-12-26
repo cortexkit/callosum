@@ -289,6 +289,50 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
     }
 }
 
+/// The daemon refuses a question that is longer than its limit, and then nobody could answer it.
+#[tokio::test]
+async fn a_question_with_a_long_name_fits_the_prompt() {
+    let long = "A computer with a very long name ".repeat(7);
+    for (index, end) in [
+        (0, "join your account?"),
+        (1, "from your account?"),
+        (2, "connect to your other devices?"),
+    ] {
+        let mut row = rows().into_iter().chain([pair_row()]).nth(index).unwrap();
+        match &mut row {
+            Pending::Join(v) => v.device_name = long.clone(),
+            Pending::Removal(v) => v.device_name = long.clone(),
+        }
+        // Another id, so that the answer finds this one.
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FB0";
+        match &mut row {
+            Pending::Join(v) => v.enrollment_id = id.into(),
+            Pending::Removal(v) => v.removal_id = id.into(),
+        }
+        let backend = Fixture {
+            extra: vec![row.clone()],
+            ..Fixture::default()
+        };
+        let reply = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &pair_request(&row, true),
+            |summary| {
+                assert!(
+                    summary.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS,
+                    "{summary}"
+                );
+                assert!(summary.contains("A computer with"), "{summary}");
+                assert!(summary.ends_with(end), "{summary}");
+                async { Ok(()) }
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(reply, HandlerOutcome::Response(_)));
+    }
+}
+
 /// At the Locked safety level the daemon refuses without prompting; the
 /// answer reports where to approve instead of a generic refusal. Any other
 /// prompt failure keeps its code.

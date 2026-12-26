@@ -394,13 +394,14 @@ where
     if approve {
         let name = card["device_name"].as_str().unwrap_or("");
         let platform = card["platform"].as_str().unwrap_or("");
-        let summary = if matches!(&row, Pending::Join(v) if v.is_computer_pair()) {
-            format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?")
-        } else if matches!(row, Pending::Join(_)) {
-            format!("Let \"{name}\" ({platform}) join your account?")
-        } else {
-            format!("Remove \"{name}\" ({platform}) from your account?")
-        };
+        let summary = crate::trust_confirmation::fit_prompt(&[name], |names| {
+            let name = &names[0];
+            match &row {
+                Pending::Join(v) if v.is_computer_pair() => format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?"),
+                Pending::Join(_) => format!("Let \"{name}\" ({platform}) join your account?"),
+                Pending::Removal(_) => format!("Remove \"{name}\" ({platform}) from your account?"),
+            }
+        });
         let confirmed = tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), result = operator(summary) => result };
         // Only on a platform the daemon says has no operator prompt,
         // the direct caller's typed code counts as the operator act, as for
