@@ -986,6 +986,80 @@ async fn a_dormant_peer_is_not_dialed_at_once_after_a_failed_activation() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// A connection that is lost before its session opens is a failed dial like any
+/// other: the next dial waits, and a waiting call ends that. Both pauses are longer
+/// here than the test waits, so only the call can end them in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_call_ends_the_pause_after_a_connection_lost_in_activation() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("connection-lost-in-activation");
+    shared
+        .store
+        .roster_commit(
+            peer_key.public(),
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    let (raw, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+    let prepared = timeout(Duration::from_secs(30), manager.prepare_session(raw))
+        .await
+        .unwrap()
+        .expect("the hello must succeed");
+    let (driver, handle, _events) = SessionDriver::new(
+        prepared.stream,
+        prepared.noise,
+        prepared.negotiated,
+        prepared.ours,
+    );
+    drop(driver);
+    let lost = tokio::spawn(async {
+        CloseReason::Transport {
+            what: "the network is gone".into(),
+        }
+    });
+    manager
+        .finish_failed_activation(lost, &handle, RECOVERY_INCOMPLETE_BYE, "test")
+        .await;
+
+    // The faked dial never touches this address.
+    manager.runtime.peer = Arc::new(Peer {
+        address: Some("127.0.0.1:1".to_string()),
+        ..(*manager.runtime.peer).clone()
+    });
+    manager.backoff = DIAL_BACKOFF_CAP;
+    *manager.refused_backoff.lock().unwrap() = DIAL_BACKOFF_CAP;
+    let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+    manager.set_dormant_dial_attempts(attempts_tx);
+    let mut dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(600));
+    let demand = Arc::clone(&dormant.demand_gate);
+    let turns = tokio::spawn(async move {
+        while let DormantTransition::Remain(next) = manager.run_dormant_turn(dormant).await {
+            dormant = next;
+        }
+    });
+    assert!(
+        timeout(Duration::from_millis(200), attempts.recv())
+            .await
+            .is_err(),
+        "dialled again without a pause"
+    );
+    demand.demand.notify_one();
+    let _dial = timeout(Duration::from_secs(30), attempts.recv())
+        .await
+        .expect("the waiting call didn't end the pause")
+        .unwrap();
+    peer_task.abort();
+    shared.shutdown.cancel();
+    turns.await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// The pause after a refused session grows only until a session has worked, however
 /// that one ends: here because a second connection takes its place.
 #[tokio::test]

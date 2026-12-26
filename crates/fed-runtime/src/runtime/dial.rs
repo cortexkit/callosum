@@ -779,6 +779,7 @@ impl ConnectionManager {
             withdrawn: false,
             refused_for_now: AtomicBool::new(false),
             refused_backoff: StdMutex::new(DIAL_BACKOFF_INITIAL),
+            lost_in_activation: AtomicBool::new(false),
             restore_hold_logged: false,
             relay_dials: tokio::task::JoinSet::new(),
             relay_pipes: HashMap::new(),
@@ -1049,7 +1050,7 @@ impl ConnectionManager {
                     &self.live_offers,
                 )
                 .await;
-                let attempt = if self.takes_refusal_pause() {
+                let attempt = if self.takes_activation_pause().is_some() {
                     self.sleep_after_failed_dial().await
                 } else {
                     self.next_connection(&candidates).await
@@ -1352,8 +1353,9 @@ impl ConnectionManager {
         }
 
         drop(self.local_subnets.borrow_and_update());
-        if self.takes_refusal_pause() {
-            return self.sleep_dormant(dormant, false).await;
+        if let Some(pause) = self.takes_activation_pause() {
+            let demand_ends_it = pause == ActivationPause::ConnectionLost;
+            return self.sleep_dormant(dormant, demand_ends_it).await;
         }
         let candidates =
             CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
@@ -1550,9 +1552,9 @@ impl ConnectionManager {
     }
 
     /// Wait out the backoff of a dormant peer. `demand_ends_it` says whether a
-    /// waiting call ends the pause. Not after a session that came to nothing:
-    /// its end wakes every waiting call, and each asks for the peer again, so
-    /// there would be no pause at all.
+    /// waiting call ends the pause. Not after a session that one of the two sides
+    /// ended because it came to nothing: that wakes every waiting call, and each
+    /// asks for the peer again, so there would be no pause at all.
     async fn sleep_dormant(
         &mut self,
         dormant: DormantPeerState,
@@ -3068,12 +3070,13 @@ impl ConnectionManager {
 
         self.backoff = DIAL_BACKOFF_INITIAL;
         self.refused_for_now.store(false, Ordering::Relaxed);
+        self.lost_in_activation.store(false, Ordering::Relaxed);
         self.winning_transport = Some(source);
         self.has_connected_before = true;
         Some(opened)
     }
 
-    async fn finish_failed_activation(
+    pub(super) async fn finish_failed_activation(
         &self,
         task: tokio::task::JoinHandle<CloseReason>,
         handle: &SessionHandle,
@@ -3086,7 +3089,13 @@ impl ConnectionManager {
         // and buffered callers would see EOF without an explicit refusal.
         let _ = handle.bye(code).await;
         let ended = task.await;
-        self.pause_before_next_dial();
+        if ended.as_ref().is_ok_and(connection_lost) {
+            // Neither side turned the session down, so the next one can work as
+            // soon as there is a connection.
+            self.lost_in_activation.store(true, Ordering::Relaxed);
+        } else {
+            self.pause_before_next_dial();
+        }
         let mut gate_reason = reason;
         if let Ok(ended) = &ended {
             self.runtime
@@ -3718,15 +3727,17 @@ impl ConnectionManager {
     }
 
     /// Whether the next dial has to wait, because the last session came to
-    /// nothing after its hello. Sets the wait, which is longer each time.
-    fn takes_refusal_pause(&mut self) -> bool {
+    /// nothing after its hello. After a refusal this sets the wait, which is
+    /// longer each time; otherwise it is the one of any failed dial.
+    fn takes_activation_pause(&mut self) -> Option<ActivationPause> {
+        let lost = self.lost_in_activation.swap(false, Ordering::Relaxed);
         if !self.refused_for_now.swap(false, Ordering::Relaxed) {
-            return false;
+            return lost.then_some(ActivationPause::ConnectionLost);
         }
         let mut refused_backoff = crate::lock_poison::lock(&self.refused_backoff);
         self.backoff = *refused_backoff;
         *refused_backoff = (*refused_backoff * 2).min(DIAL_BACKOFF_CAP);
-        true
+        Some(ActivationPause::Refused)
     }
 
     /// Wait out the backoff after a failed dial. Ends early with a connection

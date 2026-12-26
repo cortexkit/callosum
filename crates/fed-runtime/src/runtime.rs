@@ -1949,6 +1949,14 @@ type RelayDialResult = Result<(tokio::task::Id, Option<RawConnection>), tokio::t
 
 const MAX_PENDING_RELAY_DIALS: usize = 2;
 
+/// Why the next dial waits after a session that came to nothing after its hello.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivationPause {
+    /// One of the two sides turned the session down.
+    Refused,
+    ConnectionLost,
+}
+
 struct ConnectionManager {
     runtime: PeerRuntime,
     link: Arc<PeerLink>,
@@ -1957,15 +1965,18 @@ struct ConnectionManager {
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
     withdrawn: bool,
-    /// The last session came to nothing after its hello: it never opened here,
-    /// or the peer ended it with [`MACHINE_UNPROVEN_BYE`] or
-    /// [`RECOVERY_INCOMPLETE_BYE`]. A session that had opened resets `backoff`,
-    /// and an ended session is dialled again at once, so without a pause of its
-    /// own the two would connect in a tight loop.
+    /// One of the two sides ended the last session because it came to nothing
+    /// after its hello: it never opened here, or the peer ended it with
+    /// [`MACHINE_UNPROVEN_BYE`] or [`RECOVERY_INCOMPLETE_BYE`]. A session that had
+    /// opened resets `backoff`, and an ended session is dialled again at once, so
+    /// without a pause of its own the two would connect in a tight loop.
     refused_for_now: AtomicBool,
     /// The pause before the next dial after such an end. It grows until a
     /// session that was open ends in another way.
     refused_backoff: StdMutex<Duration>,
+    /// The connection was lost before the last session opened. The next dial
+    /// waits as after any failed dial.
+    lost_in_activation: AtomicBool,
     /// The restored-device hold has been logged for this peer, so each
     /// refused turn does not log it again.
     restore_hold_logged: bool,
