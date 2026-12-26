@@ -915,16 +915,79 @@ impl AcceptRouter {
 }
 
 impl RendezvousRuntime {
-    /// Apply stored device policy without partially updating peer exposure sets.
+    /// Apply stored device policy: the permissions of the devices that stay,
+    /// then the devices that leave, then the new ones.
+    ///
+    /// The permissions come first because the rest can wait for a device's own
+    /// task, which may still be busy with a running change. A permission that
+    /// the person takes away has to count at once, whatever another device is
+    /// waiting for. For the same reason a device that can't be finished now
+    /// doesn't end the pass. The error names it, and the caller applies the
+    /// policy again later.
     pub(super) fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+        let (mut blocked, fatal) = match self.apply_permissions(profile) {
+            Ok(()) => {
+                self.shared.sharing.publish_access_profiles(profile);
+                (Vec::new(), false)
+            }
+            Err(blocked) => blocked,
+        };
         if self.profile_peers_changed(profile) {
             // The store watcher calls this on the blocking pool. Wait for old
             // session teardown before a replacement admits the same key.
-            let Some(executor) = &self.executor else {
-                return Err((vec!["peer lifecycle executor unavailable".into()], false));
-            };
-            executor.block_on(self.reconcile_profile_peers(profile))?;
+            match &self.executor {
+                Some(executor) => {
+                    if let Err((unfinished, _)) =
+                        executor.block_on(self.reconcile_profile_peers(profile))
+                    {
+                        blocked.extend(unfinished);
+                    }
+                }
+                None => blocked.push("peer lifecycle executor unavailable".into()),
+            }
         }
+        {
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            for peer in &profile.peers {
+                if !peers.contains_key(&peer.public_key) {
+                    blocked.push(peer.name.clone());
+                }
+            }
+        }
+        if self.shared.dispatch.federated_scopes.get().is_some() {
+            let Some(executor) = &self.executor else {
+                blocked.push("federated scope executor unavailable".into());
+                return Err((blocked, fatal));
+            };
+            if let Err(error) = executor.block_on(self.refresh_federated_scopes(Some(profile))) {
+                blocked.push(error);
+                return Err((blocked, true));
+            }
+        }
+        let next_names = pairing_names(profile);
+        let names_changed = {
+            let mut names = self.paired_names.write().unwrap_or_else(|p| p.into_inner());
+            if *names == next_names {
+                false
+            } else {
+                *names = next_names;
+                true
+            }
+        };
+        if names_changed {
+            self.shared.store.management_signals.pairing_changed();
+        }
+        if blocked.is_empty() {
+            Ok(())
+        } else {
+            Err((blocked, fatal))
+        }
+    }
+
+    /// Set the permissions of the devices that this policy keeps, all of them or
+    /// none. A device that gets a new runtime anyway is left out: it starts with
+    /// the permissions of this policy.
+    fn apply_permissions(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
         // Copy admission handles before locking any admission; concurrent peer-map
         // updates must never wait for admission's authority locks.
         let peers = {
@@ -932,34 +995,32 @@ impl RendezvousRuntime {
             profile
                 .peers
                 .iter()
-                .map(|peer| {
-                    (
+                .filter_map(|peer| {
+                    let entry = map
+                        .get(&peer.public_key)
+                        .filter(|entry| entry.origin == PeerOrigin::StaticProfile)?;
+                    Some((
                         peer.name.clone(),
                         peer.expose.clone(),
                         peer.share_operations.clone(),
-                        map.get(&peer.public_key)
-                            .map(|entry| Arc::clone(&entry.admission)),
-                    )
+                        Arc::clone(&entry.admission),
+                    ))
                 })
                 .collect::<Vec<_>>()
         };
         let mut blocked = Vec::new();
         let mut locks = Vec::new();
         for (name, target, share, admission) in &peers {
-            if let Some(admission) = admission {
-                let state = admission.lock_state();
-                let unchanged = exposure_entries_equal(&state.static_expose, target)
-                    && exposure_entries_equal(&state.share_operations, share);
-                drop(state);
-                if unchanged {
-                    continue;
-                }
-                match admission.reconcile_lock.try_lock() {
-                    Ok(guard) => locks.push(guard),
-                    Err(_) => blocked.push(name.clone()),
-                }
-            } else {
-                blocked.push(name.clone());
+            let state = admission.lock_state();
+            let unchanged = exposure_entries_equal(&state.static_expose, target)
+                && exposure_entries_equal(&state.share_operations, share);
+            drop(state);
+            if unchanged {
+                continue;
+            }
+            match admission.reconcile_lock.try_lock() {
+                Ok(guard) => locks.push(guard),
+                Err(_) => blocked.push(name.clone()),
             }
         }
         if !blocked.is_empty() {
@@ -967,7 +1028,7 @@ impl RendezvousRuntime {
         }
         let mut states = peers
             .iter()
-            .map(|(_, _, _, admission)| admission.as_ref().unwrap().lock_state())
+            .map(|(_, _, _, admission)| admission.lock_state())
             .collect::<Vec<_>>();
         let mut fatal = false;
         let mut exhausted = Vec::new();
@@ -997,7 +1058,6 @@ impl RendezvousRuntime {
             drop(states);
             for (name, _, _, admission) in &peers {
                 if exhausted.contains(name) {
-                    let admission = admission.as_ref().unwrap();
                     let gate = admission.lock_state().gate.clone();
                     admission.mirror_gate(&gate);
                     admission.changed.notify_waiters();
@@ -1010,7 +1070,7 @@ impl RendezvousRuntime {
             if !exposure_entries_equal(&state.share_operations, share) {
                 state.share_operations = share.clone().into();
                 state.share_generation += 1;
-                notify.push(Arc::clone(admission.as_ref().unwrap()));
+                notify.push(Arc::clone(admission));
             }
             if exposure_entries_equal(&state.static_expose, target) {
                 continue;
@@ -1024,7 +1084,7 @@ impl RendezvousRuntime {
                 state.offer_capability_generation += 1;
                 PeerAdmission::record_grant_change_locked(state, before);
             }
-            notify.push(Arc::clone(admission.as_ref().unwrap()));
+            notify.push(Arc::clone(admission));
             tracing::info!(target: "runtime", %name, old_count, new_count = target.len(), bumped,
                 "applied peer exposure");
         }
@@ -1033,28 +1093,6 @@ impl RendezvousRuntime {
             admission.publish_authority_change();
         }
         drop(locks);
-        if self.shared.dispatch.federated_scopes.get().is_some() {
-            let Some(executor) = &self.executor else {
-                return Err((vec!["federated scope executor unavailable".into()], false));
-            };
-            executor
-                .block_on(self.refresh_federated_scopes(Some(profile)))
-                .map_err(|error| (vec![error], true))?;
-        }
-        self.shared.sharing.publish_access_profiles(profile);
-        let next_names = pairing_names(profile);
-        let names_changed = {
-            let mut names = self.paired_names.write().unwrap_or_else(|p| p.into_inner());
-            if *names == next_names {
-                false
-            } else {
-                *names = next_names;
-                true
-            }
-        };
-        if names_changed {
-            self.shared.store.management_signals.pairing_changed();
-        }
         Ok(())
     }
 }
@@ -1159,18 +1197,21 @@ impl RendezvousRuntime {
         runtime
     }
 
-    fn profile_peers_changed(&self, profile: &Profile) -> bool {
+    pub(super) fn profile_peers_changed(&self, profile: &Profile) -> bool {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         profile.peers.iter().any(|peer| {
             peers
                 .get(&peer.public_key)
-                .is_none_or(|entry| entry.origin != PeerOrigin::StaticProfile)
+                .is_none_or(|entry| entry.origin != PeerOrigin::StaticProfile || entry.withdrawing)
         }) || peers.iter().any(|(key, entry)| {
             entry.origin == PeerOrigin::StaticProfile
                 && !profile.peers.iter().any(|p| p.public_key == *key)
         })
     }
 
+    /// End the runtimes that this policy doesn't keep and start the missing ones.
+    /// The error names every device whose runtime hasn't ended; the others are
+    /// finished all the same.
     pub(super) async fn reconcile_profile_peers(
         &self,
         profile: &Profile,
@@ -1184,9 +1225,12 @@ impl RendezvousRuntime {
                 .iter()
                 .filter_map(|(key, entry)| {
                     let configured = profile.peers.iter().any(|p| p.public_key == *key);
-                    let promote = entry.origin == PeerOrigin::RendezvousDiscovered && configured;
+                    // A runtime that an earlier pass told to end can't be kept,
+                    // even if the device was paired again meanwhile.
+                    let replace = configured
+                        && (entry.origin == PeerOrigin::RendezvousDiscovered || entry.withdrawing);
                     let remove = entry.origin == PeerOrigin::StaticProfile && !configured;
-                    if !promote && !remove {
+                    if !replace && !remove {
                         return None;
                     }
                     Some((
@@ -1198,83 +1242,18 @@ impl RendezvousRuntime {
                 })
                 .collect::<Vec<_>>()
         };
-        for (key, admission, control, removed) in retire {
-            if removed {
-                admission.notice_machine(
-                    Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
-                    &key.fingerprint(),
-                    "unpaired",
-                );
-            }
-            {
-                let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-                let Some(entry) = peers
-                    .get_mut(&key)
-                    .filter(|entry| Arc::ptr_eq(&entry.admission, &admission))
-                else {
-                    continue;
-                };
-                // A failed withdrawal must not strand peers we have not reached.
-                entry.withdrawing = true;
-            }
-            admission.close_session_admission(SNAPSHOT_ABSENT_BYE);
-            // Keep the accept channel alive until the retirement command wins;
-            // closing it first would race the clean BYE with transport teardown.
-            let accepted = self
-                .router
-                .inner
-                .senders
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&key);
-            let (done, finished) = oneshot::channel();
-            // This runs under the peer-lifecycle lock, which registry snapshots
-            // also take, so a peer task that never acknowledges must not stall
-            // discovery. On timeout the reload fails and the next one retries.
-            let acknowledged = tokio::time::timeout(PROFILE_WITHDRAW_ACK_TIMEOUT, async {
-                control
-                    .tx
-                    .send(PeerControl::ProfileWithdrawn(done))
-                    .await
-                    .is_ok()
-                    && finished.await.is_ok()
-            })
-            .await
-            .unwrap_or(false);
-            if !acknowledged {
-                // A queued withdrawal may still finish after a timeout, so keep
-                // the peer marked as withdrawing. Restore its accept channel for
-                // a retry only if the manager has not already retired the peer.
-                let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-                if peers
-                    .get(&key)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.admission, &admission))
-                {
-                    if let Some(accepted) = accepted {
-                        self.router.register(key, accepted);
-                    }
-                }
-                return Err((vec![key.fingerprint()], false));
-            }
-            self.retire_peer_runtime(key, &admission);
-            drop(accepted);
-            if !profile.peers.iter().any(|p| p.public_key == key) {
-                let row = self
-                    .registry_rows
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&key)
-                    .cloned();
-                if let Some(row) = row {
-                    let registry = self.clone();
-                    let _ =
-                        run_supervised_blocking(&self.shared, "discovered fallback", move || {
-                            registry.start_discovered_peer(key, &row)
-                        })
-                        .await;
-                }
-            }
-        }
+        // The wait for an acknowledgement holds the lifecycle lock, so all
+        // devices share one wait instead of adding theirs up.
+        let unfinished: Vec<String> = join_all(retire.into_iter().map(
+            |(key, admission, control, removed)| {
+                self.withdraw_profile_peer(key, admission, control, removed)
+            },
+        ))
+        .await
+        .into_iter()
+        .flatten()
+        .map(|key| key.fingerprint())
+        .collect();
         for peer in &profile.peers {
             if self
                 .peers
@@ -1291,7 +1270,96 @@ impl RendezvousRuntime {
             })
             .await;
         }
-        Ok(())
+        if unfinished.is_empty() {
+            Ok(())
+        } else {
+            Err((unfinished, false))
+        }
+    }
+
+    /// End one runtime. Returns its key if its task hasn't confirmed that in time.
+    async fn withdraw_profile_peer(
+        &self,
+        key: PublicKey,
+        admission: Arc<PeerAdmission>,
+        control: PeerControlHandle,
+        removed: bool,
+    ) -> Option<PublicKey> {
+        if removed {
+            admission.notice_machine(
+                Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
+                &key.fingerprint(),
+                "unpaired",
+            );
+        }
+        {
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            // Not ours any more: another runtime has the key now, or none.
+            peers
+                .get_mut(&key)
+                .filter(|entry| Arc::ptr_eq(&entry.admission, &admission))?
+                .withdrawing = true;
+        }
+        admission.close_session_admission(SNAPSHOT_ABSENT_BYE);
+        // The task reads no commands while it waits for running calls to end
+        // before it closes a refused session. That can take ten minutes.
+        admission.runtime_withdrawn.cancel();
+        // Keep the accept channel alive until the retirement command wins;
+        // closing it first would race the clean BYE with transport teardown.
+        let accepted = self
+            .router
+            .inner
+            .senders
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key);
+        let (done, finished) = oneshot::channel();
+        // This runs under the peer-lifecycle lock, which registry snapshots
+        // also take, so a peer task that never acknowledges must not stall
+        // discovery. On timeout the reload fails and the next one retries.
+        let acknowledged = tokio::time::timeout(PROFILE_WITHDRAW_ACK_TIMEOUT, async {
+            control
+                .tx
+                .send(PeerControl::ProfileWithdrawn(done))
+                .await
+                .is_ok()
+                && finished.await.is_ok()
+        })
+        .await
+        .unwrap_or(false);
+        if !acknowledged {
+            // A queued withdrawal may still finish after a timeout, so keep
+            // the peer marked as withdrawing. Restore its accept channel for
+            // a retry only if the manager has not already retired the peer.
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            if peers
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.admission, &admission))
+            {
+                if let Some(accepted) = accepted {
+                    self.router.register(key, accepted);
+                }
+            }
+            return Some(key);
+        }
+        self.retire_peer_runtime(key, &admission);
+        drop(accepted);
+        if removed {
+            let row = self
+                .registry_rows
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .cloned();
+            if let Some(row) = row {
+                let registry = self.clone();
+                let _ = run_supervised_blocking(&self.shared, "discovered fallback", move || {
+                    registry.start_discovered_peer(key, &row)
+                })
+                .await;
+            }
+        }
+        None
     }
 
     #[cfg(test)]

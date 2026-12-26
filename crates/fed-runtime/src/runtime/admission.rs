@@ -280,6 +280,7 @@ impl PeerAdmission {
             before_inbound_dispatch: StdMutex::new(None),
             exposure_context: None,
             exposure_retry_shutdown: CancellationToken::new(),
+            runtime_withdrawn: CancellationToken::new(),
             #[cfg(test)]
             exposure_retry_dependency: StdMutex::new(None),
             #[cfg(test)]

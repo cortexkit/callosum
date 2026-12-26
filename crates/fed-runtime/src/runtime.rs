@@ -1652,6 +1652,9 @@ pub(crate) struct PeerAdmission {
     before_inbound_dispatch: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
+    /// Set when the device was unpaired or its runtime is to be replaced. A
+    /// session that waits for its running calls then closes at once.
+    runtime_withdrawn: CancellationToken,
     #[cfg(test)]
     exposure_retry_dependency: StdMutex<Option<OneShotTestHook>>,
     #[cfg(test)]

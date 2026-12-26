@@ -3457,19 +3457,23 @@ impl ConnectionManager {
         // wait that long, so it ends the wait: fence the session as the
         // expired-deadline path does (ledgered work is still not cancelled) and
         // leave `active` in place, so the run loop's next shutdown check closes
-        // it with `close_active_for_shutdown`.
-        let settled = tokio::select! {
+        // it with `close_active_for_shutdown`. An unpairing also ends it: its
+        // command waits behind this one, and the policy reload waits for the
+        // answer. The same unpairing cuts the running calls off anyway if its
+        // command comes first.
+        let expired = tokio::select! {
             settled = self
                 .link
                 .admission
-                .wait_for_drain(tokio::time::Instant::now() + drain_budget) => settled,
+                .wait_for_drain(tokio::time::Instant::now() + drain_budget) => !settled,
+            () = self.link.admission.runtime_withdrawn.cancelled() => false,
             () = self.runtime.shared.shutdown.cancelled() => {
                 log_interrupted_drain(self.peer());
                 self.link.admission.fence_session(FED_SUSPENDED_BYE);
                 return;
             }
         };
-        if !settled {
+        if expired {
             tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
                 name = %self.peer().name,
                 "drain deadline of a peer expired; fencing without cancelling ledgered work");

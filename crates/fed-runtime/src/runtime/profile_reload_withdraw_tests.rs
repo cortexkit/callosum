@@ -24,40 +24,188 @@ fn fill_controls(runtime: &RendezvousRuntime, key: PublicKey) {
     assert_eq!(control.tx.capacity(), 0);
 }
 
-#[tokio::test(start_paused = true)]
-async fn failed_withdrawal_leaves_unprocessed_peers_available() {
-    let (root, runtime, mut configured) = withdrawal_fixture("withdraw-unprocessed");
+/// Answer the next withdrawal, as the task of a device does once its session has
+/// ended.
+async fn acknowledge_withdrawal(peer: &mut PeerRuntime) {
+    let Some(PeerControl::ProfileWithdrawn(done)) = peer.control_rx.recv().await else {
+        panic!("expected a profile withdrawal");
+    };
+    done.send(()).unwrap();
+}
+
+/// One pass meets a device that leaves and doesn't answer, one that was found in
+/// the account and has just been paired, and one that is new. Only the first is
+/// left over.
+#[tokio::test]
+async fn a_device_that_does_not_answer_does_not_hold_up_the_others() {
+    let (root, runtime, mut leaving) = withdrawal_fixture("withdraw-others");
     let mut discovered = runtime.add_peer_runtime(
         peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public()),
         PeerOrigin::RendezvousDiscovered,
     );
+    let new = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
     let mut candidate = runtime.shared.profile.clone();
     candidate.peers.push(clone_profile_peer(&discovered.peer));
-    // Either map order must fail its first withdrawal: one peer is being
-    // removed and the other promoted, and neither manager accepts controls.
-    configured.control_rx.close();
-    discovered.control_rx.close();
+    candidate.peers.push(clone_profile_peer(&new));
+    leaving.control_rx.close();
 
-    let (failed, restart) = runtime
-        .reconcile_profile_peers(&candidate)
-        .await
-        .expect_err("a closed control channel must fail the reload");
-    assert!(!restart);
-    assert_eq!(failed.len(), 1);
+    let (result, ()) = tokio::join!(
+        runtime.reconcile_profile_peers(&candidate),
+        acknowledge_withdrawal(&mut discovered),
+    );
+    let left = leaving.peer.public_key;
+    assert_eq!(result, Err((vec![left.fingerprint()], false)));
     let peers = runtime.peers.lock().unwrap();
-    assert_eq!(peers.len(), 2);
-    for (key, entry) in peers.iter() {
-        assert_eq!(
-            entry.withdrawing,
-            failed.contains(&key.fingerprint()),
-            "unprocessed peer must not be marked withdrawing"
-        );
-        assert!(!entry.retired.is_cancelled());
+    assert_eq!(peers.len(), 3);
+    assert!(peers[&left].withdrawing);
+    for key in [discovered.peer.public_key, new.public_key] {
+        assert_eq!(peers[&key].origin, PeerOrigin::StaticProfile);
+        assert!(!peers[&key].withdrawing);
     }
+    assert!(!Arc::ptr_eq(
+        &peers[&discovered.peer.public_key].admission,
+        &discovered.admission
+    ));
     drop(peers);
-    assert_eq!(runtime.peer_count(), 1);
     runtime.shared.shutdown.cancel();
-    drop((configured, discovered, runtime));
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop((leaving, discovered, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The person takes a permission away from a phone while the task of an unpaired
+/// computer doesn't answer. The phone's change counts before that answer comes.
+#[tokio::test]
+async fn a_narrowed_permission_counts_while_an_unpaired_computer_is_still_busy() {
+    let (root, runtime, mut computer) = withdrawal_fixture("withdraw-narrowing");
+    let mut phone = peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public());
+    phone.name = "phone".into();
+    phone.expose = vec![
+        exposure_entry("remote", "read"),
+        exposure_entry("remote", "write"),
+    ];
+    let phone = runtime.add_peer_runtime(phone, PeerOrigin::StaticProfile);
+    let mut narrowed = clone_profile_peer(&phone.peer);
+    narrowed.expose = vec![exposure_entry("remote", "read")];
+    let mut candidate = runtime.shared.profile.clone();
+    candidate.peers.push(narrowed);
+
+    let applier = Arc::clone(&runtime);
+    let apply = tokio::task::spawn_blocking(move || applier.apply(&candidate));
+    // The computer's task has the command now and could take ten minutes.
+    let Some(PeerControl::ProfileWithdrawn(done)) =
+        timeout(Duration::from_secs(20), computer.control_rx.recv())
+            .await
+            .expect("the unpaired computer wasn't told to end")
+    else {
+        panic!("expected a profile withdrawal");
+    };
+    assert_eq!(
+        phone.admission.authority_snapshot().static_expose.as_ref(),
+        &[exposure_entry("remote", "read")]
+    );
+    assert!(!apply.is_finished());
+    done.send(()).unwrap();
+    assert_eq!(apply.await.unwrap(), Ok(()));
+    runtime.shared.shutdown.cancel();
+    drop((computer, phone, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The unpairing reaches a computer's task twice: as a change of its trust, which
+/// waits until its running calls end, and as the withdrawal by the policy. The
+/// second must not wait behind the first.
+#[tokio::test]
+async fn a_withdrawal_ends_the_wait_for_running_calls_of_an_unpaired_computer() {
+    let (root, runtime, computer) = withdrawal_fixture("withdraw-during-drain");
+    let key = computer.peer.public_key;
+    let admission = Arc::clone(&computer.admission);
+    admission.lock_state().inbound_dispatches = 1;
+    let control = runtime.peers.lock().unwrap()[&key].control.clone();
+    control.try_send(PeerControl::RosterChanged(RosterEntry::local(
+        LocalTrust::Revoked,
+        2,
+    )));
+    runtime.spawn_peer_runtime(computer);
+    timeout(
+        Duration::from_secs(30),
+        admission.drain_wait_entered.notified(),
+    )
+    .await
+    .expect("the revoked computer did not wait for its running call");
+    assert_eq!(
+        runtime
+            .reconcile_profile_peers(&runtime.shared.profile)
+            .await,
+        Ok(())
+    );
+    assert!(!runtime.peers.lock().unwrap().contains_key(&key));
+    runtime.shared.shutdown.cancel();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop((admission, control, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A device was unpaired and paired again before its old task had ended. The old
+/// runtime is replaced, because it ends as soon as its task reads the command.
+#[tokio::test]
+async fn a_device_paired_again_during_its_withdrawal_gets_a_new_runtime() {
+    let (root, runtime, mut device) = withdrawal_fixture("withdraw-paired-again");
+    let key = device.peer.public_key;
+    let (unpaired, ()) = tokio::join!(
+        runtime.reconcile_profile_peers(&runtime.shared.profile),
+        async {
+            // Dropping the command leaves it without an answer.
+            assert!(matches!(
+                device.control_rx.recv().await,
+                Some(PeerControl::ProfileWithdrawn(_))
+            ));
+        }
+    );
+    assert_eq!(unpaired, Err((vec![key.fingerprint()], false)));
+
+    let mut paired_again = runtime.shared.profile.clone();
+    paired_again.peers.push(clone_profile_peer(&device.peer));
+    assert!(runtime.profile_peers_changed(&paired_again));
+    let (result, ()) = tokio::join!(
+        runtime.reconcile_profile_peers(&paired_again),
+        acknowledge_withdrawal(&mut device),
+    );
+    assert_eq!(result, Ok(()));
+    {
+        let peers = runtime.peers.lock().unwrap();
+        assert!(!peers[&key].withdrawing);
+        assert!(!Arc::ptr_eq(&peers[&key].admission, &device.admission));
+    }
+    runtime.shared.shutdown.cancel();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop((device, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn devices_that_do_not_answer_share_one_wait() {
+    let (root, runtime, first) = withdrawal_fixture("withdraw-shared-wait");
+    let second = runtime.add_peer_runtime(
+        peer_for_tombstone_test(DeviceKeypair::generate().unwrap().public()),
+        PeerOrigin::StaticProfile,
+    );
+    let started = tokio::time::Instant::now();
+    let (unfinished, restart) = runtime
+        .reconcile_profile_peers(&runtime.shared.profile)
+        .await
+        .expect_err("nobody answered");
+    assert_eq!(started.elapsed(), PROFILE_WITHDRAW_ACK_TIMEOUT);
+    assert!(!restart);
+    assert_eq!(
+        unfinished.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            first.peer.public_key.fingerprint(),
+            second.peer.public_key.fingerprint(),
+        ])
+    );
+    runtime.shared.shutdown.cancel();
+    drop((first, second, runtime));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -85,7 +233,9 @@ async fn failed_withdrawal_restores_accept_sender() {
         assert_eq!(result, Err((vec![key.fingerprint()], false)), "{failure}");
         let senders = runtime.router.inner.senders.lock().unwrap();
         assert!(
-            senders.get(&key).is_some_and(|tx| tx.same_channel(&accepted)),
+            senders
+                .get(&key)
+                .is_some_and(|tx| tx.same_channel(&accepted)),
             "failed withdrawal must restore the accept sender: {failure}"
         );
         assert!(!peer.accepted_rx.is_closed(), "{failure}");
