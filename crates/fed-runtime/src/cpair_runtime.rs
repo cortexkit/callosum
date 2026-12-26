@@ -876,7 +876,7 @@ impl CpairHub {
             let fail = self
                 .test_hooks
                 .fail_window_expiry
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok();

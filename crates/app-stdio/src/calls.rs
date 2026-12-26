@@ -124,46 +124,6 @@ impl Drop for Ticket {
     }
 }
 
-#[cfg(test)]
-mod line_order_tests {
-    use super::*;
-    use futures_util::FutureExt;
-
-    #[test]
-    fn a_change_cannot_pass_a_line_still_waiting_for_its_catalog() {
-        let queues = ChangeOrders::default();
-        let order = ChangeOrder::InTurn("example".into());
-        let mut set = queues.reserve(order.clone());
-        let mut expired = queues.reserve(order.clone());
-        let mut clear = queues.reserve(order.clone());
-        let mut unrelated = queues.reserve(ChangeOrder::InTurn("different".into()));
-        let mut now = queues.reserve(ChangeOrder::Now);
-
-        // Clear gets its catalog first, while set has not even been polled.
-        assert!(clear.wait().now_or_never().is_none());
-        assert!(unrelated.wait().now_or_never().is_some());
-        assert!(now.wait().now_or_never().is_some());
-        assert!(expired.wait().now_or_never().is_none());
-        drop(expired);
-        assert!(clear.wait().now_or_never().is_none());
-
-        assert!(set.wait().now_or_never().is_some());
-        assert!(clear.wait().now_or_never().is_none());
-        drop(set);
-        assert!(clear.wait().now_or_never().is_some());
-
-        let mut read = queues.reserve(order.clone());
-        let mut later = queues.reserve(order);
-        read.read();
-        drop(clear);
-        // A read retry reclassified as a change takes a fresh place in line.
-        assert!(read.wait().now_or_never().is_none());
-        assert!(later.wait().now_or_never().is_some());
-        drop(later);
-        assert!(read.wait().now_or_never().is_some());
-    }
-}
-
 impl Device {
     pub(crate) async fn catalog(&self, stopping: &CancellationToken) -> Result<Value, Fault> {
         let (_, catalog) = self
@@ -510,5 +470,45 @@ fn ran(verdict: MutationVerdict) -> Ran {
         MutationVerdict::Ran => Ran::Yes,
         MutationVerdict::DidNotRun => Ran::No,
         MutationVerdict::Unknown => Ran::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod line_order_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn a_change_cannot_pass_a_line_still_waiting_for_its_catalog() {
+        let queues = ChangeOrders::default();
+        let order = ChangeOrder::InTurn("example".into());
+        let mut set = queues.reserve(order.clone());
+        let mut expired = queues.reserve(order.clone());
+        let mut clear = queues.reserve(order.clone());
+        let mut unrelated = queues.reserve(ChangeOrder::InTurn("different".into()));
+        let mut now = queues.reserve(ChangeOrder::Now);
+
+        // Clear gets its catalog first, while set has not even been polled.
+        assert!(clear.wait().now_or_never().is_none());
+        assert!(unrelated.wait().now_or_never().is_some());
+        assert!(now.wait().now_or_never().is_some());
+        assert!(expired.wait().now_or_never().is_none());
+        drop(expired);
+        assert!(clear.wait().now_or_never().is_none());
+
+        assert!(set.wait().now_or_never().is_some());
+        assert!(clear.wait().now_or_never().is_none());
+        drop(set);
+        assert!(clear.wait().now_or_never().is_some());
+
+        let mut read = queues.reserve(order.clone());
+        let mut later = queues.reserve(order);
+        read.read();
+        drop(clear);
+        // A read retry reclassified as a change takes a fresh place in line.
+        assert!(read.wait().now_or_never().is_none());
+        assert!(later.wait().now_or_never().is_some());
+        drop(later);
+        assert!(read.wait().now_or_never().is_some());
     }
 }

@@ -742,6 +742,7 @@ static LOOKS_AFTER_WAKE: [Duration; 2] = [Duration::from_secs(5), Duration::from
 /// The advertiser loop. `new_mdns` makes a publisher that is on or off, and
 /// `new_mapping` a controller for a port; `local_sender` is how a refusal of the
 /// local network is noticed. Tests pass recording ones.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_local_candidate_advertiser<M, C, E, R>(
     shared: Arc<Shared>,
     mut network: LocalNetwork,
