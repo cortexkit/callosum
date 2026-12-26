@@ -1,8 +1,11 @@
 //! Reading the computer's catalog, calling its modules and watching them.
 
 use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    collections::{HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -17,7 +20,10 @@ use fed_core::{
 };
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use tokio::time::{sleep_until, timeout_at, Instant};
+use tokio::{
+    sync::Notify,
+    time::{sleep_until, timeout_at, Instant},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -28,6 +34,135 @@ use crate::{
 
 /// How long an ended watch waits for the computer to confirm its end.
 const WATCH_END: Duration = Duration::from_secs(5);
+
+type OrderQueues = HashMap<String, VecDeque<Arc<Notify>>>;
+
+/// A library call takes its turn when it reaches the change entry point. The
+/// driver must keep stdin order even when waiting for the catalog before that.
+#[derive(Clone, Default)]
+pub(crate) struct ChangeOrders(Arc<Mutex<OrderQueues>>);
+
+impl ChangeOrders {
+    pub(crate) fn reserve(&self, order: ChangeOrder) -> CallTurn {
+        let ticket = self.ticket(&order);
+        CallTurn {
+            orders: self.clone(),
+            order,
+            ticket,
+        }
+    }
+
+    fn ticket(&self, order: &ChangeOrder) -> Option<Ticket> {
+        let ChangeOrder::InTurn(name) = order else {
+            return None;
+        };
+        let ready = Arc::new(Notify::new());
+        let mut orders = self.0.lock().expect("the change queues' lock was poisoned");
+        let queue = orders.entry(name.clone()).or_default();
+        let first = queue.is_empty();
+        queue.push_back(ready.clone());
+        Some(Ticket {
+            orders: self.clone(),
+            name: name.clone(),
+            ready,
+            first,
+        })
+    }
+}
+
+pub(crate) struct CallTurn {
+    orders: ChangeOrders,
+    order: ChangeOrder,
+    ticket: Option<Ticket>,
+}
+
+impl CallTurn {
+    fn read(&mut self) {
+        self.ticket = None;
+    }
+
+    async fn wait(&mut self) {
+        if self.ticket.is_none() {
+            self.ticket = self.orders.ticket(&self.order);
+        }
+        let Some(ticket) = &mut self.ticket else {
+            return;
+        };
+        if !ticket.first {
+            ticket.ready.notified().await;
+            ticket.first = true;
+        }
+    }
+}
+
+struct Ticket {
+    orders: ChangeOrders,
+    name: String,
+    ready: Arc<Notify>,
+    first: bool,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut orders = self
+            .orders
+            .0
+            .lock()
+            .expect("the change queues' lock was poisoned");
+        let queue = orders.get_mut(&self.name).expect("the ticket has a queue");
+        // A timeout or a known read may leave from the middle, without letting
+        // the next change bypass the one still at the front.
+        let at_front = queue
+            .front()
+            .is_some_and(|first| Arc::ptr_eq(first, &self.ready));
+        queue.retain(|ready| !Arc::ptr_eq(ready, &self.ready));
+        if queue.is_empty() {
+            orders.remove(&self.name);
+        } else if at_front {
+            queue[0].notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+mod line_order_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[test]
+    fn a_change_cannot_pass_a_line_still_waiting_for_its_catalog() {
+        let queues = ChangeOrders::default();
+        let order = ChangeOrder::InTurn("example".into());
+        let mut set = queues.reserve(order.clone());
+        let mut expired = queues.reserve(order.clone());
+        let mut clear = queues.reserve(order.clone());
+        let mut unrelated = queues.reserve(ChangeOrder::InTurn("different".into()));
+        let mut now = queues.reserve(ChangeOrder::Now);
+
+        // Clear gets its catalog first, while set has not even been polled.
+        assert!(clear.wait().now_or_never().is_none());
+        assert!(unrelated.wait().now_or_never().is_some());
+        assert!(now.wait().now_or_never().is_some());
+        assert!(expired.wait().now_or_never().is_none());
+        drop(expired);
+        assert!(clear.wait().now_or_never().is_none());
+
+        assert!(set.wait().now_or_never().is_some());
+        assert!(clear.wait().now_or_never().is_none());
+        drop(set);
+        assert!(clear.wait().now_or_never().is_some());
+
+        let mut read = queues.reserve(order.clone());
+        let mut later = queues.reserve(order);
+        read.read();
+        drop(clear);
+        // A read retry reclassified as a change takes a fresh place in line.
+        assert!(read.wait().now_or_never().is_none());
+        assert!(later.wait().now_or_never().is_some());
+        drop(later);
+        assert!(read.wait().now_or_never().is_some());
+    }
+}
 
 impl Device {
     pub(crate) async fn catalog(&self, stopping: &CancellationToken) -> Result<Value, Fault> {
@@ -75,12 +210,11 @@ impl Device {
     pub(crate) async fn call(
         &self,
         target: Target,
-        order: Option<ChangeOrder>,
+        mut turn: CallTurn,
         timeout: Duration,
         stopping: &CancellationToken,
     ) -> Result<Value, Fault> {
         let until = Instant::now() + timeout;
-        let order = order.unwrap_or_else(|| ChangeOrder::InTurn(target.module.clone()));
         loop {
             // Until the catalog is there, nobody knows whether this is a
             // change, so an error up to here also says that nothing ran.
@@ -89,6 +223,16 @@ impl Device {
                 .await
                 .map_err(|fault| fault.with_ran(Some(Ran::No)))?;
             let (surface, kind) = classify(&catalog, &target.module, &target.method);
+            if kind == CallMutability::Pure {
+                turn.read();
+            } else {
+                tokio::select! {
+                    biased;
+                    () = stopping.cancelled() => return Err(stopped().with_ran(Some(Ran::No))),
+                    () = sleep_until(until) => return Err(self.call_fault(&OriginCallError::Deadline).with_ran(Some(Ran::No))),
+                    () = turn.wait() => {}
+                }
+            }
             let left = until.saturating_duration_since(Instant::now());
             let deadline_ms = u64::try_from(left.as_millis())
                 .unwrap_or(u64::MAX)
@@ -113,7 +257,7 @@ impl Device {
                         &session,
                         &target.module,
                         OriginRequest::Unary { surface, body },
-                        order.clone(),
+                        turn.order.clone(),
                         deadline_ms,
                     )
                     .await

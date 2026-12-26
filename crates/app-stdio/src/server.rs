@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use cortexkit_fed_client::ChangeOrder;
 use fed_core::profile::DEFAULT_MAX_BODY_BYTES;
 use futures_util::FutureExt;
 use serde_json::{json, Value};
@@ -18,6 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    calls::{CallTurn, ChangeOrders},
     device::Device,
     pair::{self, Question},
     protocol::{self, BadLine, Fault, Op, Replies},
@@ -57,6 +59,7 @@ where
         device,
         lines,
         running: Running::default(),
+        change_orders: ChangeOrders::default(),
         stopping: CancellationToken::new(),
         watches: JoinSet::new(),
         others: JoinSet::new(),
@@ -91,6 +94,7 @@ struct Server {
     device: Arc<Device>,
     lines: mpsc::Sender<Value>,
     running: Running,
+    change_orders: ChangeOrders,
     stopping: CancellationToken,
     watches: JoinSet<()>,
     others: JoinSet<()>,
@@ -155,6 +159,16 @@ impl Server {
             );
             return self.replies(Value::Null).finish(Err(fault)).await;
         }
+        let turn = match &op {
+            Op::Call { target, order, .. } => Some(
+                self.change_orders.reserve(
+                    order
+                        .clone()
+                        .unwrap_or_else(|| ChangeOrder::InTurn(target.module.clone())),
+                ),
+            ),
+            _ => None,
+        };
         let request = Request {
             device: self.device.clone(),
             running: self.running.clone(),
@@ -167,7 +181,7 @@ impl Server {
         } else {
             &mut self.others
         };
-        tasks.spawn(request.run(op, kind));
+        tasks.spawn(request.run(op, kind, turn));
     }
 
     async fn finish(mut self) {
@@ -205,9 +219,9 @@ struct Request {
 }
 
 impl Request {
-    async fn run(self, op: Op, kind: Kind) {
+    async fn run(self, op: Op, kind: Kind, turn: Option<CallTurn>) {
         // A request that panics still owes its last line.
-        let result = AssertUnwindSafe(self.answer(op, kind))
+        let result = AssertUnwindSafe(self.answer(op, kind, turn))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(Fault::new("internal", "this request failed in the program")));
@@ -216,7 +230,7 @@ impl Request {
         self.replies.finish(result).await;
     }
 
-    async fn answer(&self, op: Op, kind: Kind) -> Result<Value, Fault> {
+    async fn answer(&self, op: Op, kind: Kind, turn: Option<CallTurn>) -> Result<Value, Fault> {
         match op {
             Op::Join(request) => self.device.join(request, &self.replies, &self.end).await,
             Op::Pair { code, addresses } => {
@@ -237,10 +251,17 @@ impl Request {
             Op::PairConfirm { pair, accepted } => self.pair_confirm(&pair, accepted),
             Op::Catalog => self.device.catalog(&self.end).await,
             Op::Call {
-                target,
-                order,
-                timeout,
-            } => self.device.call(target, order, timeout, &self.end).await,
+                target, timeout, ..
+            } => {
+                self.device
+                    .call(
+                        target,
+                        turn.expect("each call has an order"),
+                        timeout,
+                        &self.end,
+                    )
+                    .await
+            }
             Op::Watch(target) => self.device.watch(target, &self.end, &self.replies).await,
             Op::Unwatch { watch } => self.unwatch(&watch),
         }
