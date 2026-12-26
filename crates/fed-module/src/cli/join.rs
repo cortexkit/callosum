@@ -19,13 +19,8 @@ use crate::pair_join::{
     refusal_detail, RefusalReason, ACCEPT_NEW_KEY, ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS,
 };
 
-pub(super) const EXIT_REFUSED: u8 = 3;
-pub(super) const EXIT_UNAVAILABLE: u8 = 4;
-
 /// The largest request accepted on stdin; a join view is a few kilobytes.
 const MAX_INPUT_BYTES: u64 = 64 * 1024;
-
-const CONFIRMATION_REFUSED: &str = "fed_operator_confirmation_refused";
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let (verb, rest) = args
@@ -170,7 +165,7 @@ fn finish(
     match reply {
         Ok(value) => writeln!(output, "{value}").map_err(write_failed),
         Err(body) => {
-            let exit = exit_for(&body.code);
+            let exit = join_step_exit_for(&body.code);
             let mut error = json!({"code": body.code, "message": body.message});
             if let Some(detail) = &body.detail {
                 error["detail"] = detail.clone();
@@ -178,26 +173,6 @@ fn finish(
             writeln!(output, "{}", json!({ "error": error })).map_err(write_failed)?;
             Err(CliError::new(exit, body.message))
         }
-    }
-}
-
-/// Refusals the daemon raises before saving anything are final; everything that means
-/// the daemon, vault or cloud did not answer may pass. An unexpected code is reported as
-/// a plain failure so the caller does not retry it forever.
-pub(crate) fn exit_for(code: &str) -> u8 {
-    match code {
-        REFUSED
-        | crate::device_name::REFUSED
-        | crate::device_name::NOT_SIGNED_IN
-        | "fed_bad_request"
-        | "fed_not_authorized"
-        | "fed_operator_app_only"
-        | CONFIRMATION_REFUSED => EXIT_REFUSED,
-        "fed_target_unavailable"
-        | "fed_not_ready"
-        | "fed_busy"
-        | "fed_operator_confirmation_backoff" => EXIT_UNAVAILABLE,
-        _ => EXIT_FAILURE,
     }
 }
 

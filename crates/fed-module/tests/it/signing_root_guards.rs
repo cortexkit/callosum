@@ -29,7 +29,7 @@ fn no_shipped_source_knows_the_test_root() {
     let sources = production_sources();
     assert!(sources
         .iter()
-        .any(|source| source.path.ends_with("fed-module/src/signing_keys.rs")));
+        .any(|source| source.path.ends_with("fed-runtime/src/signing_keys.rs")));
     let found: Vec<_> = sources
         .iter()
         .flat_map(|source| {

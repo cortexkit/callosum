@@ -569,7 +569,7 @@ mod tests {
     }
 
     fn apply_list(
-        f: &crate::runtime::qr_pairing_tests::Fixture,
+        f: &fed_runtime::fixture::Fixture,
         entries: &[(PublicKey, &str, &str, Option<&str>)],
     ) {
         let rows: Vec<_> = entries
@@ -629,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_shows_this_computer_and_another_device_and_json_keeps_approvals() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let own = f.local.public();
         let other = DeviceKeypair::generate().unwrap();
         apply_list(
@@ -737,7 +737,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_only_this_computer_marks_only_it() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let own = f.local.public();
         apply_list(&f, &[(own, "Solo computer", "linux", None)]);
         let (text, _) = run_list(&f.path, false).await;
@@ -755,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_another_device_but_not_this_computer_marks_none_as_here() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let other = DeviceKeypair::generate().unwrap().public();
         apply_list(&f, &[(other, "Other computer", "linux", None)]);
         let (text, _) = run_list(&f.path, false).await;
@@ -770,7 +770,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_with_empty_synced_list_prints_one_plain_line() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let binding = f.store.qr_account_binding().unwrap().unwrap();
         f.store
             .rdv_apply_authoritative_registry_snapshot_bound(&[], 12, &[], &[], Some(&binding), &[])
@@ -790,7 +790,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_without_synced_list_prints_one_plain_line_and_hides_stale_rows() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let other = DeviceKeypair::generate().unwrap().public();
         apply_list(&f, &[(other, "Stale computer", "linux", None)]);
         rusqlite::Connection::open(&f.path)
@@ -816,7 +816,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_when_not_signed_in_prints_one_plain_line_and_hides_stale_rows() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let other = DeviceKeypair::generate().unwrap().public();
         apply_list(&f, &[(other, "Previous account computer", "linux", None)]);
         f.clear_account_binding();
@@ -838,7 +838,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_strips_control_characters_from_foreign_names() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let other = DeviceKeypair::generate().unwrap().public();
         let hostile = "Lost\n\u{1b}[2J\u{200b}laptop\t\u{7f}";
         apply_list(&f, &[(other, hostile, "linux", None)]);
@@ -907,7 +907,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_text_says_nothing_waiting_then_account_devices() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let own = f.local.public();
         apply_list(&f, &[(own, "Only computer", "linux", None)]);
 
@@ -927,7 +927,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_text_shows_waiting_entries_safely_with_commands_and_codes() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let other = DeviceKeypair::generate().unwrap().public();
         apply_list(&f, &[(other, "Account computer", "linux", None)]);
         let removal_card = json!({
@@ -1000,5 +1000,39 @@ mod tests {
             "JSON keeps the full daemon reply"
         );
         assert_eq!(value["devices"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
+        let f = fed_runtime::fixture::Fixture::new();
+        let target = DeviceKeypair::generate().unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let args: Vec<OsString> = vec![
+            "remove".into(),
+            target.public().to_hex().into(),
+            "--store".into(),
+            f.path.clone().into_os_string(),
+        ];
+        let error = cmd_device_action(&args, false).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("ck account human-token --output sign-in.txt"));
+        let error = match device_approval::confirm_registry_target(
+            &f.path,
+            &f.credential,
+            &f.phone.to_hex(),
+            std::io::Cursor::new("000000000000"),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("legacy keyless mirror cannot supply a card"),
+        };
+        assert!(error
+            .to_string()
+            .contains("let Connected Devices read the list first"));
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }

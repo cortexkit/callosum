@@ -465,13 +465,6 @@ where
     }
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
-pub(crate) struct OpenedWindow {
-    pub window_id: i64,
-    pub qr_payload: String,
-    pub expires_at_ms: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

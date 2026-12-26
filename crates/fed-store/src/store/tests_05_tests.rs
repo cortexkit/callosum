@@ -371,8 +371,11 @@
         // CLI module cannot bypass the check. Import is the only offline trust
         // writer; add-peer and the future remote-pair group command cannot add
         // access to an existing verified device.
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fed-module/src");
-        let mut paths = vec![src.join("cli.rs"), src.join("cli")];
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut paths = Vec::new();
+        for sources in ["fed-module/src", "fed-runtime/src"] {
+            paths.extend(["cli.rs", "cli"].map(|name| crates.join(sources).join(name)));
+        }
         while let Some(path) = paths.pop() {
             if path.is_dir() {
                 paths.extend(

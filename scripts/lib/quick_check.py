@@ -20,22 +20,22 @@ E2E_PATHS = (
     "crates/fed-core/src/transport/*",
     "crates/fed-core/src/frame.rs", "crates/fed-core/src/pairing.rs", "crates/fed-core/src/pairing/*",
     "crates/fed-core/src/rdv.rs", "crates/fed-core/src/rdv/*",
-    "crates/fed-core/src/remote_pair*.rs", "crates/fed-module/src/remote_pairing*.rs",
+    "crates/fed-core/src/remote_pair*.rs", "crates/fed-runtime/src/remote_pairing*.rs",
     FED_CLIENT_SOURCE + "*",
-    "crates/fed-module/src/runtime.rs", "crates/fed-module/src/runtime/*", "crates/fed-module/src/forwarder.rs",
-    "crates/fed-module/src/forwarder/*",
-    "crates/fed-store/src/*.rs", "crates/fed-module/src/subc.rs",
+    "crates/fed-runtime/src/runtime.rs", "crates/fed-runtime/src/runtime/*", "crates/fed-runtime/src/forwarder.rs",
+    "crates/fed-runtime/src/forwarder/*",
+    "crates/fed-store/src/*.rs", "crates/fed-runtime/src/subc.rs",
     "crates/fed-module/src/share_serving.rs", "crates/fed-module/src/store_share.rs",
     "crates/fed-module/examples/share_fixture.rs",
-    "crates/fed-module/src/store_pairing.rs", "crates/fed-module/src/qr_pairing*.rs",
-    "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-module/src/rdv_control.rs",
+    "crates/fed-module/src/store_pairing.rs", "crates/fed-runtime/src/qr_pairing*.rs",
+    "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-runtime/src/rdv_control.rs",
     "crates/fed-module/src/main.rs",
     "crates/*/Cargo.toml", "crates/*/tests/*",
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
     "scripts/lib/motor_submit.sh",
 )
 # The crates that the program ck-callosum is made of. Each has the name of its folder.
-PROGRAM_CRATES = ("fed-base", "fed-store", "fed-module")
+PROGRAM_CRATES = ("fed-base", "fed-store", "fed-runtime", "fed-module")
 CRATES = {"fed-core": "cortexkit-fed-core", **{crate: crate for crate in PROGRAM_CRATES},
           "fed-client": "cortexkit-fed-client", "winnet": "winnet"}
 FED_CLIENT_SOURCE_GUARDS = (
@@ -124,7 +124,7 @@ def plan(paths, root):
             selections["fed-module"].add(("--test", "it", guard))
     if any(path.startswith(FED_CLIENT_SOURCE) for path in paths):
         for guard in FED_CLIENT_SOURCE_GUARDS:
-            selections["fed-module"].add(("--lib", guard))
+            selections["fed-runtime"].add(("--lib", guard))
     commands = []
     for crate, selected in selections.items():
         if () in selected:

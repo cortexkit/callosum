@@ -2603,7 +2603,7 @@ source_files!(
         "store/audit_read_summary_tests.rs",
         "store/introduce_fixture.rs",
         "store/remote_pair_fixture.rs",
-        "../../fed-module/src/store_runtime_tests.rs",
+        "../../fed-runtime/src/store_runtime_tests.rs",
         "store/migrated_copy_tests.rs",
         "store/device_approval_tests.rs",
         "store/engram_catalog_tests_01_tests.rs",

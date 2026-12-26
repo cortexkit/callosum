@@ -64,7 +64,7 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
         let text = production_text(&std::fs::read_to_string(&path).unwrap());
         for (at, _) in text.match_indices("callosum-self") {
             assert!(
-                path.ends_with("fed-module/src/subc.rs"),
+                path.ends_with("fed-runtime/src/subc.rs"),
                 "extra self harness in {}",
                 path.display()
             );
@@ -83,7 +83,7 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
         "one self-harness constructor is required"
     );
     let subc =
-        production_text(&std::fs::read_to_string(root.join("fed-module/src/subc.rs")).unwrap());
+        production_text(&std::fs::read_to_string(root.join("fed-runtime/src/subc.rs")).unwrap());
     assert!(compact(&function(&subc, "own_key_bind_identity")).contains(
         "BindIdentity::new(\"callosum-self\".to_string(),\"callosum-own-key-record\".to_string(),)"
     ));
@@ -119,7 +119,7 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
         );
     }
     let runtime = production_text(
-        &std::fs::read_to_string(root.join("fed-module/src/runtime/peer_session.rs")).unwrap(),
+        &std::fs::read_to_string(root.join("fed-runtime/src/runtime/peer_session.rs")).unwrap(),
     );
     assert_eq!(compact(&function(&runtime, "stamped_peer_harness")), "fnstamped_peer_harness(peer:&Peer,entry:Option<&RosterEntry>)->String{device_class_harness(entry.and_then(|entry|entry.device_class),&peer.public_key)}");
     assert_eq!(compact(&function(&runtime, "device_class_harness")), "fndevice_class_harness(class:Option<DeviceClass>,key:&PublicKey)->String{let(class,fingerprint)=device_class_identity(class,key);format!(\"fed-{class}:{fingerprint}\")}");

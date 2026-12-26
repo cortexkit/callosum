@@ -162,7 +162,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": (
                 f"test-vectors/android-approval-key-v1/{name}"
                 if name in ("README.md", "SHA256SUMS")
-                else "crates/fed-module/src/consent_key_android_tests.rs"
+                else "crates/fed-runtime/src/consent_key_android_tests.rs"
             ),
         }
         for name, sha256 in {
@@ -178,7 +178,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": (
                 f"test-vectors/android-proof-v1/{name}"
                 if name in ("README.md", "SHA256SUMS")
-                else "crates/fed-module/src/runtime/android_proof_tests.rs"
+                else "crates/fed-runtime/src/runtime/android_proof_tests.rs"
             ),
         }
         for name, sha256 in {
@@ -196,7 +196,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": (
                 f"test-vectors/android-proof-v1.1/{name}"
                 if name in ("README.md", "SHA256SUMS")
-                else "crates/fed-module/src/runtime/android_proof_tests.rs"
+                else "crates/fed-runtime/src/runtime/android_proof_tests.rs"
             ),
         }
         for name, sha256 in {
@@ -310,7 +310,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-caller-outcomes-v1/cases.json": {
         "sha256": "88cbe3cfa45bc5f7568999024dce29e41caf466268e4fb00ef633cdb2526ed98",
         "source_repo": "callosum (production-generated local-caller-outcomes-v1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/local_caller_outcomes_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/local_caller_outcomes_tests.rs",
     },
     "test-vectors/provider-route-binds-v1/README.md": {
         "sha256": "9400dcbc467911eb369ae373fcef53ddad2000fa8aa4343525c78fa86fd5554d",
@@ -370,7 +370,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fleet-computers-v1/cases.json": {
         "sha256": "8df379e6501c9b89916f8c6093029bd2d977e751e9415b7c210bed5e1dcf0271",
         "source_repo": "callosum (production-generated fleet-computers-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/service_reads_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/service_reads_tests.rs",
     },
     "test-vectors/fleet-record-status-v1/README.md": {
         "sha256": "ec9d33fbfedd33d9e17373ad9493a233f3de7367ba10ec8a527738f46eade460",
@@ -385,7 +385,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fleet-record-status-v1/cases.json": {
         "sha256": "6ac1028547d2ab1c79d2075d3961b1773296f8c793659064955ca008251e0c99",
         "source_repo": "callosum (production-generated fleet-record-status-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
     "test-vectors/fleet-record-status-v1.1/README.md": {
         "sha256": "eb16b57929f5b04ec44289d87f06e5904b57cb4ee6bc72b85ea34fd72808e8ae",
@@ -400,7 +400,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fleet-record-status-v1.1/cases.json": {
         "sha256": "5f76b8fc6ba380a5d6f6eeec778666b3c9cf9bbc8da6ab499b5af99b1639aee0",
         "source_repo": "callosum (production-generated fleet-record-status-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
     "test-vectors/fleet-record-status-v1.2/README.md": {
         "sha256": "54aa629da9d8718583a2737b4c2ad3fcf45d7ac7b5afd8eb698a02876f5834cc",
@@ -415,7 +415,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fleet-record-status-v1.2/cases.json": {
         "sha256": "5d5b7dbd34a95e3f7ff4eb2b903b88f473cbafc110cbb1334d8c3243e1b5d305",
         "source_repo": "callosum (production-generated fleet-record-status-v1.2 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
     "crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/README.md": {
         "sha256": "215c7fbe4bf8ab433ed4ba91673181ee10899fba5e1f47f04b6ad428811a9749",
@@ -459,7 +459,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fleet-deny-v1/cases.json": {
         "sha256": "51b7c20284ededfcb5686044c1e9733e154dc888e01d1bd20dd79e8f21bee95a",
         "source_repo": "callosum (production-generated fleet-deny-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/deny_samples_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/deny_samples_tests.rs",
     },
     "test-vectors/fleet-revoke-sign-v1/README.md": {
         "sha256": "da7228c85a97f67953a2294b480e538e379a49d238eabbd6a824f47378606472",
@@ -474,7 +474,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fleet-revoke-sign-v1/cases.json": {
         "sha256": "782068d6ef6a87fb8ad124a3e4e688d0d2c3c356266ce65db7a3fc835318333e",
         "source_repo": "callosum (production-generated fleet-revoke-sign-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
     "test-vectors/fleet-share-relay-v1/README.md": {
         "sha256": "b79b69203fff14bc6e7c02fb894f27925ddad3dfca6ade18a3677458b1ff9c07",
@@ -658,7 +658,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/remote-pairing-ops-v2/ops.json": {
         "sha256": "6f3df048c42b7bbb14eb007fb5e219a7a6a7d4d921cfa3492784c97500820709",
         "source_repo": "callosum (production-generated remote-pairing-ops-v2 vectors)",
-        "source_path": "crates/fed-module/src/remote_pairing_tests.rs:remote_pairing_ops_vectors_are_built_by_the_handlers",
+        "source_path": "crates/fed-runtime/src/remote_pairing_tests.rs:remote_pairing_ops_vectors_are_built_by_the_handlers",
     },
     "test-vectors/remote-pairing-v1/README.md": {
         "sha256": "24b4ab95b149c7913470c1606fbdc34046350528baade237801135bff784e03b",
@@ -703,7 +703,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-class-harness/harness-v3.jsonl": {
         "sha256": "326c701830c8879c802c4177ebf2f4a6c2767868943e55faaa1f3886d08de013",
         "source_repo": "callosum (device-class-harness-vectors-v3.0)",
-        "source_path": "crates/fed-module/src/runtime/tests_01_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/tests_01_tests.rs",
     },
     "test-vectors/device-class-harness/SHA256SUMS": {
         "sha256": "6bfc8dbe3b7eb792eb38682e20ed2d76d5c7398014e38a3828e37dbc5b890426",
@@ -723,22 +723,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/remote-providers-v1/cases.json": {
         "sha256": "a38289224bee4a287c755661f434ed0e49f0d6a8c47c324bc374f7655efe88ba",
         "source_repo": "callosum (production-generated remote-providers-v1 vectors)",
-        "source_path": "crates/fed-module/src/remote_providers_tests.rs",
+        "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
     },
     "test-vectors/remote-providers-v1/cases-v1.1.json": {
         "sha256": "c95ed903ca4217be07f8dac0732818c997496979d9dfd7109c95c7a35dd25cd5",
         "source_repo": "callosum (production-generated remote-providers v1.1 vectors)",
-        "source_path": "crates/fed-module/src/remote_providers_tests.rs",
+        "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
     },
     "test-vectors/remote-providers-v1/cases-v1.2.json": {
         "sha256": "cbf157bd62baf87dfe8d8e32faa3f2d409e29ae69f3e3fa4fecfde1bfa55b333",
         "source_repo": "callosum (production-generated remote-providers v1.2 vectors)",
-        "source_path": "crates/fed-module/src/remote_providers_tests.rs",
+        "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
     },
     "test-vectors/remote-providers-v1/cases-v1.3.json": {
         "sha256": "e86023bae153c0b828fa56e2dcad848ada445a487a43aed4cd9c28556e848071",
         "source_repo": "callosum (production-generated remote-providers v1.3 vectors)",
-        "source_path": "crates/fed-module/src/remote_providers_tests.rs",
+        "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
     },
     "test-vectors/push-targets/README.md": {
         "sha256": "ae340d842450db4b2de2f15c0d06f187a369ba74e23da105a3c9624ecd1ebfdf",
@@ -838,7 +838,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/devices-local-network-v1/cases.json": {
         "sha256": "d1c729c6f8ae06f6641eba71af6ebffffcbcb8a80b5505305602f391c4fff546",
         "source_repo": "callosum (production-generated devices-local-network-v1 vectors)",
-        "source_path": "crates/fed-module/src/devices_watch_tests.rs:devices_local_network_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_local_network_vectors_match_production",
     },
     "test-vectors/devices-local-network-v1.1/README.md": {
         "sha256": "69b4d4e6ffbf1d82acf5d4f36b92eec36923d66f4cd05860547b2176e3f979f0",
@@ -853,7 +853,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/devices-local-network-v1.1/cases.json": {
         "sha256": "8e2f0f7a8ddf98f35e3882e1f206c82fbe075b013a11f49a73d3b2e1861aeacd",
         "source_repo": "callosum (production-generated devices-local-network-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/devices_watch_tests.rs:devices_local_network_name_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_local_network_name_vectors_match_production",
     },
     "test-vectors/app-version-v1/README.md": {
         "sha256": "e72839753d2ecc5c8de9d82768445a7bc3c3da0007053dcd53570d6023237b0a",
@@ -868,7 +868,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/app-version-v1/devices-read.json": {
         "sha256": "293af1cbabe537654e654ddce877d8f6733030723c66e73ed6fb631960baa065",
         "source_repo": "callosum (production-generated app-version-v1 vectors)",
-        "source_path": "crates/fed-module/src/devices_watch_tests.rs:app_version_row_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:app_version_row_vectors_match_production",
     },
     "test-vectors/app-version-v1/hello.json": {
         "sha256": "c3a3d0e3d8220524d6cc209eb7aa2921fe1871943dd27a2c9f9090aa10d7b8c4",
@@ -888,7 +888,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/identity-read-v1/cases.json": {
         "sha256": "868d080f69ebd2fd6bd2edaf3f69ec9f47a3f1114f1f1b9d7596233976cf270b",
         "source_repo": "callosum (production-generated identity-read-v1 vectors)",
-        "source_path": "crates/fed-module/src/devices_read.rs:identity_read_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/devices_read.rs:identity_read_vectors_match_production",
     },
     "test-vectors/echo-v1/README.md": {
         "sha256": "7b21918fd4c260214e476d95b6e7a753678b68dc16a23cfe54188fd4b621147d",
@@ -978,7 +978,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/leaf-bridge-away-v1/refusals.json": {
         "sha256": "8c1f03318d4b11e3723ca12880fc7ab3ec592b7aa045e88ae1430cd1a7af59a1",
         "source_repo": "callosum (production-generated leaf-bridge-away-v1 vectors)",
-        "source_path": "crates/fed-module/src/leaf_bridge_tests.rs",
+        "source_path": "crates/fed-runtime/src/leaf_bridge_tests.rs",
     },
     "test-vectors/leaf-bridge-v1/README.md": {
         "sha256": "abe6725475e6d01431cd6768ffd2b2a1f54f95877dcd1e4394a1a37b1690b8b6",
@@ -1003,7 +1003,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/leaf-bridge-v1/ops.json": {
         "sha256": "b319da347d9a96a9b60c7e4a412c089330d724d85e70b2aa1f0e344dce9afec3",
         "source_repo": "callosum (production-generated leaf-bridge-v1 vectors)",
-        "source_path": "crates/fed-module/src/leaf_bridge_tests.rs",
+        "source_path": "crates/fed-runtime/src/leaf_bridge_tests.rs",
     },
     "test-vectors/leaf-bridge-v1/pre_ready.json": {
         "sha256": "fcb40f88911bef05eb891ebffe045630dbfc4d0fd6d97befffa7138cc013c630",
@@ -1023,17 +1023,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/hub-conflicts-v1/cases.json": {
         "sha256": "b2dece0e750a8a9b2a506301ecaa656148a8647e6390b47b849359620c7be44f",
         "source_repo": "callosum (production-generated hub-conflicts-v1 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-conflicts-v1/cases-v1.1.json": {
         "sha256": "6d14658584375a08b58ba0434729d6a1098252db2ec4ca3f2f4fedb5e9d16102",
         "source_repo": "callosum (production-generated hub-conflicts-v1 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-conflicts-v1/cases-v1.2.json": {
         "sha256": "d77f72ab6efb1d5f84f5ec3a43df13c46cb8f1c6140dc5881baa259fff8a485c",
         "source_repo": "callosum (production-generated hub-conflicts-v1 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs:hub_join_time_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_join_time_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-v1/README.md": {
         "sha256": "66748ab0128ca81805032c468c7d56180a0dbeabc5e2a3d49af9af250b6d2d92",
@@ -1048,12 +1048,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/hub-v1/cases.json": {
         "sha256": "5c54c11821614b0b57264d2aff5dc5dbbd3619635dcd42701b08a77770b82546",
         "source_repo": "callosum (production-generated hub-v1 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs",
     },
     "test-vectors/hub-v1/cases-v1.1.json": {
         "sha256": "bc88071e8088fa3e7eaa83092ff33e0c10862bc1ca93539a5b5c6cea5662b6fd",
         "source_repo": "callosum (production-generated hub-v1 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs",
     },
     "test-vectors/hub-set-v1/README.md": {
         "sha256": "ba9fca54e4458177ab3f6f0132e6152b603f624214bcdf24b160334295f02d8f",
@@ -1068,7 +1068,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/hub-set-v1/cases.json": {
         "sha256": "530e8c05fa62c73f91573d818059b677f576aef4f1f12f62cc546e735da3eb00",
         "source_repo": "callosum (production-generated hub-set-v1 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-set-v2/README.md": {
         "sha256": "c4936b1cede5520d3bc7b7d246f6fa62bcd3a6910af73176c3aa0be3dc1335a9",
@@ -1083,7 +1083,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/hub-set-v2/cases.json": {
         "sha256": "dfa414ba3f788cdbeaeeed353b3a4d1716feff94833ccdb6d2dd6dc785d0d7f2",
         "source_repo": "callosum (production-generated hub-set-v2 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-set-v3/README.md": {
         "sha256": "9deae25aa8b5f4edfec364ea45d5cc123cbae63c3c4732e33575ea9b613f50d0",
@@ -1098,7 +1098,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/hub-set-v3/cases.json": {
         "sha256": "bb8a1f9b75f42f48fdb90d3d4db939379e1cebfdfe03396e6c19bc627d2fe27d",
         "source_repo": "callosum (production-generated hub-set-v3 vectors)",
-        "source_path": "crates/fed-module/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
     "test-vectors/presence-v1/README.md": {
         "sha256": "28f0c7f8753b815b906be7adb4f5df222b1c9809611f60870f9dc42cb9935029",
@@ -1113,7 +1113,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/presence-v1/cases.json": {
         "sha256": "2127d6455c0f382796295ad94af37884c16fcbb18d443e1a8a6d228091fdd663",
         "source_repo": "callosum (production-generated presence-v1 vectors)",
-        "source_path": "crates/fed-module/src/presence_tests.rs:presence_vectors_production_matches_published_samples",
+        "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_vectors_production_matches_published_samples",
     },
     "test-vectors/presence-any-v1/README.md": {
         "sha256": "254f42d8aa42fae62254fe960f58d315ceb3280e9d687644a39eb48245e157f9",
@@ -1128,7 +1128,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/presence-any-v1/cases.json": {
         "sha256": "95d10e22583767bc35404b7aa4da61b004fd318dad9f9c722c948204e05423bd",
         "source_repo": "callosum (production-generated presence-any-v1 vectors)",
-        "source_path": "crates/fed-module/src/presence_tests.rs:presence_any_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_any_vectors_match_production",
     },
     "test-vectors/presence-any-v1.1/README.md": {
         "sha256": "54c2cd53b713a07da977fac68e91fc82bfc8cc3272bef117ee20f458bcc23498",
@@ -1143,7 +1143,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/presence-any-v1.1/cases.json": {
         "sha256": "59f49577e10851969239badaae215b2f76dab2f15859b91a79908943b03e7d9f",
         "source_repo": "callosum (production-generated presence-any-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/presence_tests.rs:presence_hold_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_hold_vectors_match_production",
     },
     "test-vectors/presence-marks-v1/README.md": {
         "sha256": "04da5c809faca9c41a09a43900ff4f8e148d4e37af0ae2a92bba9861bce81da6",
@@ -1158,7 +1158,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/presence-marks-v1/cases.json": {
         "sha256": "daf63fe5337771af55fdf2f79f2b7ffd98d571849e3c003f0ba32c3b4db4c2cf",
         "source_repo": "callosum (production-generated presence-marks-v1 vectors)",
-        "source_path": "crates/fed-module/src/presence_tests.rs:presence_marks_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_marks_vectors_match_production",
     },
     "test-vectors/device-names-v1/README.md": {
         "sha256": "fd2316405562592cd0ff2c893f1741996e0d278e35d962ba1a42e31cce469b17",
@@ -1173,7 +1173,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-names-v1/cases.json": {
         "sha256": "7428a5ab22b389270a43aa5708c2e4e39046f615eede7f652d7c7a83a1908da6",
         "source_repo": "callosum (production-generated device-names-v1 vectors)",
-        "source_path": "crates/fed-module/src/device_names_tests.rs:device_names_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/device_names_tests.rs:device_names_vectors_match_production",
     },
     "test-vectors/presence-review-vectors-v1.0/README.md": {
         "sha256": "a7c12ff77151a97712d8fc62509a9eb585d39b5ce7570e8fb7ce926171e57622",
@@ -1188,7 +1188,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/presence-review-vectors-v1.0/cases.json": {
         "sha256": "d9642d182c4d6b09663810253f0710939f654d130de2318ed4b1ef3bc502520e",
         "source_repo": "callosum (production-generated presence-review-vectors-v1.0)",
-        "source_path": "crates/fed-module/src/presence_tests.rs:presence_review_device_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_review_device_vectors_match_production",
     },
     "test-vectors/config-consent-v4/README.md": {
         "sha256": "fd56a403a727618ff290ceec0c559a2150b1e7c5e095d81c914c5b1734320704",
@@ -1203,7 +1203,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v4/filings.json": {
         "sha256": "28b9466273099fcfc0bb0cbd548e347719f33f34f5c6367eeba9eefa97d24618",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",
-        "source_path": "crates/fed-module/src/config_consent.rs",
+        "source_path": "crates/fed-runtime/src/config_consent.rs",
     },
     "test-vectors/config-consent-v4/key-operations.json": {
         "sha256": "50679f981257192a47fd67ab85c47038f38669f0ded380d7669e7af5dd09c5d0",
@@ -1228,12 +1228,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v5/filings.json": {
         "sha256": "92aaf6f5d5c2261238a0f6832c10e752d9a3abb4ea6580afe3865e1092f6a33d",
         "source_repo": "callosum (production-generated config-consent-v5 vectors)",
-        "source_path": "crates/fed-module/src/config_consent.rs",
+        "source_path": "crates/fed-runtime/src/config_consent.rs",
     },
     "test-vectors/config-consent-v5/display.json": {
         "sha256": "c7c1618efbcee4a5562b84f73e4348dc359d7612f0655e1ed0a3756aa3b4a33d",
         "source_repo": "callosum (production-generated config-consent-v5 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-v5/key-operations.json": {
         "sha256": "50679f981257192a47fd67ab85c47038f38669f0ded380d7669e7af5dd09c5d0",
@@ -1588,22 +1588,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v3/SHA256SUMS": {
         "sha256": "139c022cd61dab9bb931ad75193b09d8559fc01f97b2ef232c02291a89553272",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
-        "source_path": "crates/fed-module/src/consent_statement.rs",
+        "source_path": "crates/fed-runtime/src/consent_statement.rs",
     },
     "test-vectors/config-consent-v3/filings.json": {
         "sha256": "2f41c428a4726bc14e4e6d947f4f760428a0c9988ddec944407335c9c01233cf",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
-        "source_path": "crates/fed-module/src/config_consent.rs",
+        "source_path": "crates/fed-runtime/src/config_consent.rs",
     },
     "test-vectors/config-consent-v3/key-operations.json": {
         "sha256": "50679f981257192a47fd67ab85c47038f38669f0ded380d7669e7af5dd09c5d0",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
-        "source_path": "crates/fed-module/src/consent_key.rs",
+        "source_path": "crates/fed-runtime/src/consent_key.rs",
     },
     "test-vectors/config-consent-v3/statements.json": {
         "sha256": "2bfa6d626040105c71639b9b0caf2e1c07c2da9622e829b0a53d876954706ee8",
         "source_repo": "callosum (production-generated config-consent-v3 vectors)",
-        "source_path": "crates/fed-module/src/consent_statement.rs",
+        "source_path": "crates/fed-runtime/src/consent_statement.rs",
     },
     "test-vectors/config-consent-v2/README.md": {
         "sha256": "55671c17ad165d4ad715250d258bb26cbf9df86e33703c214a5c0ea8c7253874",
@@ -1613,17 +1613,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v2/SHA256SUMS": {
         "sha256": "8fd35fc9ecdc707bc3c6c1055bbae380826b0afcb512576a9423c3e4c15a8b04",
         "source_repo": "callosum (production-generated config-consent-v2 statement vectors)",
-        "source_path": "crates/fed-module/src/consent_statement.rs",
+        "source_path": "crates/fed-runtime/src/consent_statement.rs",
     },
     "test-vectors/config-consent-v2/key-operations.json": {
         "sha256": "45db63ea70082525fb6b0540ca59106def5a4aa36a524f31b5590a97330667b5",
         "source_repo": "callosum (production-generated config-consent-v2 key-operation vectors)",
-        "source_path": "crates/fed-module/src/consent_key.rs",
+        "source_path": "crates/fed-runtime/src/consent_key.rs",
     },
     "test-vectors/config-consent-v2/statements.json": {
         "sha256": "0697e48170b4e743cf62d058a520e35852d2ebc8df0c4e7d05980177313ef44b",
         "source_repo": "callosum (production-generated config-consent-v2 statement vectors)",
-        "source_path": "crates/fed-module/src/consent_statement.rs",
+        "source_path": "crates/fed-runtime/src/consent_statement.rs",
     },
     "test-vectors/config-plan-v1/README.md": {
         "sha256": "11b2ad3b3e815f2591b32343dd5db09d6402cd1b49124c7138f2a014f4afb3c0",
@@ -1773,7 +1773,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/fed-reexport-watch-v1/local.json": {
         "sha256": "d235fcedee29caaf257c984edaa0c4883e19951585acd11a4a8a0991eb19d647",
         "source_repo": "callosum (fed-reexport-watch-v1)",
-        "source_path": "crates/fed-module/src/runtime/origin_watch_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/origin_watch_tests.rs",
     },
     "test-vectors/share-v2/README.md": {
         "sha256": "eaf6663104ce2ff78de4b235cdac87508ffc43d7eae41635c1be4709de844992",
@@ -1793,22 +1793,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/share-v2/admission.json": {
         "sha256": "7ac1786898d33600847598770b5b941b38a2cc5c944a78a139b020a40a1390b6",
         "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/budgets.json": {
         "sha256": "b07c091042cdbc131fa4ae44673078fb1a7a7f8c847ad87df99601301af37a43",
         "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/negotiation.json": {
         "sha256": "a8e7cc820ecd664be63f718e4071b33ded1facdae707bb4afff40158efac00a0",
         "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/share-v2/lifecycle.json": {
         "sha256": "1190b4965a5ed23ee04f9348bba04a9679aed6605122d5cd79a36a3d273eb086",
         "source_repo": "callosum (share-v2-vectors-v1.1)",
-        "source_path": "crates/fed-module/src/runtime/share_serving_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/share_serving_tests.rs",
     },
     "test-vectors/app-attest-v1/sample-323.json": {
         "sha256": "2558729131a7f21ecf9153e7903cb2ae82811c934177368128282c02dc838197",
@@ -1937,33 +1937,33 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-approval-ops-v1/cases.json": {
         "sha256": "5eb008de20c4a3578d41f4477d854281625121ea25513dc6ffc840ff8ca1d57a",
         "source_repo": "callosum (production-generated device-approval management operations v1.3)",
-        "source_path": "crates/fed-module/src/device_approvals_tests.rs",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
     "test-vectors/device-approval-ops-v1.4/cases.json": {
         "sha256": "fb8823e291df25cdeb326f43eb378431e10a6ba22d8ff76bd4b6eba8262fb5fc",
         "source_repo": "callosum (production-generated device-approval management operations v1.4)",
-        "source_path": "crates/fed-module/src/device_approvals_tests.rs",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
     "test-vectors/device-approval-ops-v1.5/cases.json": {
         "sha256": "132fc589001100289d4a90a5d737d29446cb9fa276d347c3c320da2b2fab0858",
         "source_repo": "callosum (production-generated device-approval management operations v1.5)",
-        "source_path": "crates/fed-module/src/device_approvals_tests.rs",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
     "test-vectors/device-approval-ops-v1.6/cases.json": {
         "sha256": "cc5a7674d80816cfef6872d9ef2fac759f41d2791553282be5b6832645c9b2ce",
         "source_repo": "callosum (production-generated device-approval management operations v1.6)",
-        "source_path": "crates/fed-module/src/device_approvals_tests.rs",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
     "test-vectors/declared-operations-v1/cases.json": {
         "sha256": "c71afaa924f388eb5ad9c05b6c297f5852b389df4f4e689ce435eec0b96d9369",
         "source_repo": "callosum (production-generated declared operation switches v1)",
-        "source_path": "crates/fed-module/src/runtime/declared_operations.rs",
+        "source_path": "crates/fed-runtime/src/runtime/declared_operations.rs",
     },
     **{
         f"test-vectors/declared-operations-v2/{name}.json": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated own declared operation switches v2)",
-            "source_path": "crates/fed-module/src/runtime/own_declared_operations_tests.rs",
+            "source_path": "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs",
         }
         for name, sha256 in {
             "app-refusals": "17f3d4155ce0d79a71087791b6e288a88ebf97edf90fce3348cc718d355dacce",
@@ -1981,7 +1981,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         f"test-vectors/declared-operations-v3/{name}.json": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated declared operation reads and watches v3)",
-            "source_path": "crates/fed-module/src/runtime/own_declared_operations_tests.rs",
+            "source_path": "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs",
         }
         for name, sha256 in {
             "app-refusals": "6328d5d4f300ee0adaebb9b090d48743948290c39d290cce60b86aea6bd9d0a9",
@@ -1996,26 +1996,26 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-management-watches-v1/cases.json": {
         "sha256": "9d599c359a0110f1ca2d8b062e7a138967a8b1e9cc7df8c4e4125bcd7061f5c3",
         "source_repo": "callosum (production-generated local management watch sequences v1)",
-        "source_path": "crates/fed-module/src/management_watch_tests.rs",
+        "source_path": "crates/fed-runtime/src/management_watch_tests.rs",
     },
     "test-vectors/local-management-watches-v2/cases.json": {
         "sha256": "0969ed67d920bb5536ade4be61c0d02f674b24a137476b48c95fd0e746e6d274",
         "source_repo": "callosum (production-generated local management watch sequences v2.1)",
-        "source_path": "crates/fed-module/src/management_watch_tests.rs",
+        "source_path": "crates/fed-runtime/src/management_watch_tests.rs",
     },
     "test-vectors/local-management-watches-v3/cases.json": {
         "sha256": "b5bd9d42ac504572fe37ebf7483ecb00d147ac9e76f20673a3083692a4fc7907",
         "source_repo": "callosum (production-generated local management watch sequences v3)",
-        "source_path": "crates/fed-module/src/management_watch_tests.rs",
+        "source_path": "crates/fed-runtime/src/management_watch_tests.rs",
     },
     **{
         f"test-vectors/device-access-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated device access vectors v1)",
             "source_path": (
-                "crates/fed-module/src/runtime/own_declared_operations_tests.rs"
+                "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs"
                 if name.startswith("own-")
-                else "crates/fed-module/src/runtime/device_access_tests.rs"
+                else "crates/fed-runtime/src/runtime/device_access_tests.rs"
                 if name.endswith(".json")
                 else f"test-vectors/device-access-v1/{name}"
             ),
@@ -2039,7 +2039,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "sha256": sha256,
             "source_repo": "callosum (production-generated device access vectors v1.1)",
             "source_path": (
-                "crates/fed-module/src/runtime/device_access_tests.rs"
+                "crates/fed-runtime/src/runtime/device_access_tests.rs"
                 if name.endswith(".json")
                 else f"test-vectors/device-access-v1.1/{name}"
             ),
@@ -2055,9 +2055,9 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "sha256": sha256,
             "source_repo": "callosum (production-generated device access vectors v1.2)",
             "source_path": (
-                "crates/fed-module/src/runtime/device_access_tests.rs"
+                "crates/fed-runtime/src/runtime/device_access_tests.rs"
                 if name == "access.json"
-                else "crates/fed-module/src/runtime/own_declared_operations_tests.rs"
+                else "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs"
                 if name == "session.json"
                 else f"test-vectors/device-access-v1.2/{name}"
             ),
@@ -2074,9 +2074,9 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "sha256": sha256,
             "source_repo": "callosum (production-generated device access vectors v1.3)",
             "source_path": (
-                "crates/fed-module/src/runtime/device_access_tests.rs"
+                "crates/fed-runtime/src/runtime/device_access_tests.rs"
                 if name == "access.json"
-                else "crates/fed-module/src/runtime/own_declared_operations_tests.rs"
+                else "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs"
                 if name == "session.json"
                 else f"test-vectors/device-access-v1.3/{name}"
             ),
@@ -2093,7 +2093,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "sha256": sha256,
             "source_repo": "callosum (production-generated device access vectors v1.4)",
             "source_path": (
-                "crates/fed-module/src/runtime/own_declared_operations_tests.rs"
+                "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs"
                 if name == "session.json"
                 else f"test-vectors/device-access-v1.4/{name}"
             ),
@@ -2449,12 +2449,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/rename-ops-v1/ops.json": {
         "sha256": "0f3f1c1bb9d91f46f27cb9464352a84b5581ad597e3018e184e3014341661d3b",
         "source_repo": "callosum (production-generated rename-ops-v1 vectors)",
-        "source_path": "crates/fed-module/src/rdv_control/rdv_control_tests.rs",
+        "source_path": "crates/fed-runtime/src/rdv_control/rdv_control_tests.rs",
     },
     "test-vectors/paired-devices/cases.json": {
         "sha256": "9bf5afa89ce776252e8a0e7bbadefe83799bda111da97748dce6349414f30901",
         "source_repo": "callosum (production-generated paired-devices vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v2/README.md": {
         "sha256": "e05047504fc4d4bdf8c83efbfe617261638621848cc82fd809232f17ef036522",
@@ -2464,12 +2464,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v2/SHA256SUMS": {
         "sha256": "f8bd11a8ee65c2c214c7c8da28313245b040c010e58b2979839c6cd576109097",
         "source_repo": "callosum (production-generated paired-devices-v2 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v2/cases.json": {
         "sha256": "118d4257915d6bbaa82c496e57f41dd84522f128ac406e2012d5dc14f7964102",
         "source_repo": "callosum (production-generated paired-devices-v2 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v3/README.md": {
         "sha256": "a8858480c711b9afa5546e3a61f77f6a95701ab59bb226d77c2510b717c8e03d",
@@ -2479,12 +2479,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v3/SHA256SUMS": {
         "sha256": "aa8ad1d5632b098b9c1aaf9591c2cd2bec4e734bcde4022e21a7a323942f107e",
         "source_repo": "callosum (production-generated paired-devices-v3 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v3/cases.json": {
         "sha256": "c8d21ca184a881b9db2a8ed3631ae0b7d1ce84cd7f143a7a499f33419ca81f7e",
         "source_repo": "callosum (production-generated paired-devices-v3 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v4/README.md": {
         "sha256": "6532994dbee70299056d57300fb6fedec14662714c86544afd01a5b8fd31a2b5",
@@ -2494,12 +2494,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v4/SHA256SUMS": {
         "sha256": "6c1f793de42b5bd51e3c9df8aeff94e187d7b13eb920445f5e09449b111d0a5f",
         "source_repo": "callosum (production-generated paired-devices-v4 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v4/cases.json": {
         "sha256": "446220b79f6989bf0e6fc802de0e98626a01d4ca7078804ac36dc1c00147d770",
         "source_repo": "callosum (production-generated paired-devices-v4 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v5/README.md": {
         "sha256": "fc71886bfa604285ebffc0b5cec515e3d9bf601e32bb8069149ae0e8dd57b39b",
@@ -2509,12 +2509,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v5/SHA256SUMS": {
         "sha256": "f7000d0c00ed5cedecff09f71f5d8925b3987d7c8ef002352d40d2f4d4c11542",
         "source_repo": "callosum (production-generated paired-devices-vectors-v5.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v5/cases.json": {
         "sha256": "e8a3935682e1931db20c1206ff282c9e2b95bdc26e5d03594a5d8cceff3de374",
         "source_repo": "callosum (production-generated paired-devices-vectors-v5.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v6/README.md": {
         "sha256": "8f8b8762655d57b94305ab0dd5ac164d92524cee335bf6333b4882cb31017a20",
@@ -2524,12 +2524,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v6/SHA256SUMS": {
         "sha256": "040b01654754d799f714957166c10531a6cedee52d5e62cb24d7859d418c50f3",
         "source_repo": "callosum (production-generated paired-devices-vectors-v6.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v6/cases.json": {
         "sha256": "cea4110cb2c1fc5c81e85a939787877aff40e785c32b2004d1ecd22c3e0affbc",
         "source_repo": "callosum (production-generated paired-devices-vectors-v6.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v7/README.md": {
         "sha256": "d1603bace8f66727bde25c677bce4c15bf43e0d5f534bdc29eb21e05e29ee885",
@@ -2539,12 +2539,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v7/SHA256SUMS": {
         "sha256": "e14ec2649cdaf8c79e62aed56d4b31081f295ccd22a23fce6ac90c36a2b3a4bc",
         "source_repo": "callosum (production-generated paired-devices-vectors-v7.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v7/cases.json": {
         "sha256": "b50101b109dc1da258b24410c569d291e8c58a61bcffa9b00cf74c0d022a3af2",
         "source_repo": "callosum (production-generated paired-devices-vectors-v7.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v8/README.md": {
         "sha256": "407c2c79a3a123582b9fee03d0944e6691f747d54db94ccfe78648e0b87ef946",
@@ -2554,12 +2554,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v8/SHA256SUMS": {
         "sha256": "f83277825a37ca4484ff46d0fe524d66a3d1357fab984bc0e454e4fa9770b22b",
         "source_repo": "callosum (production-generated paired-devices-vectors-v8.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v8/cases.json": {
         "sha256": "664457f0ef82e73dd70ac368b776130bc38451449b56dbd24d776a7d88342256",
         "source_repo": "callosum (production-generated paired-devices-vectors-v8.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v9/README.md": {
         "sha256": "3dfa1bf8213c715cabbe10ede1eb0d1462cbde0dd9d0d1c3ff10c923352d7799",
@@ -2569,12 +2569,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/paired-devices-v9/SHA256SUMS": {
         "sha256": "42183d3666be7626adcd8b4c10c922ecfece3768629ed8a1aa7a61611685b2c1",
         "source_repo": "callosum (production-generated paired-devices-vectors-v9.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/paired-devices-v9/cases.json": {
         "sha256": "c5fa55def32d8396d3bbec83110cc3e867d5ddb7f62aa69c85755ce6df0a3adf",
         "source_repo": "callosum (production-generated paired-devices-vectors-v9.0)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/key-book-removed-v1/README.md": {
         "sha256": "c40b44aad6e037ce6ec2bdcebdad7aae60ef696d1d3d8f4040dea1eabdef3c94",
@@ -2584,12 +2584,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/key-book-removed-v1/SHA256SUMS": {
         "sha256": "0ca27be84dc1e6a396f16a64f7fc0e96f14e28cabb2218367aa59e257b7b9470",
         "source_repo": "callosum (production-generated key-book-removed-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/removed_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/removed_tests.rs",
     },
     "test-vectors/key-book-removed-v1/cases.json": {
         "sha256": "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3",
         "source_repo": "callosum (production-generated key-book-removed-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/removed_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/removed_tests.rs",
     },
     "test-vectors/config-consent-v6/README.md": {
         "sha256": "5676baac83279a3b4ee6e9465b3fc22115d6cb05021daa41d05de854e8e8525f",
@@ -2599,12 +2599,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v6/SHA256SUMS": {
         "sha256": "0422459c4a39c00ed5addd1df20cb6dbd2a8a24175ed66a3b3ad59f25cd52b72",
         "source_repo": "callosum (production-generated config-consent-v6 vectors)",
-        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
     },
     "test-vectors/config-consent-v6/key-operations.json": {
         "sha256": "fc982dbc4bbe180c750f4c7d01b5ca7199ab12f027a2a1c8a4e33d00b9f13f0c",
         "source_repo": "callosum (production-generated config-consent-v6 vectors)",
-        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
     },
     "test-vectors/config-consent-v6.1/README.md": {
         "sha256": "8f899614b62ff941e004bf61a71e6b61a82bee4a654ab6f5bdce6d0e384e9efa",
@@ -2614,12 +2614,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v6.1/SHA256SUMS": {
         "sha256": "a3d9efe2dbec6cc42680cb75abed2bc27e5c0eb9e0dd694ff64c210e4a097785",
         "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
-        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
     },
     "test-vectors/config-consent-v6.1/key-operations.json": {
         "sha256": "a5342e57f9956c93fe8a50b39e71bba39ff203048fe4db09904888d959f31a08",
         "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
-        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/consent_key_tests.rs",
     },
     "test-vectors/config-consent-v7.0/README.md": {
         "sha256": "ff67d18dba03f10fdfcbca00157bbd3b58e4335648d0b207e55e88dd6cbf59c9",
@@ -2629,17 +2629,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v7.0/SHA256SUMS": {
         "sha256": "7a835e85226942144f80623b7ef5fca00cc6834c10a427a52510c877824f391f",
         "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-v7.0/filings.json": {
         "sha256": "a3522e8f1dfe5be4715e64d651d5e60a5b1a86614d14baa7bd768ab81cc5a3c1",
         "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-v7.0/statements.json": {
         "sha256": "8a1c13405e912c16efbe550c8d04599ed3871f0f4a59ecc077992a9f9e53bdd1",
         "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-v7.1/README.md": {
         "sha256": "4a50f8b2e8c149d052d85d257a144632cfddf28a80b7cfa4749b5434cc553649",
@@ -2649,12 +2649,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-v7.1/SHA256SUMS": {
         "sha256": "1fc9d82d759b193bbe1ac84f36507118e6abef94f2a1f0bed23d892e1be6aefb",
         "source_repo": "callosum (production-generated config-consent-v7.1 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-v7.1/statements.json": {
         "sha256": "011ae3952e00dabef59b342851202ee9c6ed794d5480186384c0b8a2e1958c97",
         "source_repo": "callosum (production-generated config-consent-v7.1 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.0/README.md": {
         "sha256": "aa93196bea9fec3824cf2b41b9b61b55166a77e005ee4f42d84447c05e94546b",
@@ -2664,17 +2664,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-vectors-v8.0/SHA256SUMS": {
         "sha256": "781b1da361e84db07c5afd57b25c5c037bb0c39adcb76ac48b5ec6d38b267ce8",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.0/filings.json": {
         "sha256": "0d3d8d07aba15ecd3bd03dce43a9890b12ed6e78ccb9f8c439345201a28fd69a",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.0/statements.json": {
         "sha256": "b3454f52b822734b41ac32bb3991f53c2020a210f955900873bb56ca4fd4e722",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.1/README.md": {
         "sha256": "b2e00609963cabd92e539d4e4d745d64a8d7c08f586311d902ad016808747cbb",
@@ -2684,12 +2684,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/config-consent-vectors-v8.1/SHA256SUMS": {
         "sha256": "e1ef626c7142b572941c9d781747b3b1f2adc66f713ea7f90715bb77b7d8ee73",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.1 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.1/cases.json": {
         "sha256": "bb077a03cbd7a778a458242512b64d4441823b7aba67f520a5622a3debe1b0d8",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.1 vectors)",
-        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+        "source_path": "crates/fed-runtime/src/config_consent_tests.rs",
     },
     "test-vectors/computers-read-v1/README.md": {
         "sha256": "4042a914a09b6251f6fbb5e7094a6a7c3092e65036a7dc0acaed2f4e32d3095b",
@@ -2699,12 +2699,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/computers-read-v1/SHA256SUMS": {
         "sha256": "16cf8149b58c4e1556ace9cbeede9d40ba3b876e7c005818e2bec4875b4f018c",
         "source_repo": "callosum (production-generated computers-read-v1 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1/cases.json": {
         "sha256": "093e3538e40437af194ebb0ca98e10e14001ad49a4f83dac9e9df3ba886485af",
         "source_repo": "callosum (production-generated computers-read-v1 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.1/README.md": {
         "sha256": "d4618c33c00acb1953222729ba6696d03464d8a8c6c0a1016c7caba1cc40d440",
@@ -2714,12 +2714,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/computers-read-v1.1/SHA256SUMS": {
         "sha256": "8ed09e9073d3532dee11d71905e6234c483857349a881ee647e20f9971a69179",
         "source_repo": "callosum (production-generated computers-read-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.1/cases.json": {
         "sha256": "99a2c1c1d34350a440cabc66fba5e0c08fa1e56f72fcc46c977bac34d84edd21",
         "source_repo": "callosum (production-generated computers-read-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.2/README.md": {
         "sha256": "2b3f40f10e0d59fa5a98c40b302f69af1be55e9a08e849470dfef8a143c5f0ab",
@@ -2729,12 +2729,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/computers-read-v1.2/SHA256SUMS": {
         "sha256": "804ae0834d2bea969f84ba735b11dac6468d938e6175f6564236add266ff5a0d",
         "source_repo": "callosum (production-generated computers-read-v1.2 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.2/cases.json": {
         "sha256": "21ca1d5db3fc25c2c4baff11847d1292e5941569d5883a5c010677acfee46bac",
         "source_repo": "callosum (production-generated computers-read-v1.2 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.3/README.md": {
         "sha256": "86374a2e52167c181ae16835623a0ebfab904d62d4fcc065d4c2313190234cd8",
@@ -2744,12 +2744,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/computers-read-v1.3/SHA256SUMS": {
         "sha256": "7c3bb353b06fa79fe7c70a6e473f1229b2decf02c90d6c727912ddb54cc5a91b",
         "source_repo": "callosum (production-generated computers-read-v1.3 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.3/cases.json": {
         "sha256": "3e0198a5fd9366036ba62275fc9fe30e346a3d00b2647405a5abe638e73809ac",
         "source_repo": "callosum (production-generated computers-read-v1.3 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/tap-key-v1/README.md": {
         "sha256": "dfe3b65f16c889ef7902f4e3ba19b0d01979692c13149e443e4203d75c4552bd",
@@ -2764,12 +2764,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/tap-key-v1/cases.json": {
         "sha256": "dc2df733e6cd5ad81f09640122407a6c87af82c6e5d9549faa3a62ffa977c7a2",
         "source_repo": "callosum (production-generated tap-key-v1 vectors)",
-        "source_path": "crates/fed-module/src/tap_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/tap_key_tests.rs",
     },
     "test-vectors/tap-key-v1/key-book.json": {
         "sha256": "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e",
         "source_repo": "callosum (production-generated tap-key-v1 vectors)",
-        "source_path": "crates/fed-module/src/fleet_carrier/tap_devices_tests.rs",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/tap_devices_tests.rs",
     },
     "test-vectors/device-access-v1.5/README.md": {
         "sha256": "aa29829b382c0626bb80c3ce972f28db58f22640d3b38eec447ff9303fd4a205",
@@ -2784,7 +2784,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-access-v1.5/session.json": {
         "sha256": "ec17c509c68bea7361488be7ce0acd40de77ae7c6d0d7fe5a2e288627bd8a8a3",
         "source_repo": "callosum (production-generated device access vectors v1.5)",
-        "source_path": "crates/fed-module/src/runtime/own_declared_operations_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs",
     },
     "test-vectors/introduce-v1/README.md": {
         "sha256": "50aac5ae7cb8b31a17c30b780a2b533ff307d59df84b1c9ea6d0c33b19d51013",
@@ -2794,17 +2794,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/introduce-v1/SHA256SUMS": {
         "sha256": "600943e4d6ca200a697ab9d37edb7b5a0ab44f244c961046960def8ed243c1ea",
         "source_repo": "callosum (production-generated introduce-v1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
     },
     "test-vectors/introduce-v1/frames.json": {
         "sha256": "aaa74adcd787c94d3acdbabb18ac6744ac313907972f1d7e220cdd5dadee6340",
         "source_repo": "callosum (production-generated introduce-v1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
     },
     "test-vectors/introduce-v1/operations.json": {
         "sha256": "29af4917dce3937689218407031353113c45dcac513cfd79a60989da8532fa8d",
         "source_repo": "callosum (production-generated introduce-v1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/introduce_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/introduce_tests.rs",
     },
     "test-vectors/computers-read-v1.4/README.md": {
         "sha256": "ce1063b857dd14eabe826bf2076933a8bd49bee2998b3c83fd84cc4669e6f788",
@@ -2814,12 +2814,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/computers-read-v1.4/SHA256SUMS": {
         "sha256": "157960440b33d63fd2d11879d3066cd738c6bfe9bed4ef90953dbb1c5ddd80ee",
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/computers-read-v1.4/cases.json": {
         "sha256": "e024362dfc45ef98b6f091d636f038935e731fc1280b36c056ecc5c4f233dc04",
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
-        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/vault-approval-key-v1/README.md": {
         "sha256": "5fd47efd47ca6c2495af4c843429003ce557b0f342062032c08d21ae9f506a7a",
@@ -2829,12 +2829,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/vault-approval-key-v1/SHA256SUMS": {
         "sha256": "24fd89559d42425e2821a054762e0bb7b3365011c4f7a0af12cefda30487ce29",
         "source_repo": "callosum (production-generated vault-approval-key-v1 vectors)",
-        "source_path": "crates/fed-module/src/vault_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/vault_approval_key_tests.rs",
     },
     "test-vectors/vault-approval-key-v1/cases.json": {
         "sha256": "4606935e8d2f5cd3f8c976987925fc4b4b1bf2845d285799d039b59f6cb9a2f9",
         "source_repo": "callosum (production-generated vault-approval-key-v1 vectors)",
-        "source_path": "crates/fed-module/src/vault_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/vault_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1/README.md": {
         "sha256": "f301851851e600367093c61f853960bf716fa770076364a27f9f55645fde410c",
@@ -2844,12 +2844,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-approval-key-v1/SHA256SUMS": {
         "sha256": "812fb482d5ae45418e55c0ef45fab85a3876692f929b66c72e058951b5b65a33",
         "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1/cases.json": {
         "sha256": "652bdf8f7467e650703279e32177192ca48bdad326e7029e542e5f8b59042557",
         "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1.1/README.md": {
         "sha256": "98fff01d904f71a956b14234a7276c5d3966d4aa1b07583f386c3f66ab6495b0",
@@ -2859,12 +2859,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-approval-key-v1.1/SHA256SUMS": {
         "sha256": "f5af62a4c21148ebb088869ba4bdee8556de39b27dafdd9caae09d6555c90375",
         "source_repo": "callosum (production-generated local-approval-key-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1.1/cases.json": {
         "sha256": "6eb967256495278d4280fbf69282e8656183ee9ecadfa5dd456be57938d6fbd2",
         "source_repo": "callosum (production-generated local-approval-key-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1.2/README.md": {
         "sha256": "dc5b650a5c9a7beeca2dab7cc69bf10576ce41fff6273de4a6d5b5bf11962cc9",
@@ -2874,12 +2874,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-approval-key-v1.2/SHA256SUMS": {
         "sha256": "06296001e45fd3ba2b34aa6e99f429038d82d2e0b31e5699a204ef8c8a94ae11",
         "source_repo": "callosum (production-generated local-approval-key-v1.2 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1.2/cases.json": {
         "sha256": "d025197af654f660510ec1e89c9ea5c1d19ce856a907830391b970b732219c19",
         "source_repo": "callosum (production-generated local-approval-key-v1.2 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1.3/README.md": {
         "sha256": "65019654b533fca4d3d5cf4611621df95af19bd254cb771893f8f371fccd2aa3",
@@ -2889,12 +2889,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-approval-key-v1.3/SHA256SUMS": {
         "sha256": "2ffd6fe02ba7800ab076b850f2e8d79656c8300440278e256168f378ea734f32",
         "source_repo": "callosum (production-generated local-approval-key-v1.3 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/local-approval-key-v1.3/cases.json": {
         "sha256": "55344c36b9f2ec48c3f9b6c3fbe17ff75c53878503a8f3b5f9116a35cf7df19a",
         "source_repo": "callosum (production-generated local-approval-key-v1.3 vectors)",
-        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/local_approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v1/README.md": {
         "sha256": "c39801f7a3af0f5b81ad29a27192675c43e794d1840edad16010896a1a9386e2",
@@ -2904,12 +2904,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v1/SHA256SUMS": {
         "sha256": "5d94b95a4fa9fd2ac62e1a113d2ff2d65594a758d09014e12cbd0ec77331ff4b",
         "source_repo": "callosum (production-generated desktop-approver-v1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v1/cases.json": {
         "sha256": "dd4298b0cc02970b067cc5ceccfa1ac8d001631ebabf0548cda335d412c78910",
         "source_repo": "callosum (production-generated desktop-approver-v1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v1.1/README.md": {
         "sha256": "1e67c929fddffc87fad7dc45d09a7f9afa67ae7e7a19c850c99e90fb2df9d745",
@@ -2919,12 +2919,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v1.1/SHA256SUMS": {
         "sha256": "aaeea90f9ddf5e2134fc0443777ade54a20b0edbc5c366335a681df0edf00420",
         "source_repo": "callosum (production-generated desktop-approver-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v1.1/cases.json": {
         "sha256": "acd3b56d54ab525a4bf29a71e785d469d669425325ee783f31640f70ddc2c005",
         "source_repo": "callosum (production-generated desktop-approver-v1.1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v2/README.md": {
         "sha256": "39495cab4ef33574560bd5b13051793e865c1a8579d15656698e31b32f5a7b21",
@@ -2934,12 +2934,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2/SHA256SUMS": {
         "sha256": "e75db10e952cf919ae578203101fc4841ff32fbdbe4b4968f0f903bc18624410",
         "source_repo": "callosum (production-generated desktop-approver-v2 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v2/cases.json": {
         "sha256": "cd9e207901645525c2494378ea10d7347210d9ed9d602f461b4e634bda794acc",
         "source_repo": "callosum (production-generated desktop-approver-v2 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v2.1/README.md": {
         "sha256": "1032f77c5dc434def4df5a8f262d6efbfc7bc2d80f20ef496c115e9d1fd98a8a",
@@ -2954,7 +2954,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.1/cases.json": {
         "sha256": "488e318dcee7c2fc3bad9f6d2b2f3960368ca8a1cd77e91d572b4a677900f649",
         "source_repo": "callosum (production-generated desktop-approver-v2.1 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs:desktop_approver_exchange_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs:desktop_approver_exchange_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.2/README.md": {
         "sha256": "113ccee703d40717339fbe47e3df089518ccd6da00485d2576fcc82db3f208ab",
@@ -2969,7 +2969,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.2/cases.json": {
         "sha256": "104fc06bcfa30d1298e6482a38126c7b354125f3b51175fa65b906fe501211a1",
         "source_repo": "callosum (production-generated desktop-approver-v2.2 vectors)",
-        "source_path": "crates/fed-module/src/runtime/phone_consent_key_tests.rs:desktop_approver_remove_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/phone_consent_key_tests.rs:desktop_approver_remove_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.3/README.md": {
         "sha256": "3e7fa438ef5841d38e2d4a3f1d76418de39313a0bb2096a79733533155da5786",
@@ -2979,12 +2979,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.3/SHA256SUMS": {
         "sha256": "ac709aaae79e7ef2e28ddde4bb87bacb10c9ea0ced57ebdfc9521ea284c18fd9",
         "source_repo": "callosum (desktop-approver-v2.3 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/desktop_approver_revouch_tests.rs:desktop_approver_revouch_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/desktop_approver_revouch_tests.rs:desktop_approver_revouch_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.3/cases.json": {
         "sha256": "32434b7e5b18c746bfe7090482d84c6b53a9ce65ef750d336b3e6af2120a7dcd",
         "source_repo": "callosum (production-generated desktop-approver-v2.3 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/desktop_approver_revouch_tests.rs:desktop_approver_revouch_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/desktop_approver_revouch_tests.rs:desktop_approver_revouch_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.4/README.md": {
         "sha256": "5d3ff5094f707808f6758ff0102b9b7bbec3094fe814d02d9d092ed16b63e3d7",
@@ -2999,7 +2999,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.4/cases.json": {
         "sha256": "93d9fffea8a39735a94170c11581f10a314434c674599b29984715831d19e589",
         "source_repo": "callosum (production-generated desktop-approver-v2.4 vectors)",
-        "source_path": "crates/fed-module/src/runtime/phone_consent_key_tests.rs:desktop_approver_presence_query_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/phone_consent_key_tests.rs:desktop_approver_presence_query_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.5/README.md": {
         "sha256": "8daab2326522faa3e0fa9430e7d2e9d06c647724a578e681814eb273aeccc1ac",
@@ -3014,7 +3014,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.5/cases.json": {
         "sha256": "4dbe3e6ca759306355f889e7e2e7eda8d98fa156101ed9ea7b20455b902ec151",
         "source_repo": "callosum (production-generated desktop-approver-v2.5 vectors)",
-        "source_path": "crates/fed-module/src/runtime/phone_consent_key_tests.rs:desktop_approver_presence_query_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/phone_consent_key_tests.rs:desktop_approver_presence_query_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.7/README.md": {
         "sha256": "14f9a1e78a850a968d851a42ae6f0ae5482c4b41f014c3546d1a1e35c95efa13",
@@ -3029,7 +3029,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.7/cases.json": {
         "sha256": "da53b24014721699cc1d640fe3f59d3fae7121b4d3f55185010cf31ac4e168c0",
         "source_repo": "callosum (production-generated desktop-approver-v2.7 vectors)",
-        "source_path": "crates/fed-module/src/runtime/phone_consent_key_tests.rs:desktop_approver_presence_query_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/phone_consent_key_tests.rs:desktop_approver_presence_query_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.6/README.md": {
         "sha256": "e62e3c295ced2871729d4a5c4850cad3ac49bc6dde12c2d0c1ec4a29aee087dc",
@@ -3044,7 +3044,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/desktop-approver-v2.6/cases.json": {
         "sha256": "a81138a13f04c49a1df65956140c11f941f3f9d012ef758598d91fa0da0c5fb1",
         "source_repo": "callosum (production-generated desktop-approver-v2.6 vectors)",
-        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs:desktop_approver_exchange_vectors_match_production",
+        "source_path": "crates/fed-runtime/src/runtime/remote_pair/approval_key_tests.rs:desktop_approver_exchange_vectors_match_production",
     },
     "test-vectors/device-removed-v1/README.md": {
         "sha256": "1dc996e46600e94c0101c6200c1cd1b96dfc4c023b08fbeddd307998c2b85082",
@@ -3054,12 +3054,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-removed-v1/SHA256SUMS": {
         "sha256": "2fb591a6a13088835e4fd700296affe21fa957478b7a4b3f52d29ddd1b2bec27",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/device-removed-v1/cases.json": {
         "sha256": "bc7662f66ccb01a0cb6f6782ced56c02c7f89061d7a3c9930f578863139e4917",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/device-removed-v1/box-id-README.md": {
         "sha256": "7d07f751353ce57e96858e1770ae8a419f57f8915bc89e1e862b2878a4a71a04",
@@ -3069,7 +3069,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/device-removed-v1/box-id-cases.json": {
         "sha256": "1277db9c5ab72a0c0410f854bf8078aec9eb1b07a4949607d1e2788a81d4a04a",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
-        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+        "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
     "test-vectors/hello-identity-v2/README.md": {
         "sha256": "4a2d9be4a1dbea7074bc7825da2dfe183d924f2ec49fd8c4de111bbb0532dd56",
@@ -3134,67 +3134,67 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/peer-keys-watch-v1/cases.json": {
         "sha256": "11e987c87f461a3179ff096b1ccd457dab74ff2327e09eac6b754df762811ecd",
         "source_repo": "callosum (production-generated peer-keys-watch-v1 vectors)",
-        "source_path": "crates/fed-module/src/peer_keys_watch_tests.rs",
+        "source_path": "crates/fed-runtime/src/peer_keys_watch_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v1/cases.json": {
         "sha256": "7361385473af89afedbd80df57a3f8a8ee31371243b7ff2c79f16a0a30f56240",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v2/cases.json": {
         "sha256": "be5d42200227aa08ec1071fde2e6997ef5274f7237cd35a14fe47dbf29fa765d",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v3/cases.json": {
         "sha256": "e3267835c4ab38feb4df1c141a71ffaf5180830086603934939ef981c6f5f864",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v4/cases.json": {
         "sha256": "eaa4d6cedb881e006e10c2f3a79cd56479fff4625fa35d0b26d0c64a57adb1a2",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v5/cases.json": {
         "sha256": "b5b01947ccdb3a55cc857182cd778b46ecaedf28133b19c25e118b7c7811419c",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v6/cases.json": {
         "sha256": "c62128e4decbd88d45c4723c714d30eafa3be240d56f232f17f4a688835b3b0f",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v7/cases.json": {
         "sha256": "0a8c0dbc05ab9d0ef2b9fa8a1571654cb424f9f9e06ffbb560610d1a87da91b8",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v8/cases.json": {
         "sha256": "fe0c4f818c75eacbcc80d6f1a5c9b801b974545bee8a0e61e82383f2d359a428",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v9/cases.json": {
         "sha256": "fc36ad52122540981e92a4df3560bf9a4ac9383ad5e6e04e63c43266e4cdfedd",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v10/cases.json": {
         "sha256": "c25ad84b5f01d8abff0b2f6bfc163e2547242bc97229e7dcefc9a6f7806551e4",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v11/cases.json": {
         "sha256": "3f70c489f85d43f731b1cdef64b9a561be41de597404c74720ee19112fd3c81b",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v12/cases.json": {
         "sha256": "af8652b006cb94a658488a9cb19eecd3ffd4697451119db5bccb73a1b365ddd0",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
-        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
 }
 

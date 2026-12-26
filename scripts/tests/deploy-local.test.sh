@@ -38,7 +38,7 @@ case "$name" in
   cargo)
     case "$1" in
       metadata) printf '%s\n' '{"packages":[{"name":"fed-module","version":"0.1.0"}]}' ;;
-      tree) printf '%s\n' 'fed-module v0.1.0|' 'fed-base v0.1.0|' 'fed-store v0.1.0|' 'cortexkit-fed-client v0.1.0|' ;;
+      tree) printf '%s\n' 'fed-module v0.1.0|' 'fed-base v0.1.0|' 'fed-store v0.1.0|' 'fed-runtime v0.1.0|' 'cortexkit-fed-client v0.1.0|' ;;
       build)
         printf '%s' "${CARGO_ENCODED_RUSTFLAGS:-}" >"$CK_TEST_DIR/rustflags"
         mkdir -p target/release

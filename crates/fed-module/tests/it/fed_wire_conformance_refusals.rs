@@ -83,7 +83,7 @@ fn snapshot_tools(snapshot: &Value, module: &str) -> Vec<String> {
 /// audit-row arm is a separate coverage row (control C10).
 ///
 /// MUTATION: make the serving exposure check in
-/// `crates/fed-module/src/forwarder.rs` (`ToolSurface::exposed`) admit every
+/// `crates/fed-runtime/src/forwarder.rs` (`ToolSurface::exposed`) admit every
 /// tool name; the `stub_hidden` call then passes the exposure boundary, is no
 /// longer answered `fed_not_exposed`, and this test fails on that assertion.
 #[tokio::test]

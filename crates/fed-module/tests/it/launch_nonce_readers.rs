@@ -267,7 +267,7 @@ fn no_shipped_source_reads_the_launch_nonce_directly() {
         .collect();
     for required in [
         "fed-module/src/main.rs",
-        "fed-module/src/rdv_control.rs",
+        "fed-runtime/src/rdv_control.rs",
         "fed-core/src/",
     ] {
         assert!(

@@ -9,7 +9,7 @@ needs no question. Everything under "Ask first" does.
   filtered test runs, lint and formatting. Set `workdir` to your checkout and
   never `cd` inside the remote command, since an absolute Mac path doesn't exist
   there.
-- **For the library tests of `fed-module`, use `runon: "linux,8c,12gb"` and put
+- **For the library tests of `fed-runtime`, use `runon: "linux,8c,12gb"` and put
   `CARGO_PROFILE_DEV_DEBUG=line-tables-only` in front of `cargo test`.** With full
   debug information, one compiler process needs almost 12 GB, and the build takes
   an hour instead of minutes.
@@ -32,17 +32,19 @@ needs no question. Everything under "Ask first" does.
 1. **After your last edit:** run `cargo fmt --check` and
    `cargo clippy --locked --workspace --all-targets -- -D warnings`.
 2. **Run only the tests for what you changed:** filter by module or test name
-   (`cargo test --locked -p fed-module --lib <filter>`). Never run a whole crate
+   (`cargo test --locked -p <crate> --lib <filter>`). `ck-callosum` is made of
+   `fed-base`, `fed-store`, `fed-runtime` and `fed-module`; a filter that matches no
+   test in the crate you name passes, too. Never run a whole crate
    suite, `scripts/quick-check.sh` or `scripts/local-gates.sh`: the head runs the
    full suite once over a merged batch. If a filtered run takes longer than about
    15 minutes, the filter is too broad. One exception: a change to a `subc-*`
    crate version changes what the test rigs' scripted daemons must answer, so
-   after it run `cargo test --locked -p fed-module --lib` once in full, under an
+   after it run `cargo test --locked -p fed-runtime --lib` once in full, under an
    outer `timeout 1200`, and report the result.
    Also run the source guards once, with every change; the filtered tests don't
    include them:
    `cargo test --locked -p fed-module --test it -- guards launch_nonce source_scan`.
-   `cargo test --locked -p fed-module --lib -- logger_name_tests source_tree_has_no doctor_manifest_is_fresh poisoned_locks raw_network_write`.
+   `cargo test --locked -p fed-runtime --lib -- logger_name_tests source_tree_has_no doctor_manifest_is_fresh poisoned_locks raw_network_write`.
    Add `fed_cli` to the first list when you change a command, its help, or a table
    that a trust backup carries (`TRUST_TABLES`): those tests start the real
    program and aren't part of the library's.

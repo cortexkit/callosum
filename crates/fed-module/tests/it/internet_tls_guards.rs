@@ -90,6 +90,7 @@ mod tests {
         "fed-module",
         "fed-base",
         "fed-store",
+        "fed-runtime",
         "fed-core",
         "app-stdio",
         "winnet",

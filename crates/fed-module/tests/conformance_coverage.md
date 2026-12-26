@@ -146,7 +146,7 @@ Evidence shorthand: **2a** = stub `FAKE_AFT_EVENTS_PATH` `tool_call` count; **2b
 | 18 local health | not-checkable (absent local-health observable in peer rig) | No health channel for the sender suppression reason. |
 | 19 pre-commit permit bound | deferred-fault-injection | In-process stuck-fsync cut; ledgered fixture not run, no baseline. |
 | 20 budget resize across rekey, wire arm | not-checkable (C16) | No `serving_14c_20_budget_resize` test ships. Live serving-profile reload C16 is absent; respawning destroys the outstanding dispatches, so the peer cannot change serving capacity while they remain held. No 2b wire baseline was measured. |
-| 20 budget resize permit property (unit level) | covered-elsewhere | `execution_budget_resize_grandfathers_existing_dispatches` in `crates/fed-module/src/forwarder.rs` checks grandfathered permits, refusal until usage falls below resized capacity, and replacement rather than summing capacities. It is not a peer wire test. |
+| 20 budget resize permit property (unit level) | covered-elsewhere | `execution_budget_resize_grandfathers_existing_dispatches` in `crates/fed-runtime/src/forwarder.rs` checks grandfathered permits, refusal until usage falls below resized capacity, and replacement rather than summing capacities. It is not a peer wire test. |
 | 21 N-peer catalog parse bound | not-checkable (absent N-peer harness) | One serving daemon and one scripted peer cannot observe N concurrent peer parses. |
 
 ## §6 / §8.8 — effects-v2 serving arm

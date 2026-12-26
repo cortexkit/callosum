@@ -521,7 +521,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn enroll_sends_ephemeral_human_proof_and_polls_only_through_daemon_op() {
-        let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+        let fixture = fed_runtime::fixture::Fixture::new();
         let token = fixture.dir.join("human.jwt");
         let context = fixture.dir.join("human.context");
         private_file(&token, "human.signin.token");
@@ -561,7 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_imports_token_and_pin_only_through_daemon_op() {
-        let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+        let fixture = fed_runtime::fixture::Fixture::new();
         let path = fixture.dir.join("import.token");
         private_file(&path, "issued-device-token\n");
         let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("account", [7; 32]).pin();
@@ -600,7 +600,7 @@ mod tests {
 
     #[tokio::test]
     async fn initial_removal_retypes_store_bound_code_before_any_daemon_request() {
-        let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+        let fixture = fed_runtime::fixture::Fixture::new();
         let device = DeviceKeypair::generate().unwrap();
         fixture
             .store
@@ -730,7 +730,7 @@ mod tests {
     }
 
     fn seed_removal_registry(
-        f: &crate::runtime::qr_pairing_tests::Fixture,
+        f: &fed_runtime::fixture::Fixture,
         entries: &[(PublicKey, &str, &str, &str)],
     ) {
         let rows: Vec<_> = entries
@@ -759,7 +759,7 @@ mod tests {
             .unwrap();
     }
 
-    fn removal_args(target: &str, f: &crate::runtime::qr_pairing_tests::Fixture) -> Vec<OsString> {
+    fn removal_args(target: &str, f: &fed_runtime::fixture::Fixture) -> Vec<OsString> {
         let token = f.dir.join("removal-human.jwt");
         private_file(&token, "human.signin.token");
         vec![
@@ -773,7 +773,7 @@ mod tests {
 
     #[tokio::test]
     async fn removal_by_name_or_fingerprint_sends_what_full_key_sends() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let own_device = DeviceKeypair::generate().unwrap();
         f.store
             .record_public_key(own_device.public(), own_device.cloud_signing_public_hex())
@@ -840,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn removing_another_device_without_a_sign_in_says_how_to_get_one() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let own_device = DeviceKeypair::generate().unwrap();
         f.store
             .record_public_key(own_device.public(), own_device.cloud_signing_public_hex())
@@ -881,7 +881,7 @@ mod tests {
 
     #[tokio::test]
     async fn removal_by_this_computer_fingerprint_removes_this_computer() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let own_device = DeviceKeypair::generate().unwrap();
         f.store
             .record_public_key(own_device.public(), own_device.cloud_signing_public_hex())
@@ -919,7 +919,7 @@ mod tests {
 
     #[tokio::test]
     async fn removal_refuses_ambiguous_unknown_and_paired_only_names_without_sending() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let first = DeviceKeypair::generate().unwrap();
         let second = DeviceKeypair::generate().unwrap();
         let paired_only = DeviceKeypair::generate().unwrap().public();
@@ -1004,7 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn removal_control_character_names_never_reach_terminal_raw() {
-        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let f = fed_runtime::fixture::Fixture::new();
         let hostile = "Twin\n\u{1b}[2J\u{200b}Box\t\u{7f}";
         let first = DeviceKeypair::generate().unwrap();
         let second = DeviceKeypair::generate().unwrap();

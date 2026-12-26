@@ -1157,3 +1157,21 @@ fn a_finished_pairing_says_which_other_computers_follow() {
     );
     assert_eq!(also_pairs("laptop", &[]), "");
 }
+
+#[test]
+fn the_terminal_names_an_unproven_key_by_its_own_code() {
+    let mut body = subc_protocol::ErrorBody::new(
+        "fed_operation_failed",
+        crate::signing_keys::UNPROVEN_MESSAGE,
+    );
+    body.detail = Some(serde_json::json!({ "reason": crate::signing_keys::UNPROVEN }));
+    assert_eq!(
+        coded_refusal(body.clone()),
+        (
+            crate::signing_keys::UNPROVEN.to_owned(),
+            crate::signing_keys::UNPROVEN_MESSAGE.to_owned()
+        )
+    );
+    body.detail = None;
+    assert_eq!(coded_refusal(body).0, "fed_operation_failed");
+}

@@ -21,7 +21,7 @@ pub fn source_after_test_modules(forbidden_item: &str) -> [(String, String); 2] 
 }
 
 /// The crates that the program is made of. The published ones aren't among them.
-const PROGRAM_CRATES: [&str; 3] = ["fed-base", "fed-store", "fed-module"];
+const PROGRAM_CRATES: [&str; 4] = ["fed-base", "fed-store", "fed-runtime", "fed-module"];
 
 /// The source folder of each crate that the program is made of. A guard that
 /// must see all of the program's code walks every one of them.

@@ -30,7 +30,7 @@
 //!   usage falls below the new capacity, capacity replaced rather than
 //!   summed) is covered at unit level by
 //!   `execution_budget_resize_grandfathers_existing_dispatches` in
-//!   `crates/fed-module/src/forwarder.rs`.
+//!   `crates/fed-runtime/src/forwarder.rs`.
 //! - §14 7 catalog freshness — missing control **C9**. No existing control
 //!   restarts the serving module with a CHANGED provides list while the fed
 //!   session stays up; `FAKE_AFT_TOOLS` is fixed at spawn, and re-spawning the

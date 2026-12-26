@@ -56,18 +56,18 @@ const OWNER_RULING_MARKER: &str = "boot read kept per owner ruling";
 /// a way to quiet the scan.
 const ALLOWED_UNUSED: &[(&str, &str)] = &[
     ("fed-base/src/lock_poison.rs", "lock_or_refuse_write"),
-    ("fed-module/src/runtime.rs", "AuthorityBootStatus"),
-    ("fed-module/src/runtime.rs", "AuthorityAxisStatus"),
-    ("fed-module/src/runtime/authority.rs", "booted"),
-    ("fed-module/src/runtime/authority.rs", "status"),
-    ("fed-module/src/runtime.rs", "org_floors"),
-    ("fed-module/src/runtime.rs", "legacy_unattributed_fence"),
-    ("fed-module/src/runtime/authority.rs", "reconstruct"),
+    ("fed-runtime/src/runtime.rs", "AuthorityBootStatus"),
+    ("fed-runtime/src/runtime.rs", "AuthorityAxisStatus"),
+    ("fed-runtime/src/runtime/authority.rs", "booted"),
+    ("fed-runtime/src/runtime/authority.rs", "status"),
+    ("fed-runtime/src/runtime.rs", "org_floors"),
+    ("fed-runtime/src/runtime.rs", "legacy_unattributed_fence"),
+    ("fed-runtime/src/runtime/authority.rs", "reconstruct"),
     (
-        "fed-module/src/runtime/authority.rs",
+        "fed-runtime/src/runtime/authority.rs",
         "install_boot_snapshot",
     ),
-    ("fed-module/src/runtime/authority.rs", "fail_boot"),
+    ("fed-runtime/src/runtime/authority.rs", "fail_boot"),
     ("fed-store/src/store.rs", "AuthorityBootAccount"),
     ("fed-store/src/store.rs", "AuthorityBootSnapshot"),
     (
@@ -397,7 +397,7 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
     ];
     assert!(
-        is_allowed_unused("fed-module/src/runtime/authority.rs", &direct, &direct, 0),
+        is_allowed_unused("fed-runtime/src/runtime/authority.rs", &direct, &direct, 0),
         "a named item with the reasoned marker is exempt"
     );
     let derived = [
@@ -406,7 +406,7 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub(crate) enum AuthorityBootStatus {",
     ];
     assert!(
-        is_allowed_unused("fed-module/src/runtime.rs", &derived, &derived, 0),
+        is_allowed_unused("fed-runtime/src/runtime.rs", &derived, &derived, 0),
         "a derive between the marker and the type keeps the exemption"
     );
     let unmarked = [
@@ -415,7 +415,7 @@ fn the_owner_ruling_exemption_is_narrow() {
     ];
     assert!(
         !is_allowed_unused(
-            "fed-module/src/runtime/authority.rs",
+            "fed-runtime/src/runtime/authority.rs",
             &unmarked,
             &unmarked,
             0
@@ -424,11 +424,11 @@ fn the_owner_ruling_exemption_is_narrow() {
     );
     let unnamed = [marked.as_str(), "pub fn something_else() {"];
     assert!(
-        !is_allowed_unused("fed-module/src/runtime.rs", &unnamed, &unnamed, 0),
+        !is_allowed_unused("fed-runtime/src/runtime.rs", &unnamed, &unnamed, 0),
         "a marker that names no exempt item is not exempt"
     );
     assert!(
-        !is_allowed_unused("fed-module/src/subc.rs", &direct, &direct, 0),
+        !is_allowed_unused("fed-runtime/src/subc.rs", &direct, &direct, 0),
         "an exempt item named in another file is not exempt"
     );
 }

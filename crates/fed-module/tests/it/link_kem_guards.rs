@@ -104,6 +104,7 @@ mod tests {
         "fed-module",
         "fed-base",
         "fed-store",
+        "fed-runtime",
         "fed-core",
         "app-stdio",
         "winnet",
@@ -143,7 +144,7 @@ mod tests {
 #[test]
 fn the_listener_sends_small_packets_at_once() {
     let listener = production_text(
-        &std::fs::read_to_string(crates().join("fed-module/src/runtime/listener.rs")).unwrap(),
+        &std::fs::read_to_string(crates().join("fed-runtime/src/runtime/listener.rs")).unwrap(),
     );
     let accepted = listener
         .split("accept_with_backoff(|| listener.accept()")

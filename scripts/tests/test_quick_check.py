@@ -21,10 +21,10 @@ spec.loader.exec_module(quick)
 class SelectionTests(unittest.TestCase):
     def test_critical_paths_require_daemons(self):
         for path in ("crates/fed-core/src/session.rs", "crates/fed-core/src/frame.rs",
-                     "crates/fed-module/src/runtime.rs", "crates/fed-module/src/runtime/dial.rs",
-                     "crates/fed-module/src/forwarder.rs", "crates/fed-store/src/store.rs",
-                     "crates/fed-module/src/forwarder/audit_queue.rs",
-                     "crates/fed-module/src/forwarder/canonical.rs",
+                     "crates/fed-runtime/src/runtime.rs", "crates/fed-runtime/src/runtime/dial.rs",
+                     "crates/fed-runtime/src/forwarder.rs", "crates/fed-store/src/store.rs",
+                     "crates/fed-runtime/src/forwarder/audit_queue.rs",
+                     "crates/fed-runtime/src/forwarder/canonical.rs",
                      "crates/fed-store/src/store/migrations.rs",
                      "crates/fed-module/tests/common/mod.rs",
                      "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/lib/motor_submit.sh", "Cargo.lock"):
@@ -47,7 +47,7 @@ class SelectionTests(unittest.TestCase):
                 self.assertTrue(e2e)
                 self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-client"], commands)
                 for guard in ("runtime_makes_no_raw_network_write", "fed_client_does_not_recover_poisoned_locks"):
-                    self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--lib", "runtime::tests::" + guard],
+                    self.assertIn(["cargo", "test", "--locked", "-p", "fed-runtime", "--lib", "runtime::tests::" + guard],
                                   commands)
 
     def test_fed_core_session_and_handshake_paths_require_daemons(self):
@@ -74,9 +74,9 @@ class SelectionTests(unittest.TestCase):
 
     def test_qr_pairing_paths_require_daemons(self):
         for path in ("crates/fed-core/src/pairing/handshake.rs",
-                     "crates/fed-module/src/qr_pairing.rs", "crates/fed-module/src/store_pairing.rs",
-                     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-module/src/qr_pairing_tests.rs",
-                     "crates/fed-module/src/rdv_control.rs"):
+                     "crates/fed-runtime/src/qr_pairing.rs", "crates/fed-module/src/store_pairing.rs",
+                     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-runtime/src/qr_pairing_tests.rs",
+                     "crates/fed-runtime/src/rdv_control.rs"):
             with self.subTest(path=path):
                 self.assertTrue(quick.plan([path], ROOT)[0])
 
@@ -447,7 +447,7 @@ if name == "cargo" and "--ignored" in args:
 
     def test_quick_qr_path_selects_pairing_daemon_suite(self):
         self.init_git()
-        source = self.root / "crates/fed-module/src/qr_pairing.rs"
+        source = self.root / "crates/fed-runtime/src/qr_pairing.rs"
         source.parent.mkdir(parents=True)
         source.write_text("// QR responder\n")
         result = self.run_gate("quick-check.sh", "HEAD", fail="--ignored qr_pairing::")
