@@ -1181,6 +1181,13 @@ fn self_rotation_can_be_cancelled_but_not_approved_here() {
         v.target_device_id = device.public().to_hex();
     }
     assert!(cloud.validate_answer(&row, false).is_ok());
+    let Pending::Removal(view) = &row else {
+        unreachable!()
+    };
+    assert_eq!(
+        keep_removal_summary(view),
+        "Leave the sign-in of \"Old computer\" (linux) as it is? Somebody asked to replace it."
+    );
     assert!(
         matches!(cloud.validate_answer(&row, true), Err(HandlerOutcome::Error { ref code, .. }) if code == "fed_bad_request")
     );

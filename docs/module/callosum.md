@@ -604,6 +604,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   Credential Vault's operations, only a fixed set can be given to paired phones
   and desktop apps: approvals, sealed secrets, and the Sign-ins and keys page.
   Package review and reading the secrets for phone alerts are for phones only.
+  An already paired Alfonso can list this computer's sign-ins and keys if you
+  haven't switched that access off.
 - **Its own local operations.** Most of its local operations accept only you,
   through the `ck` command or the desktop app. A few accept only one specific
   module, such as Message Bus or Agent Coordination.
@@ -684,6 +686,8 @@ off, unpairing, and cancelling a join request don't ask you to verify it's you.
 If this computer can't ask you, nothing changes and the command says why. Only
 on an operating system without such a question do these commands ask you to type
 a confirmation instead.
+Cancelling a removal or turning actions back on doesn't have a typed
+alternative. If the system can't ask, Connected Devices refuses the change.
 
 You can turn off Verify it's you for sharing switches and message hub changes in
 [Settings](#settings). You can also require the Alfonso app for local changes
@@ -987,7 +991,9 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear)`:
   chooses the permission group used when this computer receives a remote
   pairing of that class. To choose a group that gives more access, verify it's
-  you. Clearing it disables remote pairing for that class and doesn't ask.
+  you. Clearing it doesn't ask. Such a device then gets only what your modules
+  offer to phones and apps. To stop another computer from adding devices, use
+  `ck callosum remote-pair allow <computer> --off`.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
 - `ck callosum remote-pair add-all <device>`: adds a phone or desktop app that's
