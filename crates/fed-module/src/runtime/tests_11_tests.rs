@@ -1602,6 +1602,65 @@
             harness.cleanup();
         }
     }
+    /// A change that waits behind another one and is stopped by its caller is
+    /// answered at once, and the peer never gets it.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_mutation_stopped_while_it_waits_for_its_turn_is_never_sent() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let start = |cancellation: CancellationToken| {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move { handler.handle_request(cancellation, call_body("mutate")).await })
+        };
+        let first = start(CancellationToken::new());
+        let (first_effect, _, _) =
+            take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+
+        let demand = Arc::clone(&harness.admission.state.lock().unwrap().demand_capacity);
+        let free = demand.available_permits();
+        let stop = CancellationToken::new();
+        let waiting = start(stop.clone());
+        while demand.available_permits() == free {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+        let stopped = timeout(Duration::from_secs(30), waiting)
+            .await
+            .expect("a stopped change must not wait for the one before it")
+            .unwrap();
+        assert!(matches!(
+            stopped,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_cancelled"
+        ));
+
+        harness
+            .send_terminal(&first_effect, "response", b"first-ok".to_vec())
+            .await;
+        timeout(Duration::from_secs(30), first)
+            .await
+            .expect("the first change must complete")
+            .unwrap();
+        // The next call that the peer sees is a later change, not the stopped one.
+        let next = start(CancellationToken::new());
+        let (next_effect, _, _) =
+            take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+        assert_eq!(
+            next_effect.seq,
+            first_effect.seq + 1,
+            "the stopped change must not have taken a number or a row"
+        );
+        harness
+            .send_terminal(&next_effect, "response", b"next-ok".to_vec())
+            .await;
+        timeout(Duration::from_secs(30), next)
+            .await
+            .expect("the later change must complete")
+            .unwrap();
+        harness.cleanup();
+    }
+
     /// A mutation whose terminal leaves its outcome uncertain is settled on
     /// the session that carried it. The session stays up, so a read already
     /// in flight still gets its response, and the peer's mutating lane stays

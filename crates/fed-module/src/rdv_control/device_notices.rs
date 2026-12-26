@@ -53,10 +53,12 @@ pub(super) async fn record_and_log(
 fn notice_line(payload: &SignedPayload) -> Result<Box<dyn FnOnce() + Send>, ControlError> {
     Ok(match payload {
         SignedPayload::DeviceApprovalPending(n) => {
-            let code = n.enrollment.validate().map_err(ControlError::Protocol)?;
+            // The code itself is never logged: the person reads it on the new device,
+            // and a program that found it here could approve in their place.
+            n.enrollment.validate().map_err(ControlError::Protocol)?;
             let name = escaped_name(&n.enrollment.device_name);
             Box::new(move || {
-                tracing::info!(target: "rdv-control", %name, detail = %format_args!("code {code}"),
+                tracing::info!(target: "rdv-control", %name,
                     "a new device is waiting for approval; review it with `ck callosum devices list`");
             })
         }
