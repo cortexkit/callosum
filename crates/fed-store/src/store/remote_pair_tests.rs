@@ -1002,11 +1002,11 @@ fn a_device_that_another_computer_pairs_again_keeps_its_limits() {
     rig.pair(rig.other, "prompt", true);
     rig.store
         .edit_device_configuration(|state| {
-            for group in ["for new apps", "limited"] {
+            for group in ["new-apps", "limited"] {
                 state.groups.insert(group.into(), Default::default());
             }
             let groups = &mut state.remote_pair_groups;
-            groups.insert("app".into(), "for new apps".into());
+            groups.insert("app".into(), "new-apps".into());
             Ok(())
         })
         .unwrap();
@@ -1018,7 +1018,7 @@ fn a_device_that_another_computer_pairs_again_keeps_its_limits() {
     };
     let access = || rig.store.device_access_choices(app).unwrap().unwrap();
     assert_eq!(rig.try_add(rig.laptop, app, false), Ok(()));
-    assert_eq!(group(), "for new apps");
+    assert_eq!(group(), "new-apps");
 
     rig.store
         .edit_device_configuration(|state| {
@@ -1064,7 +1064,7 @@ fn a_device_that_another_computer_pairs_again_keeps_its_limits() {
     rig.list(app, "macos", "[]");
     assert_eq!(rig.try_add(rig.laptop, app, false), Ok(()));
     assert!(access().choices.is_empty());
-    assert_eq!(group(), "for new apps");
+    assert_eq!(group(), "new-apps");
 }
 
 #[test]

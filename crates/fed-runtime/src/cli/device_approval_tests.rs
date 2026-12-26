@@ -2689,7 +2689,11 @@ async fn daemon_actions_use_current_token_and_renew_only_on_expiry() {
                     "{reply:?}"
                 );
                 assert_eq!(server.finish(), count);
-                assert_eq!(prompts.load(Ordering::SeqCst), usize::from(approve));
+                // Cancelling a join only keeps a device out, so it doesn't ask.
+                assert_eq!(
+                    prompts.load(Ordering::SeqCst),
+                    usize::from(approve || kind == "removal")
+                );
                 // The service reports the join only once the device has
                 // collected its sign-in, after the approval.
                 let store = h.secrets.store_for_test();
