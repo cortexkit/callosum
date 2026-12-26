@@ -4120,7 +4120,9 @@ A CANCEL for a waiting request withdraws its card, a lost connection doesn't. To
 them apart, Connected Devices calls the daemon once after either: only a connection
 that still works answers. A CANCEL after the daemon has announced that it will stop
 Connected Devices keeps the card too. Two minutes after its start, Connected Devices
-withdraws every card for which no request has come. If its filing was never
+withdraws every card for which no request has come. A request that came while
+Connected Devices was still starting, and so got an error, keeps its card for ten
+minutes: the daemon asks again within that time. If its filing was never
 confirmed, the card is looked up with `consent.get {"dedup_key"}`, for which
 Approvals must provide `consent-get-by-key/v1`. Without that, the row is kept for a
 later request, at most 30 days.
@@ -5264,7 +5266,9 @@ current fleet. Connected Devices then sends it by these rules:
 - **While the computer is outside,** it is never sent, whatever you have answered.
 - **After a return** Connected Devices reads the whole record bucket afresh and sends it
   again, also if you heard it before. As always, you must have answered that reading's
-  revokes, denies, lifts and settings first.
+  revokes, denies, lifts and settings first. A revoke, deny or lift that this computer had kept
+  from an earlier hub, and that it puts back on this one, counts like one of the reading itself:
+  you must have answered it, too.
 - **After a return by a sign-in,** the reading counts only if the hub certainly has what the
   other computers did meanwhile. The hub alone can't say so. This computer's own hub is as old
   as the removal, and the owner of another hub can have been away as well. So the computer asks

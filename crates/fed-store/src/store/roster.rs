@@ -210,6 +210,28 @@ impl FedStore {
     /// Keep scope epochs monotone even across unpairing, re-pairing and restarts.
     /// The facts include verification, so loss and return each retire old routes.
     pub fn federated_scope_epoch(&self, peer: PublicKey, facts: &str) -> Result<u64, StoreError> {
+        self.scope_epoch(peer, facts, false)
+    }
+
+    /// The epoch to use after the CortexKit service refused the stored one because
+    /// it knows a later one. It is a new one even if the facts are the same.
+    pub fn federated_scope_epoch_after_refusal(
+        &self,
+        peer: PublicKey,
+        facts: &str,
+    ) -> Result<u64, StoreError> {
+        self.scope_epoch(peer, facts, true)
+    }
+
+    /// A new epoch is at least the time in ms. The service remembers the highest
+    /// epoch of each scope while it runs, but this database can go back to an older
+    /// copy, and counting on from there would name epochs that are over.
+    fn scope_epoch(
+        &self,
+        peer: PublicKey,
+        facts: &str,
+        stored_is_refused: bool,
+    ) -> Result<u64, StoreError> {
         with_write_transaction(self, |tx| {
             let previous: Option<(i64, String)> = tx
                 .query_row(
@@ -218,8 +240,8 @@ impl FedStore {
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
-            let epoch = match previous {
-                Some((epoch, previous_facts)) if previous_facts == facts => {
+            let next = match previous {
+                Some((epoch, previous_facts)) if previous_facts == facts && !stored_is_refused => {
                     return nonnegative_i64(epoch, "federated scope epoch")
                 }
                 Some((epoch, _)) => epoch.checked_add(1).ok_or_else(|| {
@@ -227,6 +249,7 @@ impl FedStore {
                 })?,
                 None => 1,
             };
+            let epoch = next.max(i64::try_from(now_unix_ms()).unwrap_or(0));
             tx.execute(
                 "INSERT INTO federated_scope_epochs (peer_pubkey_hex, epoch, facts)
                  VALUES (?1, ?2, ?3) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET

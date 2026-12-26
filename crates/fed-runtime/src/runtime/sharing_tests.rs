@@ -176,6 +176,64 @@ async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
 }
 
 #[tokio::test]
+async fn a_failed_read_of_a_computers_switches_is_tried_again() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let signup = "ckbus.hub_leaf_issue";
+    install(&f, &[hub_entry(&[signup])]);
+    pair_automatic(&f, peer, "computer");
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _events, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    let paired = f.shared.store.roster_entry(peer).unwrap().unwrap();
+    let publish = |entry: &RosterEntry| {
+        harness.admission.lock_state().roster_entry = Some(entry.clone());
+    };
+    publish(&paired);
+    let allowed = || {
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "ckbus",
+                signup,
+                &harness.admission.authority_snapshot(),
+            )
+            .is_some()
+    };
+    let sharing = &f.shared.sharing;
+    let retry = || {
+        sharing.retry_pending_access(&f.shared.store);
+        sharing.needs_access_retry()
+    };
+    let db = rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db")).unwrap();
+    db.execute_batch("ALTER TABLE peer_sharing RENAME TO peer_sharing_away")
+        .unwrap();
+    assert!(sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .is_err());
+    assert!(retry(), "the table is still away");
+    assert!(!allowed());
+    db.execute_batch("ALTER TABLE peer_sharing_away RENAME TO peer_sharing")
+        .unwrap();
+
+    // The switches in the store belong to another pairing than the session.
+    let mut previous = paired.clone();
+    previous.roster_version += 1;
+    publish(&previous);
+    assert!(retry());
+    assert!(!allowed());
+
+    publish(&paired);
+    assert!(!retry());
+    assert!(allowed());
+    drop(session);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn hub_move_status_phone_gets_neither_automatic_share() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

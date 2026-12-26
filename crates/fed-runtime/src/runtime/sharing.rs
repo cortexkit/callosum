@@ -45,7 +45,11 @@ struct RegistryState {
     access_catalog: Arc<AccessCatalog>,
     offered_access_catalog: Option<Arc<AccessCatalog>>,
     device_choices: HashMap<PublicKey, Vec<Choice>>,
+    /// Devices whose choices could not be read.
     access_retries: BTreeSet<PublicKey>,
+    /// Devices whose switches could not be read. Until that works, none of them
+    /// counts, so none of the modules shared by a switch can be called.
+    approval_retries: BTreeSet<PublicKey>,
     access_profiles: Option<AccessProfiles>,
     /// Modules in the installed catalog; `None` before the first install. Until
     /// a module appears here its switches are unknown, not off.
@@ -375,6 +379,11 @@ impl SharingRegistry {
         // A re-pair may have replaced every switch. A failed reload must not
         // retain authority from the previous pairing while trust is published.
         let loaded = approvals.as_ref().cloned().unwrap_or_default();
+        if approvals.is_ok() {
+            state.approval_retries.remove(&peer);
+        } else if state.approval_retries.insert(peer) {
+            self.1.retry_requested.notify_one();
+        }
         match choices.as_ref() {
             Ok(Some(choices)) => {
                 state.device_choices.insert(peer, choices.choices.clone());
@@ -409,12 +418,8 @@ impl SharingRegistry {
     }
 
     pub(super) fn needs_access_retry(&self) -> bool {
-        !self
-            .0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .access_retries
-            .is_empty()
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        !state.access_retries.is_empty() || !state.approval_retries.is_empty()
     }
 
     pub(super) async fn access_retry_requested(&self) {
@@ -423,6 +428,7 @@ impl SharingRegistry {
 
     pub(super) fn retry_pending_access(&self, store: &FedStore) {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.retry_approvals(&mut state, store);
         let pending: Vec<_> = state.access_retries.iter().copied().collect();
         for key in pending {
             let Some(admission) = state
@@ -456,6 +462,44 @@ impl SharingRegistry {
                 }
                 Err(error) => {
                     tracing::warn!(target: "runtime", %error, "could not retry loading device access choices")
+                }
+            }
+        }
+    }
+
+    fn retry_approvals(&self, state: &mut RegistryState, store: &FedStore) {
+        let pending: Vec<_> = state.approval_retries.iter().copied().collect();
+        for key in pending {
+            let Some(admission) = state
+                .peers
+                .get(&key)
+                .and_then(|(admission, _)| admission.upgrade())
+            else {
+                state.approval_retries.remove(&key);
+                continue;
+            };
+            // Read the roster after the switches, so that those of a newer pairing
+            // don't count for a session that still uses the previous one.
+            let current = store
+                .sharing_approvals(key)
+                .and_then(|approvals| Ok((approvals, store.roster_entry(key)?)));
+            match current {
+                Ok((approvals, roster)) if roster == admission.roster_entry() => {
+                    state.approval_retries.remove(&key);
+                    admission.set_catalog_inputs(Some(state.named_share_input(&approvals)), None);
+                    state
+                        .peers
+                        .insert(key, (Arc::downgrade(&admission), approvals));
+                    self.notify_device_access_change_for(key);
+                }
+                // It isn't paired any more. A new pairing reads them again.
+                Ok((_, None)) => {
+                    state.approval_retries.remove(&key);
+                }
+                // The newer pairing is about to be published.
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(target: "runtime", %error, "could not retry loading sharing approvals")
                 }
             }
         }

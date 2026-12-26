@@ -6,7 +6,7 @@ use fed_core::identity::PublicKey;
 
 use super::{
     catch_up_tests::{key, others_signer, Computer, HOME, OTHER_KEY, OWN_HUB, OWN_KEY},
-    lanes_tests::{id, until, Guarded},
+    lanes_tests::{id, until, Guarded, OTHER_GUARD},
     status_vectors_tests::{list, pair_computer, revoke},
     *,
 };
@@ -419,18 +419,33 @@ async fn two_computers_that_were_away_go_on_without_a_third_one_that_is_removed(
     both_end(returned, other).await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn computers_that_were_all_away_end_with_the_records_of_all_of_them() {
+/// Two computers were away and have heard from each other. The other one has kept a revoke that
+/// the hub lacks, and puts it there last. `guarded` are its guards.
+async fn a_revoke_put_back_late(guarded: Guarded) -> (Computer, Computer, Record) {
     let connected = Arc::<Connected>::default();
     connected.set(&[OTHER_KEY]);
     let mut returned = Computer::returned(&connected);
-    let mut other = Computer::joined(&returned, Guarded::default());
+    let mut other = Computer::joined(&returned, guarded);
     other.go_and_come_back();
     list_everywhere(&returned, &other, &[]);
     let taken_away = revoke(1, Computers::Fleet, &"9".repeat(32));
     other.has_seen(&taken_away);
+    let held_back = other.fixture.carrier.clone();
+    held_back.removals_held_back.send_replace(true);
     returned.start();
     other.start();
+    until("the owner of the hub answers", || {
+        returned.line(OWNERS_ANSWER).is_some()
+    })
+    .await;
+    other.never_told("the hub lacks its revoke", 0).await;
+    held_back.removals_held_back.send_replace(false);
+    (returned, other, taken_away)
+}
+
+#[tokio::test(start_paused = true)]
+async fn computers_that_were_all_away_end_with_the_records_of_all_of_them() {
+    let (returned, other, taken_away) = a_revoke_put_back_late(Guarded::default()).await;
     // Both have to hand it to the guard that it is for before they say "caught up" to that one.
     returned.never_told("its guards haven't answered", 0).await;
     assert_eq!(other.times_told(), 0);
@@ -444,6 +459,22 @@ async fn computers_that_were_all_away_end_with_the_records_of_all_of_them() {
     returned.answer(&taken_away).await;
     other.answer(&taken_away).await;
     both_end(returned, other).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guard_that_refuses_a_revoke_that_was_put_back_isnt_caught_up() {
+    let guarded = Guarded {
+        refuses_records: BTreeSet::from([ISSUER]),
+        ..Guarded::default()
+    };
+    let (mut returned, mut other, taken_away) = a_revoke_put_back_late(guarded).await;
+    other.never_told("a guard hasn't taken the revoke", 0).await;
+    let guarded = &other.guarded;
+    assert!(guarded.delivered(ISSUER).contains(&id(&taken_away)));
+    assert!(!guarded.caught_up(ISSUER));
+    assert!(guarded.caught_up(OTHER_GUARD), "the revoke isn't for it");
+    returned.stop().await;
+    other.stop().await;
 }
 
 /// Its old answer speaks for less than it knows since it caught up on another hub.

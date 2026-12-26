@@ -829,6 +829,22 @@ fn base_record(attributes: FederatedAttributes, epoch: u64) -> ScopeRecord {
     .with_attributes(ScopeAttributes::new().with_federated(Some(attributes)))
 }
 
+/// What a base scope's epoch stands for. Other facts need another epoch.
+fn scope_facts(attributes: &FederatedAttributes, trusted: bool) -> Result<String, String> {
+    serde_json::to_string(&(attributes, trusted)).map_err(|error| error.to_string())
+}
+
+/// Whether the daemon refused a record only because it knows a later epoch of the
+/// scope. That says nothing about the peer.
+fn refused_for_its_epoch(result: &ScopeRecordResult) -> bool {
+    use subc_protocol::error_codes::{SCOPE_EPOCH_ENDED, SCOPE_EPOCH_REGRESSED};
+    result.outcome == ScopeRecordOutcome::Refused
+        && matches!(
+            result.code.as_deref(),
+            Some(SCOPE_EPOCH_REGRESSED | SCOPE_EPOCH_ENDED)
+        )
+}
+
 fn check_results(results: &[ScopeRecordResult], count: usize) -> Result<(), String> {
     if results.len() != count {
         return Err("scope reply did not account for every federated record".into());
@@ -854,12 +870,15 @@ fn isolate_refused_records(
             .ok_or("federated scope reply had no peer")?;
         if result.outcome == ScopeRecordOutcome::Refused {
             bases.remove(&key);
+            // The message of such a refusal names the epoch, which is another one
+            // at each try. The log says once what is wrong with a peer.
+            let message = result
+                .message
+                .as_ref()
+                .filter(|_| !refused_for_its_epoch(result));
             state.refuse_peer(
                 key,
-                format!(
-                    "daemon refused scope: {:?}: {:?}",
-                    result.code, result.message
-                ),
+                format!("daemon refused scope: {:?}: {message:?}", result.code),
             );
             // A refused replacement leaves the old epoch live. End it as well
             // as the attempted epoch before allowing any more dispatches.
@@ -2634,8 +2653,7 @@ impl FederatedScopes {
     }
 
     /// Bring the daemon's federated base scopes in line with the roster.
-    /// Holds `control` throughout, so no other scope change interleaves; the
-    /// state lock is taken only for bookkeeping between awaits.
+    /// Holds `control` throughout, so no other scope change interleaves.
     async fn reconcile(
         &self,
         runtime: &RendezvousRuntime,
@@ -2643,7 +2661,34 @@ impl FederatedScopes {
         full: bool,
     ) -> Result<(), String> {
         let order = self.control.lock().await;
-        self.cleanup_uncertain_claims(&order).await;
+        let Some(marks) = self.reconcile_pass(&order, runtime, profile, full).await? else {
+            return Ok(());
+        };
+        // An eviction whose route close hangs gives its claim up without
+        // `control`, because it must not wait for a daemon call. So the pass
+        // starts over with the state as it is now. The daemon already has the
+        // new scope epochs, and `state` still has the old ones: a call from one
+        // of these peers would name an epoch that is over. Keeping the marks
+        // makes such calls wait until the second pass is done.
+        let overtaken = self.reconcile_pass(&order, runtime, profile, full).await?;
+        drop(marks);
+        match overtaken {
+            None => Ok(()),
+            Some(_) => Err("federated scope state changed during reconciliation".into()),
+        }
+    }
+
+    /// One pass of [`Self::reconcile`]. The state lock is taken only for
+    /// bookkeeping between awaits. If the state changed meanwhile, the pass
+    /// commits nothing and returns its marks.
+    async fn reconcile_pass(
+        &self,
+        order: &tokio::sync::MutexGuard<'_, ()>,
+        runtime: &RendezvousRuntime,
+        profile: Option<&Profile>,
+        full: bool,
+    ) -> Result<Option<ApplyingMarks<'_>>, String> {
+        self.cleanup_uncertain_claims(order).await;
         let names = {
             let mut state = self.lock_state()?;
             self.close_idle_routes(&mut state)?;
@@ -2776,8 +2821,7 @@ impl FederatedScopes {
                         continue;
                     }
                 }
-                let facts = serde_json::to_string(&(&peer.attributes, peer.trusted))
-                    .map_err(|error| error.to_string())?;
+                let facts = scope_facts(&peer.attributes, peer.trusted)?;
                 changed.push((peer, facts));
             }
         }
@@ -2808,8 +2852,8 @@ impl FederatedScopes {
                 },
             );
         }
-        self.fit_base_budget(&order, &mut bases).await?;
-        let (upsert, end, mut retired, marks, planned) = {
+        self.fit_base_budget(order, &mut bases).await?;
+        let (mut upsert, end, mut retired, marks, planned) = {
             let mut state = self.lock_state()?;
             let changed_peers: Vec<PublicKey> = bases
                 .iter()
@@ -2875,11 +2919,11 @@ impl FederatedScopes {
             let planned = state.revision;
             (upsert, end, retired, marks, planned)
         };
-        let results = if full {
-            self.sync_scopes_held(&order, upsert.clone()).await?.results
+        let mut results = if full {
+            self.sync_scopes_held(order, upsert.clone()).await?.results
         } else if !upsert.is_empty() || !end.is_empty() {
             let reply = self
-                .apply_scopes_held(&order, upsert.clone(), end.clone())
+                .apply_scopes_held(order, upsert.clone(), end.clone())
                 .await?;
             if reply.end_results.len() != end.len() {
                 return Err("scope reply did not account for every federated end".into());
@@ -2888,6 +2932,8 @@ impl FederatedScopes {
         } else {
             vec![]
         };
+        self.retry_refused_epochs(order, &mut bases, &mut upsert, &mut results)
+            .await?;
         let refused_ends = {
             let mut state = self.lock_state()?;
             let mut refused_ends =
@@ -2925,7 +2971,7 @@ impl FederatedScopes {
         };
         if !refused_ends.is_empty() {
             let reply = self
-                .apply_scopes_held(&order, vec![], refused_ends.clone())
+                .apply_scopes_held(order, vec![], refused_ends.clone())
                 .await?;
             check_results(&reply.results, 0)?;
             if reply.end_results.len() != refused_ends.len() {
@@ -2950,7 +2996,7 @@ impl FederatedScopes {
         waiting.retain(|key| bases.contains_key(key));
         let mut state = self.lock_state()?;
         if state.revision != planned {
-            return Err("federated scope state changed during reconciliation".into());
+            return Ok(Some(marks));
         }
         state.claims.retain(|(peer, _), _| !retired.contains(peer));
         state
@@ -2974,6 +3020,57 @@ impl FederatedScopes {
         drop(state);
         // Clearing the marks wakes every waiting call.
         drop(marks);
+        Ok(None)
+    }
+
+    /// Send each record that was refused only for its epoch once more, with a
+    /// later one, and put the new record and its result in the place of the old
+    /// ones. A successful one replaces whatever the daemon still held.
+    async fn retry_refused_epochs(
+        &self,
+        order: &tokio::sync::MutexGuard<'_, ()>,
+        bases: &mut HashMap<PublicKey, BaseScope>,
+        upsert: &mut [ScopeRecord],
+        results: &mut [ScopeRecordResult],
+    ) -> Result<(), String> {
+        check_results(results, upsert.len())?;
+        let mut refused = Vec::new();
+        for (index, (record, result)) in upsert.iter_mut().zip(results.iter()).enumerate() {
+            if !refused_for_its_epoch(result)
+                || result.scope_ref != record.scope_ref
+                || result.scope_epoch != record.scope_epoch
+            {
+                continue;
+            }
+            let (key, base) = bases
+                .iter_mut()
+                .find(|(_, base)| base.record.scope_ref == record.scope_ref)
+                .ok_or("federated scope reply had no peer")?;
+            let attributes = base.record.attributes.federated.as_ref();
+            let facts = scope_facts(attributes.expect("base attributes"), base.trusted)?;
+            let (store, key) = (Arc::clone(&self.store), *key);
+            let epoch = crate::blocking::run_blocking("federated scope epoch", move || {
+                store.federated_scope_epoch_after_refusal(key, &facts)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            tracing::info!(target: "runtime", peer_id = %key.fingerprint(),
+                refused = record.scope_epoch, epoch,
+                "the daemon knows a later epoch of a federated scope; trying a higher one");
+            base.record.scope_epoch = epoch;
+            *record = base.record.clone();
+            refused.push(index);
+        }
+        if refused.is_empty() {
+            return Ok(());
+        }
+        let records = refused.iter().map(|&index| upsert[index].clone()).collect();
+        let reply = self.apply_scopes_held(order, records, vec![]).await?;
+        check_results(&reply.results, refused.len())?;
+        for (index, result) in refused.into_iter().zip(reply.results) {
+            results[index] = result;
+        }
         Ok(())
     }
 

@@ -13,11 +13,12 @@ pub(super) const OTHER_GUARD: &str = "other-guard";
 
 /// Guards that log every call. A hung one never answers, so each call to it
 /// lasts until the call times out. One in `refuses_caught_up` takes records but
-/// refuses to hear that it has them all.
+/// refuses to hear that it has them all. One in `refuses_records` takes none.
 #[derive(Default)]
 pub(super) struct Guarded {
     pub(super) hung: BTreeSet<&'static str>,
     pub(super) refuses_caught_up: BTreeSet<&'static str>,
+    pub(super) refuses_records: BTreeSet<&'static str>,
     pub(super) held: Vec<Vec<u8>>,
     pub(super) calls: Mutex<Vec<(String, String, String)>>,
 }
@@ -59,9 +60,12 @@ impl GuardCaller for Guarded {
             tokio::time::sleep(CALL_TIMEOUT).await;
             return Err(GuardError::Unanswered("no answer".into()));
         }
-        if method == "fleet.records_caught_up"
-            && self.refuses_caught_up.contains(guard.module.as_str())
-        {
+        let refuses = match method {
+            "fleet.records_caught_up" => Some(&self.refuses_caught_up),
+            "fleet.record_deliver" => Some(&self.refuses_records),
+            _ => None,
+        };
+        if refuses.is_some_and(|guards| guards.contains(guard.module.as_str())) {
             return Err(GuardError::Refused("not_found".into()));
         }
         Ok(if method == "fleet.records_held" {

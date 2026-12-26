@@ -435,6 +435,9 @@ pub struct FleetCarrier {
     sweeps: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     checks: std::sync::atomic::AtomicUsize,
+    /// While this is set, no kept removal is put back.
+    #[cfg(test)]
+    removals_held_back: watch::Sender<bool>,
 }
 
 impl FleetCarrier {
@@ -493,6 +496,8 @@ impl FleetCarrier {
             sweeps: 0.into(),
             #[cfg(test)]
             checks: 0.into(),
+            #[cfg(test)]
+            removals_held_back: watch::Sender::new(false),
         })
     }
 

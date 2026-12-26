@@ -536,6 +536,7 @@ impl Fixture {
             queued_records: watch::Sender::new(0),
             sweeps: 0.into(),
             checks: 0.into(),
+            removals_held_back: watch::Sender::new(false),
             changed: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),

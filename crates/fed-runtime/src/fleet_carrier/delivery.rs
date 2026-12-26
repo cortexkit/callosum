@@ -359,7 +359,7 @@ impl FleetCarrier {
         } = start;
         let through = cut.through;
         let mut changes = cut.changes;
-        let hub_keys = HubKeys::new(self, footing.link.clone(), &cut.entries);
+        let hub_keys = HubKeys::new(self, footing.link.clone(), inventory.0, &cut.entries);
         let mut loaded = Some(cut.entries);
         let mut updates = Vec::new();
         let mut lanes = BTreeMap::<String, GuardLane>::new();
@@ -403,11 +403,18 @@ impl FleetCarrier {
             if !footing.carries(&now) {
                 return Ok(());
             }
+            let removals = footing.nonce().map(|_| hub_keys.kept_removals());
+            if removals == Some(KeptRemovals::Late) {
+                // A guard has to answer only what the first reading had, and these
+                // removals have to be answered as well.
+                return Ok(());
+            }
             let mut wake = Instant::now() + sweep.next_check;
             if let Some(next) = now.next_check() {
                 wake = wake.min(swept_at + next);
             }
-            let tells_caught_up = footing.allows_caught_up(&now);
+            let tells_caught_up = footing.allows_caught_up(&now)
+                && removals.is_none_or(|removals| removals == KeptRemovals::InReading);
             let mut offered = by_guard(sweep.deliveries);
             let mut for_others = by_guard(sweep.for_others);
             for guard in guards.values().filter(|guard| guard.ready) {
@@ -834,31 +841,102 @@ enum Done {
 
 /// The keys the hub holds of records that guards could put back, for as long
 /// as a cut is followed.
-struct HubKeys<'a>(&'a FleetCarrier);
+struct HubKeys<'a> {
+    carrier: &'a FleetCarrier,
+    /// The keys that the cut's first reading had.
+    first: BTreeSet<String>,
+}
 
 pub(super) struct HeldKeys {
     /// The link that the cut came over.
     pub link: Option<HubLink>,
     pub keys: BTreeSet<String>,
+    /// The number of the cut.
+    cut: u64,
+    /// The keys of the removals that this computer keeps and that belong on the hub.
+    /// `None` until all of them were put there while this cut was followed.
+    expected: Option<BTreeSet<String>>,
+}
+
+/// Where the removals are that this computer keeps, for one cut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeptRemovals {
+    /// The hub lacks one, or that isn't checked yet.
+    Missing,
+    /// All are on the hub, but one came after the cut's first reading.
+    Late,
+    InReading,
+}
+
+impl FleetCarrier {
+    /// The number of the cut that is followed now.
+    pub(super) fn followed_cut(&self) -> Option<u64> {
+        let held = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+        held.as_ref().map(|held| held.cut)
+    }
+
+    /// Every removal with one of these keys was put on the hub. That counts only
+    /// for the cut that was followed when it began: a later one can be of another
+    /// hub.
+    pub(super) fn expect_removals(&self, cut: u64, expected: BTreeSet<String>) {
+        let mut held = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(held) = held.as_mut().filter(|held| held.cut == cut) {
+            if held.expected.as_ref() != Some(&expected) {
+                held.expected = Some(expected);
+                self.want_records();
+            }
+        }
+    }
 }
 
 impl<'a> HubKeys<'a> {
-    fn new(carrier: &'a FleetCarrier, link: Option<HubLink>, entries: &[BucketEntry]) -> Self {
-        let keys = entries
+    fn new(
+        carrier: &'a FleetCarrier,
+        link: Option<HubLink>,
+        cut: u64,
+        entries: &[BucketEntry],
+    ) -> Self {
+        let first: BTreeSet<_> = entries
             .iter()
             .filter(|entry| entry.bytes.is_some() && key_held_by_guards(&entry.key))
             .map(|entry| entry.key.clone())
             .collect();
-        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldKeys { link, keys });
+        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(HeldKeys {
+            link,
+            keys: first.clone(),
+            cut,
+            expected: None,
+        });
         carrier.republish.notify_one();
         carrier.lines_wanted.notify_one();
-        Self(carrier)
+        Self { carrier, first }
+    }
+
+    fn kept_removals(&self) -> KeptRemovals {
+        let held = self
+            .carrier
+            .hub_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let on_hub = held.as_ref().and_then(|held| {
+            let expected = held.expected.as_ref()?;
+            expected.is_subset(&held.keys).then_some(expected)
+        });
+        match on_hub {
+            None => KeptRemovals::Missing,
+            Some(expected) if expected.is_subset(&self.first) => KeptRemovals::InReading,
+            Some(_) => KeptRemovals::Late,
+        }
     }
 
     fn follow(&self, next: Option<Result<BucketEntry, String>>) -> Result<BucketEntry, String> {
         let entry = next.ok_or("fleet records watch ended")??;
         if key_held_by_guards(&entry.key) {
-            let mut held = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+            let mut held = self
+                .carrier
+                .hub_keys
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let Some(held) = held.as_mut() else {
                 return Ok(entry);
             };
@@ -866,7 +944,7 @@ impl<'a> HubKeys<'a> {
                 held.keys.insert(entry.key.clone());
             } else {
                 held.keys.remove(&entry.key);
-                self.0.republish.notify_one();
+                self.carrier.republish.notify_one();
             }
         }
         Ok(entry)
@@ -875,7 +953,7 @@ impl<'a> HubKeys<'a> {
 
 impl Drop for HubKeys<'_> {
     fn drop(&mut self) {
-        self.0
+        self.carrier
             .hub_keys
             .lock()
             .unwrap_or_else(|p| p.into_inner())
