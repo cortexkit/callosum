@@ -410,18 +410,23 @@ impl ReexportHandler {
         let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
-            match self
-                .admission
-                .begin_mutation(
-                    Arc::clone(&self.mutating_lane),
-                    provider_generation,
-                    deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .as_millis()
-                        .min(u128::from(u64::MAX)) as u64,
-                )
-                .await
-            {
+            let turn = self.admission.begin_mutation(
+                Arc::clone(&self.mutating_lane),
+                provider_generation,
+                deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
+            // The wait for earlier changes, or for a lost link to come back, can
+            // take minutes. A change that its caller stops meanwhile must never
+            // be sent: nobody would expect it to run any more.
+            let turn = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Self::stopped_before_send(),
+                turn = turn => turn,
+            };
+            match turn {
                 Ok(admission) => Some(admission),
                 Err(MutationAdmissionError::Busy) => {
                     return subc_client_rs::HandlerOutcome::Error {
@@ -520,6 +525,10 @@ impl ReexportHandler {
             seq,
         };
         if let Some(mut admission) = mutation.take() {
+            if cancellation.is_cancelled() {
+                admission.guard.commit_failed();
+                return Self::stopped_before_send();
+            }
             let store = Arc::clone(&self.store);
             let peer_fp = self.peer_fp.clone();
             let intent_facts = facts.clone();
@@ -922,6 +931,15 @@ impl ReexportHandler {
                     attribution,
                 ).await
             } => outcome,
+        }
+    }
+
+    /// The answer for a change that its caller stopped before anything of it
+    /// was written or sent.
+    fn stopped_before_send() -> subc_client_rs::HandlerOutcome {
+        subc_client_rs::HandlerOutcome::Error {
+            code: "fed_cancelled".to_string(),
+            message: "cancelled by local consumer before it was sent".to_string(),
         }
     }
 
