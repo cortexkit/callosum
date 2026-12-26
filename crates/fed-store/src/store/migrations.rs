@@ -2490,4 +2490,23 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE fleet_outbox_new RENAME TO fleet_outbox;
         ",
     },
+    // A removal from the account names a computer by its key only, and can come before or
+    // after the computer is unpaired here. Whoever has to act on it knows it by its
+    // machine id, which goes with the roster row.
+    Migration {
+        version: UNPAIRED_COMPUTERS_SCHEMA,
+        statements: "
+            CREATE TABLE unpaired_computers (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                machine_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+            CREATE TRIGGER unpaired_computers_roster_delete BEFORE DELETE ON roster
+            WHEN OLD.device_class = 'computer' AND OLD.peer_machine_id IS NOT NULL
+            BEGIN
+                DELETE FROM unpaired_computers WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+                INSERT INTO unpaired_computers (peer_pubkey_hex, machine_id)
+                    VALUES (OLD.peer_pubkey_hex, OLD.peer_machine_id);
+            END;
+        ",
+    },
 ];

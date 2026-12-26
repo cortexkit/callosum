@@ -28,6 +28,8 @@ const ALLOWED: &[(&str, &str)] = &[
     // The remote-providers inventory reads the same pairing-bound id for every
     // verified computer in one transaction; it reads no learned facts.
     ("roster.rs", "remote_provider_computers"),
+    // Backup and Restore's list of removed computers reads the bound id by the same rule.
+    ("roster.rs", "removed_computers_conn"),
     // Its test asserts that this read never touches `peer_facts`. The file is
     // included from a `#[cfg(test)]` module this per-file scan cannot see.
     (

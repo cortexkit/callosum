@@ -166,6 +166,7 @@ const APP_VERSIONS_SCHEMA: u32 = 112;
 const OUTSIDE_SHARED_PERMISSIONS_SCHEMA: u32 = 113;
 const FLEET_REMOVALS_SCHEMA: u32 = 114;
 const FLEET_REVOKE_REFUSED_SCHEMA: u32 = 115;
+const UNPAIRED_COMPUTERS_SCHEMA: u32 = 116;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -614,6 +615,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "app_versions",
     // The open settings cards of this computer's Approvals.
     "waiting_cards",
+    // Which computers this store has unpaired, not one that it was copied from.
+    "unpaired_computers",
     // Written fresh by the import itself after this table set is cleared.
     "trust_restore_unconfirmed",
 ];
@@ -1827,6 +1830,20 @@ pub struct PairedDevicesSnapshot {
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
     pub local_approval_key: Option<ApprovalKeyIdentity>,
     pub outside_shared_permissions: bool,
+}
+
+/// What `callosum.computers_read` takes from the store, in one snapshot.
+pub struct Computers {
+    pub paired: Vec<PairedComputer>,
+    /// Read only together with the account's facts, otherwise empty.
+    pub removed: Vec<RemovedComputer>,
+}
+
+/// A computer that is or was paired with this one, and that a person took out of the account.
+pub struct RemovedComputer {
+    pub key: PublicKey,
+    pub machine_id: String,
+    pub removal: LocalTombstoneRecord,
 }
 
 pub struct PairedComputer {

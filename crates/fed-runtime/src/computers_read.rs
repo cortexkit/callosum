@@ -2,6 +2,7 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+use cortexkit_store::StoreError;
 use fed_core::identity::{DeviceKeypair, PublicKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,7 +10,8 @@ use subc_client_rs::HandlerOutcome;
 use subc_protocol::Principal;
 
 use crate::{
-    blocking::run_blocking, devices_read::resolve_account_name, sharing::error, store::FedStore,
+    blocking::run_blocking, devices_read::resolve_account_name,
+    paired_devices_read::PairedTombstone, sharing::error, store::FedStore,
 };
 
 pub const OPERATION: &str = "callosum.computers_read";
@@ -30,7 +32,7 @@ enum Members {
     Connection,
     /// Also who vouched for the pairing: a person here, or another computer.
     Pairing,
-    /// Also the account, and the connection.
+    /// Also the account, the connection, and which computers were removed from the account.
     Everything,
 }
 
@@ -80,11 +82,22 @@ pub struct Connection {
     pub last_seen_ms: Option<u64>,
 }
 
+/// A computer that a person took out of the account.
+#[derive(Serialize)]
+struct Removed {
+    machine_id: String,
+    fingerprint: String,
+    removal_id: String,
+    removed_at_ms: u64,
+}
+
 #[derive(Serialize)]
 struct Reply {
     #[serde(rename = "self")]
     own: Computer,
     computers: Vec<Computer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<Vec<Removed>>,
 }
 
 pub async fn handle_value(
@@ -127,7 +140,7 @@ pub async fn handle_value(
         read_computers(&reader, own_key, ids.as_ref(), members, connection)
     })
     .await;
-    let (own_id, computers) = match result {
+    let (own_id, computers, removed) = match result {
         Ok(Ok(Some(snapshot))) => snapshot,
         Ok(Ok(None)) => return not_ready(),
         _ => return error("fed_target_unavailable", "could not read paired computers"),
@@ -144,9 +157,13 @@ pub async fn handle_value(
             last_seen_ms: None,
         },
         computers,
+        removed,
     };
     HandlerOutcome::Response(serde_json::to_vec(&reply).expect("serialize computers reply"))
 }
+
+/// This computer's id, the paired computers, and the removed ones for a caller that gets them.
+type Snapshot = (String, Vec<Computer>, Option<Vec<Removed>>);
 
 fn read_computers(
     store: &FedStore,
@@ -154,7 +171,7 @@ fn read_computers(
     ids: Option<&HashSet<String>>,
     members: Members,
     connection: impl Fn(PublicKey) -> Option<Connection>,
-) -> Result<Option<(String, Vec<Computer>)>, cortexkit_store::StoreError> {
+) -> Result<Option<Snapshot>, StoreError> {
     let Some(own_id) = store.machine_id()? else {
         return Ok(None);
     };
@@ -162,11 +179,12 @@ fn read_computers(
     let everything = members == Members::Everything;
     let pairing = matches!(members, Members::Pairing | Members::Everything);
     let live = matches!(members, Members::Connection | Members::Everything);
-    let mut computers: Vec<_> = store
-        .paired_computers(
-            |id| id != own_id && ids.is_none_or(|ids| ids.contains(id)),
-            everything,
-        )?
+    let read = store.paired_computers(
+        |id| id != own_id && ids.is_none_or(|ids| ids.contains(id)),
+        everything,
+    )?;
+    let mut computers: Vec<_> = read
+        .paired
         .into_iter()
         .filter(|peer| peer.key != own_key)
         .map(|peer| {
@@ -188,7 +206,24 @@ fn read_computers(
         })
         .collect();
     computers.sort_by(|a, b| (&a.machine_id, &a.fingerprint).cmp(&(&b.machine_id, &b.fingerprint)));
-    Ok(Some((own_id, computers)))
+    if !everything {
+        return Ok(Some((own_id, computers, None)));
+    }
+    let mut removed = Vec::new();
+    for computer in read.removed {
+        let removed_at_ms = computer.removal.issued_at_ms.parse_u64();
+        let id = PairedTombstone::from_record(computer.key, &computer.removal);
+        removed.push(Removed {
+            machine_id: computer.machine_id,
+            fingerprint: id.fingerprint,
+            removal_id: id.removal_id,
+            removed_at_ms: removed_at_ms.map_err(|error| {
+                StoreError::Backend(format!("the time of a removal is invalid: {error}"))
+            })?,
+        });
+    }
+    removed.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    Ok(Some((own_id, computers, Some(removed))))
 }
 
 fn bad_request() -> HandlerOutcome {

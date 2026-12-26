@@ -335,6 +335,7 @@ impl FleetCarrier {
             .map_err(|error| error.to_string())?;
         Ok(Paired(
             computers
+                .paired
                 .into_iter()
                 .map(|computer| (computer.key, computer.machine_id))
                 .collect(),

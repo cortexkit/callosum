@@ -104,6 +104,18 @@ fn before_the_vault_heard(cases: &[Value]) -> Vec<Value> {
     cases
 }
 
+/// The cases as they were published before Backup and Restore got the removed computers.
+fn before_removals(cases: &[Value]) -> Vec<Value> {
+    let mut cases = cases.to_vec();
+    for case in &mut cases {
+        if case["caller"] == "reserved:engram" {
+            let reply = case["reply"].as_object_mut().unwrap();
+            assert_eq!(reply.remove("removed"), Some(json!([])));
+        }
+    }
+    cases
+}
+
 fn connected(_: PublicKey) -> Option<Connection> {
     Some(Connection {
         connected: true,
@@ -149,7 +161,9 @@ async fn computers_read_admits_named_modules_but_refuses_other_reserved_callers(
     let admitted = json!({"self":{"machine_id":own_id,"fingerprint":fixture.local.public().fingerprint()},"computers":[]});
     assert_eq!(call("cerebellum").await, admitted);
     assert_eq!(call("claustrum").await, admitted);
-    assert_eq!(call("engram").await, admitted);
+    let mut with_removals = admitted.clone();
+    with_removals["removed"] = json!([]);
+    assert_eq!(call("engram").await, with_removals);
     assert_eq!(call("plexus").await, admitted);
     assert_eq!(call("entorhinal").await, admitted);
     let refused = call("prefrontal").await;
@@ -339,7 +353,10 @@ async fn computers_read_vectors_match_production() {
     on["last_seen_ms"] = json!(SEEN_MS);
     let mut never_seen = with_facts(unnamed.clone(), true, Some(false));
     never_seen["connected"] = json!(false);
-    assert_eq!(reply, json!({"self":own,"computers":[on, never_seen]}));
+    assert_eq!(
+        reply,
+        json!({"self":own,"computers":[on, never_seen],"removed":[]})
+    );
     cases.push(
         json!({"name":"engram_account","caller":"reserved:engram","request":value,"reply":reply}),
     );
@@ -357,7 +374,7 @@ async fn computers_read_vectors_match_production() {
     let mut off = with_facts(unnamed, false, Some(false));
     off["connected"] = json!(false);
     off["last_seen_ms"] = json!(SEEN_MS);
-    assert_eq!(reply, json!({"self":own,"computers":[off]}));
+    assert_eq!(reply, json!({"self":own,"computers":[off],"removed":[]}));
     cases.push(
         json!({"name":"engram_org_grant","caller":"reserved:engram","request":value,"reply":reply}),
     );
@@ -370,7 +387,7 @@ async fn computers_read_vectors_match_production() {
     own_without_name.as_object_mut().unwrap().remove("name");
     assert_eq!(
         reply,
-        json!({"self":own_without_name,"computers":[with_facts(named, true, None)]})
+        json!({"self":own_without_name,"computers":[with_facts(named, true, None)],"removed":[]})
     );
     cases.push(json!({"name":"engram_no_signed_list","caller":"reserved:engram","request":value,"reply":reply}));
 
@@ -379,30 +396,151 @@ async fn computers_read_vectors_match_production() {
     )
     .unwrap();
     assert_eq!(
-        &before_the_vault_heard(&cases),
+        &before_the_vault_heard(&before_removals(&cases)),
         published["cases"].as_array().unwrap()
     );
     cases.extend(introduced_cases().await);
 
-    let generated = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
-    );
     let published: Value = serde_json::from_slice(
         &std::fs::read(vectors.join("computers-read-v1.4/cases.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
-        &before_the_vault_heard(&cases),
+        &before_the_vault_heard(&before_removals(&cases)),
         published["cases"].as_array().unwrap(),
         "every other reply keeps its bytes"
     );
-    let path = vectors.join("computers-read-v1.5/cases.json");
+    let published: Value = serde_json::from_slice(
+        &std::fs::read(vectors.join("computers-read-v1.5/cases.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        &before_removals(&cases),
+        published["cases"].as_array().unwrap(),
+        "every other reply keeps its bytes"
+    );
+    cases.extend(removed_cases().await);
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
+    );
+    let path = vectors.join("computers-read-v1.6/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
     }
+}
+
+/// What Engram reads about computers that a person took out of the account.
+async fn removed_cases() -> Vec<Value> {
+    use crate::store::rdv_cli_unpair_device;
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
+    let fixture = Fixture::new();
+    let local =
+        DeviceKeypair::from_secret_bytes(&[vec![1], vec![0xa5; 32], vec![0x5a; 32]].concat())
+            .unwrap();
+    let id = |byte| MachineId::from_bytes([byte; 16]);
+    let store = &fixture.store;
+    store.record_machine_id(&id(0x11)).unwrap();
+    let (studio, laptop, laptop_anew) = (key(2), key(3), key(6));
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    let account_lists = |rows: &[crate::store::RdvAuthoritativeRegistryRow<'_>], seq| {
+        store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                rows,
+                seq,
+                &[],
+                &[],
+                Some(&binding),
+                &[],
+            )
+            .unwrap();
+    };
+    let listed = [studio, laptop, key(4), key(5), laptop_anew];
+    account_lists(&listed.map(|key| (key, &[][..], None, None, false)), 2);
+    pair(&fixture, studio, Some(&id(0x22)), "computer", "Studio");
+    pair(&fixture, laptop, Some(&id(0x33)), "computer", "Laptop");
+    // Neither of these has a place in the list: a phone, and a computer without a bound id.
+    pair(&fixture, key(4), Some(&id(0x44)), "phone", "Phone");
+    pair(&fixture, key(5), None, "computer", "Unbound");
+    let remove = |peer: PublicKey, removed_at_ms: u64| {
+        store
+            .rdv_append_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "synthetic-enrollment".into(),
+                generation: DecimalString::from(2),
+                supersession_generation: Some(DecimalString::from(10)),
+                issued_at_ms: DecimalString::from(removed_at_ms),
+            })
+            .unwrap();
+    };
+    let read = |name: &'static str, params: Value| {
+        let local = &local;
+        async move {
+            let value = request(params);
+            let engram = Principal::Reserved {
+                module_id: "engram".into(),
+            };
+            let outcome =
+                handle_value(Arc::clone(store), Some(local), Some(&engram), &value, away).await;
+            json!({"name":name,"caller":"reserved:engram","request":value,"reply":response(outcome)})
+        }
+    };
+    let machine_ids = |case: &Value| -> Vec<Value> {
+        let rows = case["reply"]["computers"].as_array().unwrap();
+        rows.iter().map(|row| row["machine_id"].clone()).collect()
+    };
+    let removed_laptop = json!([{
+        "machine_id": id(0x33),
+        "fingerprint": laptop.fingerprint(),
+        "removal_id": format!("{SEEN_MS}:10:2"),
+        "removed_at_ms": SEEN_MS,
+    }]);
+    let mut cases = Vec::new();
+
+    remove(laptop, SEEN_MS);
+    remove(key(4), SEEN_MS);
+    remove(key(5), SEEN_MS);
+    let case = read("engram_removed", json!({})).await;
+    assert_eq!(machine_ids(&case), [json!(id(0x22))]);
+    assert_eq!(case["reply"]["removed"], removed_laptop);
+    cases.push(case);
+    let filtered = read("", json!({"machine_ids":[id(0x22)]})).await;
+    assert_eq!(filtered["reply"]["removed"], json!([]));
+
+    rdv_cli_unpair_device(&fixture.path, laptop).unwrap();
+    let case = read("engram_removed_and_unpaired", json!({})).await;
+    assert_eq!(case["reply"]["removed"], removed_laptop);
+    cases.push(case);
+
+    // Its CortexKit was set up anew: the same computer with another key.
+    pair(&fixture, laptop_anew, Some(&id(0x33)), "computer", "Laptop");
+    let case = read("engram_removed_computer_started_anew", json!({})).await;
+    assert_eq!(machine_ids(&case), [json!(id(0x22)), json!(id(0x33))]);
+    assert_eq!(case["reply"]["removed"], json!([]));
+    cases.push(case);
+
+    // Unpaired first and removed afterwards, then let into the account again.
+    rdv_cli_unpair_device(&fixture.path, studio).unwrap();
+    remove(studio, SEEN_MS + 1);
+    let removed = read("", json!({})).await;
+    assert_eq!(
+        removed["reply"]["removed"][0]["machine_id"],
+        json!(id(0x22))
+    );
+    account_lists(
+        &[
+            (studio, &[], Some(11), Some("enrollment-again"), true),
+            (laptop_anew, &[], None, None, false),
+        ],
+        3,
+    );
+    let case = read("engram_removed_computer_back_in_the_account", json!({})).await;
+    assert_eq!(machine_ids(&case), [json!(id(0x33))], "it isn't paired yet");
+    assert_eq!(case["reply"]["removed"], json!([]));
+    cases.push(case);
+    cases
 }
 
 /// What Engram reads about a computer that came through another one.

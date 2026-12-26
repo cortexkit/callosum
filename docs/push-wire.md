@@ -1430,7 +1430,31 @@ milliseconds; it's omitted until Callosum has heard from it. The time is not
 stored, so after a restart it's missing for a computer that hasn't connected
 again. Both are omitted while Callosum is still starting its peer connections.
 Other callers' replies are unchanged.
-See `test-vectors/computers-read-v1.5/` for samples.
+
+**Removed computers.** The reply for `reserved:engram` also has
+`"removed":[{"machine_id":"…","fingerprint":"…","removal_id":"…","removed_at_ms":0}]`,
+sorted by fingerprint: the computers that were taken out of the account. It's
+always there, `[]` when this computer knows of none; only an older Callosum
+leaves it out. The `machine_ids` filter applies to it too.
+
+- Every entry is a removal that the account service signed. `removed_at_ms` is
+  the service's time in Unix milliseconds, so it's the same on every computer.
+  `removal_id` is the one that `device_removed.v1` and the vault's `tombstones`
+  carry. A device that is only missing from the account's list never appears here.
+- **The list may be incomplete.** It names only computers that are or were paired
+  with this one and whose machine id was bound at the pairing. After the store was
+  put back from an older copy, or moved to another computer, earlier unpaired ones
+  can be missing.
+- An entry goes away when the account lets the computer in again, also before it's
+  paired here again. It says "no longer removed", not that a person wants the
+  computer back in any other list.
+- **A removal is of a key, not of a machine.** A computer that was set up anew has
+  its old `machine_id` and a new `fingerprint`. If it's paired here, the removal of
+  its old key isn't in the list. If it isn't, Callosum can't know. A reader that
+  takes a computer off a list of its own does so only if the computer was put on
+  that list before `removed_at_ms`, and acts on each `removal_id` once.
+
+See `test-vectors/computers-read-v1.6/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -5763,6 +5787,7 @@ the test-vector set that publishes them.
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
 | `join-enroll-v1` | Added `callosum.join_enroll`: it enrolls only Connected Devices, for a computer whose account machine key works already. `callosum.join_status` and `callosum.join_cancel` cover such a request with their usual replies. |
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
+| `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |

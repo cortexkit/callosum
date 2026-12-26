@@ -510,11 +510,12 @@ impl FedStore {
         &self,
         includes: impl Fn(&str) -> bool,
         read_account: bool,
-    ) -> Result<Vec<PairedComputer>, StoreError> {
+    ) -> Result<Computers, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let bound = read_account && account_fact(super::pairing::bound(&tx)) == Some(true);
-            let mut computers = Vec::new();
+            let mut paired = Vec::new();
+            let mut paired_ids = std::collections::HashSet::new();
             let mut introduced = super::introduce::introduced_computers_conn(&tx)?;
             for device in paired_devices_snapshot_conn(&tx)? {
                 if device.tombstoned
@@ -523,11 +524,15 @@ impl FedStore {
                 {
                     continue;
                 }
-                let Some(machine_id) = device.machine_id.filter(|id| includes(id)) else {
+                let Some(machine_id) = device.machine_id else {
                     continue;
                 };
+                paired_ids.insert(machine_id.clone());
+                if !includes(&machine_id) {
+                    continue;
+                }
                 let introduced_by = introduced.remove(device.key.as_bytes());
-                computers.push(PairedComputer {
+                paired.push(PairedComputer {
                     key: device.key,
                     machine_id,
                     name: super::paired_devices::paired_device_name_conn(&tx, device.key)?,
@@ -546,8 +551,17 @@ impl FedStore {
                     },
                 });
             }
+            let mut removed = Vec::new();
+            if read_account {
+                // A computer that was started as a new one keeps its machine id and has a new
+                // key. The removal of its former key says nothing about it.
+                removed = removed_computers_conn(&tx)?;
+                removed.retain(|computer| {
+                    includes(&computer.machine_id) && !paired_ids.contains(&computer.machine_id)
+                });
+            }
             tx.commit()?;
-            Ok(computers)
+            Ok(Computers { paired, removed })
         })
     }
 
@@ -1793,6 +1807,29 @@ fn delete_peer_rows(
         )?;
     }
     Ok(())
+}
+
+/// The computers whose removal from the account counts now and whose machine id this store knows
+/// from a pairing, also from one that has ended since.
+fn removed_computers_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<RemovedComputer>> {
+    let mut machine_id = conn.prepare(
+        "SELECT COALESCE(
+            (SELECT peer_machine_id FROM roster
+             WHERE peer_pubkey_hex = ?1 AND device_class = 'computer'),
+            (SELECT machine_id FROM unpaired_computers WHERE peer_pubkey_hex = ?1))",
+    )?;
+    let mut removed = Vec::new();
+    for (key, removal) in rendezvous::current_account_tombstones_conn(conn)? {
+        let id = machine_id.query_row([key.to_hex()], |row| row.get::<_, Option<String>>(0))?;
+        if let Some(machine_id) = id {
+            removed.push(RemovedComputer {
+                key,
+                machine_id,
+                removal,
+            });
+        }
+    }
+    Ok(removed)
 }
 
 /// Whether the account's signed device list, as saved here, has the device.
