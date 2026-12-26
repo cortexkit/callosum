@@ -369,6 +369,7 @@ async fn a_replacement_is_kept_and_announced() {
                 "title": "Test iPhone registered a new approval key",
                 "severity": "attention",
                 "key": format!("consent-key:{}", fixture.phone.fingerprint()),
+                "client_id": posted[0].1["client_id"],
             })
         )]
     );

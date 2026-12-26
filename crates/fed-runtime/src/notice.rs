@@ -33,8 +33,12 @@ const MAX_TITLE: usize = 120;
 /// The parameters of `notice.post` for something the person should look at.
 /// `text` names devices, and the name of a rented server can be long. A text that
 /// doesn't fit into a title is cut there and stands whole in the body.
+///
+/// `client_id` stays the same when this notice is posted again. Agent Coordination then
+/// knows the repeat: a notice that the person has dismissed meanwhile doesn't come back.
 pub(crate) fn attention(text: &str, key: String) -> Value {
-    let mut params = json!({"title": text, "severity": "attention", "key": key});
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut params = json!({"title": text, "severity": "attention", "key": key, "client_id": id});
     if text.chars().count() > MAX_TITLE {
         let start: String = text.chars().take(MAX_TITLE - 1).collect();
         params["title"] = json!(format!("{}…", start.trim_end()));
@@ -62,7 +66,7 @@ pub(crate) async fn before_trying_again(registration: &mut Registration) {
 }
 
 /// Post a notice. If it isn't taken now, [`deliver_waiting`] posts it later. A second post is
-/// harmless, because Agent Coordination replaces a notice with the same `key`.
+/// harmless, because it has the same `client_id`.
 pub(crate) async fn post(store: &Arc<FedStore>, service: &dyn ModuleService, notice: Value) {
     let kept = keep(store, &notice).await;
     let Err(error) = send(store, service, notice).await else {
@@ -97,12 +101,12 @@ async fn send(
     {
         Ok(_) => {}
         // Agent Coordination looked at this notice and doesn't take it. It wouldn't
-        // take it later either.
+        // take it later either. Any other code, such as `store_error`, means "not now".
         Err(error)
             if error
                 .code
                 .as_deref()
-                .is_some_and(|code| code.starts_with("notice.")) =>
+                .is_some_and(|code| code.starts_with("notice.") || code == "invalid_request") =>
         {
             tracing::warn!(target: "runtime", code = error.code.as_deref().unwrap_or("none"),
                 "Agent Coordination refused a notice to the person; it is not posted again");
@@ -242,9 +246,16 @@ mod tests {
     #[test]
     fn a_long_text_is_cut_in_the_title_and_whole_in_the_body() {
         let short = "ü".repeat(MAX_TITLE);
+        let params = attention(&short, "k".into());
         assert_eq!(
+            params,
+            json!({"title": short, "severity": "attention", "key": "k",
+                "client_id": params["client_id"]})
+        );
+        assert_ne!(
+            params,
             attention(&short, "k".into()),
-            json!({"title": short, "severity": "attention", "key": "k"})
+            "each notice has its own id"
         );
         let long = format!("{} end", "ü".repeat(MAX_TITLE));
         let params = attention(&long, "k".into());
