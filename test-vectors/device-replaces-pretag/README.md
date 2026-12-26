@@ -31,11 +31,10 @@ and a real renewal engine in
 `crates/fed-runtime/src/rdv_renew.rs` (`device_replaces_pretag_removal_replies_replay_through_production`).
 
 **The requests of `PUT /v1/device/replaces` belong to the new computer's side of
-replacement** (the later "Connected Devices on the new computer" work, which
-calls `PUT /v1/device/replaces` to say "I take that computer's place" and removes
-the old computer, and is not built here). They are **left unused** by this
-repository's tests now: none of those PUT requests is sent or replayed,
-and nothing here implements the new-computer side. Their `at_ms` values
+replacement** (what a computer will later call to say "I take that computer's
+place" and remove the old one; this repository doesn't build that side here).
+They are **left unused** by this repository's tests now: none of those PUT
+requests is sent or replayed. Their `at_ms` values
 (`1800000000000` for Studio, `1800003600000` for Spare) still explain the times
 inside the `replaced_by` members of the recorded renewal replies.
 
