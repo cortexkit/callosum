@@ -77,8 +77,8 @@ needs no question. Everything under "Ask first" does.
 - **Wait for something that should happen:** a test wait for a positive outcome
   is a 30 s hang guard. Waits that check something does NOT happen stay short.
   Paused-clock durations are simulated time; leave them alone.
-- **New files:** add every new file to the source lists the code scanners check
-  (`runtime::SOURCE`, `store::SOURCE`, the test include lists). Add a test-only
+- **New files:** the code scanners find every file under `src/` by themselves and
+  tell from the `mod` declaration whether only tests compile it. Add a test-only
   name to a structural guard's allowlist with a one-line reason.
 - **Reports and inventories:** write them under `.cortexkit/internal-docs/`,
   uncommitted.
