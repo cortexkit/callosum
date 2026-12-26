@@ -1243,7 +1243,10 @@ async fn device_access_folder_browse_session_vectors() {
     // The published samples were recorded with 0.1.0, and a new version of this
     // program must not change them.
     for case in &mut cases {
-        for module in case["body"]["modules"].as_array_mut().into_iter().flatten() {
+        let modules = case
+            .pointer_mut("/body/modules")
+            .and_then(Value::as_array_mut);
+        for module in modules.into_iter().flatten() {
             if module["module_id"] == "callosum" {
                 assert_eq!(module["module_version"], env!("CARGO_PKG_VERSION"));
                 module["module_version"] = json!("0.1.0");

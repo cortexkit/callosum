@@ -408,7 +408,9 @@ async fn an_ended_pairing_stays_the_reason_until_there_is_a_connection() {
     assert_eq!(next(&link, &NO_NETWORK).await, REMOVED);
 
     // Paired again: the next absence has nothing to do with the old removal.
+    // The person opens the app, so it asks at once.
     rig.net.set("home", Site::Computer);
+    assert_eq!(link.check_now().await, LinkCheck::Dialing);
     let peer = rig.accept().await;
     assert_eq!(next(&link, &REMOVED).await, LinkStatus::Connected);
     rig.net.set("home", Site::Refused);
