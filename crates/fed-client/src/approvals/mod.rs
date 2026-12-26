@@ -259,9 +259,9 @@ pub enum Outcome {
 
 /// Talks to the account service about approvals, for one device.
 ///
-/// Every request ends within 30 seconds, a signed one together with its repeat. Every future
-/// here may be dropped at any time; if `decide` is dropped after the person signed, the answer
-/// may have counted, so list again.
+/// Every request ends within 30 seconds, a signed one together with its repeat; time in which the
+/// device sleeps can come on top. Every future here may be dropped at any time; if `decide` is
+/// dropped after the person signed, the answer may have counted, so list again.
 pub struct ApprovalClient {
     http: Http,
     device: PublicKey,
