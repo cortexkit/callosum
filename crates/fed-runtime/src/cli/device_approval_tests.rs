@@ -1863,12 +1863,15 @@ fn other_device_removal_and_rotation_and_cancel_use_verified_d_proofs() {
 }
 
 #[test]
-fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision() {
+fn legacy_removal_cancel_checks_code_confirmation_and_the_current_sign_in() {
     use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
     use subc_protocol::Principal;
 
     let owner = crate::rdv_renew::tests::Harness::new(30 * 86_400_000);
     let token: &'static str = Box::leak(owner.original.device_token.clone().into_boxed_str());
+    let renewed: &'static str = Box::leak(
+        crate::rdv_renew::tests::token(&owner.keypair, 1_900_000_000_000).into_boxed_str(),
+    );
     let target = DeviceKeypair::generate().unwrap();
     let mut pending = removal(&target, "pending");
     pending.device_name = "lap\u{200b}top".into();
@@ -1877,28 +1880,30 @@ fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision(
     let challenge = d_challenge(&pending, &owner.keypair, "cancel");
     let mut decided = pending.clone();
     decided.state = "cancelled".into();
-    let list = || {
+    let list = |bearer| {
         Step::get(
             "/v1/device/removals",
             json!({"removals":[&pending],"cursor":null}),
         )
-        .bearer(Some(token))
+        .bearer(Some(bearer))
     };
     let server = Server::new(vec![
-        list(),
-        list(),
-        list(),
-        Step::post(&format!("/v1/device/removals/{ID}/challenge"), &challenge).bearer(Some(token)),
+        list(token),
+        list(token),
+        list(token),
+        Step::post(&format!("/v1/device/removals/{ID}/challenge"), &challenge)
+            .bearer(Some(renewed)),
         Step::post(
             &format!("/v1/device/removals/{ID}/cancel"),
             json!({"removal":decided}),
         )
-        .bearer(Some(token))
+        .bearer(Some(renewed))
         .check(signature_check(
             &owner.keypair,
             &challenge.transcript,
             "signature",
         )),
+        list(renewed),
     ]);
     let context = Arc::new(
         crate::secret_ops::Context::new(
@@ -1932,6 +1937,9 @@ fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision(
                         summary,
                         "Keep \"laptop\" (macos) in your account? Somebody asked to remove it."
                     );
+                    if verdict.is_ok() {
+                        assert!(owner.secrets.renew_token(token, renewed.into()).unwrap());
+                    }
                     std::future::ready(verdict)
                 },
                 std::future::pending(),
@@ -1951,8 +1959,22 @@ fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision(
                 (other, expected) => panic!("expected {expected:?}; got {other:?}"),
             }
         }
+        let request = json!({"params":{"removal_id":ID,"code":code}});
+        let result = crate::secret_ops::cancel_removal(Some(context.clone()), Some(&Principal::Direct), &request,
+            |_| async {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                let mut claims: Value = crate::rdv_renew::decode_token_claims(renewed).unwrap();
+                claims["account_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+                let new_token = format!("{}.seal", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap()));
+                let request = json!({"params":{"device_token":new_token,"account_signing_key":owner.original.account_signing_key}});
+                let result = crate::secret_ops::handle(Some(context.clone()), crate::secret_ops::LOGIN, Some(&Principal::Direct), request).await;
+                assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+                Ok(())
+            }, std::future::pending()).await;
+        assert!(matches!(result, HandlerOutcome::Error { ref code, ref message }
+            if code == "fed_operation_failed" && message == "The account changed. Refresh devices list and try again."), "{result:?}");
     });
-    assert_eq!(server.finish(), 5);
+    assert_eq!(server.finish(), 6);
 }
 
 #[test]

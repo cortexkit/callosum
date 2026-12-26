@@ -528,7 +528,7 @@ where
         move || device_approval::prepare_removal_cancel(&context, &params)
     })
     .await;
-    let (view, token) = match prepared {
+    let view = match prepared {
         Ok(Ok(prepared)) => prepared,
         Ok(Err(refusal)) if refusal.kind == CliErrorKind::Usage => {
             return error("fed_bad_request", &refusal.to_string());
@@ -550,16 +550,19 @@ where
     {
         return refusal;
     }
+    let _writer = context.writer.lock().await;
+    if let Err(refusal) = context.renewal.ensure_unexpired().await {
+        return renewal_refused(&refusal);
+    }
     tokio::select! {
         biased;
         _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"),
         _ = std::future::ready(()) => {}
     }
-    let _writer = context.writer.lock().await;
     // Send only the stored card the person answered, not a freshly fetched target.
     let submit = crate::blocking::run_blocking("submit removal cancellation", {
         let context = Arc::clone(&context);
-        move || device_approval::submit_removal_cancel(&context, &view, &token)
+        move || device_approval::submit_removal_cancel(&context, &view)
     })
     .await;
     match submit {
