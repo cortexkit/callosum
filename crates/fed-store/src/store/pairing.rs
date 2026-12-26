@@ -1001,7 +1001,10 @@ pub fn qr_cli_confirm_managed(
             Err(QrRefusal::WrongWords)
         };
         match granted {
-            Ok(_) => audit(&tx, &row, "granted", &digest, now)?,
+            Ok((peer, _)) => {
+                note_known_retirement_tx(&tx, &mut journal, store_dir, &peer.to_hex())?;
+                audit(&tx, &row, "granted", &digest, now)?;
+            }
             Err(QrRefusal::WrongWords) => decline(&tx, &row, "words_mismatch", &digest, now)?,
             Err(_) => decline(&tx, &row, "declined", &digest, now)?,
         }

@@ -880,6 +880,7 @@ impl FedStore {
             if !granted {
                 return Ok((Err(RefusalCode::NotAccountDevice), false));
             }
+            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &peer_hex)?;
             tx.execute(
                 "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer_hex, window.class.as_str()],

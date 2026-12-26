@@ -409,6 +409,15 @@ fn confirm_pairing(
                     ceremony.expected_roster_version,
                     machine_id,
                 )? {
+                    note_known_retirement_tx(
+                        &transaction,
+                        &mut journal,
+                        store_dir,
+                        peer_pubkey_hex,
+                    )
+                    .map_err(|error| {
+                        StoreError::Backend(format!("note known retirement: {error}"))
+                    })?;
                     // The legacy helpers that declare no class leave the
                     // stored one alone: writing their `None` would erase the
                     // class an earlier pairing recorded.
@@ -610,16 +619,8 @@ fn retire_roster_entry(
     let (removed, still_configured) =
         if table_exists(&transaction, "paired_devices").map_err(store_error)? {
             if remove_device {
-                let removed = transaction
-                    .execute(
-                        "DELETE FROM paired_devices WHERE public_key_hex = ?1",
-                        [peer_pubkey_hex],
-                    )
-                    .map_err(store_error)?
-                    != 0;
-                if removed {
-                    super::paired_devices::bump_revision(&transaction).map_err(store_error)?;
-                }
+                let removed =
+                    delete_saved_device_tx(&transaction, peer_pubkey_hex).map_err(store_error)?;
                 (removed, false)
             } else {
                 (
@@ -678,7 +679,7 @@ fn retire_roster_entry(
                     super::introduce::mark_tx(&transaction, peer_pubkey_hex, now_unix_ms())
                         .map_err(store_error)?;
                 }
-                delete_roster_row_tx(&transaction, &mut journal, peer_pubkey_hex, expected)?;
+                delete_roster_row_tx(&transaction, Some(&mut journal), peer_pubkey_hex, expected)?;
                 RosterRetirementOutcome::Retired
             }
         }
@@ -693,6 +694,184 @@ fn retire_roster_entry(
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
     Ok(outcome)
+}
+
+/// Drop the saved device of a pairing that ends. Returns whether there was one.
+fn delete_saved_device_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    peer_pubkey_hex: &str,
+) -> rusqlite::Result<bool> {
+    let removed = transaction.execute(
+        "DELETE FROM paired_devices WHERE public_key_hex = ?1",
+        [peer_pubkey_hex],
+    )? != 0;
+    if removed {
+        super::paired_devices::bump_revision(transaction)?;
+    }
+    Ok(removed)
+}
+
+/// Kept in the enrollment state table: for each key, the retirement that was its last line in
+/// the journal when its newest pairing was granted.
+///
+/// A new pairing writes its own line only after its commit, so a crash can lose that line. The
+/// pairing then still knows the retirement that came before it, while a store that was put back
+/// from before an unpairing can't know the line of that unpairing.
+pub(super) const KNOWN_RETIREMENTS: &str = "known_retirements";
+
+/// All that a retirement line says about its key.
+fn retirement_line(roster_version_retired: u64, retired_at_ms: u64) -> serde_json::Value {
+    serde_json::json!({
+        "roster_version_retired": roster_version_retired,
+        "retired_at_ms": retired_at_ms,
+    })
+}
+
+/// The keys whose last line in the journal is a retirement, each with that line.
+fn last_retirements(entries: &[RosterJournalEntry]) -> BTreeMap<&str, serde_json::Value> {
+    let mut last = BTreeMap::new();
+    for entry in entries {
+        match entry {
+            RosterJournalEntry::Retire {
+                peer_pubkey_hex,
+                roster_version_retired,
+                retired_at_ms,
+            } => {
+                last.insert(
+                    peer_pubkey_hex.as_str(),
+                    retirement_line(*roster_version_retired, *retired_at_ms),
+                );
+            }
+            RosterJournalEntry::Repair {
+                peer_pubkey_hex, ..
+            } => {
+                last.remove(peer_pubkey_hex.as_str());
+            }
+        }
+    }
+    last
+}
+
+/// Save with a pairing which retirement of its key came before it. Every grant calls this in its
+/// transaction, with the journal that it has locked. A journal that can't be read doesn't stop
+/// the pairing.
+pub(super) fn note_known_retirement_tx(
+    tx: &rusqlite::Transaction<'_>,
+    journal: &mut File,
+    store_dir: &Path,
+    peer_pubkey_hex: &str,
+) -> rusqlite::Result<()> {
+    let entries = match read_locked_roster_retirement_journal(journal, store_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(target: "store", %error,
+                "could not read when this device was unpaired before; the new pairing doesn't depend on it");
+            return Ok(());
+        }
+    };
+    let Some(line) = last_retirements(&entries).remove(peer_pubkey_hex) else {
+        return Ok(());
+    };
+    let mut known = super::enrollment::read_field(tx, KNOWN_RETIREMENTS)?
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    known[peer_pubkey_hex] = line;
+    super::enrollment::write_fields(tx, &[(KNOWN_RETIREMENTS, known)])
+}
+
+/// What the retirement journal told the serving module at its start.
+#[derive(Debug, Default)]
+pub(super) struct StartRetirements {
+    /// The devices whose pairing this start ended, each with the name it had here.
+    pub(super) unpaired_again: Vec<(PublicKey, String)>,
+    pub(super) journal_unreadable: bool,
+}
+
+impl FedStore {
+    /// End the pairings that somebody ended here after this store was saved.
+    ///
+    /// The journal lies beside the store and isn't put back with it, so an older copy of the
+    /// store has the row of a device that was unpaired since. Only trust is taken away: a row
+    /// that waits for a pairing stays, because the account made it after the unpairing. The
+    /// journal has the line already, so none is written.
+    pub(super) fn end_retired_pairings(&self) -> Result<StartRetirements, StoreError> {
+        let read = lock_roster_retirement_journal(self.data_dir()).and_then(|mut journal| {
+            let entries = read_locked_roster_retirement_journal(&mut journal, self.data_dir())?;
+            Ok((journal, entries))
+        });
+        // The lock is held until the commit, as by every other change of a pairing.
+        let (_journal, entries) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(target: "store", %error,
+                    "could not read which devices were unpaired here; no pairing is ended for that");
+                return Ok(StartRetirements {
+                    journal_unreadable: true,
+                    ..StartRetirements::default()
+                });
+            }
+        };
+        let retired = last_retirements(&entries);
+        if retired.is_empty() {
+            return Ok(StartRetirements::default());
+        }
+        let sql = |error: StoreError| rusqlite::Error::InvalidParameterName(error.to_string());
+        let unpaired_again = with_maybe_write_transaction(self, |tx| {
+            // A row from before this record existed knows no line, so it goes: it is either such
+            // an older copy, or a pairing whose own line was lost, and nothing tells them apart.
+            let known = super::enrollment::read_field(tx, KNOWN_RETIREMENTS)?.unwrap_or_default();
+            let mut ended = Vec::new();
+            for (hex, line) in &retired {
+                let Some(entry) = super::roster::roster_entry_conn(tx, hex)?
+                    .filter(|entry| entry.provenance == Provenance::Local(LocalTrust::Verified))
+                else {
+                    continue;
+                };
+                if known.get(*hex) == Some(line) {
+                    continue;
+                }
+                let peer = PublicKey::from_hex(hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let name = super::paired_devices::paired_device_name_conn(tx, peer)?
+                    .map(|name| fed_core::pairing::display_safe(&name))
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| peer.fingerprint());
+                delete_saved_device_tx(tx, hex)?;
+                if is_computer_row(tx, hex)? {
+                    super::introduce::mark_tx(tx, hex, now_unix_ms())?;
+                }
+                delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;
+                forget_ledgers_tx(tx, hex).map_err(sql)?;
+                ended.push((peer, name));
+            }
+            let changed = !ended.is_empty();
+            Ok((ended, changed))
+        })?;
+        for (peer, name) in &unpaired_again {
+            tracing::warn!(target: "store", peer_id = %peer.fingerprint(), name,
+                "this device was unpaired here after the store was saved that is used now; unpaired it again");
+        }
+        Ok(StartRetirements {
+            unpaired_again,
+            journal_unreadable: false,
+        })
+    }
+
+    /// The names of the devices that this start unpaired again because an older copy of the
+    /// store was put back, without those that have been paired since.
+    pub fn unpaired_again(&self) -> Vec<String> {
+        let paired = |peer: PublicKey| matches!(self.roster_entry(peer), Ok(Some(entry)) if entry.effective_verified());
+        self.start_retirements
+            .unpaired_again
+            .iter()
+            .filter(|(peer, _)| !paired(*peer))
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
+    /// Whether this start couldn't read which devices were unpaired here.
+    pub fn retirement_journal_unreadable(&self) -> bool {
+        self.start_retirements.journal_unreadable
+    }
 }
 
 /// Whether the row is a computer's. A row without a class counts as one, as
@@ -711,10 +890,11 @@ fn is_computer_row(conn: &rusqlite::Connection, peer_pubkey_hex: &str) -> rusqli
 
 /// Delete a roster row with everything that belongs to its pairing, and write
 /// the retirement to the journal, which the caller has locked. The entry is on
-/// disk before the caller commits.
+/// disk before the caller commits. Without a `journal`, the caller acts on an
+/// entry that is there already.
 pub(super) fn delete_roster_row_tx(
     transaction: &rusqlite::Transaction<'_>,
-    journal: &mut File,
+    journal: Option<&mut File>,
     peer_pubkey_hex: &str,
     version: u64,
 ) -> Result<(), StoreError> {
@@ -785,14 +965,16 @@ pub(super) fn delete_roster_row_tx(
 
     super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(store_error)?;
 
-    append_locked_roster_retirement_journal(
-        journal,
-        &RosterJournalEntry::Retire {
-            peer_pubkey_hex: peer_pubkey_hex.to_string(),
-            roster_version_retired: version,
-            retired_at_ms: now_unix_ms(),
-        },
-    )?;
+    if let Some(journal) = journal {
+        append_locked_roster_retirement_journal(
+            journal,
+            &RosterJournalEntry::Retire {
+                peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                roster_version_retired: version,
+                retired_at_ms: now_unix_ms(),
+            },
+        )?;
+    }
 
     // Prove the journal append and fsync must occur before the
     // commit: the fault fires in that window, so a crash between

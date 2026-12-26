@@ -214,6 +214,7 @@ impl FedStore {
             audit_writes: Default::default(),
             relay_retention: Mutex::new(RelayRetentionSchedule::default()),
             relay_attempt_boot_boundary,
+            start_retirements: Default::default(),
             #[cfg(feature = "fault-hooks")]
             fault_hooks: FaultHooks::default(),
             #[cfg(any(test, feature = "fault-hooks"))]
@@ -247,6 +248,7 @@ impl FedStore {
     /// the store open yet, and no device is waiting for an answer.
     pub fn open_for_serving(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let mut store = Self::open(descriptor)?;
+        store.start_retirements = store.end_retired_pairings()?;
         // Dropped answers leave unused space, so this comes before giving it back.
         store.forget_answers_of_removed_peers();
         store.compact();

@@ -993,6 +993,7 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
                 return Ok(Err("the roster row changed since the window opened"));
             }
+            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &hex)?;
             tx.execute(
                 "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                 [&hex],

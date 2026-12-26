@@ -1227,6 +1227,41 @@ const PAIRING_WAYS: [PairingWay; 3] = [
     }),
 ];
 
+/// A pairing writes its line to the journal after its commit, so a crash can lose the line. The
+/// journal then ends with the unpairing before it, which must not end the new pairing.
+#[test]
+fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
+    for (way, pair) in PAIRING_WAYS {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.other, "prompt", true);
+        let device = pair(&rig);
+        rdv_cli_unpair_device(&rig.path, device).unwrap();
+        assert_eq!(pair(&rig), device, "{way}");
+        let journal = rig.store.data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+        let lines = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(lines.lines().count(), 2, "{way}");
+        let unpairing = format!("{}\n", lines.lines().next().unwrap());
+        std::fs::write(&journal, &unpairing).unwrap();
+        let ended = || rig.store.end_retired_pairings().unwrap().unpaired_again;
+        assert!(ended().is_empty(), "{way}");
+        let entry = rig.store.roster_entry(device).unwrap().unwrap();
+        assert!(entry.effective_verified(), "{way}");
+
+        // A pairing from before the store kept this can't be told from an older copy.
+        rusqlite::Connection::open(&rig.path)
+            .unwrap()
+            .execute(
+                "DELETE FROM fed_enrollment_state WHERE name = 'known_retirements'",
+                [],
+            )
+            .unwrap();
+        let ended: Vec<_> = ended().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(ended, [device], "{way}");
+        assert!(rig.store.roster_entry(device).unwrap().is_none(), "{way}");
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), unpairing);
+    }
+}
+
 #[test]
 fn pairing_a_device_answers_its_join_notices() {
     for (way, pair) in PAIRING_WAYS {

@@ -169,10 +169,37 @@ impl Rig {
     /// A trust export of the store as it is now. The export needs a store that
     /// no process has open, so it reads a copy.
     pub fn export(&self) -> Vec<u8> {
-        let copy = TestDir::new("introduce-export");
+        let copy = self.copy("introduce-export");
+        export_trust_document(&copy.path.join("store.db"))
+            .unwrap()
+            .bytes
+    }
+
+    /// A copy of the store file as it is now, in a folder of its own.
+    pub fn copy(&self, label: &str) -> TestDir {
+        let copy = TestDir::new(label);
         let path = copy.path.join("store.db");
         self.sql("VACUUM INTO ?1", &[&path.to_string_lossy().into_owned()]);
-        export_trust_document(&path).unwrap().bytes
+        copy
+    }
+
+    /// The start of the serving module after `copy` was put back in the place of
+    /// this computer's store. What lies beside the store is as it is now.
+    pub fn start_with(&self, copy: &TestDir) -> FedStore {
+        std::fs::copy(
+            self.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL),
+            copy.path.join(ROSTER_RETIREMENTS_JOURNAL),
+        )
+        .unwrap();
+        FedStore::open_for_serving(&StorageDescriptor {
+            module_id: "qr-test".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: copy.path.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap()
     }
 
     pub fn unpair(&self, peer: PublicKey) {

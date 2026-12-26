@@ -435,7 +435,8 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // left behind are named by ids that only this store issued. Whether it
         // stands outside the shared permissions, or is catching up after its
         // return, belongs to that removal, too. The device list isn't in the
-        // document, so neither is whether it was whole.
+        // document, so neither is whether it was whole. The known retirements
+        // are lines of the journal beside this store.
         rows.retain(|row| {
             !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
                 matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
@@ -443,6 +444,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::OUTSIDE_SHARED_PERMISSIONS
                     | super::CATCHING_UP_AFTER_RETURN
                     | super::DEVICE_LIST_IS_WHOLE
+                    | super::pairing_cli::KNOWN_RETIREMENTS
                     | super::PAIRINGS_BEFORE_REJOIN))
         });
     }

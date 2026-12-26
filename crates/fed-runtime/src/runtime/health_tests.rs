@@ -342,6 +342,43 @@ async fn the_unrecorded_audit_reason_fits_beside_a_failing_reason() {
     assert!(!AUDIT_ROWS_UNRECORDED.contains(['\n', '{', '"']));
 }
 
+/// The person hears why a device that they had unpaired is gone once more, until it's paired.
+#[tokio::test]
+async fn health_names_the_devices_that_an_older_store_brought_back() {
+    use crate::store::introduce_test_support::{key, machine, Rig};
+    let computer = key(0x0a);
+    let rig = Rig::new(&[computer]);
+    rig.pair_by_code(computer, &machine(0xa0), false.into());
+    let copy = rig.copy("health-older-store");
+    rig.unpair(computer);
+    let store = Arc::new(rig.start_with(&copy));
+    let health = Arc::new(HealthState::default());
+    health.attach_audit_store(&store);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Computer 0a was unpaired on this computer and is unpaired again after an older copy of \
+         the list was put back. Pair it again if you want it back",
+    );
+    store
+        .roster_commit(
+            computer,
+            crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    assert_ok(&health, "paired again").await;
+
+    for names in [vec!["[`{x".repeat(50)], vec!["x".repeat(200); 50]] {
+        let line = unpaired_again_reason(&names).unwrap();
+        assert!(line.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
+        assert!(!line.contains(['{', '[', '`']), "{line}");
+    }
+    assert_eq!(unpaired_again_reason(&[]), None);
+    assert!(
+        RETIREMENTS_UNREADABLE.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
+    );
+}
+
 #[tokio::test]
 async fn health_summary_names_newer_keys_seen_by_a_peer() {
     let health = Arc::new(HealthState::default());

@@ -680,6 +680,11 @@ module, phone, and result in the audit log, but not the prompt or signature.
   connections are refused from then on. If it enrolls again, it shows up as a
   removed device that must be paired again. Pairing again starts without its
   old sharing switches.
+- **An older copy of the store brings old permissions back.** If the store is put
+  back from a copy, for example by `ck upgrade --undo`, a device that you unpaired
+  since stays unpaired. But a permission that you took away since counts again,
+  because nothing beside the store remembers it. Check the sharing switches and
+  permission groups then.
 - **mDNS is visible to your local network.** While a device is paired, anyone on
   the same network can see that this computer uses CortexKit. With no paired
   device, nothing is announced. The announcement carries only a shortened
@@ -1001,6 +1006,15 @@ reasons, separated by `;`. The reasons are:
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.
+- **NAME was unpaired on this computer and is unpaired again after an older copy
+  of the list was put back.** Connected Devices started with an older copy of its
+  store, for example after `ck upgrade --undo`. The copy still had a device that
+  you unpaired since, so it was unpaired again. If you want it back, pair it again.
+  The reason clears then, or when Connected Devices next starts.
+- **The record of unpaired devices can't be read.** Connected Devices couldn't
+  read `roster-retirements.jsonl` beside its store. If an older copy of the store
+  was put back, a device you unpaired since could be back. Check your list of
+  paired devices, and `ck callosum doctor`.
 - **A paired device last saw newer keys for this computer.** A paired device
   has seen a newer key for this computer than the one it has now. This usually
   means the computer was restored from an older backup. Until it's resolved,

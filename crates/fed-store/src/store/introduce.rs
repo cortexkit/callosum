@@ -1270,7 +1270,7 @@ impl FedStore {
                     {
                         super::paired_devices::bump_revision(tx)?;
                     }
-                    delete_roster_row_tx(tx, &mut journal, &old_hex, version).map_err(sql)?;
+                    delete_roster_row_tx(tx, Some(&mut journal), &old_hex, version).map_err(sql)?;
                     forget_ledgers_tx(tx, &old_hex).map_err(sql)?;
                     Some(old)
                 }
@@ -1313,6 +1313,7 @@ impl FedStore {
                     ..only(row.state)
                 });
             }
+            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &hex)?;
             tx.execute(
                 "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                 [&hex],
