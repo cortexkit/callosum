@@ -41,6 +41,10 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 # Our databases, by their path in the data folder, with the schema this version
 # writes. A Rust test keeps the number equal to the last migration's.
 STORES = json.loads((SCRIPTS / "release/stores.json").read_text(encoding="utf-8"))
+# What `ck restore` does with this module when a lost computer's backup comes back on
+# a new one: nothing. The new computer has a key of its own, so the old pairings mean
+# nothing there. The listen address belongs to one computer; its other settings come back.
+RESTORE = {"how": "nothing", "keep_settings": ["/network/listen_address"]}
 
 
 def archive_path(directory, target):
@@ -307,6 +311,7 @@ def assemble(args):
     manifest: dict[str, object] = {
         "binaries": {BINARY: {"reports": reported_commit(args.revision)}},
         "stores": STORES,
+        "restore": RESTORE,
         "requires_core": floor,
     }
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

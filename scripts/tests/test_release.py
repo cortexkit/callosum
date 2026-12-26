@@ -312,7 +312,11 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
             self.assemble("bad-floor", floor="v1.2.3")
         public = self.assemble("public")
         stores = json.loads((ROOT / "scripts/release/stores.json").read_bytes())
-        manifest = {"binaries": {"ck-callosum": {"reports": REVISION[:12]}}, "stores": stores}
+        manifest = {
+            "binaries": {"ck-callosum": {"reports": REVISION[:12]}},
+            "stores": stores,
+            "restore": {"how": "nothing", "keep_settings": ["/network/listen_address"]},
+        }
         self.assertEqual(json.loads((public / "release-manifest.json").read_bytes()),
                          {**manifest, "requires_core": "1.2.3"})
         expected = {f"ck-callosum-{target}.zip{suffix}" for target in TARGETS for suffix in ("", ".sha256")}
