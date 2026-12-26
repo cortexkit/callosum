@@ -1204,11 +1204,16 @@ fn a_sign_out_in_an_older_store_does_not_end_a_newer_sign_in() {
         } else {
             assert!(h.secrets.sign_out_removed_computer(&first));
         }
-        // The later sign-in, which this store knows nothing about.
+        // The later sign-in, which this store knows nothing about. Another account has another key.
         let next = device_token(&h.keypair, account, SECOND_SIGN_IN);
+        let next_pin = if account == REMOVED_ACCOUNT {
+            pin.clone()
+        } else {
+            fed_core::rdv::AccountSigningKeyPair::from_seed("other-account", [8; 32]).pin()
+        };
         SecretSource::for_test(&h.path, h.keypair.clone())
             .unwrap()
-            .publish_sign_in(next.clone(), pin.clone())
+            .publish_sign_in(next.clone(), next_pin)
             .unwrap();
         let saved = std::fs::read(&h.path).unwrap();
 

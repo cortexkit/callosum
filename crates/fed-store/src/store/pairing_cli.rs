@@ -1107,7 +1107,7 @@ pub(super) fn delete_roster_row_tx(
     // commit: the fault fires in that window, so a crash between
     // the two leaves an extra journal entry rather than a lost
     // retirement.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fault-hooks"))]
     run_roster_retirement_before_commit_hook(peer_pubkey_hex)?;
     Ok(())
 }

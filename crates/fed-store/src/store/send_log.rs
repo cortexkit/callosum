@@ -211,7 +211,7 @@ impl FedStore {
             )?;
             Ok(())
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-hooks"))]
         if result.is_ok() {
             self.durable_transaction_commits
                 .fetch_add(1, Ordering::SeqCst);

@@ -41,6 +41,10 @@ const ALLOWED: &[(&str, &str)] = &[
     // Pairing checks for a clone, writes the binding and clears the facts.
     ("pairing_cli.rs", "machine_id_holder"),
     ("pairing_cli.rs", "roster_cli_compare_and_grant_tx"),
+    // Helpers for tests in other crates, compiled only with the `fault-hooks`
+    // feature, which this scan doesn't tell from shipped code.
+    ("pairing_cli.rs", "refuse_pre_ceremony_schema"),
+    ("pairing_cli.rs", "roster_cli_set_class"),
     // The computer pairing ceremony (fed-wire 3.8): the window row carries the
     // machine id from this session's transcript, and its grant writes the
     // binding. The scanner names the row struct, its column list and the

@@ -25,12 +25,16 @@ fn fill_controls(runtime: &RendezvousRuntime, key: PublicKey) {
 }
 
 /// Answer the next withdrawal, as the task of a device does once its session has
-/// ended.
+/// ended. Commands from before it, such as those of the device's creation, don't
+/// matter.
 async fn acknowledge_withdrawal(peer: &mut PeerRuntime) {
-    let Some(PeerControl::ProfileWithdrawn(done)) = peer.control_rx.recv().await else {
-        panic!("expected a profile withdrawal");
-    };
-    done.send(()).unwrap();
+    while let Some(command) = peer.control_rx.recv().await {
+        if let PeerControl::ProfileWithdrawn(done) = command {
+            done.send(()).unwrap();
+            return;
+        }
+    }
+    panic!("expected a profile withdrawal");
 }
 
 /// One pass meets a device that leaves and doesn't answer, one that was found in

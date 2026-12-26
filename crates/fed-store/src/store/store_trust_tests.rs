@@ -1548,6 +1548,39 @@ fn put_back(copy: &Path, dir: &Path) {
     std::fs::copy(copy, dir.join("store.db")).unwrap();
 }
 
+/// Pair a device again: its row takes over the enrollment that the account names now, then it is
+/// granted, as in the last transaction of a real pairing.
+fn pair_again(dir: &Path, store: &FedStore, peer: PublicKey) {
+    let hex = peer.to_hex();
+    let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+    let enrollment = store
+        .rdv_supersession_for(peer)
+        .unwrap()
+        .map(|known| known.reenrollment_enrollment_id);
+    let adopted = store
+        .store
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let adopted = crate::store::pairing::adopt_enrollment(
+                &tx,
+                &hex,
+                version,
+                enrollment.as_deref(),
+            )?;
+            tx.commit()?;
+            Ok(adopted)
+        })
+        .unwrap();
+    assert!(adopted);
+    assert!(roster_cli_compare_and_grant(
+        &dir.join("store.db"),
+        &hex,
+        enrollment.as_deref(),
+        version
+    )
+    .unwrap());
+}
+
 fn held(store: &FedStore) -> Vec<PublicKey> {
     sorted(store.trust_restore_unconfirmed_keys().unwrap())
 }
@@ -1697,15 +1730,8 @@ fn the_start_after_a_trust_import_adds_no_second_hold() {
 
     let restored = FedStore::open(&descriptor(&target)).unwrap();
     assert_eq!(held(&restored), [peer]);
-    let current = restored.roster_entry(peer).unwrap().unwrap();
+    pair_again(&target, &restored, peer);
     drop(restored);
-    assert!(roster_cli_compare_and_grant(
-        &target.join("store.db"),
-        &peer.to_hex(),
-        current.reenrollment_enrollment_id.as_deref(),
-        current.roster_version,
-    )
-    .unwrap());
     let store = FedStore::open_for_serving(&descriptor(&target)).unwrap();
     assert!(held(&store).is_empty());
     drop(store);
@@ -1752,15 +1778,7 @@ fn an_older_copy_with_an_unreadable_journal_waits_for_the_journal() {
         assert_eq!(sorted(kept.unwrap()), sorted(all), "{start}");
     }
     let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
-    let current = store.roster_entry(again).unwrap().unwrap();
-    let lineage = store.rdv_supersession_for(again).unwrap().unwrap();
-    assert!(roster_cli_compare_and_grant(
-        &dir.join("store.db"),
-        &again.to_hex(),
-        Some(&lineage.reenrollment_enrollment_id),
-        current.roster_version,
-    )
-    .unwrap());
+    pair_again(&dir, &store, again);
     assert_eq!(held(&store), sorted([unpaired, listed]));
     drop(store);
 

@@ -344,6 +344,8 @@ async fn control_connects_again_after_a_new_sign_in_ends_a_key_mismatch() {
         let mut refused = cloud.accept_hello().await;
         assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
         send_server(&mut refused, cloud.signed(cloud.snapshot())).await;
+        // The end of the session, then the reason.
+        assert_eq!(reports.recv().await, Some(ControlStatus::Unreachable));
         assert_eq!(
             reports.recv().await,
             Some(ControlStatus::AccountKeyMismatch)

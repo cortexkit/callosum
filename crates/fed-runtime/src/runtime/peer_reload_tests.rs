@@ -336,9 +336,15 @@ async fn a_phone_paired_since_the_start_has_its_name_and_address_in_every_list()
     let (root, shared) = catalog_test_shared("phone-paired-since-start", Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
     let key = DeviceKeypair::generate().unwrap().public();
-    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
-    entry.device_class = Some(DeviceClass::Phone);
-    let entry = shared.store.roster_upsert(key, entry).unwrap();
+    let entry = shared
+        .store
+        .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    // An upsert never writes the class; only a pairing does.
+    let store_path = root.join("store.db");
+    crate::store::roster_cli_set_class(&store_path, key, entry.roster_version, None, "phone")
+        .unwrap();
+    let entry = shared.store.roster_entry(key).unwrap().unwrap();
     runtime.publish_roster_entry_startup(key, entry);
     let reload = |devices: Vec<PairedDevice>| {
         let runtime = Arc::clone(&runtime);

@@ -1835,7 +1835,7 @@ pub fn arm_roster_retirement_before_commit_fault(peer_pubkey_hex: &str) {
 }
 
 /// Fail the retirement of `peer_pubkey_hex` with the armed fault, if one is.
-#[cfg(test)]
+#[cfg(any(test, feature = "fault-hooks"))]
 pub(super) fn run_roster_retirement_before_commit_hook(
     peer_pubkey_hex: &str,
 ) -> Result<(), StoreError> {
