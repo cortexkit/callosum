@@ -1,6 +1,6 @@
 //! The terminal handles ephemeral input and confirmations; the daemon owns secrets.
 use super::computer_pair::{
-    format_device_choices, lookup_device, DaemonOps, DeviceLookup, PairOps,
+    format_device_choices, lookup_device, say_hub_removal_warning, DaemonOps, DeviceLookup, PairOps,
 };
 use super::*;
 use crate::secret_ops::{EnrollParams, LoginParams, RemovalParams};
@@ -143,6 +143,7 @@ async fn execute(
     args: &[OsString],
     mut input: impl BufRead,
     mut output: impl Write,
+    notices: impl Write,
 ) -> Result<(), CliError> {
     match command {
         "enroll" => {
@@ -205,7 +206,9 @@ async fn execute(
                 .map_err(ops_error)?;
             print_reply(output, &reply)
         }
-        "remove" | "removal-cancel" => removal(ops, command, args, &mut input, &mut output).await,
+        "remove" | "removal-cancel" => {
+            removal(ops, command, args, &mut input, &mut output, notices).await
+        }
         _ => Err(CliError::usage("expected remove or removal-cancel")),
     }
 }
@@ -258,6 +261,7 @@ pub(super) fn run(command: &str, args: &[OsString]) -> Result<(), CliError> {
         args,
         std::io::stdin().lock(),
         std::io::stdout().lock(),
+        std::io::stderr(),
     ))
 }
 
@@ -311,6 +315,7 @@ async fn removal(
     args: &[OsString],
     mut input: impl BufRead,
     mut output: impl Write,
+    notices: impl Write,
 ) -> Result<(), CliError> {
     let mut params = RemovalParams::default();
     let mut account_file = None;
@@ -402,7 +407,7 @@ async fn removal(
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
         let public = removal_target_key(&store, wanted, own)?;
         let target = public.to_hex();
-        let (ed25519, is_computer) = if public == own {
+        let (ed25519, is_computer, name) = if public == own {
             if params.rotate_token {
                 return Err(CliError::usage("self-revoke does not rotate tokens"));
             }
@@ -410,7 +415,7 @@ async fn removal(
                 .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
             let ed25519 = crate::store::identity_cli_signing_key(&store)
                 .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
-            (ed25519, true)
+            (ed25519, true, "This computer".to_owned())
         } else {
             if account_file.is_none() {
                 return Err(CliError::new(
@@ -438,7 +443,7 @@ async fn removal(
             )
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
             let is_computer = card.is_computer();
-            (card.ed25519_pubkey_hex, is_computer)
+            (card.ed25519_pubkey_hex, is_computer, card.name)
         };
         // Another sign-in token leaves the device in the account.
         removes_a_computer = is_computer && !params.rotate_token;
@@ -449,6 +454,21 @@ async fn removal(
             Some(&target),
         )
         .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+        let fingerprint = public.fingerprint();
+        if !params.rotate_token
+            && crate::store::hub_cli_chosen_fingerprint(&store)
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+                .as_deref()
+                == Some(fingerprint.as_str())
+        {
+            let safe_name = fed_core::pairing::display_safe(&name);
+            let shown = if safe_name.is_empty() {
+                &fingerprint
+            } else {
+                &safe_name
+            };
+            say_hub_removal_warning(notices, shown)?;
+        }
         params.code = typed_code(&mut input, &mut output, &code)?;
         params.confirmed = Some(super::device_approval::ConfirmedTarget {
             id: target.clone(),
@@ -547,6 +567,16 @@ another device. Delete the file afterwards."
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
+
+    async fn execute(
+        ops: &impl PairOps,
+        command: &str,
+        args: &[OsString],
+        input: impl BufRead,
+        output: impl Write,
+    ) -> Result<(), CliError> {
+        super::execute(ops, command, args, input, output, std::io::sink()).await
+    }
 
     /// The person reads the sentence alone. Every other failure of the daemon keeps its code.
     #[test]
@@ -681,6 +711,11 @@ mod tests {
             .record_public_key(device.public(), device.cloud_signing_public_hex())
             .unwrap();
         let own = device.public().to_hex();
+        let fingerprint = device.public().fingerprint();
+        fixture
+            .store
+            .hub_set(Some(&fingerprint), &fingerprint, None)
+            .unwrap();
         let ed = device.cloud_signing_public_hex().unwrap();
         let (_, code) =
             fed_core::rdv::approval_wire::fingerprint_code("rendezvous", &own, &ed, Some(&own))
@@ -728,11 +763,19 @@ mod tests {
         }
 
         let refused = Ops::new(vec![]);
-        assert!(
-            execute(&refused, "remove", &args, &b"wrong\n"[..], Vec::new())
-                .await
-                .is_err()
-        );
+        let mut notices = Vec::new();
+        let error = super::execute(
+            &refused,
+            "remove",
+            &args,
+            &b"wrong\n"[..],
+            Vec::new(),
+            &mut notices,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.exit_code, EXIT_UNVERIFIED);
+        assert_eq!(String::from_utf8(notices).unwrap(), "This computer is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n");
         assert!(refused.calls.lock().unwrap().is_empty());
     }
 
@@ -966,6 +1009,10 @@ mod tests {
             .unwrap();
         assert_eq!(changed, 1);
 
+        let own_fp = own.public().fingerprint();
+        let chosen = laptop.public().fingerprint();
+        f.store.hub_set(Some(&chosen), &own_fp, None).unwrap();
+
         let ok = json!({"ok":true});
         let state = |state: &str| json!({"state": state});
         for (device, name, rotate, reply, expected) in [
@@ -982,11 +1029,26 @@ mod tests {
             args.extend(rotate.then(|| OsString::from("--rotate-token")));
             let typed = format!("{}\n", approval(device).1);
             let mut output = Vec::new();
+            let mut notices = Vec::new();
             let ops = Ops::new(vec![reply.clone()]);
-            execute(&ops, "remove", &args, typed.as_bytes(), &mut output)
-                .await
-                .unwrap();
+            super::execute(
+                &ops,
+                "remove",
+                &args,
+                typed.as_bytes(),
+                &mut output,
+                &mut notices,
+            )
+            .await
+            .unwrap();
             let shown = String::from_utf8(output).unwrap();
+            let expected_warning = if name == "Old laptop" && !rotate {
+                "Old laptop is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n"
+            } else {
+                ""
+            };
+            assert_eq!(String::from_utf8(notices).unwrap(), expected_warning);
+            assert!(!shown.contains("your main computer"), "{shown}");
             assert_eq!(
                 shown.ends_with(HINT),
                 expected,

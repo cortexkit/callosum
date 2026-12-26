@@ -4,7 +4,9 @@
 //! asks the operator to type `yes` rather than "Verify it's you", and `--yes`
 //! skips that question for non-interactive runs.
 
-use super::computer_pair::{ops_error, resolve_paired_device, PairOps};
+use super::computer_pair::{
+    chosen_hub_fingerprint, ops_error, resolve_paired_device, say_hub_removal_warning, PairOps,
+};
 use super::*;
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -163,7 +165,6 @@ async fn unpair_with_ops(
     let name = shown_name(device, &fingerprint);
     let added = added_devices(device, &devices);
     let kind = device["device_class"].as_str().unwrap_or("unknown");
-    let is_computer = kind == "computer";
 
     if !options.yes {
         writeln!(
@@ -177,6 +178,9 @@ async fn unpair_with_ops(
             )
         })
         .map_err(write_error)?;
+    }
+    if chosen_hub_fingerprint(&inventory) == Some(fingerprint.as_str()) {
+        say_hub_removal_warning(&mut *notices, &name)?;
     }
     // Also with --yes, because nothing else says that these devices stay.
     if let Some(notice) = added_devices_notice(&added) {
@@ -229,14 +233,30 @@ async fn unpair_with_ops(
         .map_err(write_error)?;
     } else if not_paired_any_more {
         writeln!(output, "That device isn't paired (any more).").map_err(write_error)?;
-    } else if is_computer {
-        writeln!(
-            output,
-            "Unpaired {name}. On that computer, unpair this one too, or pair them again."
-        )
-        .map_err(write_error)?;
     } else {
-        writeln!(output, "Unpaired {name}.").map_err(write_error)?;
+        match kind {
+            "computer" => writeln!(
+                output,
+                "Unpaired {name}. On that computer, unpair this one too, or pair them again."
+            ),
+            "phone" | "sim" | "app" => {
+                let enter = if kind == "phone" {
+                    "scan it on the phone"
+                } else {
+                    "paste it in the app"
+                };
+                writeln!(
+                    output,
+                    "Unpaired {name}. To use it here again, show a new code with \
+                     `ck callosum pair --qr --class {kind}` and {enter}."
+                )
+            }
+            _ => writeln!(
+                output,
+                "Unpaired {name}. To use it here again, pair it again."
+            ),
+        }
+        .map_err(write_error)?;
     }
     Ok(())
 }

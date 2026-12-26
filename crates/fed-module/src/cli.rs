@@ -1547,7 +1547,7 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
         None => "missing required option --qr or --computer".to_owned(),
     };
     Err(CliError::usage(format!(
-        "{reason}; use pair --qr or pair --computer"
+        "{reason}; use pair --qr --class <phone|sim|app> or pair --computer <name or fingerprint>"
     )))
 }
 

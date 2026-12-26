@@ -2227,7 +2227,7 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
     let unnamed = read(&f).await;
     assert_eq!(
         unnamed["unpaired_hub"],
-        json!({"fingerprint": hub.fingerprint(), "name": hub.fingerprint()})
+        json!({"fingerprint": hub.fingerprint(), "name": hub.fingerprint(), "reason": "never_paired"})
     );
     f.shared
         .store
@@ -2238,25 +2238,82 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
             Some("Workshop"),
         )
         .unwrap();
-    let unpaired_hub = read(&f).await;
-    assert_eq!(unpaired_hub["hub"], Value::Null);
+    let never_paired = read(&f).await;
+    assert_eq!(never_paired["hub"], Value::Null);
     assert_eq!(
-        unpaired_hub["unpaired_hub"],
-        json!({"fingerprint": hub.fingerprint(), "name": "Workshop"})
+        never_paired["unpaired_hub"],
+        json!({"fingerprint": hub.fingerprint(), "name": "Workshop", "reason": "never_paired"})
     );
-    assert!(unpaired_hub["devices"][0].get("hub_conflict").is_none());
+    assert!(never_paired["devices"][0].get("hub_conflict").is_none());
 
-    let cases =
-        json!({"conflict": conflict, "unpaired_hub": unpaired_hub, "no_conflict": no_conflict});
-    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    // Keep checking every member the older version published.
+    let mut legacy = never_paired.clone();
+    legacy["unpaired_hub"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reason");
+    let v1_1 = json!({"conflict": conflict, "unpaired_hub": legacy, "no_conflict": no_conflict});
+
+    let store = &f.shared.store;
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Computer);
+    store.roster_upsert(hub, entry).unwrap();
+    // A pairing records the machine ID on the roster row. Deleting that row
+    // leaves the same record as when an operator unpairs a computer.
+    let path = f.store_root.as_ref().unwrap().join("store.db");
+    let updated = rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+            [&"36".repeat(16), &hub.to_hex()],
+        )
+        .unwrap();
+    assert_eq!(updated, 1);
+    store.roster_delete(hub).unwrap();
+    store
+        .rdv_apply_authoritative_registry_row_with_name(
+            (hub, &[], None, None, false),
+            2,
+            Some("linux"),
+            Some("Workshop"),
+        )
+        .unwrap();
+    let unpaired = read(&f).await;
+    assert_eq!(unpaired["unpaired_hub"]["reason"], "unpaired");
+
+    store
+        .rdv_append_tombstone(&fed_core::rdv::LocalTombstoneRecord {
+            x25519_pubkey_hex: hub.to_hex(),
+            enrollment_id: "old".into(),
+            generation: 1.into(),
+            supersession_generation: Some(2.into()),
+            issued_at_ms: 1.into(),
+        })
+        .unwrap();
+    let removed = read(&f).await;
+    assert_eq!(removed["unpaired_hub"]["reason"], "removed");
+    store.rdv_record_supersession(hub, 3, "new", 3).unwrap();
+    assert_eq!(read(&f).await["unpaired_hub"]["reason"], "unpaired");
+
+    let v1_3 = json!({"never_paired": never_paired, "unpaired": unpaired, "removed": removed});
+    let bytes = |cases: &Value| format!("{}\n", serde_json::to_string_pretty(cases).unwrap());
     if let Some(output) = std::env::var_os("HUB_CONFLICT_VECTOR_OUTPUT") {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output).unwrap();
-        std::fs::write(output.join("cases-v1.1.json"), bytes).unwrap();
+        std::fs::write(output.join("cases-v1.1.json"), bytes(&v1_1)).unwrap();
+        std::fs::write(output.join("cases-v1.3.json"), bytes(&v1_3)).unwrap();
     } else {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/hub-conflicts-v1/cases-v1.1.json");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+        let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
+        for (path, cases) in [
+            ("hub-conflicts-v1/cases-v1.1.json", v1_1),
+            ("hub-conflicts-v1.3/cases-v1.3.json", v1_3),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(vectors.join(path)).unwrap(),
+                bytes(&cases),
+                "{path}"
+            );
+        }
     }
 }
 

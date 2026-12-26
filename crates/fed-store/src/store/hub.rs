@@ -27,6 +27,17 @@ pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAn
     ).optional()
 }
 
+/// Read the stored choice without needing either a live hub or a running service.
+pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreError> {
+    let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
+    if !table_has_column(&conn, "hub", "fingerprint")? {
+        return Ok(None);
+    }
+    read(&conn)
+        .map(|hub| hub.and_then(|hub| hub.choice.fingerprint))
+        .map_err(|error| StoreError::Backend(format!("read chosen hub: {error}")))
+}
+
 /// Another choice than the stored one starts as not made with `after_pairing`.
 /// A new pin for the same choice doesn't change how it was made.
 fn write(conn: &rusqlite::Connection, hub: &HubAnnouncement) -> rusqlite::Result<()> {
@@ -304,6 +315,31 @@ impl FedStore {
                 }
             }
             Ok(None)
+        })
+    }
+
+    /// Why the stored hub choice cannot be used from this computer. A current
+    /// account removal takes precedence over a past local unpairing.
+    pub fn hub_unpaired_reason(&self, fingerprint: &str) -> Result<&'static str, StoreError> {
+        let matches =
+            |hex: &str| PublicKey::from_hex(hex).is_ok_and(|key| key.fingerprint() == fingerprint);
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            for key_hex in rendezvous::account_tombstone_keys_conn(&snapshot)? {
+                if matches(&key_hex) && rendezvous::rdv_is_tombstoned_conn(&snapshot, &key_hex)? {
+                    return Ok("removed");
+                }
+            }
+            let mut statement =
+                snapshot.prepare_cached("SELECT peer_pubkey_hex FROM unpaired_computers")?;
+            let mut keys = statement.query([])?;
+            while let Some(row) = keys.next()? {
+                let key_hex: String = row.get(0)?;
+                if matches(&key_hex) {
+                    return Ok("unpaired");
+                }
+            }
+            Ok("never_paired")
         })
     }
 

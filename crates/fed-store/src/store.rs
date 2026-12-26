@@ -88,6 +88,7 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 
 #[path = "store/hub.rs"]
 mod hub;
+pub use hub::hub_cli_chosen_fingerprint;
 
 #[path = "store/consent_key.rs"]
 mod consent_key;

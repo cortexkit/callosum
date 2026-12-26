@@ -7,6 +7,7 @@ use std::sync::Mutex;
 struct FakeOps {
     calls: Mutex<Vec<(String, Value)>>,
     devices: Value,
+    hub: Value,
     unpair_reply: Result<Value, (String, String)>,
 }
 
@@ -15,6 +16,7 @@ impl FakeOps {
         Self {
             calls: Mutex::new(Vec::new()),
             devices,
+            hub: Value::Null,
             unpair_reply: Ok(serde_json::json!({})),
         }
     }
@@ -36,7 +38,9 @@ impl PairOps for FakeOps {
             .unwrap()
             .push((method.to_string(), params));
         match method {
-            "callosum.devices_read" => Ok(serde_json::json!({"devices": self.devices})),
+            "callosum.devices_read" => {
+                Ok(serde_json::json!({"devices": self.devices, "hub": self.hub}))
+            }
             "callosum.unpair" => self.unpair_reply.clone(),
             other => Err(("fed_bad_request".into(), format!("unexpected call {other}"))),
         }
@@ -99,6 +103,7 @@ async fn unpair_by_name_or_fingerprint_covers_computers_phones_sims_and_apps() {
         {"fingerprint": PHONE_FP, "name": "Pocket", "device_class": "phone"},
         {"fingerprint": SIM_FP, "name": "Sim Phone", "device_class": "sim"},
         {"fingerprint": APP_FP, "name": "Desk App", "device_class": "app"},
+        {"fingerprint": "55555555555555555555555555555555", "name": "Other"},
     ]);
     for (selector, fingerprint, name, kind) in [
         ("Office Mac", MAC_FP, "Office Mac", "computer"),
@@ -107,6 +112,12 @@ async fn unpair_by_name_or_fingerprint_covers_computers_phones_sims_and_apps() {
         (PHONE_FP, PHONE_FP, "Pocket", "phone"),
         ("Sim Phone", SIM_FP, "Sim Phone", "sim"),
         ("Desk App", APP_FP, "Desk App", "app"),
+        (
+            "Other",
+            "55555555555555555555555555555555",
+            "Other",
+            "unknown",
+        ),
     ] {
         let ops = FakeOps::new(devices.clone());
         let (result, output, notices) = run_case(&ops, selector, false, false, true, "yes\n").await;
@@ -137,8 +148,18 @@ async fn unpair_by_name_or_fingerprint_covers_computers_phones_sims_and_apps() {
                 output.contains("On that computer, unpair this one too, or pair them again."),
                 "{output}"
             );
+        } else if kind == "unknown" {
+            assert_eq!(
+                output,
+                "Unpaired Other. To use it here again, pair it again.\n"
+            );
         } else {
-            assert_eq!(output, format!("Unpaired {name}.\n"), "{output}");
+            let enter = if kind == "phone" {
+                "scan it on the phone"
+            } else {
+                "paste it in the app"
+            };
+            assert_eq!(output, format!("Unpaired {name}. To use it here again, show a new code with `ck callosum pair --qr --class {kind}` and {enter}.\n"));
         }
     }
 }
@@ -167,14 +188,18 @@ async fn unpair_fingerprint_wins_over_a_device_named_like_it() {
 #[tokio::test]
 async fn unpair_ambiguous_name_lists_choices_and_never_unpairs() {
     let ops = FakeOps::new(serde_json::json!([
-        {"fingerprint": MAC_FP, "name": "Twin", "device_class": "computer"},
-        {"fingerprint": PHONE_FP, "name": "Twin", "device_class": "phone"},
+        {"fingerprint": MAC_FP, "name": "Twin", "device_class": "computer", "last_seen_unix_ms": null},
+        {"fingerprint": PHONE_FP, "name": "Twin", "device_class": "phone", "tunnel": "established", "last_seen_unix_ms": 1},
     ]));
     let (result, output, _) = run_case(&ops, "Twin", false, false, true, "yes\n").await;
     let error = result.unwrap_err();
-    assert!(error.message.contains("Twin"), "{}", error.message);
-    assert!(error.message.contains(MAC_FP), "{}", error.message);
-    assert!(error.message.contains(PHONE_FP), "{}", error.message);
+    assert_eq!(error.kind, CliErrorKind::Usage);
+    for choice in [
+        format!("Twin ({MAC_FP}, not seen since Connected Devices started)"),
+        format!("Twin ({PHONE_FP}, connected now)"),
+    ] {
+        assert!(error.message.contains(&choice), "{}", error.message);
+    }
     assert!(
         error.message.contains("pass the fingerprint"),
         "{}",
@@ -186,6 +211,9 @@ async fn unpair_ambiguous_name_lists_choices_and_never_unpairs() {
         vec![("callosum.devices_read".into(), serde_json::json!({}))],
         "an ambiguous name must stop before callosum.unpair"
     );
+    let (result, _, _) = run_case(&ops, PHONE_FP, false, false, true, "yes\n").await;
+    result.unwrap();
+    assert_eq!(ops.calls().last().unwrap().1["fingerprint"], PHONE_FP);
 }
 
 #[tokio::test]
@@ -354,7 +382,7 @@ async fn unpair_filters_control_and_disguising_characters_from_names_everywhere(
         "name must not add lines: {notices:?}"
     );
     assert!(notices.contains(&expected_name), "{notices}");
-    assert_eq!(output, format!("Unpaired {expected_name}.\n"));
+    assert_eq!(output, format!("Unpaired {expected_name}. To use it here again, show a new code with `ck callosum pair --qr --class phone` and scan it on the phone.\n"));
 
     let ops = FakeOps::new(devices);
     let (result, output, _) = run_case(&ops, PHONE_FP, true, true, false, "").await;
@@ -429,6 +457,27 @@ fn devices_with_added_ones() -> Value {
 }
 
 const ADDED_NOTICE: &str = "It added Alfonso on laptop and Phone here. They stay paired. If you no longer trust them, unpair them too: ck callosum unpair <name>\n";
+
+#[tokio::test]
+async fn unpair_warns_about_the_chosen_hub_before_confirmation_and_with_yes() {
+    let mut ops = FakeOps::new(devices_with_added_ones());
+    ops.hub = serde_json::json!({"fingerprint": MAC_FP});
+    let warning = "Lost laptop is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n";
+
+    let (result, _, notices) = run_case(&ops, MAC_FP, false, false, true, "yes\n").await;
+    result.unwrap();
+    assert!(notices.ends_with(&format!("{warning}{ADDED_NOTICE}Type yes to unpair: ")));
+
+    let (result, output, notices) = run_case(&ops, MAC_FP, true, true, false, "").await;
+    result.unwrap();
+    assert_eq!(notices, format!("{warning}{ADDED_NOTICE}"));
+    let reply: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(reply["fingerprint"], MAC_FP);
+
+    let (result, _, notices) = run_case(&ops, PHONE_FP, true, false, false, "").await;
+    result.unwrap();
+    assert!(notices.is_empty());
+}
 
 /// The devices that a computer added stay paired when it is unpaired, so the
 /// person reads their names before answering.

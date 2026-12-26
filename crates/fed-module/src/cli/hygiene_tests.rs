@@ -605,3 +605,28 @@ fn the_page_says_to_unpair_a_device_that_was_replaced() {
     }
     assert!(!advice.contains("roster retire"), "{advice}");
 }
+
+#[test]
+fn the_page_says_where_to_stop_alerts_after_removing_a_computer_on_a_phone() {
+    let page = include_str!("../../../../docs/module/callosum.md");
+    let (_, unpair) = page.split_once("- **Unpair a device here.**").unwrap();
+    let (unpair, _) = unpair.split_once("\n- **").unwrap();
+    let advice = unpair.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(advice.contains("If you remove a computer on your phone, that computer still sends alerts to the phone. To stop the alerts, unpair the phone on that computer, too."));
+}
+
+#[test]
+fn the_page_says_to_move_the_hub_before_unpairing_or_removing_it() {
+    let page = include_str!("../../../../docs/module/callosum.md");
+    let (_, section) = page.split_once("### Remove a device\n").unwrap();
+    let (section, _) = section.split_once("\n### ").unwrap();
+    let (unpair, remove) = section
+        .split_once("- **Remove a device from your account.**")
+        .unwrap();
+    for (advice, verb) in [(unpair, "unpairing"), (remove, "removing")] {
+        let advice = advice.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(advice.contains(&format!(
+            "If you're {verb} your main computer, run `ck hub move <a computer that stays>` first."
+        )));
+    }
+}

@@ -313,7 +313,10 @@ run `ck setup --uninstall` on the old computer now.
 
 ### Remove a device
 
-- **Unpair a device here.** From the terminal, run `ck callosum unpair
+- **Unpair a device here.** If you're unpairing your main computer, run
+  `ck hub move <a computer that stays>` first. Without a main computer, your
+  computers don't share rooms, Fonso moves or memories.
+  From the terminal, run `ck callosum unpair
   <device>` with a paired computer's, phone's, simulator's or desktop app's
   name or 32-character fingerprint. If two devices share a name, pass the
   fingerprint. It shows the device's name, kind and fingerprint and explains
@@ -334,11 +337,14 @@ run `ck setup --uninstall` on the old computer now.
   says so. On an unpaired computer, unpair this one there too, or pair them
   again. In the desktop app, open **Computers**, expand the computer, and
   press **Unpair**, then **Press again to unpair**.
-- **Remove a device from your account.** A computer has two keys in your account,
-  and neither leaves with the other: its account key, and the key of Connected
-  Devices. Phones and Alfonso have only the key of Connected Devices. For a
-  computer, take out the account key first: run `ck account devices list`, then
-  `ck account devices remove <key ID>`.
+  If you remove a computer on your phone, that computer still sends alerts to
+  the phone. To stop the alerts, unpair the phone on that computer, too.
+- **Remove a device from your account.** If you're removing your main computer,
+  run `ck hub move <a computer that stays>` first. A computer has two keys in
+  your account, and neither leaves with the other: its account key, and the key
+  of Connected Devices. Phones and Alfonso have only the key of Connected Devices.
+  For a computer, take out the account key first: run `ck account devices list`,
+  then `ck account devices remove <key ID>`.
 
   For every device, run `ck callosum devices list` to see the devices in your
   account, as this computer last heard. Then run `ck
