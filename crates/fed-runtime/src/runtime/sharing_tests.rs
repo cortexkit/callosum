@@ -225,7 +225,10 @@ async fn a_failed_read_of_a_computers_switches_is_tried_again() {
     unknown();
     assert!(retry(), "the table is still away");
     // Another list of modules changes nothing about it.
-    install(&f, &[hub_entry(&[signup]), entry("notes", &[signup], None, true)]);
+    install(
+        &f,
+        &[hub_entry(&[signup]), entry("notes", &[signup], None, true)],
+    );
     unknown();
     db.execute_batch("ALTER TABLE peer_sharing_away RENAME TO peer_sharing")
         .unwrap();

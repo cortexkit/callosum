@@ -656,9 +656,7 @@ async fn remote_providers_tells_an_unknown_module_list_from_an_empty_one() {
     remote_providers_register_test_peer(&runtime, peer_key, admission);
     let generation = harness.admission.session_generation().unwrap();
     let nothing = provider_catalog_body(vec![]);
-    live.process_catalog(generation, 1, &nothing)
-        .await
-        .unwrap();
+    live.process_catalog(generation, 1, &nothing).await.unwrap();
     live.wait_for_provider_reconcile_quiescence().await;
     assert_eq!(row().await, (serde_json::json!([]), None));
     harness.cleanup();
