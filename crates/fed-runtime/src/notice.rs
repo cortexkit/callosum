@@ -211,7 +211,10 @@ mod tests {
         let notice = attention("a phone registered a new approval key", "k".into());
 
         post(store, &module, notice.clone()).await;
-        assert_eq!(store.waiting_notices().unwrap(), std::slice::from_ref(&notice));
+        assert_eq!(
+            store.waiting_notices().unwrap(),
+            std::slice::from_ref(&notice)
+        );
         module.tried.notified().await;
 
         // The program starts anew: only the store knows the notice.
