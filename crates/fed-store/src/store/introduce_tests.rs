@@ -554,6 +554,29 @@ fn an_introducer_cannot_fill_the_store() {
     assert_eq!(open(0), ACCOUNT, "a known one is still answered");
 }
 
+/// Signed out, this computer has no device list. That says nothing about the other computer,
+/// so the introduction waits, and goes on when the list is back.
+#[test]
+fn an_introduction_waits_while_this_computer_has_no_device_list() {
+    for (allows, before) in [(ALL, State::Accepted), (PairingAllows::default(), PERSON)] {
+        let (mut rig, a, c, at) = receiver_with(allows);
+        assert_eq!(rig.open(at, c, &machine(0xc0)), before);
+        rig.fixture.clear_account_binding();
+        rig.sql("DELETE FROM qr_account_snapshot", &[]);
+        assert_eq!(rig.commit(at).state, ACCOUNT);
+        assert_eq!(rig.open(at, c, &machine(0xc0)), ACCOUNT);
+        assert!(!rig.paired(c));
+
+        rig.fixture.change_account("account-a", "11");
+        assert_eq!(rig.open(at, c, &machine(0xc0)), ACCOUNT, "no list yet");
+        rig.list(&[a, c]);
+        assert_eq!(rig.open(at, c, &machine(0xc0)), before);
+        // With a list, its absence there is an answer.
+        rig.list(&[a]);
+        assert_eq!(rig.open(at, c, &machine(0xc0)), refused(Refused::Removed));
+    }
+}
+
 #[test]
 fn an_introduction_ends_after_thirty_days() {
     let (rig, _, c, at) = receiver();

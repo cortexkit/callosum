@@ -39,6 +39,8 @@ mod lanes_tests;
 mod membership_tests;
 #[path = "publish_tests.rs"]
 mod publish_tests;
+#[path = "reading_tests.rs"]
+mod reading_tests;
 #[path = "removed_tests.rs"]
 mod removed_tests;
 #[path = "service_reads_tests.rs"]
@@ -540,6 +542,10 @@ impl Fixture {
             changed: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            health: Arc::default(),
+            reading: Mutex::default(),
+            unknown_kinds: Mutex::default(),
+            outbox_unread: reading::HourlyWarning::default(),
         });
         carrier.set_fleet(Ok(Some(fleet.into())));
         Self {

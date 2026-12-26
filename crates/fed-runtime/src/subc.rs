@@ -160,6 +160,7 @@ pub struct CatalogClient {
     fleet_guards: tokio::sync::watch::Sender<crate::fleet_carrier::Guards>,
     approvals_takes_taps: tokio::sync::watch::Sender<bool>,
     entorhinal_registration: tokio::sync::watch::Sender<Option<serde_json::Value>>,
+    agent_coordination: tokio::sync::watch::Sender<Option<serde_json::Value>>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -669,6 +670,27 @@ fn parse_phone_operations(
     )
 }
 
+/// Tell the watchers of one module that its registration changed. `catalog.watch` reports only
+/// a generation, so compare the module's entry after the list was read. Changes of other modules
+/// then wake nobody.
+fn publish_registration(
+    watchers: &tokio::sync::watch::Sender<Option<serde_json::Value>>,
+    entries: &[CatalogEntry],
+    module: &str,
+) {
+    let next = entries
+        .iter()
+        .find(|entry| entry.module_id == module)
+        .and_then(|entry| serde_json::to_value(entry).ok());
+    watchers.send_if_modified(|previous| {
+        if *previous == next {
+            return false;
+        }
+        *previous = next;
+        true
+    });
+}
+
 impl CatalogClient {
     pub fn new(connection_file_path: &Path) -> Self {
         Self {
@@ -684,6 +706,7 @@ impl CatalogClient {
             fleet_guards: Default::default(),
             approvals_takes_taps: Default::default(),
             entorhinal_registration: Default::default(),
+            agent_coordination: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -704,6 +727,7 @@ impl CatalogClient {
             fleet_guards: Default::default(),
             approvals_takes_taps: Default::default(),
             entorhinal_registration: Default::default(),
+            agent_coordination: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -848,7 +872,16 @@ impl CatalogClient {
             };
         self.publish_fleet_guards(crate::fleet_carrier::guard_registry(&modules));
         self.publish_approvals_takes_taps(crate::fleet_carrier::approvals_takes_taps(&modules));
-        self.publish_entorhinal_registration(&modules);
+        publish_registration(
+            &self.entorhinal_registration,
+            &modules,
+            crate::fleet_carrier::ENTORHINAL_MODULE,
+        );
+        publish_registration(
+            &self.agent_coordination,
+            &modules,
+            crate::notice::AGENT_COORDINATION,
+        );
         let mut next = if cache.provider == provider
             && !reconnected
             && cache
@@ -1062,20 +1095,9 @@ impl CatalogClient {
         self.entorhinal_registration.subscribe()
     }
 
-    fn publish_entorhinal_registration(&self, entries: &[CatalogEntry]) {
-        // catalog.watch reports only a generation. Compare Entorhinal's entry
-        // after the list read so unrelated module changes do not wake the carrier.
-        let next = entries
-            .iter()
-            .find(|entry| entry.module_id == crate::fleet_carrier::ENTORHINAL_MODULE)
-            .and_then(|entry| serde_json::to_value(entry).ok());
-        self.entorhinal_registration.send_if_modified(|previous| {
-            if *previous == next {
-                return false;
-            }
-            *previous = next;
-            true
-        });
+    /// Changes when Agent Coordination starts, stops or restarts.
+    pub fn agent_coordination(&self) -> crate::notice::Registration {
+        self.agent_coordination.subscribe()
     }
 
     pub(crate) fn phone_declarations_incomplete(&self) -> bool {
@@ -3032,7 +3054,7 @@ impl PeerDispatch {
         }
         let notices = Arc::new(crate::config_consent::ManagementService::new(
             Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
-            "prefrontal",
+            crate::notice::AGENT_COORDINATION,
         ));
         keys.serve(
             peer,
@@ -7537,6 +7559,7 @@ pub(crate) mod tests {
     async fn fleet_carrier_catalog_wakes_only_on_entorhinal_changes() {
         let mut unrelated = phone_declaration_entry();
         unrelated.effective_declarations_digest = None;
+        unrelated.module_id = crate::notice::AGENT_COORDINATION.into();
         let mut entorhinal = unrelated.clone();
         entorhinal.module_id = crate::fleet_carrier::ENTORHINAL_MODULE.into();
         let mut changed_entorhinal = entorhinal.clone();
@@ -7554,11 +7577,15 @@ pub(crate) mod tests {
         ])
         .await;
         let mut changes = client.entorhinal_registration();
+        let agents = client.agent_coordination();
         client.list().await.unwrap();
         assert!(changes.has_changed().unwrap());
         assert!(changes.borrow_and_update().is_some());
+        assert!(!agents.has_changed().unwrap());
         client.list().await.unwrap();
         assert!(!changes.has_changed().unwrap());
+        assert!(agents.has_changed().unwrap());
+        assert!(agents.borrow().is_some());
         client.list().await.unwrap();
         assert!(changes.has_changed().unwrap());
         assert!(changes.borrow_and_update().is_some());

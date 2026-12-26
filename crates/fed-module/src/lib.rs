@@ -11,10 +11,11 @@ pub use fed_runtime::{
     admission, computer_pairing, computers_read, config_consent, consent_key, consent_statement,
     cpair_runtime, device_approvals, device_names, devices_read, devices_watch, doctor,
     effect_status_list, fleet_carrier, forwarder, hub, leaf_bridge, ledger, local_approval_key,
-    management_watch, pair_join, paired_devices_read, pairing_qr, peer_keys, presence, rdv_control,
-    rdv_pending, rdv_relay, rdv_renew, reachability, reexport, remote_pair_runtime, remote_pairing,
-    remote_pairing_batch, remote_providers, roster, runtime, secret_ops, secret_source, settings,
-    sharing, signing_keys, subc, tap_key, trust_management, vault_approval_key, wake,
+    management_watch, notice, pair_join, paired_devices_read, pairing_qr, peer_keys, presence,
+    rdv_control, rdv_pending, rdv_relay, rdv_renew, reachability, reexport, remote_pair_runtime,
+    remote_pairing, remote_pairing_batch, remote_providers, roster, runtime, secret_ops,
+    secret_source, settings, sharing, signing_keys, subc, tap_key, trust_management,
+    vault_approval_key, wake,
 };
 pub use fed_runtime::{
     admission_facts_depth, admission_facts_size, assert_admission_facts_budget,

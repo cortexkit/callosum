@@ -1320,11 +1320,7 @@ impl RendezvousRuntime {
             mut answer,
         } = withdrawal;
         if removed {
-            admission.notice_machine(
-                Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
-                &key.fingerprint(),
-                "unpaired",
-            );
+            admission.notice_machine(&self.shared, &key.fingerprint(), "unpaired");
         }
         {
             let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
@@ -4189,11 +4185,7 @@ impl RendezvousRuntime {
                 .get(&pubkey)
                 .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
             if let Some((admission, control)) = target {
-                admission.notice_machine(
-                    Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
-                    &pubkey.fingerprint(),
-                    "unpaired",
-                );
+                admission.notice_machine(&self.shared, &pubkey.fingerprint(), "unpaired");
                 admission.publish_roster_downgrade(withdrawal.clone());
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }

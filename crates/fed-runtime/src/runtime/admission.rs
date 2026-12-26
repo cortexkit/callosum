@@ -211,6 +211,7 @@ impl PeerAdmission {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             machine_scopes: StdMutex::default(),
+            module_list: StdMutex::default(),
             offline_at_service: AtomicBool::new(false),
             state: StdMutex::new(PeerAdmissionState {
                 away_since_ms: None,

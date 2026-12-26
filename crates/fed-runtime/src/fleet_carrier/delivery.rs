@@ -52,6 +52,7 @@ impl FleetCarrier {
                     self.drive_outbox(),
                     self.drive_republish(),
                     self.drive_lines(),
+                    self.watch_reading(),
                     self.track_keys(),
                     self.membership.run(),
                 );
@@ -244,6 +245,7 @@ impl FleetCarrier {
                     if bucket.link(&lease.id) != link {
                         return Err("the hub connection changed before the cut".into());
                     }
+                    self.records_read();
                     let inventory = (cuts, inventory.clone());
                     let start = CutStart { footing, resyncs };
                     self.record_cut(&lease, &registrations, cut, inventory, start)
@@ -257,7 +259,10 @@ impl FleetCarrier {
                     () = lease.cancelled.cancelled() => continue,
                     result = run => match result {
                         Ok(()) => continue,
-                        Err(error) => log_records_watch_end(&error),
+                        Err(error) => {
+                            log_records_watch_end(&error);
+                            self.records_unread(&error);
+                        }
                     },
                 }
             }
@@ -409,11 +414,14 @@ impl FleetCarrier {
                 // removals have to be answered as well.
                 return Ok(());
             }
+            self.note_unread_removals(sweep.unread_removal.as_deref());
             let mut wake = Instant::now() + sweep.next_check;
             if let Some(next) = now.next_check() {
                 wake = wake.min(swept_at + next);
             }
-            let tells_caught_up = footing.allows_caught_up(&now)
+            // The receivers would let permissions count again that the unread change ends.
+            let tells_caught_up = sweep.unread_removal.is_none()
+                && footing.allows_caught_up(&now)
                 && removals.is_none_or(|removals| removals == KeptRemovals::InReading);
             let mut offered = by_guard(sweep.deliveries);
             let mut for_others = by_guard(sweep.for_others);

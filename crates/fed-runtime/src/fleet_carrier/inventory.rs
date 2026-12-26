@@ -15,7 +15,10 @@ use subc_protocol::fleet_settings::FleetDeliverRecord;
 
 use super::{
     keybook::FleetKeyBook,
-    protocol::{decode_record, is_removal, prefilter, Decision, Meta, CLOCK_SKEW_MS, PERMISSIONS},
+    protocol::{
+        decode_record, is_known_kind, is_removal, key_takes_away, prefilter, unread_kind, Decision,
+        Meta, CLOCK_SKEW_MS, PERMISSIONS,
+    },
     settings::{self, SettingDelivery, SettingsSweep},
     BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
 };
@@ -34,6 +37,8 @@ struct Checked {
     rejected: bool,
     /// Counted in health as dropped.
     dropped: bool,
+    /// The kind that a refused container names, if only its form is the reason.
+    unread_kind: Option<String>,
     record: Option<CheckedRecord>,
     /// A verified daemon setting in the form the daemon takes.
     wire: Option<FleetDeliverRecord>,
@@ -215,6 +220,8 @@ pub(super) struct Sweep {
     pub settings: SettingsSweep,
     pub next_check: Duration,
     pub changed: bool,
+    /// The key of a revoke or deny that this version can't read.
+    pub unread_removal: Option<String>,
 }
 
 #[derive(Clone)]
@@ -284,6 +291,17 @@ impl FleetCarrier {
             .map_err(|error| error.to_string())?;
         let mut denies = BTreeMap::new();
         for (key, slots) in &inventory.slots {
+            // A broken copy beside a genuine record hides nothing.
+            if slots.iter().all(Slot::rejected) {
+                let kinds = slots.iter().filter_map(|slot| slot.checked.as_ref());
+                for kind in kinds.filter_map(|checked| checked.unread_kind.as_deref()) {
+                    if key_takes_away(key) {
+                        sweep.unread_removal.get_or_insert_with(|| key.clone());
+                    } else if !is_known_kind(kind) {
+                        self.note_unknown_kind(kind);
+                    }
+                }
+            }
             for slot in slots {
                 let checked = slot.checked.as_ref().expect("every slot was checked");
                 if let Some(recheck) = checked.recheck_at_ms {
@@ -402,6 +420,7 @@ impl FleetCarrier {
             outcome,
             rejected: true,
             dropped,
+            unread_kind: None,
             record: None,
             wire: None,
             removal: None,
@@ -409,7 +428,10 @@ impl FleetCarrier {
             recheck_at_ms: None,
         };
         let Some(record) = record else {
-            return Ok(rejected(outcome, dropped));
+            return Ok(Checked {
+                unread_kind: unread_kind(outcome, lease, bytes),
+                ..rejected(outcome, dropped)
+            });
         };
         if bucket_key(&record).ok().as_deref() != Some(key) {
             return Ok(rejected("wrong_slot", true));
@@ -439,6 +461,7 @@ impl FleetCarrier {
             outcome,
             rejected: false,
             dropped: false,
+            unread_kind: None,
             wire,
             removal,
             for_others: matches!(named, Some(Decision::Deliver(_))),

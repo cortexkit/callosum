@@ -61,6 +61,8 @@ impl Default for HealthState {
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             listen_failure: std::sync::Mutex::new(None),
             spare_port: std::sync::Mutex::new(None),
+            records_unread_since: std::sync::Mutex::new(None),
+            removal_unread: AtomicBool::new(false),
             bus_publish: StdMutex::default(),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
@@ -275,7 +277,7 @@ pub(super) struct HealthIssues {
     /// the status: it takes the update back if a module that was `ok` before stays
     /// `degraded` after it. A sentence that an older version didn't have would
     /// otherwise undo every update that brings it.
-    notes: [Option<Cow<'static, str>>; 3],
+    notes: [Option<Cow<'static, str>>; 5],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -334,6 +336,20 @@ pub(super) fn unpaired_again_note(devices: usize) -> Option<String> {
 fn spare_port_note(taken: u16, used: u16) -> String {
     format!("port {taken} is taken on this computer, so Connected Devices listens on port {used}")
 }
+
+/// The health note while nobody could read for long what the other computers changed.
+fn records_unread_note(since_ms: u64) -> String {
+    format!(
+        "permission changes from your other computers can't be read since {}",
+        fed_core::time::card_time_utc(&since_ms.to_string())
+    )
+}
+
+/// The health note for a removal that a computer with a newer version made. Shared
+/// permissions count here only as far as their receivers can do without it.
+const REMOVAL_UNREAD: &str =
+    "a permission was taken away in a form this version can't read; update CortexKit on this \
+     computer";
 
 /// The listen address that could not be opened, kept for health.
 pub(super) struct ListenFailure {
@@ -1262,6 +1278,16 @@ impl HealthState {
         });
     }
 
+    /// Since when changes of shared permissions can't be read, once people should know it.
+    pub(crate) fn set_records_unread_since(&self, since_ms: Option<u64>) {
+        *crate::lock_poison::lock(&self.records_unread_since) = since_ms;
+    }
+
+    /// Returns what was set before.
+    pub(crate) fn set_removal_unread(&self, unread: bool) -> bool {
+        self.removal_unread.swap(unread, Ordering::Relaxed)
+    }
+
     /// Record that the configured port was taken at startup, so this computer uses another
     /// one. A firewall rule has to name that one, so health says it until a restart.
     pub(crate) fn set_spare_port(&self, taken: u16, used: u16) {
@@ -1869,6 +1895,9 @@ impl HealthState {
             .map(|failure| Cow::Owned(failure.reason.clone()));
         let spare_port = crate::lock_poison::lock(&self.spare_port)
             .map(|(taken, used)| spare_port_note(taken, used));
+        let records_unread =
+            crate::lock_poison::lock(&self.records_unread_since).map(records_unread_note);
+        let removal_unread = self.removal_unread.load(Ordering::Relaxed);
         let bus_unreachable = self.bus_unreachable_duration().map(|elapsed| {
             let minutes = elapsed.as_secs() / 60;
             let unit = if minutes == 1 { "minute" } else { "minutes" };
@@ -1919,6 +1948,8 @@ impl HealthState {
                 unpaired_again.map(Cow::Owned),
                 retirements_unreadable.then_some(Cow::Borrowed(RETIREMENTS_UNREADABLE)),
                 spare_port.map(Cow::Owned),
+                removal_unread.then_some(Cow::Borrowed(REMOVAL_UNREAD)),
+                records_unread.map(Cow::Owned),
             ],
         }
     }

@@ -134,6 +134,9 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
             (DEVICE_LIST_IS_WHOLE, true.into()),
         ])
         .unwrap();
+    store
+        .keep_notice(&serde_json::json!({"title": "a notice", "key": "k"}))
+        .unwrap();
     drop(store);
 
     let export = export_trust_document(&source.join("store.db")).unwrap();

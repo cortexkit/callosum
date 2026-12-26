@@ -8,7 +8,7 @@ use crate::store::{
     RdvPairingConfirmationOutcome,
 };
 use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 #[path = "consent_key_android_tests.rs"]
 mod android;
@@ -384,7 +384,12 @@ async fn a_failed_notice_never_undoes_the_replacement() {
     fixture.call(register(&public_key(1)), &notices).await;
     let replacement = public_key(2);
     assert!(fixture.call(register(&replacement), &notices).await.0);
-    assert_eq!(notices.posted.lock().unwrap().len(), 1);
+    let posted = notices.posted.lock().unwrap()[0].1.clone();
+    assert_eq!(
+        fixture.store.waiting_notices().unwrap(),
+        [posted],
+        "the person still has to hear of it"
+    );
     let (ok, mut reply) = fixture.call(status(), &notices).await;
     normalize_fleet_time(&mut reply, 100);
     assert_eq!(

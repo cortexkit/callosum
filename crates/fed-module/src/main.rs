@@ -1387,6 +1387,12 @@ async fn run_module(
     router
         .remote_pairing()
         .configure_notices(shared.dispatch.clone());
+    tokio::spawn(fed_module::notice::deliver_waiting(
+        store.clone(),
+        shared.dispatch.clone(),
+        shared.catalog.agent_coordination(),
+        shutdown.clone(),
+    ));
     let serving_drain = Arc::clone(shared.health.serving_drain());
     router
         .remote_pairing()

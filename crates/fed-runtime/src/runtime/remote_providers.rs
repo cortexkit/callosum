@@ -4,6 +4,9 @@ use super::*;
 pub(crate) struct Registrations {
     endpoints: StdMutex<HashMap<(String, String), std::sync::Weak<Registration>>>,
     revision: StdMutex<crate::remote_providers::Revision>,
+    /// The stored module list of every computer that was paired at the start has been
+    /// looked for.
+    all_tried: std::sync::atomic::AtomicBool,
 }
 
 struct Registration(Arc<ReexportHandler>);
@@ -56,6 +59,10 @@ impl Registrations {
 }
 
 impl RendezvousRuntime {
+    pub(crate) fn health(&self) -> &Arc<HealthState> {
+        &self.shared.health
+    }
+
     /// Whether `peer` has a session now, and when we last heard from it.
     pub fn peer_connection(&self, peer: PublicKey) -> crate::computers_read::Connection {
         let connected = self
@@ -68,6 +75,31 @@ impl RendezvousRuntime {
             connected,
             last_seen_ms: self.shared.health.peer_last_seen_ms(peer),
         }
+    }
+
+    /// Whether the inventory can be told. After a start it can't until the task of each
+    /// paired computer has looked for its stored module list: until then every computer
+    /// would seem to offer nothing. A computer that is paired later only has no known
+    /// modules for a moment, and the watches that are open go on.
+    pub(crate) fn remote_providers_ready(&self) -> bool {
+        let all_tried = &self.shared.dispatch.remote_provider_registrations.all_tried;
+        if all_tried.load(Ordering::Acquire) {
+            return true;
+        }
+        let admissions: Vec<_> = self
+            .peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|peer| Arc::clone(&peer.admission))
+            .collect();
+        let ready = admissions.iter().all(|admission| {
+            !admission.is_computer() || admission.module_list() != away::ModuleList::NotTried
+        });
+        if ready {
+            all_tried.store(true, Ordering::Release);
+        }
+        ready
     }
 
     pub(crate) fn remote_providers_read(&self) -> Result<serde_json::Value, StoreError> {
@@ -125,8 +157,13 @@ impl RendezvousRuntime {
             let away_since_ms = admission
                 .and_then(|admission| admission.computer_away_since_ms(None))
                 .map(|since| since.to_string());
+            let modules = modules.get(&fingerprint).cloned().unwrap_or_default();
+            let modules_known = admission.map_or(!modules.is_empty(), |admission| {
+                admission.module_list() == away::ModuleList::Known
+            });
             computers.push(crate::remote_providers::Computer {
-                modules: modules.get(&fingerprint).cloned().unwrap_or_default(),
+                modules,
+                modules_known: (!modules_known).then_some(false),
                 fingerprint,
                 box_id,
                 name,

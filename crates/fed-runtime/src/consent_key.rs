@@ -11,7 +11,6 @@
 //! of the status read, and are admitted and served here with the others.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::StoreError;
@@ -36,9 +35,6 @@ pub const REMOVE_OPERATION: &str = "callosum.consent_key_remove";
 /// The fixed list of operations admitted without an exposure entry.
 pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] =
     &[REGISTER_OPERATION, STATUS_OPERATION, REMOVE_OPERATION];
-
-/// Bound on posting the replacement notice to Core.
-const NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Whether a call names an operation of a device's first or second key.
 pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
@@ -344,8 +340,9 @@ impl ConsentKeys {
             "a phone sent its approval key");
         if outcome == ConsentKeyRegistration::Replaced {
             let peer_name = peer_name.to_owned();
+            let store = Arc::clone(&self.store);
             let notice = async move {
-                post_replacement_notice(notices.as_ref(), peer, &peer_name).await;
+                post_replacement_notice(&store, notices.as_ref(), peer, &peer_name).await;
             };
             // The key is stored, and the phone may need it for a prompt that
             // is on its screen now. Don't make it wait for the notice.
@@ -446,25 +443,21 @@ async fn remove(
     }
 }
 
-/// Tell the person a device replaced its approval key. Best effort: the
-/// registration has already committed, and a notice that can't be posted is
-/// logged, never undone. The notice key is per device, so a later replacement
-/// updates the same notice.
+/// Tell the person a device replaced its approval key. The registration has
+/// already committed, and a failed post never undoes it. The notice key is per
+/// device, so a later replacement updates the same notice.
 pub(crate) async fn post_replacement_notice(
+    store: &Arc<FedStore>,
     notices: &dyn ModuleService,
     peer: PublicKey,
     peer_name: &str,
 ) {
     let device = peer.fingerprint();
-    let params = crate::notice::attention(
+    let notice = crate::notice::attention(
         &format!("{peer_name} registered a new approval key"),
         format!("consent-key:{device}"),
     );
-    if let Err(error) = notices.call("notice.post", params, NOTICE_TIMEOUT).await {
-        tracing::warn!(target: "consent",
-            code = error.code.as_deref().unwrap_or("none"),
-            "could not post the approval key replacement notice");
-    }
+    crate::notice::post(store, notices, notice).await;
 }
 
 fn respond(value: Value) -> DispatchOutcome {

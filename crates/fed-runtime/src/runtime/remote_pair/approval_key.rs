@@ -517,8 +517,9 @@ impl RemotePairHub {
                     ) {
                         let store = Arc::clone(&self.store);
                         self.spawn_tracked(async move {
+                            let named = Arc::clone(&store);
                             let name = run_blocking("approval key replacement name", move || {
-                                store.paired_device_name(device)
+                                named.paired_device_name(device)
                             })
                             .await
                             .ok()
@@ -526,6 +527,7 @@ impl RemotePairHub {
                             .flatten()
                             .unwrap_or_else(|| device.fingerprint());
                             crate::consent_key::post_replacement_notice(
+                                &store,
                                 notices.as_ref(),
                                 device,
                                 &name,

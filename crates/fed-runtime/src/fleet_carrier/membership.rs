@@ -4,7 +4,7 @@ use serde::{de::Error as _, Deserialize, Deserializer};
 use serde_json::Value;
 use tokio::{sync::watch, time::MissedTickBehavior};
 
-use super::{protocol::id_hex, CALL_TIMEOUT};
+use super::{protocol::id_hex, reading::HourlyWarning, CALL_TIMEOUT};
 use crate::subc::{ConsumerDispatchShared, LocalManagementCall};
 
 pub(crate) const ENTORHINAL_MODULE: &str = "entorhinal";
@@ -130,6 +130,7 @@ pub(super) struct Membership {
     source: Arc<dyn HubMembersSource>,
     catalog: watch::Receiver<Option<Value>>,
     view: watch::Sender<Option<Arc<HubMembers>>>,
+    unread: HourlyWarning,
 }
 
 impl Membership {
@@ -141,6 +142,7 @@ impl Membership {
             source,
             catalog,
             view: watch::Sender::new(None),
+            unread: HourlyWarning::default(),
         }
     }
 
@@ -158,14 +160,21 @@ impl Membership {
 
     pub(super) async fn refresh(&self) {
         // An unavailable module or unusable reply is not a membership change.
-        if let Ok(next) = self.source.read_hub_members().await {
-            self.view.send_if_modified(|previous| {
-                if previous.as_deref() == Some(&next) {
-                    return false;
-                }
-                *previous = Some(Arc::new(next));
-                true
-            });
+        match self.source.read_hub_members().await {
+            Ok(next) => {
+                self.view.send_if_modified(|previous| {
+                    if previous.as_deref() == Some(&next) {
+                        return false;
+                    }
+                    *previous = Some(Arc::new(next));
+                    true
+                });
+            }
+            // A computer without this module has no list to read, which is no fault.
+            Err(error) if self.catalog.borrow().is_some() && self.unread.is_due() => {
+                tracing::warn!(target: "runtime", %error, "could not read which computers belong to the main computer; keeping the last list and trying again");
+            }
+            Err(_) => {}
         }
     }
 

@@ -650,6 +650,53 @@ async fn deferred_device_policy_reports_health_until_the_store_update_applies() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A person who hears "declined" pairs again, so only a successful look into the store may
+/// say that the pairing was withdrawn.
+#[tokio::test]
+async fn a_pairing_counts_as_withdrawn_only_if_the_store_says_so() {
+    let (root, shared) = catalog_test_shared("grant-publication-unreadable", Vec::new());
+    let key = DeviceKeypair::generate().unwrap().public();
+    shared
+        .store
+        .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let publisher = GrantPublisher::default();
+
+    crate::blocking::fault::arm_panic("check current pairing grant");
+    assert_eq!(
+        publisher.publish_granted_peer(&shared.store, key).await,
+        GrantPublication::TimedOut,
+        "nobody could look"
+    );
+    let database = rusqlite::Connection::open(shared.store.data_dir().join("store.db")).unwrap();
+    let rename = |from: &str, to: &str| {
+        database
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    rename("rdv_tombstones", "hidden_tombstones");
+    assert_eq!(
+        publisher.publish_granted_peer(&shared.store, key).await,
+        GrantPublication::TimedOut,
+        "the read failed"
+    );
+    rename("hidden_tombstones", "rdv_tombstones");
+
+    shared
+        .store
+        .roster_commit(key, RosterEntry::local(LocalTrust::Revoked, 0))
+        .unwrap();
+    assert_eq!(
+        publisher.publish_granted_peer(&shared.store, key).await,
+        GrantPublication::Withdrawn,
+        "it was unpaired"
+    );
+    drop(database);
+    shared.shutdown.cancel();
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
+
 #[tokio::test]
 async fn grant_publication_waits_for_configured_replacement_of_discovered_peer() {
     let (root, shared) = catalog_test_shared("grant-publication-promotion", Vec::new());

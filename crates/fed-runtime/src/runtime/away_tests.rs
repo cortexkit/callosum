@@ -755,6 +755,7 @@ async fn away_notices_use_live_scope_contract_replace_per_machine_and_drop_ended
         release_post: StdMutex::new(None),
         returned: Notify::new(),
     });
+    let (_modules, registration) = watch::channel(None);
     for index in 0..2 {
         harness.admission.track_machine_route(
             1,
@@ -762,9 +763,13 @@ async fn away_notices_use_live_scope_contract_replace_per_machine_and_drop_ended
             Some(&away_test_scope(index)),
         );
     }
-    harness
-        .admission
-        .spawn_machine_notice(client.clone(), "fingerprint", "Studio".into(), "away");
+    harness.admission.spawn_machine_notice(
+        client.clone(),
+        registration.clone(),
+        "fingerprint",
+        "Studio".into(),
+        "away",
+    );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if client.posts.lock().unwrap().len() == 2
@@ -784,9 +789,13 @@ async fn away_notices_use_live_scope_contract_replace_per_machine_and_drop_ended
     })
     .await
     .unwrap();
-    harness
-        .admission
-        .spawn_machine_notice(client.clone(), "fingerprint", "Studio".into(), "back");
+    harness.admission.spawn_machine_notice(
+        client.clone(),
+        registration.clone(),
+        "fingerprint",
+        "Studio".into(),
+        "back",
+    );
     tokio::time::timeout(Duration::from_secs(30), async {
         while client.posts.lock().unwrap().len() < 3 {
             tokio::task::yield_now().await;
@@ -813,6 +822,108 @@ async fn away_notices_use_live_scope_contract_replace_per_machine_and_drop_ended
         "“Studio” is back."
     );
     drop(posts);
+    harness.cleanup();
+}
+
+/// Agent Coordination while it can be busy. Keeps the text and the key of each post, and
+/// whether it was taken.
+#[derive(Default)]
+struct BusyNoticeClient {
+    busy: std::sync::atomic::AtomicBool,
+    posts: StdMutex<Vec<(String, String, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl crate::subc::LocalManagementCall for BusyNoticeClient {
+    async fn call_management(
+        &self,
+        _: &str,
+        body: Vec<u8>,
+        _: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let post: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let notice = &post["params"]["notice"];
+        let taken = !self.busy.load(Ordering::SeqCst);
+        self.posts.lock().unwrap().push((
+            notice["content"]["text"].as_str().unwrap().into(),
+            notice["idempotency_key"].as_str().unwrap().into(),
+            taken,
+        ));
+        if taken {
+            Ok(br#"{"result":{"status":"posted"}}"#.to_vec())
+        } else {
+            Err("not running".into())
+        }
+    }
+}
+
+impl BusyNoticeClient {
+    /// Wait for this many posts, and return them.
+    async fn posts(&self, count: usize) -> Vec<(String, String, bool)> {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let posts = self.posts.lock().unwrap().clone();
+                if posts.len() >= count {
+                    return posts;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("too few posts")
+    }
+}
+
+/// An agent that was told "away" hears "back", also if Agent Coordination was restarting when
+/// the computer came back.
+#[tokio::test]
+async fn an_agent_is_told_later_what_could_not_be_posted() {
+    let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Computer);
+    harness.admission.publish_roster_entry(entry);
+    harness.admission.track_machine_route(
+        1,
+        subc_client_rs::RouteHandle::detached(0, 1),
+        Some(&away_test_scope(0)),
+    );
+    let client = Arc::new(BusyNoticeClient::default());
+    let (modules, registration) = watch::channel(None);
+    let happens = |change| {
+        harness.admission.spawn_machine_notice(
+            client.clone(),
+            registration.clone(),
+            "fingerprint",
+            "Studio".into(),
+            change,
+        );
+    };
+    let appears = |state: &str| modules.send_replace(Some(serde_json::json!({"state": state})));
+    let back = "“Studio” is back.";
+
+    happens("away");
+    assert!(client.posts(1).await[0].2);
+    client.busy.store(true, Ordering::SeqCst);
+    happens("back");
+    let failed = client.posts(2).await[1].clone();
+    assert_eq!((failed.0.as_str(), failed.2), (back, false));
+    client.busy.store(false, Ordering::SeqCst);
+    appears("running");
+    let told = client.posts(3).await[2].clone();
+    assert_eq!(told, (failed.0, failed.1, true), "the same post again");
+
+    // It goes and comes back before the first of the two could be told. Only the present
+    // state is told, although "back" is also what the agent heard last.
+    client.busy.store(true, Ordering::SeqCst);
+    happens("away");
+    assert!(!client.posts(4).await[3].2);
+    client.busy.store(false, Ordering::SeqCst);
+    happens("back");
+    let posts = client.posts(5).await;
+    assert_eq!((posts[4].0.as_str(), posts[4].2), (back, true));
+    appears("restarted");
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.posts(5).await.len(), 5, "nothing is left to tell");
     harness.cleanup();
 }
 

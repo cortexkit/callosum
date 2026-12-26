@@ -439,6 +439,9 @@ pub struct HealthState {
     /// The configured port and the spare one in use, if the first was taken at
     /// startup.
     spare_port: std::sync::Mutex<Option<(u16, u16)>>,
+    /// Since when changes of shared permissions can't be read, once people should know.
+    records_unread_since: std::sync::Mutex<Option<u64>>,
+    removal_unread: AtomicBool,
     bus_publish: std::sync::Mutex<BusPublishHealth>,
     /// The mapping state and the last reachability verdict, written together
     /// from the same mapping-controller step.
@@ -1684,6 +1687,7 @@ struct AccessProjection {
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
     machine_scopes: StdMutex<away::MachineScopes>,
+    module_list: StdMutex<away::ModuleList>,
     /// The account service's last word about the device was that it is offline.
     /// Only the dialer uses this, to save a request for a relay that nobody
     /// would come to. It neither grants nor refuses anything.

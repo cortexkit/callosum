@@ -48,7 +48,8 @@ struct RegistryState {
     /// Devices whose choices could not be read.
     access_retries: BTreeSet<PublicKey>,
     /// Devices whose switches could not be read. Until that works, none of them
-    /// counts, so none of the modules shared by a switch can be called.
+    /// counts, and a computer hears "not ready" from every module that a switch can
+    /// share: after "not shared" it could throw away what a switch let it keep.
     approval_retries: BTreeSet<PublicKey>,
     access_profiles: Option<AccessProfiles>,
     /// Modules in the installed catalog; `None` before the first install. Until
@@ -111,26 +112,24 @@ fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTre
     let unavailable = approvals
         .iter()
         .filter(|(_, approval)| approval.enabled())
-        // Older catalogs can omit these automatic shares without making the
-        // whole module report "not ready".
         .filter(|((module, share), _)| {
-            !matches!(
+            let is_listed = state
+                .catalog_modules
+                .as_ref()
+                .is_some_and(|modules| modules.contains(module));
+            // An older version of these modules is listed without the automatic
+            // share, for good. That is an answer, unlike a module that isn't
+            // there at all.
+            let may_lack_it = matches!(
                 (module.as_str(), share.as_str()),
                 crate::sharing::HUB_MOVE_SHARE
                     | crate::sharing::ALFONSO_COORDINATION_SHARE
                     | crate::sharing::SPENDING_FIGURES_SHARE
                     | crate::sharing::BACKUP_JOIN_SHARE
-            )
+            );
+            !is_listed || (!may_lack_it && !state.declared_modules.contains(module))
         })
-        .map(|((module, _), _)| module)
-        .filter(|module| {
-            !state
-                .catalog_modules
-                .as_ref()
-                .is_some_and(|modules| modules.contains(*module))
-                || !state.declared_modules.contains(*module)
-        })
-        .cloned()
+        .map(|((module, _), _)| module.clone())
         .collect();
     (grants(&state.declarations, approvals), unavailable)
 }
@@ -371,7 +370,7 @@ impl SharingRegistry {
                     admission.set_catalog_inputs(
                         sharing
                             .is_some()
-                            .then(|| state.named_share_input(approvals)),
+                            .then(|| state.named_share_input(*key, &admission, approvals)),
                         access_changed.then(|| state.access_input(*key)),
                     );
                 }
@@ -436,7 +435,7 @@ impl SharingRegistry {
             }
         }
         admission.set_catalog_inputs(
-            Some(state.named_share_input(&loaded)),
+            Some(state.named_share_input(peer, admission, &loaded)),
             Some(state.access_input(peer)),
         );
         state
@@ -522,7 +521,8 @@ impl SharingRegistry {
             match current {
                 Ok((approvals, roster)) if roster == admission.roster_entry() => {
                     state.approval_retries.remove(&key);
-                    admission.set_catalog_inputs(Some(state.named_share_input(&approvals)), None);
+                    let shares = state.named_share_input(key, &admission, &approvals);
+                    admission.set_catalog_inputs(Some(shares), None);
                     state
                         .peers
                         .insert(key, (Arc::downgrade(&admission), approvals));
@@ -691,8 +691,22 @@ impl RegistryState {
             .map_or(&self.declarations, |offers| &offers.shares)
     }
 
-    fn named_share_input(&self, approvals: &Approvals) -> NamedShareInput {
-        let (live, unavailable) = projection(self, approvals);
+    fn named_share_input(
+        &self,
+        peer: PublicKey,
+        admission: &PeerAdmission,
+        approvals: &Approvals,
+    ) -> NamedShareInput {
+        let (live, mut unavailable) = projection(self, approvals);
+        let class = admission
+            .roster_entry()
+            .and_then(|entry| entry.device_class);
+        // Switches don't share anything with a phone or an app.
+        if self.approval_retries.contains(&peer) && !device_access::layered(class) {
+            let automatic = crate::sharing::AUTOMATIC_SHARES.iter();
+            unavailable.extend(automatic.map(|share| share.module.to_owned()));
+            unavailable.extend(self.declarations.keys().map(|(module, _)| module.clone()));
+        }
         let offered = self
             .offered_sharing
             .as_ref()
@@ -1052,7 +1066,8 @@ impl RendezvousRuntime {
             let admission = admission.upgrade();
             let approvals = approvals.clone();
             if let Some(admission) = admission {
-                admission.set_catalog_inputs(Some(state.named_share_input(&approvals)), None);
+                let shares = state.named_share_input(target.peer, &admission, &approvals);
+                admission.set_catalog_inputs(Some(shares), None);
             }
         }
         Ok(())
