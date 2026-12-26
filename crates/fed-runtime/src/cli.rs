@@ -89,6 +89,8 @@ pub enum CliErrorKind {
     InvalidAppExposeProfile,
     AccountKeyMismatch,
     AccountKeyUnproven,
+    /// A signed decision about a device may have counted.
+    Unconfirmed,
 }
 
 impl std::fmt::Display for CliError {

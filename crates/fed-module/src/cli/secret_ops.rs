@@ -8,7 +8,9 @@ use serde_json::json;
 use std::io::{BufRead, Write};
 
 fn ops_error((code, message): (String, String)) -> CliError {
-    if crate::trust_confirmation::speaks_to_person(&code) {
+    if crate::trust_confirmation::speaks_to_person(&code)
+        || message == crate::device_approvals::UNCONFIRMED
+    {
         return CliError::new(EXIT_FAILURE, message);
     }
     CliError::new(EXIT_FAILURE, format!("{code}: {message}"))
@@ -484,6 +486,16 @@ another device. Delete the file afterwards."
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
+
+    /// The person reads the sentence alone. Every other failure of the daemon keeps its code.
+    #[test]
+    fn an_unconfirmed_removal_is_shown_without_a_code() {
+        let shown =
+            |message: &str| ops_error(("fed_operation_failed".into(), message.into())).message;
+        let unconfirmed = crate::device_approvals::UNCONFIRMED;
+        assert_eq!(shown(unconfirmed), unconfirmed);
+        assert_eq!(shown("failed"), "fed_operation_failed: failed");
+    }
 
     struct Ops {
         calls: Mutex<Vec<(String, Value)>>,

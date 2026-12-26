@@ -1424,7 +1424,7 @@ fn a_signed_answer_without_a_reply_is_sent_once_more() {
         (
             "nothing says whether the decision counted",
             vec![ask(), lost(), refused(401, "revoked")],
-            Err("transport failed"),
+            Err("It may have counted"),
         ),
         (
             "neither does a refusal that can also follow the decision",
@@ -1433,7 +1433,7 @@ fn a_signed_answer_without_a_reply_is_sent_once_more() {
                 refused(503, "approval_unavailable"),
                 refused(503, "approval_unavailable"),
             ],
-            Err("transport failed"),
+            Err("It may have counted"),
         ),
         (
             "nor one that has nothing to do with it",
@@ -1442,12 +1442,12 @@ fn a_signed_answer_without_a_reply_is_sent_once_more() {
                 refused(503, "approval_unavailable"),
                 refused(401, "revoked"),
             ],
-            Err("transport failed"),
+            Err("It may have counted"),
         ),
         (
             "there is no third time",
             vec![ask(), lost(), lost()],
-            Err("transport failed"),
+            Err("It may have counted"),
         ),
         (
             "a full account is an answer",
@@ -1473,6 +1473,70 @@ fn a_signed_answer_without_a_reply_is_sent_once_more() {
         }
         assert_eq!(server.finish(), requests, "{what}");
     }
+}
+
+/// "It may have counted" is said only if a signed request can have arrived.
+#[test]
+fn a_decision_that_never_went_out_isnt_called_unconfirmed() {
+    let refusal = |status, code: &str| Failure::Refusal {
+        code: code.into(),
+        status,
+        retry: 0,
+    };
+    for (first, second, unconfirmed) in [
+        (Failure::Unsent, Failure::Unsent, false),
+        (Failure::Unsent, refusal(401, "revoked"), false),
+        (Failure::Unsent, Failure::Transport, true),
+        (Failure::Unsent, refusal(503, "approval_unavailable"), true),
+        (Failure::Transport, Failure::Unsent, true),
+        (Failure::Transport, refusal(401, "revoked"), true),
+        (Failure::Transport, refusal(409, "challenge_expired"), false),
+    ] {
+        let what = format!("{first:?}, then {second:?}");
+        let end = after_repeat(&first, second, false);
+        assert_eq!(matches!(end, Failure::Unconfirmed), unconfirmed, "{what}");
+    }
+
+    // The service is gone when the signed request should go out.
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let challenge = serde_json::to_string(&a_challenge(&v, &actor, "approve")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let service = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Before the answer, so that the next connection finds nobody.
+        drop(listener);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{challenge}",
+            challenge.len()
+        )
+        .unwrap();
+    });
+    let result = submit_enrollment_action(
+        &Http::new(&url).unwrap(),
+        "device-secret",
+        &actor,
+        &v,
+        "approve",
+    );
+    service.join().unwrap();
+    assert!(matches!(result, Err(Failure::Unsent)), "{result:?}");
 }
 
 /// `removal_conflict` says that the removal is stored. The person must not read
@@ -1504,7 +1568,7 @@ fn a_stored_removal_isnt_called_refused() {
             "authorize",
         );
         assert!(
-            matches!(result, Err(Failure::Transport)),
+            matches!(result, Err(Failure::Unconfirmed)),
             "{second}: {result:?}"
         );
         assert_eq!(server.finish(), 3);
@@ -1536,7 +1600,7 @@ fn a_repeated_removal_of_this_computer_isnt_called_refused() {
         ACCOUNT,
         Cursor::new(v.validate().unwrap()),
     );
-    assert!(matches!(result, Err(Failure::Transport)), "{result:?}");
+    assert!(matches!(result, Err(Failure::Unconfirmed)), "{result:?}");
     assert_eq!(server.finish(), 3);
 }
 
@@ -2668,7 +2732,11 @@ fn an_answer_about_another_enrollment_is_not_success() {
     assert!(answered(&pending, "approve", with_state("active")).is_ok());
     assert!(answered(&pending, "cancel", with_state("cancelled")).is_ok());
     // Still pending, or the other action's result.
-    assert!(answered(&pending, "approve", pending.clone()).is_err());
+    // The signed request arrived, so it may have counted.
+    assert!(matches!(
+        answered(&pending, "approve", pending.clone()),
+        Err(Failure::Unconfirmed)
+    ));
     assert!(answered(&pending, "cancel", with_state("active")).is_err());
     let mut other = with_state("active");
     other.enrollment_id = "01ARZ3NDEKTSV4RRFFQ69G5FB3".into();
@@ -4114,20 +4182,20 @@ mod join_flow {
 
         async fn remove_this_computer(h: &Harness) -> Value {
             let own = removal(&h.device, "pending");
-            call(
-                h,
-                crate::secret_ops::REMOVE,
-                json!({
-                    "target": own.target_device_id,
-                    "confirmed": {
-                        "id": own.target_device_id, "ed25519": own.ed25519_pubkey_hex,
-                        "fingerprint": own.target_approval_fingerprint,
-                    },
-                    "code": own.validate().unwrap(),
-                }),
-            )
-            .await
-            .unwrap()
+            call(h, crate::secret_ops::REMOVE, own_removal_params(&own))
+                .await
+                .unwrap()
+        }
+
+        fn own_removal_params(own: &RemovalView) -> Value {
+            json!({
+                "target": own.target_device_id,
+                "confirmed": {
+                    "id": own.target_device_id, "ed25519": own.ed25519_pubkey_hex,
+                    "fingerprint": own.target_approval_fingerprint,
+                },
+                "code": own.validate().unwrap(),
+            })
         }
 
         #[tokio::test]
@@ -4159,6 +4227,34 @@ mod join_flow {
             let store = h.context.secrets.store();
             assert!(store.outside_shared_permissions().unwrap());
             assert!(!h._dir.credential().exists());
+        }
+
+        /// The reply keeps the code of a failed removal and says what the person has to know.
+        #[tokio::test]
+        async fn a_removal_without_a_confirmation_says_that_it_may_have_counted() {
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let mut steps = self_removal(&device, "removed");
+            steps[1].disconnect = true;
+            let mut repeat = self_removal(&device, "removed").pop().unwrap();
+            repeat.disconnect = true;
+            steps.push(repeat);
+            let server = Server::new(steps);
+            let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+            sign_in(&h, token(&h.device, ACCOUNT, TOKEN_ID));
+            let own = removal(&h.device, "pending");
+            let reply = call(&h, crate::secret_ops::REMOVE, own_removal_params(&own)).await;
+            assert_eq!(
+                reply,
+                Err((
+                    "fed_operation_failed".into(),
+                    json!({
+                        "message": crate::device_approvals::UNCONFIRMED,
+                        "detail": {"reason": "unconfirmed"},
+                    })
+                ))
+            );
+            assert_eq!(server.finish(), 3);
+            assert_eq!(signed_out(&h), None);
         }
 
         fn renewal_challenge(token: &'static str) -> Step {

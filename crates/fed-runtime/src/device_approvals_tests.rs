@@ -92,6 +92,8 @@ struct Fixture {
     renewals: AtomicUsize,
     writes: Mutex<Vec<(String, bool)>>,
     fail: bool,
+    /// The signed decision goes out, and nothing says whether it counts.
+    unconfirmed: bool,
     token_refusals: AtomicUsize,
     refusal_code: Option<&'static str>,
     /// Cards the cloud lists after the fixed join and removal.
@@ -129,6 +131,9 @@ impl Backend for Fixture {
             .lock()
             .unwrap()
             .push((pending.kind().into(), approve));
+        if self.unconfirmed {
+            return Err(unconfirmed("fed_target_unavailable"));
+        }
         Ok(pending)
     }
 }
@@ -633,7 +638,21 @@ async fn vectors() -> Value {
         answer["params"]["revision"] = revision;
         cases.push(vector_case(id, &direct, answer, false, vec![pair.clone()]).await);
     }
-    json!({"version":"device-approval-ops-v1.6","clock_ms":NOW,"cases":cases})
+    let backend = Fixture {
+        unconfirmed: true,
+        ..Fixture::default()
+    };
+    cases.push(
+        backend_case(
+            "removal_approve_unconfirmed",
+            &direct,
+            request(&rows()[1], true),
+            false,
+            backend,
+        )
+        .await,
+    );
+    json!({"version":"device-approval-ops-v1.7","clock_ms":NOW,"cases":cases})
 }
 
 async fn vector_case(
@@ -647,6 +666,16 @@ async fn vector_case(
         extra,
         ..Fixture::default()
     };
+    backend_case(id, caller, value, refusal, backend).await
+}
+
+async fn backend_case(
+    id: &str,
+    caller: &Principal,
+    value: Value,
+    refusal: bool,
+    backend: Fixture,
+) -> Value {
     let prompts = AtomicUsize::new(0);
     let result = if value["method"] == READ {
         read_with(Some(&backend), Some(caller), &value).await
@@ -693,7 +722,7 @@ async fn vectors_match_production() {
     expected.push('\n');
     if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/device-approval-ops-v1.6");
+            .join("../../test-vectors/device-approval-ops-v1.7");
         std::fs::write(root.join("cases.json"), &expected).unwrap();
         let mut sums = String::new();
         for name in ["README.md", "cases.json"] {
@@ -705,7 +734,7 @@ async fn vectors_match_production() {
     }
     assert_eq!(
         expected,
-        include_str!("../../../test-vectors/device-approval-ops-v1.6/cases.json")
+        include_str!("../../../test-vectors/device-approval-ops-v1.7/cases.json")
     );
     let cases = vectors().await;
     let cases = cases["cases"].as_array().unwrap();
@@ -787,6 +816,15 @@ async fn vectors_match_production() {
         assert_eq!(case["error"]["detail"]["reason"], reason, "{name}");
     }
     assert!(approve_no_code["error"].get("detail").is_none());
+
+    // The decision went out, so the code of a failed request alone would mislead.
+    let unconfirmed = cases.last().unwrap();
+    assert_eq!(unconfirmed["effects"]["cloud_writes"], 1);
+    assert_eq!(unconfirmed["error"]["code"], "fed_target_unavailable");
+    assert_eq!(
+        unconfirmed["error"]["detail"],
+        json!({"reason": "unconfirmed"})
+    );
 }
 #[test]
 fn vector_checksums() {
@@ -796,6 +834,7 @@ fn vector_checksums() {
         "device-approval-ops-v1.4",
         "device-approval-ops-v1.5",
         "device-approval-ops-v1.6",
+        "device-approval-ops-v1.7",
     ] {
         assert_vector_checksums(&root.join(version));
     }

@@ -1969,6 +1969,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval management operations v1.6)",
         "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
+    "test-vectors/device-approval-ops-v1.7/cases.json": {
+        "sha256": "09671503a19af0e6a46c99c1180792c7ec5c7f45f5bdabb4b26b3e97f52ebb94",
+        "source_repo": "callosum (production-generated device-approval management operations v1.7)",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
+    },
     "test-vectors/declared-operations-v1/cases.json": {
         "sha256": "c71afaa924f388eb5ad9c05b6c297f5852b389df4f4e689ce435eec0b96d9369",
         "source_repo": "callosum (production-generated declared operation switches v1)",
