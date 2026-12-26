@@ -311,6 +311,23 @@ impl SharingRegistry {
             sharing_changed.then_some((store, &local.sharing, local.drain_offers.as_ref())),
             Some(AccessViews::new(local, device_access::catalog_facts(local))),
         );
+        self.record_group_members(store);
+    }
+
+    /// Note which operations the groups have now that a person switched off, for every
+    /// device. A later catalog can have moved them.
+    fn record_group_members(&self, store: &FedStore) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let devices: Vec<_> = state.device_choices.keys().copied().collect();
+        for key in devices {
+            if let Err(error) = state.record_group_members(store, key) {
+                tracing::warn!(target: "runtime", %error,
+                    "could not save which operations belong to a group that is switched off for a device; trying again soon");
+                if state.access_retries.insert(key) {
+                    self.1.retry_requested.notify_one();
+                }
+            }
+        }
     }
 
     fn publish_catalog_inputs(
@@ -395,6 +412,11 @@ impl SharingRegistry {
             Ok(Some(choices)) => {
                 state.device_choices.insert(peer, choices.choices.clone());
                 state.access_retries.remove(&peer);
+                if state.record_group_members(store, peer).is_err()
+                    && state.access_retries.insert(peer)
+                {
+                    self.1.retry_requested.notify_one();
+                }
             }
             _ => {
                 state.device_choices.remove(&peer);
@@ -453,8 +475,15 @@ impl SharingRegistry {
                 .and_then(|choices| Ok((choices, store.roster_entry(key)?)));
             match current {
                 Ok((Some(choices), roster)) if roster == admission.roster_entry() => {
-                    state.access_retries.remove(&key);
                     state.device_choices.insert(key, choices.choices);
+                    match state.record_group_members(store, key) {
+                        Ok(()) => {
+                            state.access_retries.remove(&key);
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "runtime", %error, "could not retry saving which operations belong to a group that is switched off for a device")
+                        }
+                    }
                     admission.set_access_input(state.access_input(key));
                     self.notify_device_access_change_for(key);
                 }
@@ -630,6 +659,25 @@ impl RegistryState {
         }
     }
 
+    /// Add what has joined a device's switched-off groups in this catalog to its choices.
+    /// That changes nothing for the device now, so its revision stays.
+    fn record_group_members(&mut self, store: &FedStore, key: PublicKey) -> Result<(), StoreError> {
+        let Some(before) = self.device_choices.get(&key) else {
+            return Ok(());
+        };
+        let mut after = before.clone();
+        if model::record_group_members(&self.access_catalog.facts, &mut after)
+            && store.device_access_record_members(key, before, &after)?
+        {
+            let admission = self.peers.get(&key);
+            if let Some(admission) = admission.and_then(|(admission, _)| admission.upgrade()) {
+                admission.record_group_members(before, &after);
+            }
+            self.device_choices.insert(key, after);
+        }
+        Ok(())
+    }
+
     fn offered_access(&self) -> &AccessCatalog {
         self.offered_access_catalog
             .as_deref()
@@ -666,6 +714,17 @@ impl RegistryState {
 }
 
 impl PeerAdmission {
+    /// Take longer lists of what a group had when it was switched off. They change nothing
+    /// for the catalog that this device has now, so its calls and offers stay as they are.
+    fn record_group_members(&self, before: &[Choice], after: &[Choice]) {
+        let mut state = self.lock_state();
+        if let Some(input) = &mut state.device_access {
+            if input.choices == before {
+                input.choices = after.to_vec();
+            }
+        }
+    }
+
     fn set_access_input(&self, input: Option<AccessInput>) {
         self.set_catalog_inputs(None, Some(input));
     }

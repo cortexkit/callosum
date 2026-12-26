@@ -86,6 +86,7 @@ fn compact_choice_history_replays_identically_after_catalog_changes() {
         also_on: BTreeSet::new(),
         also_off: BTreeSet::new(),
         refused: BTreeSet::new(),
+        members: BTreeSet::new(),
     };
     let mut group = rule(Change::Group(GroupChange {
         module: "m".into(),
@@ -125,6 +126,254 @@ fn compact_choice_history_replays_identically_after_catalog_changes() {
             evaluate(universe, &compact).enabled
         );
     }
+}
+
+/// A module "m" whose operations are in these groups, without requirements.
+fn grouped(operations: &[(&str, Option<&str>)]) -> Universe {
+    let mut universe = Universe::default();
+    let mut facts = ModuleFacts::default();
+    for (name, group) in operations {
+        let member = member(Kind::Change, *group, &[]);
+        facts
+            .operations
+            .insert((Surface::Management, (*name).into()), member.facts.clone());
+        universe.members.insert(id(name), member);
+    }
+    Arc::make_mut(&mut universe.catalog).insert("m".into(), facts);
+    universe
+}
+
+fn group(name: &str, enabled: bool) -> Change {
+    Change::Group(GroupChange {
+        module: "m".into(),
+        group: name.into(),
+        enabled,
+    })
+}
+
+fn module(enabled: bool) -> Change {
+    Change::Module(ModuleChange {
+        module: "m".into(),
+        enabled,
+    })
+}
+
+/// Save one change after the other, each written and read again as in the store.
+fn saved(universe: &Universe, history: &[Choice], changes: &[Change]) -> Vec<Choice> {
+    let mut history = history.to_vec();
+    for change in changes {
+        let choices = preview(universe, &history, std::slice::from_ref(change)).choices;
+        history = merge_choices(&history, choices);
+        history = serde_json::from_str(&serde_json::to_string(&history).unwrap()).unwrap();
+    }
+    history
+}
+
+/// Each history against each change of the module's groups. The operations a and b are
+/// in the group "read", o is in "other" and z in none.
+#[test]
+fn a_change_of_groups_never_switches_on_what_a_person_switched_off() {
+    let base: &[(&str, Option<&str>)] = &[
+        ("a", Some("read")),
+        ("b", Some("read")),
+        ("o", Some("other")),
+        ("z", None),
+    ];
+    let with = |changed: &[(&'static str, Option<&'static str>)]| {
+        let mut operations: BTreeMap<_, _> = base.iter().copied().collect();
+        operations.extend(changed.iter().copied());
+        grouped(&operations.into_iter().collect::<Vec<_>>())
+    };
+    let moves = [
+        ("no change", with(&[])),
+        ("b leaves its group", with(&[("b", None)])),
+        ("b moves to other", with(&[("b", Some("other"))])),
+        ("b moves to a third group", with(&[("b", Some("third"))])),
+        (
+            "read has another id",
+            with(&[("a", Some("looking")), ("b", Some("looking"))]),
+        ),
+        ("n is new in read", with(&[("n", Some("read"))])),
+        ("n is new in other", with(&[("n", Some("other"))])),
+    ];
+    let moved_and_new = |on: [&[&str]; 3]| {
+        let [moved, new_in_read, new_in_other] = on.map(names);
+        [
+            moved.clone(),
+            moved.clone(),
+            moved.clone(),
+            moved.clone(),
+            moved,
+            new_in_read,
+            new_in_other,
+        ]
+    };
+    let mut module_off = moved_and_new([&["o"], &["o"], &["n", "o"]]);
+    // A module that is switched off doesn't name its operations, so this one can't be
+    // told from a new one, and it follows the group that is on.
+    module_off[2] = names(&["b", "o"]);
+    let cases = [
+        (
+            "read off",
+            vec![group("read", false)],
+            moved_and_new([&["o", "z"], &["o", "z"], &["n", "o", "z"]]),
+        ),
+        (
+            "both off",
+            vec![group("read", false), group("other", false)],
+            moved_and_new([&["z"], &["z"], &["z"]]),
+        ),
+        (
+            "read off, other on",
+            vec![group("read", false), group("other", true)],
+            moved_and_new([&["o", "z"], &["o", "z"], &["n", "o", "z"]]),
+        ),
+        (
+            "read off and on again",
+            vec![group("read", false), group("read", true)],
+            moved_and_new([
+                &["a", "b", "o", "z"],
+                &["a", "b", "n", "o", "z"],
+                &["a", "b", "n", "o", "z"],
+            ]),
+        ),
+        (
+            "read off and on again, with something between",
+            vec![
+                group("read", false),
+                change("z", false),
+                group("read", true),
+            ],
+            moved_and_new([
+                &["a", "b", "o"],
+                &["a", "b", "n", "o"],
+                &["a", "b", "n", "o"],
+            ]),
+        ),
+        (
+            "b off by itself, other on",
+            vec![change("b", false), group("other", true)],
+            moved_and_new([
+                &["a", "o", "z"],
+                &["a", "n", "o", "z"],
+                &["a", "n", "o", "z"],
+            ]),
+        ),
+        (
+            "read off, b on by itself",
+            vec![group("read", false), change("b", true)],
+            moved_and_new([&["b", "o", "z"], &["b", "o", "z"], &["b", "n", "o", "z"]]),
+        ),
+        (
+            "read off, module on",
+            vec![group("read", false), module(true)],
+            moved_and_new([
+                &["a", "b", "o", "z"],
+                &["a", "b", "n", "o", "z"],
+                &["a", "b", "n", "o", "z"],
+            ]),
+        ),
+        (
+            "module off, other on",
+            vec![module(false), group("other", true)],
+            module_off,
+        ),
+    ];
+    let universe = with(&[]);
+    for (history, changes, expected) in cases {
+        let choices = saved(&universe, &[], &changes);
+        for ((moved, universe), expected) in moves.iter().zip(expected) {
+            let enabled = evaluate(universe, &choices).enabled;
+            assert_eq!(enabled, expected, "{history}: {moved}");
+            // Writing the list of today down changes nothing today.
+            let mut recorded = choices.clone();
+            record_group_members(&universe.catalog, &mut recorded);
+            let enabled = evaluate(universe, &recorded).enabled;
+            assert_eq!(enabled, expected, "{history}: {moved}, recorded");
+            assert!(!record_group_members(&universe.catalog, &mut recorded));
+        }
+    }
+}
+
+#[test]
+fn a_group_that_is_off_keeps_what_joins_it_and_older_choices_get_todays_operations() {
+    let first = grouped(&[("a", Some("read")), ("b", Some("read"))]);
+    let joined = grouped(&[
+        ("a", Some("read")),
+        ("b", Some("read")),
+        ("n", Some("read")),
+    ]);
+    let moved = grouped(&[("a", None), ("b", Some("read")), ("n", Some("other"))]);
+    let older = |json: Value| -> Vec<Choice> { serde_json::from_value(json).unwrap() };
+    let read = |enabled: bool| json!({"change":{"module":"m","group":"read","enabled":enabled}});
+
+    let mut choices = saved(&first, &[], &[group("read", false)]);
+    assert_eq!(evaluate(&moved, &choices).enabled, names(&["n"]));
+    assert!(record_group_members(&joined.catalog, &mut choices));
+    assert!(evaluate(&moved, &choices).enabled.is_empty());
+
+    let mut choices = older(json!([read(false)]));
+    assert_eq!(evaluate(&moved, &choices).enabled, names(&["a", "n"]));
+    // Its module isn't there yet, or has no such group: that leaves no empty list behind.
+    for catalog in [
+        Catalog::new(),
+        Arc::unwrap_or_clone(grouped(&[("a", None)]).catalog),
+    ] {
+        assert!(!record_group_members(&catalog, &mut choices));
+        assert_eq!(
+            serde_json::to_value(&choices).unwrap(),
+            json!([read(false)])
+        );
+    }
+    assert!(record_group_members(&joined.catalog, &mut choices));
+    assert!(evaluate(&moved, &choices).enabled.is_empty());
+
+    // What an older choice switched on again isn't noted as off, and the group that is
+    // on goes on as before.
+    let z_off = json!({"change":{"module":"m","surface":"management","name":"z","enabled":false}});
+    let mut choices = older(json!([read(false), z_off, read(true)]));
+    assert!(!record_group_members(&joined.catalog, &mut choices));
+    assert_eq!(evaluate(&moved, &choices).enabled, names(&["a", "b", "n"]));
+}
+
+#[test]
+fn merging_loses_no_operation_that_a_group_switched() {
+    let first = grouped(&[
+        ("a", Some("read")),
+        ("b", Some("read")),
+        ("o", Some("other")),
+    ]);
+    let moved = grouped(&[
+        ("a", Some("read")),
+        ("b", Some("other")),
+        ("o", Some("other")),
+    ]);
+    let off = saved(&first, &[], &[group("read", false)]);
+    assert_eq!(saved(&first, &off, &[group("read", false)]), off);
+    let on = saved(&first, &off, &[group("read", true)]);
+    assert_eq!(on.len(), 1, "it takes the place of the one before");
+    assert_eq!(saved(&first, &on, &[group("read", false)]), off);
+
+    // Now b is elsewhere. It stays off when the rest of its old group comes back.
+    let on = saved(&moved, &off, &[group("read", true)]);
+    assert_eq!(on.len(), 2);
+    for universe in [&first, &moved] {
+        assert_eq!(evaluate(universe, &on).enabled, names(&["a", "o"]));
+    }
+    assert_eq!(saved(&moved, &on, &[group("read", false)]), off);
+    let both = saved(&moved, &on, &[group("other", true)]);
+    for universe in [&first, &moved] {
+        assert_eq!(evaluate(universe, &both).enabled, names(&["a", "b", "o"]));
+    }
+
+    // A group that is off and has grown keeps both what it had and what it has.
+    let grown = saved(
+        &grouped(&[("a", Some("read")), ("n", Some("read"))]),
+        &off,
+        &[group("read", false)],
+    );
+    assert_eq!(grown.len(), 1);
+    assert_eq!(grown[0].members, names(&["a", "b", "n"]));
 }
 
 #[test]

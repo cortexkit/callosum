@@ -137,6 +137,21 @@ pub struct GroupChange {
     enabled: bool,
 }
 
+impl GroupChange {
+    fn operations_in<'a>(&'a self, catalog: &'a Catalog) -> impl Iterator<Item = Operation> + 'a {
+        catalog
+            .get(&self.module)
+            .into_iter()
+            .flat_map(|module| &module.operations)
+            .filter(move |(_, facts)| facts.group.as_ref() == Some(&self.group))
+            .map(move |((surface, name), _)| Operation {
+                module: self.module.clone(),
+                surface: *surface,
+                name: name.clone(),
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewOnlyChange {
@@ -212,6 +227,12 @@ pub struct Choice {
     also_off: BTreeSet<Operation>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     refused: BTreeSet<Operation>,
+    /// The operations that a group had when it was switched, and for one that is off
+    /// also those that have joined it since. A module can move an operation to another
+    /// group, and it must stay as the person left it. Empty means that nobody knows:
+    /// an earlier version saved the choice, or its module wasn't there.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    members: BTreeSet<Operation>,
 }
 
 impl Choice {
@@ -219,8 +240,49 @@ impl Choice {
         self.also_on.is_empty() && self.also_off.is_empty() && self.refused.is_empty()
     }
 
+    fn is_group_off(&self) -> bool {
+        matches!(&self.change, Change::Group(change) if !change.enabled)
+    }
+
+    /// The operations that this choice switches on, or off, by their own name and
+    /// not because of the group or module they are in today.
+    fn named(&self, on: bool) -> impl Iterator<Item = Operation> + '_ {
+        let is_direction = self.change.enables_operations() == on;
+        let own = match &self.change {
+            Change::Operation(change) if is_direction => Some(Operation {
+                module: change.module.clone(),
+                surface: change.surface,
+                name: change.name.clone(),
+            }),
+            _ => None,
+        };
+        let also = if on { &self.also_on } else { &self.also_off };
+        let members = is_direction.then_some(&self.members).into_iter().flatten();
+        own.into_iter()
+            .filter(move |operation| !self.refused.contains(operation))
+            .chain(members.chain(also).cloned())
+    }
+
+    /// Whether this choice switched a group on that didn't have the operation then.
+    fn didnt_have(&self, operation: &Operation) -> bool {
+        !self.members.is_empty() && !self.members.contains(operation)
+    }
+
+    /// Whether `next` takes the place of this choice right before it. Both say
+    /// something about the same selector, so the later one counts on every future
+    /// catalog, but no operation that this one names may get lost.
+    fn is_replaced_by(&self, next: &Self) -> bool {
+        self.only_selector()
+            && next.only_selector()
+            && self.change.same_selector(&next.change)
+            && (self.change == next.change || self.members.is_subset(&next.members))
+    }
+
     fn already_applied(&self, next: &Self) -> bool {
-        if self.change != next.change || self.refused != next.refused {
+        if self.change != next.change
+            || self.refused != next.refused
+            || !self.members.is_superset(&next.members)
+        {
             return false;
         }
         // The same selector writes the same state on any later catalog.
@@ -240,25 +302,128 @@ impl Choice {
 
 pub fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> {
     let mut history = previous.to_vec();
-    for next in incoming {
+    for mut next in incoming {
+        while let Some(last) = history.pop_if(|last| last.is_replaced_by(&next)) {
+            if last.change == next.change {
+                next.members.extend(last.members);
+            }
+        }
         if history
             .last()
-            .is_some_and(|previous| previous.already_applied(&next))
+            .is_none_or(|last| !last.already_applied(&next))
         {
-            continue;
-        }
-        // Two adjacent choices with no exceptions or dependency writes touch
-        // exactly the same selector on every future catalog. The last choice
-        // therefore replaces the earlier one even if its members change.
-        if let Some(last) = history.last_mut().filter(|last| {
-            last.only_selector() && next.only_selector() && last.change.same_selector(&next.change)
-        }) {
-            *last = next;
-        } else {
             history.push(next);
         }
     }
     history
+}
+
+/// Add to every group that is switched off the operations that are in it now, so that
+/// they stay off when their module moves them. Returns whether anything was added.
+///
+/// An operation that a later choice switched on again isn't added. A module that isn't
+/// in the catalog adds nothing, so a later catalog still can.
+pub fn record_group_members(catalog: &Catalog, choices: &mut [Choice]) -> bool {
+    let modules: BTreeSet<&str> = choices
+        .iter()
+        .filter_map(|choice| match &choice.change {
+            Change::Group(change) if !change.enabled => Some(change.module.as_str()),
+            _ => None,
+        })
+        .collect();
+    let members: BTreeMap<Operation, Member> = modules
+        .into_iter()
+        .filter_map(|module| catalog.get_key_value(module))
+        .flat_map(|(module, facts)| {
+            facts
+                .operations
+                .iter()
+                .map(move |((surface, name), facts)| {
+                    let operation = Operation {
+                        module: module.clone(),
+                        surface: *surface,
+                        name: name.clone(),
+                    };
+                    let member = Member {
+                        source: Source::Declared,
+                        facts: facts.clone(),
+                        unavailable: None,
+                    };
+                    (operation, member)
+                })
+        })
+        .collect();
+    if members.is_empty() {
+        return false;
+    }
+    let mut requested = Requested::new(&members);
+    let mut joined: Vec<(usize, BTreeSet<Operation>)> = Vec::new();
+    for (index, choice) in choices.iter().enumerate() {
+        requested.apply(choice);
+        for (_, operations) in &mut joined {
+            operations.retain(|operation| !requested.on.contains(operation));
+        }
+        if choice.is_group_off() {
+            let operations = members
+                .iter()
+                .filter(|(operation, member)| {
+                    choice.change.matches(operation, member) && !choice.members.contains(*operation)
+                })
+                .map(|(operation, _)| operation.clone())
+                .collect();
+            joined.push((index, operations));
+        }
+    }
+    let mut is_changed = false;
+    for (index, operations) in joined {
+        is_changed |= !operations.is_empty();
+        choices[index].members.extend(operations);
+    }
+    is_changed
+}
+
+/// What the choices say up to one of them, before requirements count.
+struct Requested<'a> {
+    members: &'a BTreeMap<Operation, Member>,
+    on: BTreeSet<Operation>,
+    /// What a person switched off by itself or with its group, and not on again since. A
+    /// group that is switched on later doesn't bring such an operation back just because
+    /// its module has moved it there.
+    off_by_name: BTreeSet<Operation>,
+}
+
+impl<'a> Requested<'a> {
+    fn new(members: &'a BTreeMap<Operation, Member>) -> Self {
+        Self {
+            members,
+            on: members.keys().cloned().collect(),
+            off_by_name: BTreeSet::new(),
+        }
+    }
+
+    fn apply(&mut self, choice: &Choice) {
+        let enabled = choice.change.enables_operations();
+        for (operation, member) in self.members {
+            if !choice.change.matches(operation, member) || choice.refused.contains(operation) {
+                continue;
+            }
+            if !enabled {
+                self.on.remove(operation);
+            } else if !(self.off_by_name.contains(operation) && choice.didnt_have(operation)) {
+                self.on.insert(operation.clone());
+            }
+        }
+        for operation in choice.named(true) {
+            self.off_by_name.remove(&operation);
+            if self.members.contains_key(&operation) {
+                self.on.insert(operation);
+            }
+        }
+        for operation in choice.named(false) {
+            self.on.remove(&operation);
+            self.off_by_name.insert(operation);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -412,33 +577,12 @@ impl<'a> Graph<'a> {
         )
     }
 
-    fn replay(&self, choices: &[Choice]) -> BTreeSet<Operation> {
-        let mut requested = self.members.keys().cloned().collect();
+    fn replay(&self, choices: &[Choice]) -> Requested<'a> {
+        let mut requested = Requested::new(self.members);
         for choice in choices {
-            self.apply(&mut requested, choice);
+            requested.apply(choice);
         }
         requested
-    }
-
-    fn apply(&self, requested: &mut BTreeSet<Operation>, choice: &Choice) {
-        let enabled = choice.change.enables_operations();
-        for (operation, member) in self.members {
-            if choice.change.matches(operation, member) && !choice.refused.contains(operation) {
-                if enabled {
-                    requested.insert(operation.clone());
-                } else {
-                    requested.remove(operation);
-                }
-            }
-        }
-        for operation in &choice.also_on {
-            if self.members.contains_key(operation) {
-                requested.insert(operation.clone());
-            }
-        }
-        for operation in &choice.also_off {
-            requested.remove(operation);
-        }
     }
 
     fn close(&self, requested: &BTreeSet<Operation>) -> BTreeSet<Operation> {
@@ -455,12 +599,19 @@ impl<'a> Graph<'a> {
         requested.difference(&off).cloned().collect()
     }
 
-    fn propose(&self, change: &Change, requested: &BTreeSet<Operation>, preview: &mut Preview) {
+    fn propose(
+        &self,
+        catalog: &Catalog,
+        change: &Change,
+        requested: &BTreeSet<Operation>,
+        preview: &mut Preview,
+    ) {
         let mut choice = Choice {
             change: change.clone(),
             also_on: BTreeSet::new(),
             also_off: BTreeSet::new(),
             refused: BTreeSet::new(),
+            members: BTreeSet::new(),
         };
         let targets: BTreeSet<_> = self
             .members
@@ -509,6 +660,14 @@ impl<'a> Graph<'a> {
                 .filter(|operation| !targets.contains(operation) && requested.contains(operation))
                 .collect();
         }
+        if let Change::Group(group) = change {
+            // Also those that this device can't use at the moment.
+            choice.members = targets;
+            choice.members.extend(group.operations_in(catalog));
+            choice
+                .members
+                .retain(|operation| !choice.refused.contains(operation));
+        }
         preview.also_on.extend(choice.also_on.iter().cloned());
         preview.also_off.extend(choice.also_off.iter().cloned());
         preview.choices.push(choice);
@@ -538,9 +697,9 @@ pub fn preview(universe: &Universe, choices: &[Choice], changes: &[Change]) -> P
             continue;
         }
         let count = preview.choices.len();
-        graph.propose(change, &requested, &mut preview);
+        graph.propose(&universe.catalog, change, &requested.on, &mut preview);
         if let Some(choice) = preview.choices.get(count) {
-            graph.apply(&mut requested, choice);
+            requested.apply(choice);
         }
     }
     preview
@@ -561,7 +720,7 @@ fn aggregate(rows: impl IntoIterator<Item = State>) -> Aggregate {
 
 pub fn evaluate<'a>(universe: &'a Universe, choices: &[Choice]) -> Access<'a> {
     let graph = Graph::new(&universe.members);
-    let enabled = graph.close(&graph.replay(choices));
+    let enabled = graph.close(&graph.replay(choices).on);
     Access {
         enabled,
         unavailable: graph.unavailable,
