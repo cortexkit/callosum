@@ -2023,6 +2023,11 @@ where
         }
         return Ok(());
     }
+    if matches!(persistence, RegistryRowPersistence::Withdrawn) {
+        // The host has already taken the device out of its list. Handing on its
+        // last row would put it back.
+        return Ok(());
+    }
     let peer_name = host.peer_name(pubkey);
     // An old, empty row cannot tell a dialer how to reach this device. The
     // single service-minted relay marker is expected for a dial-only device.

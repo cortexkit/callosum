@@ -2811,17 +2811,7 @@ impl RendezvousRuntime {
                         .iter_mut()
                         .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
                         .map(|(pubkey, entry)| {
-                            entry.hub_live_candidates.clear();
-                            entry.last_notified_candidates = None;
-                            entry.last_notified_online = None;
-                            entry
-                                .admission
-                                .offline_at_service
-                                .store(false, Ordering::SeqCst);
-                            entry.last_scope_registry_facts = None;
-                            if entry.origin == PeerOrigin::RendezvousDiscovered {
-                                entry.withdrawing = true;
-                            }
+                            entry.forget_row();
                             (*pubkey, entry.control.clone())
                         })
                         .collect::<Vec<_>>()

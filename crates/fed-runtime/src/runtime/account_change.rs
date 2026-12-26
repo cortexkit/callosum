@@ -78,12 +78,50 @@ impl RendezvousRuntime {
         binding: Option<String>,
     ) -> Result<Result<(), StoreError>, ControlError> {
         let runtime = self.clone();
-        self.run_registry_publication(Some(peer), "registry withdrawal", move |store| {
-            let changed = store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())?;
-            runtime.publish_standing(changed.map(|entry| (peer, entry)).as_slice());
-            Ok(())
-        })
-        .await
+        let withdrawn = self
+            .run_registry_publication(Some(peer), "registry withdrawal", move |store| {
+                let changed = store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())?;
+                runtime.publish_standing(changed.map(|entry| (peer, entry)).as_slice());
+                Ok(())
+            })
+            .await;
+        if matches!(withdrawn, Ok(Ok(()))) {
+            let _lifecycle = self.peer_lifecycle.lock().await;
+            self.forget_registry_row(peer);
+        }
+        withdrawn
+    }
+
+    /// Take the device out of the known rows, and end its task if that was made only because the
+    /// account listed the device, as a list without the device does. The task of a paired device
+    /// stays and keeps it refused. Call this with the lifecycle lock held.
+    fn forget_registry_row(&self, peer: PublicKey) {
+        crate::lock_poison::lock(&self.registry_rows).remove(&peer);
+        let mut peers = crate::lock_poison::lock(&self.peers);
+        let Some(entry) = peers.get_mut(&peer).filter(|entry| !entry.withdrawing) else {
+            return;
+        };
+        entry.forget_row();
+        if entry.withdrawing {
+            entry.control.send_terminal(PeerControl::SnapshotWithdrawn);
+        }
+    }
+}
+
+impl RendezvousPeerEntry {
+    /// The account no longer lists the device. A runtime that exists only because of the row
+    /// counts as withdrawing from now on, so that a new row waits until it has ended.
+    pub(super) fn forget_row(&mut self) {
+        self.hub_live_candidates.clear();
+        self.last_notified_candidates = None;
+        self.last_notified_online = None;
+        self.admission
+            .offline_at_service
+            .store(false, Ordering::SeqCst);
+        self.last_scope_registry_facts = None;
+        if self.origin == PeerOrigin::RendezvousDiscovered {
+            self.withdrawing = true;
+        }
     }
 }
 
