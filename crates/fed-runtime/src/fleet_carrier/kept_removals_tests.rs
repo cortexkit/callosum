@@ -1,7 +1,7 @@
 //! Revokes, denies and lifts that this computer keeps for its whole group.
 
 use super::{
-    catch_up_tests::{Computer, HOME},
+    catch_up_tests::{Computer, HOME, OTHER_KEY},
     lanes_tests::{id, until},
     status_vectors_tests::{grant, list, revoke, PAYLOAD},
     *,
@@ -154,8 +154,10 @@ async fn a_forgery_neither_replaces_a_record_nor_takes_its_place() {
 async fn a_kept_forgery_doesnt_hold_up_caught_up_after_a_return() {
     let mut computer = Computer::new();
     computer.use_others_hub();
+    computer.list(&[OTHER_KEY], &[]);
     computer.remove(HOME);
     computer.sign_in(HOME);
+    computer.list(&[OTHER_KEY], &[]);
     let stranger = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
     let genuine = revoke(1, list(&[THIRD]), &"9".repeat(32));
     let forged = revoke(2, list(&[THIRD]), &"9".repeat(32));

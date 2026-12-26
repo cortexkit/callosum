@@ -72,6 +72,7 @@ impl Computer {
                 .unwrap();
         }
         computer.use_own_hub();
+        computer.list(&[OTHER_KEY], &[]);
         computer.remove(HOME);
         computer.sign_in(HOME);
         computer.list(&[OTHER_KEY], &[]);
@@ -333,6 +334,63 @@ async fn only_a_full_set_of_answers_to_this_return_counts() {
         .await;
     returned.is_done().await;
     returned.stop().await;
+}
+
+/// Only the third computer answers, and it wasn't in the account together with this one: it
+/// joined while this one was out, and knows nothing of what the other one took away then. This
+/// computer can't tell by a time, because it may have been off when it was removed.
+#[tokio::test(start_paused = true)]
+async fn a_computer_that_joined_meanwhile_is_no_witness() {
+    let connected = Arc::<Connected>::default();
+    let mut returned = Computer::returned(&connected);
+    returned.list(&[OTHER_KEY, THIRD_KEY], &[]);
+    returned.start();
+    returned.write_line(THIRDS_ANSWER, &value(&returned.nonce()));
+    returned
+        .never_told("the only answer is from a new computer", 0)
+        .await;
+    // By a second removal it has been there together with this one, but not since the first.
+    returned.remove(HOME);
+    returned.sign_in(HOME);
+    returned.list(&[OTHER_KEY, THIRD_KEY], &[]);
+    returned.write_line(THIRDS_ANSWER, &value(&returned.nonce()));
+    returned
+        .never_told("this computer never caught up after the first removal", 0)
+        .await;
+    // Nobody can know more than all of them.
+    returned.write_line(ANSWER, &value(&returned.nonce()));
+    returned.told_again("everybody has answered", 0).await;
+    returned.is_done().await;
+    returned.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_witness_is_known_by_its_enrollment() {
+    let connected = Arc::<Connected>::default();
+    for joined_again in [false, true] {
+        let mut returned = Computer::returned(&connected);
+        let again: &[u8] = if joined_again { &[OTHER_KEY] } else { &[] };
+        returned.list_after_joining_again(&[OTHER_KEY, THIRD_KEY], &[], again);
+        // Another name says nothing about where it was.
+        rusqlite::Connection::open(returned.path())
+            .unwrap()
+            .execute(
+                "UPDATE rdv_registry_platform SET registry_name = 'A new name'
+                 WHERE peer_pubkey_hex = ?1",
+                [key(OTHER_KEY).to_hex()],
+            )
+            .unwrap();
+        returned.start();
+        returned.write_line(ANSWER, &value(&returned.nonce()));
+        if joined_again {
+            returned
+                .never_told("it was out of the account as well", 0)
+                .await;
+        } else {
+            returned.told_again("it was there all the time", 0).await;
+        }
+        returned.stop().await;
+    }
 }
 
 /// An answer that comes later speaks for records that an earlier cut can't have.

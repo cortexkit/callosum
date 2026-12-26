@@ -193,6 +193,20 @@ impl Computer {
     /// The account's device list arrives. It has this computer, a phone and `computers`.
     /// `unreadable` are devices whose rows couldn't be read.
     pub(super) fn list(&self, computers: &[u8], unreadable: &[u8]) {
+        self.list_after_joining_again(computers, unreadable, &[]);
+    }
+
+    /// The same, after `again` were taken out of the account and joined it again.
+    pub(super) fn list_after_joining_again(
+        &self,
+        computers: &[u8],
+        unreadable: &[u8],
+        again: &[u8],
+    ) {
+        let enrollment = |byte: u8| {
+            let count = if again.contains(&byte) { 2 } else { 1 };
+            format!("enrollment-{byte}-{count}")
+        };
         let row = |byte: u8, platform: &str, capabilities: &[&str]| RegistryRow {
             x25519_pubkey_hex: key(byte).to_hex(),
             ed25519_pubkey_hex: "22".repeat(32),
@@ -203,7 +217,7 @@ impl Computer {
             last_seen_ms: DecimalString::from(1),
             online: true,
             reenrolled_after_tombstone: false,
-            enrollment_id: format!("enrollment-{byte}"),
+            enrollment_id: enrollment(byte),
             supersession_generation: None,
         };
         let mut listed = vec![(4, row(4, "ios", &["push"]))];
@@ -308,6 +322,7 @@ async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_i
     computer.use_others_hub();
     let record = revoke(1, Computers::Fleet, &"9".repeat(32));
     computer.stage(&record);
+    computer.list(&[OTHER_KEY], &[]);
     computer.remove(HOME);
     computer.start();
     // Records go on as before, and everything in the bucket is answered.
@@ -317,6 +332,10 @@ async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_i
     computer.sign_in(HOME);
     computer.never_told("nobody has answered", 0).await;
     computer.others_answer();
+    computer
+        .never_told("no list says who is in the account now", 0)
+        .await;
+    computer.list(&[OTHER_KEY], &[]);
     computer.told_again("it's back", 0).await;
     computer.is_done().await;
     // Removed again while the same connection is up, and back again.
@@ -324,6 +343,7 @@ async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_i
     let told = computer.times_told();
     computer.never_told("it stands outside again", told).await;
     computer.sign_in(HOME);
+    computer.list(&[OTHER_KEY], &[]);
     computer.others_answer();
     computer.told_again("it's back again", told).await;
     computer.stop().await;
@@ -333,6 +353,7 @@ async fn a_computer_outside_its_account_never_says_caught_up_and_says_it_after_i
 async fn a_returned_computers_own_hub_counts_only_after_another_computer_was_heard() {
     let mut computer = Computer::new();
     computer.use_own_hub();
+    computer.list(&[OTHER_KEY], &[]);
     computer.remove(HOME);
     computer.sign_in(HOME);
     computer.list(&[OTHER_KEY], &[]);
@@ -420,6 +441,7 @@ async fn a_returned_computers_own_hub_counts_if_a_new_list_says_it_is_the_only_o
 async fn only_the_connection_says_whose_hub_a_cut_came_from() {
     let mut computer = Computer::new();
     computer.use_own_hub();
+    computer.list(&[OTHER_KEY], &[]);
     computer.remove(HOME);
     computer.sign_in(HOME);
     computer.list(&[OTHER_KEY], &[]);

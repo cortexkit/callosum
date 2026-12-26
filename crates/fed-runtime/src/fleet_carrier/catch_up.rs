@@ -16,7 +16,12 @@
 //! An answer says "my records are here", not "and they are all": the computer that answers can
 //! have been away, too. It then has a line of its own on the hub, and only a computer without
 //! one is a witness for what the others did. So two computers that were both away can't let each
-//! other's old records count while a third one, which is off, may know more.
+//! other's old records count while a third one, which is off, may know more. A computer that
+//! joined the account after this one had left it is no witness either: it knows nothing of what
+//! happened in between.
+//!
+//! A computer that was in the account all the time but switched off passes for a witness,
+//! although it may have missed the same as this one. Nothing on the hub tells the two apart.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -107,6 +112,7 @@ impl Footing {
     pub(super) fn finished(&mut self) {
         self.standing.catching_up = None;
         self.standing.other_computers = None;
+        self.standing.witnesses.clear();
         self.answers = None;
     }
 }
@@ -315,17 +321,20 @@ impl FleetCarrier {
                 return Ok(None);
             }
         }
-        let has_witness = answers.keys().any(|id| lines.request_of(id).is_none());
-        // If every other computer of the account was away as well, nobody can know more than all
+        let has_witness = standing.witnesses.iter().any(|computer| {
+            has_answered(computer).is_some_and(|id| lines.request_of(id).is_none())
+        });
+        // Without a witness, because every other computer of the account was away as well or
+        // joined it later, the answers of all of them are enough: nobody can know more than all
         // of them together. That includes an account without another computer.
-        let all_were_away = || {
+        let all_have_answered = || {
             standing.other_computers.as_ref().is_some_and(|others| {
-                others.iter().all(|computer| {
-                    has_answered(computer).is_some_and(|id| lines.request_of(id).is_some())
-                })
+                others
+                    .iter()
+                    .all(|computer| has_answered(computer).is_some())
             })
         };
-        Ok((has_witness || all_were_away()).then_some(answers))
+        Ok((has_witness || all_have_answered()).then_some(answers))
     }
 
     pub(super) fn paired_box_ids(&self) -> Result<Paired, String> {
