@@ -376,7 +376,7 @@ impl Context {
                 let account =
                     enrollment_account(&params.device_token).map_err(|error| error.to_string())?;
                 // Use the ordinary sign-in pin, including a key kept after sign-out.
-                // The source's own method of the same name gives the pin as JSON instead.
+                // `SecretSource` has another `account_pin`, which gives the pin as JSON.
                 if CredentialStore::account_pin(self.secrets.as_ref())
                     .map_err(|error| error.to_string())?
                     .is_some_and(|(pinned_account, pin)| {
