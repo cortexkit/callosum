@@ -483,12 +483,20 @@ async fn sleep_longer_than_the_lease_renews_and_reverifies_at_once() {
     mapping.wall_origin_ms = wall.load(Ordering::SeqCst);
     mapping.refresh(now, &lan()).await;
     assert!(mapping.candidate().is_some());
+    // An entry on a router the computer has left ends during the sleep too.
+    mapping.remember_delete(MappingDelete {
+        gateway: 7,
+        external_port: 2001,
+        internal_addr: our_addr(),
+        drop_at: now + Duration::from_secs(3600),
+    });
 
     // Ten awake seconds pass with no sleep: nothing to do.
     wall.fetch_add(10_000, Ordering::SeqCst);
     let update = mapping.refresh(now + Duration::from_secs(10), &lan()).await;
     assert_eq!(update, MappingUpdate::UNCHANGED);
     assert_eq!(mapping.client.requested.len(), 1);
+    assert_eq!(mapping.pending_deletes.len(), 1);
 
     // The machine sleeps for two hours; the monotonic clock moves 5 s.
     wall.fetch_add(2 * 3600 * 1000 + 5_000, Ordering::SeqCst);
@@ -498,6 +506,7 @@ async fn sleep_longer_than_the_lease_renews_and_reverifies_at_once() {
         2,
         "a sleep longer than the lease must renew the mapping at once"
     );
+    assert!(mapping.pending_deletes.is_empty());
     assert_eq!(
         mapping.echo.probes.lock().unwrap().len(),
         2,

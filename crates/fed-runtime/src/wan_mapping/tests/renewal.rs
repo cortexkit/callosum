@@ -272,6 +272,107 @@ async fn a_renewal_that_keeps_failing_gives_the_mapping_up_shortly_before_its_en
     assert!(matches!(mapping.state(), MappingState::Lost { .. }));
 }
 
+/// An entry that a router the computer has left still holds.
+fn left_on(gateway: u8, external_port: u16, drop_at: Instant) -> MappingDelete<u8> {
+    MappingDelete {
+        gateway,
+        external_port,
+        internal_addr: "192.168.3.4:7841".parse().unwrap(),
+        drop_at,
+    }
+}
+
+/// The ports of the entries that still have to be deleted, oldest first.
+fn left_ports(mapping: &Controller) -> Vec<u16> {
+    let records = mapping.pending_deletes.iter();
+    records.map(|record| record.external_port).collect()
+}
+
+/// A laptop that has left several networks can't delete its entries there.
+/// That neither stops a new mapping nor costs the one in use its renewals, and
+/// each record goes when its lease ends.
+#[tokio::test(start_paused = true)]
+async fn entries_left_on_other_routers_never_cost_the_mapping_in_use() {
+    for left in [3, 4] {
+        let now = Instant::now();
+        let mut mapping = mapping_on(FakeRouter::listing([]), now);
+        for index in 0..left {
+            let record = left_on(7 + index, 2001 + u16::from(index), now + minutes(60));
+            mapping.remember_delete(record);
+        }
+        for (at, adds) in [(0, 1), (30, 2), (59, 2)] {
+            refresh_at(&mut mapping, now + minutes(at)).await;
+            assert_eq!(leases(&mapping), vec![HOUR; adds], "{left} after {at}");
+            assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+            assert_eq!(left_ports(&mapping).len(), usize::from(left));
+        }
+        refresh_at(&mut mapping, now + minutes(60)).await;
+        assert!(left_ports(&mapping).is_empty(), "{left}");
+        assert!(mapping.client.released.is_empty(), "{left}");
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    }
+}
+
+/// Without room for another record, the oldest one of another router goes, and
+/// only then the oldest one of the router in use.
+#[tokio::test(start_paused = true)]
+async fn a_full_list_of_deletes_gives_up_the_oldest_of_another_router_first() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::listing([]), now);
+    let in_use = mapping.client.gateway;
+    let end = now + minutes(60);
+    for (gateway, port) in [(in_use, 2001), (7, 2002), (in_use, 2003), (8, 2004)] {
+        mapping.remember_delete(left_on(gateway, port, end));
+    }
+    for (port, kept) in [
+        (2005, [2001, 2003, 2004, 2005]),
+        (2006, [2001, 2003, 2005, 2006]),
+        (2007, [2003, 2005, 2006, 2007]),
+    ] {
+        mapping.remember_delete(left_on(in_use, port, end));
+        assert_eq!(left_ports(&mapping), kept);
+    }
+}
+
+/// The router refuses to delete our entry. The record goes when the router
+/// drops the entry by itself, and after a day when it never does.
+#[tokio::test(start_paused = true)]
+async fn a_failed_delete_is_tried_until_the_lease_has_ended() {
+    for lease in [
+        GrantedLease::Hour,
+        GrantedLease::Day,
+        GrantedLease::Permanent,
+    ] {
+        let now = Instant::now();
+        let (mut mapping, leased) = if lease == GrantedLease::Day {
+            learned(now).await
+        } else {
+            let router = FakeRouter::listing([]);
+            if lease == GrantedLease::Permanent {
+                *router.add_results.lock().unwrap() =
+                    VecDeque::from([Err(PreferredPortRefusal::PermanentLeaseOnly("725".into()))]);
+            }
+            router.entry_at.lock().unwrap().insert(7841, own_entry());
+            let mut mapping = mapping_on(router, now);
+            refresh_at(&mut mapping, now).await;
+            (mapping, now)
+        };
+        mapping.client.router.as_mut().unwrap().remove_result = Err("refused".into());
+        mapping.client.bound_interface = Err("no route to the gateway".into());
+        let lost = leased + minutes(1);
+        refresh_at(&mut mapping, lost).await;
+        let ends = match lease {
+            GrantedLease::Hour => leased + minutes(60),
+            GrantedLease::Day => leased + minutes(24 * 60),
+            GrantedLease::Permanent => lost + minutes(24 * 60),
+        };
+        refresh_at(&mut mapping, ends - minutes(1)).await;
+        assert_eq!(left_ports(&mapping), [7841], "{lease:?}");
+        refresh_at(&mut mapping, ends).await;
+        assert!(left_ports(&mapping).is_empty(), "{lease:?}");
+    }
+}
+
 fn no_answer() -> Result<(), PreferredPortRefusal> {
     Err(PreferredPortRefusal::Other("timed out".into()))
 }
