@@ -1,23 +1,5 @@
 use super::*;
 
-/// Why a peer's catalog snapshot was not applied.
-#[derive(Debug)]
-pub(super) enum CatalogAcceptError {
-    /// The snapshot itself is unusable: the peer broke the protocol.
-    Peer(String),
-    /// The snapshot was valid but this computer could not record it, for
-    /// example because the store failed. The peer did nothing wrong.
-    Local(String),
-}
-
-impl std::fmt::Display for CatalogAcceptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Peer(message) | Self::Local(message) => f.write_str(message),
-        }
-    }
-}
-
 #[cfg(test)]
 impl ActivationRecovery {
     pub(super) fn is_synchronous(self) -> bool {
@@ -868,20 +850,20 @@ impl PeerLink {
     ) -> Result<(), String> {
         self.accept_catalog(session_generation, generation, body)
             .await
-            .map_err(|error| error.to_string())
     }
 
+    /// Take a snapshot that the peer sent. The session ends on an error, as on
+    /// any break of the protocol, so a list that only couldn't be stored here
+    /// isn't one.
     pub(super) async fn process_catalog_with_credit(
         self: &Arc<Self>,
         session_generation: u64,
         generation: u64,
         body: &[u8],
         credit: CatalogCredit,
-    ) -> Result<(), CatalogAcceptError> {
+    ) -> Result<(), String> {
         if !credit.is_held() {
-            return Err(CatalogAcceptError::Peer(
-                "catalog body credit missing before translation".to_string(),
-            ));
+            return Err("catalog body credit missing before translation".to_string());
         }
         let result = self
             .accept_catalog(session_generation, generation, body)
@@ -895,7 +877,7 @@ impl PeerLink {
         session_generation: u64,
         generation: u64,
         body: &[u8],
-    ) -> Result<(), CatalogAcceptError> {
+    ) -> Result<(), String> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
         let subscriptions = self
@@ -925,7 +907,7 @@ impl PeerLink {
                         link.teardown_providers().await;
                     });
                 }
-                return Err(CatalogAcceptError::Peer(error.to_string()));
+                return Err(error.to_string());
             }
         };
         if self.admission.catalog_session_current(session_generation) {
@@ -955,9 +937,13 @@ impl PeerLink {
                 body: body.to_vec(),
             };
             if self.admission.is_computer() {
-                self.persist_catalog(&accepted, version)
-                    .await
-                    .map_err(CatalogAcceptError::Local)?;
+                if let Err(error) = self.persist_catalog(&accepted, version).await {
+                    // The peer sends its list again only when it changes. So the
+                    // list is used now, and only the stored copy for the time
+                    // when that computer is away stays the old one.
+                    tracing::error!(target: "runtime", peer_id = %self.peer_fp, %error,
+                        "could not store the modules of a computer; using them without a stored copy");
+                }
             }
             // Classification can arrive after the catalog. Retain one accepted
             // body so that promotion to computer can persist it without a replay.
@@ -1032,6 +1018,7 @@ impl PeerLink {
                 modules,
                 attempts: 0,
                 retry_at: None,
+                replacements: Vec::new(),
                 #[cfg(test)]
                 retry_sleep_counted: false,
             });
@@ -1067,9 +1054,21 @@ impl PeerLink {
         self.provider_reconcile_wake.notify_one();
     }
 
+    /// Forget the queued list unless a newer one has taken its place.
+    fn drop_pending_provider_reconcile(&self, token: u64) {
+        let mut state = crate::lock_poison::lock(&self.provider_reconcile_retry);
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.token == token)
+        {
+            state.pending = None;
+        }
+    }
+
     async fn run_provider_reconcile_worker(self: Arc<Self>, _owner: ProviderRetryOwner) {
         loop {
-            let step = {
+            let (token, session_generation, retry_at, replacements) = {
                 let mut state = self
                     .provider_reconcile_retry
                     .lock()
@@ -1078,114 +1077,125 @@ impl PeerLink {
                     state.worker_active = false;
                     return;
                 };
-                if let Some(retry_at) = pending.retry_at {
-                    if retry_at > tokio::time::Instant::now() {
-                        #[cfg(test)]
-                        if !pending.retry_sleep_counted {
-                            pending.retry_sleep_counted = true;
-                            #[cfg(test)]
-                            self.provider_reconcile_retry_sleeps
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        ProviderReconcileWorkerStep::Wait(retry_at)
-                    } else {
-                        ProviderReconcileWorkerStep::Run {
-                            token: pending.token,
-                        }
-                    }
-                } else {
-                    ProviderReconcileWorkerStep::Run {
-                        token: pending.token,
-                    }
+                #[cfg(test)]
+                if !pending.retry_sleep_counted
+                    && pending
+                        .retry_at
+                        .is_some_and(|retry_at| retry_at > tokio::time::Instant::now())
+                {
+                    pending.retry_sleep_counted = true;
+                    self.provider_reconcile_retry_sleeps
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                (
+                    pending.token,
+                    pending.session_generation,
+                    pending.retry_at,
+                    pending.replacements.clone(),
+                )
             };
 
-            match step {
-                ProviderReconcileWorkerStep::Wait(retry_at) => {
-                    tokio::select! {
-                        () = tokio::time::sleep_until(retry_at) => {}
-                        () = self.provider_reconcile_wake.notified() => {}
+            // A list waits for the end of a pause after a failed registration,
+            // or for a registration that it replaces to have no running call.
+            // Nothing is held meanwhile, so a newer list takes its place at once.
+            let until = replacements
+                .iter()
+                .map(|(_, by)| *by)
+                .chain(retry_at)
+                .min()
+                .filter(|until| *until > tokio::time::Instant::now());
+            let replaced: Vec<u64> = replacements
+                .iter()
+                .map(|(generation, _)| *generation)
+                .collect();
+            if let Some(until) = until.filter(|_| !self.admission.any_provider_idle(&replaced)) {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => {}
+                    () = self.provider_reconcile_wake.notified() => {}
+                    () = self.admission.wait_any_provider_idle(&replaced) => {}
+                    () = self.admission.wait_catalog_session_over(session_generation) => {
+                        // The next session sends its own list.
+                        self.drop_pending_provider_reconcile(token);
                     }
+                }
+                continue;
+            }
+
+            #[cfg(test)]
+            self.wait_before_provider_reconcile().await;
+
+            #[cfg(test)]
+            {
+                let hook = self.provider_retry_dependency.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+
+            let _peer_reconcile = self.catalog_processing.lock().await;
+            let pending = {
+                let mut state = self
+                    .provider_reconcile_retry
+                    .lock()
+                    .expect("provider reconcile retry lock poisoned");
+                let Some(pending) = state.pending.as_mut() else {
+                    continue;
+                };
+                if pending.token != token {
                     continue;
                 }
-                ProviderReconcileWorkerStep::Run { token } => {
+                if pending.retry_at.take().is_some() {
+                    pending.attempts += 1;
                     #[cfg(test)]
-                    self.wait_before_provider_reconcile().await;
-
-                    #[cfg(test)]
-                    {
-                        let hook = self.provider_retry_dependency.lock().unwrap().take();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-                    }
-
-                    let _peer_reconcile = self.catalog_processing.lock().await;
-                    let pending = {
-                        let mut state = self
-                            .provider_reconcile_retry
-                            .lock()
-                            .expect("provider reconcile retry lock poisoned");
-                        let Some(pending) = state.pending.as_mut() else {
-                            continue;
-                        };
-                        if pending.token != token
-                            || pending
-                                .retry_at
-                                .is_some_and(|retry_at| retry_at > tokio::time::Instant::now())
-                        {
-                            continue;
-                        }
-                        if pending.retry_at.take().is_some() {
-                            pending.attempts += 1;
-                            #[cfg(test)]
-                            self.provider_reconcile_retry_attempts
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        pending.clone()
-                    };
-
-                    let result = self
-                        .reconcile_providers_serialized(
-                            pending.session_generation,
-                            pending.generation,
-                            &pending.modules,
-                        )
-                        .await;
-                    #[cfg(test)]
-                    self.provider_reconcile_completed_attempts
+                    self.provider_reconcile_retry_attempts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                    let mut state = self
-                        .provider_reconcile_retry
-                        .lock()
-                        .expect("provider reconcile retry lock poisoned");
-                    let Some(current) = state.pending.as_mut() else {
-                        continue;
-                    };
-                    if current.token != token {
-                        continue;
-                    }
-                    if result.retry_registration() {
-                        if current.attempts >= PROVIDER_RECONCILE_RETRY_ATTEMPTS {
-                            tracing::error!(target: "runtime", peer_id = %self.peer_fp,
-                                attempt_count = PROVIDER_RECONCILE_RETRY_ATTEMPTS,
-                                "re-export provider reconciliation exhausted its local retries");
-                            state.pending = None;
-                        } else {
-                            current.retry_at = Some(
-                                tokio::time::Instant::now()
-                                    + provider_reconcile_retry_delay(current.attempts),
-                            );
-                            #[cfg(test)]
-                            {
-                                current.retry_sleep_counted = false;
-                            }
-                        }
-                    } else {
-                        state.pending = None;
-                    }
                 }
+                pending.clone()
+            };
+
+            let result = self
+                .reconcile_providers_serialized(
+                    pending.session_generation,
+                    pending.generation,
+                    &pending.modules,
+                )
+                .await;
+            #[cfg(test)]
+            self.provider_reconcile_completed_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let replacements = crate::lock_poison::lock(&self.providers)
+                .as_ref()
+                .map(ProviderSet::waiting_replacements)
+                .unwrap_or_default();
+
+            let mut state = self
+                .provider_reconcile_retry
+                .lock()
+                .expect("provider reconcile retry lock poisoned");
+            let Some(current) = state.pending.as_mut() else {
+                continue;
+            };
+            if current.token != token {
+                continue;
+            }
+            current.replacements = replacements;
+            if result.retry_registration() {
+                if current.attempts == PROVIDER_RECONCILE_QUIET_RETRIES {
+                    tracing::error!(target: "runtime", peer_id = %self.peer_fp,
+                        attempt_count = current.attempts,
+                        "modules of a computer still can't be registered; trying again with longer pauses");
+                }
+                current.retry_at = Some(
+                    tokio::time::Instant::now() + provider_reconcile_retry_delay(current.attempts),
+                );
+                #[cfg(test)]
+                {
+                    current.retry_sleep_counted = false;
+                }
+            } else if result == ProviderReconcileResult::ReplacementWaits {
+                current.attempts = 0;
+            } else {
+                state.pending = None;
             }
         }
     }

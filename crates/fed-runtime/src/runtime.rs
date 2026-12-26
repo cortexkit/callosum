@@ -156,17 +156,26 @@ use crate::store::LedgerAnswer;
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = crate::backoff::PEER_DIAL.initial;
 const DIAL_BACKOFF_CAP: Duration = crate::backoff::PEER_DIAL.cap;
-/// A provider generation gets five seconds to finish requests accepted before a
-/// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
+/// How much longer than the peer this computer waits for the answer to a call.
+/// The peer counts the call's limit from when the call arrives and then says
+/// that it has passed, so its word needs time for the way there and back.
+const ANSWER_GRACE: Duration = Duration::from_secs(5);
+/// A provider generation gets five seconds to finish requests accepted before it
+/// is frozen, because its module is gone or because a replacement has waited for
+/// them long enough. Expiry requests cooperative force-cancel;
 /// activation still waits for observable quiescence rather than treating the
 /// cancellation request as an acknowledgement.
 const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const PROVIDER_SESSION_LOSS_STOP_BUDGET: Duration = Duration::from_secs(2);
 const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
-/// Three retries at 250 ms, 500 ms, and 1 s cover ordinary loopback daemon
-/// readiness races while limiting a failed catalog to 1.75 s of extra work.
+/// A failed registration of a peer's modules is tried again after 250 ms, and
+/// the pause doubles up to a minute. The peer sends its list again only when it
+/// changes, so nobody else would try.
 const PROVIDER_RECONCILE_RETRY_INITIAL: Duration = Duration::from_millis(250);
-const PROVIDER_RECONCILE_RETRY_ATTEMPTS: usize = 3;
+const PROVIDER_RECONCILE_RETRY_CAP: Duration = Duration::from_secs(60);
+/// The first three retries cover ordinary loopback daemon readiness races. A
+/// failure after them is an error in the log, once for each list.
+const PROVIDER_RECONCILE_QUIET_RETRIES: usize = 3;
 const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = crate::backoff::EXPOSURE_RECOVERY.initial;
@@ -1487,6 +1496,9 @@ enum ProviderLifecycle {
 struct ProviderGeneration {
     lifecycle: ProviderLifecycle,
     accepted_futures: usize,
+    /// How many of `accepted_futures` are watches. They never end by
+    /// themselves, so a replacement that waits for running calls leaves them out.
+    open_watches: usize,
     serve_terminated: bool,
     force_cancel: CancellationToken,
     /// Cancelled when this generation starts draining, so handlers that never
@@ -1797,6 +1809,8 @@ struct GuardEntryMut<'a> {
 struct HandlerPermit {
     authority: Arc<PeerAdmission>,
     provider_generation: u64,
+    /// The request is a watch, which goes on until somebody ends it.
+    watch: bool,
     force_cancel: CancellationToken,
     drain_started: CancellationToken,
     facts: SessionFacts,
@@ -1866,7 +1880,11 @@ struct PendingProviderReconcile {
     generation: u64,
     modules: Vec<RemoteModule>,
     attempts: usize,
+    /// When to try again what couldn't be registered.
     retry_at: Option<tokio::time::Instant>,
+    /// Registrations that this list replaces as soon as no call runs on them,
+    /// each with the time at which it is replaced anyway.
+    replacements: Vec<(u64, tokio::time::Instant)>,
     #[cfg(test)]
     retry_sleep_counted: bool,
 }
@@ -1882,11 +1900,6 @@ struct ProviderReconcileRetryState {
 struct ProviderRetryOwner {
     link: Arc<PeerLink>,
     token: Arc<()>,
-}
-
-enum ProviderReconcileWorkerStep {
-    Wait(tokio::time::Instant),
-    Run { token: u64 },
 }
 
 // Counts catalog translations per thread, so a test can tell whether one ran
@@ -2317,6 +2330,8 @@ struct ProviderSet {
     #[cfg(test)]
     fake_provider_spawn: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    fake_daemon: Arc<FakeDaemonLists>,
+    #[cfg(test)]
     registration_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     reconcile_generations: StdMutex<Vec<u64>>,
@@ -2351,6 +2366,8 @@ struct SpawnedProvider {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderReconcileResult {
     Applied,
+    /// Everything but the replacement of a registration on which calls run.
+    ReplacementWaits,
     Ignored,
     RegistrationFailed,
     SessionReplaced,
@@ -2380,16 +2397,28 @@ struct ProviderServeTask<F> {
 }
 
 struct ProviderEntry {
-    operation_delivery: std::collections::BTreeMap<String, String>,
+    /// The module as the daemon got it last.
     modules_hash: u64,
+    /// The version that this registration was made with. The peer's newest list
+    /// can have another one while `replacement` waits.
     module_version: String,
     catalog: Arc<providers::ProviderCatalog>,
     task: tokio::task::JoinHandle<()>,
     stop: Option<ModuleStopHandle>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
-    tool_modes: HashMap<String, WireExecutionMode>,
-    ops_modes: HashMap<String, WireOpKind>,
+    offer: Arc<providers::CurrentOffer>,
+    /// Set while this registration can't carry the peer's newest list and waits
+    /// for its running calls before it is replaced.
+    replacement: Option<WaitingReplacement>,
     authority_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WaitingReplacement {
+    /// The session whose list needs the replacement. The wait ends with it.
+    session: Option<u64>,
+    /// The replacement goes ahead at this time even if calls still run.
+    by: tokio::time::Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -2420,9 +2449,22 @@ trait ProviderModuleHandle: Send + Sync {
 }
 
 /// The provider handle of the test fake spawn, which starts no module
-/// connection. Its catalog updates always succeed.
+/// connection. It refuses the catalog updates that the daemon refuses.
 #[cfg(test)]
-struct FakeProviderModuleHandle;
+struct FakeProviderModuleHandle {
+    /// Every kind and concurrency that this registration has ever shown.
+    seen: StdMutex<HashMap<String, serde_json::Value>>,
+    daemon: Arc<FakeDaemonLists>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FakeDaemonLists {
+    /// The lists that the daemon took, from registrations and from updates.
+    lists: StdMutex<Vec<Vec<subc_protocol::manifest::ProviderRole>>>,
+    /// Refuse every update.
+    refuses: AtomicBool,
+}
 
 // Decode only the routing field while `IgnoredAny` validates and discards every
 // other value. The custom visitor also preserves serde_json::Value's last-key-wins
@@ -2507,13 +2549,9 @@ struct ReexportHandler {
     vault_callers: StdMutex<HashSet<subc_client_rs::RouteHandle>>,
     route_claims: StdMutex<RouteClaims>,
     claim_names: Option<Arc<ConsumerDispatchShared>>,
-    /// Execution modes for re-exported tool calls, copied from the peer's
-    /// translated export snapshot.
-    tool_modes: HashMap<String, WireExecutionMode>,
-    /// Operation kinds for re-exported management calls, copied from the
-    /// peer's translated export snapshot.
-    ops_modes: HashMap<String, WireOpKind>,
-    watch_ops: HashSet<String>,
+    /// The peer's newest list for this module. It can change while calls run,
+    /// so a call takes it once and goes by that.
+    offer: Arc<providers::CurrentOffer>,
     mutating_lane: Arc<Mutex<()>>,
     /// The peer link's status-reply routing and recovery lock, for settling
     /// an uncertain mutation on the live session.
@@ -2810,6 +2848,7 @@ pub(crate) use peer_session::stamped_peer_harness;
 use peer_session::*;
 
 mod providers;
+use providers::ModuleOffer;
 #[cfg(test)]
 use providers::*;
 

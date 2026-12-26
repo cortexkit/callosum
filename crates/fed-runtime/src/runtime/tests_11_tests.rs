@@ -72,21 +72,15 @@
 
         let old = mixed_module(WireOpKind::Query);
         let mut changed_operation = mixed_module(WireOpKind::Mutate);
-        let (tool_modes, ops_modes) = provider_modes(&old);
         assert_ne!(
             module_hash(&old),
             module_hash(&changed_operation),
             "a mixed module hash must include management operation kinds"
         );
-        assert!(
-            !provider_snapshot_unchanged(
-                module_hash(&old),
-                &tool_modes,
-                &ops_modes,
-                module_hash(&changed_operation),
-                &changed_operation,
-            ),
-            "a management Query-to-Mutate flip must take provider re-registration"
+        assert_ne!(
+            ModuleOffer::of(&old),
+            ModuleOffer::of(&changed_operation),
+            "the handler's offer must show a management Query-to-Mutate flip"
         );
 
         changed_operation.management.as_mut().unwrap().config_schema =
@@ -522,7 +516,7 @@
                 CallSurfaceKind::Tool => &tool_handler,
                 CallSurfaceKind::Management => &management_handler,
             };
-            let actual = handler.origin_call_mutability(surface, body);
+            let actual = handler.origin_call_mutability(&handler.offer.get(), surface, body);
             assert_eq!(legacy_name.as_deref(), expected_name, "legacy case changed");
             assert_eq!(actual.0, legacy_name, "name parity failed for {body:?}");
             assert_eq!(
@@ -680,11 +674,12 @@
     async fn mixed_provider_demuxes_each_bound_channel_to_its_surface() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
-        let mut handler = harness.provider_handler(300_000);
-        Arc::get_mut(&mut handler)
-            .expect("new mixed handler has one owner")
-            .ops_modes
-            .insert("usage.get".to_string(), WireOpKind::Query);
+        let handler = harness.provider_handler(300_000);
+        handler.offer.change(|offer| {
+            offer
+                .ops_modes
+                .insert("usage.get".to_string(), WireOpKind::Query);
+        });
         handler
             .bind_surface(
                 11,
@@ -764,11 +759,10 @@
         let (settings_tx, settings_rx) = watch::channel(None);
         harness.settings = Some(settings_rx);
         let _pump = harness.spawn_origin_pump();
-        let mut handler = harness.provider_handler(300_000);
-        Arc::get_mut(&mut handler)
-            .unwrap()
-            .ops_modes
-            .insert("usage.get".into(), WireOpKind::Query);
+        let handler = harness.provider_handler(300_000);
+        handler.offer.change(|offer| {
+            offer.ops_modes.insert("usage.get".into(), WireOpKind::Query);
+        });
         handler
             .bind_surface(
                 11,
@@ -997,11 +991,12 @@
     async fn mixed_provider_ledgers_mutations_on_both_bound_surfaces() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
-        let mut handler = harness.provider_handler(300_000);
-        Arc::get_mut(&mut handler)
-            .expect("new mixed handler has one owner")
-            .ops_modes
-            .insert("usage.reset".to_string(), WireOpKind::Mutate);
+        let handler = harness.provider_handler(300_000);
+        handler.offer.change(|offer| {
+            offer
+                .ops_modes
+                .insert("usage.reset".to_string(), WireOpKind::Mutate);
+        });
         handler
             .bind_surface(
                 21,
@@ -1658,6 +1653,65 @@
             .await
             .expect("the later change must complete")
             .unwrap();
+        harness.cleanup();
+    }
+
+    /// A change that waits behind another one has its whole time from the moment
+    /// it is sent. The peer is told the full limit, so giving up earlier here
+    /// would leave a change that still runs, and end the session with it.
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_that_waited_for_its_turn_has_its_full_time_to_run() {
+        let _clock = hold_paused_clock();
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 60_000);
+        let start = || {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            })
+        };
+        let first = start();
+        let (first_effect, _, _) = take_call(harness.next_peer_non_keepalive().await);
+        let demand = Arc::clone(&harness.admission.state.lock().unwrap().demand_capacity);
+        let free = demand.available_permits();
+        let second = start();
+        while demand.available_permits() == free {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(50)).await;
+        harness
+            .send_terminal(&first_effect, "response", b"first-ok".to_vec())
+            .await;
+        assert_eq!(
+            first.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"first-ok".to_vec())
+        );
+
+        let call = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            call.header,
+            FedHeader::Call {
+                deadline_ms: 60_000,
+                ..
+            }
+        ));
+        let (second_effect, _, _) = take_call(call);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        harness
+            .send_terminal(&second_effect, "response", b"second-ok".to_vec())
+            .await;
+        assert_eq!(
+            second.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"second-ok".to_vec())
+        );
+        assert!(!harness.handle.is_closed(), "the session must stay open");
         harness.cleanup();
     }
 

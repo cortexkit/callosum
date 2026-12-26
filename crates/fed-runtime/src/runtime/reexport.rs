@@ -271,16 +271,25 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_attested_request_emitting(handle, cancellation, body, |_| async { false })
-            .await
+        self.handle_attested_request_emitting(
+            handle,
+            cancellation,
+            body,
+            |_| async { false },
+            &AtomicBool::new(false),
+        )
+        .await
     }
 
+    /// Answer one request of a local caller. `binary_reply` is set if the answer
+    /// is raw bytes, because a [`subc_client_rs::HandlerOutcome`] can't say so.
     pub(super) async fn handle_attested_request_emitting<E, EF>(
         &self,
         handle: subc_client_rs::RouteHandle,
         cancellation: CancellationToken,
         body: Vec<u8>,
         emit: E,
+        binary_reply: &AtomicBool,
     ) -> subc_client_rs::HandlerOutcome
     where
         E: FnMut(Vec<u8>) -> EF,
@@ -325,6 +334,7 @@ impl ReexportHandler {
         };
         self.admission
             .touch_machine_route(self.provider_generation, handle);
+        let offer = self.offer.get();
         if surface == CallSurfaceKind::Management
             && serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
@@ -332,16 +342,23 @@ impl ReexportHandler {
                     value
                         .get("method")
                         .and_then(serde_json::Value::as_str)
-                        .map(|op| self.watch_ops.contains(op))
+                        .map(|op| offer.watch_ops.contains(op))
                 })
                 == Some(true)
         {
             return self
-                .handle_origin_watch(cancellation, body, attribution.claim, emit)
+                .handle_origin_watch(cancellation, body, attribution.claim, emit, &offer)
                 .await;
         }
-        self.handle_provider_request_claim(cancellation, surface, body, attribution)
-            .await
+        self.handle_provider_request_claim(
+            cancellation,
+            surface,
+            body,
+            attribution,
+            binary_reply,
+            &offer,
+        )
+        .await
     }
 
     pub(super) fn bind_surface(
@@ -377,7 +394,8 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        let surface_kind = if self.tool_modes.is_empty() && !self.ops_modes.is_empty() {
+        let offer = self.offer.get();
+        let surface_kind = if offer.tool_modes.is_empty() && !offer.ops_modes.is_empty() {
             CallSurfaceKind::Management
         } else {
             CallSurfaceKind::Tool
@@ -390,6 +408,8 @@ impl ReexportHandler {
             None,
             None,
             crate::claims::Attribution::default(),
+            &AtomicBool::new(false),
+            &offer,
         )
         .await
     }
@@ -404,16 +424,21 @@ impl ReexportHandler {
         provider_facts: Option<SessionFacts>,
         provider_effects: Option<Arc<ProviderCallEffects>>,
         attribution: crate::claims::Attribution,
+        binary_reply: &AtomicBool,
+        offer: &ModuleOffer,
     ) -> subc_client_rs::HandlerOutcome {
-        let deadline =
+        // A call has two limits of the same length, one after the other. This is
+        // the first: how long it may wait here for its turn or for a connection.
+        // `answer_by` below is the second: how long it may then run.
+        let wait_until =
             tokio::time::Instant::now() + Duration::from_millis(self.connection_deadline_ms());
-        let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
+        let (call_name, mutating) = self.origin_call_mutability(offer, surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
             let turn = self.admission.begin_mutation(
                 Arc::clone(&self.mutating_lane),
                 provider_generation,
-                deadline
+                wait_until
                     .saturating_duration_since(tokio::time::Instant::now())
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64,
@@ -456,6 +481,15 @@ impl ReexportHandler {
         } else {
             None
         };
+        // The peer is told this limit in the call's header and counts it from
+        // when the call arrives. This side waits for the answer just as long,
+        // however much of `wait_until` the call has used. For a change the time
+        // starts here, with its turn; for a read it starts again when a session
+        // takes the frame, because a read can wait for one until then.
+        let answer_limit_ms = self.connection_deadline_ms();
+        let answer_limit = Duration::from_millis(answer_limit_ms);
+        let mut answer_by = tokio::time::Instant::now() + answer_limit;
+        let hand_over_by = if mutating { answer_by } else { wait_until };
         let facts = mutation
             .as_ref()
             .map(|admission| admission.facts.clone())
@@ -651,7 +685,7 @@ impl ReexportHandler {
             Some(&surface),
             facts.peer_effects_v1.then_some(mutating),
             watermark.as_ref(),
-            self.connection_deadline_ms(),
+            answer_limit_ms,
         );
         let follows_link = mutation.is_none() && attribution.claim.is_none();
         let origin_header = if follows_link {
@@ -717,7 +751,7 @@ impl ReexportHandler {
                 match token
                     .send(
                         frame,
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        hand_over_by.saturating_duration_since(tokio::time::Instant::now()),
                     )
                     .await
                 {
@@ -730,7 +764,7 @@ impl ReexportHandler {
                     .send_stamped(
                         frame,
                         origin_header,
-                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        hand_over_by.saturating_duration_since(tokio::time::Instant::now()),
                         Some(&written_on),
                     )
                     .await,
@@ -815,13 +849,17 @@ impl ReexportHandler {
             };
             return self.ambiguous_error(mutating, &effect, code, message);
         }
+        if !mutating {
+            answer_by = tokio::time::Instant::now() + answer_limit;
+        }
         self.await_outcome(
             effect,
             reply_rx,
             cancellation,
             mutation,
             exact_session,
-            deadline,
+            answer_by,
+            binary_reply,
         )
         .await
     }
@@ -855,6 +893,8 @@ impl ReexportHandler {
             surface_kind,
             body,
             crate::claims::Attribution::default(),
+            &AtomicBool::new(false),
+            &self.offer.get(),
         )
         .await
     }
@@ -865,6 +905,8 @@ impl ReexportHandler {
         surface_kind: CallSurfaceKind,
         body: Vec<u8>,
         attribution: crate::claims::Attribution,
+        binary_reply: &AtomicBool,
+        offer: &ModuleOffer,
     ) -> subc_client_rs::HandlerOutcome {
         if surface_kind == CallSurfaceKind::Tool
             && !crate::settings::AccessSettings::from_live(self.settings.as_ref())
@@ -929,6 +971,8 @@ impl ReexportHandler {
                     Some(facts),
                     Some(Arc::clone(&provider_effects)),
                     attribution,
+                    binary_reply,
+                    offer,
                 ).await
             } => outcome,
         }
@@ -957,6 +1001,7 @@ impl ReexportHandler {
 
     pub(super) fn origin_call_mutability(
         &self,
+        offer: &ModuleOffer,
         surface_kind: CallSurfaceKind,
         body: &[u8],
     ) -> (Option<String>, bool) {
@@ -979,12 +1024,13 @@ impl ReexportHandler {
         let mutating = cortexkit_fed_client::classify_call(
             &surface,
             call_name.as_deref(),
-            &self.tool_modes,
-            &self.ops_modes,
+            &offer.tool_modes,
+            &offer.ops_modes,
         ) != cortexkit_fed_client::CallMutability::Pure;
         (call_name, mutating)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn await_outcome(
         &self,
         effect: EffectRef,
@@ -992,10 +1038,11 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         mut mutation: Option<MutationAdmission>,
         exact_session: Option<ExactSession>,
-        deadline: tokio::time::Instant,
+        answer_by: tokio::time::Instant,
+        binary_reply: &AtomicBool,
     ) -> subc_client_rs::HandlerOutcome {
         let mutating = mutation.is_some();
-        let backstop = tokio::time::sleep_until(deadline + Duration::from_secs(5));
+        let backstop = tokio::time::sleep_until(answer_by + ANSWER_GRACE);
         tokio::pin!(backstop);
         let mut cancel_sent = false;
         loop {
@@ -1025,6 +1072,7 @@ impl ReexportHandler {
                                 }
                                 None => terminal,
                             };
+                            binary_reply.store(terminal.binary, Ordering::Relaxed);
                             terminal_to_handler_outcome(terminal)
                         }
                         OutboundReply::Recovery(settlement) => {
@@ -1034,6 +1082,7 @@ impl ReexportHandler {
                             admission.guard.accept_recovery_settlement();
                             match settlement {
                                 RecoverySettlement::Recorded { kind, body, binary } => {
+                                    binary_reply.store(binary, Ordering::Relaxed);
                                     terminal_to_handler_outcome(OutboundTerminal {
                                         kind,
                                         body,
@@ -1339,13 +1388,22 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_attested_request_emitting(
-            ctx.route_handle(),
-            ctx.cancellation_token(),
-            body,
-            |notice| async { ctx.emit(notice).await.is_ok() },
-        )
-        .await
+        let binary_reply = AtomicBool::new(false);
+        let outcome = self
+            .handle_attested_request_emitting(
+                ctx.route_handle(),
+                ctx.cancellation_token(),
+                body,
+                |notice| async { ctx.emit(notice).await.is_ok() },
+                &binary_reply,
+            )
+            .await;
+        // The caller must not take raw bytes for JSON. The library sets the mark
+        // on a response only, so an error needs no check here.
+        if binary_reply.load(Ordering::Relaxed) {
+            ctx.mark_binary_reply();
+        }
+        outcome
     }
 
     async fn on_bind(
@@ -1513,9 +1571,16 @@ pub(super) fn terminal_to_handler_outcome(
                         "peer sent an undecodable error body".to_string(),
                     )
                 });
-            subc_client_rs::HandlerOutcome::Error {
-                code: error_body.code,
-                message: error_body.message,
+            match error_body.detail {
+                Some(detail) => subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                    code: error_body.code,
+                    message: error_body.message,
+                    detail,
+                },
+                None => subc_client_rs::HandlerOutcome::Error {
+                    code: error_body.code,
+                    message: error_body.message,
+                },
             }
         }
         _ => unreachable!("only terminal call_frame kinds reach the re-export handler"),

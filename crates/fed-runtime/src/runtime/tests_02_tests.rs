@@ -2250,9 +2250,10 @@ impl Harness {
             route_claims: StdMutex::default(),
             claim_names: None,
             vault_callers: StdMutex::new(HashSet::new()),
-            tool_modes,
-            ops_modes: HashMap::new(),
-            watch_ops: HashSet::new(),
+            offer: CurrentOffer::new(ModuleOffer {
+                tool_modes,
+                ..Default::default()
+            }),
             mutating_lane: Arc::clone(&self.lane),
             live_recovery: self.live_recovery.clone(),
             deadline_ms,
@@ -2286,12 +2287,13 @@ impl Harness {
             route_claims: StdMutex::default(),
             claim_names: None,
             vault_callers: StdMutex::new(HashSet::new()),
-            tool_modes: HashMap::new(),
-            ops_modes: HashMap::from([
-                ("usage.get".to_string(), WireOpKind::Query),
-                ("usage.reset".to_string(), WireOpKind::Mutate),
-            ]),
-            watch_ops: HashSet::new(),
+            offer: CurrentOffer::new(ModuleOffer {
+                ops_modes: HashMap::from([
+                    ("usage.get".to_string(), WireOpKind::Query),
+                    ("usage.reset".to_string(), WireOpKind::Mutate),
+                ]),
+                ..Default::default()
+            }),
             mutating_lane: Arc::clone(&self.lane),
             live_recovery: self.live_recovery.clone(),
             deadline_ms,
@@ -2344,6 +2346,7 @@ impl Harness {
                             effect,
                             kind,
                             body_omitted,
+                            binary,
                             ..
                         } = frame.header
                         {
@@ -2354,7 +2357,7 @@ impl Harness {
                             if let Some(entry) = entry {
                                 let _ =
                                     entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
-                                        binary: false,
+                                        binary,
                                         kind,
                                         body: frame.body,
                                         body_omitted,

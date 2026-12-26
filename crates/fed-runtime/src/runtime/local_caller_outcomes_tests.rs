@@ -65,6 +65,93 @@ fn relay_error(body: Vec<u8>) -> Value {
     }))
 }
 
+/// What a module says besides its code and its sentence is often the part that
+/// a program goes on with, so it reaches a caller of a call as it does a watch.
+#[test]
+fn a_call_keeps_the_detail_of_an_error() {
+    let refused = json!({"code": "tool_schema_changed", "message": "the tool has a new form",
+        "detail": {"tool": "write", "current": "b"}});
+    let starting = json!({"code": "fed_target_unavailable", "message": "module unavailable",
+        "detail": {"host_refusal": "module_warming"}});
+    for body in [refused, starting] {
+        assert_eq!(relay_error(serde_json::to_vec(&body).unwrap()), body);
+    }
+    let plain = error_body("tool_schema_changed", "the tool has a new form");
+    assert_eq!(relay_error(serde_json::to_vec(&plain).unwrap()), plain);
+    // The published `executor_error` sample was taken from a watch. A call must
+    // give the same error.
+    let reserved = relay_error(crate::forwarder::relayed_module_error_body(
+        br#"{"code":"fed_busy","message":"try again later"}"#.to_vec(),
+    ));
+    let cases: Value = serde_json::from_str(&std::fs::read_to_string(VECTORS).unwrap()).unwrap();
+    let published = cases["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["error"]["code"] == "executor_error")
+        .unwrap();
+    assert_eq!(reserved, published["error"]);
+}
+
+/// A caller that goes by the mark would take raw bytes for JSON without it.
+#[tokio::test]
+async fn an_answer_in_bytes_keeps_its_mark_for_the_local_caller() {
+    let mut harness = Harness::new(&["mgmt-v1", FEATURE_EFFECTS_V1]).await;
+    let handler = harness.provider_handler(30_000);
+    handler.offer.change(|offer| {
+        offer.ops_modes = HashMap::from([
+            ("fixture.read".into(), WireOpKind::Query),
+            ("fixture.change".into(), WireOpKind::Mutate),
+        ]);
+    });
+    let pump = harness.spawn_origin_pump();
+    let mut local =
+        subc_client_rs::test_support::ModuleHarness::start(|_| OriginWatchModule(handler), [])
+            .await;
+    let route = local
+        .bind_route(origin_watch_bind(subc_client_rs::RouteHandle::detached(
+            12, 1,
+        )))
+        .await;
+    for (op, binary) in [
+        ("fixture.read", true),
+        ("fixture.read", false),
+        ("fixture.change", true),
+        ("fixture.change", false),
+    ] {
+        let request = serde_json::to_vec(&json!({"method": op, "params": {}})).unwrap();
+        let corr = local.send_request(route, request).await;
+        let call = harness.next_peer_non_keepalive().await;
+        let FedHeader::Call { effect, .. } = call.header else {
+            panic!("expected a call, got {:?}", call.header);
+        };
+        let header = call_frame_header(
+            &effect.incarnation,
+            effect.seq,
+            "response",
+            binary,
+            true,
+            false,
+        );
+        harness
+            .peer_noise
+            .send_all(
+                &mut harness.peer_stream,
+                &encode_frame(&header, &[0, 255, 7]).unwrap(),
+            )
+            .await
+            .unwrap();
+        let reply = timeout(Duration::from_secs(30), local.read_reply(route, corr))
+            .await
+            .unwrap();
+        assert_eq!(reply.header.ty, subc_protocol::FrameType::Response);
+        assert_eq!(reply.body, [0, 255, 7]);
+        assert_eq!(reply.header.flags.is_binary(), binary, "{op}");
+    }
+    pump.abort();
+    harness.cleanup();
+}
+
 async fn local_admission_examples() -> Vec<(&'static str, &'static str, Value)> {
     let mut harness = Harness::new_with_peer_body_cap(&[], false, 4096).await;
     let handler = harness.provider_handler(30_000);

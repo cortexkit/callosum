@@ -995,9 +995,11 @@
         ));
         harness.cleanup();
     }
+    /// A read may wait for a connection as long as its limit, and has the whole
+    /// limit again for the answer once a session takes it.
     #[cfg(test)]
     #[tokio::test(start_paused = true)]
-    async fn origin_send_wait_consumes_outcome_backstop_budget() {
+    async fn a_read_that_waited_for_a_connection_has_its_full_time_for_the_answer() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let handler = harness.handler(true, 1_000);
         let gate = handler
@@ -1012,15 +1014,28 @@
         tokio::time::advance(Duration::from_millis(900)).await;
         harness.link_handle.install(harness.handle.clone());
         let frame = harness.next_peer_non_keepalive().await;
-        assert!(matches!(frame.header, FedHeader::Call { .. }));
-        tokio::time::advance(Duration::from_millis(5_200)).await;
+        assert!(matches!(
+            frame.header,
+            FedHeader::Call {
+                deadline_ms: 1_000,
+                ..
+            }
+        ));
+        // The limit and the 5 s of grace would be over by now if they counted
+        // from the start of the wait.
+        tokio::time::advance(Duration::from_millis(5_300)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
         assert!(
-            caller.is_finished(),
-            "send wait must consume the original outcome budget"
+            !caller.is_finished(),
+            "the wait for a connection must not shorten the time for the answer"
         );
+        tokio::time::advance(Duration::from_millis(1_000)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(caller.is_finished(), "a read without an answer must end");
         assert!(
             matches!(caller.await.unwrap(), subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_deadline")
         );

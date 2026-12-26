@@ -110,6 +110,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         claim: Option<crate::claims::Claim>,
         mut emit: E,
+        offer: &ModuleOffer,
     ) -> HandlerOutcome
     where
         E: FnMut(Vec<u8>) -> EF,
@@ -124,7 +125,7 @@ impl ReexportHandler {
         {
             return error;
         }
-        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+        let Some(permit) = self.admission.watch_permit(self.provider_generation) else {
             return refusal(
                 "fed_partition",
                 "re-export provider generation is not active",
@@ -143,7 +144,7 @@ impl ReexportHandler {
         let Some(op) = request
             .get("method")
             .and_then(serde_json::Value::as_str)
-            .filter(|op| self.watch_ops.contains(*op))
+            .filter(|op| offer.watch_ops.contains(*op))
         else {
             return refusal("fed_not_exposed", "operation is not an exposed watch");
         };
@@ -2717,7 +2718,7 @@ impl PeerSession {
                     tracing::error!(target: "runtime", "session driver delivered a catalog without scheduling credit");
                     return self.begin_protocol_close().await;
                 };
-                match self
+                if let Err(error) = self
                     .link
                     .process_catalog_with_credit(
                         self.admission_generation,
@@ -2727,22 +2728,8 @@ impl PeerSession {
                     )
                     .await
                 {
-                    Ok(()) => {}
-                    // A local failure to record a valid snapshot is not the
-                    // peer's fault, so it must not be answered as a protocol
-                    // violation. The session and the catalog state already
-                    // applied stay as they are; the peer's next snapshot is
-                    // accepted afresh.
-                    Err(CatalogAcceptError::Local(error)) => {
-                        tracing::error!(target: "runtime",
-                            peer_id = %self.peer().public_key.fingerprint(),
-                            name = %self.peer().name, %error,
-                            "could not record the catalog of a peer; keeping the session and its current catalog");
-                    }
-                    Err(CatalogAcceptError::Peer(error)) => {
-                        tracing::warn!(target: "runtime", %error, "peer snapshot rejected");
-                        return self.begin_protocol_close().await;
-                    }
+                    tracing::warn!(target: "runtime", %error, "peer snapshot rejected");
+                    return self.begin_protocol_close().await;
                 }
             }
             FedHeader::EffectStatus { effect } => {

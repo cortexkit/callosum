@@ -1301,9 +1301,10 @@ async fn away_check_for_a_present_peer_does_not_take_the_health_lock() {
 
 /// A computer's valid catalog that this computer fails to record is a local
 /// fault, not the peer's: the session must stay up instead of answering with
-/// a protocol-violation bye, and a later snapshot is accepted normally.
+/// a protocol-violation bye, and a later snapshot is accepted normally. The
+/// peer sends its list only once, so its modules are used all the same.
 #[tokio::test]
-async fn away_catalog_store_failure_keeps_the_session_without_blaming_the_peer() {
+async fn away_catalog_store_failure_keeps_the_session_and_uses_the_modules() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     away_test_computer(&harness);
     let (session, events, _dispatch, link) = harness.peer_session(None, None);
@@ -1331,6 +1332,18 @@ async fn away_catalog_store_failure_keeps_the_session_without_blaming_the_peer()
             )]),
         )
         .await;
+    link.wait_for_provider_reconcile_attempts(1).await;
+    assert!(
+        link.provider_snapshot()
+            .iter()
+            .any(|(module, _)| module == "unrecorded"),
+        "modules whose list could not be stored must still be registered"
+    );
+    assert_eq!(
+        harness.store.peer_catalog(harness.peer_public).unwrap(),
+        None,
+        "the write of the first list must have failed"
+    );
     // The session handles frames in order, so once the next snapshot is
     // stored the failed one has been handled.
     let recorded = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
