@@ -2255,16 +2255,17 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
     let v1_1 = json!({"conflict": conflict, "unpaired_hub": legacy, "no_conflict": no_conflict});
 
     let store = &f.shared.store;
-    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
-    entry.device_class = Some(DeviceClass::Computer);
-    store.roster_upsert(hub, entry).unwrap();
-    // A pairing records the machine ID on the roster row. Deleting that row
-    // leaves the same record as when an operator unpairs a computer.
+    store
+        .roster_upsert(hub, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    // A pairing also records the machine ID and the class, which
+    // `roster_upsert` leaves alone. Deleting such a row leaves the same record
+    // as when a person unpairs a computer.
     let path = f.store_root.as_ref().unwrap().join("store.db");
     let updated = rusqlite::Connection::open(&path)
         .unwrap()
         .execute(
-            "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+            "UPDATE roster SET peer_machine_id = ?1, device_class = 'computer' WHERE peer_pubkey_hex = ?2",
             [&"36".repeat(16), &hub.to_hex()],
         )
         .unwrap();

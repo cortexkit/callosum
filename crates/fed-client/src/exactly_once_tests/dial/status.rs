@@ -396,7 +396,8 @@ async fn an_ended_pairing_stays_the_reason_until_there_is_a_connection() {
     for site in [Site::Closes, Site::Refused] {
         rig.net.set("home", site);
         let rounds = rig.net.opened.lock().unwrap().len();
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        // The pauses between attempts grow to a minute, so two fit in here.
+        tokio::time::sleep(Duration::from_secs(150)).await;
         assert!(rig.net.opened.lock().unwrap().len() > rounds + 1);
         assert_eq!(link.status(), REMOVED, "{site:?}");
     }

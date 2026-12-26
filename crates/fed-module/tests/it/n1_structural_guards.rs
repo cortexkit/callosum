@@ -67,6 +67,10 @@ const ALLOWED: &[(&str, &str)] = &[
     // an app is told about that pairing. Its file is included from a
     // `#[cfg(test)]` module this per-file scan cannot see.
     ("computer_pairing_tests.rs", "machine_already_paired_cases"),
+    (
+        "hub_tests.rs",
+        "hub_conflict_vectors_production_matches_published_samples",
+    ),
     ("computer_pairing_tests.rs", "copy_of_this_computer_case"),
     // Removal: both delete the row's facts with the row.
     ("pairing_cli.rs", "delete_roster_row_tx"),

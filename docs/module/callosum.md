@@ -1244,3 +1244,22 @@ devices still connect directly. Nothing needs to change; you can set
   device").
 - Check the health summary for a reason that applies to every device, such as
   the vault or the network.
+
+### Repair a damaged store
+
+`ck doctor` says that Connected Devices' store can't be read, or that it failed its
+integrity check. The store holds your paired devices and what each of them may do, but
+no keys, chats or Fonsos. Start with an empty one:
+
+1. Run `ck module stop callosum`.
+2. Move `store.db`, `store.db-wal` and `store.db-shm` out of
+   `~/.local/share/cortexkit/callosum` (on Windows,
+   `%LOCALAPPDATA%\cortexkit\callosum`), and keep them: a doctor report may need
+   them. Leave the other files where they are.
+3. Run `ck module start callosum`, then `ck account login --pair` to sign in again.
+4. Pair your devices again. A computer that still lists this one as paired has to
+   unpair it first.
+
+Your account and your other devices keep working meanwhile. What you had set for each
+device, and the sharing between your computers, start again with the defaults, so look
+at both afterwards.
