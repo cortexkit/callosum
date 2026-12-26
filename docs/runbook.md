@@ -670,10 +670,10 @@ If the other hub isn't paired yet, `hub show` tells you to pair with it first,
 using its account name when known or its fingerprint otherwise.
 Moving an existing group's hub to the joining computer is a hub move: use
 `ck hub move` to move the shared data, rather than treating pairing as a data
-copy. If `hub show` says `Pair with <name>, or run ...`, pair with that computer
-next. This can happen when you first pair with one member of a group of
-computers. The command that it names is the other way: it makes this computer the
-main one.
+copy. If `hub show` says to pair with a computer, or to run
+`ck hub move <this computer>`, this computer's group has its hub on one that isn't
+paired here. That can happen when you first pair with one member of a group. Pair
+with it next. The command is the other way: it makes this computer the hub.
 
 ## 4. Daemon config
 
