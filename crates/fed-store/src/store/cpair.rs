@@ -430,6 +430,27 @@ pub(super) fn computer_pairing_ended_by_rejoin(
         && pairing_ended_by_rejoin(conn, hex, entry)?)
 }
 
+/// Whether a new pairing by code may take the place of the one that is saved for this computer,
+/// without unpairing it first. That is so if the pairing is over ([`computer_pairing_ended_by_rejoin`]),
+/// or if the computer is held back since this store was restored: then the pairing counts for
+/// nothing until the account or a person says so, and here a person does.
+pub(super) fn computer_may_be_paired_again(
+    conn: &rusqlite::Connection,
+    hex: &str,
+    entry: Option<&RosterEntry>,
+) -> rusqlite::Result<bool> {
+    Ok(computer_pairing_ended_by_rejoin(conn, hex, entry)?
+        || (is_trusted_computer(entry) && super::introduce::held_after_restore(conn, hex)?))
+}
+
+/// Whether the row is a computer's that was paired here, not through an organisation.
+fn is_trusted_computer(entry: Option<&RosterEntry>) -> bool {
+    entry.is_some_and(|entry| {
+        entry.provenance == Provenance::Local(LocalTrust::Verified)
+            && matches!(entry.device_class, None | Some(DeviceClass::Computer))
+    })
+}
+
 /// The verified computers whose pairing ended when this computer joined the account again, for
 /// readers of the whole inventory. A row without a class is left out: it may be a phone's, and
 /// phones don't end a pairing for that.
@@ -478,7 +499,7 @@ pub(super) fn device_pairing_ended_by_rejoin(
 /// Whether `target` is a computer this one may open a window for: a
 /// serving registry computer, a live device of the signed account list, and
 /// without trust on the roster yet (no row, or a pending one) or with a pairing
-/// that ended when a computer rejoined the account. This is the same
+/// that a new one may replace ([`computer_may_be_paired_again`]). This is the same
 /// classification as `available` in `callosum.pairing_candidates_read`.
 fn available_target(
     tx: &rusqlite::Transaction<'_>,
@@ -515,9 +536,7 @@ fn available_target(
             provenance: Provenance::Local(LocalTrust::Pending),
             ..
         }) => Ok(Some(Some(name))),
-        entry if computer_pairing_ended_by_rejoin(tx, &hex, entry.as_ref())? => {
-            Ok(Some(Some(name)))
-        }
+        entry if computer_may_be_paired_again(tx, &hex, entry.as_ref())? => Ok(Some(Some(name))),
         Some(_) => Ok(None),
     }
 }
@@ -965,18 +984,22 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
                 return Ok(Err(reason));
             }
+            // A computer that is trusted here got a window only because the new pairing may take
+            // the place of the old one ([`computer_may_be_paired_again`]), and its row is still
+            // the one that the window opened for. The reason for that can be gone by now: the
+            // account's list can have released a computer that was held back. The person's yes
+            // counts all the same.
+            let entry = super::roster::roster_entry_conn(tx, &hex)?;
+            let replaces_trusted = !introduced && is_trusted_computer(entry.as_ref());
             if device.is_some()
                 && !introduced
+                && !replaces_trusted
                 && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
                     [&hex],
                     |row| row.get::<_, bool>(0),
                 )?
-                && !computer_pairing_ended_by_rejoin(
-                    tx,
-                    &hex,
-                    super::roster::roster_entry_conn(tx, &hex)?.as_ref(),
-                )?
+                && !computer_pairing_ended_by_rejoin(tx, &hex, entry.as_ref())?
             {
                 end_window(tx, &row, CpairState::Failed, "interrupted", now)?;
                 return Ok(Err("the computer is already paired"));
@@ -990,17 +1013,14 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, MACHINE_ALREADY_PAIRED, now)?;
                 return Ok(Err("another paired device has the computer's machine id"));
             }
-            // The row of a pairing that is over can still name the computer's
+            // The row that this pairing replaces can still name the computer's
             // enrollment in a former account. The window opened for this very
             // row, so the pairing takes it over with the pinned enrollment.
-            let replaces_ended = match super::roster::roster_entry_conn(tx, &hex)? {
-                Some(entry) if !introduced => {
+            let replaces_waiting = !introduced
+                && entry.is_some_and(|entry| {
                     entry.provenance == Provenance::Local(LocalTrust::Pending)
-                        || computer_pairing_ended_by_rejoin(tx, &hex, Some(&entry))?
-                }
-                _ => false,
-            };
-            if replaces_ended
+                });
+            if (replaces_waiting || replaces_trusted)
                 && !pairing::adopt_enrollment(
                     tx,
                     &hex,

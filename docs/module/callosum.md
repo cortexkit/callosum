@@ -685,7 +685,8 @@ module, phone, and result in the audit log, but not the prompt or signature.
 - **An older copy of the store brings old permissions back.** If only the store
   file is put back from a copy, this version notices it at its next start. A device
   that you unpaired since is unpaired again, and every other paired device is
-  refused until your account's device list names it or you pair it again. That is
+  refused until your account's device list names it or you pair it again. For
+  another computer, unpair this one on it, then pair the two again. That is
   also so while this computer is signed out, if an account has ever removed a
   device from it; sign in then. But a permission that you took away since counts
   again, because nothing beside the store remembers it. Check the sharing switches
@@ -1030,10 +1031,11 @@ reasons, separated by `;`. The reasons are:
   couldn't read `roster-retirements.jsonl` beside its store. Your paired devices
   work as before. Run `ck callosum doctor`, because the record is needed if an
   older copy of the store is ever put back.
-- **An older copy of the device list was put back and the record of unpaired
-  devices can't be read, so devices stay blocked.** Nobody can tell which of these
+- **An older device list was put back and the record of unpaired devices can't be
+  read, so devices stay blocked.** Nobody can tell which of these
   devices you had unpaired. Run `ck callosum doctor`, mend the record and restart
-  Connected Devices, or pair the devices again that you want.
+  Connected Devices, or pair the devices again that you want. For another
+  computer, unpair this one on it, then pair the two again.
 - **This computer has to sign in to your CortexKit account again.** The store
   doesn't know which account this computer's sign-in belongs to, for example
   because an older copy of the store was put back. Run `ck account login`.

@@ -2,11 +2,12 @@
 //!
 //! Somebody can put an older copy of the store back: by hand, or with `ck upgrade --undo`. The
 //! copy knows nothing of what happened after it was made. An account tells a computer only once
-//! that a device was removed, so the copy would trust that device again.
+//! that a device was removed, so the copy would trust that device again. An unpairing here is
+//! also in the journal beside the store, but that may be unreadable just then.
 //!
 //! The store therefore has an id, and a small file beside the store names it. The id changes at
-//! each start for serving, and whenever the account takes a device away. A copy from before such a
-//! change has an id that the file doesn't name. The file names the old and the new id before the
+//! each start for serving, whenever the account takes a device away, and whenever a pairing is
+//! ended here. A copy from before such a change has an id that the file doesn't name. The file names the old and the new id before the
 //! store takes the new one, so a crash at any moment leaves the store with a named id.
 //!
 //! The id is none of the store's older ones. Earlier versions of this program renew the ledger
@@ -14,8 +15,8 @@
 //! They leave this id alone, so a store that one of them served meanwhile is still the same.
 //!
 //! The file also remembers whether an account has ever removed a device here. A computer that is
-//! signed out gets no list that could release the devices of a copy, and only if no account ever
-//! removed one is it safe to trust them without a list.
+//! signed out gets no list that could release the devices of a copy or of a trust import, and only
+//! if no account ever removed one is it safe to trust them without a list.
 use super::*;
 
 /// Kept in the enrollment state table. A copy from before this version has no id.
@@ -42,6 +43,17 @@ pub(super) enum Opened {
     },
 }
 
+/// Why the store gets a new id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Renewal {
+    /// A start for serving. Only this gives a store its first id.
+    Start,
+    /// The account has taken a device away. The file remembers that.
+    RemovedByAccount,
+    /// A pairing was ended here, and the journal of unpairings has its line.
+    Unpaired,
+}
+
 fn current(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     Ok(super::enrollment::read_field(conn, STORE_INSTANCE)?
         .and_then(|id| id.as_str().map(str::to_owned)))
@@ -58,7 +70,7 @@ fn read_file(store_dir: &Path) -> std::io::Result<Option<NamedInstances>> {
 
 /// Whether the file says that an account removed a device here. One that can't be understood may
 /// have said so, and then no device may come back without a list.
-fn removed_devices_noted(store_dir: &Path) -> bool {
+pub(super) fn removed_devices_noted(store_dir: &Path) -> bool {
     match read_file(store_dir) {
         Ok(named) => named.is_some_and(|named| named.account_removed_devices),
         Err(_) => true,
@@ -146,47 +158,83 @@ impl FedStore {
         }
     }
 
-    /// Give the store a new id in the caller's transaction. If this returns true, the caller calls
-    /// [`Self::name_only_this_instance`] after the commit. Only a start for serving gives a store
-    /// its first id (`starting`). Every other caller stores a removal by the account, which the
-    /// file remembers.
-    ///
-    /// If the file can't be written, the store keeps its id: a copy made before this moment isn't
-    /// recognized then, but the caller's change matters more.
+    /// [`renew_tx`] for this store.
     pub(super) fn renew_instance_tx(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        starting: bool,
+        why: Renewal,
     ) -> rusqlite::Result<bool> {
-        let old = current(tx)?;
-        if old.is_none() && !starting {
-            return Ok(false);
-        }
-        let new = uuid::Uuid::new_v4().to_string();
-        let removed = !starting || knows_removed_devices(tx)?;
-        if let Err(error) = write_names(self.data_dir(), vec![old, Some(new.clone())], removed) {
-            tracing::warn!(target: "store", %error,
-                "could not save beside the store which one is used now; an older copy that is put back may not be noticed");
-            return Ok(false);
-        }
-        super::enrollment::write_fields(tx, &[(STORE_INSTANCE, serde_json::json!(new))])?;
-        Ok(true)
+        renew_tx(tx, self.data_dir(), why)
     }
 
-    /// Take the former id out of the file. Until then, a copy from just before the change still
-    /// counts as this store. The id is read under the write lock, so that two changes at the same
-    /// time can't leave the file with the older one.
+    /// [`name_only_current`] for this store.
     pub(super) fn name_only_this_instance(&self) {
-        let written = with_maybe_write_transaction(self, |tx| {
-            let current = current(tx)?;
-            Ok((write_names(self.data_dir(), vec![current], false), false))
-        });
-        let error = match written {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => error.to_string(),
-            Err(error) => error.to_string(),
-        };
-        tracing::warn!(target: "store", %error,
-            "could not take the store's former id out of the file beside it; a copy from just before may not be noticed");
+        report(with_maybe_write_transaction(self, |tx| {
+            Ok((write_current(tx, self.data_dir())?, false))
+        }));
     }
 }
+
+/// Give the store a new id in the caller's transaction. If this returns true, the caller calls
+/// [`name_only_current`] after the commit.
+///
+/// If the file can't be written, the store keeps its id: a copy made before this moment isn't
+/// recognized then, but the caller's change matters more.
+pub(super) fn renew_tx(
+    tx: &rusqlite::Transaction<'_>,
+    store_dir: &Path,
+    why: Renewal,
+) -> rusqlite::Result<bool> {
+    // A command can end a pairing in a store that an earlier version left without this table.
+    if !table_exists(tx, "fed_enrollment_state")? {
+        return Ok(false);
+    }
+    let old = current(tx)?;
+    if old.is_none() && why != Renewal::Start {
+        return Ok(false);
+    }
+    let removed = match why {
+        Renewal::Start => knows_removed_devices(tx)?,
+        Renewal::RemovedByAccount => true,
+        Renewal::Unpaired => false,
+    };
+    let new = uuid::Uuid::new_v4().to_string();
+    if let Err(error) = write_names(store_dir, vec![old, Some(new.clone())], removed) {
+        tracing::warn!(target: "store", %error,
+            "could not save beside the store which one is used now; an older copy that is put back may not be noticed");
+        return Ok(false);
+    }
+    super::enrollment::write_fields(tx, &[(STORE_INSTANCE, serde_json::json!(new))])?;
+    Ok(true)
+}
+
+/// Take the former id out of the file. Until then, a copy from just before the change still
+/// counts as this store. The id is read under the write lock, so that two changes at the same
+/// time can't leave the file with the older one.
+pub(super) fn name_only_current(conn: &mut rusqlite::Connection, store_dir: &Path) {
+    report(
+        conn.transaction_with_behavior(TransactionBehavior::Immediate)
+            .and_then(|tx| write_current(&tx, store_dir)),
+    );
+}
+
+fn write_current(
+    tx: &rusqlite::Transaction<'_>,
+    store_dir: &Path,
+) -> rusqlite::Result<std::io::Result<()>> {
+    Ok(write_names(store_dir, vec![current(tx)?], false))
+}
+
+fn report<E: std::fmt::Display>(written: Result<std::io::Result<()>, E>) {
+    let error = match written {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(target: "store", %error,
+        "could not take the store's former id out of the file beside it; a copy from just before may not be noticed");
+}
+
+#[cfg(test)]
+#[path = "restore_orders_tests.rs"]
+mod restore_orders_tests;
