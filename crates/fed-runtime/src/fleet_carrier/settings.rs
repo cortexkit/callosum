@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use subc_client_rs::config::{ConfigFleetDeliverError, FleetDeliverRequest, FleetDeliverResponse};
 use subc_protocol::fleet_settings::{
-    FleetDeliverDevice, FleetDeliverRecord, FleetDeviceKeyForm, FleetRecordState,
-    FLEET_DELIVER_MAX_RECORDS, FLEET_DELIVER_OP,
+    FleetDeliverDevice, FleetDeliverRecord, FleetDeliverResult, FleetDeviceKeyForm,
+    FleetRecordState, FLEET_DELIVER_MAX_RECORDS, FLEET_DELIVER_OP,
 };
 use tokio::time::Instant;
 
@@ -248,10 +248,12 @@ impl FleetCarrier {
             .await
             .map_err(|_| DeliveryError::Local("fleet settings liveness read timed out".into()))?
             .map_err(DeliveryError::Local)?;
-            return self
+            let unknown = self
                 .deliver_settings_batch(lease, daemon.as_ref(), sweep.devices, vec![])
-                .await;
+                .await?;
+            return outcome(unknown);
         }
+        let mut unknown = None;
         let mut ordered = ordered.into_iter().peekable();
         while let Some(first) = ordered.next() {
             let mut batch = vec![first];
@@ -264,19 +266,23 @@ impl FleetCarrier {
             }
             // The reply names only the id and may omit an entry. Separate
             // identical ids so every answer binds to exactly one digest.
-            self.deliver_settings_batch(lease, daemon.as_ref(), sweep.devices.clone(), batch)
+            let in_batch = self
+                .deliver_settings_batch(lease, daemon.as_ref(), sweep.devices.clone(), batch)
                 .await?;
+            unknown = unknown.or(in_batch);
         }
-        Ok(())
+        outcome(unknown)
     }
 
+    /// Returns why the outcome of some of these settings isn't known, if so, although the
+    /// daemon has answered. That says nothing about the next batch.
     async fn deliver_settings_batch(
         self: &Arc<Self>,
         lease: &FleetLease,
         daemon: &dyn SettingsDaemon,
         devices: Vec<FleetDeliverDevice>,
         batch: Vec<SettingDelivery>,
-    ) -> Result<(), DeliveryError> {
+    ) -> Result<Option<String>, DeliveryError> {
         if !advertised(daemon) {
             return Err(DeliveryError::NotAdvertised);
         }
@@ -285,21 +291,30 @@ impl FleetCarrier {
             devices,
             records: batch.iter().map(|delivery| delivery.wire.clone()).collect(),
         };
-        let response = tokio::select! {
+        let reply = tokio::select! {
             biased;
             () = lease.cancelled.cancelled() => return Err(DeliveryError::UnknownOutcome("fleet changed".into())),
             result = tokio::time::timeout(CALL_TIMEOUT, daemon.deliver(request)) => {
-                result
-                    .map_err(|_| DeliveryError::UnknownOutcome("no reply in time".into()))?
-                    .map_err(delivery_error)?
+                result.map_err(|_| DeliveryError::UnknownOutcome("no reply in time".into()))?
+            }
+        };
+        let response = match reply {
+            Ok(response) => response,
+            Err(error) => {
+                let is_unreadable = matches!(error, ConfigFleetDeliverError::Protocol(_));
+                return match delivery_error(error) {
+                    DeliveryError::UnknownOutcome(detail) if is_unreadable => Ok(Some(detail)),
+                    error => Err(error),
+                };
             }
         };
         let hashes: Vec<_> = batch.iter().map(|delivery| delivery.hash.clone()).collect();
-        let answers = self
-            .settings_answers(lease, batch, response)
-            .map_err(DeliveryError::UnknownOutcome)?;
+        let (answers, left_out) = match self.settings_answers(lease, batch, response) {
+            Ok(answers) => answers,
+            Err(detail) => return Ok(Some(detail)),
+        };
         if hashes.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let carrier = self.clone();
         let lease = lease.clone();
@@ -334,51 +349,78 @@ impl FleetCarrier {
             self.signal();
             self.queued_publication();
         }
-        Ok(())
+        Ok(left_out)
     }
 
+    /// The answers of a reply, and why one of them is left out, if so. An error means that
+    /// the reply doesn't belong to this batch.
     fn settings_answers(
         &self,
         lease: &FleetLease,
         batch: Vec<SettingDelivery>,
         response: FleetDeliverResponse,
-    ) -> Result<Vec<SettingAnswer>, String> {
+    ) -> Result<(Vec<SettingAnswer>, Option<String>), String> {
+        static LEFT_OUT: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
         // The daemon answers in request order and may omit entries. Consume
         // matching requests in that order; an unknown or repeated id cannot
         // match. Collect the entire reply before storing any answer.
         let mut delivered = batch.into_iter();
-        response
-            .results
-            .into_iter()
-            .map(|result| {
-                let request = delivered
-                    .find(|entry| entry.id == result.record_id)
-                    .ok_or("unexpected fleet settings reply id")?;
-                let answer = ResultRecord {
-                    fleet_id: lease.id.clone(),
-                    machine_id: self.machine.clone(),
-                    record_id: request.id,
-                    record_digest: request.digest,
-                    guard: GUARD.into(),
-                    state: result_state(result.state)?,
-                    reason: result.reason,
-                    superseded_by: None,
-                    revision: 0,
-                    at_ms: (self.report_time)(),
-                };
-                // The record format validates the fields for each state,
-                // including the optional generation_conflict reason.
-                let canonical = Record::Result(answer.clone())
-                    .canonical_bytes()
-                    .map_err(|error| error.to_string())?;
-                Ok(SettingAnswer {
-                    record: request.record,
-                    answer,
-                    canonical,
-                })
-            })
-            .collect()
+        let mut answers = Vec::new();
+        let mut left_out = None;
+        for result in response.results {
+            let request = delivered
+                .find(|entry| entry.id == result.record_id)
+                .ok_or("unexpected fleet settings reply id")?;
+            match self.setting_answer(lease, request, result) {
+                Ok(answer) => answers.push(answer),
+                Err(detail) => {
+                    if first_notice(&LEFT_OUT, &detail) {
+                        tracing::warn!(target: "runtime", %detail,
+                            "left out an answer about a shared setting that this version can't use; the others count");
+                    }
+                    left_out.get_or_insert(detail);
+                }
+            }
+        }
+        Ok((answers, left_out))
     }
+
+    /// The daemon's answer in the form that is signed for the other computers, or why it
+    /// can't have that form.
+    fn setting_answer(
+        &self,
+        lease: &FleetLease,
+        request: SettingDelivery,
+        result: FleetDeliverResult,
+    ) -> Result<SettingAnswer, String> {
+        let answer = ResultRecord {
+            fleet_id: lease.id.clone(),
+            machine_id: self.machine.clone(),
+            record_id: request.id,
+            record_digest: request.digest,
+            guard: GUARD.into(),
+            state: result_state(result.state)?,
+            reason: result.reason,
+            superseded_by: None,
+            revision: 0,
+            at_ms: (self.report_time)(),
+        };
+        // The record format validates the fields for each state,
+        // including the optional generation_conflict reason.
+        let canonical = Record::Result(answer.clone())
+            .canonical_bytes()
+            .map_err(|error| error.to_string())?;
+        Ok(SettingAnswer {
+            record: request.record,
+            answer,
+            canonical,
+        })
+    }
+}
+
+/// An attempt counts as unknown if one of its settings does, so that it's repeated.
+fn outcome(unknown: Option<String>) -> Result<(), DeliveryError> {
+    unknown.map_or(Ok(()), |detail| Err(DeliveryError::UnknownOutcome(detail)))
 }
 
 fn delivery_error(error: ConfigFleetDeliverError) -> DeliveryError {
@@ -424,13 +466,9 @@ pub(super) fn result_state(state: FleetRecordState) -> Result<State, String> {
         FleetRecordState::Waiting => Ok(State::Waiting),
         FleetRecordState::Refused => Ok(State::Refused),
         FleetRecordState::Superseded => Ok(State::Superseded),
-        other => {
-            static REPORTED: std::sync::Once = std::sync::Once::new();
-            REPORTED.call_once(|| {
-                tracing::warn!(target: "runtime", detail = ?other,
-                    "daemon returned an unrecognized fleet settings result state");
-            });
-            Err("unrecognized fleet settings result state".into())
-        }
+        // A state from a newer daemon that the protocol crate passes on costs only this answer.
+        other => Err(format!(
+            "unrecognized fleet settings result state: {other:?}"
+        )),
     }
 }
