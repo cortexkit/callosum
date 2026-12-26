@@ -5,9 +5,9 @@ use cortexkit_fed_client::dial::{
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::{future::Future, pin::Pin};
 
-const DIRECT_DIAL_STAGGER: Duration = Duration::from_millis(300);
+pub(super) const DIRECT_DIAL_STAGGER: Duration = Duration::from_millis(300);
 const MAX_IN_FLIGHT_DIRECT_DIALS: usize = 3;
-const DIRECT_DIAL_HEAD_START: Duration = Duration::from_secs(2);
+pub(super) const DIRECT_DIAL_HEAD_START: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct DialSweep {
