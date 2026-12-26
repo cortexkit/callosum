@@ -1961,7 +1961,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let path = root.join("absent.db");
         let error = load_own_public_key(Some(path.clone())).unwrap_err();
-        assert!(error.to_string().contains("start callosum once"));
+        assert!(error.to_string().contains("start Connected Devices once"));
         assert!(!path.exists());
         fs::remove_dir_all(root).unwrap();
     }
