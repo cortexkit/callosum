@@ -2217,7 +2217,6 @@ impl ModuleHandler for FedModuleHandler {
                             caller.as_ref(),
                             &request.value,
                             allow_widening,
-                            self.state.presence.get(),
                             handle,
                             &ctx,
                         )

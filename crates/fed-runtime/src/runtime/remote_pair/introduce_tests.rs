@@ -848,13 +848,7 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
         &params,
         |summary| {
             // The devices that A added here are left out of exactly this question.
-            assert_eq!(
-                presence.questions_asked(),
-                [(
-                    summary.clone(),
-                    crate::presence::LeftOut::DevicesOf(a.key())
-                )]
-            );
+            assert_eq!(presence.introductions_asked(), [(summary.clone(), a.key())]);
             *shown.lock().unwrap() = summary;
             std::future::ready(Err(OperatorConfirmError::Declined))
         },
@@ -862,7 +856,7 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
     )
     .await;
     assert_eq!(reply(outcome), json!({"answer": "no"}));
-    assert!(presence.questions_asked().is_empty());
+    assert!(presence.introductions_asked().is_empty());
     let fingerprint = c.key().fingerprint();
     assert_eq!(
         *shown.lock().unwrap(),

@@ -10,7 +10,6 @@ use subc_protocol::Principal;
 
 use crate::{
     blocking::run_blocking,
-    presence::{LeftOut, PresenceRegistry},
     roster::{DeviceClass, LocalTrust, OrgMembership, Provenance, RosterEntry},
     sharing::error,
     store::{DeviceConfiguration, FedStore, PairedDevice},
@@ -411,25 +410,22 @@ fn prepare(
     Ok(edit)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn handle(
     store: Arc<FedStore>,
     own: PublicKey,
     caller: Option<&Principal>,
     value: &Value,
     allow_widening: bool,
-    presence: Option<&Arc<PresenceRegistry>>,
     handle: &ModuleHandle,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
     let route = ctx.route_handle();
-    handle_asking(
+    handle_with(
         store,
         own,
         caller,
         value,
         allow_widening,
-        presence,
         |summary| async move {
             tokio::select! {
                 biased;
@@ -441,13 +437,12 @@ pub async fn handle(
     .await
 }
 
-async fn handle_asking<F, Fut>(
+pub(crate) async fn handle_with<F, Fut>(
     store: Arc<FedStore>,
     own: PublicKey,
     caller: Option<&Principal>,
     value: &Value,
     allow_widening: bool,
-    presence: Option<&Arc<PresenceRegistry>>,
     operator: F,
 ) -> HandlerOutcome
 where
@@ -504,10 +499,6 @@ where
         {
             return confirmation::stale();
         }
-        // The devices that the change is about must not say yes to it themselves.
-        let changed = expected.subjects.iter().map(|(key, _)| *key).collect();
-        let _asked =
-            presence.map(|presence| presence.question_asked(summary, LeftOut::Devices(changed)));
         if let Err(refusal) = confirmation::authorize(
             operator(summary.clone()).await,
             summary,
@@ -541,26 +532,8 @@ where
     }
 }
 
-/// [`handle`] for tests, which answer in the person's place and have no devices to
-/// leave out.
-#[cfg(any(test, feature = "fault-hooks"))]
-pub(crate) async fn handle_with<F, Fut>(
-    store: Arc<FedStore>,
-    own: PublicKey,
-    caller: Option<&Principal>,
-    value: &Value,
-    allow_widening: bool,
-    operator: F,
-) -> HandlerOutcome
-where
-    F: FnOnce(String) -> Fut,
-    Fut: Future<Output = Result<(), OperatorConfirmError>>,
-{
-    handle_asking(store, own, caller, value, allow_widening, None, operator).await
-}
-
-/// [`handle_with`] for the tests of the program. No other build may answer in the
-/// person's place, so the functions above stay in this crate.
+/// [`handle_with`] for the tests of the program, which answer in the person's
+/// place. No other build may do that, so the function above stays in this crate.
 #[cfg(any(test, feature = "fault-hooks"))]
 pub async fn handle_with_test_answer<F, Fut>(
     store: Arc<FedStore>,

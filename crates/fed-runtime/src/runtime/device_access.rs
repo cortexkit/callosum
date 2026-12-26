@@ -1014,10 +1014,6 @@ where
         } => (pairing_id, widening, summary),
     };
     if let Some(summary) = summary {
-        // The device itself must not say yes to getting more access.
-        let _asked = runtime.shared.dispatch.presence().map(|presence| {
-            presence.question_asked(&summary, crate::presence::LeftOut::Devices(vec![key]))
-        });
         operator(summary)
             .await
             .map_err(|refusal| confirmation::refused(&refusal, confirmation::NO_CHANGE))?;

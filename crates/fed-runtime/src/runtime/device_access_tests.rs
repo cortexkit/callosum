@@ -529,54 +529,6 @@ async fn device_access_app_only_gates_enables_and_reset_without_changing_revisio
     assert_eq!(access_outcome(call(SAVE, request, true).await), enabled);
 }
 
-/// The page promises that a device never switches its own actions on again. An answer on
-/// that device would be just that.
-#[tokio::test]
-async fn the_question_for_more_access_leaves_the_device_out() {
-    let f = Fixture::new();
-    f.proof.store(true, Ordering::Release);
-    f.install(false);
-    let runtime = Some(&f.inventory.runtime);
-    let direct = Some(&Principal::Direct);
-    let off = f.request(
-        SAVE,
-        json!({"revision":f.revision(),"request_id":"off","changes":[operation("publish",false)]}),
-    );
-    let saved = handle_with(runtime, direct, &off, true, unexpected_prompt).await;
-    assert!(matches!(saved, HandlerOutcome::Response(_)), "{saved:?}");
-    let revision = f.revision();
-    let presence = f.inventory.shared.dispatch.presence().unwrap();
-    let mut questions = 0;
-    for (method, params) in [
-        (
-            SAVE,
-            json!({"revision":revision,"request_id":"on","changes":[operation("publish",true)]}),
-        ),
-        (RESET, json!({"revision":revision,"request_id":"reset"})),
-    ] {
-        let refused = handle_with(
-            runtime,
-            direct,
-            &f.request(method, params),
-            true,
-            |summary| {
-                questions += 1;
-                let left_out = crate::presence::LeftOut::Devices(vec![f.key]);
-                assert_eq!(presence.questions_asked(), [(summary, left_out)]);
-                std::future::ready(Err(OperatorConfirmError::Declined))
-            },
-        )
-        .await;
-        assert!(
-            !matches!(refused, HandlerOutcome::Response(_)),
-            "{refused:?}"
-        );
-        assert!(presence.questions_asked().is_empty());
-    }
-    assert_eq!(questions, 2);
-    assert_eq!(f.revision(), revision);
-}
-
 fn operation_ref(name: &str) -> Value {
     json!({"module":"remote","surface":"tool","name":name})
 }
