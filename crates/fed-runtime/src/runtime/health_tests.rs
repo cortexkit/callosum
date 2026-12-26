@@ -117,6 +117,7 @@ async fn health_says_when_only_a_new_sign_in_helps() {
         "1 of 2 paired devices is unavailable",
     );
     // The person has signed in, and another device has to approve it.
+    health.set("held back", "established");
     health.set_rendezvous(RendezvousHealth::WaitingForApproval);
     assert_eq!(health.report_async().await.0, HealthStatus::Ok);
 }
