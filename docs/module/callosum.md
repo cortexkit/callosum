@@ -1061,9 +1061,11 @@ reasons, separated by `;`. The reasons are:
   on a new computer, or because an older copy of the store was put back. Run
   `ck account login --pair`.
 - **The account signing key does not match the saved key** (failing). Your account
-  presents another key than the one this computer knows. If you reset the account,
-  run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't,
-  stop and ask for help.
+  presents another key than the one this computer knows. If you didn't reset the
+  account, stop and ask for help. If you did, run `ck callosum join accept-new-key`,
+  then `ck account login --pair`. If the first command says that this computer is
+  still signed in, run `ck account login --pair` first. It ends with a message about
+  the changed key, and then both commands work in this order.
 - **A paired device last saw newer keys for this computer.** A paired device
   has seen a newer key for this computer than the one it has now. This usually
   means the computer was restored from an older backup. Until it's resolved,

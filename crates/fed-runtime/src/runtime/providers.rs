@@ -220,7 +220,7 @@ impl DrainingRegistration {
         Self {
             generation: entry.authority_generation,
             _catalog: entry.catalog,
-            task: tokio_util::task::AbortOnDropHandle::new(entry.task),
+            task: entry.task,
             stop: entry.stop,
         }
     }
@@ -1258,7 +1258,7 @@ impl ProviderSet {
                         settings,
                         catalog_state,
                     ),
-                    task,
+                    task: tokio_util::task::AbortOnDropHandle::new(task),
                     stop: None,
                     concurrency: module.concurrency,
                     offer,
@@ -1337,7 +1337,7 @@ impl ProviderSet {
                 modules_hash: module_hash(module),
                 module_version: registered_module_version,
                 catalog,
-                task,
+                task: tokio_util::task::AbortOnDropHandle::new(task),
                 stop: Some(stop),
                 concurrency: module.concurrency,
                 offer,
@@ -1362,7 +1362,7 @@ impl ProviderSet {
                     // closed), the SDK has only queued it. Let the SDK write it
                     // to the local caller before the registration closes.
                     stop.stop();
-                    stopping.push(tokio_util::task::AbortOnDropHandle::new(entry.task));
+                    stopping.push(entry.task);
                 }
                 _ => entry.task.abort(),
             }

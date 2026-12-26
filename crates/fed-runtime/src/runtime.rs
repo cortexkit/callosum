@@ -2425,7 +2425,9 @@ struct ProviderEntry {
     /// can have another one while `replacement` waits.
     module_version: String,
     catalog: Arc<providers::ProviderCatalog>,
-    task: tokio::task::JoinHandle<()>,
+    /// Ends with this entry, also if the peer's task panics. A registration that
+    /// went on would keep its id at the daemon, which then refuses the next one.
+    task: tokio_util::task::AbortOnDropHandle<()>,
     stop: Option<ModuleStopHandle>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
     offer: Arc<providers::CurrentOffer>,

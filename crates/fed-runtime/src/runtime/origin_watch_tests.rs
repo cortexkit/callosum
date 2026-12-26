@@ -179,6 +179,33 @@ async fn origin_watch_computer_transport_drop_delivers_error_and_keeps_provider(
     .expect("computer transport drop did not finish");
 }
 
+/// When a device's task panics, nobody takes its registrations back in order. They
+/// must end all the same: the daemon refuses an id that is still registered, and the
+/// device's next task registers the same ones.
+#[tokio::test]
+async fn registrations_end_with_the_task_that_made_them() {
+    let mut harness = Harness::new(&["mgmt-v1"]).await;
+    let (_session, _events, _, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    link.reconcile_providers(1, vec![provider_reconcile_test_module()])
+        .await;
+    let registrations = link.providers.lock().unwrap().take().unwrap();
+    let task = registrations.providers["registration-race"]
+        .task
+        .abort_handle();
+    assert!(!task.is_finished());
+
+    drop(registrations);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the registration goes on without the task that made it");
+    harness.cleanup();
+}
+
 #[tokio::test]
 async fn origin_watch_provider_session_loss_aborts_stuck_stops_at_shared_deadline() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
