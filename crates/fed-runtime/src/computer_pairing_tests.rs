@@ -1973,12 +1973,23 @@ async fn vectors_match_production() {
         "v12 only adds cases to the end of v11"
     );
     assert_eq!(cases.len(), v12.len() + 1);
-    assert_eq!(
-        cases[..v12.len()],
-        v12[..],
-        "v13 only adds cases to the end of v12"
+    // Since v13 the first yes gives the second person the whole time again.
+    let mut like_v12 = cases[..v12.len()].to_vec();
+    let watch = like_v12
+        .iter_mut()
+        .find(|case| case["id"] == "watch_live_to_paired")
+        .unwrap();
+    let (code, confirmed) = (
+        watch["events"][2].clone(),
+        &mut watch["events"][3]["confirm_by_ms"],
     );
-    for (now, before) in cases.iter().zip(v5) {
+    assert_eq!(*confirmed, json!(SAMPLE_NOW_MS + 165_000));
+    *confirmed = code["confirm_by_ms"].clone();
+    assert_eq!(
+        like_v12, v12,
+        "v13 changes one time and adds cases to the end of v12"
+    );
+    for (now, before) in like_v12.iter().zip(v5) {
         let mut previous_shape = now.clone();
         if matches!(
             now["id"].as_str(),
@@ -2025,7 +2036,7 @@ async fn vectors_match_production() {
 
 #[test]
 fn vector_checksums() {
-    for version in ["v10", "v11", "v12"] {
+    for version in ["v10", "v11", "v12", "v13"] {
         check_vector_checksums(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../test-vectors/computer-pairing-ops-{version}")),
