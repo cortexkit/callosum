@@ -235,6 +235,7 @@
     #[cfg(test)]
     fn exposure_catalog_module() -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
+            provides: Vec::new(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: Default::default(),
             operation_delivery: Default::default(),

@@ -58,6 +58,7 @@ fn live_snapshot(with_astrocyte: bool, peer_is_computer: bool) -> Value {
         true,
         false,
         peer_is_computer,
+        !peer_is_computer,
     )
 }
 

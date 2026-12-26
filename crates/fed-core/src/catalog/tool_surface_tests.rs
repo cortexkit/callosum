@@ -28,6 +28,7 @@ fn peer_exposing_tool_and_operation() -> Peer {
 
 fn module_without_concurrency(management: bool) -> LocalModule {
     LocalModule {
+        provides: Vec::new(),
         module_id: "quota".into(),
         module_version: "1.0.0".into(),
         concurrency: None,
@@ -62,6 +63,7 @@ fn snapshot(local: &[LocalModule], peer: &Peer) -> Value {
         false,
         false,
         true,
+        false,
     )
 }
 

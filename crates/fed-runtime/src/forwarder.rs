@@ -1295,6 +1295,7 @@ fn test_constructor_catalog() -> crate::subc::LocalCatalog {
         LocalModule, LocalTool, ManagementOp, ManagementSurface, WireConcurrency,
     };
     let module = |id: &str, tools: &[&str], operations: &[&str]| LocalModule {
+        provides: Vec::new(),
         module_id: id.to_string(),
         management_concurrency: WireConcurrency::Serial,
         operation_payload: Default::default(),
@@ -6100,6 +6101,7 @@ mod tests {
             drain_offers: None,
             generation,
             modules: vec![LocalModule {
+                provides: Vec::new(),
                 module_id: "stub".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -6127,6 +6129,7 @@ mod tests {
             drain_offers: None,
             generation,
             modules: vec![LocalModule {
+                provides: Vec::new(),
                 module_id: "quota".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),

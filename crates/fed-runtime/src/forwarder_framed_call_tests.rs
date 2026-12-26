@@ -57,6 +57,7 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
             sharing: Default::default(),
         generation: 1,
         modules: vec![LocalModule {
+            provides: Vec::new(),
             module_id: "upload".to_string(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: [("chunk".to_string(), limit)].into(),

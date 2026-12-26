@@ -1257,6 +1257,15 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
         modules[0]["module_id"], "quota",
         "schema omission must not hide the module"
     );
+    match class {
+        Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App) => {
+            assert_eq!(
+                modules[0]["provides"],
+                serde_json::json!(["person-wrote/v1"])
+            );
+        }
+        Some(DeviceClass::Computer) | None => assert!(modules[0].get("provides").is_none()),
+    }
     let management = &modules[0]["management"];
     assert_eq!(
         management["operations"],
@@ -1296,14 +1305,9 @@ async fn non_computer_catalogs_never_contain_config_schema() {
     let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
     let (session, events, _dispatch, _link) =
         harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog_client);
-    let local = sender_local_catalog(
-        7,
-        vec![sender_local_module(
-            "quota".into(),
-            vec![],
-            vec!["usage.get".into()],
-        )],
-    );
+    let mut module = sender_local_module("quota".into(), vec![], vec!["usage.get".into()]);
+    module.provides.push("person-wrote/v1".into());
+    let local = sender_local_catalog(7, vec![module]);
     harness.register_access_catalog(&session, &local);
     session
         .shared

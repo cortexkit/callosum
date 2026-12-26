@@ -182,6 +182,7 @@
     #[cfg(test)]
     fn provider_reconcile_test_module() -> RemoteModule {
         RemoteModule {
+            provides: Vec::new(),
             operation_delivery: Default::default(),
             module_id: "registration-race".to_string(),
             module_version: "1".to_string(),
@@ -219,6 +220,7 @@
         operation_names: Vec<String>,
     ) -> fed_core::catalog::LocalModule {
         fed_core::catalog::LocalModule {
+            provides: Vec::new(),
             module_id,
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: Default::default(),
@@ -1451,6 +1453,9 @@
     #[tokio::test]
     async fn round_18_daemon_only_catalog_generation_does_not_send_a_snapshot() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+        roster.device_class = Some(DeviceClass::Computer);
+        assert!(harness.admission.publish_roster_entry(roster));
         let (session, _events, _, _) = harness.peer_session(None, None);
         let mut modules = vec![sender_local_module(
             "remote".into(), vec!["mutate".into()], Vec::new(),
@@ -1475,8 +1480,20 @@
         session.send_snapshot(&catalog(), &mut last_sent).await;
         assert_eq!(session.snapshot_send_attempts.load(Ordering::Relaxed), 1);
 
+        modules[0].provides.push("person-wrote/v1".into());
+        publish_catalog_if_changed(&session.shared, sender_local_catalog(4, modules.clone()))
+            .await
+            .unwrap();
+        session.send_snapshot(&catalog(), &mut last_sent).await;
+        assert_eq!(session.snapshot_build_attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            session.snapshot_send_attempts.load(Ordering::Relaxed),
+            1,
+            "a capability-only change must not send a snapshot to a computer"
+        );
+
         modules[0].module_version = "2".into();
-        publish_catalog_if_changed(&session.shared, sender_local_catalog(4, modules))
+        publish_catalog_if_changed(&session.shared, sender_local_catalog(5, modules))
             .await.unwrap();
         session.send_snapshot(&catalog(), &mut last_sent).await;
         let (second, body) = catalog_frame(harness.next_peer_catalog_frame().await);

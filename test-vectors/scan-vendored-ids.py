@@ -920,6 +920,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated app-version-v1 vectors)",
         "source_path": "crates/fed-core/src/session/app_version_tests.rs:app_version_hello_vectors_match_production",
     },
+    "test-vectors/catalog-provides-v1/README.md": {
+        "sha256": "dd62b53e5acee5ff5940c86bef448448836059d3d9dcdc3420ada17798d71d56",
+        "source_repo": "callosum (catalog-provides-v1 vectors)",
+        "source_path": "test-vectors/catalog-provides-v1/README.md",
+    },
+    "test-vectors/catalog-provides-v1/SHA256SUMS": {
+        "sha256": "421ee3568787c8f9bab2f6800a145edd1a2ac9971537b6cc91fad1d588a7282a",
+        "source_repo": "callosum (catalog-provides-v1 vectors)",
+        "source_path": "test-vectors/catalog-provides-v1/SHA256SUMS",
+    },
+    "test-vectors/catalog-provides-v1/cases.json": {
+        "sha256": "deec0d314c411c3e8cddf45d65f6044b1271198afc0336fff86ce7e0e89de46b",
+        "source_repo": "callosum (catalog-provides-v1 vectors)",
+        "source_path": "crates/fed-core/src/catalog.rs:catalog_provides_vectors_match_production",
+    },
     "test-vectors/identity-read-v1/README.md": {
         "sha256": "e6784e590af88457aace6ee7e22f63f025485bae5400c9a0fd58a2337608b7ce",
         "source_repo": "callosum (production-generated identity-read-v1 vectors)",

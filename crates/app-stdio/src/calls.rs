@@ -161,7 +161,8 @@ impl Device {
                         })
                     })
                     .collect();
-                json!({"module": module.module_id, "operations": operations, "tools": tools})
+                json!({"module": module.module_id, "operations": operations, "tools": tools,
+                    "provides": module.provides})
             })
             .collect();
         Ok(json!({ "modules": modules }))

@@ -2061,7 +2061,8 @@ impl PeerSession {
             self.negotiated.peer_supports_mgmt(),
             self.negotiated.peer_supports_subscriptions(),
             self.negotiated.peer_supports_framed_calls(),
-            authority.device_class == Some(DeviceClass::Computer),
+            class == Some(DeviceClass::Computer),
+            peer_receives_provides(class),
         );
         let mut body_value = body_value;
         if authority.effective_verified
