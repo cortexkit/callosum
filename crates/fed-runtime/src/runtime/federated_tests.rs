@@ -2245,6 +2245,48 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A call to a module that asks for the caller's scope reads the pairing from
+/// the store. That read doesn't wait for a write that has nothing to do with it,
+/// and an unpairing refuses every call after its commit, although the pairing in
+/// memory hasn't changed yet.
+#[tokio::test]
+async fn a_scoped_call_waits_for_no_write_and_is_refused_after_an_unpairing() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("selector-snapshot").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), opted_in(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
+
+    let busy = scopes.store.occupy_writer_for_test();
+    let selector = tokio::time::timeout(
+        Duration::from_secs(10),
+        scopes.selector_for_provider(peer, "stub"),
+    )
+    .await
+    .expect("the call waited for a write of somebody else")
+    .unwrap();
+    assert!(selector.is_some());
+    drop(busy);
+
+    scopes.store.roster_delete(peer).unwrap();
+    assert!(scopes.roster.entry(peer).is_some());
+    assert_eq!(
+        scopes.selector_for_provider(peer, "stub").await.err(),
+        Some("peer pairing was removed before federated dispatch".to_string())
+    );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untracked() {
     let (mut scopes, mut harness, directory) = scope_test_manager("claim-apply-loss").await;

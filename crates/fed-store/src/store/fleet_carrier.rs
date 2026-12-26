@@ -159,6 +159,23 @@ pub(super) fn record_fleet_key_seen(
     Ok(changed)
 }
 
+/// See [`FedStore::occupy_writer_for_test`].
+#[cfg(any(test, feature = "fault-hooks"))]
+pub struct OccupiedWriter {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(any(test, feature = "fault-hooks"))]
+impl Drop for OccupiedWriter {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+    }
+}
+
 impl FedStore {
     /// Every fleet-record key a paired computer ever announced here, including
     /// those of computers that have left since.
@@ -184,6 +201,29 @@ impl FedStore {
             hold();
             Ok(())
         })
+    }
+
+    /// Occupy the store's writer until the returned guard is dropped, as
+    /// somebody else's commit does while it waits for the disk.
+    #[cfg(any(test, feature = "fault-hooks"))]
+    pub fn occupy_writer_for_test(self: &std::sync::Arc<Self>) -> OccupiedWriter {
+        let (occupied, waits) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = std::sync::Arc::clone(self);
+        let holder = std::thread::spawn(move || {
+            store
+                .hold_writer_for_test(|| {
+                    let _ = occupied.send(());
+                    // The limit only turns a deadlock of a broken test into a failure.
+                    let _ = released.recv_timeout(std::time::Duration::from_secs(60));
+                })
+                .expect("occupy the store's writer");
+        });
+        waits.recv().expect("the writer is occupied");
+        OccupiedWriter {
+            release: Some(release),
+            holder: Some(holder),
+        }
     }
 
     /// How many container and answer rows the store holds.

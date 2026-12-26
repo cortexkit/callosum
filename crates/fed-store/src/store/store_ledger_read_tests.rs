@@ -57,7 +57,9 @@ fn decisions(store: &FedStore, seq: u64) -> Vec<String> {
 }
 
 /// Neither lookup may queue behind ledger and audit commits. A reconnecting
-/// origin's effect-status list calls the capped one once per effect.
+/// origin's effect-status list calls the capped one once per effect. A
+/// confirmation is taken in between two frames of a session, so it may not
+/// queue there either.
 #[test]
 fn ledger_lookups_do_not_wait_for_a_writer_transaction() {
     let dir = temp_dir("ledger-lookup-beside-writer");
@@ -107,7 +109,8 @@ fn ledger_lookups_do_not_wait_for_a_writer_transaction() {
                     store.ledger_lookup_capped(PEER, &effect(seq), 4096),
                 )
             });
-            let _ = answer_tx.send(answers);
+            let confirmed = store.ledger_defer_confirmed_watermark(PEER, &effect(1));
+            let _ = answer_tx.send((answers, confirmed));
         })
     };
     // The writer stays parked until this wait ends, so a lookup queued behind it
@@ -117,8 +120,9 @@ fn ledger_lookups_do_not_wait_for_a_writer_transaction() {
     writer.join().unwrap().ok();
     reader.join().unwrap();
 
-    let [(recorded, capped_recorded), (uncommitted, capped_uncommitted)] =
+    let ([(recorded, capped_recorded), (uncommitted, capped_uncommitted)], confirmed) =
         answers.expect("a ledger lookup waited for the writer connection's transaction");
+    assert_eq!(confirmed.unwrap(), Some(1));
     assert_eq!(
         recorded.unwrap(),
         LedgerAnswer::Recorded {

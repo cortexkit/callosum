@@ -200,6 +200,80 @@ pub struct AuditWriteHealth {
     pub failing: bool,
 }
 
+/// Audit rows that wait for the next shared transaction, see
+/// [`FedStore::append_audit_grouped`].
+#[derive(Default)]
+pub(crate) struct AuditGroups(Mutex<AuditGroupQueue>);
+
+#[derive(Default)]
+struct AuditGroupQueue {
+    /// Whether a task is writing. It takes everything that waits before it ends.
+    writing: bool,
+    waiting: Vec<WaitingAuditRows>,
+}
+
+struct WaitingAuditRows {
+    store: Arc<FedStore>,
+    rows: Vec<AuditEvent>,
+    written: tokio::sync::oneshot::Sender<()>,
+}
+
+/// The right of one task to write what waits. If it is dropped unfinished (the
+/// write panicked, or the runtime shut down before the task ran), everybody who
+/// waits is let go, and the next rows start a new task.
+struct AuditGroupTurn {
+    groups: Arc<AuditGroups>,
+    finished: bool,
+}
+
+impl AuditGroupTurn {
+    fn run(mut self) {
+        loop {
+            let waiting = {
+                let mut queue = crate::lock_poison::lock(&self.groups.0);
+                if queue.waiting.is_empty() {
+                    queue.writing = false;
+                    self.finished = true;
+                    return;
+                }
+                std::mem::take(&mut queue.waiting)
+            };
+            let store = Arc::clone(&waiting[0].store);
+            let mut rows = Vec::new();
+            let mut owners = Vec::new();
+            for group in waiting {
+                rows.extend(group.rows);
+                owners.push(group.written);
+            }
+            store.append_audit_rows_or_each(&rows);
+            // An owner may close the store as soon as it hears of its rows, so
+            // this task must not keep it open any longer.
+            drop(store);
+            for written in owners {
+                let _ = written.send(());
+            }
+        }
+    }
+}
+
+impl Drop for AuditGroupTurn {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let lost = {
+            let mut queue = crate::lock_poison::lock(&self.groups.0);
+            queue.writing = false;
+            std::mem::take(&mut queue.waiting)
+        };
+        if !lost.is_empty() {
+            let row_count: usize = lost.iter().map(|group| group.rows.len()).sum();
+            tracing::error!(target: "store", row_count,
+                "the task that writes audit rows ended early; the rows that waited for it are lost");
+        }
+    }
+}
+
 impl AuditPruneContinuation {
     fn target_row_id(self) -> Option<i64> {
         null_tolerant_max(self.age_target_row_id, self.cap_target_row_id)
@@ -343,8 +417,7 @@ impl FedStore {
 
     /// Append rows in order, chained, in one audit-only transaction: one
     /// commit for the lot, left out of the test-only durable-commit counter
-    /// like [`FedStore::append_audit`]. The forwarder's audit queue uses it to
-    /// write a group of refusal, replay and call rows before their frames.
+    /// like [`FedStore::append_audit`].
     pub fn append_audit_rows(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
@@ -362,6 +435,68 @@ impl FedStore {
             self.notify_audit_append(events.len() as u64);
         }
         result
+    }
+
+    /// Append rows and return once they are written, together with whatever
+    /// other sessions want to write at the same time.
+    ///
+    /// Every commit is a disk flush, and flushes run one after the other. A
+    /// device that opens its lists sends a request for each at once, and each
+    /// answer has to wait for its own row; with a commit for each row, the last
+    /// list waits for all of them. Here one task for the whole store writes
+    /// everything that waits in one transaction and then takes what has arrived
+    /// meanwhile.
+    ///
+    /// A failure is logged and doesn't reach the caller: a missing row must not
+    /// stop the answer that it records.
+    pub async fn append_audit_grouped(self: &Arc<Self>, rows: Vec<AuditEvent>) {
+        if rows.is_empty() {
+            return;
+        }
+        let (written, done) = tokio::sync::oneshot::channel();
+        let starts = {
+            let mut queue = crate::lock_poison::lock(&self.audit_groups.0);
+            queue.waiting.push(WaitingAuditRows {
+                store: Arc::clone(self),
+                rows,
+                written,
+            });
+            !std::mem::replace(&mut queue.writing, true)
+        };
+        if starts {
+            let turn = AuditGroupTurn {
+                groups: Arc::clone(&self.audit_groups),
+                finished: false,
+            };
+            // The task isn't awaited: it also writes for others, so it has to
+            // go on when this caller is cancelled.
+            drop(crate::blocking::start_blocking(
+                "audit group append",
+                move || turn.run(),
+            ));
+        }
+        // An unwritten row was logged by the task.
+        let _ = done.await;
+    }
+
+    /// Append a group of rows in one transaction, or one at a time if that
+    /// fails, so that a row that can't be written, or a failure that passes,
+    /// costs at most that row and not the whole group. It is logged as an error,
+    /// because the record that shows tampering then has a gap.
+    fn append_audit_rows_or_each(&self, rows: &[AuditEvent]) {
+        let Err(error) = self.append_audit_rows(rows) else {
+            return;
+        };
+        tracing::error!(target: "store", row_count = rows.len(), %error,
+            "could not write a group of audit rows; writing them one at a time");
+        for row in rows {
+            if let Err(error) = self.append_audit(row) {
+                tracing::error!(target: "store",
+                    effect_id = %format_args!("{}:{}", row.incarnation, row.seq),
+                    %error,
+                    "could not write an audit row");
+            }
+        }
     }
 
     /// Audit a completed pure call. Only successful responses are folded; every

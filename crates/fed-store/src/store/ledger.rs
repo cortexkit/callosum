@@ -7,6 +7,25 @@ const SERVING_LEDGER_PRUNE_BATCH_ROWS: u64 = 512;
 /// so many changes.
 pub(super) const SERVING_LEDGER_MAKE_ROOM_ROWS: u64 = 256;
 
+/// Longest time a confirmation waits in memory for another write of its
+/// peer's ledger to carry it.
+const CONFIRMATION_WRITE_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What the next write of one peer's ledger carries along, so that it needs no
+/// commit of its own.
+struct LedgerRiders {
+    /// Rows whose reservation is released, see [`FedStore::abandon_admitted`].
+    releases: Vec<LedgerKey>,
+    /// See [`FedStore::ledger_defer_confirmed_watermark`].
+    confirmations: Vec<EffectRef>,
+}
+
+impl LedgerRiders {
+    fn is_empty(&self) -> bool {
+        self.releases.is_empty() && self.confirmations.is_empty()
+    }
+}
+
 impl LedgerApplyResult {
     pub fn committed(self) -> bool {
         matches!(self, Self::Committed)
@@ -44,26 +63,29 @@ impl From<StoreError> for LedgerRecordError {
     }
 }
 impl FedStore {
-    /// Read one origin incarnation's serving-side ledger metadata.
+    /// Read one origin incarnation's serving-side ledger metadata, with a
+    /// confirmation that still waits to be written.
+    ///
+    /// Runs on the read pool: a session asks for this between two frames, and
+    /// must not wait there for the disk flush of somebody else's write.
     pub fn ledger_meta_get(
         &self,
         peer_fp: &str,
         incarnation: &str,
     ) -> Result<Option<LedgerMeta>, StoreError> {
-        self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms
-                 FROM ledger_meta
-                 WHERE peer_fp = ?1 AND incarnation = ?2",
-                rusqlite::params![peer_fp, incarnation],
-                row_to_ledger_meta,
-            )
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })
-        })
+        // Read before the row: a confirmation that is written in between is in
+        // the row by then.
+        let waiting = crate::lock_poison::lock(&self.pending_confirmations)
+            .get(peer_fp)
+            .and_then(|pending| pending.seqs.get(incarnation).copied());
+        let meta = self
+            .store
+            .with_read(|conn| query_ledger_meta(conn, peer_fp, incarnation))?;
+        Ok(meta.map(|mut meta| {
+            // `None` is smaller than every position.
+            meta.confirmed_watermark_seq = meta.confirmed_watermark_seq.max(waiting);
+            meta
+        }))
     }
 
     /// Persist one origin incarnation's serving-side ledger metadata.
@@ -275,7 +297,7 @@ impl FedStore {
         claim: Option<&serde_json::Value>,
     ) -> Result<LedgerAdmitResult, StoreError> {
         let admitted_ms = now_unix_ms();
-        let release_keys = self.pending_release_keys(peer_fp)?;
+        let riders = self.ledger_riders(peer_fp)?;
         let result = self.store.with_conn(|conn| {
             let transaction = rusqlite::Transaction::new_unchecked(
                 conn,
@@ -287,7 +309,7 @@ impl FedStore {
                     committed: false,
                 });
             }
-            drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
+            write_ledger_riders(self, &transaction, peer_fp, &riders)?;
 
             if !ledger_claim_matches(&transaction, peer_fp, effect, claim)? {
                 return Ok(LedgerAdmitResult {
@@ -508,7 +530,7 @@ impl FedStore {
             })
         })?;
         if result.committed {
-            self.acknowledge_releases(&release_keys)?;
+            self.acknowledge_riders(peer_fp, &riders)?;
             #[cfg(any(test, feature = "fault-hooks"))]
             self.durable_transaction_commits
                 .fetch_add(1, Ordering::SeqCst);
@@ -616,13 +638,13 @@ impl FedStore {
         not_dispatched: bool,
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
         let recorded_ms = now_unix_ms();
-        let release_keys = self
-            .pending_release_keys(peer_fp)
+        let riders = self
+            .ledger_riders(peer_fp)
             .map_err(LedgerRecordError::Store)?;
         let mut state_error = None;
         let mut repeated_proof = false;
         let result = with_write_transaction(self, |conn| {
-            drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
+            write_ledger_riders(self, conn, peer_fp, &riders)?;
             let row: Option<LedgerRowState> = conn
                 .query_row(
                     "SELECT state, outcome_kind, outcome_body, reservation_bytes, outcome_binary
@@ -834,7 +856,7 @@ impl FedStore {
         // The outcome is already durable. A refused acknowledgement leaves the
         // queue entry, and the next ledger transaction releases an already
         // released row as a no-op, so a poisoned queue is logged, not raised.
-        if let Err(error) = self.acknowledge_releases(&release_keys) {
+        if let Err(error) = self.acknowledge_riders(peer_fp, &riders) {
             tracing::error!(target: "store", peer_id = %peer_fp, %error,
                 "orphan release acknowledgement refused");
         }
@@ -863,9 +885,11 @@ impl FedStore {
                 return Ok(LedgerAdmitDecision::ClaimMismatch);
             }
             let row: Option<LedgerOutcomeRow> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT state, outcome_kind, outcome_body, outcome_binary FROM dedup_ledger
                  WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3",
+                )?
+                .query_row(
                     rusqlite::params![
                         peer_fp,
                         effect.incarnation,
@@ -1310,6 +1334,42 @@ impl FedStore {
         })
     }
 
+    /// Take in a confirmed settlement watermark without a commit of its own.
+    /// Returns what is confirmed now, like
+    /// [`Self::ledger_note_confirmed_watermark`].
+    ///
+    /// A watermark only allows deleting rows, and the peer repeats it with its
+    /// next change. So it waits in memory for the next write of this peer's
+    /// ledger. If there is none, the retention pass that
+    /// [`Self::ledger_retention_delay_ms`] asks for writes it, after
+    /// [`CONFIRMATION_WRITE_DELAY`] at the latest, and the end of the session
+    /// writes it too. A pass writes it in the transaction that deletes, before
+    /// it looks for rows. A crash that loses it only makes rows stay longer.
+    pub fn ledger_defer_confirmed_watermark(
+        &self,
+        peer_fp: &str,
+        watermark: &EffectRef,
+    ) -> Result<Option<u64>, StoreError> {
+        // A position that SQLite can't hold must fail here, not in the write of
+        // another change that would carry it.
+        decimal_sql_value(watermark.seq, "confirmed watermark")?;
+        let Some(meta) = self.ledger_meta_get(peer_fp, &watermark.incarnation)? else {
+            return Ok(None);
+        };
+        if meta.confirmed_watermark_seq >= Some(watermark.seq) {
+            return Ok(meta.confirmed_watermark_seq);
+        }
+        let mut pending = crate::lock_poison::lock(&self.pending_confirmations);
+        let seq = pending
+            .entry(peer_fp.to_string())
+            .or_insert_with(PendingConfirmations::new)
+            .seqs
+            .entry(watermark.incarnation.clone())
+            .or_insert(watermark.seq);
+        *seq = (*seq).max(watermark.seq);
+        Ok(Some(*seq))
+    }
+
     /// Add reachable-session time to every incarnation still retaining rows for a peer.
     ///
     /// Production retention uses the due-aware operations below. This direct
@@ -1357,7 +1417,8 @@ impl FedStore {
     }
 
     /// Delay in connected time, not wall time. This only plans a wake: the
-    /// pruning transaction still rechecks the confirmation and age bounds.
+    /// pruning transaction still rechecks the confirmation and age bounds. A
+    /// confirmation that waits to be written makes the pass due as well.
     ///
     /// It runs after every change, and `ledger_meta` keeps an entry for every
     /// past start of an app, so it reads only those that still have rows.
@@ -1370,7 +1431,13 @@ impl FedStore {
         if self.has_queued_orphan_releases(peer_fp)? {
             return Ok(Some(0));
         }
-        self.store.with_conn(|conn| {
+        let write_due = crate::lock_poison::lock(&self.pending_confirmations)
+            .get(peer_fp)
+            .map(|pending| {
+                let left = CONFIRMATION_WRITE_DELAY.saturating_sub(pending.since.elapsed());
+                u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+            });
+        let prune_due = self.store.with_conn(|conn| {
             let mut query = conn.prepare_cached(counted_sql(
                 "WITH RECURSIVE retained(incarnation) AS (
                      SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
@@ -1403,7 +1470,8 @@ impl FedStore {
                 let delay = delay?;
                 Ok(Some(next.map_or(delay, |current| current.min(delay))))
             })
-        })
+        })?;
+        Ok(prune_due.into_iter().chain(write_due).min())
     }
 
     fn ledger_retention_maintenance(
@@ -1412,9 +1480,9 @@ impl FedStore {
         pending_ms: u64,
         maintenance: RetentionMaintenance,
     ) -> Result<LedgerRetentionResult, StoreError> {
-        let release_keys = self.pending_release_keys(peer_fp)?;
+        let riders = self.ledger_riders(peer_fp)?;
         let should_write = self.store.with_conn(|conn| {
-            if !release_keys.is_empty() {
+            if !riders.is_empty() {
                 return Ok(true);
             }
             if !ledger_has_rows(conn, peer_fp)? {
@@ -1440,7 +1508,7 @@ impl FedStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
+            write_ledger_riders(self, &transaction, peer_fp, &riders)?;
 
             let has_rows = ledger_has_rows(&transaction, peer_fp)?;
             let accrued_incarnations =
@@ -1456,7 +1524,7 @@ impl FedStore {
                 }
                 RetentionMaintenance::Flush => Vec::new(),
             };
-            let has_work = if !release_keys.is_empty() {
+            let has_work = if !riders.is_empty() {
                 true
             } else {
                 match maintenance {
@@ -1569,7 +1637,7 @@ impl FedStore {
         if matches!(result, LedgerRetentionResult::Committed { .. }) {
             // Already durable: a refused acknowledgement is logged, and the
             // duplicate release the next pass attempts is a no-op.
-            if let Err(error) = self.acknowledge_releases(&release_keys) {
+            if let Err(error) = self.acknowledge_riders(peer_fp, &riders) {
                 tracing::error!(target: "store", peer_id = %peer_fp, %error,
                     "orphan release acknowledgement refused");
             }
@@ -1597,9 +1665,9 @@ impl FedStore {
         up_to_seq: u64,
         retention_grace_ms: u64,
     ) -> Result<Option<u64>, StoreError> {
-        let release_keys = self.pending_release_keys(peer_fp)?;
+        let riders = self.ledger_riders(peer_fp)?;
         let result = with_write_transaction(self, |conn| {
-            drain_orphan_releases(self, conn, peer_fp, &release_keys)?;
+            write_ledger_riders(self, conn, peer_fp, &riders)?;
             let mut meta = query_ledger_meta(conn, peer_fp, incarnation)?.unwrap_or_default();
             if meta.reachable_time_ms < retention_grace_ms {
                 return Ok(None);
@@ -1660,7 +1728,7 @@ impl FedStore {
         });
         if result.is_ok() {
             // Already durable: same as above, logged rather than raised.
-            if let Err(error) = self.acknowledge_releases(&release_keys) {
+            if let Err(error) = self.acknowledge_riders(peer_fp, &riders) {
                 tracing::error!(target: "store", peer_id = %peer_fp, %error,
                     "orphan release acknowledgement refused");
             }
@@ -1673,13 +1741,13 @@ impl FedStore {
         peer_fp: &str,
         apply: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
-        let release_keys = self.pending_release_keys(peer_fp)?;
+        let riders = self.ledger_riders(peer_fp)?;
         let result = with_write_transaction(self, |transaction| {
-            drain_orphan_releases(self, transaction, peer_fp, &release_keys)?;
+            write_ledger_riders(self, transaction, peer_fp, &riders)?;
             apply(transaction)
         });
         if result.is_ok() {
-            self.acknowledge_releases(&release_keys)?;
+            self.acknowledge_riders(peer_fp, &riders)?;
         }
         result
     }
@@ -1701,6 +1769,44 @@ impl FedStore {
             .take_while(|key| key.peer_fp == peer_fp)
             .cloned()
             .collect())
+    }
+
+    fn ledger_riders(&self, peer_fp: &str) -> Result<LedgerRiders, StoreError> {
+        let releases = self.pending_release_keys(peer_fp)?;
+        let confirmations = crate::lock_poison::lock(&self.pending_confirmations)
+            .get(peer_fp)
+            .into_iter()
+            .flat_map(|pending| &pending.seqs)
+            .map(|(incarnation, seq)| EffectRef {
+                incarnation: incarnation.clone(),
+                seq: *seq,
+            })
+            .collect();
+        Ok(LedgerRiders {
+            releases,
+            confirmations,
+        })
+    }
+
+    /// Forget what a committed write carried along.
+    fn acknowledge_riders(&self, peer_fp: &str, riders: &LedgerRiders) -> Result<(), StoreError> {
+        if !riders.confirmations.is_empty() {
+            let mut pending = crate::lock_poison::lock(&self.pending_confirmations);
+            if let Some(waiting) = pending.get_mut(peer_fp) {
+                for written in &riders.confirmations {
+                    // A higher one that arrived during the write still waits.
+                    if waiting.seqs.get(&written.incarnation) == Some(&written.seq) {
+                        waiting.seqs.remove(&written.incarnation);
+                    }
+                }
+                if waiting.seqs.is_empty() {
+                    pending.remove(peer_fp);
+                } else {
+                    waiting.since = std::time::Instant::now();
+                }
+            }
+        }
+        self.acknowledge_releases(&riders.releases)
     }
 
     fn acknowledge_releases(&self, released: &[LedgerKey]) -> Result<(), StoreError> {
@@ -1866,9 +1972,11 @@ fn confirmed_range_contains(
     incarnation: &str,
     seq: u64,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM ledger_confirmed_ranges
          WHERE peer_fp = ?1 AND incarnation = ?2 AND from_seq <= ?3 AND to_seq >= ?3)",
+    )?
+    .query_row(
         rusqlite::params![peer_fp, incarnation, sql_seq(seq, "ledger seq")?],
         |row| row.get(0),
     )
@@ -2646,6 +2754,19 @@ pub(super) fn serving_peer_removed_conn(
     Ok(!paired || super::rendezvous::rdv_is_tombstoned_conn(conn, &hex)?)
 }
 
+fn write_ledger_riders(
+    store: &FedStore,
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    riders: &LedgerRiders,
+) -> rusqlite::Result<()> {
+    drain_orphan_releases(store, conn, peer_fp, &riders.releases)?;
+    for watermark in &riders.confirmations {
+        note_confirmed_watermark(conn, peer_fp, watermark)?;
+    }
+    Ok(())
+}
+
 fn drain_orphan_releases(
     _store: &FedStore,
     conn: &rusqlite::Connection,
@@ -2845,8 +2966,10 @@ fn ledger_claim_matches(
     claim: Option<&serde_json::Value>,
 ) -> rusqlite::Result<bool> {
     let stored: Option<Option<String>> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT remote_claim FROM dedup_ledger WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3",
+        )?
+        .query_row(
             rusqlite::params![
                 peer_fp,
                 effect.incarnation,
@@ -2943,18 +3066,13 @@ fn query_ledger_meta(
     peer_fp: &str,
     incarnation: &str,
 ) -> rusqlite::Result<Option<LedgerMeta>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms
          FROM ledger_meta
          WHERE peer_fp = ?1 AND incarnation = ?2",
-        rusqlite::params![peer_fp, incarnation],
-        row_to_ledger_meta,
-    )
-    .map(Some)
-    .or_else(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(other),
-    })
+    )?
+    .query_row(rusqlite::params![peer_fp, incarnation], row_to_ledger_meta)
+    .optional()
 }
 
 /// A column a `recorded` ledger row must carry. NULL there is a corrupt row,

@@ -8,9 +8,10 @@
 //! device's ledger writes. The queue's own task takes whatever is queued, writes
 //! all of those rows in one transaction, then hands the frames to the
 //! session's output channel in queue order. Every row is still written, and
-//! written before its frame. If the group commit fails, the rows are written
-//! one at a time, so a failure loses at most the rows that fail on their own;
-//! as with the inline write, their frames still go out.
+//! written before its frame. The store writes them together with the rows that
+//! other sessions have ready ([`FedStore::append_audit_grouped`]), and one at a
+//! time if that transaction fails; the frame of a row that can't be written
+//! still goes out.
 
 use std::sync::Arc;
 
@@ -44,8 +45,8 @@ pub(super) fn start(
     jobs
 }
 
-/// Write queued rows a group at a time: one transaction for every row queued
-/// when the group is taken, then each frame in queue order.
+/// Write queued rows a group at a time: every row queued when the group is
+/// taken, then each frame in queue order.
 async fn run(
     store: Arc<FedStore>,
     out: mpsc::Sender<OutboundCallFrame>,
@@ -70,34 +71,7 @@ async fn run(
             .iter_mut()
             .filter_map(|frame| frame.pending_audit.take().map(|event| *event))
             .collect();
-        if !events.is_empty() {
-            let store = Arc::clone(&store);
-            // A failed audit write must not stop call terminals from going
-            // out, but it must scream: it means the tamper-evident record has
-            // a gap. A failed group commit writes its rows again one at a
-            // time, so one bad row (or one transient failure) costs at most
-            // that row, as an inline write did, not the whole group.
-            let written = crate::blocking::run_blocking("audit queue append", move || {
-                let Err(error) = store.append_audit_rows(&events) else {
-                    return;
-                };
-                tracing::error!(target: "forwarder", row_count = events.len(), %error,
-                    "could not write a group of audit rows; writing them one at a time");
-                for event in &events {
-                    if let Err(error) = store.append_audit(event) {
-                        tracing::error!(target: "forwarder",
-                            effect_id = %format_args!("{}:{}", event.incarnation, event.seq),
-                            %error,
-                            "could not write an audit row");
-                    }
-                }
-            })
-            .await;
-            if let Err(error) = written {
-                tracing::error!(target: "forwarder", %error,
-                    "the task that writes audit rows failed");
-            }
-        }
+        store.append_audit_grouped(events).await;
         for frame in frames {
             // A closed session drops its output channel; the row is written.
             let _ = out.send(frame).await;

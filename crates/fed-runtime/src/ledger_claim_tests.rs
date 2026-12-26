@@ -108,9 +108,9 @@ fn a_cached_confirmation_answers_without_reading_ledger_metadata() {
             .unwrap()
             .and_then(|meta| meta.confirmed_watermark_seq),
         Some(6),
-        "an unconfirmed watermark is still written"
+        "an unconfirmed watermark is still taken in"
     );
     retention.note_watermark_if_unconfirmed(&effect(INCARNATION, 6));
-    assert_eq!(reads(), 2, "the write cached its confirmation");
+    assert_eq!(reads(), 2, "taking it in cached its confirmation");
     std::fs::remove_dir_all(dir).ok();
 }

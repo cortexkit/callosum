@@ -736,8 +736,9 @@
             .await
             .is_none());
         assert_eq!(
-            harness.store.durable_transaction_commit_count() - commits_before,
-            1
+            harness.store.durable_transaction_commit_count(),
+            commits_before,
+            "a confirmation alone waits for the next write of the ledger"
         );
         assert_eq!(
             harness
@@ -870,7 +871,7 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn pure_call_watermark_keeps_the_standalone_durable_path() {
+    async fn pure_call_watermark_is_kept_without_a_commit_of_its_own() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let effect = EffectRef {
             incarnation: INC_B.to_string(),
@@ -903,8 +904,8 @@
             )
             .await;
         assert_eq!(
-            harness.store.durable_transaction_commit_count() - commits_before,
-            1
+            harness.store.durable_transaction_commit_count(),
+            commits_before
         );
         assert_eq!(
             harness
@@ -986,7 +987,7 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn refused_mutating_call_persists_its_watermark_via_fallback() {
+    async fn refused_mutating_call_keeps_its_watermark_via_fallback() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let effect = EffectRef {
             incarnation: INC_B.to_string(),
@@ -1019,9 +1020,9 @@
             .await;
         assert_eq!(incoming.recv().await.unwrap().kind, "error");
         assert_eq!(
-            harness.store.durable_transaction_commit_count() - commits_before,
-            1,
-            "a refused mutation needs one standalone watermark commit"
+            harness.store.durable_transaction_commit_count(),
+            commits_before,
+            "the watermark of a refused mutation waits for the next write of the ledger"
         );
         assert_eq!(
             harness

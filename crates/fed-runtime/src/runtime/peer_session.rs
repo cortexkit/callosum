@@ -1083,15 +1083,10 @@ impl PeerSession {
         }
 
         let mut catalog_open = true;
-        // Let startup replay hand back buffered body credits before the
-        // first deadline read, just as on later maintenance wakes.
-        let mut retention_at = None;
-        retention.note_retention_input_changed();
-        let recovery_poll = Duration::from_secs(300);
-        let mut retention_recovery =
-            tokio::time::interval_at(tokio::time::Instant::now() + recovery_poll, recovery_poll);
-        retention_recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut retention_settings = self.shared.settings.clone();
+        // Polled beside the frames, not awaited between them: it waits for the
+        // store's writer.
+        let retention_upkeep = Arc::clone(&retention).maintain();
+        tokio::pin!(retention_upkeep);
         let mut prune_tick =
             tokio::time::interval(Duration::from_millis(peer.keepalive_interval_ms));
         prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1203,20 +1198,7 @@ impl PeerSession {
                         self.send_snapshot(&catalog, &mut last_sent_catalog).await;
                     }
                 }
-                () = retention.retention_input_changed() => {
-                    retention_at = retention.next_prune().await;
-                }
-                () = crate::settings::changed(&mut retention_settings) => {
-                    retention_at = retention.next_prune().await;
-                }
-                _ = retention_recovery.tick() => {
-                    retention_at = retention.next_prune().await;
-                }
-                () = tokio::time::sleep_until(retention_at.unwrap_or_else(tokio::time::Instant::now)), if retention_at.is_some() => {
-                    retention.prune_due_async().await;
-                    let earliest_retry = tokio::time::Instant::now() + Duration::from_secs(1);
-                    retention_at = retention.next_prune().await.map(|at| at.max(earliest_retry));
-                }
+                () = &mut retention_upkeep => {}
                 () = self.session_fence.cancelled() => {
                     close_reason = CloseReason::LocalBye {
                         code: "fed_admission_fenced".to_string(),
