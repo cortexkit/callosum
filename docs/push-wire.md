@@ -3324,6 +3324,8 @@ or:
   changes at most once, from `replaced` to `kept`.
 - A reader may compare two `at_ms` with each other, but never with a time of
   its own clock.
+- A reader that was off can see `kept` first, without the `replaced` before it. The
+  other computer took over all the same: what was here before that belongs to it.
 
 Row rules:
 
