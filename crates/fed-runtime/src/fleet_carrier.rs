@@ -9,6 +9,7 @@ mod management;
 mod membership;
 mod protocol;
 mod publish;
+mod reading;
 mod service_reads;
 mod settings;
 mod status;
@@ -27,7 +28,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    runtime::RendezvousRuntime,
+    runtime::{HealthState, RendezvousRuntime},
     store::FedStore,
     subc::{ConsumerDispatchShared, LocalManagementCall},
 };
@@ -430,6 +431,11 @@ pub struct FleetCarrier {
     queued_records: watch::Sender<u64>,
     cut_requested: watch::Sender<u64>,
     dropped: std::sync::atomic::AtomicU64,
+    health: Arc<HealthState>,
+    reading: Mutex<reading::Reading>,
+    /// Kinds of records that this version doesn't know, as far as the log has named them.
+    unknown_kinds: Mutex<std::collections::BTreeSet<String>>,
+    outbox_unread: reading::HourlyWarning,
     /// Passes over the records, and signature checks made in them.
     #[cfg(test)]
     sweeps: std::sync::atomic::AtomicUsize,
@@ -462,6 +468,7 @@ impl FleetCarrier {
             machine,
             report_time: fed_core::time::now_ms,
             connections: runtime.clone(),
+            health: runtime.health().clone(),
             runtime: Some(runtime),
             guards,
             approvals_takes_taps,
@@ -492,6 +499,9 @@ impl FleetCarrier {
             queued_records: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            reading: Mutex::default(),
+            unknown_kinds: Mutex::default(),
+            outbox_unread: reading::HourlyWarning::default(),
             #[cfg(test)]
             sweeps: 0.into(),
             #[cfg(test)]

@@ -23,10 +23,10 @@ const THIRDS_ANSWER: &str =
     "catch-up-0000000000000000000000000000000a.0000000000000000000000000000000c";
 
 #[derive(Default)]
-struct Connected(Mutex<HashSet<[u8; 32]>>);
+pub(super) struct Connected(Mutex<HashSet<[u8; 32]>>);
 
 impl Connected {
-    fn set(&self, computers: &[u8]) {
+    pub(super) fn set(&self, computers: &[u8]) {
         *self.0.lock().unwrap() = computers.iter().map(|&byte| [byte; 32]).collect();
     }
 }

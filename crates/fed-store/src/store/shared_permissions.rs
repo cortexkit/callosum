@@ -95,6 +95,13 @@ pub struct SharedStanding {
     pub witnesses: BTreeSet<PublicKey>,
 }
 
+/// Whose hub this computer reads the shared permissions from, by the person's choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HubOwner {
+    ThisComputer,
+    Another(PublicKey),
+}
+
 /// The account's computers by its device list.
 #[derive(Debug, PartialEq)]
 pub struct AccountComputers {
@@ -369,6 +376,37 @@ pub(super) fn end_by_sign_in(
 }
 
 impl FedStore {
+    /// The computer whose hub has the shared permissions of the person's other computers. `None`
+    /// if nothing can come from there: no main computer is chosen or it isn't paired here, no
+    /// other computer is paired here, or shared permissions don't count here at the moment.
+    pub fn hub_for_shared_permissions(&self) -> Result<Option<HubOwner>, StoreError> {
+        self.store.with_read(|conn| {
+            let Some(chosen) = super::hub::read(conn)?.and_then(|hub| hub.choice.fingerprint)
+            else {
+                return Ok(None);
+            };
+            if is_outside(conn)? {
+                return Ok(None);
+            }
+            let mut others = super::roster::roster_entries_conn(conn)?
+                .into_iter()
+                .filter(|(_, entry)| {
+                    entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
+                })
+                .map(|(key, _)| key)
+                .peekable();
+            if others.peek().is_none() {
+                return Ok(None);
+            }
+            if own_key(conn)?.is_some_and(|own| own.fingerprint() == chosen) {
+                return Ok(Some(HubOwner::ThisComputer));
+            }
+            Ok(others
+                .find(|key| key.fingerprint() == chosen)
+                .map(HubOwner::Another))
+        })
+    }
+
     pub fn outside_shared_permissions(&self) -> Result<bool, StoreError> {
         self.store.with_conn(is_outside)
     }

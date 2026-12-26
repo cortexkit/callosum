@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 
 pub(super) use fed_base::fleet_carrier::lacks_deny;
 
-use super::{DENY, GRANT, LIFT, REVOKE, SETTING};
+use super::{FleetLease, DENY, GRANT, LIFT, REVOKE, SETTING};
 
 pub(super) const PERMISSIONS: &[Kind] = &[
     Kind::Grant,
@@ -41,6 +41,51 @@ pub(super) fn key_held_by_guards(key: &str) -> bool {
     ["grant.", "revoke.", "deny.", "lift."]
         .iter()
         .any(|prefix| key.starts_with(prefix))
+}
+
+/// Whether a record under this key of the bucket takes a permission away, as far as the key
+/// says it.
+pub(super) fn key_takes_away(key: &str) -> bool {
+    ["revoke.", "deny."]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+pub(super) fn is_known_kind(kind: &str) -> bool {
+    [GRANT, REVOKE, SETTING, DENY, LIFT].contains(&kind)
+}
+
+/// The kind that a container names whose form this version doesn't know, given the code with
+/// which the library refused it. `None` if something else is wrong with it, if it is no such
+/// container at all, or if it is of another group.
+pub(super) fn unread_kind(refusal: &str, lease: &FleetLease, container: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Outer {
+        record: Head,
+    }
+    #[derive(Deserialize)]
+    struct Head {
+        kind: String,
+        fleet_id: Option<serde_json::Value>,
+    }
+    let is_form =
+        refusal == Refusal::KindUnexpected.code() || refusal == Refusal::RecordInvalid.code();
+    if !is_form || container.len() > records::MAX_CONTAINER_BYTES {
+        return None;
+    }
+    let Outer { record } = serde_json::from_slice(container).ok()?;
+    let is_other_group = record
+        .fleet_id
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|fleet| fleet != lease.id);
+    // The kind goes into the log, so only a name of the usual form is taken over.
+    let is_name = (1..=64).contains(&record.kind.len())
+        && record
+            .kind
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_./".contains(&b));
+    (!is_other_group).then(|| if is_name { record.kind } else { "other".into() })
 }
 
 /// Whether the answer says that this computer wants the person's check for a

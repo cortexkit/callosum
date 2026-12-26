@@ -59,6 +59,10 @@ impl Registrations {
 }
 
 impl RendezvousRuntime {
+    pub(crate) fn health(&self) -> &Arc<HealthState> {
+        &self.shared.health
+    }
+
     /// Whether `peer` has a session now, and when we last heard from it.
     pub fn peer_connection(&self, peer: PublicKey) -> crate::computers_read::Connection {
         let connected = self

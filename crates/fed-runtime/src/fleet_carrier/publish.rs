@@ -211,6 +211,14 @@ impl FleetCarrier {
             })
             .await;
             let mut next = Instant::now() + BACKSTOP;
+            let error = match &read {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(error.to_string()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = error.filter(|_| self.outbox_unread.is_due()) {
+                tracing::warn!(target: "runtime", %error, "could not read which permission changes have to go to the person's other computers; trying again");
+            }
             if let Ok(Ok((rows, outside))) = read {
                 // The vault refused these while this computer was removed from
                 // its account. Now it's back, so nothing waits for its hour.

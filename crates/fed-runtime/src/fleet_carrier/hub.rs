@@ -182,7 +182,8 @@ impl Sessions {
                     tracing::debug!(target: "runtime", "fleet records hub client ended");
                 }
                 Err(error) => {
-                    tracing::debug!(target: "runtime", %error, "fleet records hub connection unavailable")
+                    tracing::debug!(target: "runtime", %error, "fleet records hub connection unavailable");
+                    carrier.hub_refused(error.to_string());
                 }
             }
             tokio::time::sleep(retry).await;

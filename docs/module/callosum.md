@@ -1136,6 +1136,17 @@ them only if there is no other reason. The sentences are:
   Devices started, for example the CortexKit of another person who uses this computer.
   This is normal (`ok`): your devices learn the port by themselves. If you have a
   firewall rule for Connected Devices, it has to name the port in the sentence.
+- **A permission was taken away in a form this version can't read.** One of your other
+  computers has a newer version of CortexKit. Until this one can read the change, modules
+  here don't hear that they have every change to your shared permissions. So after a
+  restart, permissions for all your computers can wait here. This is normal (`ok`). Run
+  `ck upgrade` on this computer.
+- **Permission changes from your other computers can't be read since** a date and time. A
+  permission for all your computers that you took away elsewhere since then can still count
+  here. If your main computer is off, turn it on. If it's on, the Connected Devices log has
+  the reason; look there and at `ck health ckbus` on both. This computer goes on trying, and
+  the sentence goes away by itself. It comes after an hour, or after 24 hours if your main
+  computer is away. This is normal (`ok`).
 - **Another computer uses this computer's CortexKit identity, for example because its
   home folder was copied to a new computer.** Your account keeps one connection for
   each computer, and another one has taken this computer's place twice within an hour.

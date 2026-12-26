@@ -5312,6 +5312,13 @@ has, `callosum.fleet_record_status` shows it as `waiting`.
 A guard that doesn't declare `fleet-deny/v1` or `fleet-deny-lift/v1` isn't sent records of
 that kind. It isn't told that it is caught up while there is one for it here.
 
+A computer with a newer version can write a record in a form that this version of
+Connected Devices can't read. If its key begins with `revoke.` or `deny.`, no guard on this
+computer is told that it is caught up while that record is on the hub, because nobody can
+tell whom it is for. Health says so with status `ok`. A record of any other unknown kind
+holds up nobody. A refused container counts here only if its form is the reason and there
+is no genuine record under the same key.
+
 ### Records for other computers
 
 A record that names only other computers has no effect here, so your guard doesn't get
