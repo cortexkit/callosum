@@ -35,12 +35,31 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "proofs" => (PROOFS, true),
         "adopt" => (ADOPT, true),
         "status" => (STATUS, false),
-        "cancel" => (CANCEL, false),
+        "cancel" => {
+            let reply = request_management(CANCEL, cancel_params(rest)?);
+            return finish(reply, &mut std::io::stdout().lock());
+        }
         other => return Err(CliError::usage(format!("unknown join step '{other}'"))),
     };
     no_extra_arguments(rest.first())?;
     let reply = request(method, reads_input);
     finish(reply, &mut std::io::stdout().lock())
+}
+
+/// `[--enrollment <id>]`. The daemon checks the id, so that a malformed one gets the same error
+/// object as every other refusal.
+fn cancel_params(args: &[OsString]) -> Result<Value, CliError> {
+    let Some((flag, rest)) = args.split_first() else {
+        return Ok(json!({}));
+    };
+    if flag != "--enrollment" {
+        return Err(unexpected_argument(flag));
+    }
+    let (id, rest) = rest
+        .split_first()
+        .ok_or_else(|| missing_argument("enrollment id"))?;
+    no_extra_arguments(rest.first())?;
+    Ok(json!({"enrollment_id": string_arg(id, "enrollment id")?}))
 }
 
 pub(super) fn run_rename(args: &[OsString]) -> Result<(), CliError> {
@@ -203,6 +222,27 @@ mod tests {
         let mut output = Vec::new();
         finish(Ok(json!({"state": "none"})), &mut output).unwrap();
         assert_eq!(output, b"{\"state\":\"none\"}\n");
+    }
+
+    #[test]
+    fn cancel_names_the_join_only_if_an_id_is_given() {
+        let params =
+            |args: &[&str]| cancel_params(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        assert_eq!(params(&[]).unwrap(), json!({}));
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+        assert_eq!(
+            params(&["--enrollment", id]).unwrap(),
+            json!({"enrollment_id": id})
+        );
+        // None of these may turn into a cancel of whatever waits.
+        for bad in [
+            &["--enrollment"][..],
+            &["--enrollment", id, "more"],
+            &["--enrolment", id],
+            &[id],
+        ] {
+            assert!(params(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

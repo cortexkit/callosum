@@ -3672,6 +3672,105 @@ mod join_flow {
         );
     }
 
+    /// `ck account` stops exactly the join that it started. The cases are published as samples,
+    /// so none of them holds a key.
+    #[tokio::test]
+    async fn join_cancel_with_an_id_stops_only_that_join() {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        const OTHER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB3";
+        const NOWHERE: &str = "http://127.0.0.1:9";
+        let machine = ed25519_hex(6);
+        let saved = |h: &Harness| h.context.secrets.read_pending().unwrap();
+        let mut cases = Vec::new();
+        let mut record = |name: &str, id: &str, reply: Result<Value, (String, Value)>| {
+            let mut case = json!({"name": name,
+                "request": {"method": CANCEL, "params": {"enrollment_id": id}}});
+            match reply {
+                Ok(reply) => case["reply"] = reply,
+                Err((code, refusal)) => {
+                    case["error"] = json!({"code": code, "message": refusal["message"],
+                        "detail": refusal["detail"]});
+                }
+            }
+            cases.push(case);
+        };
+
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let view = pair_view(&device, &machine, "pending");
+        let server = Server::new(vec![
+            Step::get(&path(""), status(&view)),
+            Step::post(&path("/proof/challenge"), p_challenge(&view, "withdraw")),
+            Step::post(
+                &path("/cancel"),
+                json!({"enrollment": pair_view(&device, &machine, "cancelled")}),
+            ),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine.clone()), device);
+        seed_pending(&h, &machine);
+        let reply = call(&h, CANCEL, json!({"enrollment_id": ID})).await;
+        assert!(saved(&h).is_none());
+        assert_eq!(server.finish(), 3);
+        record("this_join_waits", ID, reply);
+
+        for (name, ordinary) in [
+            ("another_join_waits", false),
+            ("an_ordinary_enrollment_waits", true),
+        ] {
+            let h = harness(NOWHERE, Some(machine.clone()));
+            if ordinary {
+                seed_ordinary(&h);
+            } else {
+                seed_pending(&h, &machine);
+            }
+            let before = saved(&h);
+            let reply = call(&h, CANCEL, json!({"enrollment_id": OTHER})).await;
+            assert_eq!(saved(&h), before, "{name}");
+            record(name, OTHER, reply);
+        }
+
+        let h = harness(NOWHERE, Some(machine.clone()));
+        let unreadable = b"{\"format\": 2}".to_vec();
+        h.context.secrets.write_pending(&unreadable).unwrap();
+        let reply = call(&h, CANCEL, json!({"enrollment_id": ID})).await;
+        assert_eq!(saved(&h), Some(unreadable));
+        record("the_saved_request_cannot_be_read", ID, reply);
+
+        // Before adopt, a join has only its staged key.
+        let h = harness(NOWHERE, Some(machine));
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        let key = material["push_seal_pubkey_hex"].as_str().unwrap();
+        let reply = call(&h, CANCEL, json!({"enrollment_id": ID})).await;
+        record("none_waits", ID, reply);
+        let reply = call(&h, CANCEL, json!({"enrollment_id": "the-join"})).await;
+        record("malformed_id", "the-join", reply);
+        let (_, refusal) = call(&h, CANCEL, json!({"enrollment_id": null}))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal["detail"]["reason"], "invalid_request");
+        assert!(push(&h).find_staged(key).unwrap().is_some());
+        // Without an id, the same call stops it.
+        assert_eq!(
+            call(&h, CANCEL, json!({})).await.unwrap(),
+            json!({"cancelled": true})
+        );
+        assert!(push(&h).find_staged(key).unwrap().is_none());
+
+        let bytes = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({ "cases": cases })).unwrap()
+        );
+        if let Some(output) = std::env::var_os("JOIN_CANCEL_VECTOR_OUTPUT") {
+            let output = PathBuf::from(output);
+            fs::create_dir_all(&output).unwrap();
+            fs::write(output.join("cases.json"), bytes).unwrap();
+        } else {
+            let published = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/join-cancel-v1/cases.json");
+            assert_eq!(fs::read_to_string(published).unwrap(), bytes);
+        }
+    }
+
     #[tokio::test]
     async fn join_cancel_releases_custody_on_terminal_cloud_refusals() {
         use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
