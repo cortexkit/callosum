@@ -3164,7 +3164,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v13/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v14/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state","online"?,"last_seen_ms"?}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -3255,7 +3255,12 @@ state, are pinned in `test-vectors/computer-pairing-ops-v1/` (the second
 slice of that folder).
 
 `callosum.pairing_computer_open` (mutate) takes `{"fingerprint": <32 lowercase
-hex>}` and replies `{"window_id": <integer>, "expires_at_ms": <integer>}`. The
+hex>}` and replies `{"window_id": <integer>, "expires_at_ms": <integer>,
+"app_may_allow_introductions": true}`. The last member says that
+`callosum.pairing_computer_confirm` takes `app` together with
+`allow_introductions: true` ([One question for a computer and
+Alfonso](#one-question-for-a-computer-and-alfonso)). Without it the version is older
+and refuses the two together. The
 fingerprint must name a computer that `pairing_candidates_read` reports as
 `available` and that the profile doesn't already name; otherwise the reply is
 `fed_bad_request`. A computer that is still named from a pairing that ended when
@@ -3376,9 +3381,17 @@ The other computer may add phones and desktop apps to this one, as after
 saved in the same transaction as the pairing. It doesn't cover computers: only
 `allow_introductions: true` lets the other computer pair further computers with
 this one without a question here (the class `computer`, fed-wire §3.12). A request
-with `app` has no room for `allow_introductions` in its question and gets
+with `app` may say `allow_introductions: true`, too, if the reply of
+`callosum.pairing_computer_open` had `app_may_allow_introductions`. Otherwise it gets
 `fed_bad_request`; offer `callosum.remote_pairing_permission_set` with
 `computer: true` afterwards.
+
+The new computer is always introduced to this computer's other computers, whatever
+the person allows here. So the question also says
+`It's then also paired with your <n> other computers.` (or
+`It's then also paired with your other computer.`) before the condition with the
+digits. This sentence is left out when it doesn't fit into 200 Unicode scalars beside
+the rest and the whole name, so an app shows the names from `also_pairs` as well.
 
 With the permission for apps, the other computer can also vouch for the approval
 key of an app that it added (`callosum.approval_key_confirm`, fed-wire §3.10).
@@ -3423,6 +3436,10 @@ The question with an approval key is
 `Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can then use it and answer its confirmations. Only if both computers show the code <NNN NNN>.`
 and without one
 `Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can then use it. Only if both computers show the code <NNN NNN>.`
+With `allow_introductions: true` it is
+`Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can use it and answer its confirmations. It may add other computers here that share like it. Only if both show <NNN NNN>.`
+and without an approval key `Alfonso can use it.` stands in the place of the longer
+sentence.
 Only the name is shortened to stay within 200 Unicode scalars. One question has
 no room for `allow_remote_pairing` as well, so that combination is always refused
 with `fed_bad_request`.
@@ -5786,6 +5803,7 @@ the test-vector set that publishes them.
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
+| `computer-pairing-ops-v14` | `callosum.pairing_computer_confirm` takes `app` together with `allow_introductions: true`, and one question names both. The new member `app_may_allow_introductions: true` in the reply of `callosum.pairing_computer_open` says so before the request; without it the two are refused together, as before. |
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |

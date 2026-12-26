@@ -1088,7 +1088,7 @@ async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
     assert_eq!(next.await, None, "the input was closed");
 }
 
-const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
+const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nThis computer is then also paired with the other computers of \"Build box\", if it has any.\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
 
 /// Run the ceremony with these typed lines, after which the input is closed.
 /// Returns the confirmations sent and the output.
@@ -1168,6 +1168,14 @@ async fn pair_computer_sends_both_answers_in_one_request() {
         assert_eq!(
             output.matches(ADD_DEVICES).count(),
             usize::from(asked),
+            "{case}: {output}"
+        );
+        // With the answer given in advance, it stands above the only question.
+        assert_eq!(
+            output.contains(
+                "same code.\nThis computer is then also paired with the other computers of \"Build box\", if it has any.\nDo they match?"
+            ),
+            allow == Some(true),
             "{case}: {output}"
         );
         assert_eq!(
@@ -1251,6 +1259,9 @@ fn a_finished_pairing_says_which_other_computers_follow() {
         "\n\"laptop\" is then also paired with your other computers: server, mini."
     );
     assert_eq!(also_pairs("laptop", &[]), "");
+    // A computer with others isn't the new one of the two.
+    assert_eq!(comes_with_it("laptop", &others, true), "");
+    assert_eq!(comes_with_it("laptop", &[], false), "");
 }
 
 #[test]

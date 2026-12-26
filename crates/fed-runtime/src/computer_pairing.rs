@@ -325,7 +325,7 @@ fn params<T: serde::de::DeserializeOwned>(value: &Value, usage: &str) -> Result<
 }
 
 /// `callosum.pairing_computer_open {fingerprint}` → `{window_id,
-/// expires_at_ms}`. The fingerprint must name an `available` computer of
+/// expires_at_ms, app_may_allow_introductions}`. The fingerprint must name an `available` computer of
 /// the account (`callosum.pairing_candidates_read`) that the profile doesn't
 /// already name, unless a new pairing may replace that one: it ended when a
 /// computer rejoined the account, or the computer is held back since this
@@ -399,6 +399,9 @@ pub async fn open(
         Ok(Ok(window)) => response(json!({
             "window_id": window.id,
             "expires_at_ms": window.expires_at_ms,
+            // An older version refuses the two members together, so Alfonso
+            // has to know before it sends its one confirmation.
+            "app_may_allow_introductions": true,
         })),
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::OwnKey))) => {
             error("fed_bad_request", "a computer cannot pair with itself")
@@ -515,6 +518,8 @@ enum AlsoAllows {
     /// Alfonso on this computer can use the other one.
     Alfonso {
         answers_confirmations: bool,
+        /// The other computer may introduce other computers as well.
+        adds_computers: bool,
     },
 }
 
@@ -525,31 +530,61 @@ enum AlsoAllows {
 /// computer doesn't ask again. It also names what Alfonso can do there. The
 /// condition with the digits stands last, where a person reads it just before
 /// answering.
-fn question(name: &str, fingerprint: &str, code: &str, also: AlsoAllows) -> String {
+///
+/// The other computer is also introduced to this computer's `others`. The
+/// question says how many they are if there's room for it beside everything
+/// above and the whole name.
+fn question(name: &str, fingerprint: &str, code: &str, also: AlsoAllows, others: usize) -> String {
+    let comes_along = match others {
+        0 => String::new(),
+        1 => "It's then also paired with your other computer. ".to_owned(),
+        others => format!("It's then also paired with your {others} other computers. "),
+    };
+    let whole = question_text(name, fingerprint, code, also, &comes_along);
+    if whole.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS {
+        return whole;
+    }
     // Only the name is shortened if the text would exceed the daemon's limit.
     crate::trust_confirmation::fit_prompt(&[name], |names| {
-        let with = format!(
-            "with \"{}\" (key {} {})?",
-            names[0],
-            &fingerprint[..4],
-            &fingerprint[4..8],
-        );
-        let digits = format!("Only if both computers show the code {code}.");
-        match also {
-            AlsoAllows::Nothing => format!("Pair this computer {with} {digits}"),
-            AlsoAllows::AddingDevices => format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show {code}."),
-            AlsoAllows::AddingDevicesAndComputers => format!("Pair this computer {with} It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. Only if both show {code}."),
-            AlsoAllows::AddingComputers => format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. Only if both show {code}."),
-            AlsoAllows::Alfonso { answers_confirmations } => {
-                let and_answer = if answers_confirmations {
-                    " and answer its confirmations"
-                } else {
-                    ""
-                };
+        question_text(&names[0], fingerprint, code, also, "")
+    })
+}
+
+fn question_text(
+    name: &str,
+    fingerprint: &str,
+    code: &str,
+    also: AlsoAllows,
+    comes_along: &str,
+) -> String {
+    let with = format!(
+        "with \"{name}\" (key {} {})?",
+        &fingerprint[..4],
+        &fingerprint[4..8],
+    );
+    let digits = format!("{comes_along}Only if both computers show the code {code}.");
+    let short_digits = format!("{comes_along}Only if both show {code}.");
+    match also {
+        AlsoAllows::Nothing => format!("Pair this computer {with} {digits}"),
+        AlsoAllows::AddingDevices => format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. {short_digits}"),
+        AlsoAllows::AddingDevicesAndComputers => format!("Pair this computer {with} It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. {short_digits}"),
+        AlsoAllows::AddingComputers => format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. {short_digits}"),
+        AlsoAllows::Alfonso {
+            answers_confirmations,
+            adds_computers,
+        } => {
+            let and_answer = if answers_confirmations {
+                " and answer its confirmations"
+            } else {
+                ""
+            };
+            if adds_computers {
+                format!("Pair this computer and Alfonso {with} Alfonso can use it{and_answer}. It may add other computers here that share like it. {short_digits}")
+            } else {
                 format!("Pair this computer and Alfonso {with} Alfonso can then use it{and_answer}. {digits}")
             }
         }
-    })
+    }
 }
 
 fn no_answer_slot(refusal: AnswerSlotError) -> HandlerOutcome {
@@ -591,14 +626,10 @@ async fn check_alfonso(
             "app is accepted only from the installed Alfonso",
         ));
     };
-    if params.allow_remote_pairing || params.allow_introductions {
+    if params.allow_remote_pairing {
         return Err(error(
             "fed_bad_request",
-            if params.allow_introductions {
-                "one question can't name everything in this request; leave out app or allow_introductions, and ask for it with callosum.remote_pairing_permission_set afterwards"
-            } else {
-                "one question can't name everything in this request; leave out app or allow_remote_pairing"
-            },
+            "one question can't name everything in this request; leave out app or allow_remote_pairing",
         ));
     }
     hub.waiting_for_answer(params.window_id)
@@ -688,6 +719,19 @@ where
         remote_pairing: params.allow_remote_pairing,
         introductions: params.allow_introductions,
     };
+    // A person has to hear what else follows from the yes. If the store can't say
+    // it now, the question comes without it: the terminal and Alfonso name the
+    // computers above it.
+    let others = {
+        let (store, target) = (Arc::clone(hub.store()), slot.window.target);
+        crate::blocking::run_blocking("computers to introduce", move || {
+            store.introduction_others(target)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map_or(0, |others| others.len())
+    };
     let summary = question(
         &crate::cpair_runtime::display_name(&slot.window),
         &slot.window.target.fingerprint(),
@@ -695,6 +739,7 @@ where
         match &alfonso {
             Some(alfonso) => AlsoAllows::Alfonso {
                 answers_confirmations: alfonso.approval_key.is_some(),
+                adds_computers: params.allow_introductions,
             },
             None => match (params.allow_remote_pairing, params.allow_introductions) {
                 (true, true) => AlsoAllows::AddingDevicesAndComputers,
@@ -703,6 +748,7 @@ where
                 (false, false) => AlsoAllows::Nothing,
             },
         },
+        others,
     );
     tokio::pin!(cancelled);
     // The prompt names this attempt, so it must not outlive it: when the

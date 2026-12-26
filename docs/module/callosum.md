@@ -165,10 +165,13 @@ Alfonso and your other computers to this computer:
 
 ```text
 Let "Ada's laptop" also add your phones, Alfonso and your other computers to this computer?
+This computer is then also paired with the other computers of "Ada's laptop", if it has any.
 You need this to use this computer from Alfonso there, and to confirm things for it. [y/n]:
 ```
 
-If you answer `n`, the computers still pair, but the other one can't add any
+The second line is there only if this computer has no other computers yet. If it has
+some, the command lists them instead, because the other computer is paired with them,
+too. If you answer `n`, the computers still pair, but the other one can't add any
 device here. To answer in advance, add `--allow` or `--no-allow` to the command.
 
 At the end, verify it's you when this computer asks. That question repeats what
