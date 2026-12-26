@@ -3,6 +3,7 @@
 
 use cortexkit_fleet_records::{KeyBook, Refusal};
 use fed_core::identity::PublicKey;
+use futures_util::FutureExt as _;
 use records::Computers;
 
 use super::{
@@ -135,6 +136,8 @@ async fn fleet_carrier_departed_computers_removal_is_delivered_after_a_restart()
 
 /// The delivery can end while the module's result is being looked at. The first
 /// poll must have found the record already, because nothing else knows it here.
+/// The store is held during that poll, so that the result can't be written
+/// before the delivery has ended.
 #[tokio::test]
 async fn fleet_carrier_result_is_accepted_when_its_delivery_ends_meanwhile() {
     let fixture = Fixture::new();
@@ -158,7 +161,15 @@ async fn fleet_carrier_result_is_accepted_when_its_delivery_ends_meanwhile() {
 
     let result = carrier.report(&lease, &guards[ISSUER], report(&record, 1, State::Removed));
     tokio::pin!(result);
-    assert!(futures_util::poll!(&mut result).is_pending());
+    let mut first_poll = None;
+    carrier
+        .store
+        .hold_writer_for_test(|| first_poll = result.as_mut().now_or_never())
+        .unwrap();
+    assert!(
+        first_poll.is_none(),
+        "the result was written without the store"
+    );
     drop(receipt);
     result.await.unwrap();
 }
