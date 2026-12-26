@@ -57,7 +57,7 @@ impl IgdPortMapper for RecordingIgd {
         requested_external_port: u16,
         _internal_addr: SocketAddr,
         _policy: crate::wan_mapping::RenewalPolicy,
-    ) -> Result<crate::wan_mapping::MapOutcome, String> {
+    ) -> Result<crate::wan_mapping::MapOutcome, crate::wan_mapping::MapError> {
         note(&self.0, format!("map {requested_external_port}"));
         Ok(crate::wan_mapping::MapOutcome::mapped(
             requested_external_port,

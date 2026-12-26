@@ -438,8 +438,8 @@ impl IgdPortMapper for SilentIgd {
         _requested_external_port: u16,
         _internal_addr: SocketAddr,
         _policy: crate::wan_mapping::RenewalPolicy,
-    ) -> Result<crate::wan_mapping::MapOutcome, String> {
-        Err("no IGD".to_string())
+    ) -> Result<crate::wan_mapping::MapOutcome, crate::wan_mapping::MapError> {
+        Err("no IGD".to_string().into())
     }
     async fn release_own_tcp(
         &mut self,
