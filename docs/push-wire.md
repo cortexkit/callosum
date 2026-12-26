@@ -1662,7 +1662,12 @@ terminal clients hold no device key or cloud credential and make no cloud calls.
 `callosum.device_approvals_read` is a query with `{}`. It fetches the account's
 pending enrollment and removal views with this computer's credential, checking
 account ownership and reconstructing the fingerprint and code from full device
-keys. It replies `{"approvals":[...]}`. A computer that has never enrolled replies
+keys. It replies `{"approvals":[...]}`. If the service lists requests that callosum
+can't read, for example because they need a newer version, the reply also has
+`unreadable`, their number. They don't hide the others, their names and codes are
+never shown, and the member is absent when there are none. Tell the person that so
+many more wait, and that a newer version of CortexKit or their phone can show them.
+A computer that has never enrolled replies
 `{"approvals":[]}` without a cloud request; the watch uses the same snapshot.
 Missing credentials for a previously enrolled computer still report a failure.
 Each card has `kind` (`join` for an
@@ -1731,7 +1736,9 @@ present it must match the freshly fetched card, or the daemon returns
 `fed_bad_request` with `detail.reason: "card_changed"` and asks the caller to
 refresh before any prompt or action proof. The CLI always sends it; older
 desktop clients can omit it. An answer naming a card that is no longer pending
-gets `fed_bad_request` with `detail.reason: "not_found"`.
+gets `fed_bad_request` with `detail.reason: "not_found"`, and one that names a
+request that callosum can't read gets `detail.reason: "unreadable"`. Nothing is signed
+that callosum doesn't fully understand.
 `code` is required for a join approve and for both removal decisions, and
 optional for a join cancel: the joins worth cancelling are the ones the person
 did not start, whose screen they cannot see, and cancel only refuses entry, so
@@ -1792,8 +1799,9 @@ device's removal uses a fresh human sign-in token file (see
 `callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`;
 `device-approval-ops-v1.4` adds the card `revision`, and `device-approval-ops-v1.5`
 adds the refusal reasons of `fed_bad_request`. `device-approval-ops-v1.6` adds
-those of a missing confirmation, and `device-approval-ops-v1.7` a decision that
-the service didn't confirm.
+those of a missing confirmation, `device-approval-ops-v1.7` a decision that
+the service didn't confirm, and `device-approval-ops-v1.8` requests that callosum
+can't read.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
 no network I/O. They carry no `self.pending_approvals` member: approval notices
@@ -5686,6 +5694,7 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
+| `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |

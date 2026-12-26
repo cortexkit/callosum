@@ -573,7 +573,16 @@ fn initiate_removal(
     submit_removal_action(http, token, device, &removal, "authorize").map(Some)
 }
 
-pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<RemovalView>, Failure> {
+/// Every removal that the service lists, as it sent them. It keeps the past ones, too, and a newer
+/// one can have a member that this version doesn't know. So the caller reads each by itself.
+pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<Value>, Failure> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Removals {
+        removals: Vec<Value>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        cursor: Option<String>,
+    }
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     let mut seen = BTreeSet::new();
@@ -587,9 +596,6 @@ pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<RemovalView>,
         let page: Removals = http.request(&path, Some(token), None)?.value;
         if page.removals.len() > 50 {
             return Err(invalid("removal page exceeds 50 rows"));
-        }
-        for view in &page.removals {
-            view.validate().map_err(invalid)?;
         }
         all.extend(page.removals);
         match page.cursor {
@@ -804,11 +810,15 @@ pub(crate) fn daemon_remove(
     let http = Http::new(&context.control_url).map_err(cli_error)?;
     let input = std::io::Cursor::new(format!("{}\n", params.code));
     let view = if let Some(id) = params.removal_id {
-        let view = removal_list(&http, &token)
+        let row = removal_list(&http, &token)
             .map_err(cli_error)?
             .into_iter()
-            .find(|view| view.removal_id == id)
+            .find(|row| row["removal_id"] == id)
             .ok_or_else(|| cli_error("removal not found; refresh devices list"))?;
+        let view = serde_json::from_value::<RemovalView>(row)
+            .ok()
+            .filter(|view| view.validate().is_ok())
+            .ok_or_else(|| cli_error(crate::device_approvals::UNREADABLE))?;
         if view.account != identity.account_id {
             return Err(cli_error("removal belongs to another account"));
         }

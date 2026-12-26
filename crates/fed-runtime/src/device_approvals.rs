@@ -22,6 +22,11 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
 pub const UNCONFIRMED: &str =
     "The CortexKit service didn't confirm this. It may have counted; look at the list again.";
 
+/// What a person reads who answers a request that the service listed in a form that this version
+/// doesn't know. Nothing is signed that isn't fully understood.
+pub(crate) const UNREADABLE: &str =
+    "This computer can't read that request. Update CortexKit here, or answer it on your phone.";
+
 /// The answer to a caller whose decision may have counted.
 pub(crate) fn unconfirmed(code: &str) -> HandlerOutcome {
     HandlerOutcome::ErrorWithDetail {
@@ -154,9 +159,20 @@ pub(crate) trait Backend {
     async fn submit(&self, pending: Pending, approve: bool) -> Result<Pending, HandlerOutcome>;
 }
 
+#[derive(Default)]
 pub(crate) struct PendingList {
     pub(crate) account: Option<String>,
     pub(crate) rows: Vec<Pending>,
+    /// The requests that wait, too, but that this version can't read. They are counted, so that
+    /// the person knows of them, and they don't hide the others.
+    pub(crate) unreadable: Vec<UnreadableRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnreadableRow {
+    pub(crate) kind: &'static str,
+    /// If at least that was in its place.
+    pub(crate) id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,15 +283,18 @@ pub(crate) async fn snapshot<B: Backend>(backend: &B) -> Result<Value, HandlerOu
 pub(crate) async fn tagged_snapshot<B: Backend>(
     backend: &B,
 ) -> Result<ApprovalSnapshot, HandlerOutcome> {
-    let PendingList { account, rows } = pending_with_renewal(backend).await?;
-    let cards = rows
-        .iter()
-        .map(Pending::card)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(ApprovalSnapshot {
+    let PendingList {
         account,
-        body: json!({"approvals":cards}),
-    })
+        rows,
+        unreadable,
+    } = pending_with_renewal(backend).await?;
+    let cards: Vec<_> = rows.iter().filter_map(|row| row.card().ok()).collect();
+    let unreadable = unreadable.len() + rows.len() - cards.len();
+    let mut body = json!({"approvals":cards});
+    if unreadable > 0 {
+        body["unreadable"] = json!(unreadable);
+    }
+    Ok(ApprovalSnapshot { account, body })
 }
 
 pub async fn answer<F, Fut>(
@@ -351,11 +370,19 @@ where
     // Only an expired-token refusal can renew during preflight. Renewal proves
     // credential possession, not consent to the answer; action signatures still
     // follow code validation and operator confirmation.
-    let rows = match pending_with_renewal(backend).await {
-        Ok(list) => list.rows,
+    let list = match pending_with_renewal(backend).await {
+        Ok(list) => list,
         Err(e) => return e,
     };
-    let Some(row) = rows
+    if list
+        .unreadable
+        .iter()
+        .any(|row| row.kind == p.kind && row.id.as_deref() == Some(p.id.as_str()))
+    {
+        return answer_refused("unreadable", UNREADABLE);
+    }
+    let Some(row) = list
+        .rows
         .into_iter()
         .find(|r| r.kind() == p.kind && r.id() == p.id)
     else {

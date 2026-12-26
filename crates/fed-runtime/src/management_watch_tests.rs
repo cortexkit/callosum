@@ -52,6 +52,7 @@ impl Backend for CloudFixture {
             } else {
                 vec![pending()]
             },
+            unreadable: vec![],
         })
     }
     async fn submit(&self, _: Pending, _: bool) -> Result<Pending, HandlerOutcome> {

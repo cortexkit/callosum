@@ -2162,6 +2162,91 @@ fn empty_approval_lists(bearer: &'static str) -> Vec<Step> {
     ]
 }
 
+/// The service can list an entry that this version doesn't know, for example with a new way to
+/// sign in. It is counted while it waits. The others can be seen and answered.
+#[tokio::test]
+async fn daemon_read_counts_what_it_cannot_read_and_shows_the_rest() {
+    const OTHER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
+    let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+    let device = DeviceKeypair::generate().unwrap();
+    let account = h.secrets.account_id().unwrap().unwrap();
+    let token = h.original.device_token.clone();
+    let bearer: &'static str = Box::leak(token.into_boxed_str());
+    let join = |change: &dyn Fn(&mut Value)| {
+        let mut row = json!(view(&device, "pending"));
+        row["account"] = json!(account);
+        change(&mut row);
+        row
+    };
+    let gone = |change: &dyn Fn(&mut Value)| {
+        let mut row = json!(removal(&device, "pending"));
+        row["account"] = json!(account);
+        change(&mut row);
+        row
+    };
+    let lists = || {
+        vec![
+            Step::get(
+                "/v1/device/approvals",
+                json!({"cursor": null, "enrollments": [
+                    join(&|_| {}),
+                    join(&|row| {
+                        row["enrollment_id"] = json!(OTHER);
+                        row["signin_method"] = json!("carrier_pigeon");
+                    }),
+                    join(&|row| row["fingerprint"] = json!("00".repeat(32))),
+                ]}),
+            )
+            .bearer(Some(bearer)),
+            Step::get(
+                "/v1/device/removals",
+                json!({"cursor": null, "removals": [
+                    gone(&|_| {}),
+                    gone(&|row| row["new_member"] = json!(true)),
+                    // Over, so it asks nothing of anybody.
+                    gone(&|row| {
+                        row["state"] = json!("removed");
+                        row["new_member"] = json!(true);
+                    }),
+                ]}),
+            )
+            .bearer(Some(bearer)),
+        ]
+    };
+    let server = Server::new(lists().into_iter().chain(lists()).collect());
+    let cloud = daemon_cloud(&h, &server);
+    let subc_client_rs::HandlerOutcome::Response(reply) = daemon_read(&cloud).await else {
+        panic!("the readable requests are listed");
+    };
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    let kinds: Vec<_> = reply["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["join", "removal"]);
+    assert_eq!(reply["unreadable"], 3);
+
+    let refused = crate::device_approvals::answer(
+        Some(&cloud),
+        Some(&subc_protocol::Principal::Direct),
+        &json!({"params": {"kind": "join", "id": OTHER, "decision": "cancel"}}),
+        |_| async { panic!("nobody is asked about what can't be read") },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            subc_client_rs::HandlerOutcome::ErrorWithDetail { ref detail, .. }
+                if detail["reason"] == "unreadable"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(server.finish(), 4, "nothing was signed or sent");
+}
+
 #[tokio::test]
 async fn daemon_repeated_valid_reads_make_zero_renewal_exchanges() {
     let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
