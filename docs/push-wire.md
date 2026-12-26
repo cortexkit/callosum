@@ -3896,7 +3896,8 @@ Callosum calls `GET /v1/push/device/{target}` (§3.1b) with this computer's
 device credential and the profile's rendezvous URL, and returns the validated
 reply body unchanged, including any unrecognized fields. A `ready` body must
 have a usable 32-byte X25519 sealing key in hex and at least one route, each
-with a `sandbox` or `production` environment and a non-empty `platform_token`.
+with an `environment` and a non-empty `platform_token`. The environment is
+`sandbox`, `production` or another well-formed name.
 The other states carry neither a sealing key nor routes, and only the optional
 reasons listed in §3.1b are allowed. The body is read with a 64 KiB maximum
 and refused above it. Without a configured rendezvous reader the reply is
