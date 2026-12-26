@@ -1278,8 +1278,7 @@ impl HealthState {
         });
     }
 
-    /// Record that the configured port was taken at startup, so this computer uses another
-    /// one. A firewall rule has to name that one, so health says it until a restart.
+    /// Since when changes of shared permissions can't be read, once people should know it.
     pub(crate) fn set_records_unread_since(&self, since_ms: Option<u64>) {
         *crate::lock_poison::lock(&self.records_unread_since) = since_ms;
     }
@@ -1289,6 +1288,8 @@ impl HealthState {
         self.removal_unread.swap(unread, Ordering::Relaxed)
     }
 
+    /// Record that the configured port was taken at startup, so this computer uses another
+    /// one. A firewall rule has to name that one, so health says it until a restart.
     pub(crate) fn set_spare_port(&self, taken: u16, used: u16) {
         *crate::lock_poison::lock(&self.spare_port) = Some((taken, used));
     }
