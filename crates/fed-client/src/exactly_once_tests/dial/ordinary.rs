@@ -81,7 +81,7 @@ async fn leaf_dial_refuses_unpinned_tombstoned_and_unreadable_before_connect() {
     }
     assert!(matches!(
         client.dial_leaf(&config).await,
-        Err(LeafSessionError::NotAdmitted)
+        Err(LeafSessionError::Coordinator(_))
     ));
     assert!(
         timeout(ABSENCE, listener.accept()).await.is_err(),

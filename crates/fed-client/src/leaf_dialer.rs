@@ -417,7 +417,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         direct: &DirectAddresses,
         round: Observer<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
-        let admitted = move || self.leaf_peer_admitted(config.peer);
+        let admitted = move || self.leaf_peer_admission(config.peer);
         let hello = LeafHello {
             device_name: config.device_name.clone(),
             app_version: config.app_version.clone(),
@@ -434,12 +434,17 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .iter()
             .map(|address| -> Step<'_, LeafCarrier> {
                 Box::pin(async move {
+                    let admitted = observed(
+                        round,
+                        admitted().await.map_err(LeafSessionError::Coordinator),
+                        direct_failure,
+                    )?;
                     let result = connect_leaf_candidate(
                         self.connector.as_ref(),
                         Arc::clone(&config.identity),
                         config.peer,
                         address,
-                        admitted(),
+                        std::future::ready(admitted),
                     )
                     .await
                     .map(|(stream, noise)| LeafCarrier::Direct(stream, noise))
@@ -451,12 +456,17 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let routed = self.left_out.allowed(config.peer, direct);
         let routed = (!routed.is_empty()).then(|| -> Step<'_, LeafCarrier> {
             Box::pin(async move {
+                let admitted = observed(
+                    round,
+                    admitted().await.map_err(LeafSessionError::Coordinator),
+                    routed_failure,
+                )?;
                 let result = connect_routed(
                     self.connector.as_ref(),
                     Arc::clone(&config.identity),
                     config.peer,
                     &routed,
-                    admitted(),
+                    std::future::ready(admitted),
                     |address| {
                         self.left_out
                             .leave_out(config.peer, direct.own_networks(), address);
@@ -504,11 +514,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
         control: &RelayControlHandle,
         signer: &dyn CloudSigner,
     ) -> Result<LeafCarrier, LeafSessionError> {
-        let admitted = || self.leaf_peer_admitted(config.peer);
+        let unreadable = std::sync::Mutex::new(None);
+        let admitted = || self.check_leaf_admission(config.peer, &unreadable);
         let ticket = request_leaf_relay_grant(control, config.peer, admitted)
             .await
             .map_err(|err| match err {
-                DialError::NotAdmitted => LeafSessionError::NotAdmitted,
+                DialError::NotAdmitted => unreadable
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map_or(LeafSessionError::NotAdmitted, LeafSessionError::Coordinator),
                 other => LeafSessionError::Dial(other),
             })?;
         if ticket.grant().side != PipeSide::A {

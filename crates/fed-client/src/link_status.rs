@@ -61,6 +61,9 @@ pub enum AwayReason {
     /// Nobody answered: no address works, and the account's relay doesn't
     /// reach the computer. It may be switched off, asleep or offline.
     NotAnswering,
+    /// Local addresses did not answer and this device's own account connection
+    /// was down, so the relay could not be asked.
+    AccountUnreachable,
     /// Something at the computer's address closed the connection without a
     /// word. A computer does that to a device that it doesn't know, or doesn't
     /// know any more. After several in a row, the pairing was probably removed
@@ -97,6 +100,7 @@ fn away_reason_code(reason: AwayReason) -> &'static str {
         AwayReason::Restarting => "restarting",
         AwayReason::NoNetwork => "no_network",
         AwayReason::NotAnswering => "not_answering",
+        AwayReason::AccountUnreachable => "account_unreachable",
         AwayReason::ClosedWithoutAnswer => "closed_without_answer",
         AwayReason::RemovedByComputer => "removed_by_computer",
         AwayReason::NotPaired => "not_paired",
@@ -435,7 +439,10 @@ impl<'a> Round<'a> {
         let Ok(tries) = self.tries.into_inner() else {
             return because(AwayReason::Failed, error.to_string());
         };
-        if let Some(worst) = tries.worst {
+        if let Some(mut worst) = tries.worst {
+            if worst.reason == AwayReason::NotAnswering && tries.no_account_connection {
+                worst.reason = AwayReason::AccountUnreachable;
+            }
             return worst;
         }
         match tries.no_route {
@@ -444,9 +451,10 @@ impl<'a> Round<'a> {
             Some(detail) => because(AwayReason::NotAnswering, detail),
             // Without an address there is no sign of a missing network: the
             // account service itself could be down.
-            None if tries.no_account_connection
-                || matches!(error, LeafSessionError::NoCandidates) =>
-            {
+            None if tries.no_account_connection => {
+                because(AwayReason::AccountUnreachable, error.to_string())
+            }
+            None if matches!(error, LeafSessionError::NoCandidates) => {
                 because(AwayReason::NotAnswering, error.to_string())
             }
             // No try failed, but something around them did.
@@ -460,7 +468,7 @@ fn weight(reason: AwayReason) -> u8 {
     match reason {
         AwayReason::Restarting => 0,
         AwayReason::NoNetwork => 1,
-        AwayReason::NotAnswering => 2,
+        AwayReason::NotAnswering | AwayReason::AccountUnreachable => 2,
         AwayReason::Failed => 3,
         AwayReason::ClosedWithoutAnswer => 4,
         AwayReason::NoCommonVersion(_) => 5,
@@ -485,6 +493,7 @@ pub(crate) fn observed<T>(
 pub(crate) fn direct_failure(error: &LeafSessionError) -> Finding {
     Finding::Because(match error {
         LeafSessionError::NotAdmitted => AwayReason::NotPaired,
+        LeafSessionError::Coordinator(_) => AwayReason::Failed,
         LeafSessionError::Dial(DialError::Connect(error)) if is_no_route(error) => {
             return Finding::NoRoute;
         }
@@ -535,6 +544,7 @@ pub(crate) fn relay_failure(error: &LeafSessionError, account_connected: bool) -
     const PEER_CLOSED: u16 = 4005;
     Finding::Because(match error {
         LeafSessionError::NotAdmitted => AwayReason::NotPaired,
+        LeafSessionError::Coordinator(_) => AwayReason::Failed,
         LeafSessionError::Relay(RelayDialError::RelayClosed {
             code: Some(PEER_CLOSED),
             stage: "noise",

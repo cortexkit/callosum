@@ -167,6 +167,7 @@ fn ends_the_dial(error: &LeafSessionError) -> bool {
     matches!(
         error,
         LeafSessionError::NotAdmitted
+            | LeafSessionError::Coordinator(_)
             | LeafSessionError::Dial(DialError::Noise(TransportError::Provider(_)))
     ) || error.terminal_reason().is_some()
 }

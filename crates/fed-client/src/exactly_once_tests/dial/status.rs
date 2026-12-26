@@ -137,8 +137,8 @@ async fn no_network_needs_a_missing_route_and_no_account_connection() {
     let cases = [
         (Some(Site::NoRoute), false, AwayReason::NoNetwork),
         (Some(Site::NoRoute), true, AwayReason::NotAnswering),
-        (Some(Site::Refused), false, AwayReason::NotAnswering),
-        (None, false, AwayReason::NotAnswering),
+        (Some(Site::Refused), false, AwayReason::AccountUnreachable),
+        (None, false, AwayReason::AccountUnreachable),
     ];
     for (site, account_connected, expected) in cases {
         let sites: Vec<_> = site.map(|site| ("home", site)).into_iter().collect();
