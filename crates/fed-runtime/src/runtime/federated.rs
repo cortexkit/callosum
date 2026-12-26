@@ -2667,7 +2667,9 @@ impl FederatedScopes {
         // An eviction whose route close hangs gives its claim up without
         // `control`, because it must not wait for a daemon call. So the pass
         // starts over with the state as it is now. The daemon already has the
-        // new epochs, so the calls of the peers concerned go on waiting.
+        // new scope epochs, and `state` still has the old ones: a call from one
+        // of these peers would name an epoch that is over. Keeping the marks
+        // makes such calls wait until the second pass is done.
         let overtaken = self.reconcile_pass(&order, runtime, profile, full).await?;
         drop(marks);
         match overtaken {

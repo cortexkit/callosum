@@ -348,6 +348,8 @@ fn normalize_bind(frame: &Frame, bind: &RouteBindRequest, number: usize) -> Stri
             json!(scope.scope_ref),
             json!(format!("fed-base:{fingerprint}:{pairing}")),
         ),
+        // It follows the clock. The published samples have this value.
+        ("scope_epoch", json!(scope.scope_epoch), json!(2)),
     ] {
         replace_member(&mut body, field, original, replacement);
     }
@@ -395,8 +397,8 @@ async fn provider_route_bind_vectors() {
     let phone_ref = scope_ref_for(phone, &store);
     let computer_ref = scope_ref_for(computer_public, &store);
     let app_ref = scope_ref_for(app_public, &store);
-    // Wait for the baseline scopes before editing the roster so each class
-    // transition advances its scope epoch the same way on every run.
+    // Wait for the baseline scopes before editing the roster, so that each class
+    // comes with a scope epoch of its own on every run.
     wait_scope(&scope_observer, &phone_ref, |_| true).await;
     wait_scope(&scope_observer, &computer_ref, |_| true).await;
     wait_scope(&scope_observer, &app_ref, |_| true).await;
