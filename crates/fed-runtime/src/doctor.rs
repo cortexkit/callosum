@@ -29,6 +29,10 @@ const ENGRAM_CATALOG_STALE_SUMMARY: &str = "Connected Devices' backup descriptio
 const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store failed its integrity check. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
 const AUDIT_CHAIN_BROKEN_SUMMARY: &str =
     "Connected Devices' audit log has a break in its tamper-evident chain. Send a doctor report.";
+const STORE_CHECK_UNAVAILABLE: &str =
+    "Connected Devices' store integrity couldn't be checked. Run ck doctor again.";
+const AUDIT_CHECK_UNAVAILABLE: &str =
+    "Connected Devices' activity log couldn't be checked. Run ck doctor again.";
 const ENGRAM_CATALOG_ID: &str = "engram_catalog.stale";
 const WAL_LARGE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
 const DOCTOR_MANIFEST: &str = include_str!("../../fed-module/doctor-manifest.json");
@@ -180,14 +184,7 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
 
     let mut full = Vec::new();
     if mode == Mode::Full {
-        if integrity_failed(&connection) {
-            full.push(no_fix_finding(
-                "store.corrupt",
-                Severity::Error,
-                STORE_CORRUPT_SUMMARY,
-                Vec::new(),
-            ));
-        }
+        full.extend(integrity_finding(integrity_failed(&connection)));
         // A newer schema may have changed the audit tables. This build can
         // verify only the schema it knows, while SQLite's integrity check
         // remains meaningful for either version.
@@ -207,9 +204,9 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
                 }
                 Ok(_) => {}
                 Err(_) => full.push(no_fix_finding(
-                    "audit.chain_broken",
-                    Severity::Error,
-                    AUDIT_CHAIN_BROKEN_SUMMARY,
+                    "audit.chain_unchecked",
+                    Severity::Warning,
+                    AUDIT_CHECK_UNAVAILABLE,
                     Vec::new(),
                 )),
             }
@@ -321,17 +318,31 @@ fn journal_error_line(raw: &[u8], message: &str) -> Option<u64> {
     })
 }
 
-fn integrity_failed(connection: &Connection) -> bool {
-    let result = (|| -> rusqlite::Result<Vec<String>> {
+fn integrity_failed(connection: &Connection) -> rusqlite::Result<bool> {
+    let rows = {
         let mut statement = connection.prepare("PRAGMA integrity_check")?;
         let rows = statement
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    })();
-    result.map_or(true, |rows| {
-        rows.is_empty() || rows.iter().any(|row| row != "ok")
-    })
+        rows
+    };
+    if rows.is_empty() {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(rows.iter().any(|row| row != "ok"))
+}
+
+fn integrity_finding(result: rusqlite::Result<bool>) -> Option<Finding> {
+    let (id, severity, summary) = match result {
+        Ok(false) => return None,
+        Ok(true) => ("store.corrupt", Severity::Error, STORE_CORRUPT_SUMMARY),
+        Err(_) => (
+            "store.integrity_unchecked",
+            Severity::Warning,
+            STORE_CHECK_UNAVAILABLE,
+        ),
+    };
+    Some(no_fix_finding(id, severity, summary, Vec::new()))
 }
 
 fn finding_id(id: &str) -> FindingId {

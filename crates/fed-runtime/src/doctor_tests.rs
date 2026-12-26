@@ -627,6 +627,31 @@ fn full_check_reports_the_first_broken_audit_row() {
 }
 
 #[test]
+fn an_unreadable_activity_log_is_not_reported_as_a_broken_chain() {
+    let fixture = Fixture::migrated("audit-unreadable");
+    assert!(ids(&fixture.check(Mode::Full)).is_empty());
+    Connection::open(&fixture.paths.store)
+        .unwrap()
+        .execute("DROP TABLE fed_audit", [])
+        .unwrap();
+    let findings = fixture.check(Mode::Full);
+    assert_eq!(ids(&findings), ["audit.chain_unchecked"]);
+    assert_eq!(
+        finding(&findings, "audit.chain_unchecked").severity(),
+        Severity::Warning
+    );
+}
+
+#[test]
+fn doctor_reports_an_integrity_query_error_separately_from_a_failed_check() {
+    assert!(integrity_finding(Ok(false)).is_none());
+    let unreadable = integrity_finding(Err(rusqlite::Error::QueryReturnedNoRows)).unwrap();
+    let corrupt = integrity_finding(Ok(true)).unwrap();
+    assert_eq!(ids(&[unreadable]), ["store.integrity_unchecked"]);
+    assert_eq!(ids(&[corrupt]), ["store.corrupt"]);
+}
+
+#[test]
 fn check_does_not_change_the_store_or_create_sidecars() {
     let fixture = Fixture::migrated("read-only");
     fs::remove_file(&fixture.paths.catalog).unwrap();
