@@ -110,6 +110,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         claim: Option<crate::claims::Claim>,
         mut emit: E,
+        offer: &ModuleOffer,
     ) -> HandlerOutcome
     where
         E: FnMut(Vec<u8>) -> EF,
@@ -124,7 +125,7 @@ impl ReexportHandler {
         {
             return error;
         }
-        let Some(permit) = self.admission.handler_permit(self.provider_generation) else {
+        let Some(permit) = self.admission.watch_permit(self.provider_generation) else {
             return refusal(
                 "fed_partition",
                 "re-export provider generation is not active",
@@ -143,7 +144,7 @@ impl ReexportHandler {
         let Some(op) = request
             .get("method")
             .and_then(serde_json::Value::as_str)
-            .filter(|op| self.watch_ops.contains(*op))
+            .filter(|op| offer.watch_ops.contains(*op))
         else {
             return refusal("fed_not_exposed", "operation is not an exposed watch");
         };

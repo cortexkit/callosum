@@ -78,7 +78,8 @@ fn a_call_keeps_the_detail_of_an_error() {
     }
     let plain = error_body("tool_schema_changed", "the tool has a new form");
     assert_eq!(relay_error(serde_json::to_vec(&plain).unwrap()), plain);
-    // The published sample of an error with details comes the same way.
+    // The published `executor_error` sample was taken from a watch. A call must
+    // give the same error.
     let reserved = relay_error(crate::forwarder::relayed_module_error_body(
         br#"{"code":"fed_busy","message":"try again later"}"#.to_vec(),
     ));
@@ -96,10 +97,13 @@ fn a_call_keeps_the_detail_of_an_error() {
 #[tokio::test]
 async fn an_answer_in_bytes_keeps_its_mark_for_the_local_caller() {
     let mut harness = Harness::new(&["mgmt-v1", FEATURE_EFFECTS_V1]).await;
-    let mut handler = harness.provider_handler(30_000);
-    let ops = &mut Arc::get_mut(&mut handler).unwrap().ops_modes;
-    ops.insert("fixture.read".into(), WireOpKind::Query);
-    ops.insert("fixture.change".into(), WireOpKind::Mutate);
+    let handler = harness.provider_handler(30_000);
+    handler.offer.change(|offer| {
+        offer.ops_modes = HashMap::from([
+            ("fixture.read".into(), WireOpKind::Query),
+            ("fixture.change".into(), WireOpKind::Mutate),
+        ]);
+    });
     let pump = harness.spawn_origin_pump();
     let mut local =
         subc_client_rs::test_support::ModuleHarness::start(|_| OriginWatchModule(handler), [])

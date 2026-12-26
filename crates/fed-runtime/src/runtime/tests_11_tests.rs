@@ -72,21 +72,15 @@
 
         let old = mixed_module(WireOpKind::Query);
         let mut changed_operation = mixed_module(WireOpKind::Mutate);
-        let (tool_modes, ops_modes) = provider_modes(&old);
         assert_ne!(
             module_hash(&old),
             module_hash(&changed_operation),
             "a mixed module hash must include management operation kinds"
         );
-        assert!(
-            !provider_snapshot_unchanged(
-                module_hash(&old),
-                &tool_modes,
-                &ops_modes,
-                module_hash(&changed_operation),
-                &changed_operation,
-            ),
-            "a management Query-to-Mutate flip must take provider re-registration"
+        assert_ne!(
+            ModuleOffer::of(&old),
+            ModuleOffer::of(&changed_operation),
+            "the handler's offer must show a management Query-to-Mutate flip"
         );
 
         changed_operation.management.as_mut().unwrap().config_schema =
@@ -522,7 +516,7 @@
                 CallSurfaceKind::Tool => &tool_handler,
                 CallSurfaceKind::Management => &management_handler,
             };
-            let actual = handler.origin_call_mutability(surface, body);
+            let actual = handler.origin_call_mutability(&handler.offer.get(), surface, body);
             assert_eq!(legacy_name.as_deref(), expected_name, "legacy case changed");
             assert_eq!(actual.0, legacy_name, "name parity failed for {body:?}");
             assert_eq!(
@@ -680,11 +674,12 @@
     async fn mixed_provider_demuxes_each_bound_channel_to_its_surface() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
-        let mut handler = harness.provider_handler(300_000);
-        Arc::get_mut(&mut handler)
-            .expect("new mixed handler has one owner")
-            .ops_modes
-            .insert("usage.get".to_string(), WireOpKind::Query);
+        let handler = harness.provider_handler(300_000);
+        handler.offer.change(|offer| {
+            offer
+                .ops_modes
+                .insert("usage.get".to_string(), WireOpKind::Query);
+        });
         handler
             .bind_surface(
                 11,
@@ -764,11 +759,10 @@
         let (settings_tx, settings_rx) = watch::channel(None);
         harness.settings = Some(settings_rx);
         let _pump = harness.spawn_origin_pump();
-        let mut handler = harness.provider_handler(300_000);
-        Arc::get_mut(&mut handler)
-            .unwrap()
-            .ops_modes
-            .insert("usage.get".into(), WireOpKind::Query);
+        let handler = harness.provider_handler(300_000);
+        handler.offer.change(|offer| {
+            offer.ops_modes.insert("usage.get".into(), WireOpKind::Query);
+        });
         handler
             .bind_surface(
                 11,
@@ -997,11 +991,12 @@
     async fn mixed_provider_ledgers_mutations_on_both_bound_surfaces() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
-        let mut handler = harness.provider_handler(300_000);
-        Arc::get_mut(&mut handler)
-            .expect("new mixed handler has one owner")
-            .ops_modes
-            .insert("usage.reset".to_string(), WireOpKind::Mutate);
+        let handler = harness.provider_handler(300_000);
+        handler.offer.change(|offer| {
+            offer
+                .ops_modes
+                .insert("usage.reset".to_string(), WireOpKind::Mutate);
+        });
         handler
             .bind_surface(
                 21,
@@ -1667,13 +1662,7 @@
     #[cfg(test)]
     #[tokio::test(start_paused = true)]
     async fn a_mutation_that_waited_for_its_turn_has_its_full_time_to_run() {
-        // The store works on other threads. A task that is always ready keeps the
-        // paused clock from jumping while the test waits for them.
-        let _clock_guard = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
-            loop {
-                tokio::task::yield_now().await;
-            }
-        }));
+        let _clock = hold_paused_clock();
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let _pump = harness.spawn_origin_pump();
         let handler = harness.handler(true, 60_000);

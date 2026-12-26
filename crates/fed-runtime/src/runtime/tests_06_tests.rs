@@ -1314,9 +1314,10 @@
             route_claims: StdMutex::default(),
             claim_names: None,
             vault_callers: StdMutex::new(HashSet::new()),
-            tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
-            ops_modes: HashMap::new(),
-                watch_ops: HashSet::new(),
+            offer: CurrentOffer::new(ModuleOffer {
+                tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
+                ..Default::default()
+            }),
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
             live_recovery: manager.link.live_recovery(),
             deadline_ms: 5_000,
@@ -1419,9 +1420,10 @@
             route_claims: StdMutex::default(),
             claim_names: None,
             vault_callers: StdMutex::new(HashSet::new()),
-            tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
-            ops_modes: HashMap::new(),
-            watch_ops: HashSet::new(),
+            offer: CurrentOffer::new(ModuleOffer {
+                tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
+                ..Default::default()
+            }),
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
             live_recovery: manager.link.live_recovery(),
             deadline_ms: 60_000,

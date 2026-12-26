@@ -334,6 +334,7 @@ impl ReexportHandler {
         };
         self.admission
             .touch_machine_route(self.provider_generation, handle);
+        let offer = self.offer.get();
         if surface == CallSurfaceKind::Management
             && serde_json::from_slice::<serde_json::Value>(&body)
                 .ok()
@@ -341,16 +342,23 @@ impl ReexportHandler {
                     value
                         .get("method")
                         .and_then(serde_json::Value::as_str)
-                        .map(|op| self.watch_ops.contains(op))
+                        .map(|op| offer.watch_ops.contains(op))
                 })
                 == Some(true)
         {
             return self
-                .handle_origin_watch(cancellation, body, attribution.claim, emit)
+                .handle_origin_watch(cancellation, body, attribution.claim, emit, &offer)
                 .await;
         }
-        self.handle_provider_request_claim(cancellation, surface, body, attribution, binary_reply)
-            .await
+        self.handle_provider_request_claim(
+            cancellation,
+            surface,
+            body,
+            attribution,
+            binary_reply,
+            &offer,
+        )
+        .await
     }
 
     pub(super) fn bind_surface(
@@ -386,7 +394,8 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        let surface_kind = if self.tool_modes.is_empty() && !self.ops_modes.is_empty() {
+        let offer = self.offer.get();
+        let surface_kind = if offer.tool_modes.is_empty() && !offer.ops_modes.is_empty() {
             CallSurfaceKind::Management
         } else {
             CallSurfaceKind::Tool
@@ -400,6 +409,7 @@ impl ReexportHandler {
             None,
             crate::claims::Attribution::default(),
             &AtomicBool::new(false),
+            &offer,
         )
         .await
     }
@@ -415,13 +425,14 @@ impl ReexportHandler {
         provider_effects: Option<Arc<ProviderCallEffects>>,
         attribution: crate::claims::Attribution,
         binary_reply: &AtomicBool,
+        offer: &ModuleOffer,
     ) -> subc_client_rs::HandlerOutcome {
         // A call has two limits of the same length, one after the other. This is
         // the first: how long it may wait here for its turn or for a connection.
         // `answer_by` below is the second: how long it may then run.
         let wait_until =
             tokio::time::Instant::now() + Duration::from_millis(self.connection_deadline_ms());
-        let (call_name, mutating) = self.origin_call_mutability(surface_kind, &body);
+        let (call_name, mutating) = self.origin_call_mutability(offer, surface_kind, &body);
         let mut mutation = if mutating {
             self.session.notify_demand();
             let turn = self.admission.begin_mutation(
@@ -883,6 +894,7 @@ impl ReexportHandler {
             body,
             crate::claims::Attribution::default(),
             &AtomicBool::new(false),
+            &self.offer.get(),
         )
         .await
     }
@@ -894,6 +906,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         attribution: crate::claims::Attribution,
         binary_reply: &AtomicBool,
+        offer: &ModuleOffer,
     ) -> subc_client_rs::HandlerOutcome {
         if surface_kind == CallSurfaceKind::Tool
             && !crate::settings::AccessSettings::from_live(self.settings.as_ref())
@@ -959,6 +972,7 @@ impl ReexportHandler {
                     Some(Arc::clone(&provider_effects)),
                     attribution,
                     binary_reply,
+                    offer,
                 ).await
             } => outcome,
         }
@@ -987,6 +1001,7 @@ impl ReexportHandler {
 
     pub(super) fn origin_call_mutability(
         &self,
+        offer: &ModuleOffer,
         surface_kind: CallSurfaceKind,
         body: &[u8],
     ) -> (Option<String>, bool) {
@@ -1009,8 +1024,8 @@ impl ReexportHandler {
         let mutating = cortexkit_fed_client::classify_call(
             &surface,
             call_name.as_deref(),
-            &self.tool_modes,
-            &self.ops_modes,
+            &offer.tool_modes,
+            &offer.ops_modes,
         ) != cortexkit_fed_client::CallMutability::Pure;
         (call_name, mutating)
     }

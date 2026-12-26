@@ -2490,6 +2490,7 @@ impl PeerAdmission {
             ProviderGeneration {
                 lifecycle: ProviderLifecycle::Registering,
                 accepted_futures: 0,
+                open_watches: 0,
                 serve_terminated: false,
                 force_cancel: CancellationToken::new(),
                 drain_started: CancellationToken::new(),
@@ -2587,6 +2588,23 @@ impl PeerAdmission {
         self.publish_remote_providers_change();
     }
 
+    /// Freeze this generation if no call runs on it, and say whether it is
+    /// frozen. Both happen under one lock, so no call can come in between.
+    pub(super) fn freeze_idle_provider(&self, generation: u64) -> bool {
+        let mut state = self.lock_state();
+        if !Self::provider_idle_locked(&state, generation) {
+            return false;
+        }
+        if let Some(provider) = state.providers.get_mut(&generation) {
+            provider.begin_draining();
+        }
+        drop(state);
+        self.forget_machine_provider(generation);
+        self.changed.notify_waiters();
+        self.publish_remote_providers_change();
+        true
+    }
+
     /// Wake `callosum.remote_providers_watch`: this peer's re-exported
     /// providers or its away state changed.
     pub(super) fn publish_remote_providers_change(&self) {
@@ -2657,15 +2675,46 @@ impl PeerAdmission {
     }
 
     fn provider_quiescent_locked(state: &PeerAdmissionState, generation: u64) -> bool {
-        let accepted_clear = state
+        state
             .providers
             .get(&generation)
-            .is_none_or(|provider| provider.accepted_futures == 0);
-        let guards_clear = state.guards.values().all(|guard| {
+            .is_none_or(|provider| provider.accepted_futures == 0)
+            && Self::provider_guards_clear_locked(state, generation)
+    }
+
+    /// Whether no call runs on this generation. An open watch is no call.
+    fn provider_idle_locked(state: &PeerAdmissionState, generation: u64) -> bool {
+        state
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.accepted_futures == provider.open_watches)
+            && Self::provider_guards_clear_locked(state, generation)
+    }
+
+    fn provider_guards_clear_locked(state: &PeerAdmissionState, generation: u64) -> bool {
+        state.guards.values().all(|guard| {
             guard.provider_generation != Some(generation)
                 || guard.state == MutationGuardState::Disarmed
-        });
-        accepted_clear && guards_clear
+        })
+    }
+
+    pub(super) fn any_provider_idle(&self, generations: &[u64]) -> bool {
+        let state = self.lock_state();
+        generations
+            .iter()
+            .any(|generation| Self::provider_idle_locked(&state, *generation))
+    }
+
+    /// Return as soon as no call runs on one of these generations. Without any
+    /// generation there is nothing to wait for, and this never returns.
+    pub(super) async fn wait_any_provider_idle(&self, generations: &[u64]) {
+        loop {
+            let notified = self.changed.notified();
+            if self.any_provider_idle(generations) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     pub(super) async fn wait_provider_work_quiescent(&self, generation: u64) {
@@ -2711,7 +2760,17 @@ impl PeerAdmission {
         true
     }
 
+    /// Take a call in through this generation.
     pub(super) fn handler_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
+        self.provider_permit(generation, false)
+    }
+
+    /// Take a watch in through this generation.
+    pub(super) fn watch_permit(self: &Arc<Self>, generation: u64) -> Option<HandlerPermit> {
+        self.provider_permit(generation, true)
+    }
+
+    fn provider_permit(self: &Arc<Self>, generation: u64, watch: bool) -> Option<HandlerPermit> {
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
@@ -2732,9 +2791,11 @@ impl PeerAdmission {
             return None;
         }
         provider.accepted_futures += 1;
+        provider.open_watches += usize::from(watch);
         Some(HandlerPermit {
             authority: Arc::clone(self),
             provider_generation: generation,
+            watch,
             force_cancel: provider.force_cancel.clone(),
             drain_started: provider.drain_started.clone(),
             facts,
@@ -3363,7 +3424,7 @@ impl PeerAdmission {
         }
     }
 
-    #[cfg(test)]
+    /// The session that is bound now, also while it isn't open yet or any more.
     pub(super) fn session_generation(&self) -> Option<u64> {
         self.lock_state()
             .session
@@ -4017,6 +4078,9 @@ impl Drop for HandlerPermit {
             .providers
             .get_mut(&self.provider_generation)
             .is_none_or(|provider| {
+                if self.watch {
+                    provider.open_watches = provider.open_watches.saturating_sub(1);
+                }
                 PeerAdmission::checked_obligation_change(&mut provider.accepted_futures, false)
             });
         if !valid {

@@ -1018,6 +1018,7 @@ impl PeerLink {
                 modules,
                 attempts: 0,
                 retry_at: None,
+                replacements: Vec::new(),
                 #[cfg(test)]
                 retry_sleep_counted: false,
             });
@@ -1067,7 +1068,7 @@ impl PeerLink {
 
     async fn run_provider_reconcile_worker(self: Arc<Self>, _owner: ProviderRetryOwner) {
         loop {
-            let step = {
+            let (token, session_generation, retry_at, replacements) = {
                 let mut state = self
                     .provider_reconcile_retry
                     .lock()
@@ -1076,124 +1077,125 @@ impl PeerLink {
                     state.worker_active = false;
                     return;
                 };
-                if let Some(retry_at) = pending.retry_at {
-                    if retry_at > tokio::time::Instant::now() {
-                        #[cfg(test)]
-                        if !pending.retry_sleep_counted {
-                            pending.retry_sleep_counted = true;
-                            #[cfg(test)]
-                            self.provider_reconcile_retry_sleeps
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        ProviderReconcileWorkerStep::Wait {
-                            until: retry_at,
-                            token: pending.token,
-                            session_generation: pending.session_generation,
-                        }
-                    } else {
-                        ProviderReconcileWorkerStep::Run {
-                            token: pending.token,
-                        }
-                    }
-                } else {
-                    ProviderReconcileWorkerStep::Run {
-                        token: pending.token,
-                    }
+                #[cfg(test)]
+                if !pending.retry_sleep_counted
+                    && pending
+                        .retry_at
+                        .is_some_and(|retry_at| retry_at > tokio::time::Instant::now())
+                {
+                    pending.retry_sleep_counted = true;
+                    self.provider_reconcile_retry_sleeps
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                (
+                    pending.token,
+                    pending.session_generation,
+                    pending.retry_at,
+                    pending.replacements.clone(),
+                )
             };
 
-            match step {
-                ProviderReconcileWorkerStep::Wait {
-                    until,
-                    token,
-                    session_generation,
-                } => {
-                    tokio::select! {
-                        () = tokio::time::sleep_until(until) => {}
-                        () = self.provider_reconcile_wake.notified() => {}
-                        () = self.admission.wait_catalog_session_over(session_generation) => {
-                            // The next session sends its own list.
-                            self.drop_pending_provider_reconcile(token);
-                        }
+            // A list waits for the end of a pause after a failed registration,
+            // or for a registration that it replaces to have no running call.
+            // Nothing is held meanwhile, so a newer list takes its place at once.
+            let until = replacements
+                .iter()
+                .map(|(_, by)| *by)
+                .chain(retry_at)
+                .min()
+                .filter(|until| *until > tokio::time::Instant::now());
+            let replaced: Vec<u64> = replacements
+                .iter()
+                .map(|(generation, _)| *generation)
+                .collect();
+            if let Some(until) = until.filter(|_| !self.admission.any_provider_idle(&replaced)) {
+                tokio::select! {
+                    () = tokio::time::sleep_until(until) => {}
+                    () = self.provider_reconcile_wake.notified() => {}
+                    () = self.admission.wait_any_provider_idle(&replaced) => {}
+                    () = self.admission.wait_catalog_session_over(session_generation) => {
+                        // The next session sends its own list.
+                        self.drop_pending_provider_reconcile(token);
                     }
+                }
+                continue;
+            }
+
+            #[cfg(test)]
+            self.wait_before_provider_reconcile().await;
+
+            #[cfg(test)]
+            {
+                let hook = self.provider_retry_dependency.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+
+            let _peer_reconcile = self.catalog_processing.lock().await;
+            let pending = {
+                let mut state = self
+                    .provider_reconcile_retry
+                    .lock()
+                    .expect("provider reconcile retry lock poisoned");
+                let Some(pending) = state.pending.as_mut() else {
+                    continue;
+                };
+                if pending.token != token {
                     continue;
                 }
-                ProviderReconcileWorkerStep::Run { token } => {
+                if pending.retry_at.take().is_some() {
+                    pending.attempts += 1;
                     #[cfg(test)]
-                    self.wait_before_provider_reconcile().await;
-
-                    #[cfg(test)]
-                    {
-                        let hook = self.provider_retry_dependency.lock().unwrap().take();
-                        if let Some(hook) = hook {
-                            hook();
-                        }
-                    }
-
-                    let _peer_reconcile = self.catalog_processing.lock().await;
-                    let pending = {
-                        let mut state = self
-                            .provider_reconcile_retry
-                            .lock()
-                            .expect("provider reconcile retry lock poisoned");
-                        let Some(pending) = state.pending.as_mut() else {
-                            continue;
-                        };
-                        if pending.token != token
-                            || pending
-                                .retry_at
-                                .is_some_and(|retry_at| retry_at > tokio::time::Instant::now())
-                        {
-                            continue;
-                        }
-                        if pending.retry_at.take().is_some() {
-                            pending.attempts += 1;
-                            #[cfg(test)]
-                            self.provider_reconcile_retry_attempts
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        pending.clone()
-                    };
-
-                    let result = self
-                        .reconcile_providers_serialized(
-                            pending.session_generation,
-                            pending.generation,
-                            &pending.modules,
-                        )
-                        .await;
-                    #[cfg(test)]
-                    self.provider_reconcile_completed_attempts
+                    self.provider_reconcile_retry_attempts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                    let mut state = self
-                        .provider_reconcile_retry
-                        .lock()
-                        .expect("provider reconcile retry lock poisoned");
-                    let Some(current) = state.pending.as_mut() else {
-                        continue;
-                    };
-                    if current.token != token {
-                        continue;
-                    }
-                    if result.retry_registration() {
-                        if current.attempts == PROVIDER_RECONCILE_QUIET_RETRIES {
-                            tracing::error!(target: "runtime", peer_id = %self.peer_fp,
-                                attempt_count = current.attempts,
-                                "modules of a computer still can't be registered; trying again with longer pauses");
-                        }
-                        current.retry_at = Some(
-                            tokio::time::Instant::now()
-                                + provider_reconcile_retry_delay(current.attempts),
-                        );
-                        #[cfg(test)]
-                        {
-                            current.retry_sleep_counted = false;
-                        }
-                    } else {
-                        state.pending = None;
-                    }
                 }
+                pending.clone()
+            };
+
+            let result = self
+                .reconcile_providers_serialized(
+                    pending.session_generation,
+                    pending.generation,
+                    &pending.modules,
+                )
+                .await;
+            #[cfg(test)]
+            self.provider_reconcile_completed_attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let replacements = crate::lock_poison::lock(&self.providers)
+                .as_ref()
+                .map(ProviderSet::waiting_replacements)
+                .unwrap_or_default();
+
+            let mut state = self
+                .provider_reconcile_retry
+                .lock()
+                .expect("provider reconcile retry lock poisoned");
+            let Some(current) = state.pending.as_mut() else {
+                continue;
+            };
+            if current.token != token {
+                continue;
+            }
+            current.replacements = replacements;
+            if result.retry_registration() {
+                if current.attempts == PROVIDER_RECONCILE_QUIET_RETRIES {
+                    tracing::error!(target: "runtime", peer_id = %self.peer_fp,
+                        attempt_count = current.attempts,
+                        "modules of a computer still can't be registered; trying again with longer pauses");
+                }
+                current.retry_at = Some(
+                    tokio::time::Instant::now() + provider_reconcile_retry_delay(current.attempts),
+                );
+                #[cfg(test)]
+                {
+                    current.retry_sleep_counted = false;
+                }
+            } else if result == ProviderReconcileResult::ReplacementWaits {
+                current.attempts = 0;
+            } else {
+                state.pending = None;
             }
         }
     }

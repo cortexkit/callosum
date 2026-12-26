@@ -952,6 +952,7 @@
                 "handler" => Box::new(HandlerPermit {
                     authority: Arc::clone(&authority),
                     provider_generation: 0,
+                    watch: false,
                     force_cancel: CancellationToken::new(),
                     drain_started: CancellationToken::new(),
                     facts: SessionFacts {
@@ -1775,6 +1776,7 @@
         let permit = HandlerPermit {
             authority: Arc::clone(&authority),
             provider_generation: 0,
+            watch: false,
             force_cancel: CancellationToken::new(),
             drain_started: CancellationToken::new(),
             facts: SessionFacts {

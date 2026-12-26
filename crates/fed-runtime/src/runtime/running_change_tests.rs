@@ -128,12 +128,13 @@ impl Origin {
             route_claims: StdMutex::default(),
             claim_names: None,
             vault_callers: StdMutex::default(),
-            tool_modes: HashMap::from([
-                ("mutate".to_string(), WireExecutionMode::Mutating),
-                ("read".to_string(), WireExecutionMode::Pure),
-            ]),
-            ops_modes: HashMap::new(),
-            watch_ops: HashSet::new(),
+            offer: CurrentOffer::new(ModuleOffer {
+                tool_modes: HashMap::from([
+                    ("mutate".to_string(), WireExecutionMode::Mutating),
+                    ("read".to_string(), WireExecutionMode::Pure),
+                ]),
+                ..Default::default()
+            }),
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
             live_recovery: manager.link.live_recovery(),
             deadline_ms,

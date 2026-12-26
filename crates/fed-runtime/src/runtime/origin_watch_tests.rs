@@ -21,10 +21,12 @@ fn origin_watch_handler(harness: &Harness) -> Arc<ReexportHandler> {
     let mut handler = harness.provider_handler(30_000);
     let handler_mut = Arc::get_mut(&mut handler).unwrap();
     handler_mut.remote_module = "fixture-module".into();
-    handler_mut.watch_ops.insert("fixture.watch".into());
-    handler_mut
-        .ops_modes
-        .insert("fixture.watch".into(), WireOpKind::Query);
+    handler_mut.offer.change(|offer| {
+        offer.watch_ops.insert("fixture.watch".into());
+        offer
+            .ops_modes
+            .insert("fixture.watch".into(), WireOpKind::Query);
+    });
     handler
 }
 
