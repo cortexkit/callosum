@@ -320,7 +320,9 @@ architecture and Rust host match its target, so nothing is cross-compiled.
 Clippy in the dev and release profiles and the vendored vector scan. The macOS and Linux ARM64
 jobs run `cargo test --locked --workspace --all-targets`. Each Windows
 architecture has two jobs with native Windows Rust, not WSL. `libraries` runs the
-unit tests of the libraries (`cargo test --locked --workspace --lib`), and
+unit tests of the libraries (`cargo test --locked --workspace --lib`, with a cfg
+that keeps Cargo from building `fed-module`'s library twice, see the end of
+`crates/fed-module/Cargo.toml`), and
 `programs` runs `cargo clippy --locked --workspace --all-targets -- -D warnings`,
 every other test target and the documentation tests. Every test
 job has a 180-minute timeout. No job caches build artifacts: dependencies are at
