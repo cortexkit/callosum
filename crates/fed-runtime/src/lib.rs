@@ -149,6 +149,7 @@ pub mod subc;
 mod subscription;
 pub mod tap_key;
 pub mod vault_approval_key;
+pub use fed_base::wake;
 mod wan_mapping;
 
 pub use admission::{
@@ -302,6 +303,11 @@ mod logger_name_tests {
             "subscription.rs",
             include_str!("subscription.rs"),
             "subscription",
+        ),
+        (
+            "wake.rs",
+            include_str!("../../fed-base/src/wake.rs"),
+            "wake",
         ),
         (
             "wan_mapping.rs",

@@ -24,6 +24,7 @@ pub mod release_proof;
 pub mod roster;
 pub mod sharing;
 pub mod tap_key;
+pub mod wake;
 
 #[cfg(any(test, feature = "fault-hooks"))]
 pub mod test_log;

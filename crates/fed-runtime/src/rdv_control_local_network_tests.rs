@@ -31,12 +31,19 @@ impl MdnsPublisher for RecordingMdns {
     }
 }
 
+/// When the advertiser read this computer's interfaces.
+type Looks = Arc<std::sync::Mutex<Vec<Instant>>>;
+
 /// A router that maps the port it is asked for.
-struct RecordingIgd(Events);
+struct RecordingIgd(Events, Looks);
 
 #[async_trait::async_trait]
 impl IgdPortMapper for RecordingIgd {
     type Gateway = ();
+
+    fn set_interface_snapshot(&mut self, _interfaces: InterfaceTable) {
+        self.1.lock().unwrap().push(Instant::now());
+    }
 
     async fn discover(&mut self) -> Result<(), crate::wan_mapping::DiscoveryError> {
         note(&self.0, "discover router".into());
@@ -139,6 +146,8 @@ struct Rig {
     listener: Arc<DirectListener>,
     candidates: watch::Receiver<CandidateSet>,
     events: Events,
+    looks: Looks,
+    wakes: watch::Sender<Duration>,
     local: LocalAnswers,
     advertiser: tokio::task::JoinHandle<()>,
     /// Accepts and drops connections once the listener is handed over.
@@ -190,9 +199,13 @@ impl Rig {
         let (updates, candidates) = watch::channel(CandidateSet::empty());
         let (ready, started) = tokio::sync::oneshot::channel();
         let (mdns_events, mapping_events) = (Arc::clone(&events), Arc::clone(&events));
+        let looks = Looks::default();
+        let mapping_looks = Arc::clone(&looks);
+        let (wakes, wakes_receiver) = watch::channel(Duration::ZERO);
         let advertiser = tokio::spawn(run_local_candidate_advertiser(
             Arc::clone(&shared),
             network,
+            wakes_receiver,
             updates,
             ready,
             move |on| RecordingMdns {
@@ -201,7 +214,7 @@ impl Rig {
             },
             move |port| {
                 Some(PortMappingController::new(
-                    RecordingIgd(Arc::clone(&mapping_events)),
+                    RecordingIgd(Arc::clone(&mapping_events), Arc::clone(&mapping_looks)),
                     startup_cost::NoEcho,
                     startup_cost::NoMemory,
                     crate::reachability::ProbeWatch::default(),
@@ -219,6 +232,8 @@ impl Rig {
             listener,
             candidates,
             events,
+            looks,
+            wakes,
             local,
             advertiser,
             accepting,
@@ -484,7 +499,8 @@ async fn a_restart_keeps_the_port_despite_closed_connections() {
         ListenStage::Listening(listener) => listener.take().unwrap(),
         _ => panic!("the listener is open"),
     };
-    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+    let (client, accepted) =
+        tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
     // The side that closes first keeps the closed connection.
     drop(accepted.unwrap());
     let mut client = client.unwrap();
@@ -620,5 +636,38 @@ async fn a_lasting_refusal_shows_in_the_device_list_until_a_send_works() {
         shown_refusal(&rig.runtime.devices_read().unwrap()),
         Some("refused")
     );
+    rig.stop().await;
+}
+
+/// The network can come up a few seconds after the computer, so one look at the
+/// moment of the wake isn't enough.
+#[tokio::test(start_paused = true)]
+async fn a_wake_makes_the_advertiser_look_at_once_and_twice_more() {
+    let settings = [("mdns_advertise", false), ("wan_port_mapping", true)];
+    let rig = Rig::start_with_profile("wake-looks", &settings, |_| {}).await;
+    rig.publish(key(), VERIFIED);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while rig.looks.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the paired device is acted on");
+
+    // The second wake comes seven seconds after the first and starts over.
+    let woke = Instant::now();
+    rig.looks.lock().unwrap().clear();
+    rig.wakes.send_replace(Duration::from_secs(3_600));
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    rig.wakes.send_replace(Duration::from_secs(3_600));
+    tokio::time::sleep(Duration::from_secs(47)).await;
+    let looks: Vec<_> = rig
+        .looks
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|look| look.duration_since(woke).as_secs())
+        .collect();
+    assert_eq!(looks, [0, 5, 7, 12, 22, 52]);
     rig.stop().await;
 }

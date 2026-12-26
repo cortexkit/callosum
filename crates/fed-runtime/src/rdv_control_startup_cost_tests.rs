@@ -421,7 +421,7 @@ async fn retry_tick_never_delivers_after_the_pairing_window_closes() {
 
 /// An IGD whose discovery never answers, so a mapping refresh runs until the
 /// controller's own refresh timeout.
-struct SilentIgd;
+pub(super) struct SilentIgd;
 
 #[async_trait::async_trait]
 impl IgdPortMapper for SilentIgd {
@@ -638,10 +638,11 @@ fn wan_gateway_match_uses_the_gateway_subnet_from_the_supplied_snapshot() {
         "vpn",
         &[("vpn", &["10.7.0.2"]), ("wifi", &["192.168.3.42"])],
     );
-    for (interface, address) in interfaces.interfaces.iter_mut().zip([
-        Ipv4Addr::new(10, 7, 0, 2),
-        Ipv4Addr::new(192, 168, 3, 42),
-    ]) {
+    for (interface, address) in interfaces
+        .interfaces
+        .iter_mut()
+        .zip([Ipv4Addr::new(10, 7, 0, 2), Ipv4Addr::new(192, 168, 3, 42)])
+    {
         interface.ipv4_subnets.push(Ipv4Subnet {
             address,
             netmask: Ipv4Addr::new(255, 255, 255, 0),

@@ -1,6 +1,6 @@
 // What the signed device lists, changes and tombstones of the account service do
-// to a computer that waits after failed relay attempts, or that is dialing. The
-// clock is paused, so the pauses are exact.
+// to a computer that waits after failed relay attempts, or that is dialing, and
+// what its own waking up does. The clock is paused, so the pauses are exact.
 
 use super::*;
 
@@ -346,5 +346,30 @@ async fn a_peer_that_comes_online_during_a_dial_does_not_restart_it() {
     // at once, and only one.
     Waiting::refuse(request);
     waiting.starts_over("after the dial").await;
+    waiting.end();
+}
+
+/// The pause was measured on a clock that can stand still during sleep. After a
+/// wake it counts no longer, neither for a dialer that waits nor for one whose
+/// attempt from before the sleep is still under way.
+#[tokio::test(start_paused = true)]
+async fn after_a_wake_a_peer_is_dialed_without_waiting_out_the_pause() {
+    let mut waiting = Waiting::new("computer-woke", true).await;
+    let (wakes, receiver) = watch::channel(Duration::ZERO);
+    waiting.runtime.spawn_wake_checks(receiver);
+    waiting.long_pause().await;
+    wakes.send_replace(Duration::from_secs(3_600));
+    waiting.starts_over("in the pause").await;
+
+    waiting.long_pause().await;
+    let (request, _) = waiting.asks().await;
+    wakes.send_replace(Duration::from_secs(3_600));
+    waiting.asks_nothing(Duration::from_secs(1)).await;
+    assert!(
+        !request.response.is_closed(),
+        "the running dial was dropped"
+    );
+    Waiting::refuse(request);
+    waiting.starts_over("during a dial").await;
     waiting.end();
 }

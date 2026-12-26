@@ -335,11 +335,16 @@ pub(super) struct CandidatePublicationState {
     pub(super) last_published: Option<CandidateSet>,
     pub(super) pending: Option<CandidateSet>,
     pub(super) mdns_installed: Option<Option<MdnsAdvertisement>>,
+    /// The addresses are being read because this computer woke up. A change is
+    /// then published at once, and no address at all isn't published: right
+    /// after waking it only means that the network isn't up yet.
+    pub(super) after_wake: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CandidatePublicationMode {
-    /// Interface polls wait one interval to absorb a one-poll address flap.
+    /// Interface polls wait one interval to absorb a one-poll address flap,
+    /// except after a wake.
     Settle,
     /// A sustained route-enumeration failure withdraws candidates for safety.
     Immediate,
@@ -556,8 +561,9 @@ impl MdnsSdPublisher {
 
 /// Enumerates once and publishes the resulting set to both consumers. The first
 /// successful enumeration publishes immediately; later enumerated changes must
-/// remain unchanged for one full poll interval. mDNS is a hint, so failure to
-/// announce it cannot block cloud candidate publication.
+/// remain unchanged for one full poll interval, unless this computer has just
+/// woken up. mDNS is a hint, so failure to announce it cannot block cloud
+/// candidate publication.
 pub(super) fn publish_changed_local_candidates<M, F>(
     state: &mut CandidatePublicationState,
     mode: CandidatePublicationMode,
@@ -612,6 +618,7 @@ where
     }
     if had_previous_candidates
         && mode == CandidatePublicationMode::Settle
+        && !state.after_wake
         && !state.pending.as_ref().is_some_and(same_local_publication)
     {
         if let (true, Some(published)) = (mdns_advertise, &state.last_published) {
@@ -703,10 +710,11 @@ fn reconcile_mdns_advertisement(
 /// discovery remains available when the internet is not. Everything it
 /// announces comes from the listener in `network`, the one startup actually
 /// opened; mDNS and router port mapping run only while `network` says that a
-/// paired device needs them.
+/// paired device needs them. `wakes` is the signal of [`crate::wake`].
 pub async fn spawn_local_candidate_advertiser(
     shared: Arc<Shared>,
     network: LocalNetwork,
+    wakes: watch::Receiver<Duration>,
 ) -> (watch::Receiver<CandidateSet>, tokio::task::JoinHandle<()>) {
     let (updates, receiver) = watch::channel(CandidateSet::empty());
     let (ready, ready_receiver) = tokio::sync::oneshot::channel();
@@ -714,6 +722,7 @@ pub async fn spawn_local_candidate_advertiser(
     let task = tokio::spawn(run_local_candidate_advertiser(
         shared,
         network,
+        wakes,
         updates,
         ready,
         LocalMdnsPublisher::new,
@@ -724,12 +733,19 @@ pub async fn spawn_local_candidate_advertiser(
     (receiver, task)
 }
 
+/// How long to wait between the looks that follow the one at the wake itself.
+/// The network often comes up only some seconds after the computer, and a laptop
+/// often wakes up in another one. Without these looks, its new addresses would
+/// wait for the next poll and then for the one after it.
+static LOOKS_AFTER_WAKE: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
+
 /// The advertiser loop. `new_mdns` makes a publisher that is on or off, and
 /// `new_mapping` a controller for a port; `local_sender` is how a refusal of the
 /// local network is noticed. Tests pass recording ones.
 pub(super) async fn run_local_candidate_advertiser<M, C, E, R>(
     shared: Arc<Shared>,
     mut network: LocalNetwork,
+    mut wakes: watch::Receiver<Duration>,
     updates: watch::Sender<CandidateSet>,
     ready: tokio::sync::oneshot::Sender<()>,
     new_mdns: impl Fn(bool) -> M,
@@ -754,6 +770,10 @@ pub(super) async fn run_local_candidate_advertiser<M, C, E, R>(
     let mut settings = shared.settings.clone();
     let (mut mapped_port, mut mapping) =
         initial_mapping(|| port_to_map(&network), |port| port.and_then(&new_mapping));
+    // The waits until the next looks that a wake asks for, and whether the next
+    // tick is such a look.
+    let mut looks_after_wake = [].iter();
+    let mut look_scheduled = false;
     candidate_refresh.tick().await;
     // The caller waits for `ready` before starting the control client, so it
     // fires after the first enumeration pass has been handed to
@@ -791,13 +811,32 @@ pub(super) async fn run_local_candidate_advertiser<M, C, E, R>(
             maps_port,
             &crate::lock_poison::lock(&interfaces),
         ));
+        let mut after_wake = false;
         let interval_passed = tokio::select! {
             biased;
             () = shared.shutdown.cancelled() => break,
-            _ = candidate_refresh.tick() => true,
+            // Before the poll: where the clock goes on during sleep, all the
+            // polls that were missed are due now.
+            () = crate::wake::woke(&mut wakes) => {
+                looks_after_wake = LOOKS_AFTER_WAKE.iter();
+                after_wake = true;
+                true
+            }
+            _ = candidate_refresh.tick() => {
+                after_wake = look_scheduled;
+                true
+            }
             () = crate::settings::changed(&mut settings) => false,
             () = network.changed() => false,
         };
+        candidate_publication.after_wake = after_wake;
+        if after_wake {
+            let wait = looks_after_wake.next();
+            look_scheduled = wait.is_some();
+            if let Some(wait) = wait {
+                candidate_refresh.reset_after(*wait);
+            }
+        }
         let advertise = network.announces(shared.profile.mdns_advertise);
         let port = port_to_map(&network);
         let lost_address = holds_address && network.listener().address().is_none();
@@ -1022,7 +1061,9 @@ async fn refresh_local_candidates_with_mapping<M, C, E, R>(
 /// publication therefore carries the mapped candidate as it stood before the
 /// refresh, which is what was already published, so a stable mapping causes no
 /// extra change and each enumeration still counts once towards the one-interval
-/// settle rule. `published` fires right after that first publication.
+/// settle rule. `published` fires right after that first publication. Right
+/// after a wake, a set without any address changes nothing: it must neither
+/// withdraw the known addresses nor give up the router mapping.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     shared: &Shared,
@@ -1042,6 +1083,13 @@ pub(super) async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     E: ObservedAddressEcho + ReachabilityProbe + Sync,
     R: ReachabilityMemory,
 {
+    if candidate_publication.after_wake
+        && base
+            .as_ref()
+            .is_ok_and(configured_listener_has_no_candidates)
+    {
+        return;
+    }
     let signal_published = |published: Option<tokio::sync::oneshot::Sender<()>>| {
         if let Some(published) = published {
             let _ = published.send(());

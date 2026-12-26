@@ -233,9 +233,10 @@ async fn failed_outbound_hello_tries_later_direct_candidate_before_backoff() {
 /// Commands that change what may be dialled, or that make a dial worthwhile now.
 /// A relay grant is the one command the dial waits handle in place, and the
 /// relay preemption tests already cover that it does not end them.
-fn candidate_changing_controls() -> [(&'static str, PeerControl); 4] {
+fn candidate_changing_controls() -> [(&'static str, PeerControl); 5] {
     [
         ("CameOnline", PeerControl::CameOnline),
+        ("Woke", PeerControl::Woke),
         ("CandidatesRefreshed", PeerControl::CandidatesRefreshed),
         ("LiveCandidates", PeerControl::LiveCandidates(Vec::new())),
         ("TombstoneCleared", PeerControl::TombstoneCleared),
@@ -757,9 +758,9 @@ async fn hello_failure_logging_recognizes_a_settled_uninstalled_connection() {
     std::fs::remove_dir_all(root).ok();
 }
 
-/// A dormant peer keeps its dial when it comes online. If that dial fails, the
-/// next one starts at once, and so it does when the peer comes online in the
-/// pause between two dials.
+/// A dormant peer keeps its dial when it comes online or this computer wakes up.
+/// If that dial fails, the next one starts at once, and so it does when the peer
+/// comes online in the pause between two dials.
 #[tokio::test(start_paused = true)]
 async fn dormant_peer_that_comes_online_is_dialed_again_at_once() {
     let RelayManagerFixture {
@@ -785,17 +786,20 @@ async fn dormant_peer_that_comes_online_is_dialed_again_at_once() {
     });
 
     let mut dial = attempts.recv().await.unwrap();
-    for _ in 0..4 {
+    let mut start = tokio::time::Instant::now();
+    for command in [PeerControl::CameOnline, PeerControl::Woke] {
+        for _ in 0..4 {
+            dial.send(None).ok().unwrap();
+            dial = attempts.recv().await.unwrap();
+        }
+        control_tx.send(command).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        assert!(!dial.is_closed(), "the running dial was dropped");
+        start = tokio::time::Instant::now();
         dial.send(None).ok().unwrap();
         dial = attempts.recv().await.unwrap();
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
-    control_tx.send(PeerControl::CameOnline).await.unwrap();
-    sleep(Duration::from_millis(100)).await;
-    assert!(!dial.is_closed(), "the running dial was dropped");
-    let mut start = tokio::time::Instant::now();
-    dial.send(None).ok().unwrap();
-    dial = attempts.recv().await.unwrap();
-    assert!(start.elapsed() < Duration::from_millis(100));
 
     for _ in 0..4 {
         start = tokio::time::Instant::now();
