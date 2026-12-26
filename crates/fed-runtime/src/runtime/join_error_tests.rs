@@ -97,8 +97,9 @@ async fn sweep_grace_scan_panic_requests_shutdown() {
 }
 
 /// The peer manager's admission reads refuse when their task panics: the
-/// tombstone read says tombstoned, the turn gate says Tombstoned and the dial
-/// check says no. Each read is first run unarmed to show it would admit.
+/// tombstone read says tombstoned and the dial check says no. The turn gate says
+/// that it doesn't know, which refuses new connections, too, but is no removal.
+/// Each read is first run unarmed to show it would admit.
 #[tokio::test]
 async fn manager_admission_lookups_refuse_when_their_task_panics() {
     let fixture = dormant_relay_test_manager("join-error-admission");
@@ -120,7 +121,9 @@ async fn manager_admission_lookups_refuse_when_their_task_panics() {
     fault::arm_panic("manager tombstone lookup");
     assert!(ConnectionManager::is_tombstoned_async(store, &peer, &admission).await);
     fault::arm_panic("manager turn gate lookup");
-    assert_eq!(manager.turn_gate_async().await, TurnGate::Tombstoned);
+    assert_eq!(manager.turn_gate_async().await, TurnGate::Unreadable);
+    store.fault_hooks().arm(FaultPoint::RosterRead);
+    assert_eq!(manager.turn_gate_async().await, TurnGate::Unreadable);
     fault::arm_panic("dial admission lookup");
     assert!(!ConnectionManager::dial_admitted_async(store, peer.public_key, &admission).await);
     for label in [

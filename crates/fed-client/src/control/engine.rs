@@ -137,6 +137,14 @@ pub trait ControlHooks: Send + Sync {
         update: RegistryUpdate,
     ) -> Result<(), ControlError>;
 
+    /// Whether the removal of this peer that [`Self::apply_registry`] has just
+    /// taken in still counts. A device that was offline gets the account's list
+    /// first and an old removal after it, also for a peer that has joined again
+    /// since. If the host can't tell, the removal counts.
+    async fn removal_counts(&self, _peer: PublicKey) -> bool {
+        true
+    }
+
     /// Publish a row already committed by the snapshot transaction to the host.
     async fn snapshot_row_committed(&self, _row: &RegistryRow) {}
 
@@ -1912,7 +1920,9 @@ where
             )
             .await?;
             if let Ok(peer) = PublicKey::from_hex(&tombstone.x25519_pubkey_hex) {
-                state.set_authoritative_peer(peer, false);
+                if host.removal_counts(peer).await {
+                    state.set_authoritative_peer(peer, false);
+                }
             }
             let ack = ClientMessage::TombstoneAck(TombstoneAck {
                 seq: state.next_seq()?,
@@ -2011,6 +2021,11 @@ where
         {
             retry_pending_candidates(ws, host, state).await?;
         }
+        return Ok(());
+    }
+    if matches!(persistence, RegistryRowPersistence::Withdrawn) {
+        // The host has already taken the device out of its list. Handing on its
+        // last row would put it back.
         return Ok(());
     }
     let peer_name = host.peer_name(pubkey);

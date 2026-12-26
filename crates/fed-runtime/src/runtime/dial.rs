@@ -1,4 +1,5 @@
 use super::*;
+use cortexkit_fed_client::control::RelayControlError;
 use cortexkit_fed_client::dial::{
     connect_direct_candidate, request_admitted_relay_grant, DialError,
 };
@@ -13,6 +14,8 @@ pub(super) const DIRECT_DIAL_HEAD_START: Duration = Duration::from_secs(2);
 struct DialSweep {
     winner: Option<RawConnection>,
     attempted: Vec<usize>,
+    /// The service refused the relay for now, and when it may be asked again.
+    relay_retry_after: Option<Duration>,
 }
 
 struct DialLegs {
@@ -73,11 +76,13 @@ impl DialLegs {
         (index, result)
     }
 
+    /// The second value is the time that the service names when this computer
+    /// has asked for relays too often.
     async fn relay(
         &self,
         control: &RelayControlHandle,
         source: CandidateSource,
-    ) -> Result<Option<RawConnection>, DialError> {
+    ) -> (Result<Option<RawConnection>, DialError>, Option<Duration>) {
         let attempt_id = mint_connection_attempt_id();
         let peer_name = &self.peer_name;
         let ticket = match request_admitted_relay_grant(control, self.peer_key, || {
@@ -86,12 +91,19 @@ impl DialLegs {
         .await
         {
             Ok(ticket) => ticket,
-            Err(DialError::NotAdmitted) => return Err(DialError::NotAdmitted),
+            Err(DialError::NotAdmitted) => return (Err(DialError::NotAdmitted), None),
+            Err(DialError::Grant(RelayControlError::Refused {
+                code,
+                retry_after_ms: Some(retry_after_ms),
+                ..
+            })) if code == "rate_limited" => {
+                return (Ok(None), Some(Duration::from_millis(retry_after_ms)));
+            }
             Err(error) => {
                 tracing::warn!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
                     name = %peer_name, %error,
                     "could not get a relay grant for a peer");
-                return Ok(None);
+                return (Ok(None), None);
             }
         };
         let pipe_id = ticket.grant().pipe_id.clone();
@@ -116,7 +128,7 @@ impl DialLegs {
                 name = %peer_name, %pipe_id,
                 "connected to a peer through the relay");
         }
-        Ok(raw)
+        (Ok(raw), None)
     }
 }
 
@@ -789,6 +801,8 @@ impl ConnectionManager {
             outbound_preparations: HashSet::new(),
             attempted_dial_endpoints: Vec::new(),
             came_online: false,
+            relay_retry_after: None,
+            relay_limit_logged: false,
             local_subnets: crate::rdv_control::own_private_subnets().subscribe(),
             #[cfg(test)]
             test_preparation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -911,6 +925,7 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
+            let mut unreadable = false;
             let membership_status = match self.turn_gate_async().await {
                 TurnGate::Tombstoned => {
                     self.cancel_pending_connections().await;
@@ -959,6 +974,17 @@ impl ConnectionManager {
                     }
                     continue;
                 }
+                TurnGate::Unreadable if active.is_none() => {
+                    self.wait_for_readable_store(&mut active, &mut dormant)
+                        .await;
+                    continue;
+                }
+                // The session was let in by an answer that did come. Every new
+                // connection asks the store once more before it is let in.
+                TurnGate::Unreadable => {
+                    unreadable = true;
+                    PeerMembershipStatus::Allowed
+                }
                 TurnGate::Membership(status) => status,
             };
             if membership_status != PeerMembershipStatus::Allowed {
@@ -969,7 +995,9 @@ impl ConnectionManager {
                     PeerMembershipStatus::Allowed => unreachable!("allowed status handled above"),
                     PeerMembershipStatus::Unpaired => "unpaired",
                     PeerMembershipStatus::Removed => health::TUNNEL_TOMBSTONED,
-                    PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
+                    PeerMembershipStatus::Refused | PeerMembershipStatus::Unreadable => {
+                        FED_SUSPENDED_BYE
+                    }
                 };
                 self.runtime
                     .shared
@@ -1095,6 +1123,7 @@ impl ConnectionManager {
                 drain_deadline,
                 &self.link.admission,
                 ) => event,
+                () = sleep(TOMBSTONED_BACKOFF), if unreadable => continue,
             };
             match event {
                 ActiveEvent::Prepared(joined) => {
@@ -1141,6 +1170,7 @@ impl ConnectionManager {
                         carrier = ?current_carrier, reason = close_kind(&reason), detail = ?reason,
                         "session with a peer closed");
                     self.take_active_session(&mut active);
+                    self.judge_bridges_beside(&reason, &current_negotiated);
                     let class = self.after_session_close(&reason, current_carrier).await;
                     if matches!(
                         class,
@@ -1188,20 +1218,25 @@ impl ConnectionManager {
         &self.runtime.peer
     }
 
-    pub(super) fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+    /// Whether the peer was removed. `None` if the store can't say.
+    fn read_tombstone(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> Option<bool> {
         if admission.is_tombstoned() {
-            return true;
+            return Some(true);
         }
         match store.rdv_is_tombstoned(peer.public_key) {
-            Ok(tombstoned) => tombstoned,
+            Ok(tombstoned) => Some(tombstoned),
             Err(e) => {
                 tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
                     name = %peer.name, error = %e,
                     "tombstone lookup for a peer failed");
-                // Fail closed: a lookup error must never admit a possibly-revoked peer.
-                true
+                None
             }
         }
+    }
+
+    pub(super) fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+        // Fail closed: a lookup error must never admit a possibly-revoked peer.
+        Self::read_tombstone(store, peer, admission).unwrap_or(true)
     }
 
     pub(super) async fn is_tombstoned_async(
@@ -1233,21 +1268,56 @@ impl ConnectionManager {
         let roster = Arc::clone(&self.runtime.shared.roster);
         #[cfg(test)]
         count_manager_blocking_hop();
-        // A failed lookup answers Tombstoned, the same fail-closed answer a
-        // tombstone-read store error gives inside it.
+        // What memory knows counts first. A failed lookup is no answer, neither
+        // a store error inside it nor a panic of its task.
         run_blocking("manager turn gate lookup", move || {
-            if Self::is_tombstoned(&store, &peer, &admission) {
-                TurnGate::Tombstoned
-            } else if roster.restore_unconfirmed(peer.public_key) {
-                TurnGate::RestoreUnconfirmed
-            } else {
-                TurnGate::Membership(PeerAdmission::membership_status_with_store(
-                    &store, &peer, &admission, origin,
-                ))
+            let tombstoned = Self::read_tombstone(&store, &peer, &admission);
+            if tombstoned == Some(true) {
+                return TurnGate::Tombstoned;
+            }
+            if roster.restore_unconfirmed(peer.public_key) {
+                return TurnGate::RestoreUnconfirmed;
+            }
+            if tombstoned.is_none() {
+                return TurnGate::Unreadable;
+            }
+            match PeerAdmission::membership_status_with_store(&store, &peer, &admission, origin) {
+                PeerMembershipStatus::Unreadable => TurnGate::Unreadable,
+                status => TurnGate::Membership(status),
             }
         })
         .await
-        .unwrap_or(TurnGate::Tombstoned)
+        .unwrap_or(TurnGate::Unreadable)
+    }
+
+    /// The store couldn't say whether the peer may connect, and there is no
+    /// session. Wait before it is asked again. A connection that comes meanwhile
+    /// is closed, but the store is asked at once then, so that the peer's next
+    /// one doesn't wait for this pause.
+    async fn wait_for_readable_store(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        let left = dormant
+            .as_ref()
+            .map(|state| state.deadline.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            let _ = dormant.take();
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return;
+        }
+        let pause = left.map_or(TOMBSTONED_BACKOFF, |left| left.min(TOMBSTONED_BACKOFF));
+        tokio::select! {
+            () = sleep(pause) => {}
+            Some(connection) = self.runtime.accepted_rx.recv() => drop(connection),
+            Some(command) = self.runtime.control_rx.recv() => {
+                self.apply_control(command, active, dormant).await;
+            }
+            // The next turn sees the shutdown first.
+            () = self.runtime.shared.shutdown.cancelled() => {}
+        }
     }
 
     pub(super) async fn dial_admitted_async(
@@ -1391,7 +1461,7 @@ impl ConnectionManager {
                 }
                 return DialSweep {
                     winner: result_rx.await.unwrap_or(None),
-                    attempted: Vec::new(),
+                    ..DialSweep::default()
                 };
             }
             Self::dial_sweep(
@@ -1494,6 +1564,7 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
+        let look_again = tokio::time::Instant::now() + DIAL_BACKOFF_CAP;
         loop {
             return tokio::select! {
                 joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
@@ -1536,6 +1607,7 @@ impl ConnectionManager {
                     self.partition_dormant("dormant reconnect grace elapsed").await;
                     DormantTransition::Cleared
                 }
+                () = tokio::time::sleep_until(look_again) => DormantTransition::Remain(dormant),
                 () = self.runtime.shared.shutdown.cancelled() => {
                     self.link.teardown_reachable_close().await;
                     DormantTransition::Shutdown
@@ -1806,9 +1878,18 @@ impl ConnectionManager {
         {
             return Vec::new();
         }
+        // Every request for a relay counts against what the service allows this
+        // computer for all devices together, also one for a device that it has
+        // named as offline. `CameOnline` wakes the dialer when that changes.
+        let offline = self
+            .runtime
+            .admission
+            .offline_at_service
+            .load(Ordering::SeqCst);
         let mut candidates = filter_dialable_candidates(
             set,
             self.may_initiate_relay(self.peer())
+                && !offline
                 && self.relay_pipes.len() < MAX_PENDING_RELAY_DIALS,
             self.winning_transport,
         );
@@ -1890,8 +1971,14 @@ impl ConnectionManager {
                 &peer_name,
                 "awaiting_dial",
             );
+            // The addresses are read again after a while, whatever happens. That
+            // read can have failed, or an address can have counted as unusable
+            // because this computer's clock was wrong, and nothing here hears
+            // when that is over.
+            let look_again = tokio::time::Instant::now() + DIAL_BACKOFF_CAP;
             loop {
                 tokio::select! {
+                    () = tokio::time::sleep_until(look_again) => return DialAttempt::Retry,
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
                         let joined = joined.expect("preparation task set was nonempty");
                         let outbound = self.outbound_preparations.contains(&match &joined {
@@ -2082,6 +2169,16 @@ impl ConnectionManager {
                 let candidate = &candidates[index];
                 (candidate.kind, candidate.addr.clone())
             }));
+        self.relay_retry_after = sweep.relay_retry_after;
+        let logged = std::mem::replace(
+            &mut self.relay_limit_logged,
+            sweep.relay_retry_after.is_some(),
+        );
+        if let Some(retry_after) = sweep.relay_retry_after.filter(|_| !logged) {
+            tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                name = %self.peer().name, retry_after_ms = retry_after.as_millis(),
+                "the rendezvous allows no more relays for now; the dialer waits as long as it says");
+        }
         sweep.winner
     }
 
@@ -2126,7 +2223,8 @@ impl ConnectionManager {
                 () = tokio::time::sleep_until(relay_at) => {}
                 () = no_direct_left.notified() => {}
             }
-            (index, legs.relay(control, source).await)
+            let (result, retry_after) = legs.relay(control, source).await;
+            (index, result, retry_after)
         };
         tokio::pin!(relay);
 
@@ -2151,9 +2249,10 @@ impl ConnectionManager {
             let (index, result) = tokio::select! {
                 biased;
                 Some(result) = direct.next(), if !direct.is_empty() => result,
-                result = &mut relay, if relay_pending => {
+                (index, result, retry_after) = &mut relay, if relay_pending => {
                     relay_pending = false;
-                    result
+                    sweep.relay_retry_after = retry_after;
+                    (index, result)
                 }
                 () = tokio::time::sleep_until(next_launch),
                     if have_more_direct && direct.len() < MAX_IN_FLIGHT_DIRECT_DIALS => {
@@ -2379,6 +2478,18 @@ impl ConnectionManager {
         session
     }
 
+    /// When a session has ended because its peer fell silent, whatever cut it
+    /// off has probably cut off the leaf bridges beside it, too. Their own
+    /// link would notice that only minutes later.
+    fn judge_bridges_beside(&self, reason: &CloseReason, session: &NegotiatedSession) {
+        if matches!(reason, CloseReason::Stale) {
+            self.runtime.shared.leaf_bridges.ordinary_session_stale(
+                self.peer().public_key,
+                super::wake::silence_limit(session),
+            );
+        }
+    }
+
     async fn prepared_admitted(&self, prepared: &mut PreparedSession) -> bool {
         // Hello runs outside the manager, so durable and live authority can
         // change while it is in flight. Re-read both before arbitration, even
@@ -2451,6 +2562,7 @@ impl ConnectionManager {
             tracing::info!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
                 name = %self.peer().name, ?carrier, reason = close_kind(&reason), detail = ?reason,
                 "session with a peer closed before a new session was admitted");
+            self.judge_bridges_beside(&reason, &closed.negotiated);
             let class = self.after_session_close(&reason, carrier).await;
             if matches!(
                 class,
@@ -3807,6 +3919,11 @@ impl ConnectionManager {
             .iter()
             .any(|(kind, _)| *kind == DirectCandidateKind::StaticProfile);
         self.attempted_dial_endpoints.clear();
+        if let Some(retry_after) = self.relay_retry_after.take() {
+            // The refusal says nothing about the peer, so its own pause doesn't
+            // grow.
+            return retry_after.clamp(DIAL_BACKOFF_INITIAL, RELAY_RETRY_AFTER_CAP);
+        }
         if static_endpoint {
             let cap = Duration::from_secs(300);
             cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, cap).min(cap)

@@ -150,8 +150,10 @@ struct BridgeState {
     /// The ordinary session to each connected peer, used to send
     /// `bridge_request` if its hellos negotiated `leaf-bridge-v1`.
     ordinary: HashMap<PublicKey, OrdinarySession>,
-    /// Cancelled when a peer is unpaired, removed or withdrawn, ending every
-    /// bridge to it. An entry lives only while a bridge to the peer holds it.
+    /// The signals that end the bridges to a peer: all of them when it is
+    /// unpaired, removed or withdrawn, and the silent ones when its ordinary
+    /// session went stale. An entry lives only while a bridge to the peer
+    /// holds it.
     stops: HashMap<PublicKey, StopEntry>,
     /// Tells a replaced stop entry from the one a [`StopHold`] took, so a
     /// bridge ending after `close_peer` never releases a newer entry.
@@ -161,13 +163,16 @@ struct BridgeState {
 /// One peer's stop token and how many bridges hold it.
 struct StopEntry {
     token: CancellationToken,
+    /// Tells the bridges to this peer that the ordinary session beside them has
+    /// ended because the peer fell silent, and how long it could be silent there.
+    stale: watch::Sender<Duration>,
     id: u64,
     holders: usize,
 }
 
 /// A bridge's hold on its peer's stop token. Dropping the last hold removes
 /// the entry, so peers that are gone leave nothing behind.
-struct StopHold {
+pub(super) struct StopHold {
     bridges: Arc<LeafBridges>,
     peer: PublicKey,
     id: u64,
@@ -398,14 +403,19 @@ impl LeafBridges {
         self.lock().pending.len()
     }
 
-    /// The peer's stop token, and a hold that keeps its entry for as long as
-    /// the bridge that took it runs.
-    fn stop_token(self: &Arc<Self>, peer: PublicKey) -> (CancellationToken, StopHold) {
+    /// The peer's stop token, the signal that the ordinary session to it went
+    /// stale, and a hold that keeps their entry for as long as the bridge that
+    /// took it runs.
+    pub(super) fn stop_signals(
+        self: &Arc<Self>,
+        peer: PublicKey,
+    ) -> (CancellationToken, watch::Receiver<Duration>, StopHold) {
         let mut state = self.lock();
         state.next_stop_id += 1;
         let fresh = state.next_stop_id;
         let entry = state.stops.entry(peer).or_insert_with(|| StopEntry {
             token: CancellationToken::new(),
+            stale: watch::channel(Duration::ZERO).0,
             id: fresh,
             holders: 0,
         });
@@ -415,7 +425,15 @@ impl LeafBridges {
             peer,
             id: entry.id,
         };
-        (entry.token.clone(), hold)
+        (entry.token.clone(), entry.stale.subscribe(), hold)
+    }
+
+    /// The ordinary session to `peer` has ended because nothing came from there
+    /// for `limit`. Bridges that receive nothing for as long end, too.
+    pub(super) fn ordinary_session_stale(&self, peer: PublicKey, limit: Duration) {
+        if let Some(entry) = self.lock().stops.get(&peer) {
+            entry.stale.send_replace(limit);
+        }
     }
 
     #[cfg(test)]
@@ -443,15 +461,65 @@ impl LeafBridges {
 }
 
 /// Resolves when a bridge to `peer` must end: shutdown, the peer's tombstone
-/// or membership loss, or its unpairing or withdrawal.
-type BridgeStop = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+/// or membership loss, its unpairing or withdrawal, or its silence after the
+/// ordinary session went stale.
+struct BridgeStop {
+    ended: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>,
+    /// When the bridge last received something. The byte pump notes it.
+    heard: Arc<LastHeard>,
+}
+
+impl Future for BridgeStop {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.ended.as_mut().poll(context)
+    }
+}
+
+/// Resolves when the ordinary session to the peer has gone stale and this
+/// bridge has received nothing for as long. A bridge that isn't silent for that
+/// long yet gets the rest of the time; if something arrives, it stays.
+async fn silent_beside_stale_session(
+    peer: PublicKey,
+    heard: Arc<LastHeard>,
+    mut stale: watch::Receiver<Duration>,
+) {
+    let mut limit: Option<Duration> = None;
+    loop {
+        let left = limit.map(|limit| limit.saturating_sub(heard.age()));
+        if left == Some(Duration::ZERO) {
+            tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
+                "a leaf bridge has received nothing since the connection beside it went silent; ending it");
+            return;
+        }
+        tokio::select! {
+            changed = stale.changed() => {
+                if changed.is_err() {
+                    // The entry is gone, and its stop token has ended the bridge.
+                    return std::future::pending().await;
+                }
+                limit = Some(*stale.borrow_and_update());
+            }
+            // The two clocks round differently.
+            () = sleep(left.unwrap_or_default() + Duration::from_millis(10)), if left.is_some() => {
+                limit = limit.filter(|limit| heard.age() >= *limit);
+            }
+        }
+    }
+}
 
 fn bridge_stop(shared: &Shared, admission: &PeerAdmission, peer: PublicKey) -> BridgeStop {
     let shutdown = shared.shutdown.clone();
     let tombstone = admission.tombstone_token();
     let membership = admission.membership_token();
-    let (unpaired, hold) = shared.leaf_bridges.stop_token(peer);
-    Box::pin(async move {
+    let (unpaired, stale, hold) = shared.leaf_bridges.stop_signals(peer);
+    let heard = Arc::new(LastHeard::new(super::wake::sleep_clock()));
+    let silent = silent_beside_stale_session(peer, Arc::clone(&heard), stale);
+    let ended = Box::pin(async move {
         // Owned by the future, so the peer's entry goes when the bridge ends.
         let _hold = hold;
         tokio::select! {
@@ -459,8 +527,10 @@ fn bridge_stop(shared: &Shared, admission: &PeerAdmission, peer: PublicKey) -> B
             () = tombstone.cancelled() => {}
             () = membership.cancelled() => {}
             () = unpaired.cancelled() => {}
+            () = silent => {}
         }
-    })
+    });
+    BridgeStop { ended, heard }
 }
 
 /// The hello a bridge's dialer sends. A bridge carries no calls, so it
@@ -731,6 +801,7 @@ async fn serve_hub_bridge(
     if !paired_bridge_peer(&admission) {
         return;
     }
+    let heard = Arc::clone(&stop.heard);
     tokio::pin!(stop);
     let (first, leaf_port) = tokio::select! {
         biased;
@@ -783,6 +854,7 @@ async fn serve_hub_bridge(
         leaf,
         Some(slot),
         stop,
+        heard,
     )
     .await;
 }
@@ -803,12 +875,13 @@ async fn run_bridge(
     leaf: Option<TcpStream>,
     slot: Option<ServingSlot>,
     stop: impl Future<Output = ()>,
+    heard: Arc<LastHeard>,
 ) -> BridgeClosed {
     let opened_at = tokio::time::Instant::now();
     let opened = append_bridge_audit(shared, bridge_audit(peer, role, bridge_id, None));
     let pump = async move {
         let closed = match leaf {
-            Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop).await,
+            Some(leaf) => pump_bridge(stream, noise, reader, leaf, stop, heard).await,
             None => {
                 drop(stream);
                 BridgeClosed {
@@ -1164,6 +1237,7 @@ impl RendezvousRuntime {
             .port();
         let bridge_id = mint_bridge_id();
         tokio::spawn(async move {
+            let heard = Arc::clone(&stop.heard);
             tokio::pin!(stop);
             let accepted = tokio::select! {
                 accepted = tokio::time::timeout(BRIDGE_ACCEPT_WINDOW, listener.accept()) => {
@@ -1188,6 +1262,7 @@ impl RendezvousRuntime {
                 leaf,
                 None,
                 stop,
+                heard,
             )
             .await;
         });

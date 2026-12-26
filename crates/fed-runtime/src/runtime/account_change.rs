@@ -54,6 +54,22 @@ impl RendezvousRuntime {
         }
     }
 
+    /// Whether a removal of the device counts: in the store, or only in memory because it isn't
+    /// stored yet or can't be compared. A failed read counts as well.
+    pub(crate) async fn counts_as_removed(&self, peer: PublicKey) -> bool {
+        let marked = crate::lock_poison::lock(&self.peers)
+            .get(&peer)
+            .is_some_and(|entry| entry.admission.is_tombstoned());
+        if marked || self.router.transiently_tombstoned(peer) {
+            return true;
+        }
+        let store = Arc::clone(&self.shared.store);
+        !matches!(
+            run_blocking("removal lookup", move || store.rdv_is_tombstoned(peer)).await,
+            Ok(Ok(false))
+        )
+    }
+
     /// Take a device out of the account's list after a change that says so. The removal record
     /// comes as a message of its own, but the device loses its access without it, too.
     pub(crate) async fn withdraw_registry_peer(
@@ -62,12 +78,50 @@ impl RendezvousRuntime {
         binding: Option<String>,
     ) -> Result<Result<(), StoreError>, ControlError> {
         let runtime = self.clone();
-        self.run_registry_publication(Some(peer), "registry withdrawal", move |store| {
-            let changed = store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())?;
-            runtime.publish_standing(changed.map(|entry| (peer, entry)).as_slice());
-            Ok(())
-        })
-        .await
+        let withdrawn = self
+            .run_registry_publication(Some(peer), "registry withdrawal", move |store| {
+                let changed = store.rdv_withdraw_registry_peer_bound(peer, binding.as_deref())?;
+                runtime.publish_standing(changed.map(|entry| (peer, entry)).as_slice());
+                Ok(())
+            })
+            .await;
+        if matches!(withdrawn, Ok(Ok(()))) {
+            let _lifecycle = self.peer_lifecycle.lock().await;
+            self.forget_registry_row(peer);
+        }
+        withdrawn
+    }
+
+    /// Take the device out of the known rows, and end its task if that was made only because the
+    /// account listed the device, as a list without the device does. The task of a paired device
+    /// stays and keeps it refused. Call this with the lifecycle lock held.
+    fn forget_registry_row(&self, peer: PublicKey) {
+        crate::lock_poison::lock(&self.registry_rows).remove(&peer);
+        let mut peers = crate::lock_poison::lock(&self.peers);
+        let Some(entry) = peers.get_mut(&peer).filter(|entry| !entry.withdrawing) else {
+            return;
+        };
+        entry.forget_row();
+        if entry.withdrawing {
+            entry.control.send_terminal(PeerControl::SnapshotWithdrawn);
+        }
+    }
+}
+
+impl RendezvousPeerEntry {
+    /// The account no longer lists the device. A runtime that exists only because of the row
+    /// counts as withdrawing from now on, so that a new row waits until it has ended.
+    pub(super) fn forget_row(&mut self) {
+        self.hub_live_candidates.clear();
+        self.last_notified_candidates = None;
+        self.last_notified_online = None;
+        self.admission
+            .offline_at_service
+            .store(false, Ordering::SeqCst);
+        self.last_scope_registry_facts = None;
+        if self.origin == PeerOrigin::RendezvousDiscovered {
+            self.withdrawing = true;
+        }
     }
 }
 
@@ -87,4 +141,51 @@ pub(super) fn is_former_removal(
             "ignored a removal from an account that this computer has left");
     }
     former
+}
+
+/// Whether the store already knows that the device joined again after this removal. Such a removal
+/// refuses nobody, not even for the moment until it is stored. If the store can't tell, it counts.
+pub(super) fn is_superseded_removal(
+    store: &FedStore,
+    pubkey: PublicKey,
+    record: &LocalTombstoneRecord,
+    binding: Option<&str>,
+) -> bool {
+    let superseded = store
+        .rdv_removal_is_superseded(record, binding)
+        .unwrap_or(false);
+    if superseded {
+        tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
+            "a removal of a device that has joined the account again since changes nothing");
+    }
+    superseded
+}
+
+/// Tell the device's task that a removal of the device counts, so that it closes the connection
+/// with that reason and stays away.
+///
+/// A row of the account's list can end the removal at the same time. It takes the mark off under
+/// this gate and tells the task afterwards, so the task hears of the end last. If it was first,
+/// there is nothing left to tell, unless the store says now that a removal counts.
+pub(super) fn end_removed_peer(
+    store: &FedStore,
+    peers: &StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>,
+    router: &AcceptRouter,
+    pubkey: PublicKey,
+) {
+    let target = crate::lock_poison::lock(peers)
+        .get(&pubkey)
+        .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+    let Some((admission, control)) = target else {
+        return;
+    };
+    let gate = router.tombstone_gate(pubkey);
+    let _guard = crate::lock_poison::lock(&gate);
+    if !admission.is_tombstoned() {
+        if !store.rdv_is_tombstoned(pubkey).unwrap_or(false) {
+            return;
+        }
+        admission.close_tombstone_admission();
+    }
+    control.send_terminal(PeerControl::Tombstone);
 }

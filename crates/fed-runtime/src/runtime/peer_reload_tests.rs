@@ -431,6 +431,155 @@ async fn a_runtime_created_right_after_an_unpair_does_not_trust_the_device() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// It comes back as the paired device that it was, although its settings haven't
+/// changed, and the watcher looks at them only once an hour here.
+#[tokio::test]
+async fn a_device_whose_task_panicked_runs_again_with_its_permissions() {
+    let (root, shared) = catalog_test_shared("peer-panic-restart", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let key = DeviceKeypair::generate().unwrap().public();
+    *runtime.before_peer_run.lock().unwrap() = Some(Box::new(|| panic!("injected peer panic")));
+    let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
+    commit_test_policy(&shared.store, Some(key), true);
+    let until = async |done: &dyn Fn() -> bool, what: &str| {
+        timeout(Duration::from_secs(30), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+    let known = || runtime.peers.lock().unwrap().contains_key(&key);
+    until(
+        &|| runtime.panicked_peers.waits(key) && !known(),
+        "the task didn't panic",
+    )
+    .await;
+
+    // A row of the account must not start it without its permissions, as it starts
+    // a device that isn't paired.
+    runtime
+        .notify_registry_row(&snapshot_registry_row(key))
+        .await;
+    if runtime.panicked_peers.waits(key) {
+        assert!(!known(), "started before its pause was over");
+    }
+    until(&known, "the device never came back").await;
+    {
+        let peers = runtime.peers.lock().unwrap();
+        assert_eq!(peers[&key].origin, PeerOrigin::StaticProfile);
+        assert_eq!(peers[&key].admission.lock_state().static_expose.len(), 2);
+    }
+
+    shared.shutdown.cancel();
+    worker.await.unwrap();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Two devices get new settings while the class of the first can't be read. An app
+/// mustn't get what only a phone may use, and a computer gets it once its class can
+/// be read. What was taken away from either of them counts at once.
+#[tokio::test]
+async fn a_device_whose_class_cannot_be_read_gets_nothing_new_and_is_tried_again() {
+    for (class, allowed) in [("app", false), ("computer", true)] {
+        let (root, shared) = catalog_test_shared("unread-class", Vec::new());
+        let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        let [first, second] = [(); 2].map(|()| DeviceKeypair::generate().unwrap().public());
+        let path = shared.store.data_dir().join("store.db");
+        let paired = shared
+            .store
+            .roster_commit(first, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        crate::store::roster_cli_set_class(&path, first, paired.roster_version, None, class)
+            .unwrap();
+        let set_class = |class: &str| {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            let changed = conn
+                .execute(
+                    "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+                    [first.to_hex(), class.to_owned()],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        };
+        let commit = |first_may: &[&str], second_may: &[&str]| {
+            let group = |tools: &[&str]| PermissionGroup {
+                expose: tools
+                    .iter()
+                    .map(|tool| match *tool {
+                        "secret.list" => {
+                            serde_json::json!({"module":"claustrum","operation":tool})
+                        }
+                        tool => serde_json::json!({"module":"remote","tool":tool}),
+                    })
+                    .collect(),
+                share_operations: Vec::new(),
+            };
+            let device = |public_key, name: &str| PairedDevice {
+                public_key,
+                name: name.into(),
+                address: None,
+                bind_session: format!("{name}-session"),
+                permission_group: Some(name.into()),
+            };
+            shared
+                .store
+                .edit_device_configuration(|state| {
+                    state.groups.insert("first".into(), group(first_may));
+                    state.groups.insert("second".into(), group(second_may));
+                    state.devices = vec![device(first, "first"), device(second, "second")];
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let look = async |last: u64| {
+            let runtime = Arc::clone(&runtime);
+            tokio::task::spawn_blocking(move || runtime.reload_device_configuration(last))
+                .await
+                .unwrap()
+        };
+        let may = |key: PublicKey| {
+            let peers = runtime.peers.lock().unwrap();
+            let state = peers[&key].admission.lock_state();
+            state.static_expose.len()
+        };
+
+        commit(&["read", "write"], &["read"]);
+        let (revision, _) = look(0).await.unwrap().unwrap();
+        assert_eq!((may(first), may(second)), (2, 1), "{class}");
+
+        set_class("unknown");
+        assert!(shared.store.roster_entry(first).is_err());
+        commit(&["read", "secret.list"], &[]);
+        let report = look(revision).await.expect_err("counted as applied");
+        let waits = crate::runtime::device_configuration::StoredPolicyStatus::Deferred;
+        assert_eq!(report.status, waits, "{class}");
+        assert_eq!((may(first), may(second)), (1, 0), "{class}");
+
+        set_class(class);
+        let applied = look(revision).await;
+        assert_eq!(applied.is_ok(), allowed, "{class}");
+        assert_eq!(may(first), if allowed { 2 } else { 1 }, "{class}");
+
+        stop_peers(&runtime).await;
+        shared.shutdown.cancel();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn the_pause_after_a_panic_grows_until_the_task_has_run_for_a_while() {
+    let panicked = crate::runtime::peer_restart::PanickedPeers::default();
+    let key = DeviceKeypair::generate().unwrap().public();
+    let pause = |ran| panicked.panicked(key, Duration::from_secs(ran)).as_secs();
+    assert_eq!([0; 10].map(pause), [1, 2, 4, 8, 16, 32, 64, 128, 256, 300]);
+    assert_eq!([299, 300, 0].map(pause), [300, 1, 2]);
+}
+
 #[tokio::test]
 async fn deferred_device_policy_reports_health_until_the_store_update_applies() {
     let (root, shared) = catalog_test_shared("deferred-device-policy", Vec::new());

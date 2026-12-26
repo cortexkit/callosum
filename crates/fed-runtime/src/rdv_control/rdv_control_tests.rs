@@ -5587,7 +5587,13 @@ async fn removed_delta_withdraws_candidates_and_platform_but_empty_update_does_n
     .unwrap();
     let original_platform = shared.store.rdv_registry_platform(peer).unwrap();
     assert!(original_platform.is_some());
-    for (seq, change) in [(2, RegistryChange::Updated), (3, RegistryChange::Removed)] {
+    let listed = runtime.peer_count();
+    // The third change is for a device that has no task any more.
+    for (seq, change) in [
+        (2, RegistryChange::Updated),
+        (3, RegistryChange::Removed),
+        (4, RegistryChange::Removed),
+    ] {
         deliver_signed_value(
             &runtime,
             &shared,
@@ -5621,6 +5627,11 @@ async fn removed_delta_withdraws_candidates_and_platform_but_empty_update_does_n
                 shared.store.rdv_registry_platform(peer).unwrap().is_none(),
                 "Removed delta must durably withdraw an unrostered peer's platform hint"
             );
+            assert_eq!(
+                runtime.peer_count(),
+                listed - 1,
+                "a removed device has no task"
+            );
         }
     }
     let replacement = registry_candidate(CandidateKind::Public, Some("203.0.113.21:7841"), 2);
@@ -5631,7 +5642,7 @@ async fn removed_delta_withdraws_candidates_and_platform_but_empty_update_does_n
         &mut state,
         &mut sink,
         serde_json::to_value(SignedPayload::RegistryDelta(RegistryDelta {
-            server_seq: DecimalString::from(4),
+            server_seq: DecimalString::from(5),
             device: registry_row(peer, vec![replacement.clone()]),
             change: RegistryChange::Added,
         }))
@@ -5639,6 +5650,7 @@ async fn removed_delta_withdraws_candidates_and_platform_but_empty_update_does_n
     )
     .await
     .unwrap();
+    assert_eq!(runtime.peer_count(), listed);
     assert_eq!(
         shared.store.rdv_candidates(peer).unwrap(),
         vec![replacement]

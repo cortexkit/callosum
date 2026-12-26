@@ -812,6 +812,13 @@ async fn a_change_that_takes_a_device_out_of_the_list_ends_its_access() {
     assert!(!runtime.admission.new_session_allowed());
     let told = runtime.control_rx.try_recv();
     assert!(matches!(told, Ok(PeerControl::RosterChanged(entry)) if entry.gone_from_account));
+    // Its task stays and keeps it refused, but nothing may start one from its last row.
+    let peers = computer.registry.peers.lock().unwrap();
+    assert!(!peers[&peer].withdrawing);
+    drop(peers);
+    let rows = computer.registry.registry_rows.lock().unwrap();
+    assert!(!rows.contains_key(&peer), "the row of a removed device");
+    drop(rows);
     drop(runtime);
     computer.finish();
 }

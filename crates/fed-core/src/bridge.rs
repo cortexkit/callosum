@@ -20,7 +20,7 @@
 //! the byte pump. Admission, dialing and the local listener belong to the
 //! runtime.
 
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use serde::Serialize;
 use tokio::{
@@ -30,6 +30,7 @@ use tokio::{
 
 use crate::{
     frame::{parse_header, FedHeader, FrameAssembler, HeaderError},
+    time::LastHeard,
     transport::{NoiseSession, RecordReader, TransportError, MAX_PLAINTEXT},
 };
 
@@ -379,12 +380,16 @@ pub struct BridgeClosed {
 /// carrier. So each direction holds at most one record, and a slow reader
 /// on either side stops the other side's reads rather than growing a
 /// buffer. When the pump stops, both ends are shut down at once.
+///
+/// `heard` is touched at every record from the peer. The pump itself doesn't
+/// judge its silence: a leaf link can be quiet for minutes.
 pub async fn pump_bridge<S, L, F>(
     carrier: S,
     mut noise: NoiseSession,
     mut reader: RecordReader,
     leaf: L,
     stop: F,
+    heard: Arc<LastHeard>,
 ) -> BridgeClosed
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -467,6 +472,7 @@ where
             received = reader.recv_chunk(&mut noise, &mut carrier_rd, &mut incoming), if !leaf_busy => {
                 match received {
                     Ok(_) => {
+                        heard.touch();
                         // An empty record carries nothing for the leaf.
                         if !incoming.is_empty() {
                             std::mem::swap(&mut to_leaf, &mut incoming);

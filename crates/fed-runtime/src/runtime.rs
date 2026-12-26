@@ -924,6 +924,10 @@ pub struct RendezvousRuntime {
     /// Wakes the policy watcher when a runtime that a reload didn't wait for any
     /// longer has ended, so that its replacement starts at once.
     withdrawn_peer_ended: Arc<Notify>,
+    /// Asks the policy watcher for a pass over the stored policy although it
+    /// hasn't changed, because a device of it has no runtime.
+    missing_peer: Arc<Notify>,
+    panicked_peers: Arc<peer_restart::PanickedPeers>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
@@ -971,6 +975,8 @@ enum PeerMembershipStatus {
     /// The account doesn't list the device any more.
     Removed,
     Refused,
+    /// Nothing in memory refuses the device, and its stored row couldn't be read.
+    Unreadable,
 }
 
 /// How long a live profile reload waits for a retiring peer's sessions to
@@ -1216,6 +1222,10 @@ enum TurnGate {
     /// Restored by a trust import and not yet listed by a signed account
     /// registry snapshot or paired again; refused new sessions.
     RestoreUnconfirmed,
+    /// The store couldn't say whether the device was removed or is still
+    /// paired. That is no removal: an open session stays, and nothing new is
+    /// let in until the store answers.
+    Unreadable,
     Membership(PeerMembershipStatus),
 }
 
@@ -1668,6 +1678,10 @@ struct AccessProjection {
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
     machine_scopes: StdMutex<away::MachineScopes>,
+    /// The account service's last word about the device was that it is offline.
+    /// Only the dialer uses this, to save a request for a relay that nobody
+    /// would come to. It neither grants nor refuses anything.
+    offline_at_service: AtomicBool,
     state: StdMutex<PeerAdmissionState>,
     /// For hello failure logs: counts ordinary connections that completed
     /// their hello exchange but have not bound a session driver.
@@ -2011,6 +2025,12 @@ struct ConnectionManager {
     /// The peer came online after the present dial sweep began. If the sweep
     /// fails, the next one starts without a pause.
     came_online: bool,
+    /// The service refused the relay in the last dial sweep, because this
+    /// computer had asked too often, and named the time after which to ask
+    /// again. The pause after the sweep lasts that long.
+    relay_retry_after: Option<Duration>,
+    /// That has been logged since the last sweep in which it wasn't so.
+    relay_limit_logged: bool,
     local_subnets: watch::Receiver<Vec<fed_core::rdv::PrivateSubnet>>,
     #[cfg(test)]
     test_preparation_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -2059,6 +2079,8 @@ type PreparationResult = Result<(tokio::task::Id, Option<PreparedSession>), toki
 
 use cortexkit_fed_client::dial::DIRECT_CANDIDATE_BUDGET;
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
+/// The longest pause that a dialer takes from the account service.
+const RELAY_RETRY_AFTER_CAP: Duration = Duration::from_secs(300);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 /// Sent when the peer RUNTIME is going away, not when a session turns over.
 ///
@@ -2838,6 +2860,7 @@ pub use own_key::spawn_own_key_record_refresh;
 use own_key::*;
 
 mod peer_link;
+mod peer_restart;
 use peer_link::*;
 
 mod peer_session;

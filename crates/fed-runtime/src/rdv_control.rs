@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -176,7 +177,8 @@ pub fn spawn_control_client(
     renewal: Arc<Renewal>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let config = shared.profile.rendezvous.clone()?;
-    Some(tokio::spawn(async move {
+    let shutdown = shared.shutdown.clone();
+    Some(spawn_needed_until_shutdown(shutdown, async move {
         let host = CallosumControl {
             shared: &shared,
             runtime: &runtime,
@@ -195,6 +197,27 @@ pub fn spawn_control_client(
             .await;
         host.account_online().clear();
     }))
+}
+
+/// Run the task of the connection to the account service. Without it there is no
+/// relay and no notice of a removal, and health would go on showing the last
+/// state, "connected". So if it ends before the shutdown, end the process: the
+/// daemon starts it again.
+fn spawn_needed_until_shutdown(
+    shutdown: CancellationToken,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let ended = std::panic::AssertUnwindSafe(task).catch_unwind().await;
+        let cause = match &ended {
+            Ok(()) if shutdown.is_cancelled() => return,
+            Ok(()) => "it returned".to_owned(),
+            Err(panic) => crate::blocking::panic_message(&**panic),
+        };
+        tracing::error!(target: "rdv-control", error = cause,
+            "the task for the account service has ended although it is needed; requesting process shutdown");
+        shutdown.cancel();
+    })
 }
 
 struct CallosumCredentials(Arc<Shared>);
@@ -440,6 +463,10 @@ impl ControlHooks for CallosumControl<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn removal_counts(&self, peer: PublicKey) -> bool {
+        self.runtime.counts_as_removed(peer).await
     }
 
     async fn snapshot_row_committed(&self, row: &RegistryRow) {

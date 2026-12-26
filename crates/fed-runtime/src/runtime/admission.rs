@@ -211,6 +211,7 @@ impl PeerAdmission {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             machine_scopes: StdMutex::default(),
+            offline_at_service: AtomicBool::new(false),
             state: StdMutex::new(PeerAdmissionState {
                 away_since_ms: None,
                 scope_rename_pending: false,
@@ -2362,8 +2363,12 @@ impl PeerAdmission {
             Err(error) => {
                 tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
                     name = %peer.name, %error,
-                    "membership lookup failed; refusing reach");
-                PeerMembershipStatus::Refused
+                    "membership lookup failed; refusing new connections");
+                if admission_refused {
+                    PeerMembershipStatus::Refused
+                } else {
+                    PeerMembershipStatus::Unreadable
+                }
             }
         }
     }

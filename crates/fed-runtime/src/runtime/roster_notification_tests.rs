@@ -71,6 +71,8 @@ async fn security_downgrades_survive_a_full_control_queue() {
         PeerControl::RosterChanged(suspended),
         PeerControl::LocalMembershipChanged { hard_fence: false },
         PeerControl::LocalMembershipChanged { hard_fence: true },
+        // Lost, the mark of a removal that is over would stay with the dialer.
+        PeerControl::TombstoneCleared,
     ];
     for command in commands {
         let expected = format!("{command:?}");
@@ -106,9 +108,9 @@ fn dropped_wakes_report_full_and_closed_queues() {
         let control = PeerControlHandle { tx };
         control.try_send(PeerControl::CandidatesRefreshed);
         assert!(output.records().is_empty());
-        control.try_send(PeerControl::TombstoneCleared);
+        control.try_send(PeerControl::CameOnline);
         drop(rx);
-        control.try_send(PeerControl::TombstoneCleared);
+        control.try_send(PeerControl::CameOnline);
     });
     let logs = output.text();
     assert_eq!(

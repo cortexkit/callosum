@@ -1110,3 +1110,44 @@ async fn approvals_resubscribe_inside_the_grace_without_a_snapshot_reads_at_once
     shutdown.cancel();
     settle().await;
 }
+
+/// Otherwise every open list would stay open and silent, and a new one would wait
+/// for a first list that never comes.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_panics_ends_the_open_list_and_the_next_one_reads_again() {
+    let hub = Arc::<ApprovalsHub>::default();
+    let cloud = Arc::new(CloudFixture::default());
+    let signals = Signals::default();
+    let shutdown = CancellationToken::new();
+    let panics = Arc::new(AtomicBool::new(true));
+    let open = || {
+        let (cloud, panics) = (Arc::clone(&cloud), Arc::clone(&panics));
+        hub.subscribe(
+            move || {
+                let (cloud, panics) = (Arc::clone(&cloud), Arc::clone(&panics));
+                async move {
+                    if panics.swap(false, Ordering::SeqCst) {
+                        panic!("injected panic in a read of the approvals");
+                    }
+                    device_approvals::tagged_snapshot(cloud.as_ref()).await
+                }
+            },
+            signals.approvals.subscribe(),
+            watch::channel(None).1,
+            shutdown.clone(),
+        )
+    };
+    let limit = Duration::from_secs(30);
+    let first = open();
+    let mut snapshots = first.snapshots.clone();
+    let ended = tokio::time::timeout(limit, snapshots.changed()).await;
+    assert!(ended.expect("the open list stayed open").is_err());
+
+    // Opened before the first one is gone, as by an app that starts over.
+    let second = open();
+    let mut snapshots = second.snapshots.clone();
+    let shown = tokio::time::timeout(limit, snapshots.wait_for(Option::is_some)).await;
+    assert!(shown.expect("the next list never came").is_ok());
+    drop((first, second));
+    shutdown.cancel();
+}
