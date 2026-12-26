@@ -531,6 +531,8 @@ pub struct ActiveSettings {
     active: watch::Sender<Option<Settings>>,
     delivery: watch::Sender<Option<Delivery>>,
     first_delivery: OnceLock<Delivery>,
+    /// The answer that decides the start, or the newest refusal until there is one.
+    start: watch::Sender<Option<Delivery>>,
     flags: DeveloperFlags,
 }
 
@@ -541,7 +543,12 @@ pub enum Delivery {
     Active,
     Pending,
     Gated,
+    /// The answer is that there are no settings to use: the service refused
+    /// them, or Connected Devices can't apply them.
     Failed(SettingsFailure),
+    /// Nothing is known about the settings: no answer came in time, it can't be
+    /// read, or the connection was closed.
+    Unanswered(SettingsFailure),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -558,13 +565,13 @@ impl Delivery {
             Self::Active => "active",
             Self::Pending => "pending",
             Self::Gated => "gated",
-            Self::Failed(_) => "failed",
+            Self::Failed(_) | Self::Unanswered(_) => "failed",
         }
     }
 
     pub fn failure(&self) -> Option<&SettingsFailure> {
         match self {
-            Self::Failed(failure) => Some(failure),
+            Self::Failed(failure) | Self::Unanswered(failure) => Some(failure),
             _ => None,
         }
     }
@@ -576,6 +583,7 @@ impl ActiveSettings {
             active: watch::Sender::new(None),
             delivery: watch::Sender::new(None),
             first_delivery: OnceLock::new(),
+            start: watch::Sender::new(None),
             flags,
         }
     }
@@ -592,10 +600,34 @@ impl ActiveSettings {
         self.first_delivery.get()
     }
 
+    /// What the start waits for. A refusal gives way to the next answer, and any
+    /// other answer stays.
+    pub fn start(&self) -> watch::Receiver<Option<Delivery>> {
+        self.start.subscribe()
+    }
+
+    /// Whether an answer has come that Connected Devices can start with.
+    pub fn may_start(&self) -> bool {
+        self.start
+            .borrow()
+            .as_ref()
+            .is_some_and(|answer| answer.failure().is_none())
+    }
+
     fn report_delivery(&self, delivery: Delivery) {
-        // A watch receiver may skip intermediate updates. Startup must decide
-        // from the first report even if the SDK later receives a different view.
         self.first_delivery.get_or_init(|| delivery.clone());
+        // A watch receiver may skip intermediate updates. Usable settings can be
+        // followed at once by a failure to confirm them to the service, and that
+        // mustn't hide from the start that it can go on.
+        self.start.send_if_modified(|start| {
+            let decided = start
+                .as_ref()
+                .is_some_and(|earlier| !matches!(earlier, Delivery::Failed(_)));
+            if !decided {
+                *start = Some(delivery.clone());
+            }
+            !decided
+        });
         self.delivery.send_replace(Some(delivery));
     }
 
@@ -636,7 +668,10 @@ impl ActiveSettings {
                     ConfigError::ConnectionClosed => "connection_closed",
                     _ => "config_error",
                 };
-                self.reject(code, error.to_string());
+                self.report_delivery(Delivery::Unanswered(SettingsFailure {
+                    code: code.into(),
+                    message: error.to_string(),
+                }));
             }
         }
     }

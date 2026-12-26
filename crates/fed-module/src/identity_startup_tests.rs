@@ -182,8 +182,10 @@ fn active_view(effective: Value) -> ConfigView {
     )
 }
 
+/// The service sends new settings by itself once it accepts them, and nobody may
+/// be there to restart Connected Devices.
 #[tokio::test]
-async fn refused_first_settings_delivery_keeps_startup_health_only() {
+async fn refused_settings_keep_the_start_waiting_until_good_ones_come() {
     let root = tests::temp_dir("settings-refusal");
     let (handler, settings) = settings_handler(root.join("callosum.jsonc"));
     handler.state.health.set_identity_unavailable();
@@ -194,29 +196,147 @@ async fn refused_first_settings_delivery_keeps_startup_health_only() {
         )))
         .await;
 
-    // A later successful delivery cannot hide the refusal or release startup.
-    let view = active_view(json!({}));
-    handler.config_apply(view.clone()).await.unwrap();
-    handler.on_config_state(ConfigState::Active(view)).await;
-    let report = checked_health(&handler).await;
-    assert_eq!(report.status, HealthStatus::Failing);
-    assert_eq!(report.summary.as_deref(), Some("Connected Devices settings were refused by the CortexKit service: value_invalid: schema number is not lossless"));
-    let metrics = report.metrics.unwrap();
-    assert_eq!(metrics["settings_first_delivery"], "failed");
-    assert_eq!(metrics["settings_delivery"], "active");
-
-    let (connected, mut ended) = tokio::sync::oneshot::channel();
+    let (_connected, mut ended) = tokio::sync::oneshot::channel();
     let startup = settings.ready_at_start(&mut ended);
     tokio::pin!(startup);
     assert!(
         futures_util::poll!(&mut startup).is_pending(),
-        "refused startup must wait for disconnect, not open storage"
+        "refused settings must not open storage"
     );
-    drop(connected);
-    assert_eq!(startup.await.unwrap(), Err(ConnectionEnd::Closed));
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Failing);
+    assert_eq!(report.summary.as_deref(), Some("Connected Devices settings were refused by the CortexKit service: value_invalid: schema number is not lossless"));
+    assert_eq!(report.metrics.unwrap()["settings_delivery"], "failed");
+
+    // Another refusal changes only the reason that health gives.
+    handler
+        .on_config_state(ConfigState::AnchorPending {
+            view: ConfigAvailability::NoApprovedConfig,
+            refusal: subc_protocol::ErrorBody::new("anchor_pending", "not saved yet"),
+        })
+        .await;
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Failing);
+    assert_eq!(
+        report.summary.as_deref(),
+        Some("Connected Devices settings were refused by the CortexKit service: anchor_pending: not saved yet")
+    );
     assert!(!settings.user_file.exists());
     assert!(handler.state.store.lock().unwrap().is_none());
+
+    let view = active_view(json!({"network":{"router_port_mapping":false}}));
+    handler.config_apply(view.clone()).await.unwrap();
+    handler.on_config_state(ConfigState::Active(view)).await;
+    assert_eq!(startup.await.unwrap(), Ok(Delivery::Active));
+    assert!(!settings.active.startup_snapshot().live.wan_port_mapping);
+    let report = checked_health(&handler).await;
+    assert_eq!(
+        report.summary.as_deref(),
+        Some("Waiting for the vault to load this computer's identity")
+    );
+    let metrics = report.metrics.unwrap();
+    assert_eq!(metrics["settings_first_delivery"], "failed");
+    assert_eq!(metrics["settings_delivery"], "active");
+    assert!(metrics.get("settings_error").is_none(), "{metrics}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_connection_that_ends_while_settings_are_refused_ends_the_start() {
+    let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+    handler
+        .on_config_error(ConfigError::Refused(subc_protocol::ErrorBody::new(
+            "value_invalid",
+            "refused",
+        )))
+        .await;
+    let (connected, mut ended) = tokio::sync::oneshot::channel();
+    let startup = settings.ready_at_start(&mut ended);
+    tokio::pin!(startup);
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    drop(connected);
+    assert_eq!(startup.await.unwrap(), Err(ConnectionEnd::Closed));
+}
+
+/// The service doesn't send anything after a mere timeout, so waiting would keep
+/// Connected Devices off until somebody restarts it. An error ends the program
+/// with a failure, and the service starts it again.
+#[tokio::test]
+async fn no_usable_answer_about_the_settings_ends_the_start_with_an_error() {
+    for refused_before in [false, true] {
+        for (error, code) in [
+            (ConfigError::Timeout, "config_timeout"),
+            (
+                ConfigError::Protocol("unexpected reply".into()),
+                "config_protocol_error",
+            ),
+            (ConfigError::ConnectionClosed, "connection_closed"),
+        ] {
+            let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+            let (_connected, mut ended) = tokio::sync::oneshot::channel();
+            let startup = settings.ready_at_start(&mut ended);
+            tokio::pin!(startup);
+            if refused_before {
+                handler
+                    .on_config_error(ConfigError::Refused(subc_protocol::ErrorBody::new(
+                        "value_invalid",
+                        "refused",
+                    )))
+                    .await;
+            }
+            assert!(futures_util::poll!(&mut startup).is_pending(), "{code}");
+
+            handler.on_config_error(error).await;
+            let ended = startup.await.unwrap_err();
+            assert!(ended.contains(code), "{ended}");
+            let report = checked_health(&handler).await;
+            assert_eq!(report.status, HealthStatus::Failing);
+            assert_eq!(
+                report.summary.as_deref(),
+                Some("Connected Devices got no usable answer about its settings from the CortexKit service, so it starts again")
+            );
+            assert_eq!(report.metrics.unwrap()["settings_error"]["code"], code);
+        }
+    }
+}
+
+/// The library confirms settings to the service after it has handed them over. A
+/// lost confirmation, which can arrive before the start has looked, takes
+/// nothing away from the settings.
+#[tokio::test]
+async fn no_answer_after_good_settings_does_not_stop_the_start() {
+    let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+    let view = active_view(json!({}));
+    handler.config_apply(view.clone()).await.unwrap();
+    handler.on_config_state(ConfigState::Pending(view)).await;
+    handler.on_config_error(ConfigError::Timeout).await;
+
+    let (_connected, mut ended) = tokio::sync::oneshot::channel();
+    assert_eq!(
+        settings.ready_at_start(&mut ended).await.unwrap(),
+        Ok(Delivery::Pending)
+    );
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Degraded);
+    assert!(
+        report.summary.as_deref().is_some_and(|summary| summary
+            .starts_with("Connected Devices got no usable answer about its settings from the CortexKit service, so it keeps the ones it has")),
+        "{:?}",
+        report.summary
+    );
+}
+
+#[tokio::test]
+async fn a_planned_stop_that_cuts_off_the_answer_is_not_a_failure() {
+    let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+    handler.on_config_error(ConfigError::ConnectionClosed).await;
+    let (connected, mut ended) = tokio::sync::oneshot::channel();
+    connected.send(ConnectionEnd::Goodbye).unwrap();
+    assert_eq!(
+        settings.ready_at_start(&mut ended).await.unwrap(),
+        Err(ConnectionEnd::Goodbye)
+    );
 }
 
 #[tokio::test]
@@ -358,6 +478,9 @@ fn identity_vault_bootstrap_follows_registration_and_precedes_runtime() {
     let runtime = body.find("Arc::new(Shared {").unwrap();
     assert!(registered < settings && settings < store && store < consumer);
     assert!(consumer < identity && identity < runtime);
+    // Without the `?`, a start that got no answer would go on or end as a wanted
+    // stop, and the service wouldn't start the program again.
+    assert!(body.contains(".ready_at_start(&mut connection_end).await?"));
 }
 
 /// The lists of paired devices and the key book for guards answer `fed_not_ready`

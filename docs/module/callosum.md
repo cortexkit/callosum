@@ -1059,9 +1059,18 @@ reasons, separated by `;`. The reasons are:
 - **Using default settings until your settings are approved.** Connected
   Devices is running with its built-in settings. Review and approve the
   settings in desktop Settings.
-- **Connected Devices settings were refused by the CortexKit service.** If the first
-  settings delivery was refused, Connected Devices serves only health. Check
-  the reported error, then restart Connected Devices.
+- **Connected Devices settings were refused by the CortexKit service.** The line
+  ends with the reason. If this happens at the start, Connected Devices stays off
+  and no device can connect (failing). Correct what the line names, for example
+  a mistake in `callosum.jsonc`. As soon as the service accepts the settings,
+  Connected Devices goes on by itself. If it was running already, it keeps the
+  settings it has.
+- **Connected Devices got no usable answer about its settings from the CortexKit
+  service.** This can happen when the computer is very busy. At the start,
+  Connected Devices then ends, and the service starts it again, so that it asks
+  once more. After several tries in a row the service waits longer before the next
+  one, at most an hour. To try at once, run `ck module restart callosum`. If
+  Connected Devices was running already, it keeps the settings it has.
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Another device is connected, but these can't be used until something
   changes. A device is unavailable when its membership is suspended, or when it

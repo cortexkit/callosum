@@ -6,33 +6,32 @@ use subc_protocol::session::{HealthStatus, HEALTH_SUMMARY_MAX_CHARS};
 
 const SEPARATOR: &str = "; ";
 
+/// `may_start` says whether settings have come that Connected Devices can start
+/// with. Until then a failure means that it's off.
 pub(super) fn compose(
     status: &mut HealthStatus,
     base: Option<String>,
     metrics: &mut Value,
     first: Option<&Delivery>,
     latest: Option<&Delivery>,
+    may_start: bool,
 ) -> Option<String> {
     metrics["settings_first_delivery"] = json!(first.map(Delivery::as_str));
     metrics["settings_delivery"] = json!(latest.map(Delivery::as_str));
-    let startup_failure = first.and_then(Delivery::failure);
-    let failure = startup_failure.or_else(|| latest.and_then(Delivery::failure));
-    if let Some(refusal) = failure {
-        metrics["settings_error"] = json!({"code": refusal.code, "message": refusal.message});
+    if let Some(failure) = latest.and_then(Delivery::failure) {
+        metrics["settings_error"] = json!({"code": failure.code, "message": failure.message});
     }
-    if let Some(refusal) = startup_failure {
+    let failure = latest.and_then(|latest| failure_line(latest, may_start));
+    if let (false, Some(failure)) = (may_start, &failure) {
         *status = HealthStatus::Failing;
-        return Some(shorten(
-            &refusal_line(&refusal.code, &refusal.message),
-            HEALTH_SUMMARY_MAX_CHARS,
-        ));
+        return Some(shorten(failure, HEALTH_SUMMARY_MAX_CHARS));
     }
 
     // Connected Devices cannot use even its defaults until it has an identity.
     let settings = if metrics["identity_error"] == "vault_upgrade_required" {
         None
-    } else if let Some(refusal) = failure {
-        Some(refusal_line(&refusal.code, &refusal.message))
+    } else if failure.is_some() {
+        failure
     } else if matches!(latest, Some(Delivery::Gated)) {
         Some("Using default settings until your settings are approved".to_owned())
     } else {
@@ -56,10 +55,22 @@ pub(super) fn compose(
     (!line.is_empty()).then_some(line)
 }
 
-fn refusal_line(code: &str, message: &str) -> String {
-    plain(&format!(
-        "Connected Devices settings were refused by the CortexKit service: {code}: {message}"
-    ))
+fn failure_line(delivery: &Delivery, may_start: bool) -> Option<String> {
+    match delivery {
+        Delivery::Failed(refusal) => Some(plain(&format!(
+            "Connected Devices settings were refused by the CortexKit service: {}: {}",
+            refusal.code, refusal.message
+        ))),
+        Delivery::Unanswered(_) => Some(format!(
+            "Connected Devices got no usable answer about its settings from the CortexKit service, so it {}",
+            if may_start {
+                "keeps the ones it has"
+            } else {
+                "starts again"
+            }
+        )),
+        _ => None,
+    }
 }
 
 // Matches the supervisor's character exclusions in subc-daemon/src/health_summary.rs.
