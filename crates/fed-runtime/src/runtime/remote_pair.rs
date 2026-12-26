@@ -376,6 +376,9 @@ pub struct RemotePairHub {
     /// its old key end.
     presence: OnceLock<Arc<crate::presence::PresenceRegistry>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
+    /// Connected computers whose version can't take a device from another
+    /// computer, each with the end of its session.
+    older_computers: Mutex<HashMap<PublicKey, CancellationToken>>,
     targets: Mutex<HashMap<PublicKey, Arc<TargetWindow>>>,
     status: Mutex<HashMap<PublicKey, Instant>>,
     status_active: Mutex<std::collections::HashSet<PublicKey>>,
@@ -446,6 +449,7 @@ impl RemotePairHub {
             notices: OnceLock::new(),
             presence: OnceLock::new(),
             controls: Mutex::default(),
+            older_computers: Mutex::default(),
             targets: Mutex::default(),
             status: Mutex::default(),
             status_active: Mutex::default(),

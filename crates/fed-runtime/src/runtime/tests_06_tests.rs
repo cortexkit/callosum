@@ -994,6 +994,53 @@
         drop((manager, store));
         std::fs::remove_dir_all(root).ok();
     }
+    /// The other computer's first message says what its version can do. A device
+    /// can't be paired with an older one from here, and the list says so.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_session_with_an_older_computer_shows_that_a_batch_leaves_it_out() {
+        for older in [true, false] {
+            let (root, store, mut manager, mut prepared, wire, _health) =
+                first_clean_activation_fixture().await;
+            let shared = Arc::clone(&manager.runtime.shared);
+            let (_, _, inventory) = build_runtimes_with_control(Arc::clone(&shared));
+            let key = manager.peer().public_key;
+            let mut entry = RosterEntry::local(LocalTrust::Verified, 2);
+            entry.device_class = Some(DeviceClass::Computer);
+            shared.roster.publish(key, entry.clone());
+            manager.link.admission.publish_roster_entry(entry.clone());
+            let stored = store.roster_upsert(key, entry).unwrap();
+            // An upsert never writes the class; only a pairing does.
+            crate::store::roster_cli_set_class(
+                &root.join("store.db"),
+                key,
+                stored.roster_version,
+                None,
+                "computer",
+            )
+            .unwrap();
+            if !older {
+                prepared
+                    .negotiated
+                    .peer_offered_features
+                    .push(fed_core::remote_pair::FEATURE.to_owned());
+            }
+            let active = manager
+                .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                inventory.devices_read().unwrap()["devices"][0]["batch_left_out"].as_str(),
+                older.then_some("older_version")
+            );
+
+            active.task.abort();
+            let _ = active.task.await;
+            shared.shutdown.cancel();
+            drop((inventory, manager, shared, store, wire));
+            std::fs::remove_dir_all(root).ok();
+        }
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn devices_read_roster_trust_and_live_health_have_one_source() {

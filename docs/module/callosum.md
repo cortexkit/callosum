@@ -978,6 +978,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   pairing of that class. Clearing it disables remote pairing for that class.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
+- `ck callosum remote-pair add-all <device>`: adds a phone or desktop app that's
+  paired with this computer to your other computers. First it names those that it
+  has to leave out, because they're off or need an update.
 - `ck callosum vault-hold clear <device>`: lets a phone or desktop app added
   through another computer use this computer's Credential Vault.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing

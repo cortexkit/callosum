@@ -2062,6 +2062,15 @@ effect. The last verified computer catalog is local persisted state, restored
 as away after restart and discarded on revocation or a catalog protocol violation.
 `devices_watch` snapshots have the same additive field.
 
+`batch_left_out` is on the row of a connected computer that
+`callosum.remote_pairing_batch_open` wouldn't offer now: `older_version` if its
+version can't take a phone or app from another computer, and `too_many` if it comes
+after the 16 computers that one question can name. It's absent otherwise. A batch
+also leaves out every computer whose `tunnel` isn't `established`; those have no
+member. So an app can name the computers that are left out before it opens a batch,
+because the question names only those that take part. A sample is in
+[`devices-batch-left-out-v1`](../test-vectors/devices-batch-left-out-v1/README.md).
+
 When `/remote_tools/enabled` is off, calls to tools on paired computers are
 refused locally with `fed_remote_tools_off` and the message "Tools on other
 computers are off on this computer." Nothing is sent to the paired computer,
@@ -2614,7 +2623,7 @@ Each notice is a complete inventory snapshot, byte for byte the reply body
 After that callosum re-reads the inventory once a second and sends a fresh
 snapshot when a device appears or leaves, or when any device's `trust`,
 `tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`,
-`pairing`, `app_version` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
+`pairing`, `app_version`, `batch_left_out` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
 changed since the last notice. When a conflict ends, the next snapshot omits
 its `hub_conflict` member. When macOS's refusal of the local network appears or
 ends, the next snapshot adds or omits `self.local_network` and its
@@ -3888,6 +3897,9 @@ not admit a caller as D.
    the person's yes to that pairing: see
    [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
    Neither shape takes a class, target list or prompt text.
+   The question names only the computers that take part. Before it, show the
+   person which ones don't: the paired computers that aren't connected, and
+   those with `batch_left_out` in `callosum.devices_read`.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still has to confirm sign-ins and keys.`
@@ -5818,6 +5830,7 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |

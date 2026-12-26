@@ -598,6 +598,49 @@ struct Selection {
     class: Class,
 }
 
+/// The computers that a pairing with all of them leaves out now. The person reads
+/// it before the question, because the question names only those that take part.
+/// A computer that has to be paired again first can't take a device at all, so it
+/// isn't named.
+fn not_now(devices: &[Value]) -> Option<String> {
+    let mut named = Vec::new();
+    let (mut off, mut older, mut too_many) = (0, 0, 0);
+    for device in devices {
+        if device["device_class"] != "computer" || device["trust"] != "verified" {
+            continue;
+        }
+        let tunnel = device["tunnel"].as_str().unwrap_or("established");
+        let (count, why) = match device["batch_left_out"].as_str() {
+            _ if tunnel == "closed:restore_unconfirmed" => continue,
+            _ if tunnel != "established" => (&mut off, "off"),
+            Some("older_version") => (&mut older, "needs an update"),
+            Some("too_many") => (&mut too_many, "too many at once"),
+            _ => continue,
+        };
+        *count += 1;
+        let fingerprint = device["fingerprint"].as_str().unwrap_or_default();
+        named.push(format!("{} ({why})", shown_name(device, fingerprint)));
+    }
+    if named.is_empty() {
+        return None;
+    }
+    let mut line = format!("Not now: {}.", named.join(", "));
+    line.push_str(match (off, older) {
+        (0, 0) => "",
+        (0, 1) => " Run this again when it's updated.",
+        (0, _) => " Run this again when they're updated.",
+        (1, 0) => " Run this again when it's on.",
+        _ => " Run this again when they're on.",
+    });
+    if too_many > 0 {
+        line.push_str(&format!(
+            " One question names at most {} computers. Use `ck callosum remote-pair add <computer> <device>` for the others.",
+            fed_core::remote_pair_batch::MAX_TARGETS
+        ));
+    }
+    Some(line)
+}
+
 async fn add_all(
     ops: &DaemonOps,
     device: &str,
@@ -616,6 +659,11 @@ async fn add_all(
         .cloned()
         .collect::<Vec<_>>();
     let selected = resolve_device(&devices, device, "paired phone or app")?;
+    if let Some(line) = not_now(device_list(&inventory)?) {
+        writeln!(output, "{line}")
+            .and_then(|()| output.flush())
+            .map_err(output_error)?;
+    }
     let open = confirm_trust_op(ops, BATCH_OPEN, json!({"device": fingerprint(selected)?}));
     tokio::pin!(open);
     let (opened, mut interrupted) = tokio::select! {

@@ -2864,6 +2864,21 @@ impl ConnectionManager {
         let remote_pair = computer && negotiated.peer_supports_remote_pairing();
         let approval_key = computer && negotiated.peer_supports_approval_key();
         let introduce = computer && negotiated.peer_supports_introductions();
+        if let Some(hub) = self
+            .runtime
+            .shared
+            .remote_pairing
+            .get()
+            .filter(|_| computer)
+        {
+            // Asked of the other computer's own offer: what both support is also
+            // empty while this computer isn't ready yet.
+            let older = !negotiated
+                .peer_offered_features
+                .iter()
+                .any(|feature| feature == fed_core::remote_pair::FEATURE);
+            hub.computer_connected(peer.public_key, older.then(|| session_fence.child_token()));
+        }
         let remote_pairing = prepared
             .remote_pairing_generation
             .filter(|generation| {

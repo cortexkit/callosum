@@ -202,6 +202,10 @@ impl RendezvousRuntime {
             .map(|row| (row.key, row))
             .collect();
         let mut introduced = self.shared.store.introduced_computers()?;
+        let batch_left_out = match self.shared.remote_pairing.get() {
+            Some(hub) => hub.batch_left_out()?,
+            None => HashMap::new(),
+        };
         let mut devices = Vec::new();
         for (key, entry) in entries {
             if key == self.shared.keypair.public() {
@@ -279,6 +283,9 @@ impl RendezvousRuntime {
                 trust == "verified" && entry.device_class == Some(DeviceClass::Computer)
             }) {
                 device["hub_conflict"] = serde_json::json!({"their_hub_fingerprint": fingerprint});
+            }
+            if let Some(left_out) = batch_left_out.get(&key).filter(|_| trust == "verified") {
+                device["batch_left_out"] = serde_json::json!(left_out.as_str());
             }
             if let Some(introduced_by) = introduced.remove(key.as_bytes()) {
                 device["introduced_by"] = serde_json::json!(introduced_by);
