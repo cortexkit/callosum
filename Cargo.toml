@@ -85,7 +85,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 [workspace.package]
 # The version of the program `ck-callosum`, shared by the crates it is made of.
 # The published crates keep versions of their own.
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 publish = false
 # The newest API the code relies on, `AtomicU64::try_update`, is stable since
