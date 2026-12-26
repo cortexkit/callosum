@@ -2344,6 +2344,7 @@ impl Harness {
                             effect,
                             kind,
                             body_omitted,
+                            binary,
                             ..
                         } = frame.header
                         {
@@ -2354,7 +2355,7 @@ impl Harness {
                             if let Some(entry) = entry {
                                 let _ =
                                     entry.reply.send(OutboundReply::Terminal(OutboundTerminal {
-                                        binary: false,
+                                        binary,
                                         kind,
                                         body: frame.body,
                                         body_omitted,

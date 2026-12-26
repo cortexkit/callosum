@@ -271,16 +271,25 @@ impl ReexportHandler {
         cancellation: CancellationToken,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_attested_request_emitting(handle, cancellation, body, |_| async { false })
-            .await
+        self.handle_attested_request_emitting(
+            handle,
+            cancellation,
+            body,
+            |_| async { false },
+            &AtomicBool::new(false),
+        )
+        .await
     }
 
+    /// Answer one request of a local caller. `binary_reply` is set if the answer
+    /// is raw bytes, because a [`subc_client_rs::HandlerOutcome`] can't say so.
     pub(super) async fn handle_attested_request_emitting<E, EF>(
         &self,
         handle: subc_client_rs::RouteHandle,
         cancellation: CancellationToken,
         body: Vec<u8>,
         emit: E,
+        binary_reply: &AtomicBool,
     ) -> subc_client_rs::HandlerOutcome
     where
         E: FnMut(Vec<u8>) -> EF,
@@ -340,7 +349,7 @@ impl ReexportHandler {
                 .handle_origin_watch(cancellation, body, attribution.claim, emit)
                 .await;
         }
-        self.handle_provider_request_claim(cancellation, surface, body, attribution)
+        self.handle_provider_request_claim(cancellation, surface, body, attribution, binary_reply)
             .await
     }
 
@@ -390,6 +399,7 @@ impl ReexportHandler {
             None,
             None,
             crate::claims::Attribution::default(),
+            &AtomicBool::new(false),
         )
         .await
     }
@@ -404,6 +414,7 @@ impl ReexportHandler {
         provider_facts: Option<SessionFacts>,
         provider_effects: Option<Arc<ProviderCallEffects>>,
         attribution: crate::claims::Attribution,
+        binary_reply: &AtomicBool,
     ) -> subc_client_rs::HandlerOutcome {
         // A call has two limits of the same length, one after the other. This is
         // the first: how long it may wait here for its turn or for a connection.
@@ -837,6 +848,7 @@ impl ReexportHandler {
             mutation,
             exact_session,
             answer_by,
+            binary_reply,
         )
         .await
     }
@@ -870,6 +882,7 @@ impl ReexportHandler {
             surface_kind,
             body,
             crate::claims::Attribution::default(),
+            &AtomicBool::new(false),
         )
         .await
     }
@@ -880,6 +893,7 @@ impl ReexportHandler {
         surface_kind: CallSurfaceKind,
         body: Vec<u8>,
         attribution: crate::claims::Attribution,
+        binary_reply: &AtomicBool,
     ) -> subc_client_rs::HandlerOutcome {
         if surface_kind == CallSurfaceKind::Tool
             && !crate::settings::AccessSettings::from_live(self.settings.as_ref())
@@ -944,6 +958,7 @@ impl ReexportHandler {
                     Some(facts),
                     Some(Arc::clone(&provider_effects)),
                     attribution,
+                    binary_reply,
                 ).await
             } => outcome,
         }
@@ -1000,6 +1015,7 @@ impl ReexportHandler {
         (call_name, mutating)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn await_outcome(
         &self,
         effect: EffectRef,
@@ -1008,6 +1024,7 @@ impl ReexportHandler {
         mut mutation: Option<MutationAdmission>,
         exact_session: Option<ExactSession>,
         answer_by: tokio::time::Instant,
+        binary_reply: &AtomicBool,
     ) -> subc_client_rs::HandlerOutcome {
         let mutating = mutation.is_some();
         let backstop = tokio::time::sleep_until(answer_by + ANSWER_GRACE);
@@ -1040,6 +1057,7 @@ impl ReexportHandler {
                                 }
                                 None => terminal,
                             };
+                            binary_reply.store(terminal.binary, Ordering::Relaxed);
                             terminal_to_handler_outcome(terminal)
                         }
                         OutboundReply::Recovery(settlement) => {
@@ -1049,6 +1067,7 @@ impl ReexportHandler {
                             admission.guard.accept_recovery_settlement();
                             match settlement {
                                 RecoverySettlement::Recorded { kind, body, binary } => {
+                                    binary_reply.store(binary, Ordering::Relaxed);
                                     terminal_to_handler_outcome(OutboundTerminal {
                                         kind,
                                         body,
@@ -1354,13 +1373,22 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
-        self.handle_attested_request_emitting(
-            ctx.route_handle(),
-            ctx.cancellation_token(),
-            body,
-            |notice| async { ctx.emit(notice).await.is_ok() },
-        )
-        .await
+        let binary_reply = AtomicBool::new(false);
+        let outcome = self
+            .handle_attested_request_emitting(
+                ctx.route_handle(),
+                ctx.cancellation_token(),
+                body,
+                |notice| async { ctx.emit(notice).await.is_ok() },
+                &binary_reply,
+            )
+            .await;
+        // The caller must not take raw bytes for JSON. The library sets the mark
+        // on a response only, so an error needs no check here.
+        if binary_reply.load(Ordering::Relaxed) {
+            ctx.mark_binary_reply();
+        }
+        outcome
     }
 
     async fn on_bind(
@@ -1528,9 +1556,16 @@ pub(super) fn terminal_to_handler_outcome(
                         "peer sent an undecodable error body".to_string(),
                     )
                 });
-            subc_client_rs::HandlerOutcome::Error {
-                code: error_body.code,
-                message: error_body.message,
+            match error_body.detail {
+                Some(detail) => subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                    code: error_body.code,
+                    message: error_body.message,
+                    detail,
+                },
+                None => subc_client_rs::HandlerOutcome::Error {
+                    code: error_body.code,
+                    message: error_body.message,
+                },
             }
         }
         _ => unreachable!("only terminal call_frame kinds reach the re-export handler"),

@@ -42,6 +42,7 @@ async fn assert_partition_outcome(
             None,
             None,
             tokio::time::Instant::now() + Duration::from_secs(30),
+            &AtomicBool::new(false),
         ),
     )
     .await

@@ -27,7 +27,14 @@ async fn pure_call_terminal_with_omitted_body_is_fed_internal_not_empty_success(
 
     // An empty `response` terminal with the omitted-body bit set. fed-core
     // accepts the header: it rejects only a NON-empty omitted body.
-    let header = call_frame_header(&effect.incarnation, effect.seq, "response", false, true, true);
+    let header = call_frame_header(
+        &effect.incarnation,
+        effect.seq,
+        "response",
+        false,
+        true,
+        true,
+    );
     let frame = encode_frame(&header, &[]).unwrap();
     harness
         .peer_noise
@@ -85,6 +92,7 @@ async fn rotation_error_on_pure_call_discloses_its_effect() {
             None,
             None,
             deadline,
+            &AtomicBool::new(false),
         )
         .await;
 
