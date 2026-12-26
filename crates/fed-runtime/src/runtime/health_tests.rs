@@ -109,12 +109,12 @@ async fn health_says_when_only_a_new_sign_in_helps() {
             assert_health_summary(health.report_async().await, HealthStatus::Ok, SUMMARY);
         }
     }
-    // Another fault still counts, and the sentence gives way to it.
+    // A held-back device still degrades health, but signing in is the first step.
     health.set("held back", "closed:restore_unconfirmed");
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Degraded,
-        "1 of 2 paired devices is unavailable",
+        &format!("{SUMMARY}; 1 of 2 paired devices is unavailable"),
     );
     // The person has signed in, and another device has to approve it.
     health.set("held back", "established");
@@ -476,9 +476,10 @@ async fn a_damaged_record_of_unpaired_devices_lowers_the_status_only_if_devices_
     }
 }
 
-/// The notes come in their order, two at most, and only when nothing is wrong.
 #[tokio::test]
-async fn health_notes_leave_the_status_alone_and_give_way_to_a_reason() {
+async fn health_notes_fit_around_the_reasons_without_changing_status() {
+    const SIGN_IN: &str =
+        "This computer has to sign in to your CortexKit account again; run ck account login --pair";
     const PORT: &str =
         "port 7841 is taken on this computer, so Connected Devices listens on port 7842";
     let health = Arc::new(HealthState::default());
@@ -494,16 +495,20 @@ async fn health_notes_leave_the_status_alone_and_give_way_to_a_reason() {
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Ok,
-        &format!(
-            "This computer has to sign in to your CortexKit account again; \
-             run ck account login --pair; {PORT}"
-        ),
+        &format!("{SIGN_IN}; {PORT}"),
     );
     *health.audit_chain_broken.lock().unwrap() = Some(42);
     assert_health_summary(
         health.report_async().await,
         HealthStatus::Degraded,
-        "Device activity history could not be verified",
+        &format!("{SIGN_IN}; device activity history could not be verified"),
+    );
+    health.set_sign_in_again(false);
+    health.set_rendezvous(RendezvousHealth::Disabled);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        &format!("Device activity history could not be verified; {PORT}"),
     );
 }
 
