@@ -1061,7 +1061,8 @@ impl FedStore {
     }
 
     /// Load candidates together with the local receipt-time anchor used for
-    /// server-clock expiry approximation at dial time.
+    /// server-clock expiry approximation at dial time. One that this version
+    /// can't decode, as a later version may have stored it, is left out.
     pub fn rdv_candidates_with_timing(
         &self,
         peer_pubkey: PublicKey,
@@ -1083,13 +1084,19 @@ impl FedStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })?;
-        rows.into_iter()
-            .map(|(raw, received_at_ms)| {
-                serde_json::from_str(&raw)
-                    .map(|candidate| (candidate, received_at_ms))
-                    .map_err(|e| StoreError::Backend(format!("candidate deserialization: {e}")))
+        Ok(rows
+            .into_iter()
+            .filter_map(|(raw, received_at_ms)| {
+                match serde_json::from_str::<Candidate>(&raw) {
+                    Ok(candidate) => Some((candidate, received_at_ms)),
+                    Err(error) => {
+                        tracing::warn!(target: "store", peer_id = %peer_pubkey.fingerprint(), %error,
+                            "left out a stored address of a peer that can't be decoded");
+                        None
+                    }
+                }
             })
-            .collect()
+            .collect())
     }
 
     /// Open or replace the durable pairing window for one full peer public key.
@@ -3459,12 +3466,10 @@ fn replace_candidate_row(
         .prepare_cached("SELECT candidate_json FROM rdv_candidates WHERE peer_pubkey_hex = ?1")?;
     let mut current_generation = None;
     for candidate in stmt.query_map([&row.peer_hex], |row| row.get::<_, String>(0))? {
-        let candidate: Candidate = serde_json::from_str(&candidate?).map_err(|error| {
-            domain_error(
-                StoreDomain::Rendezvous,
-                &format!("candidate deserialization: {error}"),
-            )
-        })?;
+        // One that can't be decoded must not keep new ones out.
+        let Ok(candidate) = serde_json::from_str::<Candidate>(&candidate?) else {
+            continue;
+        };
         let generation = candidate.generation.parse_u64().map_err(|error| {
             domain_error(
                 StoreDomain::Rendezvous,

@@ -1592,6 +1592,43 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A later version may have stored an address of a kind that this one
+    /// doesn't know.
+    #[cfg(test)]
+    #[test]
+    fn a_candidate_that_cannot_be_decoded_hides_no_other_and_keeps_none_out() {
+        let dir = temp_dir("candidate-unknown-kind");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let known = rdv_candidate("192.0.2.1:1000", 1, 1);
+        store
+            .rdv_upsert_candidates(peer, std::slice::from_ref(&known))
+            .unwrap();
+        let mut unknown = serde_json::to_value(&known).unwrap();
+        unknown["kind"] = serde_json::json!("satellite");
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO rdv_candidates
+                        (peer_pubkey_hex, candidate_key, candidate_json, updated_ms, received_at_ms)
+                     VALUES (?1, 'satellite|', ?2, 9, 9)",
+                    [peer.to_hex(), unknown.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.rdv_candidates(peer).unwrap(), vec![known]);
+
+        let next = rdv_candidate("192.0.2.2:1000", 2, 2);
+        store
+            .rdv_upsert_candidates(peer, std::slice::from_ref(&next))
+            .unwrap();
+        assert_eq!(store.rdv_candidates(peer).unwrap(), vec![next]);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[cfg(test)]
     #[test]
     fn stale_candidate_set_cannot_replace_newer_durable_candidates() {
