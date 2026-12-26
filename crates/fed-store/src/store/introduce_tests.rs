@@ -96,7 +96,8 @@ fn without_the_permission_a_person_decides() {
 }
 
 /// A computer that came on the word of another one stays among the new devices, so
-/// that the person hears of it. Their own yes here, or a code, answers that.
+/// that the person hears of it. If they said yes to it here, or paired it by code,
+/// they know it already.
 #[test]
 fn only_a_persons_word_here_takes_an_introduced_computer_off_the_new_devices() {
     for (allows, person) in [(ALL, false), (PairingAllows::default(), true)] {

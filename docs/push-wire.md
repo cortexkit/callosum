@@ -3729,7 +3729,9 @@ After confirmation, A vouches for the key over the live session (fed-wire.md
 `device_fingerprint` and `pairing_id` members as `consent_key_register`, with
 B's static key and D's pairing on B. The fingerprint is SHA-256 of the decoded
 SEC1 or DER bytes, as 64 lowercase hex. `fed_approval_key_refused` relays B's
-`detail.reason` (`not_allowed`, `not_paired` or `bad_key`). If no result arrives
+`detail.reason` (`not_allowed`, `not_paired` or `bad_key`). `not_allowed` means that B
+doesn't let A add apps, or that D is on B through another computer or has a key there for
+which A didn't vouch (fed-wire.md §3.10). If no result arrives
 within 30 seconds, A returns `fed_outcome_unknown`; read
 `callosum.consent_key_status` on B before retrying. See the production samples
 in `test-vectors/desktop-approver-v1.1/` (P-256) and

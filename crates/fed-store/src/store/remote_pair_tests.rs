@@ -1297,8 +1297,8 @@ fn a_waiting_row_without_a_kind_does_not_refuse_a_pairing() {
     }
 }
 
-/// Only a person's own confirmation at this computer does. A device that another
-/// computer added on its permission stays among the new ones.
+/// A person who confirms a device at this computer knows it, so it isn't shown as new
+/// any more. A device that another computer added on its permission still is.
 #[test]
 fn pairing_a_device_here_answers_its_join_notices() {
     for (way, pair) in PAIRING_WAYS {
