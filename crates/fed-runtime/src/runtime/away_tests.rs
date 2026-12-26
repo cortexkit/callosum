@@ -539,6 +539,51 @@ async fn away_write_failure_leaves_the_process_running_and_is_made_up_for() {
     harness.cleanup();
 }
 
+/// The same when the stored row of a connected computer changes and its modules can't
+/// be stored again: they stay in use, and the next list is stored.
+#[tokio::test]
+async fn a_module_list_that_cannot_be_stored_after_a_pairing_change_ends_no_connection() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let computer = away_test_computer(&harness);
+    let peer = harness.peer_public;
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let session_generation = harness.admission.session_generation().unwrap();
+    let body = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    link.process_catalog(session_generation, 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    let live = link.provider_snapshot();
+    assert_eq!(live.len(), 1);
+    let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    conn.execute_batch(
+        "DELETE FROM peer_catalogs;
+         CREATE TRIGGER fail_catalog_insert BEFORE INSERT ON peer_catalogs
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;",
+    )
+    .unwrap();
+
+    link.invalidate_roster(computer).await;
+    assert!(!session.shared.shutdown.is_cancelled());
+    assert_eq!(link.provider_snapshot(), live);
+    assert!(harness.store.peer_catalog(peer).unwrap().is_none());
+
+    conn.execute_batch("DROP TRIGGER fail_catalog_insert;")
+        .unwrap();
+    drop(conn);
+    link.process_catalog(session_generation, 2, &body)
+        .await
+        .unwrap();
+    assert_eq!(
+        harness.store.peer_catalog(peer).unwrap().map(|saved| saved.0),
+        Some(body)
+    );
+    link.wait_for_provider_reconcile_quiescence().await;
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
 #[test]
 fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
     let health = HealthState::default();
