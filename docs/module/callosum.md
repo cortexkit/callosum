@@ -325,10 +325,10 @@ run `ck setup --uninstall` on the old computer now.
 
 ### Remove a device
 
-If another computer changes your main computer, Connected Devices shows a notice
-that says what changed and which computer told this one. If it wasn't you,
-change it back under Computers in Alfonso or with `ck hub move`, and unpair the
-computer that told this one.
+If one of your computers changes the main computer, your other computers show you a
+notice that names both. It also says which computer passed the change on. If it wasn't
+you, change it back under Computers in Alfonso or with `ck hub move`, and unpair the
+computer that the notice names at the end.
 
 - **Unpair a device here.** If you're unpairing your main computer, run
   `ck hub move <a computer that stays>` first. Without a main computer, your
