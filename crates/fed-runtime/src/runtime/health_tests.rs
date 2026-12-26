@@ -643,6 +643,32 @@ async fn health_summary_names_lost_incoming_connection_route() {
     );
 }
 
+/// A device is unpaired and paired again at the same moment: the end of the old
+/// pairing takes the entry away while the new one is being written into it.
+#[test]
+fn a_device_can_be_written_while_its_end_takes_its_entry_away() {
+    let health = Arc::new(HealthState::default());
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                health.peers.lock().unwrap().remove(&peer);
+            }
+        });
+        let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..200_000 {
+                health.set_computer_for_peer(peer, "device", true);
+                health.last_seen_observer_for_peer(peer, "device");
+            }
+        }));
+        over.store(true, Ordering::Relaxed);
+        assert!(written.is_ok());
+    });
+    health.set_computer_for_peer(peer, "device", true);
+    assert!(health.peers.lock().unwrap()[&peer].computer);
+}
+
 #[tokio::test]
 async fn health_summary_names_a_session_fault_until_the_next_good_session() {
     for computer in [false, true] {

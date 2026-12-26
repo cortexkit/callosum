@@ -272,6 +272,33 @@ fn last_seen(timestamp: &AtomicU64) -> Option<u64> {
 }
 
 impl PeerHealthEntry {
+    /// A device that nothing is known about yet.
+    fn awaiting_dial(name: &str) -> Self {
+        Self {
+            computer: false,
+            transport_fault: None,
+            away_since_ms: None,
+            name: name.to_owned(),
+            registry_renamed: false,
+            gate_closed_reason: Some(TunnelState::AwaitingDial.as_label().to_owned()),
+            gate_closed: true,
+            poisoned_ledger_epoch: None,
+            catalog_refusal_reason: None,
+            ledger_capacity: None,
+            subscriptions_live: 0,
+            subscription_ends_lagged: 0,
+            subscription_ends_module_restarted: 0,
+            catalog_sender_suppressed: false,
+            authority_gate: None,
+            tunnel: TunnelState::AwaitingDial,
+            carrier: None,
+            quantum_safe: None,
+            since_unix_ms: unix_now_ms(),
+            last_seen_unix_ms: Arc::new(AtomicU64::new(0)),
+            deadline_unix_ms: None,
+        }
+    }
+
     pub(super) fn last_seen_ms(&self) -> Option<u64> {
         last_seen(&self.last_seen_unix_ms)
     }
@@ -548,42 +575,44 @@ impl HealthState {
     }
 
     pub(super) fn set_computer_for_peer(&self, peer: PublicKey, name: &str, computer: bool) {
-        self.last_seen_observer_for_peer(peer, name);
-        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = peers.get_mut(&peer).expect("seeded health peer");
-        entry.computer = computer;
-        if computer
-            && matches!(
-                entry.tunnel,
-                TunnelState::Dialing | TunnelState::AwaitingDial | TunnelState::Dormant
-            )
-        {
-            entry.tunnel = TunnelState::Away;
-            entry.away_since_ms.get_or_insert_with(unix_now_ms);
-        }
+        self.with_entry_for_peer(peer, name, |entry| {
+            entry.computer = computer;
+            if computer
+                && matches!(
+                    entry.tunnel,
+                    TunnelState::Dialing | TunnelState::AwaitingDial | TunnelState::Dormant
+                )
+            {
+                entry.tunnel = TunnelState::Away;
+                entry.away_since_ms.get_or_insert_with(unix_now_ms);
+            }
+        });
     }
+
     pub(super) fn last_seen_observer_for_peer(
         &self,
         peer_key: PublicKey,
         peer_name: &str,
     ) -> Arc<AtomicU64> {
-        if let Some(entry) = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&peer_key)
-        {
-            return Arc::clone(&entry.last_seen_unix_ms);
-        }
-        self.set_for_peer(peer_key, peer_name, "awaiting_dial");
-        Arc::clone(
-            &self
-                .peers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&peer_key)
-                .expect("health entry is seeded before observing last-seen")
-                .last_seen_unix_ms,
+        self.with_entry_for_peer(peer_key, peer_name, |entry| {
+            Arc::clone(&entry.last_seen_unix_ms)
+        })
+    }
+
+    /// Use the peer's entry, made first if there is none. Both happen under one
+    /// lock: a device that is unpaired takes its entry away at any moment, so one
+    /// that was there a moment ago may be gone.
+    fn with_entry_for_peer<R>(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        use_entry: impl FnOnce(&mut PeerHealthEntry) -> R,
+    ) -> R {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        use_entry(
+            peers
+                .entry(peer_key)
+                .or_insert_with(|| PeerHealthEntry::awaiting_dial(peer_name)),
         )
     }
 
