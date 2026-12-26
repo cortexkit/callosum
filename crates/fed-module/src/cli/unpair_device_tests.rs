@@ -99,6 +99,7 @@ async fn unpair_by_name_or_fingerprint_covers_computers_phones_sims_and_apps() {
         {"fingerprint": PHONE_FP, "name": "Pocket", "device_class": "phone"},
         {"fingerprint": SIM_FP, "name": "Sim Phone", "device_class": "sim"},
         {"fingerprint": APP_FP, "name": "Desk App", "device_class": "app"},
+        {"fingerprint": "55555555555555555555555555555555", "name": "Other"},
     ]);
     for (selector, fingerprint, name, kind) in [
         ("Office Mac", MAC_FP, "Office Mac", "computer"),
@@ -107,6 +108,12 @@ async fn unpair_by_name_or_fingerprint_covers_computers_phones_sims_and_apps() {
         (PHONE_FP, PHONE_FP, "Pocket", "phone"),
         ("Sim Phone", SIM_FP, "Sim Phone", "sim"),
         ("Desk App", APP_FP, "Desk App", "app"),
+        (
+            "Other",
+            "55555555555555555555555555555555",
+            "Other",
+            "unknown",
+        ),
     ] {
         let ops = FakeOps::new(devices.clone());
         let (result, output, notices) = run_case(&ops, selector, false, false, true, "yes\n").await;
@@ -137,8 +144,18 @@ async fn unpair_by_name_or_fingerprint_covers_computers_phones_sims_and_apps() {
                 output.contains("On that computer, unpair this one too, or pair them again."),
                 "{output}"
             );
+        } else if kind == "unknown" {
+            assert_eq!(
+                output,
+                "Unpaired Other. To use it here again, pair it again.\n"
+            );
         } else {
-            assert_eq!(output, format!("Unpaired {name}.\n"), "{output}");
+            let enter = if kind == "phone" {
+                "scan it on the phone"
+            } else {
+                "paste it in the app"
+            };
+            assert_eq!(output, format!("Unpaired {name}. To use it here again, show a new code with `ck callosum pair --qr --class {kind}` and {enter}.\n"));
         }
     }
 }
@@ -354,7 +371,7 @@ async fn unpair_filters_control_and_disguising_characters_from_names_everywhere(
         "name must not add lines: {notices:?}"
     );
     assert!(notices.contains(&expected_name), "{notices}");
-    assert_eq!(output, format!("Unpaired {expected_name}.\n"));
+    assert_eq!(output, format!("Unpaired {expected_name}. To use it here again, show a new code with `ck callosum pair --qr --class phone` and scan it on the phone.\n"));
 
     let ops = FakeOps::new(devices);
     let (result, output, _) = run_case(&ops, PHONE_FP, true, true, false, "").await;

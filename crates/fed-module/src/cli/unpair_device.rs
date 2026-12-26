@@ -163,7 +163,6 @@ async fn unpair_with_ops(
     let name = shown_name(device, &fingerprint);
     let added = added_devices(device, &devices);
     let kind = device["device_class"].as_str().unwrap_or("unknown");
-    let is_computer = kind == "computer";
 
     if !options.yes {
         writeln!(
@@ -229,14 +228,30 @@ async fn unpair_with_ops(
         .map_err(write_error)?;
     } else if not_paired_any_more {
         writeln!(output, "That device isn't paired (any more).").map_err(write_error)?;
-    } else if is_computer {
-        writeln!(
-            output,
-            "Unpaired {name}. On that computer, unpair this one too, or pair them again."
-        )
-        .map_err(write_error)?;
     } else {
-        writeln!(output, "Unpaired {name}.").map_err(write_error)?;
+        match kind {
+            "computer" => writeln!(
+                output,
+                "Unpaired {name}. On that computer, unpair this one too, or pair them again."
+            ),
+            "phone" | "sim" | "app" => {
+                let enter = if kind == "phone" {
+                    "scan it on the phone"
+                } else {
+                    "paste it in the app"
+                };
+                writeln!(
+                    output,
+                    "Unpaired {name}. To use it here again, show a new code with \
+                     `ck callosum pair --qr --class {kind}` and {enter}."
+                )
+            }
+            _ => writeln!(
+                output,
+                "Unpaired {name}. To use it here again, pair it again."
+            ),
+        }
+        .map_err(write_error)?;
     }
     Ok(())
 }

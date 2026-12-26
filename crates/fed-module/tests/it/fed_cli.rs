@@ -517,6 +517,11 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
         (&["hub", "set"], "<computer>", " hub set"),
         (&["hub", "clear", "--bogus"], "--bogus", " hub clear"),
         (&["login", "--bogus"], "--bogus", " login"),
+        (
+            &["pair"],
+            "use pair --qr --class <phone|sim|app> or pair --computer <name or fingerprint>",
+            " pair",
+        ),
         (&["pair", "--computer"], "--computer", " pair"),
         (&["peer", "set-profile"], "--peer", " peer set-profile"),
         (&["peer", "access"], "<device>", " peer access"),
