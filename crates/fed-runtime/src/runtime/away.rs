@@ -178,9 +178,7 @@ impl PeerAdmission {
         let machine = self
             .health
             .as_ref()
-            .map(|(health, peer, name)| {
-                health.peer_name(*peer).unwrap_or_else(|| name.clone())
-            })
+            .map(|(health, peer, name)| health.peer_name(*peer).unwrap_or_else(|| name.clone()))
             .unwrap_or_else(|| fingerprint.to_owned());
         self.spawn_machine_notice(client, fingerprint, machine, change);
     }
@@ -456,8 +454,12 @@ impl PeerLink {
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
             if let Err(error) = result {
-                tracing::error!(target: "runtime", %error, "catalog deletion failed");
-                self.shared.shutdown.cancel();
+                // The stored list isn't used for a device that isn't a paired
+                // computer, so a full or busy disk is no reason to end the
+                // connections of all other devices. It is deleted the next time
+                // this device is unpaired or sends a list that is refused.
+                tracing::error!(target: "runtime", peer_id = %self.peer_fp, %error,
+                    "could not delete the stored modules of a computer");
             }
         }
     }
@@ -473,9 +475,10 @@ impl PeerLink {
         })
         .await;
         if !matches!(result, Ok(Ok(()))) {
-            tracing::error!(target: "runtime", error = ?result,
-                "cannot persist the time at which a computer went away");
-            self.shared.shutdown.cancel();
+            // The time is kept in memory, and it only shows since when the
+            // computer is away. The next time it goes away writes again.
+            tracing::error!(target: "runtime", peer_id = %self.peer_fp, error = ?result,
+                "could not store the time at which a computer went away");
         }
     }
 }
