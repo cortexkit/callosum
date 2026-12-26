@@ -504,6 +504,21 @@ async fn after_a_failed_read_the_dialer_asks_the_store_again() {
     waiting.end();
 }
 
+/// The dialer couldn't read the peer's addresses, so it has nothing to dial.
+/// Nothing tells it when the read would work, so it reads again by itself.
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_read_of_the_addresses_the_dialer_reads_them_again() {
+    let mut waiting = Waiting::new("addresses-unread", true).await;
+    let (request, _) = waiting.asks().await;
+    crate::blocking::fault::arm_panic("candidate refresh");
+    Waiting::refuse(request);
+    let (_request, waited) = waiting.asks().await;
+    assert_eq!(crate::blocking::fault::pending("candidate refresh"), 0);
+    let pauses = Duration::from_secs(60)..Duration::from_secs(63);
+    assert!(pauses.contains(&waited), "{waited:?}");
+    waiting.end();
+}
+
 /// The service lets a computer ask for a relay ten times at once and then every
 /// six seconds, for all its peers together. It says when to ask again. That
 /// neither waits for the peer's own pause nor makes that one longer.

@@ -1564,6 +1564,7 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
+        let look_again = tokio::time::Instant::now() + DIAL_BACKOFF_CAP;
         loop {
             return tokio::select! {
                 joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
@@ -1606,6 +1607,7 @@ impl ConnectionManager {
                     self.partition_dormant("dormant reconnect grace elapsed").await;
                     DormantTransition::Cleared
                 }
+                () = tokio::time::sleep_until(look_again) => DormantTransition::Remain(dormant),
                 () = self.runtime.shared.shutdown.cancelled() => {
                     self.link.teardown_reachable_close().await;
                     DormantTransition::Shutdown
@@ -1969,8 +1971,14 @@ impl ConnectionManager {
                 &peer_name,
                 "awaiting_dial",
             );
+            // The addresses are read again after a while, whatever happens. That
+            // read can have failed, or an address can have counted as unusable
+            // because this computer's clock was wrong, and nothing here hears
+            // when that is over.
+            let look_again = tokio::time::Instant::now() + DIAL_BACKOFF_CAP;
             loop {
                 tokio::select! {
+                    () = tokio::time::sleep_until(look_again) => return DialAttempt::Retry,
                     joined = self.preparations.join_next_with_id(), if !self.preparations.is_empty() => {
                         let joined = joined.expect("preparation task set was nonempty");
                         let outbound = self.outbound_preparations.contains(&match &joined {
