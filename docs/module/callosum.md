@@ -1031,11 +1031,11 @@ reasons, separated by `;`. The reasons are:
   starts.
 - **The record of the devices you unpaired can't be read.** Connected Devices
   couldn't read `roster-retirements.jsonl` beside its store. Your paired devices
-  work as before. Run `ck callosum doctor`, because the record is needed if an
+  work as before. Run `ck doctor`, because the record is needed if an
   older copy of the store is ever put back.
 - **An older device list was put back and the record of unpaired devices can't be
   read, so devices stay blocked.** Nobody can tell which of these
-  devices you had unpaired. Run `ck callosum doctor`, mend the record and restart
+  devices you had unpaired. Run `ck doctor`, mend the record and restart
   Connected Devices, or pair the devices again that you want. For another
   computer, unpair this one on it, then pair the two again.
 - **This computer has to sign in to your CortexKit account again.** The store
