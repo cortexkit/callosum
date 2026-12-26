@@ -447,6 +447,7 @@ async fn removal(
         };
         // Another sign-in token leaves the device in the account.
         removes_a_computer = is_computer && !params.rotate_token;
+        // This fingerprint is of the approval. The device's own is a different one.
         let (fingerprint, code) = fed_core::rdv::approval_wire::fingerprint_code(
             "rendezvous",
             &target,
@@ -454,16 +455,16 @@ async fn removal(
             Some(&target),
         )
         .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
-        let fingerprint = public.fingerprint();
+        let device = public.fingerprint();
         if !params.rotate_token
             && crate::store::hub_cli_chosen_fingerprint(&store)
                 .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
                 .as_deref()
-                == Some(fingerprint.as_str())
+                == Some(device.as_str())
         {
             let safe_name = fed_core::pairing::display_safe(&name);
             let shown = if safe_name.is_empty() {
-                &fingerprint
+                &device
             } else {
                 &safe_name
             };
@@ -717,7 +718,7 @@ mod tests {
             .hub_set(Some(&fingerprint), &fingerprint, None)
             .unwrap();
         let ed = device.cloud_signing_public_hex().unwrap();
-        let (_, code) =
+        let (approval, code) =
             fed_core::rdv::approval_wire::fingerprint_code("rendezvous", &own, &ed, Some(&own))
                 .unwrap();
         fs::remove_file(fixture.dir.join("key.json")).unwrap();
@@ -743,6 +744,7 @@ mod tests {
             assert_eq!(calls[0].0, crate::secret_ops::REMOVE);
             assert_eq!(calls[0].1["target"], own);
             assert_eq!(calls[0].1["confirmed"]["ed25519"], ed);
+            assert_eq!(calls[0].1["confirmed"]["fingerprint"], approval);
             assert_eq!(calls[0].1["code"], code.replace('-', ""));
         }
 
