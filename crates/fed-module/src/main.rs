@@ -5598,7 +5598,7 @@ mod tests {
                     public_key: name_only,
                     device_class: None,
                     pairing_id: "test-incarnation:2".into(),
-                    machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                    machine_id: Some("fedcba9876543210fedcba9876543210".to_string()),
                     key_record: None,
                     registry_platform: None,
                 },
@@ -5617,7 +5617,7 @@ mod tests {
                 },
                 {
                     "fingerprint": name_only.fingerprint(),
-                    "machine_id": "853ecdb6e1681c3dc8c1c578d14c23a2",
+                    "machine_id": "fedcba9876543210fedcba9876543210",
                 },
             ]})
         );
@@ -6435,7 +6435,7 @@ mod tests {
         let dir = temp_dir("daemon-machine-id");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         assert_eq!(store.machine_id().unwrap(), None);
-        let first = MachineId::parse("853ecdb6e1681c3dc8c1c578d14c23a2").unwrap();
+        let first = MachineId::parse("fedcba9876543210fedcba9876543210").unwrap();
         let second = MachineId::parse("0123456789abcdef0123456789abcdef").unwrap();
 
         record_daemon_machine_id(&store, None).unwrap();

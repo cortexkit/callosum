@@ -31,20 +31,7 @@ same code from either side. Its header comment states the exact byte encoding.
 row; regenerate with the ignored `print_generated_verification_code_vectors`
 test and commit its output.
 
-`hello-identity.jsonl` pins the three optional hello identity fields (fed-wire
-§6): `machine_id` (r6.5), and the r6.6 `key_record` (a map from kind to
-`{pub, version}`, each key carrying its own version as a decimal string) and
-`key_record_seen` (a map from kind to the version held of the receiver's key).
-Rows without `refusal` are hellos the production builder emits and a receiver
-must accept, reading the three fields back as written; rows with `refusal`
-replace one field with a value outside exactly one bound, or with the r6.5
-shape r6.6 replaced, and must fail the hello with `fed_limits_unsupported`. A
-kind named twice is not a row: it is a duplicate JSON key, which the strict
-header parser refuses before any bound is checked.
-`crates/fed-core/src/session.rs`
-(`hello_identity_vectors_match_the_production_builder`) rebuilds every row and
-runs each through the real hello exchange; regenerate with the ignored
-`print_generated_hello_identity_vectors` test and commit its output.
+The hello identity fields have their own set, `../hello-identity-v3/`.
 
 `headers.jsonl` is consumed by `crates/fed-core/tests/it/rdv_wire.rs`
 (`fed_wire_header_vectors_pin_every_field_name`, pinned at 17 headers, 5 of

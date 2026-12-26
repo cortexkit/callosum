@@ -600,7 +600,7 @@ mod tests {
             include_str!("../../../test-vectors/rdv-wire/canonical-valid.jsonl"),
             include_str!("../../../test-vectors/rdv-wire/epoch-push-claims.jsonl"),
             include_str!("../../../test-vectors/fed-wire/headers.jsonl"),
-            include_str!("../../../test-vectors/fed-wire/hello-identity.jsonl"),
+            include_str!("../../../test-vectors/hello-identity-v3/hello-identity.jsonl"),
             include_str!("../../../test-vectors/fed-wire/effects-v2.jsonl"),
             include_str!("../../../test-vectors/fed-wire/host-refusal-hint.jsonl"),
             include_str!("../../../test-vectors/fed-wire/module-error-relay.jsonl"),

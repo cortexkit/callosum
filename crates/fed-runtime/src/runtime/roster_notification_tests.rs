@@ -19,7 +19,7 @@ async fn pairing_revision_waits_for_admission_publication() {
         PeerOrigin::RendezvousDiscovered,
     );
     let path = root.join("store.db");
-    let id = subc_protocol::MachineId::parse("853ecdb6e1681c3dc8c1c578d14c23a2").unwrap();
+    let id = subc_protocol::MachineId::parse("fedcba9876543210fedcba9876543210").unwrap();
     rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, Some(&id)).unwrap();
     assert_eq!(
         rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, Some(&id), "computer").unwrap(),

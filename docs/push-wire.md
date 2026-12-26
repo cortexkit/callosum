@@ -4909,8 +4909,7 @@ are temporary. A list that couldn't be read is never answered as an empty one. A
 missing row never means that a computer was removed.
 If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
 Generated responses and the not-ready refusal live in
-`test-vectors/peer-keys-v3/cases.json`; the `peer-keys/` and `peer-keys-v2/`
-samples remain published unchanged.
+`test-vectors/peer-keys-v4/cases.json`.
 
 `callosum.peer_keys_watch` uses `delivery: "watch"`. On open it emits the same
 complete body as `callosum.peer_keys_read` for the opener. It checks again after
@@ -4920,7 +4919,7 @@ opener cannot read does not emit if the opener's snapshot is unchanged. If
 peer runtimes are not ready, the watch returns the same `fed_not_ready` refusal
 as the read. When a later read of the store fails, the watch ends with
 `fed_target_unavailable`, and the reader subscribes again. Generated watch samples live in
-`test-vectors/peer-keys-watch-v1/cases.json`.
+`test-vectors/peer-keys-watch-v2/cases.json`.
 
 ## Local hub discovery and choice
 

@@ -1274,7 +1274,7 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   "ledger_epoch": "9b1d…-uuid",     // REQUIRED: this side's serving-ledger epoch (§8.8)
   "device_name": "work-laptop",    // display only, never trusted for anything
   "connection_attempt_id": "0123456789abcdef0123456789abcdef", // optional
-  "machine_id": "853ecdb6e1681c3dc8c1c578d14c23a2",            // optional
+  "machine_id": "fedcba9876543210fedcba9876543210",            // optional
   "key_record": {"keys": {"msgsig_ed25519": {"pub": "…", "version": "3"}}}, // optional
   "key_record_seen": {"msgsig_ed25519": "2"},                            // optional
   "session_kind": "share",         // optional, initiator only; never with connection_attempt_id (§3.7); or "leaf_bridge" (§3.9)

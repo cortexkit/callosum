@@ -1796,13 +1796,13 @@
     #[test]
     fn every_storable_machine_id_passes_the_hello_receiver_check() {
         let candidates = [
-            "853ecdb6e1681c3dc8c1c578d14c23a2",
+            "fedcba9876543210fedcba9876543210",
             "0123456789abcdef0123456789abcdef",
-            "853ECDB6E1681C3DC8C1C578D14C23A2",
-            "853ecdb6e1681c3dc8c1c578d14c23a",
-            "853ecdb6e1681c3dc8c1c578d14c23a2a",
-            "853ecdb6e1681c3dc8c1c578d14c23g2",
-            " 853ecdb6e1681c3dc8c1c578d14c23a",
+            "FEDCBA9876543210FEDCBA9876543210",
+            "fedcba9876543210fedcba987654321",
+            "fedcba9876543210fedcba9876543210a",
+            "fedcba9876543210fedcba98765432g0",
+            " fedcba9876543210fedcba987654321",
             "",
         ];
         let mut accepted = 0;

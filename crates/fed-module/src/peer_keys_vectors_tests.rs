@@ -25,7 +25,7 @@ fn cases() -> Vec<Value> {
         .unwrap(),
         device_class: Some(fed_module::roster::DeviceClass::Computer),
         pairing_id: "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:1".into(),
-        machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".into()),
+        machine_id: Some("fedcba9876543210fedcba9876543210".into()),
         key_record: Some(
             KeyRecord::new([
                 ("seal_x25519".into(), VersionedKey::new("aa01", 2)),
@@ -153,7 +153,6 @@ fn cases() -> Vec<Value> {
         "name": "fed_not_ready", "caller": "reserved:claustrum",
         "request": request, "reply": refusal,
     }));
-    // v3.1 appends after the v3.0 cases, so the v3.0 prefix stays byte-identical.
     for (name, peers) in [
         ("engram_sees_bus_and_verification_keys", vec![bus_peer]),
         ("engram_sees_bus_only_record", vec![only_bus]),
@@ -199,57 +198,13 @@ fn response_case(
 }
 
 #[test]
-fn non_vault_replies_match_published_v1_bytes() {
-    let legacy: Value =
-        serde_json::from_str(include_str!("../../../test-vectors/peer-keys/cases.json")).unwrap();
-    for case in cases().iter().filter(|case| {
-        matches!(
-            case["name"].as_str(),
-            Some("non_vault_filters_transfer" | "non_vault_omits_empty_record")
-        )
-    }) {
-        let published = legacy["cases"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|old| old["name"] == case["name"])
-            .unwrap();
-        assert_eq!(
-            serde_json::to_vec(&case["reply"]).unwrap(),
-            serde_json::to_vec(&published["reply"]).unwrap()
-        );
-    }
-}
-
-#[test]
-fn existing_replies_match_published_v2_bytes() {
-    let legacy: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/peer-keys-v2/cases.json"
-    ))
-    .unwrap();
-    let generated = cases();
-    for published in legacy["cases"].as_array().unwrap() {
-        let case = generated
-            .iter()
-            .find(|case| case["name"] == published["name"])
-            .expect("every published case must remain covered");
-        assert_eq!(
-            serde_json::to_vec(&case["reply"]).unwrap(),
-            serde_json::to_vec(&published["reply"]).unwrap(),
-            "{}",
-            published["name"],
-        );
-    }
-}
-
-#[test]
 fn vectors_match_production() {
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(&json!({"version": 3, "cases": cases()})).unwrap()
+        serde_json::to_string_pretty(&json!({"version": 4, "cases": cases()})).unwrap()
     );
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/peer-keys-v3/cases.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/peer-keys-v4/cases.json");
     if std::env::var_os("UPDATE_PEER_KEYS_VECTORS").is_some() {
         std::fs::write(&path, &generated).unwrap();
         println!("{generated}");

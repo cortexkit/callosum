@@ -16,7 +16,7 @@
                   }
                 }
               },
-              "machine_id": "853ecdb6e1681c3dc8c1c578d14c23a2"
+              "machine_id": "fedcba9876543210fedcba9876543210"
             }
           ]
         }
@@ -55,7 +55,7 @@
                   }
                 }
               },
-              "machine_id": "853ecdb6e1681c3dc8c1c578d14c23a2",
+              "machine_id": "fedcba9876543210fedcba9876543210",
               "pairing_id": "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e:1"
             }
           ]
@@ -87,7 +87,7 @@
                   }
                 }
               },
-              "machine_id": "853ecdb6e1681c3dc8c1c578d14c23a2"
+              "machine_id": "fedcba9876543210fedcba9876543210"
             }
           ]
         }
@@ -125,5 +125,5 @@
       }
     }
   ],
-  "version": 1
+  "version": 2
 }

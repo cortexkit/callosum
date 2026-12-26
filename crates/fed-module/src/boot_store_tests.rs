@@ -36,7 +36,7 @@ async fn boot_store_open_leaves_the_async_worker_free() {
         let _ = ping_tx.send(());
     });
 
-    let machine_id = MachineId::parse("853ecdb6e1681c3dc8c1c578d14c23a2").unwrap();
+    let machine_id = MachineId::parse("fedcba9876543210fedcba9876543210").unwrap();
     let store = open_boot_store_off_worker(descriptor(&root), Some(machine_id.clone()))
         .await
         .unwrap();

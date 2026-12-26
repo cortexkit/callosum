@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 const HANG_GUARD: Duration = Duration::from_secs(30);
 const SIGNAL_ONLY: Duration = Duration::from_secs(60);
 const NO_NOTICE: Duration = Duration::from_millis(100);
-const MACHINE_ID: &str = "853ecdb6e1681c3dc8c1c578d14c23a2";
+const MACHINE_ID: &str = "fedcba9876543210fedcba9876543210";
 
 struct Fixture {
     root: PathBuf,
@@ -519,7 +519,7 @@ async fn vectors_match_production() {
     assert_eq!(code, "fed_not_ready");
     assert_eq!(message, "peer runtimes are not ready yet");
 
-    let vectors = json!({"version": 1, "cases": [
+    let vectors = json!({"version": 2, "cases": [
         {"name": "ordinary_open", "caller": "reserved:occipital", "request": request, "notices": [ordinary_open]},
         {"name": "vault_open", "caller": "reserved:claustrum", "request": request, "notices": [vault_open]},
         {"name": "visible_key_change", "caller": "reserved:occipital", "request": request,
@@ -531,7 +531,7 @@ async fn vectors_match_production() {
     ]});
     let generated = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/peer-keys-watch-v1/cases.json");
+        .join("../../test-vectors/peer-keys-watch-v2/cases.json");
     if std::env::var_os("UPDATE_PEER_KEYS_WATCH_VECTORS").is_some() {
         std::fs::write(&path, &generated).unwrap();
     }

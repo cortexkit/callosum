@@ -3345,69 +3345,49 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",
         "source_path": "crates/fed-runtime/src/paired_devices_read/tests.rs",
     },
-    "test-vectors/hello-identity-v2/README.md": {
-        "sha256": "4a2d9be4a1dbea7074bc7825da2dfe183d924f2ec49fd8c4de111bbb0532dd56",
-        "source_repo": "callosum (production-generated hello-identity-v2 vectors)",
-        "source_path": "test-vectors/hello-identity-v2/README.md",
+    "test-vectors/hello-identity-v3/README.md": {
+        "sha256": "c508e3c23f35e2d96fc44030cce950ae34e40a491d21c2106bf793eaabecd482",
+        "source_repo": "callosum (production-generated hello-identity-v3 vectors)",
+        "source_path": "test-vectors/hello-identity-v3/README.md",
     },
-    "test-vectors/hello-identity-v2/SHA256SUMS": {
-        "sha256": "3fa4a3ddaf4f67a6636163c892062037575fbab6e41fcaa102599c4f28a6e6c5",
-        "source_repo": "callosum (production-generated hello-identity-v2 vectors)",
-        "source_path": "test-vectors/hello-identity-v2/SHA256SUMS",
+    "test-vectors/hello-identity-v3/SHA256SUMS": {
+        "sha256": "036ede86a8f6c13962437a8767930c6689099fb349cc4a23cd5e208db47eca84",
+        "source_repo": "callosum (production-generated hello-identity-v3 vectors)",
+        "source_path": "test-vectors/hello-identity-v3/SHA256SUMS",
     },
-    "test-vectors/hello-identity-v2/hello-identity.jsonl": {
-        "sha256": "f04feed6dd677ee44eb7440555ea5bab93ea97cf8a1f01a05ac38757a1e5caf6",
-        "source_repo": "callosum (production-generated hello-identity-v2 vectors)",
+    "test-vectors/hello-identity-v3/hello-identity.jsonl": {
+        "sha256": "0588fb313f65b6f4e40c68e9e382e543eb2b8b809cda5cada00fda293865d900",
+        "source_repo": "callosum (production-generated hello-identity-v3 vectors)",
         "source_path": "crates/fed-core/src/session.rs",
     },
-    "test-vectors/peer-keys/cases.json": {
-        "sha256": "8b23d3ab3a9827e4d83584ca441ea84201979ca61cbcbf1560be0fca320ef805",
-        "source_repo": "callosum (production-generated peer-keys vectors)",
+    "test-vectors/peer-keys-v4/README.md": {
+        "sha256": "7073768fd77230ec7f8a521b26ce2777b72e1097b6d612a1a66eea04c83f2137",
+        "source_repo": "callosum (production-generated peer-keys-v4 vectors)",
+        "source_path": "test-vectors/peer-keys-v4/README.md",
+    },
+    "test-vectors/peer-keys-v4/SHA256SUMS": {
+        "sha256": "9e919264c8798096ce5f41032af1e65725971a5d69332c03f45ffcbe59bd9a79",
+        "source_repo": "callosum (production-generated peer-keys-v4 vectors)",
+        "source_path": "test-vectors/peer-keys-v4/SHA256SUMS",
+    },
+    "test-vectors/peer-keys-v4/cases.json": {
+        "sha256": "ca3deafe53ee84449c26f43c66c975020289765ec7bc9ae468d32d73f10c4b8b",
+        "source_repo": "callosum (production-generated peer-keys-v4 vectors)",
         "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
     },
-    "test-vectors/peer-keys-v2/README.md": {
-        "sha256": "7f4ec0d1b7644eda7c815665d969d38c7131beb6c28cf34abebbd4f73fdd20fe",
-        "source_repo": "callosum (production-generated peer-keys-v2 vectors)",
-        "source_path": "test-vectors/peer-keys-v2/README.md",
+    "test-vectors/peer-keys-watch-v2/README.md": {
+        "sha256": "adac5f622e4889fbf750102f3e0a8a579930a789563e5a646fb84372774a8822",
+        "source_repo": "callosum (production-generated peer-keys-watch-v2 vectors)",
+        "source_path": "test-vectors/peer-keys-watch-v2/README.md",
     },
-    "test-vectors/peer-keys-v2/SHA256SUMS": {
-        "sha256": "a601c884ced59ce6213459781868f8951defb8771d40cc1eafb43c163345b214",
-        "source_repo": "callosum (production-generated peer-keys-v2 vectors)",
-        "source_path": "test-vectors/peer-keys-v2/SHA256SUMS",
+    "test-vectors/peer-keys-watch-v2/SHA256SUMS": {
+        "sha256": "e4bdc64e5662d8f48825da2ba3ff0770f6538007b0eb8b905e7be7cc150d4741",
+        "source_repo": "callosum (production-generated peer-keys-watch-v2 vectors)",
+        "source_path": "test-vectors/peer-keys-watch-v2/SHA256SUMS",
     },
-    "test-vectors/peer-keys-v2/cases.json": {
-        "sha256": "a092295a9ef708402a10646ce1a29c1a4fb4bc5fbfff5640779ef18e0092127c",
-        "source_repo": "callosum (production-generated peer-keys-v2 vectors)",
-        "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
-    },
-    "test-vectors/peer-keys-v3/README.md": {
-        "sha256": "eaecef1ceec27a38bc542de7f17c71db7f368725dbc6b528f8107d985dfbd2ea",
-        "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
-        "source_path": "test-vectors/peer-keys-v3/README.md",
-    },
-    "test-vectors/peer-keys-v3/SHA256SUMS": {
-        "sha256": "d9a3774670b45e1a81f69b738564fa0a5496d6de0b145477a6aa799ebfc71d16",
-        "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
-        "source_path": "test-vectors/peer-keys-v3/SHA256SUMS",
-    },
-    "test-vectors/peer-keys-v3/cases.json": {
-        "sha256": "b5243386c46b0551c21f24f45dd696fb8edaa2dcb260b71e0d4f7da7e880979c",
-        "source_repo": "callosum (production-generated peer-keys-v3 vectors)",
-        "source_path": "crates/fed-module/src/peer_keys_vectors_tests.rs",
-    },
-    "test-vectors/peer-keys-watch-v1/README.md": {
-        "sha256": "4e4e890b5a984a70e5ec72c7f5c565da1cfe4a981e20fd7bc2dbd77524d5ea28",
-        "source_repo": "callosum (production-generated peer-keys-watch-v1 vectors)",
-        "source_path": "test-vectors/peer-keys-watch-v1/README.md",
-    },
-    "test-vectors/peer-keys-watch-v1/SHA256SUMS": {
-        "sha256": "9bd33a0c087a164505369b04d104e349d5b08739e7a678f6554f082edab522e5",
-        "source_repo": "callosum (production-generated peer-keys-watch-v1 vectors)",
-        "source_path": "test-vectors/peer-keys-watch-v1/SHA256SUMS",
-    },
-    "test-vectors/peer-keys-watch-v1/cases.json": {
-        "sha256": "11e987c87f461a3179ff096b1ccd457dab74ff2327e09eac6b754df762811ecd",
-        "source_repo": "callosum (production-generated peer-keys-watch-v1 vectors)",
+    "test-vectors/peer-keys-watch-v2/cases.json": {
+        "sha256": "c8580b5f1395d38fe70d988b9d5ced2d8d4daff6779007d42acea133c25a2fa3",
+        "source_repo": "callosum (production-generated peer-keys-watch-v2 vectors)",
         "source_path": "crates/fed-runtime/src/peer_keys_watch_tests.rs",
     },
     "test-vectors/computer-pairing-ops-v1/cases.json": {

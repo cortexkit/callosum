@@ -1862,7 +1862,7 @@ fn trust_import_refuses_digest_mismatch_without_changes() {
     assert_eq!(file_digest(&target_path), before);
 }
 
-const MACHINE_X: &str = "853ecdb6e1681c3dc8c1c578d14c23a2";
+const MACHINE_X: &str = "00112233445566778899aabbccddeeff";
 const MACHINE_Y: &str = "0123456789abcdef0123456789abcdef";
 const MACHINE_Z: &str = "fedcba9876543210fedcba9876543210";
 

@@ -9108,14 +9108,14 @@ mod tests {
     /// fed-wire r6.5: `machine_id` is exactly 32 lowercase hex characters.
     #[tokio::test]
     async fn hello_machine_id_must_be_32_lowercase_hex() {
-        let id = "853ecdb6e1681c3dc8c1c578d14c23a2";
+        let id = "fedcba9876543210fedcba9876543210";
         let announced = accepted("machine_id", serde_json::json!(id)).await;
         assert_eq!(announced.machine_id.as_deref(), Some(id));
         for bad in [
             serde_json::json!(&id[..31]),
             serde_json::json!(format!("{id}0")),
             serde_json::json!(id.to_ascii_uppercase()),
-            serde_json::json!("g53ecdb6e1681c3dc8c1c578d14c23a2"),
+            serde_json::json!("gedcba9876543210fedcba9876543210"),
             serde_json::json!(""),
             serde_json::json!(12),
         ] {
@@ -9146,7 +9146,7 @@ mod tests {
     }
 
     const HELLO_IDENTITY_VECTORS: &str =
-        "../../test-vectors/hello-identity-v2/hello-identity.jsonl";
+        "../../test-vectors/hello-identity-v3/hello-identity.jsonl";
 
     /// The fixed hello parameters every vector is built on.
     fn vector_params() -> HelloParams {
@@ -9201,7 +9201,7 @@ mod tests {
                 "hello_machine_id_only",
                 "a machine with an id and no key record to announce",
                 HelloAnnouncement {
-                    machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                    machine_id: Some("fedcba9876543210fedcba9876543210".to_string()),
                     ..HelloAnnouncement::default()
                 },
             ),
@@ -9210,7 +9210,7 @@ mod tests {
                 "id, a record whose kinds carry their own versions as decimal strings, and the \
                  version held of each of the receiver's kinds",
                 HelloAnnouncement {
-                    machine_id: Some("853ecdb6e1681c3dc8c1c578d14c23a2".to_string()),
+                    machine_id: Some("fedcba9876543210fedcba9876543210".to_string()),
                     key_record: Some(vector_record()),
                     key_record_seen: Some(vector_seen()),
                     hub: None,
@@ -9248,7 +9248,7 @@ mod tests {
                 "refuse_machine_id_uppercase",
                 "machine_id must be lowercase hex",
                 "machine_id",
-                serde_json::json!("853ECDB6E1681C3DC8C1C578D14C23A2"),
+                serde_json::json!("FEDCBA9876543210FEDCBA9876543210"),
             ),
             (
                 "refuse_key_record_nine_kinds",
