@@ -444,21 +444,18 @@ async fn removed_cases() -> Vec<Value> {
     let store = &fixture.store;
     store.record_machine_id(&id(0x11)).unwrap();
     let (studio, laptop, laptop_anew) = (key(2), key(3), key(6));
-    let binding = store.qr_account_binding().unwrap().unwrap();
-    let account_lists = |rows: &[crate::store::RdvAuthoritativeRegistryRow<'_>], seq| {
-        store
-            .rdv_apply_authoritative_registry_snapshot_bound(
-                rows,
-                seq,
-                &[],
-                &[],
-                Some(&binding),
-                &[],
-            )
-            .unwrap();
-    };
     let listed = [studio, laptop, key(4), key(5), laptop_anew];
-    account_lists(&listed.map(|key| (key, &[][..], None, None, false)), 2);
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &listed.map(|key| (key, &[][..], None, None, false)),
+            2,
+            &[],
+            &[],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
     pair(&fixture, studio, Some(&id(0x22)), "computer", "Studio");
     pair(&fixture, laptop, Some(&id(0x33)), "computer", "Laptop");
     // Neither of these has a place in the list: a phone, and a computer without a bound id.
@@ -529,13 +526,9 @@ async fn removed_cases() -> Vec<Value> {
         removed["reply"]["removed"][0]["machine_id"],
         json!(id(0x22))
     );
-    account_lists(
-        &[
-            (studio, &[], Some(11), Some("enrollment-again"), true),
-            (laptop_anew, &[], None, None, false),
-        ],
-        3,
-    );
+    assert!(store
+        .rdv_record_supersession(studio, 11, "enrollment-again", 3)
+        .unwrap());
     let case = read("engram_removed_computer_back_in_the_account", json!({})).await;
     assert_eq!(machine_ids(&case), [json!(id(0x33))], "it isn't paired yet");
     assert_eq!(case["reply"]["removed"], json!([]));
