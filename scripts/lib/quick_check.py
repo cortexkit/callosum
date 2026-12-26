@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Print shell-quoted test commands for changes against a local Git base."""
 import fnmatch
+import json
 import os
 import pathlib
 import re
@@ -25,19 +26,17 @@ E2E_PATHS = (
     "crates/fed-runtime/src/runtime.rs", "crates/fed-runtime/src/runtime/*", "crates/fed-runtime/src/forwarder.rs",
     "crates/fed-runtime/src/forwarder/*",
     "crates/fed-store/src/*.rs", "crates/fed-runtime/src/subc.rs",
-    "crates/fed-module/src/share_serving.rs", "crates/fed-module/src/store_share.rs",
+    "crates/fed-base/src/sharing.rs", "crates/fed-base/src/device_access.rs",
     "crates/fed-module/examples/share_fixture.rs",
-    "crates/fed-module/src/store_pairing.rs", "crates/fed-runtime/src/qr_pairing*.rs",
+    "crates/fed-runtime/src/qr_pairing*.rs",
     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-runtime/src/rdv_control.rs",
     "crates/fed-module/src/main.rs",
-    "crates/*/Cargo.toml", "crates/*/tests/*",
+    "crates/*/tests/*",
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
     "scripts/lib/motor_submit.sh",
 )
 # The crates that the program ck-callosum is made of. Each has the name of its folder.
 PROGRAM_CRATES = ("fed-base", "fed-store", "fed-runtime", "fed-module")
-CRATES = {"fed-core": "cortexkit-fed-core", **{crate: crate for crate in PROGRAM_CRATES},
-          "fed-client": "cortexkit-fed-client", "winnet": "winnet"}
 FED_CLIENT_SOURCE_GUARDS = (
     "runtime::tests::runtime_makes_no_raw_network_write",
     "runtime::tests::fed_client_does_not_recover_poisoned_locks",
@@ -53,14 +52,26 @@ PROVIDER_PATHS = (
 # Shared vectors are read by tests by relative path rather than through Cargo,
 # so a vector edit selects nothing by itself. Run the consuming crates in full.
 VECTOR_PREFIX = "test-vectors/"
-VECTOR_CRATES = ("fed-core", *PROGRAM_CRATES)
-# These integration tests scan the whole source of the program's crates and the
-# tests of fed-module, so a change to any file there can break them, not only a
-# change to the guard itself. They take seconds, so every such change runs all.
-FED_MODULE_SOURCE_GUARDS = (
-    "ckdev_binary_guard::", "launch_nonce_readers::", "n1_structural_guards::",
-    "r2_structural_guards::", "rig_profile_guard::",
-)
+VECTOR_CRATES = ("fed-core", *PROGRAM_CRATES, "fed-client", "app-stdio")
+
+
+def workspace_members(root):
+    """Map workspace-relative package directories to Cargo package names."""
+    metadata = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=root))
+    members = set(metadata["workspace_members"])
+    return {pathlib.Path(pkg["manifest_path"]).parent.relative_to(root).as_posix(): pkg["name"]
+            for pkg in metadata["packages"] if pkg["id"] in members}
+
+
+def fed_module_source_guards(root):
+    directory = root / "crates/fed-module/tests/it"
+    modules = {path.stem for path in directory.glob("*.rs") if path.stem.endswith(("_guard", "_guards"))}
+    modules.add("launch_nonce_readers")
+    registered = set(re.findall(r"(?m)^mod (\w+);", (directory / "main.rs").read_text()))
+    if missing := modules - registered:
+        raise ValueError(f"source guards not declared in the it target: {', '.join(sorted(missing))}")
+    return sorted(module + "::" for module in modules)
 
 
 def changed_files(base):
@@ -81,24 +92,25 @@ def changed_files(base):
     return sorted(set(p.decode() for p in tracked + untracked.split(b"\0") if p))
 
 
-def plan(paths, root):
-    e2e = any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in E2E_PATHS)
-    selections = {crate: set() for crate in CRATES}
+def plan(paths, root, members):
+    manifests = {f"{directory}/Cargo.toml" for directory in members}
+    e2e = any(path in manifests or any(fnmatch.fnmatchcase(path, pattern) for pattern in E2E_PATHS)
+              for path in paths)
+    selections = {directory: set() for directory in members}
     for path in paths:
         if path in ("Cargo.toml", "Cargo.lock") or path.startswith((".cargo/", "rust-toolchain")):
-            for crate in CRATES:
-                selections[crate].add(())
+            for selected in selections.values():
+                selected.add(())
         if path.startswith(VECTOR_PREFIX):
             for crate in VECTOR_CRATES:
-                selections[crate].add(())
+                selections[f"crates/{crate}"].add(())
         if any(fnmatch.fnmatchcase(path, pattern) for pattern in PROVIDER_PATHS):
             for crate in ("fed-core", *PROGRAM_CRATES):
-                selections[crate].add(("--lib",))
+                selections[f"crates/{crate}"].add(("--lib",))
             continue
-        for crate in CRATES:
-            prefix = "crates/" + crate + "/"
-            if not path.startswith(prefix):
-                continue
+        # A member can be nested in another member; select the nearest owner.
+        if directory := max((d for d in members if path.startswith(d + "/")), key=len, default=None):
+            prefix = directory + "/"
             relative = path[len(prefix):]
             selection = ()
             if relative.startswith("src/") and relative.endswith(".rs"):
@@ -118,21 +130,26 @@ def plan(paths, root):
                 target = relative[len("tests/"):].removesuffix(".rs")
                 if "/" not in target and (root / path).is_file():
                     selection = ("--test", target)
-            selections[crate].add(selection)
-    if any(path.startswith(f"crates/{crate}/") for path in paths for crate in PROGRAM_CRATES):
-        for guard in FED_MODULE_SOURCE_GUARDS:
-            selections["fed-module"].add(("--test", "it", guard))
+            selections[directory].add(selection)
+    # Some integration guards read every member's src/, while others also read
+    # the program's fixtures and support files, so run all for either kind of edit.
+    guarded_prefixes = tuple(f"{directory}/src/" for directory in members) + tuple(
+        f"crates/{crate}/" for crate in PROGRAM_CRATES)
+    if any(path.startswith(guarded_prefixes) for path in paths):
+        for guard in fed_module_source_guards(root):
+            selections["crates/fed-module"].add(("--test", "it", guard))
     if any(path.startswith(FED_CLIENT_SOURCE) for path in paths):
+        selections["crates/app-stdio"].add(())
         for guard in FED_CLIENT_SOURCE_GUARDS:
-            selections["fed-runtime"].add(("--lib", guard))
+            selections["crates/fed-runtime"].add(("--lib", guard))
     commands = []
-    for crate, selected in selections.items():
+    for directory, selected in selections.items():
         if () in selected:
             selected = {()}
         elif ("--lib",) in selected:
             selected = {s for s in selected if s[:1] != ("--lib",) or len(s) == 1}
         for selection in sorted(selected):
-            commands.append(["cargo", "test", "--locked", "-p", CRATES[crate], *selection])
+            commands.append(["cargo", "test", "--locked", "-p", members[directory], *selection])
     return e2e, commands
 
 
@@ -142,8 +159,9 @@ def main():
     base = sys.argv[1] if len(sys.argv) == 2 else "origin/master"
     try:
         paths = changed_files(base)
-        e2e, commands = plan(paths, pathlib.Path.cwd())
-    except (subprocess.CalledProcessError, OSError) as error:
+        root = pathlib.Path.cwd()
+        e2e, commands = plan(paths, root, workspace_members(root))
+    except (subprocess.CalledProcessError, OSError, ValueError) as error:
         sys.exit("quick-check: cannot select changes: " + str(error))
     print("e2e" if e2e else "no-e2e")
     for command in commands:
