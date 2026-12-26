@@ -89,6 +89,21 @@ fn legacy_bytes(reply: &Value) -> Vec<u8> {
 
 const SEEN_MS: u64 = 1_790_000_000_000;
 
+/// The cases as they were published before the vault got the connection.
+fn before_the_vault_heard(cases: &[Value]) -> Vec<Value> {
+    let mut cases = cases.to_vec();
+    for case in &mut cases {
+        if case["name"] == "claustrum" {
+            for row in case["reply"]["computers"].as_array_mut().unwrap() {
+                let row = row.as_object_mut().unwrap();
+                assert!(row.remove("connected").is_some());
+                assert!(row.remove("last_seen_ms").is_some());
+            }
+        }
+    }
+    cases
+}
+
 fn connected(_: PublicKey) -> Option<Connection> {
     Some(Connection {
         connected: true,
@@ -202,6 +217,12 @@ async fn computers_read_vectors_match_production() {
     let named =
         json!({"machine_id":named_id,"fingerprint":key(2).fingerprint(),"name":"Work Desk"});
     let unnamed = json!({"machine_id":unnamed_id,"fingerprint":key(3).fingerprint()});
+    let live = |row: &Value| {
+        let mut row = row.clone();
+        row["connected"] = json!(true);
+        row["last_seen_ms"] = json!(SEEN_MS);
+        row
+    };
     let cingulate = Principal::Reserved {
         module_id: "cingulate".into(),
     };
@@ -241,7 +262,7 @@ async fn computers_read_vectors_match_production() {
             "reserved:claustrum",
             &claustrum,
             json!({}),
-            json!({"self":own,"computers":[named,unnamed]}),
+            json!({"self":own,"computers":[live(&named),live(&unnamed)]}),
         ),
         (
             "filtered",
@@ -271,22 +292,24 @@ async fn computers_read_vectors_match_production() {
             Some(&keypair),
             Some(principal),
             &value,
-            // Only Engram's replies may show it.
+            // Of these callers, only the vault's replies may show it.
             connected,
         )
         .await;
         if let HandlerOutcome::Response(bytes) = &outcome {
-            assert_eq!(
-                bytes,
-                &legacy_bytes(&legacy[cases.len()]["reply"]),
-                "{name}"
-            );
+            if name != "claustrum" {
+                assert_eq!(
+                    bytes,
+                    &legacy_bytes(&legacy[cases.len()]["reply"]),
+                    "{name}"
+                );
+            }
         }
         let reply = response(outcome);
         assert_eq!(reply, expected, "{name}");
         cases.push(json!({"name":name,"caller":caller,"request":value,"reply":reply}));
     }
-    assert_eq!(&cases, legacy);
+    assert_eq!(&before_the_vault_heard(&cases), legacy);
 
     let engram = Principal::Reserved {
         module_id: "engram".into(),
@@ -355,14 +378,26 @@ async fn computers_read_vectors_match_production() {
         &std::fs::read(vectors.join("computers-read-v1.3/cases.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(&cases, published["cases"].as_array().unwrap());
+    assert_eq!(
+        &before_the_vault_heard(&cases),
+        published["cases"].as_array().unwrap()
+    );
     cases.extend(introduced_cases().await);
 
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = vectors.join("computers-read-v1.4/cases.json");
+    let published: Value = serde_json::from_slice(
+        &std::fs::read(vectors.join("computers-read-v1.4/cases.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        &before_the_vault_heard(&cases),
+        published["cases"].as_array().unwrap(),
+        "every other reply keeps its bytes"
+    );
+    let path = vectors.join("computers-read-v1.5/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {

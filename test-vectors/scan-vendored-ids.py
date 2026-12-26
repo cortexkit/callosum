@@ -2836,6 +2836,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
+    "test-vectors/computers-read-v1.5/README.md": {
+        "sha256": "07ffbd771686bdc54b646e59a2c7feaf434d55ee58ed418f35783a6cfdb47d32",
+        "source_repo": "callosum (production-generated computers-read-v1.5 vectors)",
+        "source_path": "test-vectors/computers-read-v1.5/README.md",
+    },
+    "test-vectors/computers-read-v1.5/SHA256SUMS": {
+        "sha256": "d62ee147672a9f16d4302e8adf3f0ecc496a3a1be0569db921adb078f4ee5b2e",
+        "source_repo": "callosum (production-generated computers-read-v1.5 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.5/cases.json": {
+        "sha256": "fe96e1c817cdfc19810d56c3eef6b4b1bbe8111641ab441cd25c277347a66cff",
+        "source_repo": "callosum (production-generated computers-read-v1.5 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
     "test-vectors/vault-approval-key-v1/README.md": {
         "sha256": "5fd47efd47ca6c2495af4c843429003ce557b0f342062032c08d21ae9f506a7a",
         "source_repo": "callosum (production-generated vault-approval-key-v1 vectors)",

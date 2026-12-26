@@ -26,6 +26,8 @@ struct Params {
 enum Members {
     /// Names and ids.
     Names,
+    /// Also the connection.
+    Connection,
     /// Also who vouched for the pairing: a person here, or another computer.
     Pairing,
     /// Also the account, and the connection.
@@ -38,7 +40,8 @@ impl Members {
         match caller? {
             Principal::Direct => Some(Self::Names),
             Principal::Reserved { module_id } => match module_id.as_str() {
-                "cingulate" | "cerebellum" | "claustrum" | "plexus" => Some(Self::Names),
+                "cingulate" | "cerebellum" | "plexus" => Some(Self::Names),
+                "claustrum" => Some(Self::Connection),
                 "entorhinal" => Some(Self::Pairing),
                 "engram" => Some(Self::Everything),
                 _ => None,
@@ -157,7 +160,8 @@ fn read_computers(
     };
     let own_id = own_id.to_string();
     let everything = members == Members::Everything;
-    let pairing = members != Members::Names;
+    let pairing = matches!(members, Members::Pairing | Members::Everything);
+    let live = matches!(members, Members::Connection | Members::Everything);
     let mut computers: Vec<_> = store
         .paired_computers(
             |id| id != own_id && ids.is_none_or(|ids| ids.contains(id)),
@@ -166,7 +170,7 @@ fn read_computers(
         .into_iter()
         .filter(|peer| peer.key != own_key)
         .map(|peer| {
-            let connection = everything.then(|| connection(peer.key)).flatten();
+            let connection = live.then(|| connection(peer.key)).flatten();
             let fingerprint = peer.key.fingerprint();
             let name = peer
                 .name
