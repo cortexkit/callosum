@@ -198,11 +198,15 @@ the laptop is paired with those two as well:
   the other one is a computer on your CortexKit account.
 - **If you allowed studio to add other computers on server**, server accepts without
   asking you. You're asked about that when you pair two computers. To allow it
-  later, run `ck callosum remote-pair allow studio --class computer` on server.
+  later, run `ck callosum remote-pair allow studio --add-classes computer` on server.
 - **Otherwise server asks you once**, on its own screen and on every phone and
   Alfonso that is paired with it, except those that studio added there. If you say
   no, or unpair the laptop on server later, studio can't bring it back without
   asking you.
+- **If server has no screen, and studio added every phone and Alfonso it has**, nobody
+  can answer there. Run
+  `ck callosum remote-pair allow studio --add-classes computer` on server, or pair
+  the two by hand.
 - **A computer that is switched off** is paired when it's on again, within 30 days.
 
 The laptop can then use the same things on server as after a pairing by hand, and you
@@ -223,9 +227,9 @@ hand instead.
 **What to know about safety:** somebody who controls studio and can also sign in to
 your account could pair a computer of theirs where you allowed studio to add
 computers. Without that permission you are asked, but never on a phone or in an app that
-studio itself added to that computer. If you no longer trust a computer, unpair it on each
-of the others. The command names the computers that came through it, so that you can unpair
-them too.
+studio itself added to that computer or set up to confirm things there. If you no longer
+trust a computer, unpair it on each of the others. The command names the computers that
+came through it, so that you can unpair them too.
 
 ### Use a server without a screen from Alfonso on your laptop
 
@@ -397,7 +401,9 @@ Turning a switch on asks for your approval. Turning it off doesn't.
   your local modules declare. Only the computer (through the desktop app or
   `ck`), never the device the switch limits, can turn optional ones off or back on.
   Turning actions back on or restoring defaults that give more access asks you
-  to verify it's you. Turning them off doesn't ask.
+  to verify it's you, and that question never goes to the device itself. Turning them
+  off doesn't ask. If another of your computers pairs the device again while it's still
+  paired here, what you turned off stays off.
 - That phone's share sheet works by itself, too: sending a photo or a link into a
   chat needs no permission group. What counts is that the phone proved the
   genuine app when you paired it.

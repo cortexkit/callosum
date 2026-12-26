@@ -562,7 +562,7 @@ C builds the confirmation prompt from the immutable selected devices and opened 
 
 C sends one `remote_pair_confirm` for the exact live `(window_id, generation, transcript_hash)` received in `remote_pair_code` on the opening session. The decision is `confirm` or `decline`. D sends one `remote_pair_match` after the reveal and optional proof, with a JSON boolean; a negative answer grants nothing. T can receive the two answers in either order. The affirmative frames assert each endpoint's local decision; a `granted` alone does not prove to D that a person compared the codes.
 
-**Grant and phone vault hold.** T grants only when C and D both confirm for the same live attempt. Under the profile-writer lock, a profile entry written for the grant remains pending and cannot authorize access until the roster commit. T clears the pending marker after commit or removes the pending entry on refusal. T rechecks that it still owns the window at the claimed generation, that the window is durably marked consumed, and that the deadline has not passed. It authenticates D's handshake key against the pinned key, and repeats the open checks, including C's pairing generation, D's enrollment/supersession coordinates, the bound class/profile and expected roster version. On any mismatch, nothing grants. In one durable transaction, T writes the verified roster row under the class profile with a new pairing id, then an audit row naming C, then the granted receipt for that pairing id. When re-pairing, T deletes prior receipts for D in the same transaction before storing the new receipt. Only after commit does T send `granted`, using its authenticated T key, and post a notice on T naming the paired device and C. D pins only after its own local match for this attempt **and** `granted`, and only if `target_key` is the T key authenticated by the handshake. An early or wrong-key `granted` never pins.
+**Grant and phone vault hold.** T grants only when C and D both confirm for the same live attempt. Under the profile-writer lock, a profile entry written for the grant remains pending and cannot authorize access until the roster commit. T clears the pending marker after commit or removes the pending entry on refusal. T rechecks that it still owns the window at the claimed generation, that the window is durably marked consumed, and that the deadline has not passed. It authenticates D's handshake key against the pinned key, and repeats the open checks, including C's pairing generation, D's enrollment/supersession coordinates, the bound class/profile and expected roster version. On any mismatch, nothing grants. In one durable transaction, T writes the verified roster row under the class profile with a new pairing id (a D that is paired and verified on T at this moment keeps its permission group and what was switched off for it, because nobody on T is asked; after an unpairing or a removal it starts afresh), then an audit row naming C, then the granted receipt for that pairing id. When re-pairing, T deletes prior receipts for D in the same transaction before storing the new receipt. Only after commit does T send `granted`, using its authenticated T key, and post a notice on T naming the paired device and C. D pins only after its own local match for this attempt **and** `granted`, and only if `target_key` is the T key authenticated by the handshake. An early or wrong-key `granted` never pins.
 
 A remotely paired phone or app has a separate per-peer hold on `PHONE_VAULT_OPERATIONS`. The catalog omits held operations, and the final dispatch fence refuses them with `fed_not_exposed`. When the fence reads the hold as set, that error body also carries `detail: {"reason": "vault_hold"}` and its `message` is a plain sentence that a person at this computer must allow the device first. If the fence cannot read the hold (a store, lock or task failure) it still fails closed with `fed_not_exposed` and no `detail`. Older computers send no `detail` either, so a reader MUST NOT require it and MUST treat its absence as plain `fed_not_exposed`; the code's non-execution and retry disposition is unchanged either way. Only a local operator confirmation on T (T's desktop app or `ck callosum`) clears the hold; C's consent and App Attest cannot clear it. The one exception is an app whose vault access T's operator already confirmed while pairing T with C (§3.8): if that question named the sign-ins and keys, the first app that C confirms within ten minutes after that pairing starts without the hold. T keeps this in memory only, bound to C's key and to that pairing; a restart of T, an unpair, a new pairing with C or a withdrawn permission ends it. `devices_read` on T marks held peers. A phone or app paired by QR on T does not get this hold. On upgrade, existing remote app grants also start held because they have never had this confirmation.
 
@@ -592,12 +592,13 @@ it receives a well-formed RSA vouch without that feature negotiated. A legacy
 receiver only understands the 65-byte SEC1 form and would return `bad_key`.
 Malformed keys still receive `bad_key` from an otherwise eligible vouch.
 B may record either form only when A's current remote-pair allow state includes
-`app` and D is a current verified roster `app`. In addition, A must be the
-computer that added D to B, or must have vouched for the key that D has on B now.
-If D came to B in another way, for example by a code, B has no record of who added
-it, and A may vouch only while D has no key there. Everything else is
-`not_allowed`, also with a malformed key: a computer that may add apps must not
-replace the key of an app that another one added. A refused result includes just `reason` (`not_allowed`,
+`app` and D is a current verified roster `app`. While D has no
+key on B, that is enough, however D came to B: the app can run on A although
+another computer added it, and an answer needs D's own connection as well as the
+key. If D has a key on B, A must be the computer that added D to B, or must have
+vouched for that key. Everything else is `not_allowed`, also with a malformed key:
+a computer that may add apps must not replace the key that another one's app uses.
+A refused result includes just `reason` (`not_allowed`,
 `not_paired` or `bad_key`); a successful result includes just `fingerprint`
 (SHA-256 of the decoded SEC1 or DER bytes) and `pairing_id` in addition to the common fields.
 Successful outcomes are `registered`, `already_registered` (the same key) and
@@ -1359,12 +1360,21 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.
-  A choice whose generation is more than 1,000,000 above the receiver's own
-  (above 0 if it has none) doesn't count, whether the two have agreed or not:
-  the receiver keeps its choice, takes no pin, passes nothing on, doesn't count
-  the pair as agreed, and logs a warning. The session goes on. Otherwise one
-  computer could send the largest generation, and nobody could choose a hub any
-  more. A person's choices raise the generation by one each time.
+  That holds however far ahead the generation is, and also for a receiver
+  without a choice.
+
+  A person's choice raises the generation by one. If the stored one is the
+  largest that the wire allows, the new choice gets the generation
+  1,000,000,000 instead. Only a choice made on the computer itself may lower
+  its generation, and only in this case. A receiver whose stored generation is
+  1,000,000,000 or higher ignores one that is more than 1,000,000 above it: it
+  keeps its choice, takes no pin, passes nothing on, doesn't count the pair as
+  agreed, and logs a warning. The session goes on. So a computer that chose
+  again doesn't take the used-up generation back from one that still has it.
+  After one computer drove the generation to its end, the person unpairs that
+  computer and chooses the hub once on each computer that took the generation.
+  Computers with an ordinary generation, and those without a choice, follow by
+  themselves, because the restarted count is above every real one.
   A choice of a different hub clears the previous pin. A winning choice that
   names the same hub (a higher generation, or a tie won by a lower `set_by`)
   keeps the stored pin, because the pin belongs to that hub's server, which the
