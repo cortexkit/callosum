@@ -442,10 +442,12 @@ fn platform() -> String {
 }
 
 /// A sign-in already on this computer. A store that can't be read is reported as
-/// unavailable, not as a sign-in.
+/// unavailable, not as a sign-in. A credential whose account the store doesn't know doesn't
+/// count: nothing can use it, and the join replaces it.
 fn credential_present(context: &Context) -> Result<bool, JoinError> {
     match context.secrets.optional_authentication_credential() {
         Ok(credential) => Ok(credential.is_some()),
+        Err(_) if context.secrets.credential_without_account() == Ok(true) => Ok(false),
         Err(reason) => Err(unavailable(reason)),
     }
 }
@@ -493,9 +495,9 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
     Ok(())
 }
 
-/// Refuses while an enrollment of this computer waits. A join can have been cancelled on
-/// another device, and then its saved request would refuse every new one until somebody asked
-/// for its status. So the service is asked first, and a join that is over is dropped here.
+/// Refuses while an enrollment of this computer waits. It can have been cancelled on another
+/// device, and then its saved request would refuse every new join until somebody asked for its
+/// status. So the service is asked first, and one that is over is dropped here.
 async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
     let Some(saved) = saved_request(context, &client(context)).await? else {
         return Ok(());
@@ -513,10 +515,31 @@ async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
             }
             _ => {}
         }
+        return Err(refused_enrollment(
+            AlreadyWaiting,
+            "this computer is already waiting for a join to be approved",
+            &saved.enrollment.enrollment_id,
+        ));
+    }
+    // An ordinary enrollment, as `ck callosum enroll` starts it and asks about it.
+    match client(context).poll(None, 0).await {
+        Ok(Some(EnrollmentOutcome::Active { .. })) => return Err(already_joined(context)),
+        Ok(Some(EnrollmentOutcome::Pending { poll_errors, .. })) if poll_errors > 0 => {
+            return Err(unavailable(
+                "the cloud did not answer whether an earlier request of this computer still waits",
+            ))
+        }
+        Err(EnrollmentError::Terminal { .. })
+            if saved_request(context, &client(context)).await?.is_none() =>
+        {
+            return Ok(());
+        }
+        _ => {}
     }
     Err(refused_enrollment(
         AlreadyWaiting,
-        "this computer is already waiting for a join to be approved",
+        "an earlier request of this computer to join an account is waiting to be approved; to \
+         give it up, run ck callosum withdraw",
         &saved.enrollment.enrollment_id,
     ))
 }

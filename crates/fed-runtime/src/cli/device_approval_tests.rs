@@ -3173,10 +3173,19 @@ mod join_flow {
     }
 
     fn seed_pending(h: &Harness, machine: &str) -> PendingEnrollment {
+        seed_enrollment(h, pair_view(&h.device, machine, "pending"))
+    }
+
+    /// An enrollment as `ck callosum enroll` starts it.
+    fn seed_ordinary(h: &Harness) -> PendingEnrollment {
+        seed_enrollment(h, view(&h.device, "pending"))
+    }
+
+    fn seed_enrollment(h: &Harness, enrollment: EnrollmentView) -> PendingEnrollment {
         use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
 
         let pending = PendingEnrollment {
-            enrollment: pair_view(&h.device, machine, "pending"),
+            enrollment,
             enrollment_token: "enrollment-secret".into(),
             enrollment_token_issued_at_ms: None,
             control_url: h.context.control_url.clone(),
@@ -3539,6 +3548,36 @@ mod join_flow {
         assert_eq!(code, "fed_target_unavailable");
     }
 
+    /// The same for an ordinary enrollment. One that still waits names the command that ends it.
+    #[tokio::test]
+    async fn an_ordinary_enrollment_that_was_cancelled_elsewhere_does_not_stop_a_join() {
+        let machine = ed25519_hex(6);
+        for state in ["cancelled", "pending"] {
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let server = Server::new(vec![Step::get(&path(""), status(&view(&device, state)))]);
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            seed_ordinary(&h);
+            let reply = call(&h, MATERIAL, material_params()).await;
+            if state == "cancelled" {
+                reply.unwrap();
+            } else {
+                let (code, refusal) = reply.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(
+                    refusal["detail"],
+                    json!({"reason": "already_waiting", "enrollment_id": ID})
+                );
+                let message = refusal["message"].as_str().unwrap();
+                assert!(message.contains("ck callosum withdraw"), "{message}");
+            }
+            assert_eq!(server.finish(), 1);
+        }
+        let h = harness("http://127.0.0.1:9", Some(machine));
+        seed_ordinary(&h);
+        let (code, _) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+        assert_eq!(code, "fed_target_unavailable");
+    }
+
     #[tokio::test]
     async fn join_status_respects_the_cloud_retry_floor() {
         let machine = ed25519_hex(6);
@@ -3874,6 +3913,37 @@ mod join_flow {
                 .secrets
                 .publish_sign_in(token.into(), active().account_signing_key)
                 .unwrap();
+        }
+
+        /// An older copy of the store was put back, and it knows neither the account of the
+        /// credential nor that account's key. Waiting doesn't help then, only a new sign-in.
+        #[tokio::test]
+        async fn a_credential_whose_account_the_store_forgot_does_not_stop_a_join() {
+            let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+            sign_in(&h, token(&h.device, ACCOUNT, TOKEN_ID));
+            let store = h.context.secrets.store();
+            let refused = || async {
+                let (code, _) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+                assert_eq!(code, "fed_target_unavailable");
+                assert_eq!(h.context.secrets.credential_without_account(), Ok(false));
+            };
+            // The service would have to say whether this sign-in still counts.
+            refused().await;
+            let mut other = active().account_signing_key;
+            other.ed25519_pubkey_hex = ed25519_hex(7);
+            store
+                .set_sign_in_fields(&[
+                    ("account_signing_key", json!(other)),
+                    ("account_id", json!(ACCOUNT)),
+                ])
+                .unwrap();
+            // A saved key that doesn't fit the credential stays an error.
+            refused().await;
+
+            store.record_removed_computer(ACCOUNT, 1).unwrap();
+            store.set_sign_in_fields(&[]).unwrap();
+            assert!(h.context.secrets.authentication_credential().is_err());
+            call(&h, MATERIAL, material_params()).await.unwrap();
         }
 
         fn self_removal(device: &DeviceKeypair, state: &str) -> Vec<Step> {

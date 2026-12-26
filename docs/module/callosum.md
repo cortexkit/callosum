@@ -682,11 +682,21 @@ module, phone, and result in the audit log, but not the prompt or signature.
   connections are refused from then on. If it enrolls again, it shows up as a
   removed device that must be paired again. Pairing again starts without its
   old sharing switches.
-- **An older copy of the store brings old permissions back.** If the store is put
-  back from a copy, for example by `ck upgrade --undo`, a device that you unpaired
-  since stays unpaired. But a permission that you took away since counts again,
-  because nothing beside the store remembers it. Check the sharing switches and
-  permission groups then.
+- **An older copy of the store brings old permissions back.** If only the store
+  file is put back from a copy, this version notices it at its next start. A device
+  that you unpaired since is unpaired again, and every other paired device is
+  refused until your account's device list names it or you pair it again. But a
+  permission that you took away since counts again, because nothing beside the store
+  remembers it. Check the sharing switches and permission groups then.
+- **`ck upgrade --undo` can bring removed devices back until the next update.** It
+  puts the previous version back, too, and a version from before this check doesn't
+  make it. If the undo also puts an older store back, a device that you unpaired or
+  removed from your account since is trusted again while that version runs. The
+  next update notices it at its first start. Until then, look at your list of
+  paired devices after an undo.
+- **A backup of the whole folder isn't recognized as older.** The check compares
+  the store with files beside it. If they are put back together with it, nothing
+  shows what you unpaired or removed since.
 - **mDNS is visible to your local network.** While a device is paired, anyone on
   the same network can see that this computer uses CortexKit. With no paired
   device, nothing is announced. The announcement carries only a shortened
@@ -1013,10 +1023,17 @@ reasons, separated by `;`. The reasons are:
   store, for example after `ck upgrade --undo`. The copy still had a device that
   you unpaired since, so it was unpaired again. If you want it back, pair it again.
   The reason clears then, or when Connected Devices next starts.
-- **The record of unpaired devices can't be read.** Connected Devices couldn't
-  read `roster-retirements.jsonl` beside its store. If an older copy of the store
-  was put back, a device you unpaired since could be back. Check your list of
-  paired devices, and `ck callosum doctor`.
+- **The record of the devices you unpaired can't be read.** Connected Devices
+  couldn't read `roster-retirements.jsonl` beside its store. Your paired devices
+  work as before. Run `ck callosum doctor`, because the record is needed if an
+  older copy of the store is ever put back.
+- **An older copy of the device list was put back and the record of unpaired
+  devices can't be read, so devices stay blocked.** Nobody can tell which of these
+  devices you had unpaired. Run `ck callosum doctor`, mend the record and restart
+  Connected Devices, or pair the devices again that you want.
+- **This computer has to sign in to your CortexKit account again.** The store
+  doesn't know which account this computer's sign-in belongs to, for example
+  because an older copy of the store was put back. Run `ck account login`.
 - **A paired device last saw newer keys for this computer.** A paired device
   has seen a newer key for this computer than the one it has now. This usually
   means the computer was restored from an older backup. Until it's resolved,
@@ -1043,8 +1060,8 @@ reasons, separated by `;`. The reasons are:
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Another device is connected, but these can't be used until something
   changes. A device is unavailable when its membership is suspended, or when it
-  was restored from a backup and neither your account's device list nor a new
-  pairing has confirmed it yet. A paired computer is also unavailable when the
+  came back with a backup or an older copy of the store and neither your account's
+  device list nor a new pairing has confirmed it yet. A paired computer is also unavailable when the
   two computers' records of earlier calls don't match, or when this computer
   couldn't find out from it whether earlier changes ran.
 - **Could not find network addresses to share with paired devices.** The

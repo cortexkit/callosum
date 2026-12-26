@@ -1557,15 +1557,18 @@ another sign-in over the join.
   a join is already waiting (with `detail.enrollment_id`), when this computer is
   still in an account, and when the vault holds no key under that id, so `ck
   account` calls it before the sign-in page opens.
-  If a join is saved here, callosum asks the cloud about it once before it refuses.
-  A join that is over, for example because it was cancelled on another device, is
-  dropped as `join_status` does, and the call goes on. If the cloud doesn't answer,
-  the call returns `fed_target_unavailable`.
+  If a join or an ordinary enrollment is saved here, callosum asks the cloud about
+  it once before it refuses. One that is over, for example because it was cancelled
+  on another device, is dropped, and the call goes on. If the cloud doesn't answer,
+  the call returns `fed_target_unavailable`. For an ordinary enrollment that still
+  waits, the message names `ck callosum withdraw`, which gives it up.
   If this computer has a credential, callosum first asks the cloud once whether
   it still counts, for at most 5 seconds. If the computer was removed or the
   account was deleted, this computer signs out of it and the call goes on. An
   expired credential of a computer that is still in the account still counts. If the cloud doesn't answer, the call returns
-  `fed_target_unavailable` and nothing changes.
+  `fed_target_unavailable` and nothing changes. A credential whose account and
+  account key callosum's store doesn't know at all, for example after an older copy
+  of the store was put back, doesn't count: the join replaces it.
 - `callosum.join_proofs` takes exactly `{"machine_key_id","account","flow_id",
   "challenge_id","nonce","expires_at_ms","server_eph_x25519_pubkey",
   "pair_approval_fingerprint","metadata_sha256","machine_ed25519_pubkey_hex",

@@ -414,6 +414,8 @@ pub struct HealthState {
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
+    /// The store doesn't know the account of this computer's credential.
+    sign_in_again: AtomicBool,
     /// Whether the saved request to join an account can't be read, which keeps this computer
     /// off its account until the person cancels it.
     saved_request_unreadable: AtomicBool,

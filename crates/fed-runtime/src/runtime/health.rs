@@ -33,6 +33,7 @@ impl Default for HealthState {
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
+            sign_in_again: AtomicBool::new(false),
             saved_request_unreadable: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
@@ -252,11 +253,21 @@ pub(super) struct HealthIssues {
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
 
+/// The health reason when a credential is here, but the store doesn't know its
+/// account, for example because an older copy of the store was put back.
+pub(super) const SIGN_IN_AGAIN: &str =
+    "this computer has to sign in to your CortexKit account again; run ck account login";
+
 /// The health reason when the start couldn't read which devices were unpaired
-/// here, so nothing keeps such a device out if an older store was put back.
+/// here. Nothing can have come back, but a later start would need the record.
 pub(super) const RETIREMENTS_UNREADABLE: &str =
-    "the record of unpaired devices can't be read, so a device you unpaired could be back; \
-     check your list of paired devices";
+    "the record of the devices you unpaired can't be read; run ck callosum doctor";
+
+/// The same when an older copy of the store was put back, too. Its devices could
+/// have been unpaired since, so they are refused.
+pub(super) const DEVICES_WAIT_FOR_RETIREMENTS: &str =
+    "an older copy of the device list was put back and the record of unpaired devices can't be \
+     read, so devices stay blocked; run ck callosum doctor or pair them again";
 
 /// The longest device name in [`unpaired_again_reason`]. The whole line has to
 /// stay within the daemon's summary limit.
@@ -1138,6 +1149,12 @@ impl HealthState {
             .store(invalid, Ordering::Relaxed);
     }
 
+    /// Whether only a new sign-in brings the account connection back, because the store
+    /// doesn't know the account of this computer's credential.
+    pub(crate) fn set_sign_in_again(&self, needed: bool) {
+        self.sign_in_again.store(needed, Ordering::Relaxed);
+    }
+
     pub fn set_saved_request_unreadable(&self, unreadable: bool) {
         self.saved_request_unreadable
             .store(unreadable, Ordering::Relaxed);
@@ -1639,7 +1656,8 @@ impl HealthState {
     /// from the account doesn't count at all.
     ///
     /// A device is unavailable when this computer refuses it: its membership is
-    /// suspended, or it was restored from a trust backup and isn't confirmed.
+    /// suspended, or it came back with a trust backup or an older copy of the
+    /// store and isn't confirmed.
     /// A computer is also unavailable when its ledger epoch is poisoned (its
     /// record of earlier calls contradicts this computer's), or its mutation
     /// gate (no changes are sent while it's closed) is closed for a reason other
@@ -1727,12 +1745,31 @@ impl HealthState {
         let unpaired_again = store
             .as_ref()
             .and_then(|store| unpaired_again_reason(&store.unpaired_again()));
-        let retirements_unreadable =
-            store.is_some_and(|store| store.retirement_journal_unreadable());
-        const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
+        let retirements_unreadable = store.and_then(|store| {
+            if store.devices_wait_for_retirement_journal() {
+                Some(DEVICES_WAIT_FOR_RETIREMENTS)
+            } else {
+                store
+                    .retirement_journal_unreadable()
+                    .then_some(RETIREMENTS_UNREADABLE)
+            }
+        });
+        // Without a sign-in that can be used, the service was never asked. While a new one
+        // waits for approval, there is nothing more to do here.
+        let sign_in_again = self.sign_in_again.load(Ordering::Relaxed)
+            && matches!(
+                rendezvous,
+                RendezvousHealth::Refused | RendezvousHealth::Unreachable
+            );
+        let refused = if sign_in_again {
+            SIGN_IN_AGAIN
+        } else {
+            "the device connection service refused the connection"
+        };
         let rendezvous_failure = total == 0 && rendezvous_down;
         let rendezvous_reason = match rendezvous {
-            RendezvousHealth::Refused if !rendezvous_failure => Some(RENDEZVOUS_REFUSED),
+            _ if sign_in_again && !rendezvous_failure => Some(SIGN_IN_AGAIN),
+            RendezvousHealth::Refused if !rendezvous_failure => Some(refused),
             RendezvousHealth::ProxyFault(fault) => {
                 use cortexkit_fed_client::internet::Fault;
                 match fault {
@@ -1754,7 +1791,7 @@ impl HealthState {
                 "no device connection is available"
             })
         } else if rendezvous_failure {
-            Some(RENDEZVOUS_REFUSED)
+            Some(refused)
         } else {
             None
         };
@@ -1782,7 +1819,7 @@ impl HealthState {
                 self.saved_request_unreadable()
                     .then_some(Cow::Borrowed(crate::rdv_pending::UNREADABLE_REQUEST)),
                 unpaired_again.map(Cow::Owned),
-                retirements_unreadable.then_some(Cow::Borrowed(RETIREMENTS_UNREADABLE)),
+                retirements_unreadable.map(Cow::Borrowed),
                 audit_broken.then_some(Cow::Borrowed(
                     "device activity history could not be verified",
                 )),

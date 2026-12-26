@@ -67,14 +67,25 @@ fn sign_in_of(bearer: &str) -> Value {
 }
 
 /// Whether `bearer` belongs to another sign-in than the one that this record of a sign-out is
-/// about. A record from before it named the sign-in can tell only accounts apart.
+/// about. A record from before it named the sign-in still tells accounts apart, and it has the
+/// time of the sign-out: the account service made a later sign-in after it, and the id of a
+/// device token says when.
 fn is_another_sign_in(record: &Value, bearer: &str) -> bool {
     let Ok(stored) = crate::rdv_renew::decode_token_claims::<SignIn>(bearer) else {
         return false;
     };
     match serde_json::from_value::<SignIn>(record["sign_in"].clone()) {
         Ok(ended) => ended != stored,
-        Err(_) => record["account_id"].as_str() != Some(stored.account_id.as_str()),
+        Err(_) => {
+            let signed_out = ["removed_at_ms", "deleted_at_ms"]
+                .iter()
+                .find_map(|name| record[*name].as_u64());
+            let signed_in = fed_core::time::ulid_time_ms(&stored.token_id);
+            record["account_id"].as_str() != Some(stored.account_id.as_str())
+                || signed_in
+                    .zip(signed_out)
+                    .is_some_and(|(signed_in, signed_out)| signed_in > signed_out)
+        }
     }
 }
 
@@ -423,6 +434,23 @@ impl SecretSource {
     pub fn sign_in_recorded(&self) -> Result<bool, String> {
         self.optional_authentication_credential()
             .map(|credential| credential.is_some())
+    }
+
+    /// Whether a device credential is here whose account the store doesn't know at all: neither
+    /// the account nor its key. That is so after an older copy of the store was put back. Nothing
+    /// can use the credential then, and a new sign-in replaces it. With a saved account or key, a
+    /// credential that doesn't fit stays an error.
+    pub(crate) fn credential_without_account(&self) -> Result<bool, String> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let there = match &state.token {
+            Ok(token) => token.is_some(),
+            // The start already found that nothing in the store fits it.
+            Err(error) => error == CREDENTIAL_BINDING_ERROR,
+        };
+        Ok(there
+            && !state.cloud_session.is_cancelled()
+            && self.read_pin()?.is_none()
+            && self.stored_account()?.is_none())
     }
 
     pub(crate) fn optional_authentication_credential(

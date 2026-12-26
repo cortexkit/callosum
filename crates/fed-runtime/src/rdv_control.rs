@@ -194,10 +194,11 @@ struct CallosumCredentials(Arc<Shared>);
 impl ControlCredentials for CallosumCredentials {
     fn credential(&self) -> Result<ControlCredential, ControlError> {
         let secrets = self.0.secrets().map_err(ControlError::LocalCredential)?;
-        let Some(credential) = secrets
-            .optional_authentication_credential()
-            .map_err(ControlError::LocalCredential)?
-        else {
+        let credential = secrets.optional_authentication_credential();
+        self.0.health.set_sign_in_again(
+            credential.is_err() && secrets.credential_without_account() == Ok(true),
+        );
+        let Some(credential) = credential.map_err(ControlError::LocalCredential)? else {
             if let Ok(Some(reason)) = secrets.signed_out() {
                 self.0.health.set_rendezvous(signed_out_health(reason));
             }
