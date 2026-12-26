@@ -168,6 +168,15 @@ pub struct ModuleChange {
 }
 
 impl Change {
+    fn module(&self) -> &str {
+        match self {
+            Self::Operation(change) => &change.module,
+            Self::Group(change) => &change.module,
+            Self::Module(change) => &change.module,
+            Self::ViewOnly(change) => &change.module,
+        }
+    }
+
     /// The label shown for the selector in the device's access page, if the
     /// catalog still knows it.
     pub fn selector_title<'a>(&self, catalog: &'a Catalog) -> Option<&'a str> {
@@ -210,20 +219,27 @@ impl Change {
     }
 
     fn matches(&self, operation: &Operation, member: &Member) -> bool {
+        self.module() == operation.module
+            && self.matches_target(
+                Some(operation),
+                member.facts.group.as_deref(),
+                member.facts.kind == Some(Kind::Change),
+            )
+    }
+
+    fn matches_target(
+        &self,
+        operation: Option<&Operation>,
+        group: Option<&str>,
+        write: bool,
+    ) -> bool {
         match self {
-            Self::Operation(change) => {
-                change.module == operation.module
-                    && change.surface == operation.surface
-                    && change.name == operation.name
-            }
-            Self::Group(change) => {
-                change.module == operation.module
-                    && member.facts.group.as_ref() == Some(&change.group)
-            }
-            Self::ViewOnly(change) => {
-                change.module == operation.module && member.facts.kind == Some(Kind::Change)
-            }
-            Self::Module(change) => change.module == operation.module,
+            Self::Operation(change) => operation.is_some_and(|op| {
+                change.module == op.module && change.surface == op.surface && change.name == op.name
+            }),
+            Self::Group(change) => group == Some(change.group.as_str()),
+            Self::ViewOnly(_) => write,
+            Self::Module(_) => true,
         }
     }
 
@@ -340,6 +356,165 @@ pub fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> 
         }
     }
     history
+}
+
+/// A choice that used to keep a target off but no longer does. Use the same
+/// target on both sides: an on exception to a new off choice doesn't restore
+/// access the device had before the save. The catalog need not list the target.
+pub fn lifted_restrictions<'a>(
+    catalog: &Catalog,
+    previous: &'a [Choice],
+    next: &[Choice],
+    keep: usize,
+) -> Vec<&'a Change> {
+    let mut changed = BTreeSet::new();
+    for choice in previous[keep..].iter().chain(&next[keep..]) {
+        changed.insert(choice.change.module().to_owned());
+        changed.extend(
+            choice
+                .named(true)
+                .chain(choice.named(false))
+                .map(|op| op.module),
+        );
+    }
+    let mut restored = BTreeSet::new();
+    for module in changed {
+        let before = ModuleChoices::new(&module, previous);
+        let after = ModuleChoices::new(&module, next);
+        if !before
+            .choices
+            .iter()
+            .any(|(_, choice)| !choice.change.enables_operations() || !choice.also_off.is_empty())
+        {
+            continue;
+        }
+        let groups: BTreeSet<_> = before
+            .choices
+            .iter()
+            .chain(&after.choices)
+            .filter_map(|(_, choice)| match &choice.change {
+                Change::Group(group) if group.module == module => Some(group.group.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut compare = |operation, group, write| {
+            if let Some(index) = before.restriction(operation, group, write) {
+                if after.restriction(operation, group, write).is_none() {
+                    restored.insert(index);
+                }
+            }
+        };
+
+        // Any still-unnamed operation behaves alike within its group and kind.
+        // `None` also stands for groups that neither history names.
+        for group in groups.iter().copied().map(Some).chain([None]) {
+            for write in [false, true] {
+                compare(None, group, write);
+            }
+        }
+        let named: BTreeSet<_> = before
+            .choices
+            .iter()
+            .chain(&after.choices)
+            .flat_map(|(_, choice)| choice.named(true).chain(choice.named(false)))
+            .filter(|op| op.module == module)
+            .collect();
+        for operation in &named {
+            let facts = catalog.get(&module).and_then(|module| {
+                module
+                    .operations
+                    .get(&(operation.surface, operation.name.clone()))
+            });
+            if let Some(facts) = facts {
+                compare(
+                    Some(operation),
+                    facts.group.as_deref(),
+                    facts.kind == Some(Kind::Change),
+                );
+            } else {
+                // There may be no catalog for this operation. Compare both
+                // histories under every group and kind the switches distinguish.
+                for group in groups.iter().copied().map(Some).chain([None]) {
+                    for write in [false, true] {
+                        compare(Some(operation), group, write);
+                    }
+                }
+            }
+        }
+    }
+    restored
+        .into_iter()
+        .map(|index| &previous[index].change)
+        .collect()
+}
+
+/// Only choices that can affect this module, including dependency writes from
+/// another module. Keep their original indices for the confirmation's labels.
+struct ModuleChoices<'a> {
+    module: &'a str,
+    choices: Vec<(usize, &'a Choice)>,
+}
+
+impl<'a> ModuleChoices<'a> {
+    fn new(module: &'a str, choices: &'a [Choice]) -> Self {
+        Self {
+            module,
+            choices: choices
+                .iter()
+                .enumerate()
+                .filter(|(_, choice)| {
+                    choice.change.module() == module
+                        || choice
+                            .also_on
+                            .iter()
+                            .chain(&choice.also_off)
+                            .any(|op| op.module == module)
+                })
+                .collect(),
+        }
+    }
+
+    fn restriction(
+        &self,
+        operation: Option<&Operation>,
+        group: Option<&str>,
+        write: bool,
+    ) -> Option<usize> {
+        let mut off = None;
+        let mut off_by_name = false;
+        for &(index, choice) in &self.choices {
+            let enabled = choice.change.enables_operations();
+            let names_operation = operation.is_some_and(|op| {
+                matches!(&choice.change, Change::Operation(_))
+                    && choice.change.matches_target(Some(op), group, write)
+                    && !choice.refused.contains(op)
+                    || choice.members.contains(op)
+            });
+            if choice.change.module() == self.module
+                && choice.change.matches_target(operation, group, write)
+                && operation.is_none_or(|op| !choice.refused.contains(op))
+            {
+                if !enabled {
+                    off = Some(index);
+                } else if !(off_by_name && operation.is_some_and(|op| choice.didnt_have(op))) {
+                    off = None;
+                }
+            }
+            if (names_operation && enabled)
+                || operation.is_some_and(|op| choice.also_on.contains(op))
+            {
+                off = None;
+                off_by_name = false;
+            }
+            if (names_operation && !enabled)
+                || operation.is_some_and(|op| choice.also_off.contains(op))
+            {
+                off = Some(index);
+                off_by_name = true;
+            }
+        }
+        off
+    }
 }
 
 /// Add to every group that is switched off the operations that are in it now, so that

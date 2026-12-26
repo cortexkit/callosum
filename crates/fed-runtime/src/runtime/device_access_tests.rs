@@ -376,7 +376,93 @@ async fn device_access_confirmation_vectors() {
     );
     assert_eq!(row(&approved["body"]["access"], "future")["state"], "on");
 
-    let future = f.request(SAVE, json!({"revision":f.revision(),"request_id":"future-module","changes":[{"module":"later","enabled":true}]}));
+    vector_file("1.6", "confirmation", cases);
+}
+
+#[tokio::test]
+async fn device_access_a_batch_that_only_narrows_does_not_ask() {
+    let f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    f.install(false);
+    let changes = json!([{"module":"remote","enabled":false},operation("publish",true)]);
+    let revision = f.revision();
+    let preview = f.request(PREVIEW, json!({"revision":revision,"changes":changes}));
+    let save = f.request(
+        SAVE,
+        json!({"revision":revision,"request_id":"just-narrowing","changes":changes}),
+    );
+    let runtime = &f.inventory.runtime;
+    let direct = Some(&Principal::Direct);
+    let preview = access_outcome(
+        handle_with(Some(runtime), direct, &preview, false, unexpected_prompt).await,
+    );
+    assert_eq!(preview["body"]["asks"], false);
+    let saved =
+        access_outcome(handle_with(Some(runtime), direct, &save, false, unexpected_prompt).await);
+    assert_eq!(row(&saved["body"]["access"], "publish")["state"], "on");
+    assert_eq!(row(&saved["body"]["access"], "future")["state"], "off");
+    assert_eq!(f.revision(), revision + 1);
+}
+
+#[tokio::test]
+async fn removing_the_last_off_choice_for_an_absent_module_asks_even_without_a_new_on_choice() {
+    let mut f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    f.install(false);
+    let initial = f.request(SAVE, json!({"revision":f.revision(),"request_id":"initial-on","changes":[{"module":"later","enabled":true}]}));
+    let direct = Some(&Principal::Direct);
+    let result = handle_with(
+        Some(&f.inventory.runtime),
+        direct,
+        &initial,
+        false,
+        unexpected_prompt,
+    )
+    .await;
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+
+    // When the module was here, its saved on choice included a requirement
+    // from another module. Turning it off while it is away cannot discard
+    // that older choice; turning it on now only drops the last off choice.
+    let db = rusqlite::Connection::open(f.inventory.store_root.as_ref().unwrap().join("store.db"))
+        .unwrap();
+    let old_on = json!({"change":{"module":"later","enabled":true},"also_on":[{"module":"remote","surface":"tool","name":"read"}]});
+    assert_eq!(
+        db.execute(
+            "UPDATE device_access_choices SET choice = ?1",
+            [old_on.to_string()]
+        )
+        .unwrap(),
+        1
+    );
+    f.save(
+        "off-while-away",
+        vec![json!({"module":"later","enabled":false})],
+    )
+    .await;
+    let saved = || {
+        f.inventory
+            .shared
+            .store
+            .device_access_choices(f.key)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(saved().choices.len(), 2);
+    let revision = f.revision();
+    let runtime = &f.inventory.runtime;
+    let changes = json!([{"module":"later","enabled":true}]);
+    let preview = f.request(PREVIEW, json!({"revision":revision,"changes":changes}));
+    let future = f.request(
+        SAVE,
+        json!({"revision":revision,"request_id":"future-module","changes":changes}),
+    );
+    let preview =
+        access_outcome(handle_with(Some(runtime), direct, &preview, true, unexpected_prompt).await);
+    assert_eq!(preview["body"]["asks"], true);
+    let blocked =
+        access_outcome(handle_with(Some(runtime), direct, &future, false, unexpected_prompt).await);
+    assert_eq!(blocked["error"]["code"], "fed_app_only");
     let refused = access_outcome(
         handle_with(Some(runtime), direct, &future, true, |summary| {
             assert_eq!(
@@ -388,13 +474,15 @@ async fn device_access_confirmation_vectors() {
         .await,
     );
     assert_eq!(refused["error"]["code"], confirmation::REFUSED);
-    assert_eq!(f.revision(), revision + 2);
+    assert_eq!(f.revision(), revision);
     let approved = handle_with(Some(runtime), direct, &future, true, |_| async { Ok(()) }).await;
     assert!(
         matches!(approved, HandlerOutcome::Response(_)),
         "{approved:?}"
     );
-    vector_file("1.6", "confirmation", cases);
+    let choices = saved().choices;
+    assert_eq!(choices.len(), 1);
+    assert_eq!(serde_json::to_value(&choices[0]).unwrap(), old_on);
 }
 
 #[tokio::test]
