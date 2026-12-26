@@ -2532,11 +2532,11 @@ impl std::ops::Deref for TestDir {
 }
 
 mod paired_devices;
+pub use paired_devices::add_unpaired_device;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use paired_devices::device_configuration_cli_write;
 #[cfg(test)]
 use paired_devices::undo_paired_device_schema_fixture;
-pub use paired_devices::{add_unpaired_device, set_future_remote_pair_group};
 pub use paired_devices::{
     device_configuration_cli_read, DeviceConfiguration, PairedDevice, PermissionGroup,
 };

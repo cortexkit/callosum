@@ -416,7 +416,13 @@ fn write_expose_edit_result(
         )
     }
     .map_err(device_store_error)?;
-    if action == "add" && reply["devices"].as_array().is_some_and(Vec::is_empty) {
+    if action == "add" && reply["used_for_future_devices"] == true {
+        writeln!(
+            output,
+            "Profile {group} is used by devices that another computer adds."
+        )
+        .map_err(device_store_error)?;
+    } else if action == "add" && reply["devices"].as_array().is_some_and(Vec::is_empty) {
         if reply["created"].as_bool() == Some(true) {
             writeln!(
                 output,

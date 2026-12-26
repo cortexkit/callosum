@@ -51,7 +51,7 @@ fn requests() -> [(Value, &'static str); 3] {
         ),
         (
             json!({"method":EXPOSE_EDIT,"params":{"add":true,"group":"basic","module":"notes","tool":"read"}}),
-            "Give the \"basic\" group 1 more operations (used by My device)?",
+            "Give the \"basic\" group 1 more operation (used by My device)?",
         ),
     ]
 }
@@ -84,6 +84,63 @@ fn snapshot(f: &Fixture) -> (DeviceConfiguration, RosterEntry) {
         f.store.device_configuration().unwrap(),
         f.store.roster_entry(f.phone).unwrap().unwrap(),
     )
+}
+
+#[tokio::test]
+async fn future_profiles_and_their_exposure_prompt_only_for_widening() {
+    let f = fixture();
+    f.store
+        .edit_device_configuration(|state| {
+            state
+                .remote_pair_groups
+                .insert("phone".into(), "basic".into());
+            Ok(())
+        })
+        .unwrap();
+    let set = |group: Option<&str>| json!({"method":SET_FUTURE_PROFILE,"params":{"class":"phone","group":group}});
+    let expanded = set(Some("expanded"));
+    let decline = call(&f, &expanded, |summary| {
+        assert_eq!(
+            summary,
+            "Give phones that another computer adds 2 more operations with the \"expanded\" group?"
+        );
+        ready(Err(OperatorConfirmError::Declined))
+    })
+    .await;
+    assert_eq!(code(decline), confirmation::REFUSED);
+    assert_eq!(snapshot(&f).0.remote_pair_groups["phone"], "basic");
+    assert!(matches!(
+        call(&f, &expanded, |_| ready(Ok(()))).await,
+        HandlerOutcome::Response(_)
+    ));
+    assert_eq!(snapshot(&f).0.remote_pair_groups["phone"], "expanded");
+
+    let expose = json!({"method":EXPOSE_EDIT,"params":{"add":true,"group":"expanded","module":"notes","tool":"write"}});
+    let before = snapshot(&f).0;
+    let refused = call(&f, &expose, |summary| {
+        assert!(
+            summary.contains("used by devices that another computer adds"),
+            "{summary}"
+        );
+        ready(Err(OperatorConfirmError::Declined))
+    })
+    .await;
+    assert_eq!(code(refused), confirmation::REFUSED);
+    assert_eq!(snapshot(&f).0, before);
+    let HandlerOutcome::Response(body) = call(&f, &expose, |_| ready(Ok(()))).await else {
+        panic!("the same addition should pass with approval");
+    };
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["devices"], json!([]));
+    assert_eq!(body["used_for_future_devices"], true);
+
+    for narrow in [set(Some("basic")), set(None)] {
+        assert!(matches!(
+            call(&f, &narrow, |_| panic!("narrowing does not prompt")).await,
+            HandlerOutcome::Response(_)
+        ));
+    }
+    assert!(!snapshot(&f).0.remote_pair_groups.contains_key("phone"));
 }
 
 #[test]
@@ -367,7 +424,7 @@ async fn expose_prompt_fits_even_when_many_verified_devices_use_the_group() {
         assert!(summary.chars().count() <= 200, "{summary}");
         assert!(
             summary.contains("basic")
-                && summary.contains("1 more operations")
+                && summary.contains("1 more operation")
                 && summary.contains("10 more"),
             "{summary}"
         );

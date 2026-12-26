@@ -2759,16 +2759,21 @@ federated, even if a permission group lists them.
 - `callosum.peer_set_profile`: pass `peer` (stored name) and `group` (existing
   group name). Returns `{changed, name, fingerprint, group}`. `changed` is
   false when the daemon's device already has that group; no write is made.
+- `callosum.remote_pair_set_profile`: pass `class` (`phone` or `app`) and `group`
+  (existing group name, or `null` to clear it). Returns `{changed, class, group}`.
 - `callosum.expose_edit`: pass `add` (boolean), `group`, `module`, and one of
-  `tool` or `operation`. Returns `devices: [{name, verified}]`.
+  `tool` or `operation`. Returns `devices: [{name, verified}]`. When adding to
+  a group used for future remote pairings, it also returns `used_for_future_devices: true`.
 
 Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
 verified device to a group that adds operations asks `Give "<name>" access to
-<n> more operations?`. Exposure and sharing are counted separately. Adding an
-entry to a group used by verified devices asks `Give the "<group>" group <n>
-more operations (used by <devices>)?`. Removing operations, changing groups
-without adding access, and configuring a group for an unpaired device do not
-ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
+<n> more operations?`. Assigning a group for future remote pairings asks when
+it adds operations compared with the previous group. Exposure and sharing are
+counted separately. Adding an entry to a group used by verified devices or
+selected for future remote pairings asks `Give the "<group>" group 1 more
+operation (used by <devices>)?`. Removing operations, clearing a group,
+changing groups without adding access, and configuring a group for an unpaired
+device do not ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
 the store unchanged. A missing confirmation is refused as in [Why a confirmation
 is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses without
@@ -4051,6 +4056,7 @@ it.
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.roster_set_class` | Direct caller (`ck` commands) | Never federated |
 | `callosum.peer_set_profile` | Direct caller (`ck` commands) | Never federated |
+| `callosum.remote_pair_set_profile` | Direct caller (`ck` commands) | Never federated |
 | `callosum.expose_edit` | Direct caller (`ck` commands) | Never federated |
 | `callosum.device_access_read` | Direct caller | Never federated |
 | `callosum.device_access_watch` | Direct caller | Never federated |

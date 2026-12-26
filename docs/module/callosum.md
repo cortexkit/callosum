@@ -397,8 +397,10 @@ To change a permission group, edit it with
 `ck callosum expose add|remove --profile <group> --module <module> --tool <tool>`
 (or `--operation <operation>`), and assign a group to a device with
 `ck callosum peer set-profile --peer <name> --profile <group>`.
-The CortexKit service asks you before either command adds access for a paired device.
-Only a phone that didn't prove the genuine app when you paired it needs a
+The CortexKit service asks you before either command adds access for a paired
+device. It also asks before adding access to a group used for devices that
+another computer adds.
+A phone whose proof of the genuine app doesn't count needs a
 share-sheet list. To edit the group's list, use `--share` with
 `ck callosum expose add|remove ... --operation <operation>` (`expose show` lists
 it by group); add the operation to regular exposure first.
@@ -650,6 +652,8 @@ effect:
 - recording a verified phone release build with `pair --qr --attest`;
 - setting a missing device class with `roster set-class`;
 - adding access for a verified device with `expose add` or `peer set-profile`;
+- adding access for devices that another computer will add with `expose add`
+  or `remote-pair set-profile`;
 - turning a sharing switch on;
 - approving a new device joining your account;
 - letting another computer add phones or desktop apps to this one
@@ -947,7 +951,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>)`:
   adds an entry to a permission group, or removes one. `add` creates a group
   if it doesn't exist. The CortexKit service asks before adding access for verified
-  devices. Removing the last entry leaves the group empty.
+  devices or devices that another computer will add. Removing the last entry
+  leaves the group empty.
 - `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --add-classes <class,…> | --off]`:
   lets a paired computer add phones, desktop apps and your other computers to this
   one, or only the classes you name. `--add-classes` keeps what you allowed before.
@@ -958,7 +963,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   add to another computer and the groups used for remote pairings to this one.
 - `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear)`:
   chooses the permission group used when this computer receives a remote
-  pairing of that class. Clearing it disables remote pairing for that class.
+  pairing of that class. To choose a group that gives more access, verify it's
+  you. Clearing it disables remote pairing for that class and doesn't ask.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
 - `ck callosum vault-hold clear <device>`: lets a phone or desktop app added

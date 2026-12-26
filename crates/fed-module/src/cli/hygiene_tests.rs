@@ -246,6 +246,17 @@ fn expose_add_reports_profile_creation_and_device_use() {
             &serde_json::json!({"changed":true,"created":created,"devices":devices}), &mut output).unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), expected);
     }
+    let mut output = Vec::new();
+    write_expose_edit_result(
+        "add",
+        "mobile",
+        "stub",
+        ("tool", "echo"),
+        &serde_json::json!({"changed":true,"devices":[],"used_for_future_devices":true}),
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "Added tool stub/echo to profile mobile.\nProfile mobile is used by devices that another computer adds.\n");
 }
 
 #[test]

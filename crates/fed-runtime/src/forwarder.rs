@@ -114,6 +114,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::SHARING_SET_OPERATION,
     crate::trust_management::SET_CLASS,
     crate::trust_management::SET_PROFILE,
+    crate::trust_management::SET_FUTURE_PROFILE,
     crate::trust_management::EXPOSE_EDIT,
     crate::runtime::device_access::READ,
     crate::runtime::device_access::WATCH,

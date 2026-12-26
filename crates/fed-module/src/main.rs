@@ -432,8 +432,13 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: fed_module::trust_management::SET_FUTURE_PROFILE.into(),
+                    description: Some("Set the group for future remote pairings; widening access requires operator approval.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: fed_module::trust_management::EXPOSE_EDIT.into(),
-                    description: Some("Edit a permission group's exposure; widening paired devices' access requires operator approval.".into()),
+                    description: Some("Edit a permission group's exposure; widening access for paired or future devices requires operator approval.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2195,6 +2200,7 @@ impl ModuleHandler for FedModuleHandler {
             }
             trust_management::SET_CLASS
             | trust_management::SET_PROFILE
+            | trust_management::SET_FUTURE_PROFILE
             | trust_management::EXPOSE_EDIT => {
                 let key = self
                     .state

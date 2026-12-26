@@ -387,12 +387,13 @@ Run on the confirming computer. Use names or full fingerprints for the target co
 
 On the confirming computer, approve an offer to pair an already paired phone or app with the eligible computers. Choose the device by name or full fingerprint. Prints the result each computer reported."),
         ("remote-pair", "devices") => ("remote-pair devices", "\n\nList phones and apps available for remote pairing, and this computer's remote pairing profiles."),
-        ("remote-pair", "set-profile") => ("remote-pair set-profile", " --class phone|app (--profile <name> | --clear) [--store <store-path>]
+        ("remote-pair", "set-profile") => ("remote-pair set-profile", " --class phone|app (--profile <name> | --clear)
 
   --class <phone|app>     Choose which device class the profile applies to.
   --profile <name>        Choose the access profile for future pairings in that class.
   --clear                 Clear the profile for that class.
-  --store <store-path>    Use this store instead of the default."),
+
+To choose a group that gives more access, verify it's you."),
         ("remote-pair", _) => ("remote-pair", " <command>
 
   allow         Allow or revoke remote pairing on the target computer.
