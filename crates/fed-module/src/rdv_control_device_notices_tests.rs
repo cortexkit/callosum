@@ -341,7 +341,7 @@ async fn replay_after_record_before_ack_is_reacked_but_logged_once() {
         .filter(|line| line.contains("notice-reconnect"))
         .collect();
     assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0], "a new device is waiting for approval; review it with `ck callosum devices list` name=\"notice-reconnect computer\" detail=\"code 8770-3785-4794\"");
+    assert_eq!(logs[0], "a new device is waiting for approval; review it with `ck callosum devices list` name=\"notice-reconnect computer\"");
     assert!(!logs[0].contains('\n'));
     drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
