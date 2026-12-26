@@ -1928,6 +1928,13 @@ where
         if replaced {
             self.learn_refused_renewal(lease).await;
         }
+        if held.renew_retry_delay != LOST_RETRY_INITIAL {
+            // A try before this one failed. The router may have opened a port for
+            // it and answered too late, so nobody knows that port to close it.
+            self.client
+                .remove_stale_tcp(external_port, internal_addr)
+                .await;
+        }
         if port_changed {
             self.retry_deletes(now).await;
         }
