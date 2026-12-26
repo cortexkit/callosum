@@ -1467,6 +1467,9 @@ struct ScopeApplyCall {
     end: Vec<ScopeEnd>,
 }
 
+/// The refusal code for a record, or `None` to accept it.
+type ScopeVerdict = Box<dyn Fn(&ScopeRecord) -> Option<&'static str> + Send>;
+
 #[derive(Default)]
 struct ScriptedScopeControl {
     calls: StdMutex<Vec<ScopeApplyCall>>,
@@ -1477,6 +1480,8 @@ struct ScriptedScopeControl {
     apply_generations: StdMutex<Vec<u64>>,
     sync_refusal: StdMutex<Option<subc_client_rs::ScopeCallError>>,
     apply_refusal: StdMutex<Option<subc_client_rs::ScopeCallError>>,
+    /// Asked once for each record that arrives. Without it, all are accepted.
+    verdict: StdMutex<Option<ScopeVerdict>>,
     /// Holds the next `scope.apply` before it answers: the first sender is
     /// told it arrived, and it answers once the receiver is released.
     park_next_apply: StdMutex<
@@ -1560,17 +1565,30 @@ async fn scope_busy_backoff_caps_delay_and_total_wait() {
 }
 
 impl ScriptedScopeControl {
-    fn record_results(records: &[ScopeRecord]) -> Vec<ScopeRecordResult> {
+    /// Judges the records and holds the accepted ones.
+    fn take(&self, records: &[ScopeRecord]) -> Vec<ScopeRecordResult> {
+        let verdict = self.verdict.lock().unwrap();
+        let mut live = self.live.lock().unwrap();
         records
             .iter()
-            .map(|record| ScopeRecordResult {
-                scope_ref: record.scope_ref.clone(),
-                scope_epoch: record.scope_epoch,
-                outcome: ScopeRecordOutcome::Created,
-                code: None,
-                message: None,
-                version: Some(1),
-                parent_state: None,
+            .map(|record| {
+                let code = verdict.as_ref().and_then(|verdict| verdict(record));
+                if code.is_none() {
+                    live.insert(record.scope_ref.clone(), record.clone());
+                }
+                ScopeRecordResult {
+                    scope_ref: record.scope_ref.clone(),
+                    scope_epoch: record.scope_epoch,
+                    outcome: if code.is_some() {
+                        ScopeRecordOutcome::Refused
+                    } else {
+                        ScopeRecordOutcome::Created
+                    },
+                    code: code.map(str::to_owned),
+                    message: code.map(|_| format!("not epoch {}", record.scope_epoch)),
+                    version: Some(1),
+                    parent_state: None,
+                }
             })
             .collect()
     }
@@ -1587,12 +1605,9 @@ impl FederatedScopeControl for ScriptedScopeControl {
         if let Some(error) = self.sync_refusal.lock().unwrap().take() {
             return Err(error);
         }
-        *self.live.lock().unwrap() = records
-            .iter()
-            .map(|record| (record.scope_ref.clone(), record.clone()))
-            .collect();
+        self.live.lock().unwrap().clear();
         Ok(ScopeSyncAck {
-            results: Self::record_results(&records),
+            results: self.take(&records),
         })
     }
 
@@ -1624,10 +1639,8 @@ impl FederatedScopeControl for ScriptedScopeControl {
         {
             return Err(subc_client_rs::ScopeCallError::ConnectionClosed);
         }
+        let results = self.take(&upsert);
         let mut live = self.live.lock().unwrap();
-        for record in &upsert {
-            live.insert(record.scope_ref.clone(), record.clone());
-        }
         let end_results = end
             .iter()
             .map(|end| {
@@ -1653,9 +1666,74 @@ impl FederatedScopeControl for ScriptedScopeControl {
             return Err(subc_client_rs::ScopeCallError::ConnectionClosed);
         }
         Ok(ScopeApplyAck {
-            results: Self::record_results(&upsert),
+            results,
             end_results,
         })
+    }
+}
+
+/// A runtime over the store of `scopes`, which no session uses.
+fn scope_test_runtime(scopes: &FederatedScopes, directory: &std::path::Path) -> RendezvousRuntime {
+    let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+    let profile = Profile::parse(
+        r#"{"device_key_path":"unused","peers":[]}"#,
+        keypair.public(),
+    )
+    .unwrap();
+    let shared = Shared::for_test(keypair, profile, Arc::clone(&scopes.store), directory);
+    RendezvousRuntime::new(
+        Arc::new(shared),
+        AcceptRouter::new(Arc::clone(&scopes.store)),
+    )
+}
+
+/// An eviction whose route close hangs gives its claim up while a
+/// reconciliation waits for the daemon. That must not end the process.
+#[tokio::test]
+async fn a_reconciliation_starts_over_once_if_a_claim_is_given_up_meanwhile() {
+    for (changes, succeeds) in [(1, true), (2, false)] {
+        let (mut scopes, mut harness, directory) = scope_test_manager("scope-start-over").await;
+        let control = Arc::new(ScriptedScopeControl::default());
+        Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+        let peer = seed_scope_test_peer(&scopes, &directory);
+        // The base has another name than the runtime knows, so it changes.
+        seed_scope_test_base(&scopes, &control, peer, None).await;
+        let stuck = seed_scope_test_claim(&scopes, &control, peer, "stuck", None).await;
+        let runtime = scope_test_runtime(&scopes, &directory);
+
+        let left = StdMutex::new(changes);
+        let weak = Arc::downgrade(&scopes);
+        *control.verdict.lock().unwrap() = Some(Box::new(move |_: &ScopeRecord| {
+            let mut left = left.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                // What `finish_eviction` does at its bound.
+                let scopes = weak.upgrade().unwrap();
+                let mut state = scopes.state.lock().unwrap();
+                if let Some(scope) = state.claims.remove(&stuck) {
+                    state.uncertain_claims.insert(stuck.clone(), scope.record);
+                }
+                state.revision += 1;
+            }
+            None
+        }));
+        let result = scopes.reconcile(&runtime, None, false).await;
+        assert_eq!(result.is_ok(), succeeds, "{result:?}");
+        {
+            let state = scopes.state.lock().unwrap();
+            assert!(state.applying_peers.is_empty());
+            if succeeds {
+                assert!(state.claims.is_empty() && state.uncertain_claims.is_empty());
+                let base = &state.bases[&peer].record;
+                assert!(base.scope_epoch > 1);
+                let live = control.live.lock().unwrap();
+                assert_eq!(live.get(&base.scope_ref), Some(base));
+                assert_eq!(live.len(), 1, "the claim's scope has ended");
+            }
+        }
+        drop((runtime, scopes));
+        harness.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
 

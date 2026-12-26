@@ -2634,8 +2634,7 @@ impl FederatedScopes {
     }
 
     /// Bring the daemon's federated base scopes in line with the roster.
-    /// Holds `control` throughout, so no other scope change interleaves; the
-    /// state lock is taken only for bookkeeping between awaits.
+    /// Holds `control` throughout, so no other scope change interleaves.
     async fn reconcile(
         &self,
         runtime: &RendezvousRuntime,
@@ -2643,7 +2642,32 @@ impl FederatedScopes {
         full: bool,
     ) -> Result<(), String> {
         let order = self.control.lock().await;
-        self.cleanup_uncertain_claims(&order).await;
+        let Some(marks) = self.reconcile_pass(&order, runtime, profile, full).await? else {
+            return Ok(());
+        };
+        // An eviction whose route close hangs gives its claim up without
+        // `control`, because it must not wait for a daemon call. So the pass
+        // starts over with the state as it is now. The daemon already has the
+        // new epochs, so the calls of the peers concerned go on waiting.
+        let overtaken = self.reconcile_pass(&order, runtime, profile, full).await?;
+        drop(marks);
+        match overtaken {
+            None => Ok(()),
+            Some(_) => Err("federated scope state changed during reconciliation".into()),
+        }
+    }
+
+    /// One pass of [`Self::reconcile`]. The state lock is taken only for
+    /// bookkeeping between awaits. If the state changed meanwhile, the pass
+    /// commits nothing and returns its marks.
+    async fn reconcile_pass(
+        &self,
+        order: &tokio::sync::MutexGuard<'_, ()>,
+        runtime: &RendezvousRuntime,
+        profile: Option<&Profile>,
+        full: bool,
+    ) -> Result<Option<ApplyingMarks<'_>>, String> {
+        self.cleanup_uncertain_claims(order).await;
         let names = {
             let mut state = self.lock_state()?;
             self.close_idle_routes(&mut state)?;
@@ -2808,7 +2832,7 @@ impl FederatedScopes {
                 },
             );
         }
-        self.fit_base_budget(&order, &mut bases).await?;
+        self.fit_base_budget(order, &mut bases).await?;
         let (upsert, end, mut retired, marks, planned) = {
             let mut state = self.lock_state()?;
             let changed_peers: Vec<PublicKey> = bases
@@ -2876,10 +2900,10 @@ impl FederatedScopes {
             (upsert, end, retired, marks, planned)
         };
         let results = if full {
-            self.sync_scopes_held(&order, upsert.clone()).await?.results
+            self.sync_scopes_held(order, upsert.clone()).await?.results
         } else if !upsert.is_empty() || !end.is_empty() {
             let reply = self
-                .apply_scopes_held(&order, upsert.clone(), end.clone())
+                .apply_scopes_held(order, upsert.clone(), end.clone())
                 .await?;
             if reply.end_results.len() != end.len() {
                 return Err("scope reply did not account for every federated end".into());
@@ -2925,7 +2949,7 @@ impl FederatedScopes {
         };
         if !refused_ends.is_empty() {
             let reply = self
-                .apply_scopes_held(&order, vec![], refused_ends.clone())
+                .apply_scopes_held(order, vec![], refused_ends.clone())
                 .await?;
             check_results(&reply.results, 0)?;
             if reply.end_results.len() != refused_ends.len() {
@@ -2950,7 +2974,7 @@ impl FederatedScopes {
         waiting.retain(|key| bases.contains_key(key));
         let mut state = self.lock_state()?;
         if state.revision != planned {
-            return Err("federated scope state changed during reconciliation".into());
+            return Ok(Some(marks));
         }
         state.claims.retain(|(peer, _), _| !retired.contains(peer));
         state
@@ -2974,7 +2998,7 @@ impl FederatedScopes {
         drop(state);
         // Clearing the marks wakes every waiting call.
         drop(marks);
-        Ok(())
+        Ok(None)
     }
 
     /// Give the provider permission to open onward scoped routes only to Cingulate
