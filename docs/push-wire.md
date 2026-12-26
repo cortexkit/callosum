@@ -3238,8 +3238,8 @@ each change, and ends after a terminal state. An unknown id receives
 | --- | --- | --- |
 | `waiting_for_device` | | Nothing to reach yet (dialer), or waiting to be dialed (acceptor) |
 | `connecting` | | An attempt is under way; no code yet |
-| `code` | `code` (`"NNN NNN"`), `confirm_by_ms`, `also_pairs` | Compare this code; both operators must answer by `confirm_by_ms`, 120 s after the claim |
-| `peer_confirmed` | `code`, `confirm_by_ms`, `also_pairs` | The other computer's operator said the codes match |
+| `code` | `code` (`"NNN NNN"`), `confirm_by_ms`, `also_pairs` | Compare this code; this operator must answer by `confirm_by_ms`, at first 120 s after the claim. After this operator's own yes, the same `code` comes once more with a later `confirm_by_ms`: the time that the other computer now has. Show that time; don't ask again |
+| `peer_confirmed` | `code`, `confirm_by_ms`, `also_pairs` | The other computer's operator said the codes match. `confirm_by_ms` starts anew then: this operator has 120 s from that yes |
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |

@@ -20,7 +20,7 @@
 use super::*;
 use fed_core::cpair::{Role, CONFIRM_DEADLINE_MS, WINDOW_LIFETIME_MS};
 
-/// How long past the confirmation deadline an owned or consumed window waits
+/// How long past the latest confirmation deadline an owned or consumed window waits
 /// before a store sweep fails it. The session ends it at the deadline itself;
 /// the sweep only catches a session that died without saying so.
 const SWEEP_SLACK_MS: u64 = 5_000;
@@ -349,7 +349,8 @@ fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
         CpairState::Open | CpairState::Held => row.expires_at_ms <= now,
         CpairState::Owned | CpairState::Consumed => row
             .claimed_at_ms
-            .is_none_or(|claimed| claimed + CONFIRM_DEADLINE_MS + SWEEP_SLACK_MS <= now),
+            // The store doesn't know when the first yes came, so it allows both waits.
+            .is_none_or(|claimed| claimed + 2 * CONFIRM_DEADLINE_MS + SWEEP_SLACK_MS <= now),
         _ => false,
     };
     if due {
@@ -902,6 +903,9 @@ impl FedStore {
     /// other computers.
     /// If the daemon's question said so (`prompt`), the first app that it adds
     /// within ten minutes starts without the vault hold.
+    ///
+    /// The deadline is counted from the claim here. [`Self::cpair_grant_with_device`]
+    /// counts it from the first yes.
     #[allow(clippy::too_many_arguments)]
     pub fn cpair_grant<Allows: Into<PairingAllows>>(
         &self,
@@ -926,9 +930,14 @@ impl FedStore {
             allows,
             now,
             None,
+            None,
         )
     }
 
+    /// [`Self::cpair_grant`], which also stores the row of this computer in the new
+    /// pairing (`device`). `first_yes_ms` is when the first of the two operators said
+    /// that the codes match; the confirmation deadline starts anew there. A first yes
+    /// after the claim's own deadline doesn't count.
     #[allow(clippy::too_many_arguments)]
     pub fn cpair_grant_with_device<Allows: Into<PairingAllows>>(
         &self,
@@ -942,6 +951,7 @@ impl FedStore {
         allows: Allows,
         now: u64,
         device: Option<(PublicKey, &str)>,
+        first_yes_ms: Option<u64>,
     ) -> Result<CpairGrantOutcome, StoreError> {
         let allows = allows.into();
         let mut journal = match lock_roster_retirement_journal(self.data_dir()) {
@@ -971,10 +981,12 @@ impl FedStore {
                 // Already cancelled, replaced or ended: nothing to end here.
                 return Ok(Err("the window was cancelled, replaced or ended"));
             }
-            if row
-                .claimed_at_ms
-                .is_none_or(|claimed| claimed + CONFIRM_DEADLINE_MS <= now)
-            {
+            let waits_since = row.claimed_at_ms.map(|claimed| {
+                first_yes_ms
+                    .filter(|yes| *yes < claimed + CONFIRM_DEADLINE_MS)
+                    .map_or(claimed, |yes| yes.max(claimed))
+            });
+            if waits_since.is_none_or(|since| since + CONFIRM_DEADLINE_MS <= now) {
                 end_window(tx, &row, CpairState::Expired, "here", now)?;
                 return Ok(Err("the confirmation deadline passed"));
             }

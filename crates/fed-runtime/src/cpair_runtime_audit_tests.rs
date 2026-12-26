@@ -277,6 +277,55 @@ async fn the_grant_transaction_rechecks_the_deadline_with_a_fresh_clock() {
     assert_eq!(a.roster(b.key()), None);
 }
 
+/// The second person has the whole time again from the first one's yes, but no more
+/// than that, and a yes that came too late starts nothing anew. Meanwhile no sweep
+/// takes the window for a forgotten one.
+#[tokio::test]
+async fn the_grant_counts_the_deadline_from_the_first_yes() {
+    for (yes_after, now_after, granted) in [
+        (Some(110_000), 130_000, true),
+        (Some(110_000), 231_000, false),
+        (Some(121_000), 122_000, false),
+        (None, 121_000, false),
+    ] {
+        let (a, b) = pair().await;
+        let claimed = now_ms() - now_after;
+        let window = a
+            .store
+            .cpair_open(a.key(), b.key(), claimed)
+            .unwrap()
+            .unwrap();
+        let (id, generation) = (window.id, window.generation);
+        assert!(a
+            .store
+            .cpair_take_ownership(id, generation, "a1", None, claimed)
+            .unwrap());
+        assert!(a.store.cpair_consume(id, generation, "a1").unwrap());
+        let outcome = a
+            .store
+            .cpair_grant_with_device(
+                id,
+                generation,
+                "a1",
+                b.key(),
+                &a.mid,
+                &b.mid,
+                "prompt",
+                false,
+                now_ms(),
+                None,
+                yes_after.map(|after: u64| claimed + after),
+            )
+            .unwrap();
+        let case = format!("yes after {yes_after:?} ms, grant after {now_after} ms");
+        assert_eq!(outcome == CpairGrantOutcome::Granted, granted, "{case}");
+        assert_eq!(a.roster(b.key()).is_some(), granted, "{case}");
+        if !granted {
+            assert_eq!(a.window(id).state, CpairState::Expired, "{case}");
+        }
+    }
+}
+
 // ---- 5. opens are serialized ----
 
 /// An older open that finishes after a newer one never retires the newer

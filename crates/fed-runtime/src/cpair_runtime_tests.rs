@@ -1262,24 +1262,40 @@ async fn two_computers_pair_end_to_end_over_loopback() {
     let is_code = |state: &WatchState| matches!(state, WatchState::Code { .. });
     let code_a = a.wait_status(id_a, is_code).await;
     let code_b = b.wait_status(id_b, is_code).await;
-    let (WatchState::Code { code: ca, .. }, WatchState::Code { code: cb, .. }) = (&code_a, &code_b)
+    let (
+        WatchState::Code {
+            code: ca,
+            confirm_by_ms: by_a,
+            ..
+        },
+        WatchState::Code {
+            code: cb,
+            confirm_by_ms: by_b,
+            ..
+        },
+    ) = (code_a, code_b)
     else {
         unreachable!()
     };
     assert_eq!(ca, cb, "both screens show the same code");
 
+    // The first yes starts the clock anew on both screens. Without a pause both times
+    // could be the same millisecond.
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(matches!(
         confirm(&b, id_b, true).await,
         subc_client_rs::HandlerOutcome::Response(_)
     ));
-    assert!(matches!(
-        a.wait_status(id_a, |state| matches!(
-            state,
-            WatchState::PeerConfirmed { .. }
-        ))
-        .await,
-        WatchState::PeerConfirmed { .. }
-    ));
+    a.wait_status(id_a, |state| {
+        matches!(state, WatchState::PeerConfirmed { code, confirm_by_ms, .. }
+            if *code == ca && *confirm_by_ms > by_a)
+    })
+    .await;
+    b.wait_status(id_b, |state| {
+        matches!(state, WatchState::Code { code, confirm_by_ms, .. }
+            if *code == cb && *confirm_by_ms > by_b)
+    })
+    .await;
     assert!(matches!(
         confirm(&a, id_a, true).await,
         subc_client_rs::HandlerOutcome::Response(_)

@@ -93,8 +93,10 @@ pub enum WatchState {
     WaitingForDevice,
     /// An attempt is under way but no code is shown yet.
     Connecting,
-    /// The code to compare, rendered `NNN NNN`, and when the 120 s
-    /// confirmation deadline from the claim ends.
+    /// The code to compare, rendered `NNN NNN`, and when the confirmation
+    /// deadline ends: 120 s after the claim, and after the first yes 120 s after
+    /// that. If this computer's operator is the first, the same code comes again
+    /// with the later time.
     ///
     /// `also_pairs` names this computer's other computers: it introduces the
     /// new one to them (fed-wire §3.12). It's missing if there are none.
@@ -1586,7 +1588,8 @@ fn mid_bytes(id: &MachineId) -> Option<MidBytes> {
 /// exchange is enforced here: the ownership compare-and-set (rule 2), the
 /// durable consume before the nonce or reveal is sent (rule 3), fresh nonces
 /// (rule 1), the commitment and equal-nonce checks, Strictness, and the
-/// 120 s confirmation deadline from the claim.
+/// confirmation deadline: 120 s from the claim, and once more 120 s from the
+/// first yes.
 pub(crate) async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send>(
     hub: Arc<CpairHub>,
     stream: S,
@@ -1631,8 +1634,25 @@ struct Exchange {
     code: String,
     confirm_by_ms: u64,
     deadline: Instant,
+    /// When the first of the two operators said that the codes match.
+    first_yes_ms: Option<u64>,
     peer_mid: MidBytes,
     own_mid: MachineId,
+}
+
+impl Exchange {
+    /// One operator said that the codes match. If the other hasn't yet, it gets
+    /// the whole time again: a yes can need a password first. A longer wait gives
+    /// a man in the middle nothing, because its one guess was over when the code
+    /// was shown.
+    fn said_yes(&mut self) {
+        if self.first_yes_ms.is_none() {
+            let now = now_ms();
+            self.first_yes_ms = Some(now);
+            self.confirm_by_ms = now + CONFIRM_DEADLINE_MS;
+            self.deadline = Instant::now() + Duration::from_millis(CONFIRM_DEADLINE_MS);
+        }
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
@@ -1830,6 +1850,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 code,
                 confirm_by_ms,
                 deadline,
+                first_yes_ms: None,
                 peer_mid: mid_r,
                 own_mid,
             },
@@ -1996,6 +2017,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 code,
                 confirm_by_ms,
                 deadline,
+                first_yes_ms: None,
                 peer_mid: mid_i,
                 own_mid,
             },
@@ -2014,7 +2036,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
     }
 
     /// Show the code, collect both answers, and grant only on both "match".
-    async fn confirm(&mut self, exchange: Exchange, cancel: CancellationToken) {
+    async fn confirm(&mut self, mut exchange: Exchange, cancel: CancellationToken) {
         let (sender, mut answers) = oneshot::channel();
         if let Some(live) = self.hub.live_window(self.id) {
             *live.answer.lock().unwrap_or_else(|p| p.into_inner()) = Some(sender);
@@ -2030,14 +2052,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 name,
             })
             .collect::<Vec<_>>();
-        self.hub.publish(
-            self.id,
-            WatchState::Code {
-                code: exchange.code.clone(),
-                confirm_by_ms: exchange.confirm_by_ms,
-                also_pairs: also_pairs.clone(),
-            },
-        );
+        let show_code = |exchange: &Exchange| WatchState::Code {
+            code: exchange.code.clone(),
+            confirm_by_ms: exchange.confirm_by_ms,
+            also_pairs: also_pairs.clone(),
+        };
+        self.hub.publish(self.id, show_code(&exchange));
         tracing::info!(target: "runtime", window_id = self.id,
             "showing the code of a computer pairing; waiting up to 120 s for both operators");
         let mut local = None;
@@ -2080,6 +2100,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                                 return self.end(None, CpairState::Failed, "peer_failed").await;
                             }
                             local = Some((confirmed_with, allows));
+                            exchange.said_yes();
+                            if !peer_confirmed {
+                                self.hub.publish(self.id, show_code(&exchange));
+                            }
                         }
                         Some(OperatorAnswer::NoMatch) => {
                             self.send(CpairFrame::Confirm { matched: false }).await;
@@ -2102,6 +2126,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                         return self.end(None, CpairState::Declined, "peer").await;
                     }
                     peer_confirmed = true;
+                    exchange.said_yes();
                     if local.is_none() {
                         self.hub.publish(
                             self.id,
@@ -2152,7 +2177,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 exchange.own_mid.clone(),
                 confirmed_with,
                 allows,
-                exchange.deadline,
+                exchange,
                 &cancel,
             )
             .await;
@@ -2268,7 +2293,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         own_mid: MachineId,
         confirmed_with: &'static str,
         allows: PairingAllows,
-        deadline: Instant,
+        exchange: &Exchange,
         cancel: &CancellationToken,
     ) -> GrantWait {
         let store = Arc::clone(&self.hub.store);
@@ -2278,9 +2303,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         if cancel.is_cancelled() {
             return GrantWait::Cancelled;
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= exchange.deadline {
             return GrantWait::Deadline;
         }
+        let first_yes_ms = exchange.first_yes_ms;
         let own = self.hub.config.get().map(|config| config.keypair.public());
         let granted = crate::blocking::run_blocking("pairing grant", move || {
             store.cpair_grant_with_device(
@@ -2294,6 +2320,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 allows,
                 now_ms(),
                 own.map(|own| (own, name.as_str())),
+                first_yes_ms,
             )
         })
         .await;

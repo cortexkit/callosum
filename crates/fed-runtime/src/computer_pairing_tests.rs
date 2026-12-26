@@ -1175,7 +1175,7 @@ async fn ceremony_cases() -> Vec<Case> {
         window,
         WatchState::PeerConfirmed {
             code: "082 917".into(),
-            confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            confirm_by_ms: SAMPLE_NOW_MS + 165_000,
             also_pairs: vec![],
         },
     );

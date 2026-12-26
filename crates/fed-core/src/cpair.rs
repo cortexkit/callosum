@@ -49,7 +49,8 @@ pub const CODE_MODULUS: u64 = 1_000_000;
 pub const CPAIR_HEADER_MAX: usize = 512;
 /// A window's lifetime from opening.
 pub const WINDOW_LIFETIME_MS: u64 = 300_000;
-/// Time allowed for both operators to answer, measured from the claim.
+/// Time allowed for the first operator to say that the codes match, measured from
+/// the claim. The other one then has as long again from that yes.
 pub const CONFIRM_DEADLINE_MS: u64 = 120_000;
 
 pub type HandshakeHash = [u8; HASH_LEN];
