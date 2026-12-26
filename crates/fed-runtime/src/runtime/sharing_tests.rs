@@ -191,17 +191,25 @@ async fn a_failed_read_of_a_computers_switches_is_tried_again() {
         harness.admission.lock_state().roster_entry = Some(entry.clone());
     };
     publish(&paired);
-    let allowed = || {
+    let answer = |module| {
         harness
             .admission
-            .final_start(
+            .final_start_checked(
                 session.peer(),
                 CallSurfaceKind::Management,
-                "ckbus",
+                module,
                 signup,
                 &harness.admission.authority_snapshot(),
             )
-            .is_some()
+            .err()
+    };
+    let allowed = || answer("ckbus").is_none();
+    // The switches count as unknown, and not as off: a computer that hears "not shared"
+    // can throw away what the switch let it keep.
+    let unknown = || {
+        assert_eq!(answer("ckbus"), Some("fed_not_ready"));
+        assert_eq!(answer("astrocyte"), Some("fed_not_ready"));
+        assert_eq!(answer("notes"), Some("fed_not_exposed"));
     };
     let sharing = &f.shared.sharing;
     let retry = || {
@@ -214,8 +222,11 @@ async fn a_failed_read_of_a_computers_switches_is_tried_again() {
     assert!(sharing
         .register(&f.shared.store, peer, &harness.admission)
         .is_err());
+    unknown();
     assert!(retry(), "the table is still away");
-    assert!(!allowed());
+    // Another list of modules changes nothing about it.
+    install(&f, &[hub_entry(&[signup]), entry("notes", &[signup], None, true)]);
+    unknown();
     db.execute_batch("ALTER TABLE peer_sharing_away RENAME TO peer_sharing")
         .unwrap();
 
@@ -224,7 +235,7 @@ async fn a_failed_read_of_a_computers_switches_is_tried_again() {
     previous.roster_version += 1;
     publish(&previous);
     assert!(retry());
-    assert!(!allowed());
+    unknown();
 
     publish(&paired);
     assert!(!retry());
@@ -574,8 +585,23 @@ async fn spending_figures_stays_dormant_and_holds_added_operations_for_review() 
     assert!(!allowed(read));
     assert!(!allowed(extra));
     install(&f, &[]);
-    assert_dormant();
+    assert_not_running(&harness.admission, session.peer(), "astrocyte", read);
     harness.cleanup();
+}
+
+/// The module isn't in the list of running modules, so nobody knows whether it shares
+/// this. "Not shared" would be a definite answer, and the asking computer keeps to it.
+fn assert_not_running(admission: &Arc<PeerAdmission>, peer: &Peer, module: &str, operation: &str) {
+    let snapshot = admission.authority_snapshot();
+    assert!(snapshot.module_unavailable(module));
+    let answer = admission.final_start_checked(
+        peer,
+        CallSurfaceKind::Management,
+        module,
+        operation,
+        &snapshot,
+    );
+    assert_eq!(answer.err(), Some("fed_not_ready"));
 }
 
 #[tokio::test]
@@ -678,8 +704,24 @@ async fn backup_join_sharing_stays_dormant_and_only_grants_fixed_operations_auto
         assert_eq!(allowed(status), expected);
         assert_eq!(allowed(extra), expected);
     }
+    // The person switched it off, which stays an answer without the module.
     install(&f, &[]);
     assert_dormant();
+    assert!(f
+        .shared
+        .store
+        .sharing_set(
+            peer,
+            "engram",
+            "backup-join",
+            Some(&BTreeSet::from([join.into(), status.into()]))
+        )
+        .unwrap());
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    assert_not_running(&harness.admission, session.peer(), "engram", join);
     harness.cleanup();
 }
 
@@ -1066,7 +1108,7 @@ async fn catalog_restart_samples_keep_named_share_offered_but_refuse_routes() {
 }
 
 #[tokio::test]
-async fn catalog_restart_samples_automatic_shares_are_retryable_without_unavailable_flag() {
+async fn catalog_restart_samples_automatic_shares_are_retryable() {
     check_restart_share(
         "prefrontal",
         "alfonso-coordination",
@@ -1204,7 +1246,7 @@ async fn check_restart_share(module: &str, share_id: &str, watch: &str, query: &
                 sends
             );
             let live = harness.admission.authority_snapshot();
-            assert_eq!(live.module_unavailable(module), module == "sample-reader");
+            assert!(live.module_unavailable(module));
             assert!(!live.profile_grants(
                 session.peer(),
                 CallSurfaceKind::Management,
