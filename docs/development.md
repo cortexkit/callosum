@@ -174,8 +174,9 @@ CK_CALLOSUM_WRITE_DOCTOR_MANIFEST=1 cargo test --locked -p fed-runtime --lib \
   doctor::tests::doctor_manifest_is_fresh -- --exact
 ```
 
-Without the environment variable, the same test regenerates in memory and
-byte-compares the checked-in file. Review the resulting template and digest
+A path instead of `1` writes the manifest there, for a build server whose jobs can't
+change the checkout. Without the environment variable, the same test regenerates in
+memory and byte-compares the checked-in file. Review the resulting template and digest
 changes before committing them.
 
 ## Vendored cross-repo vectors: drift check

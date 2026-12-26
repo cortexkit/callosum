@@ -719,10 +719,11 @@ fn doctor_manifest_is_fresh() {
             .unwrap();
     let expected = generated.to_canonical_bytes().unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fed-module/doctor-manifest.json");
-    if std::env::var_os("CK_CALLOSUM_WRITE_DOCTOR_MANIFEST").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
-        fs::write(&path, &expected).unwrap();
+    match std::env::var_os("CK_CALLOSUM_WRITE_DOCTOR_MANIFEST") {
+        Some(value) if value == "1" => fs::write(&path, &expected).unwrap(),
+        // Some build servers don't let a job change the files of the checkout.
+        Some(elsewhere) => return fs::write(elsewhere, &expected).unwrap(),
+        None => {}
     }
     let checked_in = fs::read(&path).unwrap();
     assert_eq!(
