@@ -16,10 +16,11 @@ run_gate() {
         echo "FAIL  $name ($((SECONDS - start))s, exit $status; log: $log)"
         touch "$log_dir/$name.failed"
         # Remote gate logs are gone once the job ends, so print what explains
-        # the failure: every test panic with the lines after it (a rig
-        # post-mortem can be longer than the tail), then the tail.
+        # the failure: every test panic with the lines after it, then the end of
+        # the log. The end is long because a failed daemon test writes the logs
+        # of all its programs there, and they name the reason.
         grep -E -A8 "panicked at|^---- .* stdout ----" "$log" | head -200 >&2
-        tail -40 "$log" >&2
+        tail -c 400000 "$log" >&2
     fi
     return "$status"
 }
