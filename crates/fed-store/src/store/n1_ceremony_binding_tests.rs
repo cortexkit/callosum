@@ -180,7 +180,8 @@ mod tests {
 
     /// Every ceremony stamps its row from the store-wide sequence, starting at 1
     /// (a never-paired row reads 0), and the values keep rising across a retire
-    /// and re-pair of the SAME key, where `roster_version` restarts at 1.
+    /// and re-pair of the SAME key. `roster_version` goes on there, too, but only
+    /// as long as its store remembers the row, so it can't serve as this fence.
     #[test]
     fn ceremony_counter_comes_from_the_sequence_and_rises_across_retire_and_repair() {
         let temp = temp_dir("counter");
@@ -196,9 +197,7 @@ mod tests {
         retire(&store, first);
         assert_eq!(binding(&store, first), None);
         pair(&store, first, None);
-        // The re-pair's insert arm restarts the version, which is exactly why the
-        // version cannot serve as this fence.
-        assert_eq!(roster_version(&store, first), 1);
+        assert_eq!(roster_version(&store, first), 2);
         assert_eq!(binding(&store, first), Some((None, 3)));
 
         // A re-pair of a live row takes the next value too.

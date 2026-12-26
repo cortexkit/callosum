@@ -59,18 +59,19 @@ async fn a_device_that_does_not_answer_does_not_hold_up_the_others() {
     );
     let left = leaving.peer.public_key;
     assert_eq!(result, Err((vec![left.fingerprint()], false)));
-    let peers = runtime.peers.lock().unwrap();
-    assert_eq!(peers.len(), 3);
-    assert!(peers[&left].withdrawing);
-    for key in [discovered.peer.public_key, new.public_key] {
-        assert_eq!(peers[&key].origin, PeerOrigin::StaticProfile);
-        assert!(!peers[&key].withdrawing);
+    {
+        let peers = runtime.peers.lock().unwrap();
+        assert_eq!(peers.len(), 3);
+        assert!(peers[&left].withdrawing);
+        for key in [discovered.peer.public_key, new.public_key] {
+            assert_eq!(peers[&key].origin, PeerOrigin::StaticProfile);
+            assert!(!peers[&key].withdrawing);
+        }
+        assert!(!Arc::ptr_eq(
+            &peers[&discovered.peer.public_key].admission,
+            &discovered.admission
+        ));
     }
-    assert!(!Arc::ptr_eq(
-        &peers[&discovered.peer.public_key].admission,
-        &discovered.admission
-    ));
-    drop(peers);
     runtime.shared.shutdown.cancel();
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop((leaving, discovered, runtime));

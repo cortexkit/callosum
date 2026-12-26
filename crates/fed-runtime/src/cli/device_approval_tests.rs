@@ -4238,7 +4238,8 @@ mod join_flow {
             assert_eq!(code, "fed_target_unavailable");
             assert_eq!(h.context.secrets.sign_in_fault(), Ok(None));
             let mut other = active().account_signing_key;
-            other.ed25519_pubkey_hex = ed25519_hex(7);
+            other.ed25519_pubkey_hex = ed25519_hex(8);
+            assert_ne!(other, active().account_signing_key);
             store
                 .set_sign_in_fields(&[
                     ("account_signing_key", json!(other)),

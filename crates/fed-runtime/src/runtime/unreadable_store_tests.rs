@@ -168,6 +168,7 @@ async fn a_device_whose_removal_cannot_be_read_at_the_start_is_not_marked() {
         manager.turn_gate_async().await,
         TurnGate::RestoreUnconfirmed
     );
+    shared.roster.set_restore_unconfirmed(HashSet::new());
 
     let dials = async || ConnectionManager::dial_admitted_async(store, peer, &admission).await;
     assert!(!dials().await, "dialed without an answer");

@@ -102,9 +102,13 @@ async fn remote_providers_drop_computer(
 }
 
 async fn remote_providers_expire_grace(manager: &mut ConnectionManager, dormant: DormantPeerState) {
-    tokio::time::advance(dormant.deadline.saturating_duration_since(Instant::now())).await;
+    // The grace counts on the real clock, which a paused test doesn't move.
+    let over = DormantPeerState {
+        deadline: Instant::now(),
+        ..dormant
+    };
     assert!(matches!(
-        manager.run_dormant_turn(dormant).await,
+        manager.run_dormant_turn(over).await,
         DormantTransition::Cleared
     ));
 }

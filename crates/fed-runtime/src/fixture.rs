@@ -37,6 +37,12 @@ impl From<fed_store::fixture::Fixture> for Fixture {
     }
 }
 
+impl Default for Fixture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fixture {
     pub fn new() -> Self {
         fed_store::fixture::Fixture::new().into()

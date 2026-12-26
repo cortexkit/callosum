@@ -344,7 +344,11 @@ async fn a_revoke_that_is_on_the_hub_already_is_done_without_a_new_signature() {
 
 #[tokio::test(start_paused = true)]
 async fn a_revoke_that_the_vault_never_signs_says_so_until_it_is_asked_for_again() {
-    use super::{deny_tests::ScriptedVault, lanes_tests::until, status_vectors_tests::revoke};
+    use super::{
+        deny_tests::{restarted, ScriptedVault},
+        lanes_tests::until,
+        status_vectors_tests::revoke,
+    };
 
     let mut fixture = Fixture::new();
     let vault = ScriptedVault::new(Some("revoke_not_requested"));
@@ -378,6 +382,8 @@ async fn a_revoke_that_the_vault_never_signs_says_so_until_it_is_asked_for_again
         json!({"machine_id":SELF,"state":"refused","reason":"revoke_not_requested"})
     );
 
+    // A stopped carrier publishes nothing any more.
+    let fixture = restarted(fixture);
     let pending = queue_revoke(&fixture, &record);
     let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
     publish(&fixture, &pending, &signer).await.unwrap();

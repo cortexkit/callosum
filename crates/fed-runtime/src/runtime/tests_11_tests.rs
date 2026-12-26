@@ -1395,9 +1395,12 @@
             LedgeredTerminalDisposition::Recorded,
             "the serving-authored executor_error must not become an origin not_sent proof"
         );
+        // The caller learns that the module's own code was a reserved one, but only as
+        // the detail of a failure.
         assert!(matches!(
             terminal_to_handler_outcome(terminal),
-            subc_client_rs::HandlerOutcome::Error { code, .. } if code == "executor_error"
+            subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if code == "executor_error" && detail["code"] == "fed_busy"
         ));
     }
     /// The suspended terminal is ambiguous BY BOTH ROUTES.

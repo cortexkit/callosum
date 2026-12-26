@@ -443,7 +443,7 @@ impl FleetSigner for ScriptedVault {
 }
 
 /// Stop the carrier and open its store again. The hub starts empty.
-fn restarted(fixture: Fixture) -> Fixture {
+pub(super) fn restarted(fixture: Fixture) -> Fixture {
     let dir = fixture._dir;
     drop((
         fixture.carrier,

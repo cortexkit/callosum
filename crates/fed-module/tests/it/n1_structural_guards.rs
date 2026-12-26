@@ -54,8 +54,10 @@ const ALLOWED: &[(&str, &str)] = &[
     ("cpair.rs", "impl"),
     ("cpair.rs", "cpair_row"),
     ("cpair.rs", "cpair_grant_with_device"),
-    // A failed window names the paired device that has the same machine id.
+    // A failed window names the paired device that has the same machine id, or says
+    // that it's this computer's own.
     ("cpair.rs", "old_device"),
+    ("cpair.rs", "is_with_a_copy"),
     // The ceremony tests read the roster row the grant wrote, with raw SQL.
     ("cpair_runtime_tests.rs", "roster"),
     // A test that seeds, with raw SQL, a paired device and a failed pairing
@@ -63,6 +65,7 @@ const ALLOWED: &[(&str, &str)] = &[
     // an app is told about that pairing. Its file is included from a
     // `#[cfg(test)]` module this per-file scan cannot see.
     ("computer_pairing_tests.rs", "machine_already_paired_cases"),
+    ("computer_pairing_tests.rs", "copy_of_this_computer_case"),
     // Removal: both delete the row's facts with the row.
     ("pairing_cli.rs", "delete_roster_row_tx"),
     // An introducer names the machine id bound at its own pairing.
