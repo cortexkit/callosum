@@ -815,7 +815,7 @@ impl FirstAppRig {
                 session_id: "session",
                 device,
                 class,
-                profile: None,
+                profile: self.store.remote_pair_profile(class).unwrap(),
                 id: [self.windows.get(); 16],
             })
             .unwrap()
@@ -990,6 +990,81 @@ fn a_new_pairing_ends_what_the_older_one_allowed() {
     unpair();
     rig.pair(rig.laptop, "prompt", true);
     assert!(!rig.held_after_adding(rig.laptop, rig.apps[1]));
+}
+
+/// The person limits an app on this computer. The app forgets its pairing, and another
+/// computer that may add apps to this one pairs it again without a question.
+#[test]
+fn a_device_that_another_computer_pairs_again_keeps_its_limits() {
+    let rig = FirstAppRig::new();
+    let app = rig.apps[0];
+    rig.pair(rig.laptop, "prompt", true);
+    rig.pair(rig.other, "prompt", true);
+    rig.store
+        .edit_device_configuration(|state| {
+            for group in ["for new apps", "limited"] {
+                state.groups.insert(group.into(), Default::default());
+            }
+            let groups = &mut state.remote_pair_groups;
+            groups.insert("app".into(), "for new apps".into());
+            Ok(())
+        })
+        .unwrap();
+    let group = || {
+        let state = rig.store.device_configuration().unwrap();
+        let mut devices = state.devices.into_iter();
+        let device = devices.find(|device| device.public_key == app).unwrap();
+        device.permission_group.unwrap()
+    };
+    let access = || rig.store.device_access_choices(app).unwrap().unwrap();
+    assert_eq!(rig.try_add(rig.laptop, app, false), Ok(()));
+    assert_eq!(group(), "for new apps");
+
+    rig.store
+        .edit_device_configuration(|state| {
+            let mut devices = state.devices.iter_mut();
+            let device = devices.find(|device| device.public_key == app).unwrap();
+            device.permission_group = Some("limited".into());
+            Ok(())
+        })
+        .unwrap();
+    let choices: Vec<crate::device_access::Choice> = ["publish", "read"]
+        .map(|name| {
+            serde_json::from_value::<crate::device_access::Choice>(serde_json::json!({"change": {
+                "module": "notes", "surface": "tool", "name": name, "enabled": false,
+            }}))
+            .unwrap()
+        })
+        .into();
+    let before = access();
+    let saved = rig.store.device_access_edit(
+        app,
+        &before.pairing_id,
+        before.revision,
+        "off",
+        now_unix_ms(),
+        |_| Some((DeviceAccessEdit::Append(choices.clone()), b"{}".to_vec())),
+    );
+    assert!(matches!(saved, Ok(DeviceAccessWrite::Saved { .. })));
+
+    // Another computer than the one that added it can do the same.
+    for computer in [rig.laptop, rig.other] {
+        let before = access();
+        assert_eq!(before.choices, choices);
+        assert_eq!(rig.try_add(computer, app, false), Ok(()));
+        let after = access();
+        assert_ne!(after.pairing_id, before.pairing_id, "a new pairing");
+        assert!(after.revision > before.revision);
+        assert_eq!(after.choices, choices);
+        assert_eq!(group(), "limited");
+    }
+
+    // The person ends the pairing here, so nothing is left to keep.
+    rdv_cli_unpair_device(&rig.path, app).unwrap();
+    rig.list(app, "macos", "[]");
+    assert_eq!(rig.try_add(rig.laptop, app, false), Ok(()));
+    assert!(access().choices.is_empty());
+    assert_eq!(group(), "for new apps");
 }
 
 #[test]

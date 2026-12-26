@@ -1040,29 +1040,37 @@ fn log_alert(operation: &str, request_ref: &str, outcome: &str) {
     tracing::info!(target: "presence", operation, request_ref_prefix = %&request_ref[..8], outcome, "confirmation phone alert");
 }
 
-/// One question about an introduced computer that waits for its answer now.
-struct IntroductionAsked {
-    question: String,
-    introducer: PublicKey,
+/// Which devices may not answer a question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LeftOut {
+    /// Those that this computer added here, or whose approval key it vouched for.
+    DevicesOf(PublicKey),
+    Devices(Vec<PublicKey>),
 }
 
-/// Leaves the introducer's own devices out of one question for as long as it's
-/// kept, see [`PresenceRegistry::introduction_asked`].
-pub(crate) struct IntroductionQuestion {
+/// A question that waits for its answer now and doesn't go to every device.
+struct AskedQuestion {
+    text: String,
+    left_out: LeftOut,
+}
+
+/// Leaves devices out of one question for as long as it's kept, see
+/// [`PresenceRegistry::question_asked`].
+pub(crate) struct OpenQuestion {
     registry: Arc<PresenceRegistry>,
-    asked: Arc<IntroductionAsked>,
+    asked: Arc<AskedQuestion>,
 }
 
-impl Drop for IntroductionQuestion {
+impl Drop for OpenQuestion {
     fn drop(&mut self) {
-        crate::lock_poison::lock(&self.registry.introductions)
+        crate::lock_poison::lock(&self.registry.questions)
             .retain(|asked| !Arc::ptr_eq(asked, &self.asked));
     }
 }
 
 pub struct PresenceRegistry {
     store: Arc<FedStore>,
-    introductions: Mutex<Vec<Arc<IntroductionAsked>>>,
+    questions: Mutex<Vec<Arc<AskedQuestion>>>,
     directory: StoreDirectory,
     computer: String,
     drain: Arc<ServingDrain>,
@@ -1107,7 +1115,7 @@ impl PresenceRegistry {
         let registry = Arc::new(Self {
             directory: StoreDirectory::new(Arc::clone(&store)),
             store,
-            introductions: Mutex::default(),
+            questions: Mutex::default(),
             computer: computer.to_hex(),
             drain,
             release_proven: Box::new(release_proven),
@@ -1437,36 +1445,36 @@ impl PresenceRegistry {
             .map_err(|error| read_failed(READ, error))?
     }
 
-    /// Says that `question` asks about a computer that `introducer` introduced. Until
-    /// the returned value is dropped, a request with this text doesn't go to devices
-    /// that the introducer itself added here: with a permission for apps alone it
-    /// could otherwise say yes to its own introductions.
+    /// Until the returned value is dropped, a request with the text `question` doesn't
+    /// go to the devices in `left_out`, because their yes wouldn't be the person's word
+    /// on it. A computer with a permission for apps alone could otherwise say yes to the
+    /// computers that it introduces, and a device to getting more access itself.
     ///
     /// The text has to do, because the service names neither the module nor the
     /// operation in a request, and promises to pass the text on unchanged. If
     /// something else ever asks the same question at the same time, it only reaches
     /// fewer devices.
-    pub(crate) fn introduction_asked(
+    pub(crate) fn question_asked(
         self: &Arc<Self>,
         question: &str,
-        introducer: PublicKey,
-    ) -> IntroductionQuestion {
-        let asked = Arc::new(IntroductionAsked {
-            question: question.to_owned(),
-            introducer,
+        left_out: LeftOut,
+    ) -> OpenQuestion {
+        let asked = Arc::new(AskedQuestion {
+            text: question.to_owned(),
+            left_out,
         });
-        crate::lock_poison::lock(&self.introductions).push(Arc::clone(&asked));
-        IntroductionQuestion {
+        crate::lock_poison::lock(&self.questions).push(Arc::clone(&asked));
+        OpenQuestion {
             registry: Arc::clone(self),
             asked,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn introductions_asked(&self) -> Vec<(String, PublicKey)> {
-        crate::lock_poison::lock(&self.introductions)
+    pub(crate) fn questions_asked(&self) -> Vec<(String, LeftOut)> {
+        crate::lock_poison::lock(&self.questions)
             .iter()
-            .map(|asked| (asked.question.clone(), asked.introducer))
+            .map(|asked| (asked.text.clone(), asked.left_out.clone()))
             .collect()
     }
 
@@ -1474,19 +1482,24 @@ impl PresenceRegistry {
     /// ends the request, because then nobody knows whom to leave out.
     async fn left_out(&self, question: &str) -> Result<HashSet<PublicKey>, &'static str> {
         const READ: &str = "devices of an introducer";
-        let introducers: Vec<_> = crate::lock_poison::lock(&self.introductions)
+        let mut devices = HashSet::new();
+        let mut computers = Vec::new();
+        for asked in crate::lock_poison::lock(&self.questions)
             .iter()
-            .filter(|asked| asked.question == question)
-            .map(|asked| asked.introducer)
-            .collect();
-        if introducers.is_empty() {
-            return Ok(HashSet::new());
+            .filter(|asked| asked.text == question)
+        {
+            match &asked.left_out {
+                LeftOut::DevicesOf(computer) => computers.push(*computer),
+                LeftOut::Devices(keys) => devices.extend(keys.iter().copied()),
+            }
+        }
+        if computers.is_empty() {
+            return Ok(devices);
         }
         let store = Arc::clone(&self.store);
         crate::blocking::run_blocking(READ, move || {
-            let mut devices = HashSet::new();
-            for introducer in introducers {
-                devices.extend(store.remote_pair_added_by(introducer)?);
+            for computer in computers {
+                devices.extend(store.remote_pair_devices_of(computer)?);
             }
             Ok::<_, StoreError>(devices)
         })

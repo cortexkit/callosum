@@ -283,23 +283,25 @@ impl FedStore {
         Ok(saved)
     }
 
-    /// The devices that `confirmer` added here and that are still paired in this
-    /// way: what the device list shows as `confirmed_devices` of that computer. An
-    /// entry that can't be read is an error, so that nobody is missing.
-    pub fn remote_pair_added_by(
+    /// The devices whose yes could really be that of `computer`: those that it added
+    /// here (what the device list shows as its `confirmed_devices`), and those whose
+    /// approval key it vouched for. An entry that can't be read is an error, so that
+    /// nobody is missing.
+    pub fn remote_pair_devices_of(
         &self,
-        confirmer: PublicKey,
+        computer: PublicKey,
     ) -> Result<std::collections::HashSet<PublicKey>, StoreError> {
         self.store.with_conn(|conn| {
-            let added = conn
+            let devices = conn
                 .prepare_cached(
                     "SELECT g.peer_pubkey_hex FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
-                     WHERE g.confirmer = ?1 AND g.pairing_generation = r.ceremony_counter",
+                     WHERE g.confirmer = ?1 AND g.pairing_generation = r.ceremony_counter
+                     UNION SELECT peer_pubkey_hex FROM consent_keys WHERE vouched_by = ?1",
                 )?
-                .query_map([confirmer.to_hex()], |row| row.get::<_, String>(0))?
+                .query_map([computer.to_hex()], |row| row.get::<_, String>(0))?
                 .map(|hex| PublicKey::from_hex(&hex?).map_err(|_| rusqlite::Error::InvalidQuery))
                 .collect();
-            added
+            devices
         })
     }
 
@@ -890,6 +892,15 @@ impl FedStore {
                 return Ok((Err(RefusalCode::ClassNotAllowed), false));
             }
             let ended = super::cpair::device_pairing_ended_by_rejoin(tx, device.key)?;
+            let kept = if !ended && super::rendezvous::is_paired_now(tx, &peer_hex)? {
+                Some(super::device_access::KeptAccess::read(
+                    tx,
+                    &peer_hex,
+                    self.incarnation(),
+                )?)
+            } else {
+                None
+            };
             // The device's old row can still name its enrollment in a former
             // account. The same rows are taken over as for a pairing by QR
             // code.
@@ -943,10 +954,10 @@ impl FedStore {
                         name: name.to_owned(),
                         address: None,
                         bind_session: String::new(),
-                        permission_group: window
-                            .profile
-                            .as_ref()
-                            .map(|profile| profile.name.clone()),
+                        permission_group: match kept.as_ref().and_then(|kept| kept.group.clone()) {
+                            Some(group) => group,
+                            None => window.profile.as_ref().map(|profile| profile.name.clone()),
+                        },
                     },
                 )?;
             }
@@ -960,6 +971,9 @@ impl FedStore {
                 VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex(), !without_hold])?;
             audit(tx, window, "granted", false, without_hold, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
+            if let Some(kept) = &kept {
+                kept.write_choices(tx, &peer_hex, &pairing)?;
+            }
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
             tx.execute(
                 "DELETE FROM remote_pair_windows WHERE generation = ?1",

@@ -2017,7 +2017,7 @@ For `not_paired` and `refused`, offer the person `callosum.introduce`.
 | `waiting_for` | What `on` still needs |
 | --- | --- |
 | `connection` | It isn't connected to this computer, or its answer is on the way |
-| `person` | Somebody has to answer its question, there or on a phone or in the Alfonso app that is paired with it |
+| `person` | Somebody has to answer its question, there or on a phone or in the Alfonso app that is paired with it. Phones and apps that came through the introducing computer don't get the question. If the computer in `on` has no others and no screen, nobody can answer. Run `ck callosum remote-pair allow <introducing computer> --add-classes computer` there, or pair the two by hand |
 | `account` | It hasn't got the other computer in its account's device list yet |
 | `update` | It's connected, but its version of Connected Devices doesn't know introductions |
 
@@ -2535,7 +2535,8 @@ Save and reset ask you to verify it's you before widening access, including
 when a saved change can restore access to actions that aren't available now.
 A change that only takes access away doesn't ask. A mixed change asks once
 and names the actions it turns on, including their requirements. A reset asks
-whether to restore everything that was switched off. The
+whether to restore everything that was switched off. The device itself never gets
+this question. If no other device can answer, it comes up at this computer only. The
 [local access change setting](#local-access-change-setting) is checked first for
 a widening request. After a successful write, reusing a request ID returns the
 first response unchanged without another question, even with a stale revision.
@@ -2552,7 +2553,9 @@ without a typed-confirmation token. See the
 
 Catalog, profile, pairing and choice changes wake the watch; intermediate
 updates can coalesce. Unpair and re-pair clear choices and replay, but an old
-revision cannot be used for a new pairing. Restoring paired device records
+revision cannot be used for a new pairing. If another computer pairs a device again
+that is still paired here, only the replay is cleared: the choices stay, under the new
+pairing. Restoring paired device records
 from a trust export preserves choices, advances the revision, and does not
 restore request IDs. Non-direct callers
 get `fed_not_authorized`; missing pairs get `fed_not_paired` and invalid
@@ -2806,7 +2809,9 @@ operation (used by <devices>)?`. A verified pairing still counts for these
 checks and for the app-only setting if the device is missing from the account's
 list or temporarily suspended. Removing operations, clearing a group,
 changing groups without adding access, and configuring a group for an unpaired
-device do not ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
+device do not ask. The devices that the change is about don't get the question. If no other
+device can answer, it comes up at this computer only. Approval uses `operator.confirm`
+with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
 the store unchanged. A missing confirmation is refused as in [Why a confirmation
 is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses without
@@ -3642,7 +3647,9 @@ assignment, if any, set with `ck callosum remote-pair set-profile`. With no
 assignment the new device gets only its eligible declared operations, subject
 to its device-access switches. An assignment adds the group's operations to
 those declarations. If the assignment or its contents changed since open,
-the grant is refused and the person can retry. The permission for C to confirm
+the grant is refused and the person can retry. A device that is still paired with
+T keeps its group and its device-access switches instead, because this pairing asks
+nobody on T. The permission for C to confirm
 this class is required whether or not T has an assignment. The T device
 inventory and watch mark held phones and apps with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
@@ -3685,10 +3692,10 @@ one to itself. Its params name the introduction, and the question is made from t
 store: `Pair "<this computer>" with "<name>" (<4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand.`
 The service asks at this computer and on every paired device that may answer, except
 those that the introducing computer itself added here (`confirmed_devices` in
-`callosum.devices_read`): with a permission for apps or phones it could otherwise say yes
-to its own introductions. They don't get the question when they connect later either, and
-no alert. If no other device can answer, the question is asked at this computer only, or it
-waits as if there were no device.
+`callosum.devices_read`) or for whose approval key it vouched: with a permission for apps
+or phones it could otherwise say yes to its own introductions. They don't get the question
+when they connect later either, and no alert. If no other device can answer, the question is
+asked at this computer only, or it waits as if there were no device.
 
 When a computer was paired that way, Callosum posts the notice
 `<name> is now paired with this computer, through <name>.` on it, with the key
@@ -3743,8 +3750,8 @@ After confirmation, A vouches for the key over the live session (fed-wire.md
 B's static key and D's pairing on B. The fingerprint is SHA-256 of the decoded
 SEC1 or DER bytes, as 64 lowercase hex. `fed_approval_key_refused` relays B's
 `detail.reason` (`not_allowed`, `not_paired` or `bad_key`). `not_allowed` means that B
-doesn't let A add apps, or that D is on B through another computer or has a key there for
-which A didn't vouch (fed-wire.md §3.10). If no result arrives
+doesn't let A add apps, or that D has a key there already and A neither added D nor
+vouched for that key (fed-wire.md §3.10). If no result arrives
 within 30 seconds, A returns `fed_outcome_unknown`; read
 `callosum.consent_key_status` on B before retrying. See the production samples
 in `test-vectors/desktop-approver-v1.1/` (P-256) and
@@ -5876,7 +5883,8 @@ the test-vector set that publishes them.
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
 | `device-approval-ops-v1.9` | Cancelling a removal (`callosum.device_approval_answer` with `kind: "removal"` and `decision: "cancel"`, and `callosum.device_removal_cancel`) asks the person to verify it's them, because it keeps a device in the account. An app that gave up after a few seconds needs the same patience as for an approval. No member changed. |
 | Sign-ins and keys on a desktop | The vault's `connectors.list` and `manage.*` operations are no longer for phones only: a paired desktop app may call them, too ([fed-wire.md](fed-wire.md)). |
-| `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added. No request or reply changed. |
+| `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added or vouched for. No request or reply changed. |
+| Who is asked about more access | A question that gives a paired device more access (`callosum.device_access_save`, `callosum.device_access_reset`, `callosum.peer_set_profile`, `callosum.expose_edit`) doesn't go to that device. A device that another computer pairs again keeps its group and its switches. No member changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |

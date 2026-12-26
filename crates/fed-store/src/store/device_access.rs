@@ -91,6 +91,63 @@ pub(super) fn clear_on_repair_conn(
     Ok(())
 }
 
+/// What a person set on this computer for a device that is paired with it now.
+/// Another computer that may add devices to this one can pair the device again
+/// without a question to anybody, so the new pairing takes the settings over.
+/// Otherwise the device and that other computer could together lift what the
+/// person had switched off.
+pub(super) struct KeptAccess {
+    choices: Vec<(i64, String)>,
+    /// The device's permission group, if the device is in the list of paired devices.
+    pub(super) group: Option<Option<String>>,
+}
+
+impl KeptAccess {
+    /// Read it before the new pairing is written, which deletes the choices.
+    pub(super) fn read(
+        conn: &rusqlite::Connection,
+        peer_hex: &str,
+        incarnation: &str,
+    ) -> rusqlite::Result<Self> {
+        let choices = conn
+            .prepare_cached(
+                "SELECT c.position, c.choice FROM device_access_choices c
+                 JOIN roster r USING (peer_pubkey_hex)
+                 WHERE c.peer_pubkey_hex = ?1 AND c.pairing_id = ?2 || ':' || r.ceremony_counter
+                 ORDER BY c.position",
+            )?
+            .query_map([peer_hex, incarnation], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let group = conn
+            .query_row(
+                "SELECT permission_group FROM paired_devices WHERE public_key_hex = ?1",
+                [peer_hex],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Self { choices, group })
+    }
+
+    /// Write the choices for the new pairing.
+    pub(super) fn write_choices(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        peer_hex: &str,
+        pairing_id: &str,
+    ) -> rusqlite::Result<()> {
+        for (position, choice) in &self.choices {
+            tx.execute(
+                "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![peer_hex, pairing_id, position, choice],
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn load_choices(
     conn: &rusqlite::Connection,
     peer_hex: &str,

@@ -86,7 +86,8 @@ fn may_be_hub(conn: &rusqlite::Connection, peer: PublicKey) -> Result<bool, rusq
     )
 }
 
-/// Write the next choice, made on this computer, over `old`.
+/// Write the next choice, made on this computer, over `old`. If the count is used
+/// up, it goes on from [`RESTARTED_GENERATION`]. No other write lowers the number.
 fn choose(
     conn: &rusqlite::Connection,
     old: Option<HubAnnouncement>,
@@ -98,7 +99,7 @@ fn choose(
         .map_or(0, |hub| hub.choice.generation)
         .checked_add(1)
         .filter(|v| i64::try_from(*v).is_ok())
-        .ok_or_else(|| rusqlite::Error::InvalidParameterName("hub generation exhausted".into()))?;
+        .unwrap_or(RESTARTED_GENERATION);
     let pin = old
         .filter(|hub| hub.choice.fingerprint.as_deref() == fingerprint)
         .and_then(|hub| hub.pin);
@@ -156,12 +157,19 @@ fn just_paired_by_person(
     )
 }
 
-/// How far above the stored choice another computer's choice may count. The highest
-/// one wins, and nobody can choose again after the largest that the wire allows. One
-/// computer could otherwise jump there and fix the hub for everybody, for good. A
-/// person never comes near this step, and with it a computer needs nine million
-/// million hellos to get to the end.
-const MAX_GENERATION_STEP: u64 = 1_000_000;
+/// Where the count of the choices goes on once it's used up. The highest number wins,
+/// so one computer that sends the largest number which the wire allows fixes the main
+/// computer for everybody. The person then unpairs it, and chooses once on each computer
+/// that took that number. The restarted count is above every number that real choices
+/// reach, so computers with an ordinary number and new ones follow it by themselves.
+const RESTARTED_GENERATION: u64 = 1_000_000_000;
+
+/// How far above its own number a computer with a restarted count still takes one.
+/// Without this limit it would take the used-up number back from a computer on which
+/// nobody has chosen again yet. A computer with an ordinary number has no limit: one
+/// that is counted from its own number, or from 0, would shut out every computer that
+/// is added after the others are further ahead.
+const MAX_STEP_AFTER_RESTART: u64 = 1_000_000;
 
 /// What one peer's hub announcement did to the stored hub row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -188,8 +196,10 @@ pub(super) fn merge(
     let incoming = incoming.filter(|hub| hub.choice.kind != "hosted");
     let old = read(conn)?;
     let known = old.as_ref().map_or(0, |hub| hub.choice.generation);
-    let jumps = incoming
-        .is_some_and(|hub| hub.choice.generation.saturating_sub(known) > MAX_GENERATION_STEP);
+    let is_too_far = known >= RESTARTED_GENERATION
+        && incoming.is_some_and(|hub| {
+            hub.choice.generation.saturating_sub(known) > MAX_STEP_AFTER_RESTART
+        });
     if !already_joined {
         let Some(fingerprint) = incoming.and_then(|hub| hub.choice.fingerprint.as_deref()) else {
             conn.execute(
@@ -209,21 +219,21 @@ pub(super) fn merge(
             )?;
             return Ok(HubMerge::default());
         }
-        if !jumps {
+        if !is_too_far {
             conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
-            conn.execute(
-                "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
-                [&key],
-            )?;
         }
+        conn.execute(
+            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+            [&key],
+        )?;
     }
     let Some(incoming) = incoming else {
         return Ok(HubMerge::default());
     };
-    if jumps {
+    if is_too_far {
         tracing::warn!(target: "store", peer_id = %sender.fingerprint(),
             generation = incoming.choice.generation, known,
-            "a computer sent a choice of the main computer whose number is far above every real one; ignoring it");
+            "a computer still has a choice of the main computer from before the count was restarted here; ignoring it. Choose the main computer on that computer, too");
         return Ok(HubMerge::default());
     }
     let mut next = match &old {

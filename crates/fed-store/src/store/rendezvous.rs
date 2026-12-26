@@ -135,6 +135,13 @@ fn approved_here(
     )
 }
 
+/// Whether the device is paired with this computer now, in whatever way.
+pub(super) fn is_paired_now(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
+    let verified = super::roster::roster_entry_conn(conn, peer_hex)?
+        .is_some_and(|entry| entry.effective_verified());
+    Ok(verified && !rdv_is_tombstoned_conn(conn, peer_hex)?)
+}
+
 /// Whether the device is paired with this computer now, and a person here
 /// confirmed this very device. Membership of an organization or a removed
 /// device's old pairing doesn't count, and neither does a pairing that another

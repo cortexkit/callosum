@@ -395,32 +395,64 @@ fn hub_generation_tie_break_and_late_lower_generation_converge() {
     assert_eq!(f.shared.store.hub_read().unwrap().unwrap(), higher);
 }
 
-/// The highest number wins, so a computer that sends the largest one would fix the
-/// hub for good: nobody could choose again, not even after unpairing it.
-#[test]
-fn hub_choice_that_jumps_is_ignored_and_a_person_can_still_choose() {
-    let peer = peer();
-    for known in [0, 7] {
-        let f = crate::sharing::tests::setup(peer);
-        if known != 0 {
-            receive(&f, peer, announcement(A, known, B));
-        }
-        let before = f.shared.store.hub_read().unwrap();
-        let mut hub_watch = f.shared.store.management_signals.subscribe_hub();
-        hub_watch.mark_unchanged();
-        for jump in [i64::MAX as u64, known + 1_000_001] {
-            receive(&f, peer, announcement(A, jump, A));
-            assert_eq!(f.shared.store.hub_read().unwrap(), before, "{jump}");
-        }
-        assert!(!hub_watch.has_changed().unwrap());
-        assert_eq!(joined(&f, peer), known != 0, "a jump agrees on nothing");
+const RESTARTED: u64 = 1_000_000_000;
+const USED_UP: u64 = i64::MAX as u64;
 
-        let farthest = announcement(A, known + 1_000_000, A);
-        receive(&f, peer, farthest.clone());
-        assert_eq!(f.shared.store.hub_read().unwrap(), Some(farthest));
-        assert!(f.shared.store.hub_set(Some(B), B, None).unwrap());
-        let chosen = f.shared.store.hub_read().unwrap().unwrap();
-        assert_eq!(chosen.choice.generation, known + 1_000_001);
+/// A paired computer sent the largest number, and nobody could choose any more. The
+/// person chooses here again, while another computer still sends the old choice.
+#[test]
+fn hub_can_be_chosen_again_after_the_count_is_used_up() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    receive(&f, peer, announcement(A, 7, B));
+    let used_up = announcement(A, USED_UP, A);
+    receive(&f, peer, used_up.clone());
+    assert_eq!(f.shared.store.hub_read().unwrap(), Some(used_up.clone()));
+
+    assert!(f.shared.store.hub_set(Some(B), B, None).unwrap());
+    let chosen = announcement(B, RESTARTED, B);
+    assert_eq!(f.shared.store.hub_read().unwrap(), Some(chosen.clone()));
+
+    let mut hub_watch = f.shared.store.management_signals.subscribe_hub();
+    hub_watch.mark_unchanged();
+    receive(&f, peer, used_up);
+    receive(&f, peer, announcement(A, RESTARTED + 1_000_001, A));
+    assert_eq!(f.shared.store.hub_read().unwrap(), Some(chosen));
+    assert!(!hub_watch.has_changed().unwrap());
+
+    // Choices go on from there, on this computer and on the other one.
+    assert!(f.shared.store.hub_set(Some(A), B, None).unwrap());
+    assert_eq!(
+        f.shared.store.hub_read().unwrap(),
+        Some(announcement(A, RESTARTED + 1, B))
+    );
+    let later = announcement(B, RESTARTED + 2, A);
+    receive(&f, peer, later.clone());
+    assert_eq!(f.shared.store.hub_read().unwrap(), Some(later));
+}
+
+/// Whatever the number is, a computer that is behind follows the others. It would
+/// otherwise never use the same main computer as they do.
+#[test]
+fn hub_choice_reaches_computers_that_are_far_behind() {
+    let peer = peer();
+    for known in [0, 5] {
+        for number in [1_000_006, RESTARTED, USED_UP] {
+            let f = crate::sharing::tests::setup(peer);
+            if known != 0 {
+                receive(&f, peer, announcement(A, known, B));
+            }
+            // A new computer takes the first main computer that it hears of. One with a
+            // choice has agreed on a main computer with the others before.
+            let choice = announcement(B, number, A);
+            receive(&f, peer, choice.clone());
+            assert_eq!(
+                f.shared.store.hub_read().unwrap(),
+                Some(choice),
+                "{known} {number}"
+            );
+            assert!(joined(&f, peer));
+        }
     }
 }
 
