@@ -740,6 +740,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated remote-providers v1.3 vectors)",
         "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
     },
+    "test-vectors/remote-providers-v1.4/README.md": {
+        "sha256": "cadb0b1d146caf87864543334dd1b23f9baaebbeee3213e1c2db11de8d31fefb",
+        "source_repo": "callosum (production-generated remote-providers v1.4 vectors)",
+        "source_path": "test-vectors/remote-providers-v1.4/README.md",
+    },
+    "test-vectors/remote-providers-v1.4/SHA256SUMS": {
+        "sha256": "7303cbacaf4532fecbc7dc70e86682c3902fe493b2a178ba01f4833bd60cb8be",
+        "source_repo": "callosum (production-generated remote-providers v1.4 vectors)",
+        "source_path": "test-vectors/remote-providers-v1.4/SHA256SUMS",
+    },
+    "test-vectors/remote-providers-v1.4/cases.json": {
+        "sha256": "5d41474ca60418320888a424d09c8a618bbffb26feb777febeac5092f4d50c74",
+        "source_repo": "callosum (production-generated remote-providers v1.4 vectors)",
+        "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
+    },
     "test-vectors/push-targets/README.md": {
         "sha256": "ae340d842450db4b2de2f15c0d06f187a369ba74e23da105a3c9624ecd1ebfdf",
         "source_repo": "callosum (production-generated push-targets vectors)",

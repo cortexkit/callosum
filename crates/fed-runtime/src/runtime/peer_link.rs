@@ -1288,6 +1288,7 @@ impl PeerLink {
             } else {
                 drop(staged);
             }
+            self.admission.set_module_list(away::ModuleList::Unknown);
             return ProviderReconcileResult::RegistrationFailed;
         }
 
@@ -1306,6 +1307,12 @@ impl PeerLink {
         // lock ordering must still prevent a new epoch from preceding this commit.
         providers.release();
         drop(state);
+        self.admission
+            .set_module_list(if result == ProviderReconcileResult::RegistrationFailed {
+                away::ModuleList::Unknown
+            } else {
+                away::ModuleList::Known
+            });
         self.admission.changed.notify_waiters();
         self.shared.health.remote_providers_changed();
         result
@@ -1322,6 +1329,7 @@ impl PeerLink {
         let mut providers = ProviderSetLease::take(&self.providers);
         providers.providers_mut().teardown_all(mode).await;
         providers.release();
+        self.admission.set_module_list(away::ModuleList::Unknown);
     }
 
     pub(super) async fn invalidate_roster(self: &Arc<Self>, entry: RosterEntry) {
@@ -1412,6 +1420,7 @@ impl PeerLink {
         if !invalidated {
             return;
         }
+        self.admission.set_module_list(away::ModuleList::Unknown);
         tokio::select! {
             () = self.shared.shutdown.cancelled() => return,
             () = self.admission.wait_provider_fully_quiescent(generation) => {}

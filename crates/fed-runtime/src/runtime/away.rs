@@ -1,5 +1,17 @@
 use super::*;
 
+/// What this computer knows about the modules that another one offers it. An empty list of
+/// modules means "it offers none" only while this is [`Self::Known`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ModuleList {
+    /// The stored list hasn't been looked for yet since the start.
+    #[default]
+    NotTried,
+    /// There is no list, or its modules couldn't be registered here.
+    Unknown,
+    Known,
+}
+
 #[derive(Default)]
 pub(super) struct MachineScopes {
     pub(super) scopes: VecDeque<subc_protocol::scope::ScopeStamp>,
@@ -32,6 +44,17 @@ impl MachineScopes {
 }
 
 impl PeerAdmission {
+    pub(super) fn module_list(&self) -> ModuleList {
+        *crate::lock_poison::lock(&self.module_list)
+    }
+
+    pub(super) fn set_module_list(&self, list: ModuleList) {
+        let before = std::mem::replace(&mut *crate::lock_poison::lock(&self.module_list), list);
+        if before != list {
+            self.publish_remote_providers_change();
+        }
+    }
+
     pub(super) fn track_machine_route(
         &self,
         generation: u64,
@@ -150,7 +173,9 @@ impl PeerLink {
         {
             // A repair may race a WAN reconnect. Unlike startup restoration,
             // its failure must not discard that session's catalog or providers.
-            let _ = self.restore_away_catalog_body(&body, since).await;
+            if self.restore_away_catalog_body(&body, since).await.is_ok() {
+                self.admission.set_module_list(ModuleList::Known);
+            }
         }
     }
 
@@ -330,6 +355,7 @@ enum RestoreError {
 impl PeerLink {
     pub(super) async fn restore_away_catalog(&self) -> Result<AwayRestore, String> {
         if !self.admission.is_computer() {
+            self.admission.set_module_list(ModuleList::Unknown);
             return Ok(AwayRestore::Settled);
         }
         let (store, peer) = self
@@ -344,13 +370,17 @@ impl PeerLink {
                 .map_err(|error| RestoreError::Local(error.to_string()))?
                 .map_err(|error| RestoreError::Local(error.to_string()))?;
             let Some((body, since)) = stored else {
-                return Ok(());
+                return Ok(ModuleList::Unknown);
             };
-            self.restore_away_catalog_body(&body, since).await
+            self.restore_away_catalog_body(&body, since).await?;
+            Ok(ModuleList::Known)
         }
         .await;
         match restored {
-            Ok(()) => Ok(AwayRestore::Settled),
+            Ok(list) => {
+                self.admission.set_module_list(list);
+                Ok(AwayRestore::Settled)
+            }
             Err(RestoreError::Local(error)) => {
                 tracing::warn!(target: "runtime", peer_id = %self.peer_fp, %error,
                     "a peer's stored catalog is not restored yet");
@@ -442,6 +472,7 @@ impl PeerLink {
     }
 
     pub(super) async fn forget_catalog(&self) {
+        self.admission.set_module_list(ModuleList::Unknown);
         self.admission.lock_state().away_since_ms = None;
         self.shared.health.remote_providers_changed();
         if let Some((peer, store)) = self.admission.exposure_context.as_ref() {

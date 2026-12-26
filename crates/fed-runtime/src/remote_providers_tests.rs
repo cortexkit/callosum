@@ -8,6 +8,7 @@ fn computer(fingerprint: &str, box_id: Option<&str>, name: &str, modules: &[&str
         reachable: false,
         away_since_ms: None,
         modules: modules.iter().map(|module| (*module).into()).collect(),
+        modules_known: None,
     }
 }
 
@@ -304,6 +305,21 @@ async fn remote_providers_vectors() {
     let mut back = desktop();
     back.reachable = true;
     let back = revision.snapshot(vec![back]);
+    let mut not_known = Revision::default();
+    let mut unknown = computer(
+        &"11".repeat(16),
+        Some(&"aa".repeat(16)),
+        "Fixture desktop",
+        &[],
+    );
+    unknown.modules_known = Some(false);
+    let unknown = not_known.snapshot(vec![unknown]);
+    let known = not_known.snapshot(vec![desktop()]);
+    let added = json!({"cases":[
+        {"name":"modules-not-known", "caller":"reserved:astrocyte", "request":request, "reply":unknown},
+        {"name":"modules-known-again", "caller":"reserved:astrocyte", "request":request, "reply":known},
+        {"name":"not-ready", "caller":"reserved:astrocyte", "request":request, "refusal":refusal(not_looked_yet())}
+    ]});
     let generated = json!({"cases":[
         {"name":"empty", "caller":"reserved:prefrontal", "request":request, "reply":Revision::default().snapshot(vec![])},
         {"name":"one-computer", "caller":"reserved:prefrontal", "request":request, "reply":no_away},
@@ -313,17 +329,22 @@ async fn remote_providers_vectors() {
         {"name":"refused-caller", "caller":"direct", "request":request, "refusal":refusal(handle_value(None, Some(&Principal::Direct), &request).await)},
         {"name":"retired-caller", "caller":"reserved:prefrontal-core", "request":request, "refusal":refusal(handle_value(None, Some(&retired), &request).await)}
     ]});
-    let generated = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
-    if let Some(root) = std::env::var_os("CK_REGENERATE_REMOTE_PROVIDERS_VECTORS") {
-        let root = std::path::PathBuf::from(root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("cases-v1.3.json"), generated).unwrap();
-    } else {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/remote-providers-v1");
-        assert_eq!(
-            std::fs::read_to_string(root.join("cases-v1.3.json")).unwrap(),
-            generated
-        );
+    for (folder, name, generated) in [
+        ("remote-providers-v1", "cases-v1.3.json", generated),
+        ("remote-providers-v1.4", "cases.json", added),
+    ] {
+        let generated = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
+        if let Some(root) = std::env::var_os("CK_REGENERATE_REMOTE_PROVIDERS_VECTORS") {
+            let root = std::path::PathBuf::from(root).join(folder);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join(name), generated).unwrap();
+        } else {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
+            assert_eq!(
+                std::fs::read_to_string(root.join(folder).join(name)).unwrap(),
+                generated,
+                "{folder}"
+            );
+        }
     }
 }

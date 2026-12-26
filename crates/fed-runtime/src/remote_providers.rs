@@ -19,6 +19,10 @@ pub(crate) struct Computer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub away_since_ms: Option<String>,
     pub modules: Vec<String>,
+    /// `Some(false)` while nobody knows which modules this computer offers here, so that
+    /// `modules` can be empty or incomplete. Left out otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub modules_known: Option<bool>,
 }
 
 /// Shared by reads and watches for this process, not a count of store writes.
@@ -134,16 +138,27 @@ pub async fn handle_value(
     }
 }
 
+fn not_looked_yet() -> HandlerOutcome {
+    error(
+        "fed_not_ready",
+        "the modules of the paired computers aren't known yet",
+    )
+}
+
 async fn read_reply(runtime: Option<&Arc<RendezvousRuntime>>) -> Result<Value, HandlerOutcome> {
     let Some(runtime) = runtime.cloned() else {
         return Err(error("fed_not_ready", "peer runtimes are not ready yet"));
     };
     match crate::blocking::run_blocking("remote providers read", move || {
-        runtime.remote_providers_read()
+        runtime
+            .remote_providers_ready()
+            .then(|| runtime.remote_providers_read())
+            .transpose()
     })
     .await
     {
-        Ok(Ok(reply)) => Ok(reply),
+        Ok(Ok(Some(reply))) => Ok(reply),
+        Ok(Ok(None)) => Err(not_looked_yet()),
         _ => Err(error(
             "fed_target_unavailable",
             "could not read remote providers",

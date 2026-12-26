@@ -1684,6 +1684,7 @@ struct AccessProjection {
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
     machine_scopes: StdMutex<away::MachineScopes>,
+    module_list: StdMutex<away::ModuleList>,
     /// The account service's last word about the device was that it is offline.
     /// Only the dialer uses this, to save a request for a relay that nobody
     /// would come to. It neither grants nor refuses anything.

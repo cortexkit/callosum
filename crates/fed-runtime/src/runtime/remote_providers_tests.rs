@@ -552,6 +552,118 @@ async fn remote_providers_runtime_restores_asleep_computer_from_stored_catalog()
     harness.cleanup();
 }
 
+/// The Spending Tracker asks right after a start. If every computer then seemed to offer
+/// nothing, it would store the day without them.
+#[tokio::test]
+async fn remote_providers_tells_an_unknown_module_list_from_an_empty_one() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let entry = away_test_computer(&harness);
+    let peer_key = harness.peer_public;
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "aft".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let store = Arc::clone(&harness.store);
+    let save = |body: &[u8]| {
+        assert!(store
+            .save_peer_catalog(peer_key, entry.roster_version, body, 1234)
+            .unwrap());
+    };
+    save(&body);
+    let (session, _events, _dispatch, live) = harness.peer_session(None, None);
+    session.shared.roster.publish(peer_key, entry.clone());
+    let new_admission = || {
+        let admission = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
+            Arc::clone(&store),
+            peer_key,
+            Arc::clone(&harness.health),
+            "peer".into(),
+            DEFAULT_MAX_BODY_BYTES,
+        );
+        admission.publish_roster_entry(entry.clone());
+        admission
+    };
+    let link = |admission: &Arc<PeerAdmission>| {
+        let (_accepted_tx, accepted_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::channel(1);
+        PeerLink::new(&PeerRuntime {
+            shared: Arc::clone(&session.shared),
+            peer: Arc::clone(&session.peer),
+            origin: PeerOrigin::StaticProfile,
+            admission: Arc::clone(admission),
+            mutating_lane: Arc::new(Mutex::new(())),
+            accepted_rx,
+            control_rx,
+        })
+    };
+    let runtime = remote_providers_test_runtime(Arc::clone(&session.shared));
+    let read = || async {
+        crate::remote_providers::handle_value(
+            Some(&runtime),
+            Some(&subc_protocol::Principal::Reserved {
+                module_id: "astrocyte".into(),
+            }),
+            &serde_json::json!({"method":crate::REMOTE_PROVIDERS_READ_OPERATION, "params":{}}),
+        )
+        .await
+    };
+    let row = || async {
+        let subc_client_rs::HandlerOutcome::Response(reply) = read().await else {
+            panic!("the inventory is ready");
+        };
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        let row = &reply["computers"][0];
+        (row["modules"].clone(), row.get("modules_known").cloned())
+    };
+    let unknown = (serde_json::json!([]), Some(serde_json::json!(false)));
+
+    let admission = new_admission();
+    remote_providers_register_test_peer(&runtime, peer_key, Arc::clone(&admission));
+    let early = read().await;
+    assert!(
+        matches!(&early, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_ready"),
+        "{early:?}"
+    );
+
+    // Without the fake spawner the modules can't be registered here.
+    let restarted = link(&admission);
+    let first = restarted.restore_away_catalog().await.unwrap();
+    assert_eq!(first, away::AwayRestore::RetryLater);
+    assert_eq!(row().await, unknown);
+    restarted.enable_fake_provider_spawn();
+    restarted.restore_away_catalog().await.unwrap();
+    assert_eq!(row().await, (serde_json::json!(["aft"]), None));
+    restarted.teardown_providers().await;
+    assert_eq!(row().await, unknown);
+
+    // A computer that is paired while the service runs doesn't take the answer away. It
+    // has never sent a list, and then one that this version doesn't accept.
+    store.delete_peer_catalog(peer_key).unwrap();
+    for stored in [None, Some(b"not a list")] {
+        if let Some(stored) = stored {
+            save(stored);
+        }
+        let admission = new_admission();
+        remote_providers_register_test_peer(&runtime, peer_key, Arc::clone(&admission));
+        assert_eq!(row().await, unknown);
+        let settled = link(&admission).restore_away_catalog().await.unwrap();
+        assert_eq!(settled, away::AwayRestore::Settled);
+        assert_eq!(row().await, unknown);
+    }
+
+    // A computer that says that it offers nothing is known.
+    let admission = Arc::clone(&harness.admission);
+    remote_providers_register_test_peer(&runtime, peer_key, admission);
+    let generation = harness.admission.session_generation().unwrap();
+    let nothing = provider_catalog_body(vec![]);
+    live.process_catalog(generation, 1, &nothing)
+        .await
+        .unwrap();
+    live.wait_for_provider_reconcile_quiescence().await;
+    assert_eq!(row().await, (serde_json::json!([]), None));
+    harness.cleanup();
+}
+
 #[tokio::test]
 async fn remote_providers_runtime_watch_emits_registered_add_and_remove() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
