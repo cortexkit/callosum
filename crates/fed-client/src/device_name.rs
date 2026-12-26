@@ -16,8 +16,8 @@ use crate::{
     renewal::TerminalReason,
 };
 
-// The route tests write raw answers to a local socket. The source guard that
-// forbids such writes leaves out this test-only directory.
+// The route tests write raw answers to a local socket. The test that forbids
+// writes without a time limit in this crate's sources leaves out this directory.
 #[cfg(test)]
 #[path = "exactly_once_tests/device_name_route_tests.rs"]
 mod tests;

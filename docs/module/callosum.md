@@ -304,7 +304,7 @@ the new one starts:
    Assistant: it also brings the key along that opens the vault.
 4. On the new computer, run `ck setup`. If the vault stays closed, run
    `ck auth recover` and enter the recovery key. The new computer takes the old one's
-   place in your account, and your paired devices know it already.
+   place in your account, and your devices stay paired with it.
 
 Don't use CortexKit on the old computer again. If it runs on both, the two are one
 computer for your account and your devices: they push each other off your account by

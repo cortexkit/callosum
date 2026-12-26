@@ -1129,8 +1129,8 @@ connection of one whenever the other one signs in (close code `4002`). The log s
 with "Another computer uses this computer's CortexKit identity", and
 `callosum.devices_read` has `"identity_in_use_elsewhere": true` in `self`. Stop
 CortexKit on the computer that shall not go on, with `ck setup --uninstall` there, and
-never start it there again. The page's section "Move to a new computer" has the right
-order.
+never start it there again. The right order for a move is in
+[Move to a new computer](module/callosum.md#move-to-a-new-computer).
 
 ### Retire the old key after re-keying
 

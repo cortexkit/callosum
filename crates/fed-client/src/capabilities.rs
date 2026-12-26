@@ -87,8 +87,8 @@ pub async fn update_device_capabilities(
     .await
 }
 
-/// Replace something in this device's own registry row. Every such route gives
-/// the same answers.
+/// Send `update` to a route that replaces one field of this device's own
+/// registry row. All these routes answer alike, so they share this function.
 pub(crate) async fn put(
     url: Url,
     device_token: &str,
