@@ -1,23 +1,5 @@
 use super::*;
 
-/// Why a peer's catalog snapshot was not applied.
-#[derive(Debug)]
-pub(super) enum CatalogAcceptError {
-    /// The snapshot itself is unusable: the peer broke the protocol.
-    Peer(String),
-    /// The snapshot was valid but this computer could not record it, for
-    /// example because the store failed. The peer did nothing wrong.
-    Local(String),
-}
-
-impl std::fmt::Display for CatalogAcceptError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Peer(message) | Self::Local(message) => f.write_str(message),
-        }
-    }
-}
-
 #[cfg(test)]
 impl ActivationRecovery {
     pub(super) fn is_synchronous(self) -> bool {
@@ -868,20 +850,20 @@ impl PeerLink {
     ) -> Result<(), String> {
         self.accept_catalog(session_generation, generation, body)
             .await
-            .map_err(|error| error.to_string())
     }
 
+    /// Take a snapshot that the peer sent. The session ends on an error, as on
+    /// any break of the protocol, so a list that only couldn't be stored here
+    /// isn't one.
     pub(super) async fn process_catalog_with_credit(
         self: &Arc<Self>,
         session_generation: u64,
         generation: u64,
         body: &[u8],
         credit: CatalogCredit,
-    ) -> Result<(), CatalogAcceptError> {
+    ) -> Result<(), String> {
         if !credit.is_held() {
-            return Err(CatalogAcceptError::Peer(
-                "catalog body credit missing before translation".to_string(),
-            ));
+            return Err("catalog body credit missing before translation".to_string());
         }
         let result = self
             .accept_catalog(session_generation, generation, body)
@@ -895,7 +877,7 @@ impl PeerLink {
         session_generation: u64,
         generation: u64,
         body: &[u8],
-    ) -> Result<(), CatalogAcceptError> {
+    ) -> Result<(), String> {
         let mut latest = Arc::clone(&self.catalog_observation).lock_owned().await;
         let version = self.admission.roster_version();
         let subscriptions = self
@@ -925,7 +907,7 @@ impl PeerLink {
                         link.teardown_providers().await;
                     });
                 }
-                return Err(CatalogAcceptError::Peer(error.to_string()));
+                return Err(error.to_string());
             }
         };
         if self.admission.catalog_session_current(session_generation) {
@@ -955,9 +937,13 @@ impl PeerLink {
                 body: body.to_vec(),
             };
             if self.admission.is_computer() {
-                self.persist_catalog(&accepted, version)
-                    .await
-                    .map_err(CatalogAcceptError::Local)?;
+                if let Err(error) = self.persist_catalog(&accepted, version).await {
+                    // The peer sends its list again only when it changes. So the
+                    // list is used now, and only the stored copy for the time
+                    // when that computer is away stays the old one.
+                    tracing::error!(target: "runtime", peer_id = %self.peer_fp, %error,
+                        "could not store the modules of a computer; using them without a stored copy");
+                }
             }
             // Classification can arrive after the catalog. Retain one accepted
             // body so that promotion to computer can persist it without a replay.

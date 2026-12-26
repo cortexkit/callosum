@@ -2717,7 +2717,7 @@ impl PeerSession {
                     tracing::error!(target: "runtime", "session driver delivered a catalog without scheduling credit");
                     return self.begin_protocol_close().await;
                 };
-                match self
+                if let Err(error) = self
                     .link
                     .process_catalog_with_credit(
                         self.admission_generation,
@@ -2727,22 +2727,8 @@ impl PeerSession {
                     )
                     .await
                 {
-                    Ok(()) => {}
-                    // A local failure to record a valid snapshot is not the
-                    // peer's fault, so it must not be answered as a protocol
-                    // violation. The session and the catalog state already
-                    // applied stay as they are; the peer's next snapshot is
-                    // accepted afresh.
-                    Err(CatalogAcceptError::Local(error)) => {
-                        tracing::error!(target: "runtime",
-                            peer_id = %self.peer().public_key.fingerprint(),
-                            name = %self.peer().name, %error,
-                            "could not record the catalog of a peer; keeping the session and its current catalog");
-                    }
-                    Err(CatalogAcceptError::Peer(error)) => {
-                        tracing::warn!(target: "runtime", %error, "peer snapshot rejected");
-                        return self.begin_protocol_close().await;
-                    }
+                    tracing::warn!(target: "runtime", %error, "peer snapshot rejected");
+                    return self.begin_protocol_close().await;
                 }
             }
             FedHeader::EffectStatus { effect } => {
