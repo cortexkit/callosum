@@ -354,6 +354,7 @@ Take that out, too: run 'ck account devices list', then
         ("devices", "removal-cancel") => ("devices removal-cancel", " <removal> [--store <store-path>]
 
 Cancel a pending removal using its reference from devices list.
+Retype the code and verify it's you when this computer asks.
 
   --store <store-path>   Accepted for compatibility; pending removals use this computer's store."),
         ("devices", _) => ("devices", " [--store <store-path>] | <command>

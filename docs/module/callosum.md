@@ -664,6 +664,7 @@ effect:
   or `remote-pair set-profile`;
 - turning a sharing switch on;
 - approving a new device joining your account;
+- cancelling a removal to keep a device in your account;
 - letting another computer add phones or desktop apps to this one
   (`remote-pair allow`), and lifting a phone's vault hold;
 - choosing or clearing the message hub, except when `ck setup` makes a lone
@@ -1027,7 +1028,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   the computer's account key, too.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by
   its id, after you retype its 12-digit code and verify it's you.
-- `ck callosum devices removal-cancel <id>`: cancels a pending removal.
+- `ck callosum devices removal-cancel <id>`: cancels a pending removal after you
+  retype the code and verify it's you.
 - `ck callosum roster list`: lists the device keys this
   computer trusts.
 - `ck callosum roster retire --pubkey <hex> --expect-version <n>`:

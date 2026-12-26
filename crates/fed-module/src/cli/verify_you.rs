@@ -31,6 +31,7 @@ const ASKING: &[&str] = &[
     crate::SHARING_SET_OPERATION,
     crate::VAULT_HOLD_CLEAR_OPERATION,
     crate::device_approvals::ANSWER,
+    crate::secret_ops::REMOVAL_CANCEL,
     crate::pair_join::ACCEPT_NEW_KEY,
     crate::remote_pairing_batch::BATCH_OPEN,
     crate::trust_management::EXPOSE_EDIT,
@@ -51,11 +52,12 @@ fn may_ask(args: &[OsString]) -> bool {
         | ("peer", "set-profile")
         | ("expose", "add")
         | ("roster", "set-class")
-        | ("devices", "approve")
+        | ("devices", "approve" | "removal-cancel")
         | ("join", "accept-new-key") => true,
         ("remote-pair", "allow") => word(3) != "--off",
         ("remote-pair", "set-profile") => args.iter().any(|arg| arg == "--profile"),
         ("devices", "remove") => args.iter().any(|arg| arg == "--removal"),
+        ("devices", "cancel") => !matches!(word(2), "" | "join"),
         ("share", _) => word(3) == "on",
         _ => false,
     }

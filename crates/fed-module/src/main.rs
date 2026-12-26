@@ -592,7 +592,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: secret_ops::REMOVAL_CANCEL.to_string(),
-                    description: Some("Cancels a confirmed pending removal; direct operator only.".into()),
+                    description: Some("Cancels a pending removal after checking the code and confirming the operator.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -647,7 +647,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: device_approvals::ANSWER.to_string(),
-                    description: Some("Answers a device approval with code verification and enrollment consent for approval; direct operator only.".into()),
+                    description: Some("Answers a device approval; approving a request or cancelling a removal requires operator confirmation.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2747,7 +2747,6 @@ impl ModuleHandler for FedModuleHandler {
             | secret_ops::LOGIN
             | RENAME_OPERATION
             | secret_ops::REMOVE
-            | secret_ops::REMOVAL_CANCEL
             | secret_ops::WITHDRAW
             | pair_join::MATERIAL
             | pair_join::PROOFS
@@ -2760,6 +2759,22 @@ impl ModuleHandler for FedModuleHandler {
                     &request.method,
                     caller.as_ref(),
                     request.value,
+                )
+                .await
+            }
+            secret_ops::REMOVAL_CANCEL => {
+                let route = ctx.route_handle();
+                secret_ops::cancel_removal(
+                    self.state.secret_commands.get().cloned(),
+                    caller.as_ref(),
+                    &request.value,
+                    |summary| async move {
+                        match self.state.module_handle.get() {
+                            Some(handle) => handle.confirm_enrollment(&summary, &route).await,
+                            None => Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable),
+                        }
+                    },
+                    ctx.cancelled(),
                 )
                 .await
             }

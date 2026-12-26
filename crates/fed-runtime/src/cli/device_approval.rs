@@ -409,6 +409,7 @@ fn answered(
     Ok(result)
 }
 
+#[cfg(test)]
 fn removal_action(
     http: &Http,
     token: &str,
@@ -728,7 +729,7 @@ pub(crate) fn validate_daemon_removal(
                 "a pending removal cannot change its target or authorization",
             ));
         }
-        // This operation never asks the person, so it can't confirm a removal.
+        // Confirming a pending removal has its own operator-approved route.
         if !cancel {
             return Err(cli_error(
                 "confirm a pending removal with callosum.device_approval_answer",
@@ -784,20 +785,17 @@ pub(crate) fn validate_daemon_removal(
     Ok(())
 }
 
-pub(crate) fn daemon_remove(
+fn removal_identity(
     context: &crate::secret_ops::Context,
-    params: crate::secret_ops::RemovalParams,
-    cancel: bool,
-) -> Result<Value, CliError> {
-    validate_daemon_removal(context, &params, cancel)?;
+    token: &str,
+) -> Result<(String, String), CliError> {
     let device = context.secrets.keypair();
-    let token = context.secrets.token().map_err(cli_error)?;
     #[derive(Deserialize)]
     struct Identity {
         account_id: String,
         x25519_pubkey_hex: String,
     }
-    let identity: Identity = crate::rdv_renew::decode_token_claims(&token).map_err(cli_error)?;
+    let identity: Identity = crate::rdv_renew::decode_token_claims(token).map_err(cli_error)?;
     identity
         .account_id
         .parse::<fed_core::rdv::device_approval::Ulid>()
@@ -807,25 +805,64 @@ pub(crate) fn daemon_remove(
             "credential does not belong to this computer's keys",
         ));
     }
+    Ok((identity.account_id, identity.x25519_pubkey_hex))
+}
+
+pub(crate) fn prepare_removal_cancel(
+    context: &crate::secret_ops::Context,
+    params: &crate::secret_ops::RemovalParams,
+) -> Result<(RemovalView, String), CliError> {
+    validate_daemon_removal(context, params, true)?;
+    let token = context.secrets.token().map_err(cli_error)?;
+    let (account, _) = removal_identity(context, &token)?;
+    let http = Http::new(&context.control_url).map_err(cli_error)?;
+    let id = params.removal_id.as_deref().expect("validated removal id");
+    let row = removal_list(&http, &token)
+        .map_err(cli_error)?
+        .into_iter()
+        .find(|row| row["removal_id"] == id)
+        .ok_or_else(|| cli_error("removal not found; refresh devices list"))?;
+    let view: RemovalView =
+        serde_json::from_value(row).map_err(|_| cli_error(crate::device_approvals::UNREADABLE))?;
+    let expected = view
+        .validate()
+        .map_err(|_| cli_error(crate::device_approvals::UNREADABLE))?;
+    if view.account != account {
+        return Err(cli_error("removal belongs to another account"));
+    }
+    if view.state != "pending" {
+        return Err(cli_error("removal is already resolved"));
+    }
+    if params.code.replace('-', "") != expected.replace('-', "") {
+        return Err(CliError::usage("device approval code does not match"));
+    }
+    Ok((view, token))
+}
+
+pub(crate) fn submit_removal_cancel(
+    context: &crate::secret_ops::Context,
+    view: &RemovalView,
+    token: &str,
+) -> Result<Value, CliError> {
+    let http = Http::new(&context.control_url).map_err(cli_error)?;
+    let device = context.secrets.keypair();
+    let view =
+        submit_removal_action(&http, token, &device, view, "cancel").map_err(removal_error)?;
+    serde_json::to_value(view).map_err(cli_error)
+}
+
+pub(crate) fn daemon_remove(
+    context: &crate::secret_ops::Context,
+    params: crate::secret_ops::RemovalParams,
+) -> Result<Value, CliError> {
+    validate_daemon_removal(context, &params, false)?;
+    let device = context.secrets.keypair();
+    let token = context.secrets.token().map_err(cli_error)?;
+    let (account, public) = removal_identity(context, &token)?;
     let http = Http::new(&context.control_url).map_err(cli_error)?;
     let input = std::io::Cursor::new(format!("{}\n", params.code));
-    let view = if let Some(id) = params.removal_id {
-        let row = removal_list(&http, &token)
-            .map_err(cli_error)?
-            .into_iter()
-            .find(|row| row["removal_id"] == id)
-            .ok_or_else(|| cli_error("removal not found; refresh devices list"))?;
-        let view = serde_json::from_value::<RemovalView>(row)
-            .ok()
-            .filter(|view| view.validate().is_ok())
-            .ok_or_else(|| cli_error(crate::device_approvals::UNREADABLE))?;
-        if view.account != identity.account_id {
-            return Err(cli_error("removal belongs to another account"));
-        }
-        removal_action(&http, &token, &device, &view, "cancel", input).map_err(removal_error)?
-    } else if params.target.as_deref() == Some(&device.public().to_hex()) {
-        let view =
-            self_revoke(&http, &device, &identity.account_id, input).map_err(removal_error)?;
+    let view = if params.target.as_deref() == Some(public.as_str()) {
+        let view = self_revoke(&http, &device, &account, input).map_err(removal_error)?;
         let Some(view) = view else {
             // The caller looks once more whether the removal is finished.
             return Ok(json!({"state":"retiring"}));
@@ -833,13 +870,13 @@ pub(crate) fn daemon_remove(
         // Only a finished removal of exactly this computer ends its sign-in.
         if view.state == "removed"
             && view.kind == "revoke"
-            && view.account == identity.account_id
+            && view.account == account
             && view.target_roster == "rendezvous"
-            && view.target_device_id == identity.x25519_pubkey_hex
+            && view.target_device_id == public
         {
             context.sign_out_now(
                 &cortexkit_fed_client::renewal::CheckedCredential {
-                    account_id: identity.account_id.clone(),
+                    account_id: account.clone(),
                     device_token: token.clone(),
                 },
                 crate::secret_source::SignedOut::DeviceRemoved,
@@ -855,7 +892,7 @@ pub(crate) fn daemon_remove(
                 .expect("validated human proof"),
             &token,
             &device,
-            &identity.account_id,
+            &account,
             params.confirmed.as_ref().expect("validated target"),
             params.rotate_token,
         )

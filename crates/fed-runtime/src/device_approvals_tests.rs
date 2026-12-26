@@ -521,6 +521,19 @@ async fn join_cancel_takes_no_code_while_join_approve_requires_it() {
     .await;
     assert_eq!(outcome(reply)["error"]["code"], "fed_bad_request");
     assert!(backend.writes.lock().unwrap().is_empty());
+
+    let mut wrong = request(&rows()[1], false);
+    wrong["params"]["code"] = json!("000000000000");
+    let reply = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &wrong,
+        |_| async { panic!("wrong code must not prompt") },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(outcome(reply)["error"]["detail"]["reason"], "code_mismatch");
+    assert!(backend.writes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -761,7 +774,8 @@ async fn backend_case(
                 assert!(
                     summary.ends_with("join your account?")
                         || summary.ends_with("from your account?")
-                        || summary.ends_with("connect to your other devices?"),
+                        || summary.ends_with("connect to your other devices?")
+                        || summary == "Keep \"Old computer\" (linux) in your account? Somebody asked to remove it.",
                     "{summary}"
                 );
                 assert!(!summary.contains('\u{200b}'));
@@ -790,25 +804,21 @@ async fn backend_case(
 }
 #[tokio::test]
 async fn vectors_match_production() {
-    let mut expected = serde_json::to_string_pretty(&vectors().await).unwrap();
-    expected.push('\n');
-    if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/device-approval-ops-v1.8");
-        std::fs::write(root.join("cases.json"), &expected).unwrap();
-        let mut sums = String::new();
-        for name in ["README.md", "cases.json"] {
-            let bytes = std::fs::read(root.join(name)).unwrap();
-            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes)));
-        }
-        std::fs::write(root.join("SHA256SUMS"), sums).unwrap();
-        return;
-    }
+    let mut cases = vectors().await;
+    let changed = cases["cases"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|case| case["id"] == "removal_cancel_success")
+        .unwrap();
+    // The historical transcript records the old no-prompt behavior for this
+    // case. Keep checking its reply; the current prompt is tested separately.
+    assert_eq!(changed["effects"]["operator_prompts"], 1);
+    changed["effects"]["operator_prompts"] = json!(0);
     assert_eq!(
-        expected,
+        format!("{}\n", serde_json::to_string_pretty(&cases).unwrap()),
         include_str!("../../../test-vectors/device-approval-ops-v1.8/cases.json")
     );
-    let cases = vectors().await;
     let cases = cases["cases"].as_array().unwrap();
     for name in [
         "read_not_direct",
@@ -912,6 +922,61 @@ async fn vectors_match_production() {
         json!({"reason": "unconfirmed"})
     );
 }
+
+#[tokio::test]
+async fn removal_cancellation_confirmation_matches_current_vectors() {
+    let request = request(&rows()[1], false);
+    let mut cases = Vec::new();
+    for (id, verdict) in [
+        ("removal_cancel_accepted", Ok(())),
+        (
+            "removal_cancel_declined",
+            Err(OperatorConfirmError::Declined),
+        ),
+        (
+            "removal_cancel_no_prompt_surface",
+            Err(OperatorConfirmError::PresenceUnsupportedPlatform),
+        ),
+    ] {
+        let backend = Fixture::default();
+        let mut summary = None;
+        let accepted = verdict.is_ok();
+        let result = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &request,
+            |text| {
+                summary = Some(text);
+                std::future::ready(verdict)
+            },
+            std::future::pending(),
+        )
+        .await;
+        let writes = backend.writes.lock().unwrap();
+        if accepted {
+            assert_eq!(writes.as_slice(), &[("removal".to_owned(), false)]);
+        } else {
+            assert!(writes.is_empty());
+        }
+        let mut case = outcome(result);
+        case["id"] = json!(id);
+        case["caller"] = json!("direct");
+        case["request"] = request.clone();
+        case["effects"] = json!({"cloud_reads":backend.reads.load(Ordering::SeqCst),
+            "cloud_writes": writes.len(), "credential_renewals":backend.renewals.load(Ordering::SeqCst),
+            "operator_prompts":usize::from(summary.is_some())});
+        case["summary"] = json!(summary);
+        cases.push(case);
+    }
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-approval-ops-v1.9/cases.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        json!({"version":"device-approval-ops-v1.9","cases":cases}),
+        expected
+    );
+}
 #[test]
 fn vector_checksums() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
@@ -922,6 +987,7 @@ fn vector_checksums() {
         "device-approval-ops-v1.6",
         "device-approval-ops-v1.7",
         "device-approval-ops-v1.8",
+        "device-approval-ops-v1.9",
     ] {
         assert_vector_checksums(&root.join(version));
     }

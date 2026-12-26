@@ -303,6 +303,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
+                || body.contains("secret_ops::cancel_removal(")
                 // Authorizes the caller before it reads the params.
                 || body.contains("pair_join::accept_new_key(")
                 || body.contains("paired_devices_read::handle_value(")

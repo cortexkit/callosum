@@ -2009,6 +2009,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval management operations v1.8)",
         "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
+    "test-vectors/device-approval-ops-v1.9/cases.json": {
+        "sha256": "ac51f4bd911914e20973b5dcdea3a79edf1f4850fa83f913a31e426806a25a36",
+        "source_repo": "callosum (removal cancellation confirmation v1.9)",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
+    },
+    "test-vectors/device-approval-ops-v1.9/README.md": {
+        "sha256": "9da0ab16a75b1f0a9efb172387038ee5d66430ffc0271fd1fb3ef51a654ee3f9",
+        "source_repo": "callosum (removal cancellation confirmation v1.9)",
+        "source_path": "test-vectors/device-approval-ops-v1.9/README.md",
+    },
+    "test-vectors/device-approval-ops-v1.9/SHA256SUMS": {
+        "sha256": "2d2224065fc71a6b131c41b474848ef3f07ca5499961704bc0d4984728f1ee2f",
+        "source_repo": "callosum (removal cancellation confirmation v1.9)",
+        "source_path": "test-vectors/device-approval-ops-v1.9/SHA256SUMS",
+    },
     "test-vectors/declared-operations-v1/cases.json": {
         "sha256": "c71afaa924f388eb5ad9c05b6c297f5852b389df4f4e689ce435eec0b96d9369",
         "source_repo": "callosum (production-generated declared operation switches v1)",
