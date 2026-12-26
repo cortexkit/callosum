@@ -597,6 +597,90 @@
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
+    #[test]
+    fn new_calls_under_a_superseded_incarnation_count_against_both_limits() {
+        let dir = temp_dir("ledger-superseded-new-calls");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = "peer-ledger-superseded-new-calls";
+        let returning = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let unused = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let greeted = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let admit = |incarnation: &str, seq, rows, bytes| {
+            store
+                .ledger_admit_typed(
+                    peer,
+                    &EffectRef {
+                        incarnation: incarnation.into(),
+                        seq,
+                    },
+                    10,
+                    rows,
+                    bytes,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .unwrap()
+        };
+        for incarnation in [returning, unused] {
+            assert_eq!(
+                admit(incarnation, 1, 2, 20).decision,
+                LedgerAdmitDecision::Admit
+            );
+            store
+                .ledger_note_incarnation_generation(peer, incarnation, 4)
+                .unwrap();
+        }
+        store
+            .ledger_note_incarnation_generation(peer, greeted, 5)
+            .unwrap();
+        assert_eq!(store.ledger_quota_usage(peer).unwrap(), (0, 0));
+
+        // A live caller uses an old incarnation in a new call without greeting with it.
+        let refused = admit(returning, 2, 1, 20);
+        assert_eq!(
+            refused.decision,
+            LedgerAdmitDecision::LedgerFull {
+                reservation_driven: false,
+                lasting: true
+            }
+        );
+        assert!(!refused.committed);
+        assert_eq!(store.ledger_quota_usage(peer).unwrap(), (0, 0));
+
+        assert_eq!(
+            admit(returning, 2, 2, 20).decision,
+            LedgerAdmitDecision::Admit
+        );
+        assert_eq!(
+            store.ledger_quota_usage(peer).unwrap(),
+            (2, 20),
+            "the unused incarnation stays exempt"
+        );
+        assert_eq!(
+            admit(returning, 3, 2, 30).decision,
+            LedgerAdmitDecision::LedgerFull {
+                reservation_driven: false,
+                lasting: true
+            }
+        );
+        assert_eq!(
+            admit(returning, 3, 3, 20).decision,
+            LedgerAdmitDecision::LedgerFull {
+                reservation_driven: true,
+                lasting: false
+            }
+        );
+        assert_eq!(
+            admit(returning, 3, 3, 30).decision,
+            LedgerAdmitDecision::Admit
+        );
+        assert_eq!(store.ledger_quota_usage(peer).unwrap(), (3, 30));
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[cfg(test)]
     #[test]
     fn incarnation_generation_mapping_follows_the_latest_use() {
