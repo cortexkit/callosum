@@ -944,7 +944,15 @@ impl FedStore {
                 } = opened
                 {
                     changed = true;
-                    hold_paired_devices_tx(tx, sql_integer(now_unix_ms())?)?;
+                    let now = sql_integer(now_unix_ms())?;
+                    hold_paired_devices_tx(tx, now)?;
+                    // The copy may be from before pairings whose ids others have seen. The vault
+                    // keeps what a person allowed for such an id, so none may be given out again.
+                    // The time is above every number that was counted up to then.
+                    tx.execute(
+                        "UPDATE ceremony_sequence SET next = MAX(next, ?1) WHERE id = 1",
+                        [now],
+                    )?;
                     held = held_device_count(tx)?;
                     let waits = serde_json::Value::Bool(true);
                     // Also without a device to hold: introductions ask a person until then.

@@ -144,6 +144,10 @@ const ORDERS: &[Row] = &[
         &[SignIn(First), List, Pair(Introducer), TakeCopy, Pair(Lost), Unpair(Lost),
           PutBack, Start, List, Introduce(Lost)],
         &[Introducer], true),
+    row("the person pairs it again, for the first time since the copy came back",
+        &[SignIn(First), List, Pair(Kept), TakeCopy, Pair(Lost), Unpair(Lost),
+          PutBack, Start, List, Pair(Lost)],
+        &[Lost, Kept], false),
     row("the journal of unpairings can't be read",
         &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeCopy, Unpair(Lost), DamageJournal,
           PutBack, Start, List, Start, List, Trusted(&[]), MendJournal, Start, List],
@@ -252,6 +256,9 @@ struct World {
     lists: u64,
     introductions: u8,
     asked: bool,
+    /// Every id that a pairing had. The vault keeps what a person allowed for one, so no later
+    /// pairing may have it again.
+    pairing_ids: std::collections::BTreeSet<String>,
 }
 
 const UNREADABLE_LINE: &str = "no entry";
@@ -321,6 +328,7 @@ impl World {
             lists: 0,
             introductions: 0,
             asked: false,
+            pairing_ids: Default::default(),
         };
         world.start();
         world
@@ -597,7 +605,7 @@ impl World {
             .unwrap();
     }
 
-    fn pair(&self, computer: Computer, place: &str) {
+    fn pair(&mut self, computer: Computer, place: &str) {
         let (store, peer) = (self.store(), computer.key());
         let has_list = store.store.with_conn(bound).unwrap();
         if has_list {
@@ -635,7 +643,13 @@ impl World {
                 "{place}"
             );
         }
+        let id = store
+            .store
+            .with_conn(|conn| cpair::current_pairing_id(conn, &peer.to_hex()))
+            .unwrap()
+            .unwrap();
         assert!(self.trusted().contains(&computer), "{place}");
+        assert!(self.pairing_ids.insert(id), "{place}: an id came back");
     }
 
     fn introduce(&mut self, computer: Computer, place: &str) {

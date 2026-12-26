@@ -352,7 +352,10 @@ fn is_paired(entry: &RosterEntry) -> bool {
     entry.provenance == Provenance::Local(LocalTrust::Verified)
 }
 
-fn current_pairing_id(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Result<Option<String>> {
+pub(super) fn current_pairing_id(
+    conn: &rusqlite::Connection,
+    hex: &str,
+) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT i.incarnation, r.ceremony_counter FROM roster r, fed_identity i
          WHERE i.id = 0 AND r.peer_pubkey_hex = ?1",
