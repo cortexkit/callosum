@@ -1810,8 +1810,11 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::SessionAssertion { assertion }) => {
-                self.on_session_assertion(assertion).await;
-                None
+                if self.on_session_assertion(assertion).await {
+                    None
+                } else {
+                    Some(self.proof_retry_close().await)
+                }
             }
             Some(SessionEvent::AndroidSessionSignature { .. })
                 if *state == PeerSessionState::Closing =>
@@ -1819,8 +1822,11 @@ impl PeerSession {
                 None
             }
             Some(SessionEvent::AndroidSessionSignature { signature }) => {
-                self.on_android_signature(signature).await;
-                None
+                if self.on_android_signature(signature).await {
+                    None
+                } else {
+                    Some(self.proof_retry_close().await)
+                }
             }
             Some(SessionEvent::Keepalive { .. }) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::Keepalive {
@@ -3203,6 +3209,7 @@ fn terminal_kind_from_store(kind: &str) -> Option<CallFrameKind> {
 /// What one session assertion proved (fed-wire §3.6.1).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SessionAssertionOutcome {
+    Unreadable(String),
     /// The roster row has no attested key, so there is nothing to check.
     NoAttestedKey,
     /// The assertion verified and the stored counter advanced to this value.
@@ -3234,7 +3241,9 @@ pub(super) fn check_session_assertion(
         Ok(SessionProofRow::Android(..)) => {
             return NotVerified("the recorded proof is of the other kind".into())
         }
-        Err(error) => return NotVerified(format!("roster read failed: {error}")),
+        Err(error) => {
+            return SessionAssertionOutcome::Unreadable(format!("roster read failed: {error}"))
+        }
     };
     let next = match fed_core::app_attest::verify_assertion(
         assertion,
@@ -3250,13 +3259,16 @@ pub(super) fn check_session_assertion(
     match store.roster_advance_attest_counter(peer, &public_key, previous, next) {
         Ok(true) => Verified(next),
         Ok(false) => NotVerified("attested key or counter changed before the update".into()),
-        Err(error) => NotVerified(format!("counter update failed: {error}")),
+        Err(error) => {
+            SessionAssertionOutcome::Unreadable(format!("counter update failed: {error}"))
+        }
     }
 }
 
 /// What one session's Android signature proved (fed-wire §3.6.1).
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AndroidSignatureOutcome {
+    Unreadable(String),
     /// The roster row has no attested key, so there is nothing to check.
     NoAttestedKey,
     /// Signed by the row's key, whose proof has this state.
@@ -3281,7 +3293,9 @@ pub(super) fn check_android_signature(
         Ok(SessionProofRow::AppAttest(..)) => {
             return NotVerified("the recorded proof is of the other kind".into())
         }
-        Err(error) => return NotVerified(format!("roster read failed: {error}")),
+        Err(error) => {
+            return AndroidSignatureOutcome::Unreadable(format!("roster read failed: {error}"))
+        }
     };
     match crate::android_attest::verify_session_signature(
         &public_key,
@@ -3341,11 +3355,11 @@ impl PeerSession {
 
     /// Handle the session's first-frame assertion (fed-wire §3.6.1). The
     /// session is marked only after verification and the durable counter
-    /// update both succeed; every other outcome leaves it unmarked and the
-    /// session itself unaffected.
-    pub(super) async fn on_session_assertion(&self, assertion: Vec<u8>) {
+    /// update both succeed. An unavailable store calls for a new session,
+    /// not an unverified session that keeps using an unread result.
+    pub(super) async fn on_session_assertion(&self, assertion: Vec<u8>) -> bool {
         if !self.is_phone() {
-            return;
+            return true;
         }
         self.session_assertion_handled
             .store(true, Ordering::Release);
@@ -3369,9 +3383,7 @@ impl PeerSession {
             })
         })
         .await
-        .unwrap_or_else(|_| {
-            SessionAssertionOutcome::NotVerified("verification task failed".into())
-        });
+        .unwrap_or_else(|_| SessionAssertionOutcome::Unreadable("verification task failed".into()));
         match outcome {
             SessionAssertionOutcome::NoAttestedKey => {}
             SessionAssertionOutcome::Verified(_) => {
@@ -3387,14 +3399,19 @@ impl PeerSession {
             SessionAssertionOutcome::NotVerified(reason) => {
                 self.log_release_build(&format!("release build not verified: {reason}"));
             }
+            SessionAssertionOutcome::Unreadable(reason) => {
+                self.log_release_build(&format!("release build couldn't be checked: {reason}"));
+                return false;
+            }
         }
+        true
     }
 
     /// Handle the Android form of the session's first frame. As for App Attest,
-    /// every failure leaves the session unmarked and otherwise unaffected.
-    pub(super) async fn on_android_signature(&self, signature: Vec<u8>) {
+    /// a failed read asks for a fresh session; an invalid proof does not.
+    pub(super) async fn on_android_signature(&self, signature: Vec<u8>) -> bool {
         if !self.is_phone() {
-            return;
+            return true;
         }
         self.session_assertion_handled
             .store(true, Ordering::Release);
@@ -3405,36 +3422,46 @@ impl PeerSession {
             check_android_signature(&store, peer, &handshake_hash, &signature)
         })
         .await
-        .unwrap_or_else(|_| {
-            AndroidSignatureOutcome::NotVerified("verification task failed".into())
-        });
+        .unwrap_or_else(|_| AndroidSignatureOutcome::Unreadable("verification task failed".into()));
         match outcome {
             AndroidSignatureOutcome::Verified(ProofState::Accepted) => {}
             // The key stays recorded so the phone can learn why it no longer counts.
             AndroidSignatureOutcome::Verified(ProofState::Withdrawn) => {
                 self.log_release_build("release build not verified: its proof was withdrawn");
-                return;
+                return true;
             }
             AndroidSignatureOutcome::NoAttestedKey
             | AndroidSignatureOutcome::Verified(
                 ProofState::Waiting | ProofState::Refused(_) | ProofState::WaitedTooLong,
-            ) => return,
+            ) => return true,
             AndroidSignatureOutcome::NotVerified(reason) => {
                 self.log_release_build(&format!("release build not verified: {reason}"));
-                return;
+                return true;
+            }
+            AndroidSignatureOutcome::Unreadable(reason) => {
+                self.log_release_build(&format!("release build couldn't be checked: {reason}"));
+                return false;
             }
         }
         if !self.release_build.raise(ProofLevel::Full) {
             // The stored proof changed after the check read it, and the
             // session is already closing for that.
             self.log_release_build("release build not verified: the recorded proof changed");
-            return;
+            return true;
         }
         self.log_release_build("release build verified");
         self.link
             .admission
             .catalog_authority_changed
             .notify_waiters();
+        true
+    }
+
+    async fn proof_retry_close(&self) -> CloseReason {
+        self.close_with_bye(FED_REKEY_NEEDED_BYE).await;
+        CloseReason::LocalBye {
+            code: FED_REKEY_NEEDED_BYE.into(),
+        }
     }
 
     /// A phone whose session never sent a usable first frame assertion still

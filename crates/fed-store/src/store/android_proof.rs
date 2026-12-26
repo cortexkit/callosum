@@ -199,34 +199,46 @@ fn judge_all_conn(
     conn: &rusqlite::Connection,
     list: Option<&KeyList>,
     now: u64,
+    list_failed: bool,
 ) -> rusqlite::Result<ListUpkeep> {
-    let rows = conn
-        .prepare_cached(
-            "SELECT peer_pubkey_hex, serials, received_ms, state, reason FROM android_proofs
+    let mut statement = conn.prepare_cached(
+        "SELECT peer_pubkey_hex, serials, received_ms, state, reason FROM android_proofs
              WHERE state IN ('accepted', 'waiting') ORDER BY peer_pubkey_hex",
-        )?
-        .query_map([], |row| {
+    )?;
+    // A row that can't be understood is skipped below. If the reading itself fails,
+    // nothing is judged, because the rows after it would seem not to exist.
+    let rows = statement.query_map([], |row| {
+        let fields = || -> rusqlite::Result<_> {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 sql_unsigned(row, 2)?,
                 read_state(row, 3, 4)?,
             ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        };
+        Ok(fields())
+    })?;
     let mut upkeep = ListUpkeep {
         fresh_for: list.map_or_else(Default::default, |list| list.fresh_for(now)),
         ..ListUpkeep::default()
     };
-    for (peer_hex, serials, received_ms, old) in rows {
-        let serials: Vec<String> = serde_json::from_str(&serials).map_err(invalid)?;
-        let state = old.judge(&serials, received_ms, list, now);
+    for row in rows {
+        let parsed = row?.and_then(|(peer_hex, serials, received_ms, old)| {
+            Ok((
+                PublicKey::from_hex(&peer_hex).map_err(invalid)?,
+                serde_json::from_str::<Vec<String>>(&serials).map_err(invalid)?,
+                received_ms,
+                old,
+            ))
+        });
+        let Ok((peer, serials, received_ms, old)) = parsed else {
+            tracing::warn!(target: "store", "could not read an Android proof; leaving it unchanged");
+            continue;
+        };
+        let state = old.judge(&serials, received_ms, list, now, list_failed);
         upkeep.needed |= matches!(state, ProofState::Accepted | ProofState::Waiting);
         if state != old {
-            upkeep.changes.push(ProofChange {
-                peer: PublicKey::from_hex(&peer_hex).map_err(invalid)?,
-                state,
-            });
+            upkeep.changes.push(ProofChange { peer, state });
         }
     }
     if let Some(list) = list {
@@ -322,7 +334,7 @@ impl FedStore {
                  fetched_ms = excluded.fetched_ms, list = excluded.list",
                 rusqlite::params![sql_integer(now)?, json],
             )?;
-            let upkeep = judge_all_conn(tx, Some(&list), now)?;
+            let upkeep = judge_all_conn(tx, Some(&list), now, false)?;
             let lost = write_changes_conn(tx, &upkeep, now)?;
             Ok((upkeep.changes, lost))
         })?;
@@ -332,7 +344,11 @@ impl FedStore {
 
     /// Judge the rows by the stored copy and the time alone. It writes only when
     /// something changed.
-    pub(crate) fn android_upkeep(&self, now: u64) -> Result<ListUpkeep, StoreError> {
+    pub(crate) fn android_upkeep(
+        &self,
+        now: u64,
+        list_failed: bool,
+    ) -> Result<ListUpkeep, StoreError> {
         let read = |conn: &rusqlite::Connection| {
             // Most computers have no Android phone and stop at this row.
             if !conn.query_row(
@@ -343,7 +359,7 @@ impl FedStore {
             )? {
                 return Ok(ListUpkeep::default());
             }
-            judge_all_conn(conn, key_list_conn(conn)?.as_ref(), now)
+            judge_all_conn(conn, key_list_conn(conn)?.as_ref(), now, list_failed)
         };
         let upkeep = self.store.with_conn(|conn| read(conn))?;
         if upkeep.writes_nothing() {

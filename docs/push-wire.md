@@ -2615,7 +2615,7 @@ the member; then the phone doesn't know.
 | `refused` | `revoked` | A certificate of the chain was on Google's list at the pairing. |
 | `refused` | `other_app` | The key belongs to an app that isn't ours. |
 | `refused` | `invalid` | Another check failed. |
-| `refused` | `list_too_old` | The proof waited 30 days for the list. |
+| `refused` | `list_too_old` | The proof waited more than 30 days and this run couldn't load a usable list. Before refusing, the computer tries loading the list again after a restart. |
 | `withdrawn` | `revoked` | Accepted once, and on the list later. The phone can't approve or use the actions that modules declare for phones. |
 | `none` | absent | This computer has no proof of the phone. |
 

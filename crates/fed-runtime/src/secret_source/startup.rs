@@ -9,6 +9,7 @@ const IDENTITY_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Debug)]
 pub enum StartupError {
     Unavailable,
+    CredentialRead(String),
     TooOld,
     /// Other devices know this computer by an identity that the vault doesn't have. A new one
     /// would be a stranger to them, so none is created.
@@ -93,9 +94,14 @@ impl SecretSource {
                         record.device_token
                     })
                 });
-                if let Err(error) = source.checked_token(&state) {
-                    state.refused_account = token_account(&state);
-                    state.token = Err(error);
+                if state.token.is_ok() {
+                    if let Err(error) = source.checked_token(&state) {
+                        if error != CREDENTIAL_BINDING_ERROR {
+                            return Err(StartupError::CredentialRead(error));
+                        }
+                        state.refused_account = token_account(&state);
+                        state.token = Err(error);
+                    }
                 }
             }
         }
@@ -153,6 +159,12 @@ pub async fn wait_for_identity(
         let source = match result {
             Ok(source) => source,
             Err(StartupError::Unavailable) => {
+                health.set_identity_unavailable();
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(StartupError::CredentialRead(error)) => {
+                tracing::debug!(target: "secret-source", %error, "could not read the saved sign-in; retrying");
                 health.set_identity_unavailable();
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;

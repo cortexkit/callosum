@@ -27,6 +27,68 @@ async fn assert_ok(health: &Arc<HealthState>, case: &str) {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn account_outage_needs_a_day_awake_and_a_working_connection() {
+    let health = Arc::new(HealthState::default());
+    health.set_rendezvous(RendezvousHealth::Unreachable);
+    let since = health
+        .account_unreachable_since
+        .lock()
+        .unwrap()
+        .unwrap()
+        .wall_ms;
+    health.set("working computer", "established");
+    let minute = Duration::from_secs(60);
+    for _ in 0..1437 {
+        tokio::time::advance(minute).await;
+        health.note_account_outage_time();
+    }
+    tokio::time::advance(Duration::from_secs(10 * 3600)).await;
+    health.note_account_outage_time();
+    assert_eq!(
+        health
+            .account_unreachable_since
+            .lock()
+            .unwrap()
+            .unwrap()
+            .observed,
+        Duration::from_secs(1439 * 60)
+    );
+    assert_ok(
+        &health,
+        "a long gap doesn't count for more than two minutes",
+    )
+    .await;
+    tokio::time::advance(minute).await;
+    health.note_account_outage_time();
+    let summary = format!(
+        "Your CortexKit account couldn't be reached since {}",
+        fed_core::time::card_time_utc(&since.to_string())
+    );
+    assert_health_summary(health.report_async().await, HealthStatus::Ok, &summary);
+    health.set("working computer", "away");
+    assert_ok(&health, "no other connection is working").await;
+    health.set_rendezvous(RendezvousHealth::Connected);
+    health.set("working computer", "established");
+    assert_ok(&health, "the account recovered").await;
+}
+
+#[test]
+fn a_failed_renewal_note_uses_the_real_expiry_and_only_warns_within_two_weeks() {
+    let expiry = 1_800_000_000_000;
+    let two_weeks = 14 * 86_400_000;
+    assert_eq!(HealthState::failed_renewal_note(None, expiry - 1), None);
+    assert_eq!(
+        HealthState::failed_renewal_note(Some(expiry), expiry - two_weeks),
+        None
+    );
+    assert_eq!(HealthState::failed_renewal_note(Some(expiry), expiry), None);
+    assert_eq!(
+        HealthState::failed_renewal_note(Some(expiry), expiry - two_weeks + 1).as_deref(),
+        Some("the sign-in to your CortexKit account couldn't be renewed and ends on 2027-01-15")
+    );
+}
+
 #[tokio::test]
 async fn health_summary_counts_only_down_paired_devices_as_unavailable() {
     let health = Arc::new(HealthState::default());

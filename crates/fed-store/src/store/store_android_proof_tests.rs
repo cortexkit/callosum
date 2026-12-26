@@ -88,6 +88,34 @@ fn list_now(f: &Fixture, serial: &str) {
     f.store.android_put_list_for_test(now_ms(), &[serial]);
 }
 
+#[test]
+fn a_new_list_judges_an_old_waiting_phone_even_beside_an_unreadable_row() {
+    let f = Fixture::new();
+    let now = now_ms();
+    let received = now - 31 * 86_400_000;
+    pair(&f, Some(&passed(received)));
+    assert_state(&f, Some(ProofState::Waiting));
+    db(&f).execute(
+        "INSERT INTO android_proofs (peer_pubkey_hex, public_key, serials, received_ms, state, reason)
+         SELECT ?1, public_key, 'not json', received_ms, state, reason FROM android_proofs WHERE peer_pubkey_hex = ?2",
+        rusqlite::params!["00".repeat(32), f.phone.to_hex()],
+    ).unwrap();
+    assert!(f
+        .store
+        .android_upkeep(now, false)
+        .unwrap()
+        .changes
+        .is_empty());
+    assert_state(&f, Some(ProofState::Waiting));
+    let changes = f
+        .store
+        .android_install_list(&list_json(&[OTHER_SERIAL]), now)
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].peer, f.phone);
+    assert_state(&f, Some(ProofState::Accepted));
+}
+
 type RosterProof = (Option<Vec<u8>>, Option<i64>, Option<String>, Option<String>);
 
 fn roster_proof(f: &Fixture) -> RosterProof {
@@ -445,7 +473,7 @@ fn a_store_from_before_android_proofs_keeps_its_iphones() {
     assert!(store
         .roster_advance_attest_counter(phone, &[0x44; 65], 9, 10)
         .unwrap());
-    assert!(!store.android_upkeep(now_ms()).unwrap().needed);
+    assert!(!store.android_upkeep(now_ms(), false).unwrap().needed);
     drop(store);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -552,7 +580,14 @@ fn an_android_phones_approval_key_goes_with_its_accepted_proof() {
         }),
         ("the stored list names the proof at the next review", |f| {
             list_now(f, SERIAL);
-            assert_eq!(f.store.android_upkeep(now_ms()).unwrap().changes.len(), 1);
+            assert_eq!(
+                f.store
+                    .android_upkeep(now_ms(), false)
+                    .unwrap()
+                    .changes
+                    .len(),
+                1
+            );
         }),
         ("a new proof has to wait for the list", |f| {
             f.store.android_put_list_for_test(1, &[OTHER_SERIAL]);
@@ -635,7 +670,11 @@ fn an_approval_key_goes_when_one_of_its_own_certificates_is_listed() {
     };
     let review: fn(&Fixture) -> usize = |f| {
         list_now(f, APPROVAL_SERIAL);
-        f.store.android_upkeep(now_ms()).unwrap().changes.len()
+        f.store
+            .android_upkeep(now_ms(), false)
+            .unwrap()
+            .changes
+            .len()
     };
     for (name, listing) in [("a new list", install), ("the next review", review)] {
         let f = android_phone_with_key();
@@ -697,7 +736,7 @@ fn a_second_key_goes_alone_when_one_of_its_own_certificates_is_listed() {
     };
     let review: fn(&Fixture) = |f| {
         list_now(f, TAP_SERIAL);
-        f.store.android_upkeep(now_ms()).unwrap();
+        f.store.android_upkeep(now_ms(), false).unwrap();
     };
     for (name, listing) in [("a new list", install), ("the next review", review)] {
         let f = android_phone_with_key();

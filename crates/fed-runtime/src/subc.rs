@@ -1108,16 +1108,14 @@ impl CatalogClient {
     /// Ask the daemon for the current advertisement, not the last projected
     /// peer catalog, which can retain offers through a module restart.
     /// The capabilities all come from one read, so callers can ask for several.
-    /// An unreachable catalog provides none of them.
+    /// An unreachable catalog cannot establish what the module provides.
     pub(crate) async fn running_module_provides<const N: usize>(
         &self,
         module: &str,
         capabilities: [&str; N],
-    ) -> [bool; N] {
-        let Ok((_, entries, _)) = self.catalog_read(None, CONTROL_TIMEOUT).await else {
-            return [false; N];
-        };
-        capabilities.map(|capability| {
+    ) -> Option<[bool; N]> {
+        let (_, entries, _) = self.catalog_read(None, CONTROL_TIMEOUT).await.ok()?;
+        Some(capabilities.map(|capability| {
             entries.iter().any(|entry| {
                 entry.module_id == module
                     && matches!(entry.state, None | Some(CatalogState::Running))
@@ -1126,7 +1124,7 @@ impl CatalogClient {
                         .as_ref()
                         .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
             })
-        })
+        }))
     }
 
     async fn catalog_read(

@@ -1596,6 +1596,8 @@ pub(crate) struct PortMappingController<C: IgdPortMapper, E, M> {
     retry_at: Instant,
     echo_retry_at: Instant,
     last_echo_at: Option<Instant>,
+    confirmed_mapping: Option<(IpAddr, IpAddr, u16)>,
+    echo_missed_once: bool,
     lost_retry_delay: Duration,
     send_refused_retry_delay: Duration,
     discovery_send_refused: bool,
@@ -1686,6 +1688,8 @@ where
             retry_at: now,
             echo_retry_at: now,
             last_echo_at: None,
+            confirmed_mapping: None,
+            echo_missed_once: false,
             lost_retry_delay: LOST_RETRY_INITIAL,
             send_refused_retry_delay: SEND_REFUSED_RETRY_INITIAL,
             discovery_send_refused: false,
@@ -1770,7 +1774,10 @@ where
     }
 
     pub(crate) fn candidate(&self) -> Option<PublicCandidate> {
-        if !matches!(self.state, MappingState::Mapped { .. }) {
+        if !matches!(
+            self.state,
+            MappingState::Mapped { .. } | MappingState::Gated { .. }
+        ) {
             return None;
         }
         let held = self.held.as_ref()?;
@@ -1940,7 +1947,11 @@ where
         }
         self.remember_gateway_wan_ip().await;
         self.note_refusing_router_wan_ip();
-        if !port_changed && was_mapped && self.echo_throttled(now) {
+        if !port_changed
+            && was_mapped
+            && self.echo_throttled(now)
+            && (self.confirmed_mapping.is_none() || self.same_confirmed_mapping())
+        {
             // The same port was renewed and its address and
             // reachability were verified less than a minute ago
             // (a gated echo retry just before the renewal). Keep
@@ -2228,7 +2239,7 @@ where
                     }
                     Some((interface, observed_ip))
                 }
-                Err(reason) => {
+                Err((reason, _)) => {
                     let update = self.gate_echo(now, previous, reason);
                     self.retry_at = self.echo_retry_at;
                     return update;
@@ -2346,17 +2357,21 @@ where
     async fn observe_public_ip(
         &mut self,
         now: Instant,
-    ) -> Result<(BoundInterface, Ipv4Addr), String> {
+    ) -> Result<(BoundInterface, Ipv4Addr), (String, bool)> {
         self.last_echo_at = Some(now);
-        let interface: BoundInterface = self.client.bound_interface().await?;
+        let interface: BoundInterface = self
+            .client
+            .bound_interface()
+            .await
+            .map_err(|reason| (reason, false))?;
         let observed = self
             .echo
             .observe(&interface)
             .await
-            .map_err(|error| format!("echo unavailable: {error}"))?;
+            .map_err(|error| (format!("echo unavailable: {error}"), true))?;
         match observed {
             IpAddr::V4(ip) if is_global_unicast(IpAddr::V4(ip)) => Ok((interface, ip)),
-            ip => Err(format!("echo returned unusable address {ip}")),
+            ip => Err((format!("echo returned unusable address {ip}"), false)),
         }
     }
 
@@ -2398,6 +2413,16 @@ where
 
     async fn refresh_echo(&mut self, now: Instant) -> MappingUpdate {
         if self.echo_throttled(now) {
+            if self.echoed_ip.is_some() && self.same_confirmed_mapping() {
+                self.echo_retry_at = self
+                    .last_echo_at
+                    .expect("throttled echo has a prior attempt")
+                    + ECHO_MIN_INTERVAL;
+                self.state = MappingState::Gated {
+                    reason: "awaiting echo throttle deadline".into(),
+                };
+                return MappingUpdate::UNCHANGED;
+            }
             let withdrew = self.echoed_ip.is_some();
             self.echo_retry_at = self
                 .last_echo_at
@@ -2418,8 +2443,30 @@ where
                 self.verify_reachability(now, previous, interface, observed_ip)
                     .await
             }
-            Err(reason) => self.gate_echo(now, previous, reason),
+            Err((reason, true))
+                if previous.is_some()
+                    && self.same_confirmed_mapping()
+                    && !self.echo_missed_once =>
+            {
+                // One missing reply says nothing about a still matching public route.
+                self.echo_missed_once = true;
+                let retry_delay = self.lost_retry_delay.max(ECHO_MIN_INTERVAL);
+                self.echo_retry_at = now + retry_delay;
+                self.lost_retry_delay = (self.lost_retry_delay * 2).min(MAPPING_RETRY_AFTER);
+                self.state = MappingState::Gated { reason };
+                MappingUpdate::UNCHANGED
+            }
+            Err((reason, _)) => self.gate_echo(now, previous, reason),
         }
+    }
+
+    fn same_confirmed_mapping(&self) -> bool {
+        self.confirmed_mapping.is_some() && self.held_address() == self.confirmed_mapping
+    }
+
+    fn held_address(&self) -> Option<(IpAddr, IpAddr, u16)> {
+        let held = self.held.as_ref()?;
+        Some((held.gateway_wan_ip?, held.internal_ip, held.external_port))
     }
 
     async fn verify_reachability(
@@ -2588,6 +2635,8 @@ where
 
         if knocked {
             self.echoed_ip = Some(IpAddr::V4(observed_ip));
+            self.confirmed_mapping = self.held_address();
+            self.echo_missed_once = false;
             self.lost_retry_delay = LOST_RETRY_INITIAL;
             self.state = MappingState::Mapped { external_port };
             MappingUpdate {
@@ -4326,13 +4375,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn echo_error_withdraws_candidate_holds_mapping_and_retries_on_backoff() {
+    async fn two_echo_errors_withdraw_an_unchanged_routers_candidate_and_retry() {
         let now = Instant::now();
         let mut mapping = controller(
             FakeIgd::default(),
             [
                 Ok(ip([8, 8, 8, 8])),
                 Err("offline".into()),
+                Err("still offline".into()),
                 Ok(ip([9, 9, 9, 9])),
             ],
             now,
@@ -4341,9 +4391,9 @@ mod tests {
         let gated = mapping
             .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
             .await;
-        assert!(gated.withdraw_immediately);
+        assert_eq!(gated, MappingUpdate::UNCHANGED);
         assert!(mapping.held.is_some());
-        assert_eq!(mapping.candidate(), None);
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
         assert!(
             matches!(mapping.state(), MappingState::Gated { reason } if reason == "echo unavailable: offline")
         );
@@ -4354,14 +4404,45 @@ mod tests {
             )
             .await;
         assert_eq!(mapping.echo.binds.lock().unwrap().len(), 2);
-        mapping
+        let withdrew = mapping
             .refresh(
                 now + MAPPING_RENEW_AFTER + Duration::from_secs(60),
                 &[ip([192, 168, 3, 4])],
             )
             .await;
         assert_eq!(mapping.echo.binds.lock().unwrap().len(), 3);
+        assert!(withdrew.withdraw_immediately);
+        assert!(mapping.held.is_some());
+        assert_eq!(mapping.candidate(), None);
+        mapping
+            .refresh(
+                now + MAPPING_RENEW_AFTER + Duration::from_secs(180),
+                &[ip([192, 168, 3, 4])],
+            )
+            .await;
         assert_eq!(mapping.candidate().unwrap().addr, "9.9.9.9:7841");
+    }
+
+    #[tokio::test]
+    async fn the_first_failed_echo_withdraws_without_a_matching_router_address() {
+        for answers in [
+            [Err("no address".into()), Err("no address".into())],
+            [Ok(ip([192, 168, 1, 1])), Ok(ip([192, 168, 1, 2]))],
+        ] {
+            let now = Instant::now();
+            let router = FakeIgd {
+                external_ips: answers.into(),
+                ..FakeIgd::default()
+            };
+            let mut mapping =
+                controller(router, [Ok(ip([8, 8, 8, 8])), Err("offline".into())], now);
+            let lan = [ip([192, 168, 3, 4])];
+            mapping.refresh(now, &lan).await;
+            assert!(mapping.candidate().is_some());
+            let update = mapping.refresh(now + MAPPING_RENEW_AFTER, &lan).await;
+            assert!(update.withdraw_immediately);
+            assert_eq!(mapping.candidate(), None);
+        }
     }
 
     #[tokio::test]

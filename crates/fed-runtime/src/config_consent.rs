@@ -148,6 +148,10 @@ impl ConsentReply {
         Self::Response(ConsentResponse::new(request, ConsentDecision::Declined))
     }
 
+    fn expired(request: &ConsentRequest) -> Self {
+        Self::Response(ConsentResponse::new(request, ConsentDecision::Expired))
+    }
+
     fn unavailable(message: &str) -> Self {
         Self::Error {
             code: SURFACE_UNAVAILABLE,
@@ -206,8 +210,8 @@ pub struct ConfigPlanSupport {
 #[async_trait::async_trait]
 pub trait ModuleService: Send + Sync {
     /// What this Approvals registration supports on a `config_plan` card.
-    async fn config_plan_support(&self) -> ConfigPlanSupport {
-        ConfigPlanSupport::default()
+    async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
+        Some(ConfigPlanSupport::default())
     }
 
     /// Call `method` with `params` and return the reply's `result`.
@@ -249,9 +253,9 @@ impl ManagementService {
 
 #[async_trait::async_trait]
 impl ModuleService for ManagementService {
-    async fn config_plan_support(&self) -> ConfigPlanSupport {
+    async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
         let Some(catalog) = &self.catalog else {
-            return ConfigPlanSupport::default();
+            return Some(ConfigPlanSupport::default());
         };
         let [local_answers, files, texts, no_expiry, get_by_key] = catalog
             .running_module_provides(
@@ -264,14 +268,14 @@ impl ModuleService for ManagementService {
                     GET_BY_KEY_CAPABILITY,
                 ],
             )
-            .await;
-        ConfigPlanSupport {
+            .await?;
+        Some(ConfigPlanSupport {
             local_answers,
             files,
             texts,
             no_expiry,
             get_by_key,
-        }
+        })
     }
 
     async fn call(
@@ -450,8 +454,8 @@ impl ConsentHandler {
     ) -> ConsentReply {
         if !request.is_consistent() {
             tracing::warn!(target: "consent",
-                "declined a consent/v1 request whose binding does not describe its plan");
-            return ConsentReply::declined(&request);
+                "refused a consent/v1 request whose binding does not describe its plan");
+            return ConsentReply::unavailable("the request binding does not describe its plan");
         }
         let Ok(_open) = Arc::clone(&self.open_requests).try_acquire_owned() else {
             tracing::warn!(target: "consent",
@@ -462,16 +466,17 @@ impl ConsentHandler {
         let budget = budget.min(MAX_BUDGET);
         let deadline = started + budget;
         let directory = Arc::clone(&self.directory);
-        let (paired_key, local_candidate) =
-            crate::blocking::run_blocking("consent key check", move || {
-                let paired_key = directory.any_current_key(false);
-                (
-                    paired_key,
-                    !paired_key && directory.local_approval_key().is_some(),
-                )
-            })
-            .await
-            .unwrap_or_default();
+        let keys = crate::blocking::run_blocking("consent key check", move || {
+            let paired_key = directory.any_current_key(false)?;
+            Ok::<_, StoreError>((
+                paired_key,
+                !paired_key && directory.local_approval_key()?.is_some(),
+            ))
+        })
+        .await;
+        let Ok(Ok((paired_key, local_candidate))) = keys else {
+            return approval_keys_unreadable();
+        };
         // A live capability read is needed only for a local-only filing and for
         // a request with something that Approvals may not accept yet. One read
         // answers both. The key may have been removed while that read was in
@@ -481,13 +486,22 @@ impl ConsentHandler {
         let needs_support =
             has_plan_facts(&request.plan.changeset.apply_plan) || !extras.texts.is_empty();
         if local_candidate || (paired_key && needs_support) {
-            support = self.cingulate.config_plan_support().await;
+            support = match self.cingulate.config_plan_support().await {
+                Some(support) => support,
+                // The basic filing still works with a known paired key. Leave
+                // out optional facts whose support could not be established.
+                None if paired_key => ConfigPlanSupport::default(),
+                None => return ConsentReply::unavailable("couldn't check what Approvals supports"),
+            };
             let directory = Arc::clone(&self.directory);
-            any_key = crate::blocking::run_blocking("consent key check", move || {
+            let current = crate::blocking::run_blocking("consent key check", move || {
                 directory.any_current_key(support.local_answers)
             })
-            .await
-            .unwrap_or(false);
+            .await;
+            let Ok(Ok(current)) = current else {
+                return approval_keys_unreadable();
+            };
+            any_key = current;
         }
         if !any_key {
             tracing::info!(target: "consent",
@@ -538,19 +552,18 @@ impl ConsentHandler {
             biased;
             () = cancel.cancelled() => Settled::Cancelled,
             () = tokio::time::sleep_until(deadline) => Settled::Expired,
-            settled = self.wait_for_answer(&elicitation_id, &card, deadline) => settled,
+            settled = self.follow_card(&elicitation_id, &card, Some(deadline)) => settled,
         };
         match settled {
             Settled::Approved if !cancel.is_cancelled() => {
                 tracing::info!(target: "consent", "an eligible device approved the settings change");
                 ConsentReply::Response(ConsentResponse::new(&request, ConsentDecision::Approved))
             }
-            Settled::Declined | Settled::Unknown | Settled::Over => {
-                ConsentReply::declined(&request)
-            }
+            Settled::Declined => ConsentReply::declined(&request),
+            Settled::Unknown | Settled::Over => ConsentReply::expired(&request),
             Settled::Approved | Settled::Cancelled | Settled::Expired => {
                 self.withdraw(&elicitation_id).await;
-                ConsentReply::declined(&request)
+                ConsentReply::expired(&request)
             }
         }
     }
@@ -609,21 +622,6 @@ impl ConsentHandler {
         }
     }
 
-    /// Wait on the card until it settles. A refused approval reopens it and
-    /// the wait goes on; the caller bounds the whole wait by the budget.
-    async fn wait_for_answer(
-        &self,
-        elicitation_id: &str,
-        card: &CardBinding,
-        deadline: Instant,
-    ) -> Settled {
-        match self.follow_card(elicitation_id, card, Some(deadline)).await {
-            // A request that doesn't wait can only be answered with yes or no.
-            Settled::Unknown | Settled::Over => Settled::Declined,
-            settled => settled,
-        }
-    }
-
     /// Without a deadline, the wait goes on for as long as the card is open.
     async fn follow_card(
         &self,
@@ -670,15 +668,8 @@ impl ConsentHandler {
                 }
                 Err(error) if ends_card(&error) => {
                     let code = error.code.as_deref().unwrap_or("none");
-                    if deadline.is_some() {
-                        // The daemon hears a decline here, so this line is the
-                        // only place that says nobody declined.
-                        tracing::warn!(target: "consent", code,
-                            "the approval card can no longer be answered; declining the settings change");
-                    } else {
-                        tracing::warn!(target: "consent", code,
-                            "the waiting approval card can no longer be answered");
-                    }
+                    tracing::warn!(target: "consent", code,
+                        "the approval card can no longer be answered");
                     return if card_read {
                         Settled::Over
                     } else {
@@ -732,6 +723,11 @@ impl ConsentHandler {
                     let Err(check) = self.check_answer(&record, &card).await else {
                         return Settled::Approved;
                     };
+                    if check == Check::Unreadable {
+                        tracing::debug!(target: "consent", "could not read the approval keys; checking the answer again");
+                        tokio::time::sleep(RETRY_PAUSE).await;
+                        continue;
+                    }
                     tracing::warn!(target: "consent", reason = check.name(),
                         "refused a settings approval because one of its checks failed");
                     let Some(seq) = seq else {
@@ -824,7 +820,7 @@ impl ConsentHandler {
             )
         })
         .await
-        .unwrap_or(Err(Check::Signature))
+        .unwrap_or(Err(Check::Unreadable))
     }
 
     /// Best effort: the card's own expiry ends it anyway.
@@ -1643,62 +1639,51 @@ impl StoreDirectory {
     }
 }
 
-/// The settings checks refuse an approval whose device or key cannot be read,
-/// so a failed read is logged here and counts as nothing found.
-fn found_or_logged<T>(what: &str, read: Result<Option<T>, StoreError>) -> Option<T> {
-    read.unwrap_or_else(|error| {
-        tracing::warn!(target: "consent", record = what, %error,
-            "could not read a stored record that a settings approval needs");
-        None
-    })
+fn approval_keys_unreadable() -> ConsentReply {
+    tracing::warn!(target: "consent", "couldn't read the approval keys");
+    ConsentReply::unavailable("couldn't read the approval keys")
 }
 
 impl PhoneDirectory for StoreDirectory {
-    fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        found_or_logged(
-            "pairing",
-            self.find_device(device_fingerprint, DeviceClass::Phone),
-        )
+    fn current_phone(&self, device_fingerprint: &str) -> Result<Option<CurrentPhone>, StoreError> {
+        self.find_device(device_fingerprint, DeviceClass::Phone)
     }
 
-    fn current_app(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        found_or_logged(
-            "pairing",
-            self.find_device(device_fingerprint, DeviceClass::App),
-        )
+    fn current_app(&self, device_fingerprint: &str) -> Result<Option<CurrentPhone>, StoreError> {
+        self.find_device(device_fingerprint, DeviceClass::App)
     }
 
-    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
-        found_or_logged("consent key", self.store.consent_key(peer, pairing_id))
+    fn approval_key(
+        &self,
+        peer: PublicKey,
+        pairing_id: &str,
+    ) -> Result<Option<ApprovalKey>, StoreError> {
+        self.store.consent_key(peer, pairing_id)
     }
 
-    fn local_approval_key(&self) -> Option<ApprovalKey> {
-        found_or_logged("local approval key", self.store.local_approval_key()).map(|row| row.key)
+    fn local_approval_key(&self) -> Result<Option<ApprovalKey>, StoreError> {
+        Ok(self.store.local_approval_key()?.map(|row| row.key))
     }
 
-    fn any_current_key(&self, local_supported: bool) -> bool {
-        if local_supported && self.local_approval_key().is_some() {
-            return true;
+    fn any_current_key(&self, local_supported: bool) -> Result<bool, StoreError> {
+        if local_supported && self.local_approval_key()?.is_some() {
+            return Ok(true);
         }
-        match self.store.consent_key_owners() {
-            Ok(owners) => owners.into_iter().any(|(peer, pairing)| {
-                let paired_as = |class| {
-                    found_or_logged("pairing", self.current_pairing(peer, class)).as_deref()
-                        == Some(&pairing)
-                };
-                let is_phone = paired_as(DeviceClass::Phone);
-                let is_app = !is_phone && paired_as(DeviceClass::App);
-                (is_phone || is_app)
-                    && self
-                        .approval_key(peer, &pairing)
-                        .is_some_and(|key| !is_phone || !key.is_rsa())
-            }),
-            Err(error) => {
-                tracing::warn!(target: "consent", %error,
-                    "could not read which devices have an approval key");
-                false
+        for (peer, pairing) in self.store.consent_key_owners()? {
+            let is_phone = self.current_pairing(peer, DeviceClass::Phone)?.as_deref()
+                == Some(pairing.as_str());
+            let is_app = !is_phone
+                && self.current_pairing(peer, DeviceClass::App)?.as_deref()
+                    == Some(pairing.as_str());
+            if (is_phone || is_app)
+                && self
+                    .approval_key(peer, &pairing)?
+                    .is_some_and(|key| !is_phone || !key.is_rsa())
+            {
+                return Ok(true);
             }
         }
+        Ok(false)
     }
 }
 

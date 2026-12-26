@@ -422,6 +422,8 @@ pub struct HealthState {
     #[cfg(test)]
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
+    account_unreachable_since: StdMutex<Option<health::AccountOutage>>,
+    renewal_health: std::sync::OnceLock<std::sync::Weak<crate::rdv_renew::Renewal>>,
     rendezvous_credential_error: AtomicBool,
     /// The credential and the store's account don't make a sign-in together.
     sign_in_again: AtomicBool,

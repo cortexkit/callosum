@@ -95,7 +95,7 @@ fn the_list_and_the_time_decide_only_what_is_open() {
     let list = |age_ms: u64, serial| KeyList::parse(now - age_ms, &list_json(&[serial])).unwrap();
     let serials = passed(0).serials;
     let judge = |state: ProofState, age_ms: u64, list: Option<&KeyList>| {
-        state.judge(&serials, now - age_ms, list, now)
+        state.judge(&serials, now - age_ms, list, now, true)
     };
     use ProofState::{Accepted, WaitedTooLong, Waiting, Withdrawn};
     let revoked = ProofState::Refused(Refusal::Revoked);
@@ -123,7 +123,12 @@ fn the_list_and_the_time_decide_only_what_is_open() {
 
     assert_eq!(judge(Waiting, 30 * DAY_MS, None), Waiting);
     assert_eq!(judge(Waiting, 30 * DAY_MS + 1, None), WaitedTooLong);
-    assert_eq!(judge(Waiting, 30 * DAY_MS + 1, Some(&clean)), WaitedTooLong);
+    assert_eq!(judge(Waiting, 30 * DAY_MS + 1, Some(&clean)), Accepted);
+    assert_eq!(judge(Waiting, 30 * DAY_MS + 1, Some(&listed)), revoked);
+    assert_eq!(
+        Waiting.judge(&serials, now - 31 * DAY_MS, None, now, false),
+        Waiting
+    );
 
     // An entry that disappears brings nothing back.
     for decided in ALL_STATES {
@@ -532,11 +537,14 @@ fn a_phone_that_waited_thirty_days_is_refused() {
         .android_record_for_test(fixture.phone, &passed(now_ms() - 29 * DAY_MS));
     assert!(fixture
         .store
-        .android_upkeep(now_ms())
+        .android_upkeep(now_ms(), true)
         .unwrap()
         .changes
         .is_empty());
-    let upkeep = fixture.store.android_upkeep(now_ms() + 2 * DAY_MS).unwrap();
+    let upkeep = fixture
+        .store
+        .android_upkeep(now_ms() + 2 * DAY_MS, true)
+        .unwrap();
     assert_eq!(
         upkeep.changes,
         [ProofChange {

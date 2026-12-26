@@ -53,6 +53,8 @@ impl Default for HealthState {
             audit_store: std::sync::OnceLock::new(),
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
+            account_unreachable_since: StdMutex::default(),
+            renewal_health: std::sync::OnceLock::new(),
             rendezvous_credential_error: AtomicBool::new(false),
             sign_in_again: AtomicBool::new(false),
             shared_identity: shared_identity::SharedIdentity::new(sleep_clock()),
@@ -86,6 +88,31 @@ impl Default for HealthState {
             #[cfg(test)]
             before_policy_snapshot: StdMutex::new(None),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AccountOutage {
+    wall_ms: u64,
+    last_look: tokio::time::Instant,
+    observed: Duration,
+}
+
+impl AccountOutage {
+    fn start() -> Self {
+        Self {
+            wall_ms: fed_core::time::now_ms(),
+            last_look: tokio::time::Instant::now(),
+            observed: Duration::ZERO,
+        }
+    }
+
+    fn looked(&mut self, now: tokio::time::Instant) {
+        // A long gap between looks may be sleep, not time spent trying to connect.
+        self.observed += now
+            .saturating_duration_since(self.last_look)
+            .min(Duration::from_secs(120));
+        self.last_look = now;
     }
 }
 
@@ -277,7 +304,7 @@ pub(super) struct HealthIssues {
     /// the status: it takes the update back if a module that was `ok` before stays
     /// `degraded` after it. A sentence that an older version didn't have would
     /// otherwise undo every update that brings it.
-    notes: [Option<Cow<'static, str>>; 5],
+    notes: [Option<Cow<'static, str>>; 7],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -1191,6 +1218,17 @@ impl HealthState {
             return;
         }
         *current = status;
+        {
+            let mut since = crate::lock_poison::lock(&self.account_unreachable_since);
+            if matches!(
+                status,
+                RendezvousHealth::Unreachable | RendezvousHealth::ProxyFault(_)
+            ) {
+                since.get_or_insert_with(AccountOutage::start);
+            } else {
+                *since = None;
+            }
+        }
         if matches!(
             status,
             RendezvousHealth::Connected
@@ -1202,6 +1240,36 @@ impl HealthState {
         ) {
             self.set_rendezvous_credential_error(false);
         }
+    }
+
+    pub fn attach_renewal_health(&self, renewal: &Arc<crate::rdv_renew::Renewal>) {
+        let _ = self.renewal_health.set(Arc::downgrade(renewal));
+    }
+
+    pub(crate) fn note_account_outage_time(&self) {
+        if let Some(outage) = crate::lock_poison::lock(&self.account_unreachable_since).as_mut() {
+            outage.looked(tokio::time::Instant::now());
+        }
+    }
+
+    fn account_unreachable_note(&self) -> Option<String> {
+        let outage = (*crate::lock_poison::lock(&self.account_unreachable_since))?;
+        (outage.observed >= Duration::from_secs(86_400)).then(|| {
+            format!(
+                "your CortexKit account couldn't be reached since {}",
+                fed_core::time::card_time_utc(&outage.wall_ms.to_string())
+            )
+        })
+    }
+
+    fn failed_renewal_note(expiry: Option<u64>, now: u64) -> Option<String> {
+        let expiry = expiry?;
+        let remaining = expiry.checked_sub(now)?;
+        (remaining > 0 && remaining < 14 * 86_400_000).then(|| {
+            let date = fed_core::time::card_time_utc(&expiry.to_string());
+            let date = date.split(' ').next().unwrap_or(&date);
+            format!("the sign-in to your CortexKit account couldn't be renewed and ends on {date}")
+        })
     }
 
     /// Publish only a fixed diagnostic code: credential errors can contain file
@@ -1795,6 +1863,7 @@ impl HealthState {
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let mut total = 0;
         let mut available = false;
+        let mut established = false;
         let mut down = 0;
         let mut paired = 0;
         let mut paired_down = 0;
@@ -1817,6 +1886,7 @@ impl HealthState {
             let peer_down = standing == Standing::Unavailable
                 || (peer.computer && (peer.poisoned_ledger_epoch.is_some() || pending_gate));
             available |= standing == Standing::Connected;
+            established |= peer.tunnel == TunnelState::Established;
             down += usize::from(peer_down);
             if peer.tunnel != TunnelState::Unpaired {
                 paired += 1;
@@ -1950,6 +2020,23 @@ impl HealthState {
                 spare_port.map(Cow::Owned),
                 removal_unread.then_some(Cow::Borrowed(REMOVAL_UNREAD)),
                 records_unread.map(Cow::Owned),
+                (established && !sign_in_again && !self.saved_request_unreadable())
+                    .then(|| self.account_unreachable_note())
+                    .flatten()
+                    .map(Cow::Owned),
+                rendezvous
+                    .signed_in()
+                    .then(|| {
+                        Self::failed_renewal_note(
+                            self.renewal_health
+                                .get()
+                                .and_then(std::sync::Weak::upgrade)
+                                .and_then(|renewal| renewal.failed_renewal_expiry_ms()),
+                            fed_core::time::now_ms(),
+                        )
+                    })
+                    .flatten()
+                    .map(Cow::Owned),
             ],
         }
     }

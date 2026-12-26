@@ -85,22 +85,33 @@ impl Directory {
 }
 
 impl PhoneDirectory for Directory {
-    fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        (self.phone_paired && device_fingerprint == phone().fingerprint()).then(|| CurrentPhone {
-            peer: phone(),
-            pairing_id: self.current_pairing.clone(),
-        })
+    fn current_phone(
+        &self,
+        device_fingerprint: &str,
+    ) -> Result<Option<CurrentPhone>, crate::store::StoreError> {
+        Ok(
+            (self.phone_paired && device_fingerprint == phone().fingerprint()).then(|| {
+                CurrentPhone {
+                    peer: phone(),
+                    pairing_id: self.current_pairing.clone(),
+                }
+            }),
+        )
     }
 
-    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
-        (peer == phone() && pairing_id == self.current_pairing)
+    fn approval_key(
+        &self,
+        peer: PublicKey,
+        pairing_id: &str,
+    ) -> Result<Option<ApprovalKey>, crate::store::StoreError> {
+        Ok((peer == phone() && pairing_id == self.current_pairing)
             .then_some(self.key)
             .flatten()
-            .map(|key| ApprovalKey::parse(&key).unwrap())
+            .map(|key| ApprovalKey::parse(&key).unwrap()))
     }
 
-    fn any_current_key(&self, _: bool) -> bool {
-        self.phone_paired && self.key.is_some()
+    fn any_current_key(&self, _: bool) -> Result<bool, crate::store::StoreError> {
+        Ok(self.phone_paired && self.key.is_some())
     }
 }
 
@@ -482,7 +493,7 @@ fn each_check_reports_one_of_cingulates_codes() {
         (Check::Time, "time"),
         (Check::Decision, "decision"),
     ] {
-        assert_eq!(check.report_code(), code, "{}", check.name());
+        assert_eq!(check.report_code(), Some(code), "{}", check.name());
         assert!(allowed.contains(&code));
     }
 }

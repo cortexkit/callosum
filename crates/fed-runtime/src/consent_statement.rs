@@ -100,6 +100,7 @@ pub enum Check {
     Time,
     /// The statement approves, and the person chose the approve option.
     Decision,
+    Unreadable,
 }
 
 impl Check {
@@ -115,6 +116,7 @@ impl Check {
             Self::Signature => "signature",
             Self::Time => "time",
             Self::Decision => "decision",
+            Self::Unreadable => "unreadable",
         }
     }
 
@@ -123,14 +125,15 @@ impl Check {
     /// Malformed signed bytes count as a bad signature; a statement for
     /// another computer binds the wrong plan, as a mismatched binding does;
     /// an answer from the wrong route has no usable key.
-    pub fn report_code(self) -> &'static str {
-        match self {
+    pub fn report_code(self) -> Option<&'static str> {
+        Some(match self {
             Self::Parse | Self::Signature => "signature",
             Self::Computer | Self::Binding | Self::Round => "plan",
             Self::Device | Self::Key => "key",
             Self::Time => "time",
             Self::Decision => "decision",
-        }
+            Self::Unreadable => return None,
+        })
     }
 }
 
@@ -162,20 +165,35 @@ pub struct CurrentPhone {
 pub trait PhoneDirectory: Send + Sync {
     /// The peer whose fingerprint this is, when it is currently paired,
     /// verified, not tombstoned and of class `phone`.
-    fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone>;
+    fn current_phone(
+        &self,
+        device_fingerprint: &str,
+    ) -> Result<Option<CurrentPhone>, crate::store::StoreError>;
     /// The peer whose fingerprint this is, when it is a current, verified app pairing.
-    fn current_app(&self, _device_fingerprint: &str) -> Option<CurrentPhone> {
-        None
+    fn current_app(
+        &self,
+        _device_fingerprint: &str,
+    ) -> Result<Option<CurrentPhone>, crate::store::StoreError> {
+        Ok(None)
     }
     /// The approval key registered for exactly this pairing of the peer.
-    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey>;
+    fn approval_key(
+        &self,
+        peer: PublicKey,
+        pairing_id: &str,
+    ) -> Result<Option<ApprovalKey>, crate::store::StoreError>;
     /// The key registered in this computer's local Desktop slot.
-    fn local_approval_key(&self) -> Option<ApprovalKey> {
-        None
+    fn local_approval_key(&self) -> Result<Option<ApprovalKey>, crate::store::StoreError> {
+        Ok(None)
     }
     /// Whether any current key can answer, including the local slot only when
     /// the live Approvals registration supports local settings answers.
-    fn any_current_key(&self, local_supported: bool) -> bool;
+    fn any_current_key(&self, local_supported: bool) -> Result<bool, crate::store::StoreError>;
+}
+
+fn unreadable(error: crate::store::StoreError) -> Check {
+    tracing::debug!(target: "consent", %error, "could not read a stored record that a settings approval needs");
+    Check::Unreadable
 }
 
 /// Run every check in order on one answer. `computer_hex` is this computer's
@@ -214,6 +232,7 @@ pub fn verify(
         }
         (LOCAL_STATEMENT_VERSION, Some(AnsweringSurface::LocalDesktop)) => directory
             .local_approval_key()
+            .map_err(unreadable)?
             .filter(|key| key_fingerprint(key.as_bytes()) == field("local_key_fingerprint"))
             .ok_or(Check::Key)?,
         _ => return Err(Check::Device),
@@ -237,19 +256,24 @@ fn paired_key(
     fingerprint: &str,
     pairing_id: &str,
 ) -> Result<ApprovalKey, Check> {
-    let (device, is_phone) = if let Some(phone) = directory.current_phone(fingerprint) {
-        (phone, true)
-    } else {
-        (
-            directory.current_app(fingerprint).ok_or(Check::Device)?,
-            false,
-        )
-    };
+    let (device, is_phone) =
+        if let Some(phone) = directory.current_phone(fingerprint).map_err(unreadable)? {
+            (phone, true)
+        } else {
+            (
+                directory
+                    .current_app(fingerprint)
+                    .map_err(unreadable)?
+                    .ok_or(Check::Device)?,
+                false,
+            )
+        };
     if device.pairing_id != pairing_id {
         return Err(Check::Device);
     }
     directory
         .approval_key(device.peer, &device.pairing_id)
+        .map_err(unreadable)?
         .filter(|key| !is_phone || !key.is_rsa())
         .ok_or(Check::Key)
 }

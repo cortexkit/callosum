@@ -56,6 +56,7 @@ struct Approvals {
     cards: Mutex<Vec<Card>>,
     calls: Mutex<Vec<(String, Value)>>,
     support: Mutex<ConfigPlanSupport>,
+    catalog_unreadable: AtomicBool,
     crash: Mutex<Option<Crash>>,
     /// Every call of this method fails with the code.
     failing: Mutex<Option<(&'static str, Option<&'static str>)>>,
@@ -75,6 +76,7 @@ impl Approvals {
                 no_expiry: true,
                 ..Default::default()
             }),
+            catalog_unreadable: AtomicBool::default(),
             crash: Mutex::default(),
             failing: Mutex::default(),
             refuses_texts: AtomicBool::default(),
@@ -250,8 +252,8 @@ async fn eventually(mut condition: impl FnMut() -> bool) {
 
 #[async_trait::async_trait]
 impl ModuleService for Approvals {
-    async fn config_plan_support(&self) -> ConfigPlanSupport {
-        *self.support.lock().unwrap()
+    async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
+        (!self.catalog_unreadable.load(Ordering::SeqCst)).then(|| *self.support.lock().unwrap())
     }
 
     async fn call(
@@ -1171,9 +1173,24 @@ async fn the_row_of_an_unconfirmed_card_waits_for_the_look_up() {
         if answer {
             fixture.approvals.decline(0);
         }
+        if get_by_key && !answer {
+            fixture
+                .approvals
+                .catalog_unreadable
+                .store(true, Ordering::SeqCst);
+        }
         let _sweep = fixture.start().sweep();
         two_minutes_later().await;
         if get_by_key {
+            if !answer {
+                assert!(fixture.row(&request()).is_some());
+                assert_eq!(fixture.approvals.states(), ["pending"]);
+                fixture
+                    .approvals
+                    .catalog_unreadable
+                    .store(false, Ordering::SeqCst);
+                two_minutes_later().await;
+            }
             eventually(|| fixture.row(&request()).is_none()).await;
             let state = if answer { "answered" } else { "withdrawn" };
             assert_eq!(fixture.approvals.states(), [state]);

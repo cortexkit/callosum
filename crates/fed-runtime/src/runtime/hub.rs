@@ -480,7 +480,12 @@ impl RendezvousRuntime {
                 crate::sharing::error("fed_not_paired", "hub must be a paired computer")
             })?;
         if self.router.transiently_tombstoned(key)
-            || self.shared.store.rdv_is_tombstoned(key).unwrap_or(true)
+            || self.shared.store.rdv_is_tombstoned(key).map_err(|_| {
+                crate::sharing::error(
+                    "fed_target_unavailable",
+                    "Couldn't check the list of removed devices. Try again.",
+                )
+            })?
         {
             return Err(crate::sharing::error(
                 "fed_not_paired",

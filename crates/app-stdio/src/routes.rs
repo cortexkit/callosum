@@ -257,6 +257,7 @@ fn reason_name(status: &LinkStatus) -> Option<&'static str> {
             AwayReason::Restarting => "restarting",
             AwayReason::NoNetwork => "no_network",
             AwayReason::NotAnswering => "not_answering",
+            AwayReason::AccountUnreachable => "account_unreachable",
             AwayReason::ClosedWithoutAnswer => "closed_without_answer",
             AwayReason::RemovedByComputer => "removed_by_computer",
             AwayReason::NotPaired => "not_paired",

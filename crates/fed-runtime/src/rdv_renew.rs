@@ -1080,11 +1080,13 @@ pub(crate) mod tests {
     async fn renewal_retry_repeated_reason_warns_once_and_recovers_with_failure_count() {
         let mark = crate::rdv_control::install_test_logger();
         let h = Harness::new(-1);
+        assert_eq!(h.renewal.failed_renewal_expiry_ms(), None);
         for _ in 0..3 {
             h.http.push(Err(TransportFailure::Connect));
             let CheckOutcome::RetryAt(deadline) = h.renewal.check(true).await else {
                 panic!("retry expected")
             };
+            assert!(h.renewal.failed_renewal_expiry_ms().is_some());
             tokio::time::advance(deadline - Instant::now()).await;
         }
         let warns = retry_logs(&h, mark)
@@ -1095,6 +1097,7 @@ pub(crate) mod tests {
         assert!(warns[0].1.contains("reason=challenge.transport"));
         h.success();
         assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
+        assert_eq!(h.renewal.failed_renewal_expiry_ms(), None);
         let recovery = retry_logs(&h, mark)
             .into_iter()
             .filter(|(level, line)| {

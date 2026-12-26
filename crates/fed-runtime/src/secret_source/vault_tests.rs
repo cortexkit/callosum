@@ -171,6 +171,65 @@ fn vault_start_loads_and_updates_a_bound_token() {
     assert_eq!(source.credential_path(), None);
 }
 
+#[tokio::test]
+async fn startup_retries_an_unreadable_pin_or_account_without_signing_out() {
+    let h = Harness::new();
+    let source = h.start().unwrap();
+    let db = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    let pairing_uses_vault = || {
+        db.query_row(
+            "SELECT vault FROM qr_credential_selector WHERE id = 1",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    h.store.qr_select_vault_credential(true, 1).unwrap();
+    source.select_startup_pairing_credential().unwrap();
+    assert!(!pairing_uses_vault(), "a successful look found no sign-in");
+    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("account", [7; 32]).pin();
+    source.publish_sign_in(token.clone(), pin).unwrap();
+    source.select_startup_pairing_credential().unwrap();
+    for field in ["account_signing_key", "account_id"] {
+        let before = h.store.enrollment_field(field).unwrap().unwrap();
+        h.store
+            .set_enrollment_field(field, &serde_json::json!(42))
+            .unwrap();
+        let error = source.sign_in_recorded().unwrap_err();
+        assert_ne!(error, CREDENTIAL_BINDING_ERROR);
+        source.select_startup_pairing_credential().unwrap();
+        assert!(
+            pairing_uses_vault(),
+            "an unreadable sign-in must not clear the selector"
+        );
+        assert!(matches!(h.start(), Err(StartupError::CredentialRead(actual)) if actual == error));
+        let health = Arc::new(crate::runtime::HealthState::default());
+        let task = tokio::spawn(wait_for_identity(
+            h.key.clone(),
+            h.store.clone(),
+            h.vault.clone(),
+            health.clone(),
+        ));
+        let guard = std::time::Duration::from_secs(30);
+        tokio::time::timeout(guard, async {
+            while health.snapshot()["identity_error"] != "identity_unavailable" {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!task.is_finished());
+        h.store.set_enrollment_field(field, &before).unwrap();
+        let resumed = tokio::time::timeout(guard, task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.token().unwrap(), token);
+    }
+}
+
 /// A vault-backed source has no token file path. Its enrollment journal must
 /// still work, or every join and enroll fails before staging a key, and a
 /// journal left by a crash stops the next start.

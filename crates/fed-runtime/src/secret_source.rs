@@ -401,9 +401,7 @@ impl SecretSource {
     ) -> Result<(), String> {
         if let Some(digest) = &state.pin_digest {
             let pin = pin.ok_or(CREDENTIAL_BINDING_ERROR)?;
-            let account = self
-                .stored_account()
-                .map_err(|_| CREDENTIAL_BINDING_ERROR)?;
+            let account = self.stored_account()?;
             if *digest != credential_pin_digest(account.as_deref().unwrap_or_default(), pin) {
                 return Err(CREDENTIAL_BINDING_ERROR.into());
             }
@@ -414,7 +412,7 @@ impl SecretSource {
     fn checked_token<'a>(&self, state: &'a TokenState) -> Result<Option<&'a str>, String> {
         let token = state.token.as_ref().map_err(Clone::clone)?.as_deref();
         if state.pin_digest.is_some() {
-            let pin = self.read_pin().map_err(|_| CREDENTIAL_BINDING_ERROR)?;
+            let pin = self.read_pin()?;
             self.check_binding(state, pin.as_ref())?;
         }
         Ok(token)
@@ -462,6 +460,16 @@ impl SecretSource {
             .map(|credential| credential.is_some())
     }
 
+    /// An unreadable sign-in is not a sign-out. Keep the saved device list
+    /// and the pairing windows that need it until the sign-in can be checked.
+    pub fn select_startup_pairing_credential(&self) -> Result<(), crate::store::StoreError> {
+        if let Ok(available) = self.sign_in_recorded() {
+            self.store
+                .qr_select_vault_credential(available, fed_core::time::now_ms())?;
+        }
+        Ok(())
+    }
+
     /// Why nothing can use what is saved of this computer's sign-in. `None` if the sign-in is
     /// whole, if there is none and never was, or if it can't be told. The vault has answered by
     /// the time that this source exists, so a missing credential is really missing.
@@ -477,9 +485,11 @@ impl SecretSource {
         let nothing_stored = stored.is_none() && pin.is_none();
         match &state.token {
             Ok(None) => return Ok((!nothing_stored).then_some(SignInFault::Lost)),
-            Ok(Some(_)) if pin.is_some() && self.check_binding(state, pin.as_ref()).is_ok() => {
-                return Ok(None)
-            }
+            Ok(Some(_)) if pin.is_some() => match self.check_binding(state, pin.as_ref()) {
+                Ok(()) => return Ok(None),
+                Err(error) if error == CREDENTIAL_BINDING_ERROR => {}
+                Err(error) => return Err(error),
+            },
             Err(error) if error != CREDENTIAL_BINDING_ERROR => return Ok(None),
             _ if nothing_stored => return Ok(Some(SignInFault::Lost)),
             _ => {}
@@ -548,13 +558,7 @@ impl SecretSource {
             }
             return Ok(None);
         };
-        let pin = self.read_pin().map_err(|error| {
-            if state.pin_digest.is_some() {
-                CREDENTIAL_BINDING_ERROR.to_owned()
-            } else {
-                error
-            }
-        })?;
+        let pin = self.read_pin()?;
         self.check_binding(&state, pin.as_ref())?;
         let account_signing_key =
             pin.ok_or("account signing pin is missing; run ck account login --pair")?;

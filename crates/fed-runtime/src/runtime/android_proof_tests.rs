@@ -533,7 +533,7 @@ async fn an_android_phones_approval_key_lives_as_long_as_its_accepted_proof() {
     let directory = crate::config_consent::StoreDirectory::new(Arc::clone(computer.store()));
     let any_key = || {
         use crate::consent_statement::PhoneDirectory;
-        directory.any_current_key(false)
+        directory.any_current_key(false).unwrap()
     };
     assert!(any_key());
 

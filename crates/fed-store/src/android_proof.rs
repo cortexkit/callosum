@@ -116,11 +116,14 @@ impl ProofState {
         received_ms: u64,
         list: Option<&KeyList>,
         now: u64,
+        list_failed: bool,
     ) -> Self {
         match self {
             Self::Accepted if list.is_some_and(|list| list.names_any(serials)) => Self::Withdrawn,
-            Self::Waiting if now.saturating_sub(received_ms) > WAITING_MS => Self::WaitedTooLong,
             Self::Waiting => match list.filter(|list| list.usable(now)) {
+                None if list_failed && now.saturating_sub(received_ms) > WAITING_MS => {
+                    Self::WaitedTooLong
+                }
                 None => Self::Waiting,
                 Some(list) if list.names_any(serials) => Self::Refused(Refusal::Revoked),
                 Some(_) => Self::Accepted,
@@ -158,7 +161,7 @@ impl CheckedProof {
             ProofState::Accepted => ProofState::Waiting,
             state => state,
         };
-        state.judge(&self.serials, self.received_ms, list, now)
+        state.judge(&self.serials, self.received_ms, list, now, false)
     }
 }
 
@@ -527,6 +530,10 @@ impl AndroidProofs {
         })
     }
 
+    fn list_failed(&self) -> bool {
+        lock(&self.retry).is_some()
+    }
+
     fn note_fetch(&self, succeeded: bool) {
         let mut retry = lock(&self.retry);
         *retry = (!succeeded).then(|| {
@@ -765,7 +772,9 @@ pub(crate) async fn keep_list(store: Arc<FedStore>, shutdown: CancellationToken)
         let judged = Arc::clone(&store);
         let upkeep = run_blocking("Android proof upkeep", move || {
             proofs(&judged)
-                .in_order_with_answers(|| judged.android_upkeep(now_ms()))
+                .in_order_with_answers(|| {
+                    judged.android_upkeep(now_ms(), proofs(&judged).list_failed())
+                })
                 .inspect(|done| close_changed(&judged, &done.changes))
         })
         .await

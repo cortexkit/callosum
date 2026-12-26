@@ -86,7 +86,7 @@ async fn confirm_settled(
 /// Failure to establish an ordinary leaf session on an authenticated transport.
 #[derive(Debug)]
 pub enum LeafSessionError {
-    /// The peer is unpinned, tombstoned, or its authority could not be read.
+    /// The peer is unpinned or tombstoned.
     NotAdmitted,
     /// A direct transport or relay grant could not be obtained.
     Dial(DialError),
@@ -179,6 +179,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     pub(crate) async fn leaf_peer_admitted(&self, peer: PublicKey) -> bool {
+        self.leaf_peer_admission(peer).await.unwrap_or(false)
+    }
+
+    pub(crate) async fn leaf_peer_admission(
+        &self,
+        peer: PublicKey,
+    ) -> Result<bool, CoordinatorError> {
         Self::leaf_admission(
             &self.work,
             Arc::clone(&self.store),
@@ -188,23 +195,37 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .await
     }
 
+    /// Keep a read failure alongside the transport's yes/no admission gate,
+    /// so the gate stays closed without reporting that the pairing is gone.
+    pub(crate) async fn check_leaf_admission(
+        &self,
+        peer: PublicKey,
+        unreadable: &std::sync::Mutex<Option<CoordinatorError>>,
+    ) -> bool {
+        match self.leaf_peer_admission(peer).await {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                *unreadable.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                false
+            }
+        }
+    }
+
     async fn leaf_admission(
         work: &Arc<Work>,
         store: Arc<S>,
         catalog_history: Arc<CatalogHistory>,
         peer: PublicKey,
-    ) -> bool {
-        matches!(
-            work.blocking(move || {
-                let admitted = store.is_pinned(peer)? && !store.is_tombstoned(peer)?;
-                if !admitted {
-                    catalog_history.remove_peer(&peer.fingerprint());
-                }
-                Ok::<_, crate::StoreError>(admitted)
-            })
-            .await,
-            Ok(Ok(true))
-        )
+    ) -> Result<bool, CoordinatorError> {
+        work.blocking(move || {
+            let admitted = store.is_pinned(peer)? && !store.is_tombstoned(peer)?;
+            if !admitted {
+                catalog_history.remove_peer(&peer.fingerprint());
+            }
+            Ok::<_, crate::StoreError>(admitted)
+        })
+        .await?
+        .map_err(CoordinatorError::from)
     }
 
     pub(crate) async fn open_leaf_with_attempt<T>(
@@ -267,12 +288,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
             quantum_safe_link: true,
             app_version: hello.app_version,
         };
+        let unreadable = std::sync::Mutex::new(None);
         let negotiated = exchange_admitted_hello(&mut stream, &mut noise, &ours, None, |_| {
-            self.leaf_peer_admitted(peer)
+            self.check_leaf_admission(peer, &unreadable)
         })
         .await
         .map_err(|error| match error {
-            AdmittedHelloError::NotAdmitted => LeafSessionError::NotAdmitted,
+            AdmittedHelloError::NotAdmitted => unreadable
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .map_or(LeafSessionError::NotAdmitted, LeafSessionError::Coordinator),
             AdmittedHelloError::Hello(error) => LeafSessionError::Hello(error),
         })?;
         if negotiated.peer_session_kind != SessionKind::Ordinary {
@@ -547,7 +572,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             // pin in a separate task so a store read cannot delay the redial.
             let cleanup_work = Arc::clone(&work);
             let _ = work.spawn(async move {
-                Self::leaf_admission(&cleanup_work, store, history, peer).await;
+                let _ = Self::leaf_admission(&cleanup_work, store, history, peer).await;
             });
             exit
         })?;
