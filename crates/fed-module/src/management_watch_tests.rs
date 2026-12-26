@@ -485,7 +485,7 @@ fn start_candidates(
     CancellationToken,
     tokio::task::JoinHandle<HandlerOutcome>,
 ) {
-    let changes = f.store.management_signals.candidates.subscribe();
+    let changes = f.store.management_signals.subscribe_pairing();
     let online = f.store.management_signals.account_online.subscribe();
     let probe = f.store.external_revision(LOCAL_BACKSTOP);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -955,7 +955,7 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
         2,
         "replayed snapshot sends no cloud request"
     );
-    let mut candidates = f.store.management_signals.candidates.subscribe();
+    let mut candidates = f.store.management_signals.subscribe_pairing();
     let addresses = [Candidate {
         kind: CandidateKind::Public,
         provenance: CandidateProvenance::Observed,

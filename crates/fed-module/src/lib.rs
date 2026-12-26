@@ -78,10 +78,10 @@ pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 use fed_base::account_online;
 pub mod admission;
 use fed_base::android_attest;
-pub mod android_proof;
 use fed_base::approval_public_key;
 use fed_base::backoff;
 pub use fed_base::blocking;
+pub use fed_store::android_proof;
 #[path = "claim_names.rs"]
 mod claims;
 pub mod cli;
@@ -113,7 +113,7 @@ pub(crate) mod effect_status_hold;
 pub mod effect_status_list;
 pub mod fleet_carrier;
 pub mod forwarder;
-pub mod kept_yes;
+pub use fed_store::kept_yes;
 pub mod ledger;
 mod listener_rate;
 pub mod local_approval_key;
@@ -140,7 +140,9 @@ pub mod runtime;
 pub mod secret_ops;
 pub mod secret_source;
 pub mod settings;
-pub mod store;
+pub use fed_store::store;
+#[cfg(test)]
+mod store_runtime_tests;
 pub mod subc;
 mod subscription;
 pub mod tap_key;
@@ -286,7 +288,7 @@ mod logger_name_tests {
         ("store.rs", crate::store::SOURCE, "store"),
         (
             "audit_read_summary.rs",
-            include_str!("store/read_summary.rs"),
+            include_str!("../../fed-store/src/store/read_summary.rs"),
             "store",
         ),
         ("subc.rs", include_str!("subc.rs"), "subc"),

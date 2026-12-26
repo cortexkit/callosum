@@ -1275,6 +1275,7 @@ dependencies = [
  "fed-app-stdio",
  "fed-base",
  "fed-module",
+ "fed-store",
  "futures-util",
  "hex",
  "hostname",
@@ -1317,6 +1318,37 @@ dependencies = [
  "uuid",
  "winnet",
  "x509-cert",
+]
+
+[[package]]
+name = "fed-store"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "cortexkit-fed-client",
+ "cortexkit-fed-core",
+ "cortexkit-fleet-records",
+ "cortexkit-lease",
+ "cortexkit-store",
+ "fed-base",
+ "fed-store",
+ "hex",
+ "p256",
+ "rand 0.9.4",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-client-rs",
+ "subc-os",
+ "subc-protocol",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -949,18 +949,18 @@ impl Fixture {
         let (store, now) = (&self.inventory.shared.store, unix_now_ms());
         store.android_put_list_for_test(now, &["b2"]);
         assert_eq!(
-            store.android_record_for_test(self.key, &crate::android_proof::tests::passed(now)),
+            store.android_record_for_test(self.key, &crate::android_proof::fixture::passed(now)),
             crate::android_proof::ProofState::Accepted
         );
     }
 
     fn withdraw_android(&self) {
-        use crate::android_proof::tests::{list_json, SERIAL};
+        use crate::android_proof::fixture::{list_json, SERIAL};
         let changes = self
             .inventory
             .shared
             .store
-            .android_install_list(&list_json(&[SERIAL]), unix_now_ms())
+            .android_install_list_for_test(&list_json(&[SERIAL]), unix_now_ms())
             .unwrap();
         assert_eq!(changes.len(), 1);
     }

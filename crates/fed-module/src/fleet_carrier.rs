@@ -32,7 +32,6 @@ use crate::{
     subc::{ConsumerDispatchShared, LocalManagementCall},
 };
 
-pub(crate) use fed_base::fleet_carrier::{read_answer, Answer};
 pub use management::{
     handle, COMPUTERS_READ, DENY_SIGN, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN,
     STATUS, STATUS_WATCH,

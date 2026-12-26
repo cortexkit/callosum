@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     android_attest::Refusal,
-    android_proof::tests::{
-        approval_chain_with, list_json, passed, refused, session_signature, trust_test_chains,
+    android_proof::fixture::{
+        approval_chain_with, install_list_source, keep_scripted_list, list_json, passed, passed_as, refused, session_signature, trust_test_chains,
         ScriptedList, APPROVAL_SEED, OTHER_SERIAL, SERIAL,
     },
     forwarder::DispatchOutcome,
@@ -136,7 +136,7 @@ impl Computer {
         &self.fixture.store
     }
 
-    /// Give the phone the proof of [`crate::android_proof::tests::chain`] in the
+    /// Give the phone the proof of [`crate::android_proof::fixture::chain`] in the
     /// state that `list` and then `later` make of it.
     fn prove(&self, list: &[&str], later: Option<&[&str]>) {
         let now = unix_now_ms();
@@ -147,7 +147,7 @@ impl Computer {
             .android_record_for_test(self.key(), &passed(now));
         if let Some(later) = later {
             self.store()
-                .android_install_list(&list_json(later), now)
+                .android_install_list_for_test(&list_json(later), now)
                 .unwrap();
         }
     }
@@ -214,11 +214,11 @@ impl Computer {
     fn withdraw_with_the_next_list(&self) -> tokio::task::JoinHandle<()> {
         let old = unix_now_ms() - 25 * 60 * 60 * 1000;
         self.store().android_put_list_for_test(old, &[OTHER_SERIAL]);
-        self.store()
-            .management_signals
-            .android_proofs()
-            .install_source(ScriptedList::new([Some(Ok(list_json(&[SERIAL])))]));
-        tokio::spawn(crate::android_proof::keep_list(
+        install_list_source(
+            self.store(),
+            ScriptedList::new([Some(Ok(list_json(&[SERIAL])))]),
+        );
+        tokio::spawn(keep_scripted_list(
             Arc::clone(self.store()),
             self.shared.shutdown.clone(),
         ))
@@ -613,7 +613,7 @@ async fn only_the_rows_own_kind_and_key_in_the_first_frame_count() {
 
     // An App Attest row refuses the Android form, even with the same key.
     let key = fed_core::app_attest::AttestedKey {
-        public_key: passed(0).public_key.unwrap(),
+        public_key: crate::android_attest::fixture::leaf_public_key(),
         counter: 0,
         environment: fed_core::app_attest::Environment::Production,
     };
@@ -688,7 +688,7 @@ async fn a_crash_between_commit_and_closing_leaves_no_marked_session() {
     // Only the store's part of a new copy, as if the process ended here.
     let changes = computer
         .store()
-        .android_install_list(&list_json(&[SERIAL]), unix_now_ms())
+        .android_install_list_for_test(&list_json(&[SERIAL]), unix_now_ms())
         .unwrap();
     assert_eq!(changes.len(), 1);
     phone.handle.fence();
@@ -714,12 +714,8 @@ async fn a_waiting_phone_gets_the_mark_with_its_next_session() {
         "waiting"
     );
     let source = ScriptedList::new([Some(Ok(list_json(&[OTHER_SERIAL])))]);
-    computer
-        .store()
-        .management_signals
-        .android_proofs()
-        .install_source(source);
-    let upkeep = tokio::spawn(crate::android_proof::keep_list(
+    install_list_source(computer.store(), source);
+    let upkeep = tokio::spawn(keep_scripted_list(
         Arc::clone(computer.store()),
         computer.shared.shutdown.clone(),
     ));
@@ -788,7 +784,7 @@ fn check_vector(version: &str, file: &str, value: &Value) {
 /// below a root made for the tests.
 #[test]
 fn android_frame_vectors_match_production() {
-    use crate::android_proof::tests::chain;
+    use crate::android_proof::fixture::chain;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use fed_core::pairing::{PairingProof, ProofChallenge};
 
@@ -808,7 +804,7 @@ fn android_frame_vectors_match_production() {
         };
         sample(challenge, proof.frame().unwrap())
     };
-    let key = passed(0).public_key.unwrap();
+    let key = crate::android_attest::fixture::leaf_public_key();
     check_vector(
         "android-proof-v1",
         "frames.json",
@@ -862,10 +858,7 @@ async fn own_proof_read_vectors_match_production() {
             .android_record_for_test(computer.key(), &proof);
         read(&format!("refused_{}", refusal.as_str())).await;
     }
-    let waited = crate::android_proof::CheckedProof {
-        state: crate::android_proof::ProofState::WaitedTooLong,
-        ..passed(0)
-    };
+    let waited = passed_as(crate::android_proof::ProofState::WaitedTooLong, 0);
     computer
         .store()
         .android_record_for_test(computer.key(), &waited);

@@ -1982,7 +1982,7 @@ async fn remote_pair_android_proof_reaches_the_roster_and_only_a_genuine_one_ear
     use crate::{
         android_attest::Refusal,
         android_proof::{
-            tests::{chain, chain_with, trust_test_chains, unlocked, OTHER_SERIAL},
+            fixture::{chain, chain_with, trust_test_chains, unlocked, OTHER_SERIAL},
             ProofState,
         },
     };

@@ -24,7 +24,7 @@ E2E_PATHS = (
     FED_CLIENT_SOURCE + "*",
     "crates/fed-module/src/runtime.rs", "crates/fed-module/src/runtime/*", "crates/fed-module/src/forwarder.rs",
     "crates/fed-module/src/forwarder/*",
-    "crates/fed-module/src/store.rs", "crates/fed-module/src/store/*", "crates/fed-module/src/subc.rs",
+    "crates/fed-store/src/*.rs", "crates/fed-module/src/subc.rs",
     "crates/fed-module/src/share_serving.rs", "crates/fed-module/src/store_share.rs",
     "crates/fed-module/examples/share_fixture.rs",
     "crates/fed-module/src/store_pairing.rs", "crates/fed-module/src/qr_pairing*.rs",
@@ -35,7 +35,7 @@ E2E_PATHS = (
     "scripts/lib/motor_submit.sh",
 )
 # The crates that the program ck-callosum is made of. Each has the name of its folder.
-PROGRAM_CRATES = ("fed-base", "fed-module")
+PROGRAM_CRATES = ("fed-base", "fed-store", "fed-module")
 CRATES = {"fed-core": "cortexkit-fed-core", **{crate: crate for crate in PROGRAM_CRATES},
           "fed-client": "cortexkit-fed-client", "winnet": "winnet"}
 FED_CLIENT_SOURCE_GUARDS = (

@@ -137,7 +137,7 @@ impl AppProof for AndroidProof {
         challenge: ProofChallenge,
     ) -> Result<Option<PairingProof>, ProofError> {
         let chain = if self.genuine {
-            crate::android_proof::tests::chain(challenge)
+            crate::android_proof::fixture::chain(challenge)
         } else {
             vec![vec![0x30; 1200], vec![0x31; 1500], vec![0x32; 1800]]
         };
@@ -321,10 +321,10 @@ async fn client_with_an_android_proof_pairs_and_only_a_genuine_one_earns_the_mar
         (false, ProofState::Refused(Refusal::Invalid)),
     ] {
         let fixture = Fixture::new();
-        crate::android_proof::tests::trust_test_chains(&fixture.store);
+        crate::android_proof::fixture::trust_test_chains(&fixture.store);
         fixture
             .store
-            .android_put_list_for_test(now_ms(), &[crate::android_proof::tests::OTHER_SERIAL]);
+            .android_put_list_for_test(now_ms(), &[crate::android_proof::fixture::OTHER_SERIAL]);
         let phone = account_phone(&fixture);
         let id = fixture.open();
         let proof = Arc::new(AndroidProof {

@@ -3,9 +3,9 @@
 use super::*;
 use crate::{
     android_attest::fixture::{self, Case},
-    android_proof::tests::{
-        approval_chain_with, list_json, passed, trust_test_chains, unlocked, ListAnswer,
-        ScriptedList, APPROVAL_SEED, APPROVAL_SERIAL, OTHER_SERIAL,
+    android_proof::fixture::{
+        approval_chain_with, install_list_source, list_json, passed, trust_test_chains, unlocked,
+        ListAnswer, ScriptedList, APPROVAL_SEED, APPROVAL_SERIAL, OTHER_SERIAL,
     },
     android_proof::ProofState,
 };
@@ -244,8 +244,7 @@ async fn an_android_key_needs_a_usable_copy_of_googles_list() {
         let before = stored(&fixture);
         list(&fixture, age_days * DAY_MS, OTHER_SERIAL);
         let source = ScriptedList::new([answer.clone()]);
-        let proofs = fixture.store.management_signals.android_proofs();
-        proofs.install_source(source.clone());
+        install_list_source(&fixture.store, source.clone());
 
         let refused_anyway = request(&fixture, APPROVAL_SEED, unlocked);
         assert!(!fixture.call(refused_anyway, &notices).await.0);
@@ -269,8 +268,7 @@ async fn a_server_that_never_answers_holds_the_registration_for_five_seconds() {
     let fixture = android("android-slow-list");
     list(&fixture, 8 * DAY_MS, OTHER_SERIAL);
     let source = ScriptedList::new([None]);
-    let proofs = fixture.store.management_signals.android_proofs();
-    proofs.install_source(source);
+    install_list_source(&fixture.store, source);
     let started = tokio::time::Instant::now();
     let notices = Arc::<Notices>::default();
     let genuine = request(&fixture, APPROVAL_SEED, |_| {});

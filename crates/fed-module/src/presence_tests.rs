@@ -70,9 +70,9 @@ impl Fixture {
     fn configure(&mut self, change: impl FnOnce(&mut PresenceRegistry)) {
         let store = Arc::clone(&self.registry.store);
         let proofs = store.management_signals.android_proofs();
-        proofs.connect_presence(std::sync::Weak::new());
+        proofs.connect_presence(std::sync::Weak::<PresenceRegistry>::new());
         change(Arc::get_mut(&mut self.registry).unwrap());
-        proofs.connect_presence(Arc::downgrade(&self.registry));
+        proofs.connect_presence(Arc::downgrade(&self.registry) as _);
     }
 
     fn pair(&self, phone: PublicKey) {
@@ -3840,14 +3840,14 @@ async fn presence_alert_follows_a_lost_connection_during_a_review() {
 /// phone signs with the old key comes too late.
 #[tokio::test]
 async fn a_key_that_an_android_phone_loses_ends_what_waits_for_its_answer() {
-    use crate::android_proof::tests::{
+    use crate::android_proof::fixture::{
         kept_certificates, list_json, passed, APPROVAL_SERIAL, OTHER_SERIAL,
     };
 
     type Lose = fn(&FedStore, PublicKey);
     let listed: Lose = |store, _| {
         store
-            .android_install_list(&list_json(&[APPROVAL_SERIAL]), fed_core::time::now_ms())
+            .android_install_list_for_test(&list_json(&[APPROVAL_SERIAL]), fed_core::time::now_ms())
             .unwrap();
     };
     let replaced: Lose = |store, phone| {

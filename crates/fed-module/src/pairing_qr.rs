@@ -256,7 +256,7 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
             let waiting = row
                 .android_proof
                 .as_ref()
-                .is_some_and(|proof| proof.state == ProofState::Waiting);
+                .is_some_and(|proof| proof.state() == ProofState::Waiting);
             format!(
                 "Record {} for \"{}\" (key {} {})?{}",
                 if waiting {
@@ -705,7 +705,7 @@ impl PairingQr {
         if row.attest_target.is_some()
             && row.android_proof.as_ref().is_some_and(|proof| {
                 matches!(
-                    proof.state,
+                    proof.state(),
                     ProofState::Refused(_) | ProofState::WaitedTooLong
                 )
             })
@@ -805,7 +805,7 @@ impl PairingQr {
         let refused = row
             .android_proof
             .as_ref()
-            .map(|proof| proof.state)
+            .map(|proof| proof.state())
             .filter(|_| row.attest_target.is_some());
         match commit_confirmation(guard, move || {
             let _confirming = confirming;
@@ -1520,7 +1520,7 @@ mod tests {
     /// except the full names.
     #[tokio::test]
     async fn the_qr_question_fits_with_the_longest_names_and_addition() {
-        use crate::android_proof::tests::passed;
+        use crate::android_proof::fixture::passed;
         let f = Fixture::new();
         let service = setup(&f);
         let id = pending(&f);
@@ -1643,16 +1643,10 @@ mod tests {
     /// reply. A phone without an Android proof changes neither.
     #[tokio::test]
     async fn qr_prompt_and_reply_name_an_android_proofs_state() {
-        use crate::android_proof::{
-            tests::{passed, refused, OTHER_SERIAL},
-            CheckedProof,
-        };
+        use crate::android_proof::fixture::{passed_as, refused, OTHER_SERIAL};
         for (proof, prompt, reply_proof) in [
             (
-                CheckedProof {
-                    state: ProofState::Accepted,
-                    ..passed(now_ms())
-                },
+                passed_as(ProofState::Accepted, now_ms()),
                 " (release build verified)? It can then use sign-ins and keys and confirm things here.",
                 json!({"state": "accepted"}),
             ),
@@ -1734,7 +1728,7 @@ mod tests {
     #[tokio::test]
     async fn qr_attest_only_ends_with_the_reason_of_a_refused_android_proof() {
         use crate::{
-            android_proof::tests::refused,
+            android_proof::fixture::refused,
             store::{
                 qr_cli_open_attest, rdv_cli_begin_pairing_ceremony_for_machine,
                 rdv_cli_confirm_pairing_ceremony_for_device,
@@ -1780,7 +1774,7 @@ mod tests {
         assert_eq!(f.row(id).state, "declined");
         assert_eq!(
             f.store.android_proof(f.phone).unwrap().unwrap().state,
-            proof.state
+            proof.state()
         );
     }
 

@@ -1,0 +1,373 @@
+//! Whether this computer stands outside the permissions that count on all of a person's
+//! computers.
+//!
+//! It does from the moment its account's service says that it was removed. The record of that
+//! removal ends with any sign-in, because it says why the computer is signed out. This one is a
+//! record of its own, because a sign-in to a different account must not bring the permissions
+//! back: somebody else may have taken over the computer, and they belong to its former owner. So
+//! it ends in two ways only: with a sign-in to the account that removed the computer, or when the
+//! vault names another group than the one that the computer was in at the removal.
+//!
+//! A computer that signs in again still has the records from before its removal, and the person
+//! may have taken permissions away on another computer since. So a second record,
+//! [`CatchingUp`], stands from the sign-in until the other computers' records were read.
+use super::enrollment::{read_field, write_fields};
+use super::*;
+
+/// Kept in the enrollment state table while this computer stands outside.
+pub(crate) const OUTSIDE_SHARED_PERMISSIONS: &str = "outside_shared_permissions";
+
+/// Kept in the enrollment state table from the sign-in that ended the time outside until this
+/// computer has read what the others have.
+pub const CATCHING_UP_AFTER_RETURN: &str = "catching_up_after_return";
+
+/// Kept in the enrollment state table while the stored device list of the account came after the
+/// last sign-in and every row of it could be read.
+pub(crate) const DEVICE_LIST_IS_WHOLE: &str = "device_list_is_whole";
+
+/// The group that this computer was in when it was removed.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GroupAtRemoval {
+    /// The vault hadn't answered yet. The next group that it names is taken for this one.
+    Unknown,
+    None,
+    Named(String),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Outside {
+    account_id: String,
+    group: GroupAtRemoval,
+    /// The account of an earlier return, if this computer was removed before it had caught up
+    /// with the computers of that account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    still_behind: Option<String>,
+}
+
+/// This computer is back in an account, and hasn't read yet what the others there have.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CatchingUp {
+    /// A sign-in to a different account doesn't change this: nothing was read from the
+    /// computers of this one by it.
+    account_id: String,
+    /// New for each return, so that an answer to an earlier one can't be taken for one to this.
+    pub nonce: String,
+    pub since_ms: u64,
+    /// Whether the last device list from the account came after the last sign-in, and every
+    /// row of it could be read.
+    list_is_known: bool,
+}
+
+/// Whose hub the bus client is connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectedHub {
+    Own,
+    Another,
+    Unknown,
+}
+
+/// What decides whether a guard may be told that it has all records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SharedStanding {
+    pub outside: bool,
+    pub catching_up: Option<CatchingUp>,
+    pub hub: ConnectedHub,
+    /// The other computers in the account of the return. `None` if that isn't known, and while
+    /// this computer isn't catching up.
+    pub other_computers: Option<Vec<PublicKey>>,
+}
+
+/// The account's computers by its device list.
+#[derive(Debug, PartialEq)]
+pub struct AccountComputers {
+    /// Those besides this one, whether they are paired here or not.
+    pub others: Vec<PublicKey>,
+    /// Whether no computer can be missing: the list came after the last sign-in, every row of it
+    /// could be read, and it has this computer.
+    pub is_whole: bool,
+}
+
+/// The vault's last answer about the group in this run: `Some(None)` for "in no group", and
+/// `None` until it has answered.
+#[derive(Default)]
+pub(super) struct VaultGroup(Mutex<Option<Option<String>>>);
+
+impl VaultGroup {
+    fn at_removal(&self) -> GroupAtRemoval {
+        match crate::lock_poison::lock(&self.0).clone() {
+            None => GroupAtRemoval::Unknown,
+            Some(None) => GroupAtRemoval::None,
+            Some(Some(group)) => GroupAtRemoval::Named(group),
+        }
+    }
+}
+
+fn conversion_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+}
+
+fn write(conn: &rusqlite::Connection, outside: &Outside) -> rusqlite::Result<()> {
+    let value = serde_json::to_value(outside).map_err(conversion_error)?;
+    write_fields(conn, &[(OUTSIDE_SHARED_PERMISSIONS, value)])
+}
+
+fn delete(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [name])?;
+    Ok(())
+}
+
+pub(super) fn is_outside(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    Ok(read_field(conn, OUTSIDE_SHARED_PERMISSIONS)?.is_some())
+}
+
+fn catching_up(conn: &rusqlite::Connection) -> rusqlite::Result<Option<CatchingUp>> {
+    read_field(conn, CATCHING_UP_AFTER_RETURN)?
+        .map(|value| serde_json::from_value(value).map_err(conversion_error))
+        .transpose()
+}
+
+fn write_catching_up(conn: &rusqlite::Connection, state: &CatchingUp) -> rusqlite::Result<()> {
+    let value = serde_json::to_value(state).map_err(conversion_error)?;
+    write_fields(conn, &[(CATCHING_UP_AFTER_RETURN, value)])
+}
+
+/// The connection's own word on its hub, `connected`, is compared with the certificate pin that
+/// came with the choice of the hub. The choice alone says too little: it can name another
+/// computer already while the connection still goes to this one. The pin of this computer's hub
+/// isn't known while the choice names another computer, so a connection that fits no known pin
+/// is `Unknown`, and never "another".
+fn connected_hub(
+    conn: &rusqlite::Connection,
+    connected: Option<&str>,
+) -> rusqlite::Result<ConnectedHub> {
+    let (Some(connected), Some(hub)) = (connected, super::hub::read(conn)?) else {
+        return Ok(ConnectedHub::Unknown);
+    };
+    let own = own_key(conn)?.map(|key| key.fingerprint());
+    let is_chosen = hub.pin.is_some_and(|pin| pin.spki_sha256 == connected);
+    Ok(match (own, hub.choice.fingerprint) {
+        (Some(own), Some(chosen)) if is_chosen && own == chosen => ConnectedHub::Own,
+        (Some(_), Some(_)) if is_chosen => ConnectedHub::Another,
+        _ => ConnectedHub::Unknown,
+    })
+}
+
+fn own_key(conn: &rusqlite::Connection) -> rusqlite::Result<Option<PublicKey>> {
+    let own: Option<String> = conn.query_row(
+        "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(own.and_then(|own| PublicKey::from_hex(&own).ok()))
+}
+
+/// The other computers in the account of the return, by its device list. No list, one from before
+/// the sign-in, and one of a different account all mean "not known".
+fn other_computers(
+    conn: &rusqlite::Connection,
+    state: &CatchingUp,
+) -> rusqlite::Result<Option<Vec<PublicKey>>> {
+    let in_its_account =
+        read_field(conn, "account_id")?.is_some_and(|account| account == state.account_id.as_str());
+    let Some(own) = own_key(conn)?.filter(|_| state.list_is_known && in_its_account) else {
+        return Ok(None);
+    };
+    if !super::pairing::bound(conn)? {
+        return Ok(None);
+    }
+    listed_computers(conn, own)
+}
+
+/// The computers besides `own` in the stored device list. `None` if a key in it can't be read.
+fn listed_computers(
+    conn: &rusqlite::Connection,
+    own: PublicKey,
+) -> rusqlite::Result<Option<Vec<PublicKey>>> {
+    let mut others = Vec::new();
+    let mut query = conn.prepare_cached(
+        "SELECT d.peer_pubkey_hex, p.capabilities FROM qr_account_devices d
+         LEFT JOIN rdv_registry_platform p USING (peer_pubkey_hex)
+         WHERE d.peer_pubkey_hex != ?1",
+    )?;
+    let mut rows = query.query([own.to_hex()])?;
+    while let Some(row) = rows.next()? {
+        // A computer counts as another one even if it isn't paired here: the person may have
+        // taken permissions away on it.
+        let key: String = row.get(0)?;
+        if super::rendezvous::registry_row_serves(row, 1)?
+            && !super::rendezvous::rdv_is_tombstoned_conn(conn, &key)?
+        {
+            let Ok(key) = PublicKey::from_hex(&key) else {
+                return Ok(None);
+            };
+            others.push(key);
+        }
+    }
+    Ok(Some(others))
+}
+
+fn account_computers(conn: &rusqlite::Connection) -> rusqlite::Result<Option<AccountComputers>> {
+    if is_outside(conn)? || !super::pairing::bound(conn)? {
+        return Ok(None);
+    }
+    let Some(own) = own_key(conn)? else {
+        return Ok(None);
+    };
+    let Some(others) = listed_computers(conn, own)? else {
+        return Ok(None);
+    };
+    let has_own: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM qr_account_devices WHERE peer_pubkey_hex = ?1)",
+        [own.to_hex()],
+        |row| row.get(0),
+    )?;
+    let is_whole = has_own && read_field(conn, DEVICE_LIST_IS_WHOLE)?.is_some();
+    Ok(Some(AccountComputers { others, is_whole }))
+}
+
+/// Note that a device list of the account in force was stored in this transaction. `complete` is
+/// whether every row of it could be read: one that couldn't may be another computer.
+pub(super) fn note_device_list(tx: &rusqlite::Connection, complete: bool) -> rusqlite::Result<()> {
+    if !complete {
+        delete(tx, DEVICE_LIST_IS_WHOLE)?;
+    } else if read_field(tx, DEVICE_LIST_IS_WHOLE)?.is_none() {
+        write_fields(tx, &[(DEVICE_LIST_IS_WHOLE, true.into())])?;
+    }
+    let Some(mut state) = catching_up(tx)? else {
+        return Ok(());
+    };
+    if state.list_is_known != complete && super::pairing::bound(tx)? {
+        state.list_is_known = complete;
+        write_catching_up(tx, &state)?;
+    }
+    Ok(())
+}
+
+/// Returns whether the removal changed anything. A computer that stands outside already keeps
+/// its first record: its permissions are those of the first account's owner, so a removal from
+/// an account that it joined since then must not let that later account end it.
+pub(super) fn begin(
+    tx: &rusqlite::Connection,
+    account_id: &str,
+    vault_group: &VaultGroup,
+) -> rusqlite::Result<bool> {
+    if is_outside(tx)? {
+        return Ok(false);
+    }
+    let outside = Outside {
+        account_id: account_id.to_owned(),
+        group: vault_group.at_removal(),
+        still_behind: catching_up(tx)?.map(|state| state.account_id),
+    };
+    write(tx, &outside)?;
+    delete(tx, CATCHING_UP_AFTER_RETURN)?;
+    Ok(true)
+}
+
+/// Returns whether the sign-in to `account_id` ended it. If so, this computer catches up with the
+/// others from now on.
+pub(super) fn end_by_sign_in(
+    tx: &rusqlite::Connection,
+    account_id: Option<&serde_json::Value>,
+) -> rusqlite::Result<bool> {
+    // The device list that is stored now came before this sign-in.
+    delete(tx, DEVICE_LIST_IS_WHOLE)?;
+    let Some(outside) = read_field(tx, OUTSIDE_SHARED_PERMISSIONS)? else {
+        if let Some(mut state) = catching_up(tx)?.filter(|state| state.list_is_known) {
+            state.list_is_known = false;
+            write_catching_up(tx, &state)?;
+        }
+        return Ok(false);
+    };
+    let outside: Outside = serde_json::from_value(outside).map_err(conversion_error)?;
+    let same_account = account_id.is_some_and(|id| *id == outside.account_id.as_str());
+    if same_account {
+        delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
+        let state = CatchingUp {
+            account_id: outside.still_behind.unwrap_or(outside.account_id),
+            nonce: hex::encode(rand::random::<[u8; 16]>()),
+            since_ms: now_unix_ms(),
+            list_is_known: false,
+        };
+        write_catching_up(tx, &state)?;
+    }
+    Ok(same_account)
+}
+
+impl FedStore {
+    pub fn outside_shared_permissions(&self) -> Result<bool, StoreError> {
+        self.store.with_conn(is_outside)
+    }
+
+    /// `connected` is the hub that the bus client's connection names, by the SHA-256 of its
+    /// certificate key.
+    pub fn shared_standing(&self, connected: Option<&str>) -> Result<SharedStanding, StoreError> {
+        self.store.with_read(|conn| {
+            let catching_up = catching_up(conn)?;
+            let other_computers = match &catching_up {
+                Some(state) => other_computers(conn, state)?,
+                None => None,
+            };
+            Ok(SharedStanding {
+                outside: is_outside(conn)?,
+                catching_up,
+                hub: connected_hub(conn, connected)?,
+                other_computers,
+            })
+        })
+    }
+
+    /// `None` while this computer is signed out or outside its account, and before the account's
+    /// device list has arrived.
+    pub fn account_computers(&self) -> Result<Option<AccountComputers>, StoreError> {
+        self.store.with_read(account_computers)
+    }
+
+    /// End the catching up that has this nonce. A later one, after another removal, stays.
+    pub fn finish_catching_up(&self, nonce: &str) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            if catching_up(tx)?.is_some_and(|state| state.nonce == nonce) {
+                delete(tx, CATCHING_UP_AFTER_RETURN)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Take in the vault's answer about the group that this computer is in. "In no group" names
+    /// none, so it neither ends the state nor settles an unknown group.
+    pub fn vault_answered_group(&self, group: Option<&str>) -> Result<(), StoreError> {
+        // A removal that commits after this line stores this answer itself.
+        *crate::lock_poison::lock(&self.vault_group.0) = Some(group.map(str::to_owned));
+        let Some(group) = group else { return Ok(()) };
+        if !self.outside_shared_permissions()? {
+            return Ok(());
+        }
+        let ended = with_write_transaction(self, |tx| {
+            let Some(outside) = read_field(tx, OUTSIDE_SHARED_PERMISSIONS)? else {
+                return Ok(false);
+            };
+            let mut outside: Outside = serde_json::from_value(outside).map_err(conversion_error)?;
+            match &outside.group {
+                GroupAtRemoval::Named(then) if then == group => Ok(false),
+                GroupAtRemoval::Unknown => {
+                    outside.group = GroupAtRemoval::Named(group.to_owned());
+                    write(tx, &outside)?;
+                    Ok(false)
+                }
+                GroupAtRemoval::None | GroupAtRemoval::Named(_) => {
+                    delete(tx, OUTSIDE_SHARED_PERMISSIONS)?;
+                    Ok(true)
+                }
+            }
+        })?;
+        if ended {
+            self.management_signals.shared_permissions_changed();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "shared_permissions_tests.rs"]
+mod tests;

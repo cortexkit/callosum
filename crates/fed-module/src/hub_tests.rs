@@ -1021,7 +1021,7 @@ async fn hub_after_pairing_joins_the_computer_just_paired_without_a_question() {
 #[tokio::test]
 async fn hub_after_pairing_asks_when_the_yes_to_the_pairing_does_not_cover_it() {
     let other = PublicKey::from_hex(&"43".repeat(32)).unwrap();
-    let five_minutes = i64::try_from(AFTER_PAIRING_LIFETIME.as_millis()).unwrap();
+    let five_minutes = i64::try_from(fed_base::hub::AFTER_PAIRING_LIFETIME.as_millis()).unwrap();
     type Prepare = Box<dyn Fn(&InventoryFixture)>;
     let cases: [(&str, Prepare); 9] = [
         ("no-pairing-by-code", Box::new(|_| {})),

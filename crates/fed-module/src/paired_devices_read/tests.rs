@@ -1359,8 +1359,8 @@ async fn phone_approval_key_cases() -> [Value; 2] {
 /// Then Google withdraws the key of the second Android phone.
 async fn phone_proof_cases() -> [Value; 2] {
     use crate::android_proof::{
-        tests::{list_json, passed},
-        CheckedProof, ProofState,
+        fixture::{list_json, passed_with_serials},
+        ProofState,
     };
     use fed_core::app_attest::{AttestedKey, Environment};
 
@@ -1387,16 +1387,13 @@ async fn phone_proof_cases() -> [Value; 2] {
     let now = fed_core::time::now_ms();
     fixture.store.android_put_list_for_test(now, &["ff"]);
     for (peer, serial) in [(android, "a1"), (no_key, "b2")] {
-        let proof = CheckedProof {
-            serials: vec![serial.to_owned()],
-            ..passed(now)
-        };
+        let proof = passed_with_serials(vec![serial.to_owned()], now);
         assert_eq!(
             fixture.store.android_record_for_test(peer, &proof),
             ProofState::Accepted
         );
     }
-    let certificates = crate::android_proof::tests::kept_certificates("a1");
+    let certificates = crate::android_proof::fixture::kept_certificates("a1");
     for (peer, secret, certificates) in [(iphone, 42, None), (android, 43, Some(&certificates))] {
         let registered = fixture
             .store
@@ -1438,7 +1435,7 @@ async fn phone_proof_cases() -> [Value; 2] {
 
     let changes = fixture
         .store
-        .android_install_list(&list_json(&["b2"]), now)
+        .android_install_list_for_test(&list_json(&["b2"]), now)
         .unwrap();
     assert_eq!(changes.len(), 1);
     let withdrawn = key_notice(&mut received, "the withdrawal").await;
@@ -1459,7 +1456,7 @@ async fn phone_proof_cases() -> [Value; 2] {
 /// the key's own certificates.
 #[tokio::test]
 async fn vault_loses_an_android_phones_approval_key_with_its_proof_or_its_certificates() {
-    use crate::android_proof::tests::{
+    use crate::android_proof::fixture::{
         kept_certificates, list_json, passed, APPROVAL_SERIAL, OTHER_SERIAL, SERIAL,
     };
 
@@ -1490,7 +1487,7 @@ async fn vault_loses_an_android_phones_approval_key_with_its_proof_or_its_certif
 
         fixture
             .store
-            .android_install_list(&list_json(&[listed]), now)
+            .android_install_list_for_test(&list_json(&[listed]), now)
             .unwrap();
         let after = key_notice(&mut received, listed).await;
         let row = device_row(&after, phone);

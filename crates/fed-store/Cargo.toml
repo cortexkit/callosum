@@ -1,0 +1,50 @@
+[package]
+name = "fed-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT"
+repository = "https://github.com/cortexkit/callosum"
+description = "The store of callosum's module, and what every commit to it has to go through."
+
+[features]
+default = []
+# Compiles in the store's fault points and lets the test builds of the crates
+# above this one use its test helpers. Only a dev-dependency may turn it on; see
+# `fault-hooks` in fed-module.
+fault-hooks = ["fed-base/fault-hooks", "rusqlite/hooks"]
+
+[dependencies]
+fed-base = { path = "../fed-base" }
+cortexkit-fed-client = { path = "../fed-client", features = ["daemon-host"] }
+fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
+subc-protocol = { workspace = true }
+subc-client-rs = { workspace = true }
+rand = { workspace = true }
+cortexkit-store = { workspace = true }
+cortexkit-lease = { workspace = true }
+# Reads a volume's free space before the store file is rewritten.
+subc-os = "0.1.69"
+cortexkit-fleet-records = "=0.2.6"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
+sha2 = { workspace = true }
+blake3 = { workspace = true }
+uuid = { workspace = true }
+hex = { workspace = true }
+async-trait = "0.1"
+tracing = "0.1"
+rusqlite = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+
+[dev-dependencies]
+# Turns the fault points and test helpers on for this crate's own tests.
+fed-store = { path = ".", features = ["fault-hooks"] }
+cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
+cortexkit-fleet-records = { version = "=0.2.6", features = ["test-vectors"] }
+base64 = { workspace = true }
+p256 = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

@@ -89,6 +89,7 @@ mod tests {
         "fed-client",
         "fed-module",
         "fed-base",
+        "fed-store",
         "fed-core",
         "app-stdio",
         "winnet",

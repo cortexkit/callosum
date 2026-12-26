@@ -2,14 +2,20 @@ use std::{collections::BTreeSet, path::Path};
 
 #[test]
 fn split_module_sources_list_every_file() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for (directory, listed, source) in [
+    let module = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (src, directory, listed, source) in [
         (
+            module.join("src"),
             "runtime",
             crate::runtime::SOURCE_FILES,
             crate::runtime::SOURCE,
         ),
-        ("store", crate::store::SOURCE_FILES, crate::store::SOURCE),
+        (
+            module.join("../fed-store/src"),
+            "store",
+            crate::store::SOURCE_FILES,
+            crate::store::SOURCE,
+        ),
     ] {
         let mut pending = vec![src.join(directory)];
         let mut actual = BTreeSet::new();

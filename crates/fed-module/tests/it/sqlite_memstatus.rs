@@ -42,3 +42,21 @@ fn stores_flush_every_commit_by_default() {
         .unwrap();
     assert_eq!((level, flushes_compiled_out), (2, 0), "2 is FULL");
 }
+
+/// This program is built with `fault-hooks`, like the daemons that the rigs
+/// start. That feature compiles in the shortcut for unit tests, which must not
+/// apply here.
+#[test]
+fn the_module_opens_its_store_with_flushes_outside_of_unit_tests() {
+    let dir = crate::common::TempDir::new("module-store-flushes");
+    let store = fed_module::store::FedStore::open(&cortexkit_store::StorageDescriptor {
+        module_id: "callosum".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: dir.join("store.db").to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    assert_eq!(store.flush_level_for_test().unwrap(), 2, "2 is FULL");
+}

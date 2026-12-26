@@ -3659,7 +3659,7 @@ async fn a_share_refusal_audit_append_failure_is_logged() {
 mod share_sheet {
     use super::*;
     use crate::{
-        android_proof::tests::{list_json, passed, SERIAL},
+        android_proof::fixture::{list_json, passed, SERIAL},
         subc::{
             scripted_daemon::{self, ScriptedDaemon},
             CatalogDrainOffers, ModulePhoneDeclaration, PhoneAudience, PhoneOperation,
@@ -3963,7 +3963,7 @@ mod share_sheet {
             let changes = self
                 .harness
                 .store
-                .android_install_list(&list_json(&[SERIAL]), unix_now_ms())
+                .android_install_list_for_test(&list_json(&[SERIAL]), unix_now_ms())
                 .unwrap();
             assert_eq!(changes.len(), 1);
         }

@@ -68,18 +68,18 @@ const ALLOWED_UNUSED: &[(&str, &str)] = &[
         "install_boot_snapshot",
     ),
     ("fed-module/src/runtime/authority.rs", "fail_boot"),
-    ("fed-module/src/store.rs", "AuthorityBootAccount"),
-    ("fed-module/src/store.rs", "AuthorityBootSnapshot"),
+    ("fed-store/src/store.rs", "AuthorityBootAccount"),
+    ("fed-store/src/store.rs", "AuthorityBootSnapshot"),
     (
-        "fed-module/src/store/authority.rs",
+        "fed-store/src/store/authority.rs",
         "authority_boot_snapshot",
     ),
     (
-        "fed-module/src/store/authority.rs",
+        "fed-store/src/store/authority.rs",
         "authority_boot_snapshot_conn",
     ),
     (
-        "fed-module/src/store/authority.rs",
+        "fed-store/src/store/authority.rs",
         "validate_authority_boot_key",
     ),
 ];

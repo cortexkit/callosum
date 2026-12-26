@@ -4,8 +4,7 @@
 use serde_json::Value;
 
 pub(crate) use fed_base::claims::{
-    canonical_replay_identity, derive, identity, replay_identity, validate_call_origin,
-    Attribution, Claim, Origin,
+    derive, identity, replay_identity, validate_call_origin, Attribution, Claim, Origin,
 };
 
 pub(crate) async fn with_local_name(

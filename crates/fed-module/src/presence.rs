@@ -1059,6 +1059,19 @@ pub struct PresenceRegistry {
     stopping: CancellationToken,
 }
 
+impl crate::android_proof::WaitingAnswers for PresenceRegistry {
+    fn block_answers(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.key_gate.blocking_lock()
+    }
+
+    fn key_lost(&self, peer: PublicKey, pairing_id: String) {
+        // A poisoned state refuses every answer and watch by itself.
+        if let Ok(mut state) = lock_or_refuse(&self.state) {
+            state.key_removed(&CurrentPhone { peer, pairing_id });
+        }
+    }
+}
+
 impl PresenceRegistry {
     pub(crate) fn new(
         store: Arc<FedStore>,
@@ -1087,22 +1100,8 @@ impl PresenceRegistry {
             .store
             .management_signals
             .android_proofs()
-            .connect_presence(Arc::downgrade(&registry));
+            .connect_presence(Arc::downgrade(&registry) as _);
         registry
-    }
-
-    /// Hold back every answer, watch and key change until the guard is dropped.
-    /// Blocking; it panics on a thread that drives async tasks.
-    pub(crate) fn block_answers(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.key_gate.blocking_lock()
-    }
-
-    /// A commit that this registry didn't make removed the key of this pairing.
-    pub(crate) fn key_lost(&self, peer: PublicKey, pairing_id: String) {
-        // A poisoned state refuses every answer and watch by itself.
-        if let Ok(mut state) = lock_or_refuse(&self.state) {
-            state.key_removed(&CurrentPhone { peer, pairing_id });
-        }
     }
 
     /// Finish the registry's work before the process ends: withdraw the open

@@ -1,6 +1,6 @@
 //! Local hub discovery and account-wide hub choice.
 use crate::runtime::RendezvousRuntime;
-pub(crate) use fed_base::hub::{AfterPairingChoice, UnconfirmedSelfChoice, AFTER_PAIRING_LIFETIME};
+pub(crate) use fed_base::hub::{AfterPairingChoice, UnconfirmedSelfChoice};
 use fed_core::frame::{valid_machine_id, HubAnnouncement};
 use serde_json::{json, Value};
 use std::sync::Arc;

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     android_attest::fixture as chains,
-    android_proof::tests::{
+    android_proof::fixture::{
         approval_chain_with, tap_chain_with, unlocked, APPROVAL_SEED, OTHER_SERIAL,
     },
     approval_public_key::{fixture as rsa, ApprovalKey},
@@ -764,7 +764,7 @@ async fn an_android_second_key_needs_certificates_of_its_own() {
     }
 
     let genuine = by_android(&fixture, APPROVAL_SEED, TAP, |_| {});
-    list(&fixture, 0, crate::android_proof::tests::TAP_SERIAL);
+    list(&fixture, 0, crate::android_proof::fixture::TAP_SERIAL);
     assert_eq!(
         short(call(&fixture, phone, genuine.clone()).await),
         attestation("revoked")

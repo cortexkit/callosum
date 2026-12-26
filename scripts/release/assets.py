@@ -34,7 +34,7 @@ APP_REQUIRED = APP_FILES - {APP_TICKET}
 APP_DIRS = {str(parent) for name in APP_FILES for parent in PurePosixPath(name).parents if parent.parts}
 PACKAGE = "fed-module"
 # The crates that the program is made of. Each has the feature `fault-hooks`.
-PROGRAM_CRATES = frozenset({PACKAGE, "fed-base"})
+PROGRAM_CRATES = frozenset({PACKAGE, "fed-base", "fed-store"})
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 SCRIPTS = Path(__file__).resolve().parents[1]

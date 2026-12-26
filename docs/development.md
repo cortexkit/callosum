@@ -328,11 +328,11 @@ most two and a half minutes of a build, and the lockfile changes too often for a
 cache to be found. The Release workflow builds assets only for a commit whose
 push CI passed all of them (see `docs/release.md`).
 
-A unit test of `fed-module`'s library that opens a new store gets a copy of one
-that has run every migration, and none of its stores waits for the disk after a
-commit (`src/store/migrated_copy_tests.rs`). Running the 113 migrations with a
-flush each took most of the time of the Windows jobs. Integration tests and the
-programs open their stores as in production.
+A unit test of the libraries `fed-store` and `fed-module` that opens a new store
+gets a copy of one that has run every migration, and none of its stores waits for
+the disk after a commit (`crates/fed-store/src/store/migrated_copy_tests.rs`).
+Running the 113 migrations with a flush each took most of the time of the Windows
+jobs. Integration tests and the programs open their stores as in production.
 
 `scripts/train-push.sh` delegates the landing verdict to `scripts/watch-ci.sh`,
 which checks the whole workflow, so failures on Windows block landing too. Run
