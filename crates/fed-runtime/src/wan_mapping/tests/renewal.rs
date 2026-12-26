@@ -272,6 +272,45 @@ async fn a_renewal_that_keeps_failing_gives_the_mapping_up_shortly_before_its_en
     assert!(matches!(mapping.state(), MappingState::Lost { .. }));
 }
 
+/// The try to renew deletes our entry and leaves nothing in its place, although the
+/// lease still runs: the router refuses to renew in place and then every new entry,
+/// or it accepts the renewal and doesn't list it. The port is closed, so its address
+/// goes at once, and the port is mapped again half a minute later.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_deleted_the_entry_withdraws_the_address_at_once() {
+    for refused in [true, false] {
+        let now = Instant::now();
+        let router = if refused {
+            FakeRouter::never_renewing([])
+        } else {
+            FakeRouter::listing([])
+        };
+        let mut mapping = mapping_on(router, now);
+        refresh_at(&mut mapping, now).await;
+        assert!(mapping.candidate().is_some());
+        let router = mapping.client.router.as_mut().unwrap();
+        if refused {
+            router.refused_leases = vec![HOUR, DAY];
+            router.any_port_result = Err("no port is free".into());
+        } else {
+            router.unlisted_adds = true;
+            router.listed.lock().unwrap().clear();
+        }
+        let update = refresh_at(&mut mapping, now + minutes(30)).await;
+        assert!(update.withdraw_immediately, "{refused}");
+        assert!(mapping.candidate().is_none(), "{refused}");
+        assert_eq!(deletes(&mapping), 1, "{refused}");
+        assert!(!is_listed(&mapping, 7841), "{refused}");
+
+        let router = mapping.client.router.as_mut().unwrap();
+        router.refused_leases.clear();
+        router.unlisted_adds = false;
+        refresh_at(&mut mapping, now + minutes(31)).await;
+        assert!(is_listed(&mapping, 7841), "{refused}");
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    }
+}
+
 /// An entry that a router the computer has left still holds.
 fn left_on(gateway: u8, external_port: u16, drop_at: Instant) -> MappingDelete<u8> {
     MappingDelete {

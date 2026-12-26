@@ -251,6 +251,40 @@ impl MapOutcome {
     }
 }
 
+/// Why a mapping request failed, and whether an entry in use can have survived it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MapError {
+    reason: String,
+    /// The router was asked to delete our entry at the requested port, and nothing
+    /// took its place. A mapping that was in use there is closed, whatever was
+    /// left of its lease.
+    own_entry_deleted: bool,
+}
+
+impl MapError {
+    fn after_delete(reason: String) -> Self {
+        Self {
+            reason,
+            own_entry_deleted: true,
+        }
+    }
+}
+
+impl From<String> for MapError {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            own_entry_deleted: false,
+        }
+    }
+}
+
+impl std::fmt::Display for MapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
 /// An entry of ours on a router that still has to be deleted there.
 struct MappingDelete<G> {
     gateway: G,
@@ -749,7 +783,7 @@ pub(crate) trait IgdPortMapper: Send {
         requested_external_port: u16,
         internal_addr: SocketAddr,
         policy: RenewalPolicy,
-    ) -> Result<MapOutcome, String>;
+    ) -> Result<MapOutcome, MapError>;
     /// Delete the entry at `external_port` only if the router lists it as
     /// ours for `internal_addr`. Used whenever the gateway may no longer be the
     /// one that holds our mapping: after a renewal moved ports, and after the
@@ -1032,7 +1066,7 @@ async fn assigned_port<R: IgdRouterOps + ?Sized>(
 enum ReclaimOutcome {
     /// Our entry was deleted and the same port re-added.
     ReAdded {
-        /// The router's answer for the assigned port.
+        /// The port that the router's list shows for it.
         assigned: Result<u16, String>,
         long_lease: bool,
     },
@@ -1040,8 +1074,9 @@ enum ReclaimOutcome {
     Waiting,
     /// The entry is ours and never expires, so it was left as it is.
     Kept,
-    /// Nothing usable was re-added; the reason explains why.
-    NotReclaimed(String),
+    /// Nothing usable was re-added; the error explains why, and says whether our
+    /// entry is gone.
+    NotReclaimed(MapError),
 }
 
 fn lease_seconds(lease: Duration) -> u32 {
@@ -1093,21 +1128,20 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
     let entry = match router.tcp_entry_at(external_port).await {
         Ok(Some(entry)) => entry,
         Ok(None) => {
-            return ReclaimOutcome::NotReclaimed(format!(
-                "the router lists no TCP entry at port {external_port}"
-            ))
+            let reason = format!("the router lists no TCP entry at port {external_port}");
+            return ReclaimOutcome::NotReclaimed(reason.into());
         }
         Err(error) => {
-            return ReclaimOutcome::NotReclaimed(format!(
-                "could not read the entry at port {external_port}: {error}"
-            ))
+            let reason = format!("could not read the entry at port {external_port}: {error}");
+            return ReclaimOutcome::NotReclaimed(reason.into());
         }
     };
     if !is_own_entry(&entry.internal_client, &entry.description, internal_addr) {
-        return ReclaimOutcome::NotReclaimed(format!(
+        let reason = format!(
             "the entry at port {external_port} belongs to {} ({:?}), not to us",
             entry.internal_client, entry.description
-        ));
+        );
+        return ReclaimOutcome::NotReclaimed(reason.into());
     }
     if lease.is_zero() {
         return ReclaimOutcome::Kept;
@@ -1118,9 +1152,8 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
         return ReclaimOutcome::Waiting;
     }
     if let Err(error) = router.remove_port(external_port).await {
-        return ReclaimOutcome::NotReclaimed(format!(
-            "deleting our entry at port {external_port} failed: {error}"
-        ));
+        let reason = format!("deleting our entry at port {external_port} failed: {error}");
+        return ReclaimOutcome::NotReclaimed(reason.into());
     }
     let mut long_lease = true;
     let mut added = router
@@ -1149,9 +1182,9 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
             assigned: assigned_port(router, internal_addr, external_port, observed_entries).await,
             long_lease,
         },
-        Err(error) => ReclaimOutcome::NotReclaimed(format!(
+        Err(error) => ReclaimOutcome::NotReclaimed(MapError::after_delete(format!(
             "re-adding port {external_port} after deleting our entry failed: {error}"
-        )),
+        ))),
     }
 }
 
@@ -1165,7 +1198,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
     internal_addr: SocketAddr,
     policy: &RenewalPolicy,
     observed_entries: &mut Option<Vec<ListedTcpEntry>>,
-) -> Result<MapOutcome, String> {
+) -> Result<MapOutcome, MapError> {
     // Only a list from this successful mapping may be reused for its cleanup.
     *observed_entries = None;
     let mut lease = if policy.long_lease {
@@ -1205,7 +1238,8 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                 requested_external_port,
                 observed_entries,
             )
-            .await?;
+            .await
+            .map_err(MapError::after_delete)?;
             return Ok(MapOutcome::kept(external_port, GrantedLease::of(lease)));
         }
         Err(refusal) => refusal,
@@ -1237,7 +1271,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                         error = %refusal,
                         "kept the port after the router refused to map the same port again; deleted and re-added our own entry");
                     return Ok(MapOutcome::Mapped {
-                        external_port: assigned?,
+                        external_port: assigned.map_err(MapError::after_delete)?,
                         lease: if long_lease {
                             GrantedLease::Day
                         } else {
@@ -1253,22 +1287,29 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                     ))
                 }
                 ReclaimOutcome::Waiting => return Ok(MapOutcome::Waiting),
-                ReclaimOutcome::NotReclaimed(reason) => Some(reason),
+                ReclaimOutcome::NotReclaimed(error) => Some(error),
             }
         }
         PreferredPortRefusal::PermanentLeaseOnly(_) | PreferredPortRefusal::Other(_) => None,
     };
     let not_kept = match &reclaim_failure {
-        Some(reason) => {
-            format!("preferred port {requested_external_port} refused ({refusal}); {reason}")
+        Some(error) => {
+            format!("preferred port {requested_external_port} refused ({refusal}); {error}")
         }
         None => format!("preferred port {requested_external_port} refused ({refusal})"),
+    };
+    // Nothing below touches the requested port again.
+    let failed = |reason: String| MapError {
+        reason,
+        own_entry_deleted: reclaim_failure
+            .as_ref()
+            .is_some_and(|error| error.own_entry_deleted),
     };
     // A move to another port releases this one, which cuts the device that is
     // connected through it. One failed answer isn't worth that while the lease
     // still runs: the caller keeps the mapping and asks again.
     if policy.must_wait() {
-        return Err(not_kept);
+        return Err(failed(not_kept));
     }
     match router
         .add_any_port(internal_addr, lease_seconds(lease))
@@ -1279,14 +1320,16 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         Ok(0) => {
             tracing::info!(target: "wan-mapping", error = %not_kept,
                 "the router refused the port; asked for any port, and it answered port 0");
-            Err(format!(
+            Err(failed(format!(
                 "{not_kept}; router-assigned fallback returned port 0"
-            ))
+            )))
         }
         Ok(assigned) => {
             // Confirm the router's answer against its own list, as for the
             // requested port, so a misreported port is never published.
-            let verified = assigned_port(router, internal_addr, assigned, observed_entries).await?;
+            let verified = assigned_port(router, internal_addr, assigned, observed_entries)
+                .await
+                .map_err(&failed)?;
             tracing::info!(target: "wan-mapping", address = verified, error = %not_kept,
                 "moved the router mapping to another port");
             Ok(MapOutcome::kept(verified, GrantedLease::of(lease)))
@@ -1294,9 +1337,9 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         Err(assigned_error) => {
             tracing::info!(target: "wan-mapping", error = %not_kept, detail = %assigned_error,
                 "the router refused the port and also refused to assign any other");
-            Err(format!(
+            Err(failed(format!(
                 "{not_kept}; router-assigned fallback failed: {assigned_error}"
-            ))
+            )))
         }
     }
 }
@@ -1470,7 +1513,7 @@ impl IgdPortMapper for NativeIgdPortMapper {
         requested_external_port: u16,
         internal_addr: SocketAddr,
         policy: RenewalPolicy,
-    ) -> Result<MapOutcome, String> {
+    ) -> Result<MapOutcome, MapError> {
         map_tcp_keeping_port(
             self.gateway
                 .as_deref()
@@ -1827,7 +1870,8 @@ where
     /// Renew the held mapping. `None` means the renewal waits for a connected
     /// device and the mapping stays as it is. It also stays, with its address,
     /// when the router doesn't renew it before `renew_by`: the lease still runs,
-    /// and dropping it would cut every device connected through it.
+    /// and dropping it would cut every device connected through it. Only if the
+    /// try deleted our entry, there is nothing left to keep.
     async fn renew(
         &mut self,
         now: Instant,
@@ -1860,11 +1904,17 @@ where
                 self.note_waiting();
                 return None;
             }
-            Err(error) if now < held.renew_by => {
+            Err(error) if now < held.renew_by && !error.own_entry_deleted => {
                 self.retry_renewal_later(now, &error);
                 return Some(MappingUpdate::UNCHANGED);
             }
-            Err(error) => return Some(self.withdraw(now, format!("renewal failed: {error}"))),
+            Err(error) => {
+                if error.own_entry_deleted {
+                    tracing::info!(target: "wan-mapping", address = requested_port, %error,
+                        "renewing the router mapping failed after our entry was deleted; the port is closed, so its address isn't used any more; will map a port again");
+                }
+                return Some(self.withdraw(now, format!("renewal failed: {error}")));
+            }
         };
         let port_changed = external_port != requested_port;
         if port_changed {
@@ -1900,7 +1950,7 @@ where
 
     /// Plans the next try after a failed renewal, at the latest when the renewal
     /// can't wait any longer. Only the first failure in a row logs at info.
-    fn retry_renewal_later(&mut self, now: Instant, error: &str) {
+    fn retry_renewal_later(&mut self, now: Instant, error: &MapError) {
         let Some(held) = self.held.as_mut() else {
             return;
         };
@@ -2200,7 +2250,9 @@ where
                     lease,
                     replaced,
                 } => Ok((external_port, lease, replaced)),
-                MapOutcome::Waiting => Err("the router still holds our previous entry".into()),
+                MapOutcome::Waiting => Err(MapError::from(
+                    "the router still holds our previous entry".to_string(),
+                )),
             });
         self.pending_mapping = None;
         match mapped {
@@ -3051,7 +3103,7 @@ mod tests {
             requested_external_port: u16,
             internal_addr: SocketAddr,
             policy: RenewalPolicy,
-        ) -> Result<MapOutcome, String> {
+        ) -> Result<MapOutcome, MapError> {
             self.requested
                 .push((requested_external_port, internal_addr));
             if self.mute_map {
@@ -3071,6 +3123,7 @@ mod tests {
                 .pop_front()
                 .unwrap_or(Ok(requested_external_port))
                 .map(MapOutcome::mapped)
+                .map_err(MapError::from)
         }
 
         async fn release_own_tcp(
@@ -3380,7 +3433,10 @@ mod tests {
     async fn map_default_port(router: &FakeRouter) -> Result<u16, String> {
         let internal_addr = "192.168.3.4:7841".parse().unwrap();
         let policy = RenewalPolicy::default();
-        match map_tcp_keeping_port(router, 7841, internal_addr, &policy, &mut None).await? {
+        let mut observed_entries = None;
+        let outcome =
+            map_tcp_keeping_port(router, 7841, internal_addr, &policy, &mut observed_entries).await;
+        match outcome.map_err(|error| error.to_string())? {
             MapOutcome::Mapped { external_port, .. } => Ok(external_port),
             MapOutcome::Waiting => panic!("nothing to wait for"),
         }
