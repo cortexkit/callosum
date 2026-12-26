@@ -122,11 +122,10 @@ impl PeerAdmission {
         // Every re-exported call asks, and the peer is almost never away. Read
         // its current display name, which takes the shared health lock, only
         // when there is an error to name it in.
-        let current_name = self.health.as_ref().and_then(|(health, peer, _)| {
-            health.peer_snapshot(*peer)["name"]
-                .as_str()
-                .map(str::to_owned)
-        });
+        let current_name = self
+            .health
+            .as_ref()
+            .and_then(|(health, peer, _)| health.peer_name(*peer));
         let machine = current_name.as_deref().unwrap_or(machine);
         Some(subc_client_rs::HandlerOutcome::ErrorWithDetail {
             code: "fed_peer_away".into(),
@@ -180,10 +179,7 @@ impl PeerAdmission {
             .health
             .as_ref()
             .map(|(health, peer, name)| {
-                health.peer_snapshot(*peer)["name"]
-                    .as_str()
-                    .unwrap_or(name)
-                    .to_owned()
+                health.peer_name(*peer).unwrap_or_else(|| name.clone())
             })
             .unwrap_or_else(|| fingerprint.to_owned());
         self.spawn_machine_notice(client, fingerprint, machine, change);
@@ -467,9 +463,7 @@ impl PeerLink {
     }
 
     pub(super) async fn mark_catalog_away(&self, peer: PublicKey) {
-        let since = self.shared.health.peer_snapshot(peer)["away_since_ms"]
-            .as_u64()
-            .unwrap_or_else(unix_now_ms);
+        let since = self.shared.health.away_since_for_peer(peer);
         self.admission.lock_state().away_since_ms = Some(since);
         self.shared.health.remote_providers_changed();
         self.machine_notice("away");

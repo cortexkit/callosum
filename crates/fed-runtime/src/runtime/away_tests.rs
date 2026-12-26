@@ -448,6 +448,45 @@ async fn away_grace_retains_computers_reconnect_clears_and_phones_withdraw() {
     }
 }
 
+/// A session with a computer broke in a fault, so nothing has marked the computer
+/// as away yet when its modules are kept as away.
+#[tokio::test]
+async fn away_time_is_the_same_in_health_the_answer_and_the_store() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let peer = harness.peer_public;
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    harness.health.set_computer_for_peer(peer, "peer", true);
+    harness
+        .health
+        .set_established_for_peer(peer, "peer", CarrierKind::Tcp, true);
+
+    link.mark_catalog_away(peer).await;
+    let since = harness.admission.computer_away_since_ms(None);
+    assert!(since.is_some());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    harness.health.set_for_peer(peer, "peer", "dialing");
+    assert_eq!(
+        harness.health.peer_entry(peer).unwrap().away_since_ms,
+        since
+    );
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(peer)
+            .unwrap()
+            .map(|saved| saved.1),
+        since
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
 #[test]
 fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
     let health = HealthState::default();

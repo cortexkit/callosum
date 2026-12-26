@@ -162,7 +162,7 @@ impl TunnelState {
         }
     }
 
-    fn as_label(&self) -> &str {
+    pub(super) fn as_label(&self) -> &str {
         match self {
             Self::Dialing => "dialing",
             Self::AwaitingDial => "awaiting_dial",
@@ -209,8 +209,19 @@ pub(super) fn serialize_last_seen<S: serde::Serializer>(
     timestamp: &Arc<AtomicU64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&last_seen(timestamp), serializer)
+}
+
+/// Zero stands for a device that was never heard from.
+fn last_seen(timestamp: &AtomicU64) -> Option<u64> {
     let value = timestamp.load(Ordering::Relaxed);
-    serde::Serialize::serialize(&((value != 0).then_some(value)), serializer)
+    (value != 0).then_some(value)
+}
+
+impl PeerHealthEntry {
+    pub(super) fn last_seen_ms(&self) -> Option<u64> {
+        last_seen(&self.last_seen_unix_ms)
+    }
 }
 
 /// How long device-removal bus publishes must keep failing before health
@@ -358,6 +369,19 @@ impl HealthState {
 
     pub(super) fn set_away_for_peer(&self, peer: PublicKey, name: &str) {
         self.set_for_peer(peer, name, "away");
+    }
+
+    /// Since when a computer is away. The first call after it was reachable
+    /// fixes the time, so that health, the stored catalog and the answer to a
+    /// refused call all name the same one.
+    pub(super) fn away_since_for_peer(&self, peer: PublicKey) -> u64 {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_mut(&peer)
+            .map_or_else(unix_now_ms, |entry| {
+                *entry.away_since_ms.get_or_insert_with(unix_now_ms)
+            })
     }
 
     /// Show that the device's session ended, and remember a fault.
@@ -1430,6 +1454,37 @@ impl HealthState {
         serde_json::Value::Object(snapshot)
     }
 
+    fn with_peer<T>(&self, peer: PublicKey, read: impl FnOnce(&PeerHealthEntry) -> T) -> Option<T> {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer)
+            .map(read)
+    }
+
+    /// Everything health knows about one device, as of one moment.
+    pub(super) fn peer_entry(&self, peer: PublicKey) -> Option<PeerHealthEntry> {
+        self.with_peer(peer, PeerHealthEntry::clone)
+    }
+
+    pub(super) fn peer_name(&self, peer: PublicKey) -> Option<String> {
+        self.with_peer(peer, |entry| entry.name.clone())
+    }
+
+    pub(super) fn peer_last_seen_ms(&self, peer: PublicKey) -> Option<u64> {
+        self.with_peer(peer, PeerHealthEntry::last_seen_ms)
+            .flatten()
+    }
+
+    pub(super) fn peer_established(&self, peer: PublicKey) -> bool {
+        self.with_peer(peer, |entry| entry.tunnel == TunnelState::Established)
+            .unwrap_or(false)
+    }
+
+    /// One device's entry as `health.check` shows it. Only for tests: code
+    /// that needs a value reads the typed entry, where a renamed field doesn't
+    /// look like a missing one.
+    #[cfg(test)]
     pub(super) fn peer_snapshot(&self, peer_key: PublicKey) -> serde_json::Value {
         self.peers
             .lock()

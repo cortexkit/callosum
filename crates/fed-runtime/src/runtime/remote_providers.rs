@@ -66,7 +66,7 @@ impl RendezvousRuntime {
             .contains_key(&peer.fingerprint());
         crate::computers_read::Connection {
             connected,
-            last_seen_ms: self.shared.health.peer_snapshot(peer)["last_seen_unix_ms"].as_u64(),
+            last_seen_ms: self.shared.health.peer_last_seen_ms(peer),
         }
     }
 
