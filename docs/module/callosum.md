@@ -615,12 +615,9 @@ for everyone: it says nothing about you, your phone or this computer beyond what
 any connection shows, such as your network address. If the list can't be loaded, the
 phone is paired all the same and can approve as soon as the list is there.
 
-If a certificate of an Android phone is withdrawn later, Connected Devices
-removes the phone's approval key, and the phone can't approve anything here until
-it has proved itself again.
-
-If one of the phone's certificates is put on the list later, the phone can't
-approve any more. It can still read and write. To give it a new proof, run
+If Google withdraws one of the phone's certificates later, Connected Devices
+removes the phone's approval key. The phone can't approve or use actions that
+modules offer to phones, but it stays paired. To give it a new proof, run
 `ck callosum pair --qr --attest <fingerprint>` and scan the code with the phone.
 
 ### What it stores and where

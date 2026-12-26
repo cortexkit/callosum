@@ -2475,11 +2475,10 @@ A phone doesn't have to be connected for this. It counts as proven if its live
 session proved a release build, or if the proof that came with its current
 pairing is stored and accepted. So `release_build_required` means that this
 pairing never proved the genuine app, or that the proof was withdrawn. A live
-session on a withdrawn Android proof still lists the declared operations that
-it is offered. If the stored proof can't be read, the answer is
-`fed_target_unavailable`. This rule is only for these five operations: what a
-phone may call follows its session's own proof. The watch sends a new body when
-a proof is recorded or withdrawn.
+session on a withdrawn Android proof offers no declared operations. If the
+stored proof can't be read, the answer is `fed_target_unavailable`. This rule is
+only for these five operations: what a phone may call follows its session's
+own proof. The watch sends a new body when a proof is recorded or withdrawn.
 
 Each change specifies `{module}`, `{module, group}`, `{module, view_only: true}`
 or `{module, surface, name}`, plus `enabled`. Off withdraws profile grants as
@@ -2582,7 +2581,7 @@ the member; then the phone doesn't know.
 | `refused` | `other_app` | The key belongs to an app that isn't ours. |
 | `refused` | `invalid` | Another check failed. |
 | `refused` | `list_too_old` | The proof waited 30 days for the list. |
-| `withdrawn` | `revoked` | Accepted once, and on the list later. The phone keeps the actions that modules declare, and can't approve. |
+| `withdrawn` | `revoked` | Accepted once, and on the list later. The phone can't approve or use the actions that modules declare for phones. |
 | `none` | absent | This computer has no proof of the phone. |
 
 The way back from `refused` and `withdrawn` is an attest-only window
@@ -4167,7 +4166,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
 | `callosum.presence_request_status` | None | Peers only: offered alongside `callosum.presence_answer`; a query served on that device's own session, never forwarded or re-exported |
-| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone, also one whose Android proof was withdrawn |
+| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_proof_read` | None | Peers only: every roster phone, without an exposure entry; answers about the calling phone only |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 

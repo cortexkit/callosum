@@ -753,11 +753,10 @@ async fn reviewed_connector_declarations_obey_session_audience() {
     server.await.unwrap();
 }
 
-/// A phone with a withdrawn proof calls and watches declared actions all the way
-/// to the daemon. The route is checked again just before it opens, and its
-/// identity carries no mark.
+/// Exercise the offers-only level in the route code: an offer never gives a
+/// call or watch the mark that a proven session carries.
 #[tokio::test]
-async fn a_withdrawn_phones_declared_call_and_watch_reach_the_module_without_the_mark() {
+async fn offers_only_does_not_mark_a_declared_call_or_watch() {
     use crate::subc::{
         scripted_daemon::{self, ROUTE_EPOCH},
         tests::{phone_catalog_script_modules, reviewed_connector_entry},
@@ -776,7 +775,7 @@ async fn a_withdrawn_phones_declared_call_and_watch_reach_the_module_without_the
         ),
     ])
     .await;
-    let (dispatch, mut daemon) = scripted_daemon::start_pin_capable("withdrawn", false).await;
+    let (dispatch, mut daemon) = scripted_daemon::start_pin_capable("offers-only", false).await;
     let mut harness =
         Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
     let mut roster = RosterEntry::local(LocalTrust::Verified, 1);

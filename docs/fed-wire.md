@@ -170,7 +170,7 @@ The local daemon's operator-confirmation shortcut reads `build_class`, and modul
 | Recorded proof | Actions that modules declare for phones | `build_class: production` |
 |---|---|---|
 | App Attest, or Android `accepted` | offered | yes |
-| Android `withdrawn` | offered | no |
+| Android `withdrawn` | not offered | no |
 | Android `waiting` or `refused`, or none | not offered | no |
 
 Everything that approves, registers a key or uses the vault asks for `build_class`, not for the offer. When the state of a phone's Android proof changes, the computer takes the mark from that phone's open sessions at once and ends them by a rotation (§3.5), so the next session starts with the new state. Its approval key goes with an accepted proof (§8.3). A computer that predates this form ignores it.

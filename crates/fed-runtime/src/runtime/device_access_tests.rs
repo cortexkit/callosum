@@ -1028,15 +1028,15 @@ async fn device_access_of_a_phone_that_is_away_follows_its_pairings_proof() {
     }
 }
 
-/// What a session proved with a key that is withdrawn now stays as it is.
+/// An offers-only level is used on share routes, not as ordinary phone proof.
 #[tokio::test]
-async fn device_access_keeps_the_offers_of_a_live_session_with_a_withdrawn_proof() {
+async fn device_access_does_not_count_an_offers_only_level_as_phone_proof() {
     let mut f = Fixture::new();
     f.install(false);
     f.record_android();
     f.withdraw_android();
     assert!(f.proof.raise(ProofLevel::OffersOnly));
-    assert_offered(&f.read("live").await, true, "live session");
+    assert_offered(&f.read("live").await, false, "live session");
     f.proof = Arc::default();
     assert_offered(&f.read("away").await, false, "away");
 }

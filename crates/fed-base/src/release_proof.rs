@@ -2,16 +2,15 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Two different questions hang on the proof, so they are never one flag: a
-/// phone whose proof was withdrawn keeps the first and loses the second.
+/// A session's proof decides which actions it may use and whether its routes
+/// carry the mark that modules require for things like approvals.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProofLevel {
     /// No valid proof in this session.
     #[default]
     None,
-    /// The phone holds the key of a proof that was accepted once and withdrawn
-    /// later. A share connection has this level at most: there the pairing
-    /// proved the genuine app, but the connection itself did not.
+    /// A share connection has this level at most: the pairing proved the
+    /// genuine app, but the connection itself did not.
     OffersOnly,
     Full,
 }
@@ -104,7 +103,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_withdrawn_proof_answers_the_two_questions_differently() {
+    fn only_full_proof_marks_a_route_and_offers_only_does_not() {
         for (level, offers, mark) in [
             (ProofLevel::None, false, false),
             (ProofLevel::OffersOnly, true, false),

@@ -50,7 +50,7 @@ pub fn sentence(proof: &serde_json::Value) -> Option<&'static str> {
             "Callosum couldn't load Google's list of withdrawn keys for 30 days, so this phone can't approve anything here. Run ck callosum pair --qr --attest with its fingerprint to try again."
         }
         ProofState::Withdrawn => {
-            "Google withdrew a key of this phone, so it can't approve anything here any more. It can still read and write. Run ck callosum pair --qr --attest with its fingerprint to try again."
+            "Google withdrew a key of this phone. It can't approve or use actions that modules offer to phones here. Run ck callosum pair --qr --attest with its fingerprint to try again."
         }
     })
 }

@@ -488,9 +488,9 @@ impl RendezvousRuntime {
             // proof that came with its pairing says what it will be offered.
             match self.shared.health.proof_level(key) {
                 ProofLevel::Full => ProofLevel::Full,
-                live => match store.pairing_proof(key).map_err(|_| unavailable())? {
+                _ => match store.pairing_proof(key).map_err(|_| unavailable())? {
                     StoredPairingProof::Accepted(_) => ProofLevel::Full,
-                    StoredPairingProof::Waiting | StoredPairingProof::Absent => live,
+                    StoredPairingProof::Waiting | StoredPairingProof::Absent => ProofLevel::None,
                 },
             }
         } else {

@@ -4,8 +4,9 @@ use super::*;
 use crate::{
     android_attest::Refusal,
     android_proof::fixture::{
-        approval_chain_with, install_list_source, keep_scripted_list, list_json, passed, passed_as, refused, session_signature, trust_test_chains,
-        ScriptedList, APPROVAL_SEED, OTHER_SERIAL, SERIAL,
+        approval_chain_with, install_list_source, keep_scripted_list, list_json, passed, passed_as,
+        refused, session_signature, trust_test_chains, ScriptedList, APPROVAL_SEED, OTHER_SERIAL,
+        SERIAL,
     },
     forwarder::DispatchOutcome,
     runtime::qr_pairing_tests::Fixture,
@@ -400,7 +401,7 @@ async fn a_signed_session_gets_what_the_state_of_its_proof_allows() {
         (Row::Accepted, true, true, json!({"state": "accepted"})),
         (
             Row::Withdrawn,
-            true,
+            false,
             false,
             json!({"state": "withdrawn", "reason": "revoked"}),
         ),
@@ -458,7 +459,11 @@ async fn a_signed_session_gets_what_the_state_of_its_proof_allows() {
                 (CallFrameKind::Response, json!({"reached": true}))
             );
         } else {
-            assert_eq!(kind, CallFrameKind::Error, "{own}: {answer}");
+            assert_eq!(
+                (kind, &answer["code"]),
+                (CallFrameKind::Error, &json!("fed_unknown_module")),
+                "{own}: {answer}"
+            );
         }
         let (_, answer) = phone
             .call(
@@ -635,9 +640,8 @@ async fn only_the_rows_own_kind_and_key_in_the_first_frame_count() {
     computer.close().await;
 }
 
-/// The row of a withdrawn phone changes while it is connected. Its session loses
-/// the mark, ends like at a key rotation, and the next one still reads and
-/// writes.
+/// Withdrawal closes the marked session. The next one can read the proof state
+/// but cannot see or use declared actions.
 #[tokio::test]
 async fn withdrawing_a_proof_closes_the_session_and_the_next_one_has_no_mark() {
     let computer = Computer::with(DeviceClass::Phone).await;
@@ -645,6 +649,10 @@ async fn withdrawing_a_proof_closes_the_session_and_the_next_one_has_no_mark() {
     let mut phone = computer.signed().await;
     phone.catalog(|offers| offers.registers_key).await;
     assert_eq!(computer.device()["release_build"], json!(true));
+    assert_eq!(
+        phone.call("notes", "tool", "search").await.0,
+        CallFrameKind::Response
+    );
 
     let upkeep = computer.withdraw_with_the_next_list();
     let reason = phone.closed().await;
@@ -663,14 +671,15 @@ async fn withdrawing_a_proof_closes_the_session_and_the_next_one_has_no_mark() {
         json!({"state": "withdrawn", "reason": "revoked", "session_proven": false})
     );
     let expected = Offers {
-        declared: true,
+        declared: false,
         registers_key: false,
         own_proof: true,
     };
-    assert_eq!(phone.catalog(|offers| offers.declared).await, expected);
+    assert_eq!(phone.catalog(|offers| offers.own_proof).await, expected);
+    let (kind, answer) = phone.call("notes", "tool", "search").await;
     assert_eq!(
-        phone.call("notes", "tool", "search").await.0,
-        CallFrameKind::Response
+        (kind, &answer["code"]),
+        (CallFrameKind::Error, &json!("fed_unknown_module"))
     );
     assert_eq!(computer.device()["release_build"], json!(false));
     computer.close().await;
@@ -694,8 +703,8 @@ async fn a_crash_between_commit_and_closing_leaves_no_marked_session() {
     phone.handle.fence();
     let _ = phone.driver.await;
     let mut phone = computer.signed().await;
-    let offers = phone.catalog(|offers| offers.declared).await;
-    assert!(!offers.registers_key);
+    let offers = phone.catalog(|offers| offers.own_proof).await;
+    assert!(!offers.declared && !offers.registers_key, "{offers:?}");
     computer.close().await;
 }
 
