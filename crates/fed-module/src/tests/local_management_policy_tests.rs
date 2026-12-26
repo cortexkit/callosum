@@ -201,6 +201,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.introduce", "direct caller"),
         ("callosum.introduce_ask", "reserved:callosum"),
         ("callosum.vault_hold_clear", "direct caller"),
+        ("callosum.shared_permissions_use", "direct caller"),
         ("callosum.push_device_read", "reserved:prefrontal"),
         ("callosum.push_targets_read", "reserved:prefrontal"),
         ("callosum.push_submit", "reserved:prefrontal"),
@@ -300,6 +301,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computers_read::handle_value(")
                 || body.contains("device_names::handle_value(")
                 || body.contains("fleet_carrier::handle(")
+                || body.contains("fleet_carrier::handle_shared_permissions_use(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
@@ -428,6 +430,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                     "callosum.introduce_ask"
                 }
                 "VAULT_HOLD_CLEAR_OPERATION" => "callosum.vault_hold_clear",
+                "SHARED_PERMISSIONS_USE_OPERATION" => "callosum.shared_permissions_use",
                 "PUSH_DEVICE_READ_OPERATION" => "callosum.push_device_read",
                 "PUSH_TARGETS_READ_OPERATION" => "callosum.push_targets_read",
                 "PUSH_SUBMIT_OPERATION" => "callosum.push_submit",

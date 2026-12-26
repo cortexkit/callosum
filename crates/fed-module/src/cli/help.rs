@@ -306,6 +306,11 @@ Use the device's name or full fingerprint."),
         ("vault-hold", _) => ("vault-hold", " <command>
 
    clear   Confirm vault access for a remotely paired phone or desktop app."),
+        ("use-shared-permissions", _) => ("use-shared-permissions", "
+
+Use the permissions for all your computers on this computer without waiting for the others.
+What you took away on another computer meanwhile is allowed on this computer again until that computer is on.
+The CortexKit service asks you to verify it's you."),
         ("devices", "ack") => ("devices ack", " <fingerprint> [--store <store-path>]
 
 Acknowledge a device's join notice by fingerprint.
@@ -428,7 +433,8 @@ More commands:
   remote-pair   Add a phone or Alfonso to another of your computers from here.
   roster        Show or repair the list of trusted device keys.
   trust         Save or restore the records of your paired devices.
-  vault-hold    Let a device added through another computer use sign-ins and keys here.
+   vault-hold    Let a device added through another computer use sign-ins and keys here.
+   use-shared-permissions  Use shared permissions on a returned computer without waiting.
   withdraw      Give up adding this computer to your account.
 
   --version, -V           Print the version and build commit.

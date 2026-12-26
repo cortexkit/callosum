@@ -60,6 +60,40 @@ fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
     assert_eq!(*changes.borrow(), 2);
     sign_in(&store, HOME);
     assert_eq!(*changes.borrow(), 2, "nothing changed");
+
+    let first = store.shared_standing(None).unwrap().catching_up.unwrap();
+    let audit_before = store.audit_len().unwrap();
+    let use_card = || ReturnDecision::Use {
+        device: Some("11111111111111111111111111111111"),
+    };
+    assert!(store.decide_return(&first.nonce, use_card()).unwrap());
+    assert!(!store.decide_return(&first.nonce, use_card()).unwrap());
+    assert_eq!(store.audit_len().unwrap(), audit_before + 1);
+    assert!(
+        store
+            .shared_standing(None)
+            .unwrap()
+            .catching_up
+            .unwrap()
+            .use_anyway
+    );
+
+    remove(&store, HOME);
+    assert!(store.shared_standing(None).unwrap().catching_up.is_none());
+    sign_in(&store, HOME);
+    assert!(!store.decide_return(&first.nonce, use_card()).unwrap());
+    let second = store.shared_standing(None).unwrap().catching_up.unwrap();
+    assert_ne!(second.nonce, first.nonce);
+    assert!(!second.use_anyway);
+    assert!(store
+        .decide_return(&second.nonce, ReturnDecision::Decline)
+        .unwrap());
+    assert!(!store.decide_return(&second.nonce, use_card()).unwrap());
+    assert_eq!(store.audit_len().unwrap(), audit_before + 1);
+    assert!(store
+        .decide_return(&second.nonce, ReturnDecision::UseFromCommand)
+        .unwrap());
+    assert_eq!(store.audit_len().unwrap(), audit_before + 2);
 }
 
 #[test]

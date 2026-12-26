@@ -293,7 +293,7 @@ fn shown_system_name(hostname: &str) -> Option<String> {
     (!says_nothing).then_some(name)
 }
 
-fn computer_name() -> String {
+pub(crate) fn computer_name() -> String {
     system_computer_name().unwrap_or_else(|| "Computer".into())
 }
 

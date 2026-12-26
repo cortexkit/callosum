@@ -529,6 +529,7 @@ impl Fixture {
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
             lines: Mutex::default(),
+            returned_card: Default::default(),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
@@ -658,6 +659,7 @@ struct MemoryBucket {
     entries: Mutex<BTreeMap<BucketKey, BucketEntry>>,
     updates: broadcast::Sender<(BucketKey, BucketEntry)>,
     down: std::sync::atomic::AtomicBool,
+    disconnected: std::sync::atomic::AtomicBool,
     race: Mutex<Option<Vec<u8>>>,
     link: Mutex<HubLink>,
     gets: Mutex<Vec<String>>,
@@ -669,6 +671,7 @@ impl MemoryBucket {
             entries: Mutex::default(),
             updates: broadcast::channel(1024).0,
             down: std::sync::atomic::AtomicBool::new(false),
+            disconnected: std::sync::atomic::AtomicBool::new(false),
             race: Mutex::default(),
             link: Mutex::new(HubLink {
                 number: 1,
@@ -744,7 +747,8 @@ impl FleetBucket for MemoryBucket {
     }
 
     fn link(&self, _: &str) -> Option<HubLink> {
-        Some(self.link.lock().unwrap().clone())
+        (!self.disconnected.load(std::sync::atomic::Ordering::SeqCst))
+            .then(|| self.link.lock().unwrap().clone())
     }
 
     async fn get(

@@ -88,6 +88,7 @@ fn help_at_every_command_level_without_a_store() {
                 "trust",
                 "unpair",
                 "vault-hold",
+                "use-shared-permissions",
                 "withdraw",
                 "links your computers, your phones and Alfonso",
                 "ck account login --pair",
@@ -96,6 +97,10 @@ fn help_at_every_command_level_without_a_store() {
         ("add-peer", &["--name", "--pubkey", "--address", "--store"]),
         ("audit", &["--store"]),
         ("audit acknowledge-break", &["evidence"]),
+        (
+            "use-shared-permissions",
+            &["without waiting", "What you took away", "verify it's you"],
+        ),
         (
             "devices",
             &[

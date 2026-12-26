@@ -8,7 +8,10 @@ use super::{
     status_vectors_tests::{pair_computer, revoke, stage_record},
     *,
 };
-use crate::store::{ConnectedHub, CATCHING_UP_AFTER_RETURN};
+use crate::{
+    config_consent::{ModuleService, ServiceError},
+    store::{ConnectedHub, ReturnDecision, CATCHING_UP_AFTER_RETURN},
+};
 use cortexkit_fleet_records::Computers;
 use fed_core::{
     identity::PublicKey,
@@ -104,7 +107,11 @@ impl Computer {
         run.await.unwrap();
     }
 
-    pub(super) async fn restart(mut self) -> Self {
+    pub(super) async fn restart(self) -> Self {
+        self.restart_with_approvals(None).await
+    }
+
+    async fn restart_with_approvals(mut self, approvals: Option<Arc<dyn ModuleService>>) -> Self {
         self.stop().await;
         let link = self.fixture.bucket.link.lock().unwrap().clone();
         let Fixture {
@@ -130,6 +137,9 @@ impl Computer {
         }
         let mut again = Self::in_dir(dir, SELF, Guarded::default());
         *again.fixture.bucket.link.lock().unwrap() = link;
+        if let Some(approvals) = approvals {
+            again.use_approvals(approvals);
+        }
         again.start();
         again
     }
@@ -313,6 +323,518 @@ impl Computer {
     pub(super) async fn is_done(&self) {
         until("the catching up ends", || self.catching_up().is_none()).await;
     }
+
+    fn use_approvals(&mut self, approvals: Arc<dyn ModuleService>) {
+        Arc::get_mut(&mut self.fixture.carrier)
+            .unwrap()
+            .returned_card = returned_card::ReturnedCard::new(approvals);
+    }
+
+    fn return_nonce(&self) -> String {
+        self.catching_up().unwrap()["nonce"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    fn return_with_other_computers(&self) {
+        self.list(&[OTHER_KEY], &[]);
+        self.remove(HOME);
+        self.sign_in(HOME);
+        self.list(&[OTHER_KEY], &[]);
+    }
+
+    fn age_return(&self, age_ms: u64) {
+        let mut row = self.catching_up().unwrap();
+        row["since_ms"] = json!(fed_core::time::now_ms().saturating_sub(age_ms));
+        self.store()
+            .set_enrollment_field(CATCHING_UP_AFTER_RETURN, &row)
+            .unwrap();
+    }
+
+    fn set_hub_disconnected(&self, disconnected: bool) {
+        self.fixture
+            .bucket
+            .disconnected
+            .store(disconnected, std::sync::atomic::Ordering::SeqCst);
+        self.fixture.carrier.recut();
+    }
+
+    fn allow_without_others(&self) {
+        assert!(self
+            .store()
+            .decide_return(&self.return_nonce(), ReturnDecision::Use { device: None })
+            .unwrap());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_yes_with_a_hub_waits_for_removals_before_ending_the_return() {
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    let removal = revoke(1, Computers::Fleet, &"9".repeat(32));
+    computer.stage(&removal);
+    computer.allow_without_others();
+    computer.start();
+    until("the guard has the hub's revoke", || {
+        !computer.guarded.delivered(ISSUER).is_empty()
+    })
+    .await;
+    assert!(!computer.guarded.caught_up(ISSUER));
+    assert!(computer.catching_up().is_some());
+    computer.answer(&removal).await;
+    computer
+        .told_again("yes allows a complete cut without a witness", 0)
+        .await;
+    computer.is_done().await;
+    computer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_yes_without_a_hub_answers_each_ready_guard_and_question() {
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    let removal = revoke(1, Computers::Fleet, &"9".repeat(32));
+    computer.stage(&removal);
+    let request = "01".repeat(16);
+    let issuer = computer.fixture.guards.borrow()[ISSUER].clone();
+    computer
+        .fixture
+        .carrier
+        .name_resync(&issuer, Some(request.clone()));
+    computer.start();
+    until("the unreported removal enters the lane", || {
+        !computer.guarded.delivered(ISSUER).is_empty()
+    })
+    .await;
+    computer.set_hub_disconnected(true);
+    computer.allow_without_others();
+    let caught = |computer: &Computer, module: &str| {
+        computer
+            .guarded
+            .caught_up_params
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(who, _)| who == module)
+            .map(|(_, params)| params.clone())
+            .collect::<Vec<_>>()
+    };
+    until("the other ready guard hears caught up offline", || {
+        !caught(&computer, OTHER_GUARD).is_empty()
+    })
+    .await;
+    assert!(
+        caught(&computer, ISSUER).is_empty(),
+        "the issuer hasn't answered the removal in its lane"
+    );
+    computer.answer(&removal).await;
+    until("the issuer gets the answer to its question", || {
+        !caught(&computer, ISSUER).is_empty()
+    })
+    .await;
+    assert_eq!(
+        caught(&computer, ISSUER)[0],
+        json!({"through":0,"fleet_id":FLEET,"request":request})
+    );
+    let another = "02".repeat(16);
+    computer
+        .fixture
+        .carrier
+        .name_resync(&issuer, Some(another.clone()));
+    computer.fixture.carrier.recut();
+    until("a new question gets its own answer", || {
+        caught(&computer, ISSUER).len() == 2
+    })
+    .await;
+    assert_eq!(caught(&computer, ISSUER)[1]["request"], another);
+    computer.fixture.guards.send_modify(|guards| {
+        let mut new = guards[OTHER_GUARD].clone();
+        new.pin.spawn += 1;
+        guards.insert(OTHER_GUARD.into(), new);
+    });
+    until("a guard that started later is told", || {
+        caught(&computer, OTHER_GUARD).len() == 2
+    })
+    .await;
+    computer.fixture.carrier.recut();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(caught(&computer, ISSUER).len(), 2);
+    assert_eq!(caught(&computer, OTHER_GUARD).len(), 2);
+    assert_eq!(computer.catching_up().unwrap()["use_anyway"], true);
+    computer.set_hub_disconnected(false);
+    computer.is_done().await;
+    for module in [ISSUER, OTHER_GUARD] {
+        assert!(caught(&computer, module)[2]["through"].as_u64().unwrap() > 0);
+    }
+    computer.stop().await;
+}
+
+#[derive(Default)]
+struct Approvals {
+    available: std::sync::atomic::AtomicBool,
+    advertises: std::sync::atomic::AtomicBool,
+    probes: std::sync::atomic::AtomicUsize,
+    state: Mutex<ApprovalState>,
+}
+
+#[derive(Default)]
+struct ApprovalState {
+    cards: BTreeMap<String, Value>,
+    filed: Vec<String>,
+    withdrawn: Vec<String>,
+}
+
+impl Approvals {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            available: true.into(),
+            ..Self::default()
+        })
+    }
+
+    fn enable(&self, enable: bool) {
+        self.advertises
+            .store(enable, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn available(&self, available: bool) {
+        self.available
+            .store(available, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn answer(&self, nonce: &str, choice: &str, presence: bool) {
+        let mut state = self.state.lock().unwrap();
+        let card = state.cards.get_mut(nonce).unwrap();
+        card["state"] = json!("answered");
+        card["answered_choice_id"] = json!(choice);
+        if presence {
+            card["presence"] = json!("verified");
+            card["answered_device"] = json!("42".repeat(16));
+        }
+    }
+
+    fn filed(&self) -> Vec<String> {
+        self.state.lock().unwrap().filed.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ModuleService for Approvals {
+    async fn returned_computer_cards(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.probes.fetch_add(1, SeqCst);
+        self.advertises.load(SeqCst) && self.available.load(SeqCst)
+    }
+
+    async fn call(&self, method: &str, params: Value, _: Duration) -> Result<Value, ServiceError> {
+        let refusal = |code: &str| ServiceError {
+            code: Some(code.into()),
+            message: String::new(),
+        };
+        if !self.available.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(refusal("consent_unavailable"));
+        }
+        let mut state = self.state.lock().unwrap();
+        let key = params["dedup_key"].as_str().unwrap_or_default();
+        match method {
+            "consent.get" => state
+                .cards
+                .get(key)
+                .cloned()
+                .ok_or_else(|| refusal("elicitation_not_found")),
+            "consent.request" => {
+                assert!(
+                    !state.cards.contains_key(key),
+                    "do not refile a card that can still be read"
+                );
+                let id = format!("el_{}", state.filed.len());
+                state.cards.insert(
+                    key.into(),
+                    json!({"elicitation_id":id,"state":"pending","binding":params["binding"]}),
+                );
+                state.filed.push(key.into());
+                Ok(json!({"elicitation_id":id}))
+            }
+            "consent.withdraw" => {
+                let (nonce, card) = state
+                    .cards
+                    .iter_mut()
+                    .find(|(_, card)| card["elicitation_id"] == params["elicitation_id"])
+                    .ok_or_else(|| refusal("elicitation_not_found"))?;
+                let nonce = nonce.clone();
+                card["state"] = json!("withdrawn");
+                let reply = card.clone();
+                state.withdrawn.push(nonce);
+                Ok(reply)
+            }
+            _ => panic!("unexpected call to Approvals: {method}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_waits_for_a_grant_and_capability_then_remembers_a_no() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    computer.age_return(600_000);
+    let approvals = Approvals::new();
+    computer.use_approvals(approvals.clone());
+    computer.start();
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    assert_eq!(
+        approvals.probes.load(SeqCst),
+        0,
+        "without a grant there is nothing to ask"
+    );
+    let grant = status_vectors_tests::grant(1, &[SELF], ISSUER);
+    computer.stage(&grant);
+    until("the cut has a grant worth asking about", || {
+        approvals.probes.load(SeqCst) > 0
+    })
+    .await;
+    assert!(
+        approvals.filed().is_empty(),
+        "the capability is still missing"
+    );
+    approvals.enable(true);
+    until("the card is filed when the capability appears", || {
+        approvals.filed().len() == 1
+    })
+    .await;
+    let nonce = computer.return_nonce();
+    assert_eq!(approvals.filed(), std::slice::from_ref(&nonce));
+    until("the status identifies the open card", || {
+        computer.fixture.carrier.returned_card.is_open(&nonce)
+    })
+    .await;
+    assert!(computer
+        .fixture
+        .carrier
+        .waits_for_other_computers()
+        .await
+        .unwrap()
+        .contains("ck callosum use-shared-permissions"));
+    approvals.answer(&nonce, "wait", false);
+    until("the no is written", || {
+        computer.catching_up().unwrap()["asked"] == "declined"
+    })
+    .await;
+    assert_eq!(computer.times_told(), 0);
+    let mut computer = computer
+        .restart_with_approvals(Some(approvals.clone()))
+        .await;
+    approvals.state.lock().unwrap().cards.remove(&nonce);
+    computer.stage(&grant);
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    assert_eq!(approvals.filed(), [nonce]);
+    assert_eq!(computer.times_told(), 0);
+    computer.others_answer();
+    computer
+        .told_again("a no doesn't prevent regular catch-up", 0)
+        .await;
+    computer.is_done().await;
+    computer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_refiles_after_retention_and_recovers_an_answer_over_restart() {
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    computer.age_return(600_000);
+    let approvals = Approvals::new();
+    approvals.enable(true);
+    computer.use_approvals(approvals.clone());
+    let grant = status_vectors_tests::grant(1, &[SELF], ISSUER);
+    computer.stage(&grant);
+    computer.start();
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    until("the first card is filed", || approvals.filed().len() == 1).await;
+    let nonce = computer.return_nonce();
+    approvals.state.lock().unwrap().cards.remove(&nonce);
+    until("a lost answer lets the card be filed again", || {
+        approvals.filed().len() == 2
+    })
+    .await;
+    assert_eq!(approvals.filed(), [nonce.clone(), nonce.clone()]);
+    approvals.available(false);
+    approvals.answer(&nonce, "use", true);
+    assert_eq!(computer.catching_up().unwrap()["use_anyway"], false);
+    let mut computer = computer
+        .restart_with_approvals(Some(approvals.clone()))
+        .await;
+    approvals.available(true);
+    computer
+        .told_again(
+            "the stored answer is read despite the new run's waiting period",
+            0,
+        )
+        .await;
+    computer.is_done().await;
+    let rows = crate::store::audit_cli_rows(&computer.path()).unwrap();
+    let approvals_rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.tool == crate::SHARED_PERMISSIONS_USE_OPERATION)
+        .collect();
+    assert_eq!(approvals_rows.len(), 1);
+    assert_eq!(approvals_rows[0].peer_fingerprint, "42".repeat(16));
+    assert_eq!(approvals.filed().len(), 2);
+    computer.return_with_other_computers();
+    computer.age_return(600_000);
+    let new = computer.return_nonce();
+    assert_ne!(new, nonce);
+    assert_eq!(computer.catching_up().unwrap()["use_anyway"], false);
+    let count = computer.times_told();
+    computer.stage(&grant);
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    until("the next return gets a new card", || {
+        approvals.filed().last() == Some(&new)
+    })
+    .await;
+    assert_eq!(computer.times_told(), count);
+    computer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_is_withdrawn_after_catch_up_even_if_approvals_was_away() {
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    computer.age_return(600_000);
+    let approvals = Approvals::new();
+    approvals.enable(true);
+    computer.use_approvals(approvals.clone());
+    computer.stage(&status_vectors_tests::grant(1, &[SELF], ISSUER));
+    computer.start();
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    until("a card is pending", || approvals.filed().len() == 1).await;
+    let nonce = computer.return_nonce();
+    approvals.available(false);
+    computer.others_answer();
+    computer.is_done().await;
+    assert!(approvals.state.lock().unwrap().withdrawn.is_empty());
+    let mut computer = computer
+        .restart_with_approvals(Some(approvals.clone()))
+        .await;
+    approvals.available(true);
+    until("the old card is found by key and withdrawn", || {
+        approvals.state.lock().unwrap().withdrawn == [nonce.clone()]
+    })
+    .await;
+    computer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_command_requires_a_direct_checked_request_and_withdraws() {
+    use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+    use subc_protocol::Principal;
+
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    computer.age_return(600_000);
+    let approvals = Approvals::new();
+    approvals.enable(true);
+    computer.use_approvals(approvals.clone());
+    computer.stage(&status_vectors_tests::grant(1, &[SELF], ISSUER));
+    computer.start();
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    until("the command has a card to withdraw", || {
+        approvals.filed().len() == 1
+    })
+    .await;
+
+    let body = json!({"method":crate::SHARED_PERMISSIONS_USE_OPERATION,"params":{"use":true}});
+    let carrier = Some(&computer.fixture.carrier);
+    let module = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    for who in [None, Some(&module)] {
+        let reply = returned_card::serve_use(
+            carrier,
+            who,
+            &body,
+            true,
+            async { panic!("a non-direct caller reached confirmation") },
+            std::future::pending(),
+        )
+        .await;
+        assert!(
+            matches!(reply, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+        );
+    }
+    let direct = Some(&Principal::Direct);
+    let reply = returned_card::serve_use(
+        carrier,
+        direct,
+        &body,
+        true,
+        async { Err(OperatorConfirmError::OperationInvalid) },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(reply, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+            if code == crate::trust_confirmation::REFUSED && detail["reason"] == "unavailable")
+    );
+    assert_eq!(computer.catching_up().unwrap()["use_anyway"], false);
+
+    let nonce = computer.return_nonce();
+    let reply = returned_card::serve_use(
+        carrier,
+        direct,
+        &body,
+        true,
+        async { Ok(()) },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(reply, HandlerOutcome::Response(body) if serde_json::from_slice::<Value>(&body).unwrap()["changed"] == true)
+    );
+    until("the command withdraws the card", || {
+        approvals.state.lock().unwrap().withdrawn == [nonce.clone()]
+    })
+    .await;
+    computer.is_done().await;
+    let reply = returned_card::serve_use(
+        carrier,
+        direct,
+        &body,
+        true,
+        async { panic!("nothing is waiting for confirmation") },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(reply, HandlerOutcome::Response(body) if serde_json::from_slice::<Value>(&body).unwrap()["changed"] == false)
+    );
+
+    computer.return_with_other_computers();
+    let nonce = computer.return_nonce();
+    assert!(computer
+        .store()
+        .decide_return(&nonce, ReturnDecision::Decline)
+        .unwrap());
+    let reply = returned_card::serve_use(
+        carrier,
+        direct,
+        &body,
+        true,
+        async { Ok(()) },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(reply, HandlerOutcome::Response(body) if serde_json::from_slice::<Value>(&body).unwrap()["changed"] == true)
+    );
+    computer.is_done().await;
+    computer.stop().await;
 }
 
 /// Removed while its hub is another computer's, and back in the account.

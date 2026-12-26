@@ -350,6 +350,30 @@ impl FedStore {
         })
     }
 
+    /// Canonical grants previously accepted by a cut, and local verdicts that can show a
+    /// guard already took a grant in. The signed grant containers are not kept here.
+    #[allow(clippy::type_complexity)]
+    pub fn fleet_return_grants(
+        &self,
+        fleet: &str,
+    ) -> Result<(Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>), StoreError> {
+        self.store.with_read(|conn| {
+            let mut candidates = conn.prepare_cached(
+                "SELECT DISTINCT record FROM fleet_containers_seen
+                 WHERE fleet_id = ?1 AND bucket_key LIKE 'grant.%' AND outcome = 'deliver'",
+            )?;
+            let grants = candidates
+                .query_map([fleet], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut answers = conn
+                .prepare_cached("SELECT record, answer FROM fleet_answers WHERE fleet_id = ?1")?;
+            let verdicts = answers
+                .query_map([fleet], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok((grants, verdicts))
+        })
+    }
+
     /// Which guard processes have answered and received this fleet's records.
     pub fn fleet_marks(&self, fleet: &str) -> Result<FleetMarks, StoreError> {
         self.store.with_read(|conn| {

@@ -59,6 +59,7 @@ pub const REMOTE_PAIRING_CANDIDATES_READ_OPERATION: &str =
 pub const INTRODUCE_OPERATION: &str = "callosum.introduce";
 pub const REMOTE_PAIRING_PERMISSION_SET_OPERATION: &str = "callosum.remote_pairing_permission_set";
 pub const VAULT_HOLD_CLEAR_OPERATION: &str = "callosum.vault_hold_clear";
+pub const SHARED_PERMISSIONS_USE_OPERATION: &str = "callosum.shared_permissions_use";
 pub mod remote_pairing;
 pub mod remote_pairing_batch;
 

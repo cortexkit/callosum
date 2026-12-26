@@ -4167,6 +4167,7 @@ it.
 | `callosum.local_approval_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
+| `callosum.shared_permissions_use` | Direct caller, with the CortexKit service's confirmation | Never federated |
 | `callosum.pairing_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal` | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal` | Never federated |
@@ -5524,8 +5525,9 @@ current fleet. Connected Devices then sends it by these rules:
   other computers did meanwhile. The hub alone can't say so. This computer's own hub is as old
   as the removal, and the owner of another hub can have been away as well. So the computer asks
   the others ([below](#how-a-returned-computer-asks-the-others)), and until enough of them have
-  answered you get records, but no "caught up". If Connected Devices can't tell whose hub the
-  connection goes to, it doesn't count either.
+  answered you get records, but no "caught up" unless the person chooses to use the permissions
+  anyway. If Connected Devices can't tell whose hub the connection goes to, it doesn't count
+  as an answer from the others either.
 - **If this is the only computer in the account,** its hub counts at once. Only the
   account's signed device list can say so, and only one that arrived after the sign-in and
   whose rows could all be read.
@@ -5540,6 +5542,45 @@ computer never had that group's records, so there is nothing old to mistake for 
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
 once it has heard from the others. Turn them on, and update CortexKit on them."
+
+#### Use the permissions without waiting for the others
+
+After ten minutes since the return and two uninterrupted minutes of waiting in this run,
+Connected Devices can file a `consent.request` of kind `consent` with the local Approvals
+module (`cingulate`). It requires `card-requester-callosum/v1` and `consent-no-expiry/v1`, and
+at least one grant that might still stand here. It checks the grant records in the hub's current
+reading, or, without the hub, grants from this fleet that it has already seen. A whole-grant
+revoke known here ends a grant for this check; only its guard can judge expiry and other removals in its own
+permission data. This check decides whether to ask, not which permissions count.
+
+The [filing](../test-vectors/returned-computer-card-v1/README.md) has no expiry. Its two choices
+are `use` and `wait`; `wait` is the default and needs no check. The return's nonce is the
+`dedup_key` and `binding.request`, and `binding.computer` is this computer's machine id. Only
+an `answered` record from Approvals with `answered_choice_id: "use"`, `presence: "verified"`,
+and the matching computer and current nonce is a yes. A matching `answered` choice of `wait`
+is recorded as a decline and is not asked again for that return. A refusal, silence, expiry or
+withdrawal does not allow anything. Connected Devices reads the answer with `consent.get` by
+key. If Approvals no longer has it, it can file again while still waiting, but not after a
+written decline. It finds stale cards by key and withdraws them after the return ends, after
+the person chooses yes, or when the computer becomes the only one in the account. Failed
+withdrawals are retried across restarts. A yes is recorded once in device activity with the
+answering device if Approvals names it.
+
+With a hub, a yes lets the whole record bucket be read and answered without first hearing from
+the other computers. The removals go first, then `fleet.records_caught_up`, and the return row
+ends as usual. While the hub is off, each ready guard hears `fleet.records_caught_up` with
+`through: 0` once for its start and each new question in this run of Connected Devices, echoing
+`request` as usual. That message follows records already waiting in the lane. It does not attest
+to a reading of the hub and does not end the return row. It ends after the next full reading of
+the hub and the guards' answers. The computer keeps asking the others and takes in their
+removals as before; a new removal ends the yes, too.
+
+`callosum.shared_permissions_use {"use": true}` makes the same local decision immediately,
+including after a decline. It requires a direct caller and a passing "Verify it's you" check
+from the CortexKit service, and is never federated. It replies `{"changed": true}` when it
+writes a yes for the current return, otherwise `{"changed": false}` if nothing is waiting.
+The command is `ck callosum use-shared-permissions`. While a card is open, the status line
+points to the question in Alfonso and to this command. After a yes the line goes away.
 
 #### How a returned computer asks the others
 
@@ -5920,6 +5961,7 @@ the test-vector set that publishes them.
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
 | Named `callosum.fleet_resync` | `callosum.fleet_resync` takes an optional `request`, and the `fleet.records_caught_up` that answers it carries the same one. Without it both keep their bytes. Announced as `fleet-resync-request/v1`. |
 | Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
+| `returned-computer-card-v1` | A returned computer can [ask to use the permissions anyway](#use-the-permissions-without-waiting-for-the-others), or a direct caller can make the same checked decision with `callosum.shared_permissions_use`. After a yes the form of `fleet.records_caught_up` is unchanged; it can also be sent without a hub. |
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |

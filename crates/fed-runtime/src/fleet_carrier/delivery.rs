@@ -52,6 +52,7 @@ impl FleetCarrier {
                     self.drive_outbox(),
                     self.drive_republish(),
                     self.drive_lines(),
+                    self.drive_returned_card(),
                     self.watch_reading(),
                     self.track_keys(),
                     self.membership.run(),
@@ -218,12 +219,12 @@ impl FleetCarrier {
     }
 
     pub(super) async fn drive_records(self: &Arc<Self>) {
-        let Some(bucket) = &self.bucket else { return };
         let mut requested = self.cut_requested.subscribe();
         let mut guards = self.guards.clone();
         let mut standing = self.store.management_signals.subscribe_shared_permissions();
         let mut cuts = 0;
         let inventory = Arc::<Mutex<Inventory>>::default();
+        let offline_told = Arc::<Mutex<OfflineTold>>::default();
         loop {
             requested.borrow_and_update();
             standing.borrow_and_update();
@@ -239,15 +240,29 @@ impl FleetCarrier {
                     .clone();
                 let resyncs = Arc::new(resyncs);
                 let run = async {
-                    let link = bucket.link(&lease.id);
+                    let link = self
+                        .bucket
+                        .as_ref()
+                        .and_then(|bucket| bucket.link(&lease.id));
                     let footing = self.read_footing(link.clone()).await?;
-                    let cut = bucket.watch(&lease.id, Bucket::Records, "").await?;
-                    if bucket.link(&lease.id) != link {
-                        return Err("the hub connection changed before the cut".into());
-                    }
-                    self.records_read();
+                    let cut = if link.is_none() && footing.use_anyway() {
+                        None
+                    } else if let Some(bucket) = &self.bucket {
+                        let cut = bucket.watch(&lease.id, Bucket::Records, "").await?;
+                        if bucket.link(&lease.id) != link {
+                            return Err("the hub connection changed before the cut".into());
+                        }
+                        self.records_read();
+                        Some(cut)
+                    } else {
+                        return std::future::pending().await;
+                    };
                     let inventory = (cuts, inventory.clone());
-                    let start = CutStart { footing, resyncs };
+                    let start = CutStart {
+                        footing,
+                        resyncs,
+                        offline_told: offline_told.clone(),
+                    };
                     self.record_cut(&lease, &registrations, cut, inventory, start)
                         .await
                 };
@@ -354,18 +369,27 @@ impl FleetCarrier {
         self: &Arc<Self>,
         lease: &FleetLease,
         guards: &Guards,
-        cut: super::BucketCut,
+        cut: Option<super::BucketCut>,
         inventory: (u64, Arc<Mutex<Inventory>>),
         start: CutStart,
     ) -> Result<(), String> {
         let CutStart {
             mut footing,
             resyncs,
+            offline_told,
         } = start;
-        let through = cut.through;
-        let mut changes = cut.changes;
-        let hub_keys = HubKeys::new(self, footing.link.clone(), inventory.0, &cut.entries);
-        let mut loaded = Some(cut.entries);
+        let hub_keys = cut
+            .as_ref()
+            .map(|cut| HubKeys::new(self, footing.link.clone(), inventory.0, &cut.entries));
+        let (through, mut loaded, mut changes) = match cut {
+            Some(cut) => (Some(cut.through), Some(cut.entries), cut.changes),
+            None => (
+                None,
+                None,
+                Box::pin(futures_util::stream::pending()) as futures_util::stream::BoxStream<'_, _>,
+            ),
+        };
+        let offline = through.is_none();
         let mut updates = Vec::new();
         let mut lanes = BTreeMap::<String, GuardLane>::new();
         let mut settings = SettingsLane::default();
@@ -375,13 +399,22 @@ impl FleetCarrier {
             wanted.borrow_and_update();
             // An error queued behind the cut invalidates its barrier.
             while let Some(next) = changes.next().now_or_never() {
-                updates.push(hub_keys.follow(next)?);
+                updates.push(
+                    hub_keys
+                        .as_ref()
+                        .expect("only a hub cut has changes")
+                        .follow(next)?,
+                );
             }
             // "Caught up" is sent only after a guard has answered all of the cut,
             // so this is the end of the catching up after a return.
-            if let Some(nonce) = footing.to_finish().filter(|_| all_told(guards, &lanes)) {
+            if let Some(nonce) = footing
+                .to_finish()
+                .filter(|_| !offline && all_told(guards, &lanes))
+            {
                 self.finish_catching_up(nonce).await?;
                 footing.finished();
+                self.returned_card.changed.notify_one();
                 self.lines_wanted.notify_one();
             }
             let swept_at = Instant::now();
@@ -390,25 +423,46 @@ impl FleetCarrier {
                     lease,
                     guards,
                     &inventory,
-                    loaded.take(),
-                    std::mem::take(&mut updates),
+                    (loaded.take(), std::mem::take(&mut updates)),
                     settings.busy || lanes.values().any(|lane| lane.busy),
+                    if offline {
+                        SweepMode::Offline
+                    } else if footing.nonce().is_some() && !footing.use_anyway() {
+                        SweepMode::ReturnCut
+                    } else {
+                        SweepMode::Cut
+                    },
                 )
                 .await?;
-            let now = self.read_footing(footing.link.clone()).await?;
+            let link = if offline {
+                self.bucket
+                    .as_ref()
+                    .and_then(|bucket| bucket.link(&lease.id))
+            } else {
+                footing.link.clone()
+            };
+            let now = self.read_footing(link).await?;
             if sweep.changed {
                 self.signal();
             }
             // A watch can end during the pass. Check it again before telling
             // a guard that this cut is safe to act on.
             if let Some(next) = changes.next().now_or_never() {
-                updates.push(hub_keys.follow(next)?);
+                updates.push(
+                    hub_keys
+                        .as_ref()
+                        .expect("only a hub cut has changes")
+                        .follow(next)?,
+                );
                 continue;
             }
-            if !footing.carries(&now) {
+            if !footing.carries(&now) || (offline && (now.link.is_some() || !now.use_anyway())) {
                 return Ok(());
             }
-            let removals = footing.nonce().map(|_| hub_keys.kept_removals());
+            let removals = hub_keys
+                .as_ref()
+                .filter(|_| footing.nonce().is_some())
+                .map(HubKeys::kept_removals);
             if removals == Some(KeptRemovals::Late) {
                 // A guard has to answer only what the first reading had, and these
                 // removals have to be answered as well.
@@ -436,11 +490,20 @@ impl FleetCarrier {
                 }
                 let offered = offered.remove(&guard.module).unwrap_or_default();
                 let mut batch = lane.next_batch(offered);
+                if offline && batch.is_empty() {
+                    batch = lane.next_batch(for_others.remove(&guard.module).unwrap_or_default());
+                }
                 let (carrier, lease) = (self.clone(), lease.clone());
+                let offline_key = offline.then(|| OfflineKey::new(guard, &resyncs));
                 if batch.is_empty()
                     && tells_caught_up
                     && !lane.caught_up
                     && !sweep.blocked.contains(&guard.module)
+                    && offline_key.as_ref().is_none_or(|key| {
+                        let mut told = offline_told.lock().unwrap_or_else(|p| p.into_inner());
+                        told.for_nonce(footing.nonce().expect("offline needs this return"));
+                        !told.guards.contains(key)
+                    })
                 {
                     if let Some(until) = lane.caught_up_pause.until() {
                         wake = wake.min(until);
@@ -450,8 +513,17 @@ impl FleetCarrier {
                     let start = CutStart {
                         footing: footing.clone(),
                         resyncs: resyncs.clone(),
+                        offline_told: offline_told.clone(),
                     };
-                    work.spawn(carrier.tell_caught_up(lease, guard.clone(), through, start));
+                    let tell = carrier.tell_caught_up(lease, guard.clone(), through, start);
+                    if offline {
+                        // A new guard or a question can start another pass while this call is in
+                        // flight. Keep its result so that pass does not send the answer twice.
+                        let sent = tokio::spawn(tell);
+                        work.spawn(async move { sent.await.map_err(|error| error.to_string())? });
+                    } else {
+                        work.spawn(tell);
+                    }
                     continue;
                 }
                 if batch.is_empty() {
@@ -475,7 +547,7 @@ impl FleetCarrier {
             }
             tokio::select! {
                 biased;
-                next = changes.next() => updates.push(hub_keys.follow(next)?),
+                next = changes.next() => updates.push(hub_keys.as_ref().expect("only a hub cut has changes").follow(next)?),
                 Some(done) = work.join_next() => {
                     match done.map_err(|error| error.to_string())?? {
                         Done::Delivered { module, attempted, answered } => {
@@ -509,9 +581,9 @@ impl FleetCarrier {
         lease: &FleetLease,
         guards: &Guards,
         (cut, inventory): &(u64, Arc<Mutex<Inventory>>),
-        loaded: Option<Vec<BucketEntry>>,
-        updates: Vec<BucketEntry>,
+        (loaded, updates): (Option<Vec<BucketEntry>>, Vec<BucketEntry>),
         delivering: bool,
+        mode: SweepMode,
     ) -> Result<Sweep, String> {
         let carrier = self.clone();
         let lease = lease.clone();
@@ -527,11 +599,39 @@ impl FleetCarrier {
             if let Some(entries) = loaded {
                 inventory.load(&lease, entries);
             }
+            if matches!(mode, SweepMode::Offline) {
+                let mut entries = Vec::new();
+                for (key, digest, _) in carrier
+                    .store
+                    .fleet_removals(&lease.id)
+                    .map_err(|error| error.to_string())?
+                {
+                    let bytes = carrier
+                        .store
+                        .fleet_removal_container(&lease.id, &key, &digest)
+                        .map_err(|error| error.to_string())?
+                        .ok_or("a kept removal was not found")?;
+                    entries.push(BucketEntry {
+                        key,
+                        revision: 0,
+                        bytes: Some(bytes),
+                    });
+                }
+                inventory.resume_without_hub(&lease, entries);
+            }
             for entry in updates {
                 inventory.apply(entry);
             }
             inventory.set_delivering(delivering);
-            carrier.sweep(&lease, &guards, &mut inventory, book)
+            let sweep = carrier.sweep(&lease, &guards, &mut inventory, book)?;
+            if matches!(mode, SweepMode::ReturnCut) {
+                *carrier
+                    .returned_card
+                    .cut_grants
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some((cut, inventory.return_grants()));
+            }
+            Ok(sweep)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -578,17 +678,32 @@ impl FleetCarrier {
         self: Arc<Self>,
         lease: FleetLease,
         guard: Guard,
-        through: u64,
+        through: Option<u64>,
         start: CutStart,
     ) -> Result<Done, String> {
-        // A watch can wait silently for a lost bucket to return.
-        // Require a live read before telling a guard its records are caught up.
-        let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
-        bucket.get(&lease.id, Bucket::Records, "revoke").await?;
+        let offline = through.is_none();
+        let mut standing = self.store.management_signals.subscribe_shared_permissions();
+        if through.is_some() {
+            // A watch can wait silently for a lost bucket to return.
+            // Require a live read before telling a guard its records are caught up.
+            let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
+            bucket.get(&lease.id, Bucket::Records, "revoke").await?;
+        }
         // That read took time, and this computer can have been removed from its
         // account, or its hub can have changed, since the check before it.
-        let now = self.read_footing(bucket.link(&lease.id)).await?;
-        if now.link != start.footing.link || !start.footing.allows_caught_up(&now) {
+        let link = self
+            .bucket
+            .as_ref()
+            .and_then(|bucket| bucket.link(&lease.id));
+        let now = self.read_footing(link).await?;
+        let key = OfflineKey::new(&guard, &start.resyncs);
+        if now.link != start.footing.link
+            || !start.footing.allows_caught_up(&now)
+            || (offline
+                && (!self.is_current(&lease)
+                    || !now.use_anyway()
+                    || !self.is_question_current(&guard, &key)))
+        {
             return Ok(Done::CaughtUp {
                 module: guard.module,
                 sent: None,
@@ -596,23 +711,56 @@ impl FleetCarrier {
         }
         // The guard may adopt a new fleet while this call is in flight; naming
         // the cut's fleet lets it ignore a caught-up that belongs to the old one.
-        let mut params = json!({"through":through, "fleet_id":lease.id});
-        if let Some((asked_by, name)) = start.resyncs.get(&guard.module) {
-            if *asked_by == guard.token() {
-                params["request"] = json!(name);
+        let mut params = json!({"through":through.unwrap_or(0), "fleet_id":lease.id});
+        if let Some(name) = &key.request {
+            params["request"] = json!(name);
+        }
+        let offline_nonce = now.nonce().filter(|_| offline);
+        if let Some(nonce) = offline_nonce {
+            let mut told = start.offline_told.lock().unwrap_or_else(|p| p.into_inner());
+            if told.nonce != nonce || !told.guards.insert(key.clone()) {
+                return Ok(Done::CaughtUp {
+                    module: guard.module,
+                    sent: None,
+                });
             }
         }
-        let sent = self
-            .caller
-            .call(&guard, "fleet.records_caught_up", params)
-            .await;
-        if let Err(error) = &sent {
+        let send = self.caller.call(&guard, "fleet.records_caught_up", params);
+        let sent = if offline {
+            tokio::select! {
+                biased;
+                _ = standing.changed() => None,
+                () = lease.cancelled.cancelled() => None,
+                result = send => Some(result),
+            }
+        } else {
+            Some(send.await)
+        };
+        if let Some(nonce) = offline_nonce {
+            let mut told = start.offline_told.lock().unwrap_or_else(|p| p.into_inner());
+            if told.nonce == nonce && sent.as_ref().is_none_or(Result::is_err) {
+                told.guards.remove(&key);
+            }
+            self.want_records();
+        }
+        if let Some(Err(error)) = &sent {
             tracing::warn!(target: "runtime", issuer = %guard.module, %error, "a receiver of shared permissions didn't answer that it has them all");
         }
         Ok(Done::CaughtUp {
             module: guard.module,
-            sent: Some(sent.map(drop)),
+            sent: sent.map(|sent| sent.map(drop)),
         })
+    }
+
+    fn is_question_current(&self, guard: &Guard, key: &OfflineKey) -> bool {
+        self.guards
+            .borrow()
+            .get(&guard.module)
+            .is_some_and(|current| current == guard)
+            && OfflineKey::new(
+                guard,
+                &self.resyncs.lock().unwrap_or_else(|p| p.into_inner()),
+            ) == *key
     }
 
     async fn finish_catching_up(self: &Arc<Self>, nonce: String) -> Result<(), String> {
@@ -710,6 +858,51 @@ struct CutStart {
     footing: Footing,
     /// As in [`FleetCarrier::resyncs`].
     resyncs: Arc<BTreeMap<String, (String, String)>>,
+    offline_told: Arc<Mutex<OfflineTold>>,
+}
+
+enum SweepMode {
+    Cut,
+    ReturnCut,
+    Offline,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct OfflineKey {
+    module: String,
+    token: String,
+    request: Option<String>,
+}
+
+impl OfflineKey {
+    fn new(guard: &Guard, resyncs: &BTreeMap<String, (String, String)>) -> Self {
+        let token = guard.token();
+        let request = resyncs
+            .get(&guard.module)
+            .filter(|(who, _)| *who == token)
+            .map(|(_, question)| question.clone());
+        Self {
+            module: guard.module.clone(),
+            token,
+            request,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OfflineTold {
+    nonce: String,
+    /// Each key is here from the start of the call until it fails or the return ends.
+    guards: BTreeSet<OfflineKey>,
+}
+
+impl OfflineTold {
+    fn for_nonce(&mut self, nonce: &str) {
+        if self.nonce != nonce {
+            self.nonce = nonce.into();
+            self.guards.clear();
+        }
+    }
 }
 
 /// What one guard is doing. A guard that doesn't answer is left alone for a

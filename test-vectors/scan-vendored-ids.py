@@ -156,6 +156,38 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
+        f"test-vectors/returned-computer-card-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated returned-computer-card-v1 vectors)",
+            "source_path": (
+                f"test-vectors/returned-computer-card-v1/{name}"
+                if name in ("README.md", "SHA256SUMS")
+                else "crates/fed-runtime/src/fleet_carrier/returned_card_tests.rs"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "e9c7b36120983ee38415af70db8bf9f51ee0410ad623ce62cd7eb7a1fc16de03",
+            "SHA256SUMS": "1fe89bfc10772f4ae719dce57e41278ad36ac6f89c0ba171defa22631bc0328f",
+            "cases.json": "ada62b1533368c3c29a2740aea30de02967a5b0c94cc9e717120c4385965c7ba",
+        }.items()
+    },
+    **{
+        f"test-vectors/consent-requester-callosum-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "cingulate (Approvals requester samples recorded before the tag)",
+            "source_path": f"test-vectors/consent-requester-callosum-v1/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "4263e0c609009d49e60115a51acfaf12007fa585af08c40da89f370ac84a923c",
+            "SHA256SUMS": "3d949269347a9389b91b334f29a68846556c36d431c8d57f5e530399fdcf3f91",
+            "filing.json": "0b985719b753626fb5f85c0faf28d128e06536a3060b45d8641142c24b38942b",
+            "no.json": "625391f7196e645674a1afe9f7ebce60222e8de0e8c08bbd7e71caad8e1fce6b",
+            "refused.json": "15d723a83a4c48edd4cdcc0293b968195fb05b6d7f28dcdc73096b0c500832ac",
+            "withdrawn.json": "27ca71e612cfb06c4c333d33d85c35f91a48c6ecc20598381aa35dbf3d05d936",
+            "yes.json": "78715843d42e424bb12a02d47972f157eedfd2ab95d7767a2d6196a59f97b752",
+        }.items()
+    },
+    **{
         f"test-vectors/android-approval-key-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated android-approval-key-v1 vectors)",

@@ -1,0 +1,597 @@
+//! The question for a person whose returned computer has not heard from the others.
+
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use cortexkit_fleet_records::{result::State, Cancel, Computers, Record};
+use serde_json::{json, Value};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::Principal;
+use tokio::time::Instant;
+
+use super::{
+    catch_up::{Footing, TELL_PEOPLE_AFTER_MS},
+    protocol::decode_record,
+    FleetCarrier, FleetLease,
+};
+use crate::{
+    blocking::run_blocking,
+    config_consent::{ModuleService, ServiceError},
+    store::ReturnDecision,
+};
+
+pub(super) const WAITS_WITH_CARD: &str = "This computer hasn't heard from your other computers. There's a question in Alfonso about using the permissions for all your computers again. You can also run ck callosum use-shared-permissions.";
+pub const COMMAND_WARNING: &str = "What you took away on another computer meanwhile is allowed on this computer again until that computer is on.";
+const STARTUP_WAIT: Duration = Duration::from_secs(120);
+const POLL: Duration = Duration::from_secs(5);
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+type CutGrants = (u64, Vec<Vec<u8>>);
+
+#[derive(Default)]
+pub(super) struct ReturnedCard {
+    service: Option<Arc<dyn ModuleService>>,
+    open: Mutex<Option<String>>,
+    pub(super) cut_grants: Mutex<Option<CutGrants>>,
+    pub(super) changed: tokio::sync::Notify,
+}
+
+impl ReturnedCard {
+    pub(super) fn new(service: Arc<dyn ModuleService>) -> Self {
+        Self {
+            service: Some(service),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_open(&self, nonce: &str) -> bool {
+        self.open
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_deref()
+            == Some(nonce)
+    }
+
+    fn show_open(&self, nonce: Option<&str>) {
+        *self.open.lock().unwrap_or_else(|p| p.into_inner()) = nonce.map(str::to_owned);
+    }
+}
+
+#[derive(Default)]
+struct ContinuousWait(Option<(String, Instant)>);
+
+impl ContinuousWait {
+    fn update(&mut self, nonce: Option<&str>, now: Instant) -> Duration {
+        let Some(nonce) = nonce else {
+            self.0 = None;
+            return STARTUP_WAIT;
+        };
+        if self.0.as_ref().is_none_or(|(last, _)| last != nonce) {
+            self.0 = Some((nonce.into(), now));
+        }
+        now - self.0.as_ref().expect("the current wait was started").1
+    }
+}
+
+fn may_file(waited: Duration, since_ms: u64, now: u64) -> bool {
+    waited >= STARTUP_WAIT && now.saturating_sub(since_ms) >= TELL_PEOPLE_AFTER_MS
+}
+
+pub(super) fn waiting(footing: &Footing) -> Option<&str> {
+    (!footing.standing.outside
+        && !footing.use_anyway()
+        && footing.answers.is_none()
+        && !footing
+            .standing
+            .other_computers
+            .as_ref()
+            .is_some_and(Vec::is_empty))
+    .then(|| footing.nonce())
+    .flatten()
+}
+
+fn not_found(error: &ServiceError) -> bool {
+    error.code.as_deref() == Some("elicitation_not_found")
+}
+
+fn decision<'a>(card: &'a Value, computer: &str, nonce: &str) -> Option<ReturnDecision<'a>> {
+    if card["state"] != "answered" || !bound_to(card, computer, nonce) {
+        return None;
+    }
+    match card["answered_choice_id"].as_str()? {
+        "use" if card["presence"] == "verified" => Some(ReturnDecision::Use {
+            device: card["answered_device"].as_str().filter(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            }),
+        }),
+        "wait" => Some(ReturnDecision::Decline),
+        _ => None,
+    }
+}
+
+fn bound_to(card: &Value, computer: &str, nonce: &str) -> bool {
+    card["binding"]
+        .as_object()
+        .is_some_and(|binding| binding.len() == 2)
+        && card["binding"]["computer"] == computer
+        && card["binding"]["request"] == nonce
+}
+
+fn filing(
+    computer: &str,
+    (day, month): (u8, u8),
+    others: &[String],
+    machine: &str,
+    nonce: &str,
+) -> Option<Value> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month = MONTHS.get(usize::from(month.checked_sub(1)?))?;
+    let clean = |name| {
+        fed_core::pairing::display_safe(name)
+            .trim()
+            .chars()
+            .take(64)
+            .collect::<String>()
+    };
+    let computer = clean(computer);
+    let others: Vec<_> = others
+        .iter()
+        .map(|name| clean(name))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let mut facts = vec![
+        json!({"label":"This computer", "value": format!("{computer}, back in your account since {day} {month}")}),
+    ];
+    if !others.is_empty() {
+        let mut names = others
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if others.len() > 3 {
+            names.push_str(&format!(" and {} more", others.len() - 3));
+        }
+        facts.push(json!({"label":"Couldn't reach", "value": names}));
+    }
+    facts.push(json!({"label":"What can happen", "value":format!("What you took away on another computer meanwhile is allowed on {computer} again until that computer is on")}));
+    Some(json!({
+        "kind": "consent",
+        "title": "Use the permissions for all your computers again?",
+        "prompt": format!("Let Fonsos on {computer} use what you allowed on all your computers?"),
+        "facts": facts,
+        "options": [
+            {"id":"use", "label":"Use them now", "effect":"grant", "detail":format!("Fonsos on {computer} stop asking for what you allowed on all your computers")},
+            {"id":"wait", "label":"Wait for the others", "effect":"decline", "detail":format!("Fonsos on {computer} ask you each time until then")}
+        ],
+        "default": "wait", "on_expiry": "deny", "late_execution": "execute",
+        "no_answer": format!("Fonsos on {computer} go on asking you each time until another of your computers is on."),
+        "require_presence": true, "material_damage": true, "urgency": "normal",
+        "scope": {"operation":"shared_permissions.use"},
+        "target": {"kind":"computer", "label":computer},
+        "dedup_key": nonce,
+        "binding": {"computer":machine, "request":nonce}
+    }))
+}
+
+impl FleetCarrier {
+    pub(super) async fn drive_returned_card(self: &Arc<Self>) {
+        let Some(service) = &self.returned_card.service else {
+            return;
+        };
+        let mut wait = ContinuousWait::default();
+        let mut standing = self.store.management_signals.subscribe_shared_permissions();
+        loop {
+            standing.borrow_and_update();
+            if self
+                .check_returned_card(service.as_ref(), &mut wait)
+                .await
+                .is_err()
+            {
+                self.returned_card.show_open(None);
+            }
+            tokio::select! {
+                _ = standing.changed() => {},
+                () = self.returned_card.changed.notified() => {},
+                () = tokio::time::sleep(POLL) => {},
+            }
+        }
+    }
+
+    async fn check_returned_card(
+        self: &Arc<Self>,
+        service: &dyn ModuleService,
+        wait: &mut ContinuousWait,
+    ) -> Result<(), String> {
+        let footing = self.current_footing().await;
+        let open_for = footing.as_ref().ok().and_then(waiting);
+        let waited = wait.update(open_for, Instant::now());
+        let footing = footing?;
+        let store = self.store.clone();
+        let kept = run_blocking("read returned computer cards", move || {
+            store.returned_computer_cards()
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        let nonce = waiting(&footing).filter(|_| {
+            footing
+                .standing
+                .catching_up
+                .as_ref()
+                .is_some_and(|state| state.asked.is_none())
+        });
+        let keep_for = footing
+            .standing
+            .catching_up
+            .as_ref()
+            .filter(|state| {
+                !footing.standing.outside
+                    && !state.use_anyway
+                    && state.asked.is_none()
+                    && !footing
+                        .standing
+                        .other_computers
+                        .as_ref()
+                        .is_some_and(Vec::is_empty)
+            })
+            .map(|state| state.nonce.as_str());
+        for stale in kept.iter().filter(|key| keep_for != Some(key.as_str())) {
+            self.withdraw_returned_card(service, stale).await;
+        }
+        let Some(nonce) = nonce else {
+            self.returned_card.show_open(None);
+            return Ok(());
+        };
+        let Some(state) = footing.standing.catching_up.as_ref() else {
+            return Ok(());
+        };
+        let time_to_file = may_file(waited, state.since_ms, fed_core::time::now_ms());
+        if !kept.contains(nonce) && (!time_to_file || !self.may_have_return_grant(&footing).await) {
+            return Ok(());
+        }
+        if !service.returned_computer_cards().await {
+            return Ok(());
+        }
+        match service
+            .call("consent.get", json!({"dedup_key":nonce}), CALL_TIMEOUT)
+            .await
+        {
+            Ok(card) => {
+                let current = self.current_footing().await?;
+                if waiting(&current) != Some(nonce) {
+                    return Ok(());
+                }
+                let pending = card["state"] == "pending" && bound_to(&card, &self.machine, nonce);
+                self.returned_card.show_open(pending.then_some(nonce));
+                let store = self.store.clone();
+                let machine = self.machine.clone();
+                let nonce = nonce.to_owned();
+                run_blocking("record returned computer answer", move || {
+                    match decision(&card, &machine, &nonce) {
+                        Some(answer) => store.decide_return(&nonce, answer),
+                        None => Ok(false),
+                    }
+                })
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+            }
+            Err(error) if not_found(&error) => {
+                self.returned_card.show_open(None);
+                if time_to_file
+                    && (!kept.contains(nonce) || self.may_have_return_grant(&footing).await)
+                {
+                    self.file_returned_card(service, &footing, nonce, state.since_ms)
+                        .await?;
+                }
+            }
+            Err(_) => (),
+        }
+        Ok(())
+    }
+
+    async fn file_returned_card(
+        self: &Arc<Self>,
+        service: &dyn ModuleService,
+        footing: &Footing,
+        nonce: &str,
+        since_ms: u64,
+    ) -> Result<(), String> {
+        let others = if footing.standing.witnesses.is_empty() {
+            footing.standing.other_computers.clone().unwrap_or_default()
+        } else {
+            footing.standing.witnesses.iter().copied().collect()
+        };
+        let store = self.store.clone();
+        let key = nonce.to_owned();
+        let details = run_blocking("prepare the returned computer card", move || {
+            store.returned_computer_card_details(since_ms, &others)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        let Some(params) = filing(
+            &crate::pairing_qr::computer_name(),
+            details.0,
+            &details.1,
+            &self.machine,
+            nonce,
+        ) else {
+            return Ok(());
+        };
+        if waiting(&self.current_footing().await?) != Some(nonce) {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        let kept = run_blocking("remember the returned computer card", move || {
+            store.remember_returned_computer_card(&key)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        if kept
+            && service
+                .call("consent.request", params, CALL_TIMEOUT)
+                .await
+                .is_ok_and(|value| {
+                    value["elicitation_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                })
+        {
+            self.returned_card.show_open(Some(nonce));
+        }
+        Ok(())
+    }
+
+    async fn withdraw_returned_card(&self, service: &dyn ModuleService, nonce: &str) {
+        let get = service
+            .call("consent.get", json!({"dedup_key":nonce}), CALL_TIMEOUT)
+            .await;
+        let gone = match get {
+            Ok(card) if card["state"] == "pending" && bound_to(&card, &self.machine, nonce) => {
+                let Some(id) = card["elicitation_id"].as_str() else {
+                    return;
+                };
+                match service
+                    .call(
+                        "consent.withdraw",
+                        json!({"elicitation_id":id}),
+                        CALL_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(card) => settled(&card),
+                    Err(error) => not_found(&error),
+                }
+            }
+            Ok(card) => settled(&card),
+            Err(error) => not_found(&error),
+        };
+        if gone {
+            let store = self.store.clone();
+            let key = nonce.to_owned();
+            let _ = run_blocking("forget the returned computer card", move || {
+                store.forget_returned_computer_card(&key)
+            })
+            .await;
+        }
+    }
+
+    async fn use_shared_permissions(self: &Arc<Self>, nonce: String) -> Result<bool, String> {
+        if waiting(&self.current_footing().await?) != Some(nonce.as_str()) {
+            return Ok(false);
+        }
+        let store = self.store.clone();
+        run_blocking(
+            "use shared permissions without the other computers",
+            move || store.decide_return(&nonce, ReturnDecision::UseFromCommand),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+
+    async fn may_have_return_grant(self: &Arc<Self>, footing: &Footing) -> bool {
+        let Some(lease) = self.active() else {
+            return false;
+        };
+        let live = if footing.link.is_some() {
+            let Some(cut) = self.followed_cut() else {
+                return false;
+            };
+            let seen = self
+                .returned_card
+                .cut_grants
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some((_, grants)) = seen.as_ref().filter(|(number, _)| *number == cut) else {
+                return false;
+            };
+            Some(grants.clone())
+        } else {
+            None
+        };
+        let carrier = self.clone();
+        run_blocking("look for paused shared permissions", move || {
+            let possible = carrier.has_return_grant(&lease, live).unwrap_or(true);
+            possible && carrier.is_current(&lease)
+        })
+        .await
+        .unwrap_or(true)
+    }
+
+    fn has_return_grant(&self, lease: &FleetLease, live: Option<Vec<Vec<u8>>>) -> Option<bool> {
+        let (seen, verdicts) = self.store.fleet_return_grants(&lease.id).ok()?;
+        let mut grants = live.unwrap_or(seen);
+        for (record, verdict) in verdicts {
+            let Record::Result(verdict) = Record::decode(&verdict).ok()? else {
+                return None;
+            };
+            if verdict.machine_id == self.machine
+                && verdict.state == State::Applied
+                && matches!(Record::decode(&record).ok()?, Record::Grant(_))
+            {
+                grants.push(record);
+            }
+        }
+        if grants.is_empty() {
+            return Some(false);
+        }
+        let mut removals = Vec::new();
+        for (key, digest, verified) in self.store.fleet_removals(&lease.id).ok()? {
+            if verified && key.starts_with("revoke.") {
+                let bytes = self
+                    .store
+                    .fleet_removal_container(&lease.id, &key, &digest)
+                    .ok()??;
+                removals.push(decode_record(&bytes)?);
+            }
+        }
+        may_have_grant(&lease.id, &self.machine, &grants, &removals)
+    }
+}
+
+pub async fn handle_shared_permissions_use(
+    carrier: Option<&Arc<FleetCarrier>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    allow_widening: bool,
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let route = ctx.route_handle();
+    serve_use(
+        carrier,
+        caller,
+        value,
+        allow_widening,
+        async {
+            let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
+            handle
+                .confirm_operation(
+                    COMMAND_WARNING,
+                    &route,
+                    crate::SHARED_PERMISSIONS_USE_OPERATION,
+                )
+                .await
+        },
+        ctx.cancelled(),
+    )
+    .await
+}
+
+pub(super) async fn serve_use(
+    carrier: Option<&Arc<FleetCarrier>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    allow_widening: bool,
+    confirm: impl Future<Output = Result<(), OperatorConfirmError>>,
+    cancelled: impl Future<Output = ()>,
+) -> HandlerOutcome {
+    let error = |code: &str, message: &str| HandlerOutcome::Error {
+        code: code.into(),
+        message: message.into(),
+    };
+    let reply =
+        |changed| HandlerOutcome::Response(json!({"changed":changed}).to_string().into_bytes());
+    if !matches!(caller, Some(Principal::Direct)) {
+        return error(
+            "fed_not_authorized",
+            "using shared permissions without the other computers requires a direct caller",
+        );
+    }
+    if value["params"] != json!({"use":true}) {
+        return error("fed_bad_request", "expected only use: true");
+    }
+    if !allow_widening {
+        return crate::settings::app_only_refusal();
+    }
+    let unavailable = || {
+        error(
+            "fed_not_ready",
+            "could not read whether this computer is waiting for the others",
+        )
+    };
+    let Some(carrier) = carrier else {
+        return unavailable();
+    };
+    let Ok(footing) = carrier.current_footing().await else {
+        return unavailable();
+    };
+    let Some(nonce) = waiting(&footing).map(str::to_owned) else {
+        return reply(false);
+    };
+    let answer = tokio::select! {
+        biased;
+        () = cancelled => Err(OperatorConfirmError::OperationInvalid),
+        result = confirm => result,
+    };
+    if let Err(refusal) = answer {
+        return crate::trust_confirmation::refused(&refusal, crate::trust_confirmation::NO_CHANGE);
+    }
+    match carrier.use_shared_permissions(nonce).await {
+        Ok(changed) => reply(changed),
+        Err(_) => unavailable(),
+    }
+}
+
+fn settled(card: &Value) -> bool {
+    matches!(
+        card["state"].as_str(),
+        Some("answered" | "withdrawn" | "expired")
+    )
+}
+
+/// Only guards interpret their payloads: a deny, partial revoke or payload expiry may leave
+/// nothing to bring back, but it does not prove that here. A whole-grant revoke does.
+fn may_have_grant(
+    fleet: &str,
+    machine: &str,
+    grants: &[Vec<u8>],
+    removals: &[Record],
+) -> Option<bool> {
+    let names_this = |audience: &Computers| match audience {
+        Computers::Fleet => true,
+        Computers::Listed(ids) => ids.iter().any(|id| id == machine),
+    };
+    for candidate in grants {
+        let Record::Grant(grant) = Record::decode(candidate).ok()? else {
+            return None;
+        };
+        if grant.fleet_id != fleet || !names_this(&grant.computers) {
+            continue;
+        }
+        let ended = removals.iter().any(|record| matches!(record, Record::Revoke(revoke)
+            if revoke.fleet_id == fleet && revoke.issuer == grant.issuer && names_this(&revoke.computers)
+                && revoke.cancels.iter().any(|cancel| matches!(cancel, Cancel::Grant { grant_id, row_key: None, action_id: None } if *grant_id == grant.id))));
+        if !ended {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(test)]
+#[path = "returned_card_tests.rs"]
+mod tests;

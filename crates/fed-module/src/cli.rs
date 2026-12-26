@@ -159,6 +159,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "pair" => cmd_pair(args),
         "remote-pair" => remote_pair_ops::run(args),
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
+        "use-shared-permissions" => cmd_use_shared_permissions(args),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
         "introduce" => introduce::run(args),
@@ -169,6 +170,28 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "trust" => cmd_trust(args),
         other => Err(CliError::usage(format!("unknown command '{other}'"))),
     }
+}
+
+fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
+    no_extra_arguments(args.first())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not start: {error}")))?;
+    runtime.block_on(async {
+        let consumer = subc_client_rs::SubcConsumer::connect_default(Default::default())
+            .await
+            .map_err(|error| CliError::new(EXIT_FAILURE, format!("could not reach the CortexKit service: {error}")))?;
+        let ops = computer_pair::DaemonOps { consumer: consumer.into() };
+        let reply = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, serde_json::json!({"use":true}))
+            .await.map_err(|error| CliError::new(EXIT_FAILURE, refusal_text(&error.code, &error.message)))?;
+        match reply["changed"].as_bool() {
+            Some(true) => println!("This computer will use the permissions for all your computers without waiting for the others.\n{}", crate::fleet_carrier::SHARED_PERMISSIONS_USE_WARNING),
+            Some(false) => println!("Nothing changed: this computer isn't waiting to use the permissions for all your computers."),
+            None => return Err(CliError::new(EXIT_FAILURE, "Connected Devices returned no valid answer")),
+        }
+        Ok(())
+    })
 }
 
 fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {

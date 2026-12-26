@@ -148,6 +148,10 @@ const CONFIRMING: &[(&str, &str)] = &[
         crate::trust_management::SET_FUTURE_PROFILE,
     ),
     ("vault-hold clear phone", crate::VAULT_HOLD_CLEAR_OPERATION),
+    (
+        "use-shared-permissions",
+        crate::SHARED_PERMISSIONS_USE_OPERATION,
+    ),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),
     ("hub set studio", crate::HUB_SET_OPERATION),
     ("hub clear", crate::HUB_SET_OPERATION),

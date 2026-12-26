@@ -60,7 +60,7 @@ use fed_module::{
     PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION, PEER_KEYS_WATCH_OPERATION,
     PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
     REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION,
-    SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    SHARED_PERMISSIONS_USE_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read, trust_management};
 use fed_module::{
@@ -696,6 +696,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: SHARED_PERMISSIONS_USE_OPERATION.into(),
+                    description: Some("Uses shared permissions on this computer without waiting for the others, after operator confirmation; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: PAIRING_COMPUTER_OPEN_OPERATION.to_string(),
                     description: Some("Opens a computer pairing window for one available account computer; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -783,6 +788,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     // service never answers it by itself.
     manifest.confirm_operations = Some(vec![
         fed_module::remote_pair_runtime::introduce::ASK_OPERATION.into(),
+        SHARED_PERMISSIONS_USE_OPERATION.into(),
     ]);
     for watch in [
         HUB_WATCH_OPERATION,
@@ -1270,12 +1276,13 @@ async fn run_module(
             keypair.public(),
         )));
     let consent_client: Arc<dyn fed_module::subc::LocalManagementCall> = shared.dispatch.clone();
+    let approvals = Arc::new(fed_module::config_consent::ManagementService::cingulate(
+        consent_client,
+        CatalogClient::new(&connection_file),
+    ));
     let config_consent = Arc::new(
         fed_module::config_consent::ConsentHandler::new(
-            Arc::new(fed_module::config_consent::ManagementService::cingulate(
-                consent_client,
-                CatalogClient::new(&connection_file),
-            )),
+            approvals.clone(),
             Arc::new(fed_module::config_consent::StoreDirectory::new(Arc::clone(
                 &store,
             ))),
@@ -1365,6 +1372,7 @@ async fn run_module(
             shared.dispatch.clone(),
             shared.catalog.entorhinal_registration(),
             handle.clone(),
+            approvals,
         );
         let _ = handler_state.fleet_carrier.set(carrier.clone());
         tokio::spawn(carrier.run(shutdown.clone()));
@@ -2657,6 +2665,17 @@ impl ModuleHandler for FedModuleHandler {
                     });
                 fed_module::remote_pairing::handle(
                     hub.as_ref(),
+                    caller.as_ref(),
+                    &request.value,
+                    allow_widening,
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
+            SHARED_PERMISSIONS_USE_OPERATION => {
+                fleet_carrier::handle_shared_permissions_use(
+                    self.state.fleet_carrier.get(),
                     caller.as_ref(),
                     &request.value,
                     allow_widening,
