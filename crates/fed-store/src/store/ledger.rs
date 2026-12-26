@@ -863,9 +863,11 @@ impl FedStore {
                 return Ok(LedgerAdmitDecision::ClaimMismatch);
             }
             let row: Option<LedgerOutcomeRow> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT state, outcome_kind, outcome_body, outcome_binary FROM dedup_ledger
                  WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3",
+                )?
+                .query_row(
                     rusqlite::params![
                         peer_fp,
                         effect.incarnation,
@@ -1370,7 +1372,13 @@ impl FedStore {
         if self.has_queued_orphan_releases(peer_fp)? {
             return Ok(Some(0));
         }
-        self.store.with_conn(|conn| {
+        let write_due = crate::lock_poison::lock(&self.pending_confirmations)
+            .get(peer_fp)
+            .map(|pending| {
+                let left = CONFIRMATION_WRITE_DELAY.saturating_sub(pending.since.elapsed());
+                u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+            });
+        let prune_due = self.store.with_conn(|conn| {
             let mut query = conn.prepare_cached(counted_sql(
                 "WITH RECURSIVE retained(incarnation) AS (
                      SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
@@ -1866,9 +1874,11 @@ fn confirmed_range_contains(
     incarnation: &str,
     seq: u64,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM ledger_confirmed_ranges
          WHERE peer_fp = ?1 AND incarnation = ?2 AND from_seq <= ?3 AND to_seq >= ?3)",
+    )?
+    .query_row(
         rusqlite::params![peer_fp, incarnation, sql_seq(seq, "ledger seq")?],
         |row| row.get(0),
     )
@@ -2845,8 +2855,10 @@ fn ledger_claim_matches(
     claim: Option<&serde_json::Value>,
 ) -> rusqlite::Result<bool> {
     let stored: Option<Option<String>> = conn
-        .query_row(
+        .prepare_cached(
             "SELECT remote_claim FROM dedup_ledger WHERE peer_fp=?1 AND incarnation=?2 AND seq=?3",
+        )?
+        .query_row(
             rusqlite::params![
                 peer_fp,
                 effect.incarnation,
@@ -2943,7 +2955,7 @@ fn query_ledger_meta(
     peer_fp: &str,
     incarnation: &str,
 ) -> rusqlite::Result<Option<LedgerMeta>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT high_water_seq, expired_floor_seq, confirmed_watermark_seq, reachable_time_ms
          FROM ledger_meta
          WHERE peer_fp = ?1 AND incarnation = ?2",

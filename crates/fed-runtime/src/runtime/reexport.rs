@@ -1016,11 +1016,15 @@ impl ReexportHandler {
                             self.store
                                 .fault_hooks()
                                 .check(FaultPoint::AfterTerminalReceivedBeforeOriginSettle);
-                            if let Some(admission) = mutation.take() {
-                                if let Err(error) = self.settle_terminal(&effect, &terminal, admission).await {
-                                    return error;
+                            let terminal = match mutation.take() {
+                                Some(admission) => {
+                                    match self.settle_terminal(&effect, terminal, admission).await {
+                                        Ok(terminal) => terminal,
+                                        Err(error) => return error,
+                                    }
                                 }
-                            }
+                                None => terminal,
+                            };
                             terminal_to_handler_outcome(terminal)
                         }
                         OutboundReply::Recovery(settlement) => {
@@ -1124,12 +1128,15 @@ impl ReexportHandler {
         cortexkit_fed_client::ledgered_terminal_disposition(effect, terminal.kind, &terminal.body)
     }
 
+    /// Record how a change ended, and give its terminal back once that is
+    /// durable. The terminal moves through the write instead of being copied: an
+    /// answer can be many megabytes long.
     async fn settle_terminal(
         &self,
         effect: &EffectRef,
-        terminal: &OutboundTerminal,
+        terminal: OutboundTerminal,
         mut mutation: MutationAdmission,
-    ) -> Result<(), subc_client_rs::HandlerOutcome> {
+    ) -> Result<OutboundTerminal, subc_client_rs::HandlerOutcome> {
         if let Some((code, message)) = cortexkit_fed_client::nonsettling_terminal(
             terminal.kind,
             &terminal.body,
@@ -1160,12 +1167,6 @@ impl ReexportHandler {
             terminal.kind,
             &terminal.body,
         );
-        let kind = terminal.kind;
-        let binary = terminal.binary;
-        let body = terminal.body.clone();
-        let received_code = serde_json::from_slice::<subc_protocol::ErrorBody>(&body)
-            .ok()
-            .map(|error| error.code);
         // Move the guard with the durable write. Dropping the async waiter must
         // neither disarm it early nor separate settlement from reservation release.
         let published = run_blocking("origin terminal publication", move || {
@@ -1177,11 +1178,15 @@ impl ReexportHandler {
                 let transition = match disposition {
                     LedgeredTerminalDisposition::Recorded => store.send_log_settle_with_binary(
                         &durable_effect,
-                        kind.as_str(),
-                        &body,
-                        binary,
+                        terminal.kind.as_str(),
+                        &terminal.body,
+                        terminal.binary,
                     ),
                     LedgeredTerminalDisposition::NotSent => {
+                        let received_code =
+                            serde_json::from_slice::<subc_protocol::ErrorBody>(&terminal.body)
+                                .ok()
+                                .map(|error| error.code);
                         store.send_log_settle_not_sent(&durable_effect, received_code.as_deref())
                     }
                     LedgeredTerminalDisposition::Ambiguous => {
@@ -1190,9 +1195,8 @@ impl ReexportHandler {
                 };
                 match transition {
                     Ok(SettlementTransition::Applied) => match disposition {
-                        LedgeredTerminalDisposition::Recorded => {
-                            admission.record_origin_terminal(&durable_effect, body.len() as u64)
-                        }
+                        LedgeredTerminalDisposition::Recorded => admission
+                            .record_origin_terminal(&durable_effect, terminal.body.len() as u64),
                         LedgeredTerminalDisposition::NotSent
                         | LedgeredTerminalDisposition::Ambiguous => {
                             admission.release_origin_reservation(&durable_effect)
@@ -1220,20 +1224,23 @@ impl ReexportHandler {
                 mutation.guard.disarm();
                 Ok((generation, store.send_log_settled_watermark(&peer_fp)))
             })();
-            (mutation, result)
+            (mutation, terminal, result)
         })
         .await;
         // A panicked unit dropped the guard, which hands the effect to
         // recovery; the terminal is not known to be durable, so it is ambiguous.
         // The guard stays bound until this function returns, as before.
         let (_mutation, result) = match published {
-            Ok((mutation, result)) => (Some(mutation), result),
+            Ok((mutation, terminal, result)) => (
+                Some(mutation),
+                result.map(|(generation, watermark)| (terminal, generation, watermark)),
+            ),
             Err(_) => (
                 None,
                 Err("send-log settlement failed before the terminal could be returned"),
             ),
         };
-        let (generation, watermark) = result
+        let (terminal, generation, watermark) = result
             .map_err(|message| self.ambiguous_error(true, effect, "fed_internal", message))?;
         match watermark {
             Ok(Some(watermark)) => {
@@ -1246,7 +1253,7 @@ impl ReexportHandler {
                 tracing::error!(target: "runtime", %error, "send-log watermark advance failed")
             }
         }
-        Ok(())
+        Ok(terminal)
     }
 
     /// Settle a mutation whose terminal left its outcome uncertain on the
