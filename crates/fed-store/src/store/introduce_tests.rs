@@ -1206,3 +1206,49 @@ fn a_pairing_made_with_an_unreadable_journal_outlives_an_earlier_unpairing() {
     assert_eq!(store.unpaired_again().len(), 1);
     assert!(store.roster_entry(peer).unwrap().is_none());
 }
+
+/// After an older copy of the store was put back, a person's unpairing can be unknown here. An
+/// introducer that is paired again must not bring such a computer back by itself. It doesn't
+/// matter whether the copy knows the computer or can't tell because the journal is damaged.
+#[test]
+fn a_computer_that_may_have_been_unpaired_comes_back_only_by_a_person() {
+    for (in_the_copy, journal_readable) in [(true, false), (false, false), (true, true)] {
+        let case = format!("in the copy: {in_the_copy}, journal readable: {journal_readable}");
+        let (a, c) = (key(0x0a), key(0x0c));
+        let rig = Rig::new(&[a, c]);
+        rig.pair_by_code(a, &machine(0xa0), ALL);
+        if in_the_copy {
+            rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+        }
+        if !journal_readable {
+            // It had the line about C.
+            let journal = rig.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+            std::fs::write(journal, b"no entry\n").unwrap();
+        }
+        rig.store()
+            .end_retired_pairings(Opened::AnotherCopy {
+                account_removed_devices: false,
+            })
+            .unwrap();
+        rig.unpair(a);
+        let paired = rig.code_outcome(&rig.code_window(a), &machine(0xa0), ALL);
+        assert!(
+            matches!(
+                paired,
+                CpairGrantOutcome::Granted | CpairGrantOutcome::GrantedJournalRepairFailed(_)
+            ),
+            "{case}"
+        );
+
+        let at = ReceivedId {
+            introducer: a,
+            generation: rig.generation(a),
+            id: [1; 16],
+        };
+        assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON, "{case}");
+        assert!(!rig.paired(c), "{case}");
+        assert_eq!(rig.answer(at, QuestionAnswer::Yes), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c), "{case}");
+        assert!(rig.paired(c), "{case}");
+    }
+}

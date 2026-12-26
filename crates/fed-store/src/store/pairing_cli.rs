@@ -933,7 +933,8 @@ impl FedStore {
                     hold_paired_devices_tx(tx, sql_integer(now_unix_ms())?)?;
                     held = held_device_count(tx)?;
                     let waits = serde_json::Value::Bool(true);
-                    if journal_unreadable && held > 0 {
+                    // Also without a device to hold: introductions ask a person until then.
+                    if journal_unreadable {
                         super::enrollment::write_fields(
                             tx,
                             &[(HOLD_NEEDS_JOURNAL, waits.clone())],

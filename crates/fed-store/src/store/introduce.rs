@@ -984,7 +984,11 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
     let allowed =
         super::remote_pair::permission_conn(tx, &row.at.introducer.to_hex(), row.at.generation)?
             .computer;
-    Ok(if row.person_said_yes || (allowed && !marked(tx, &hex)) {
+    // A person may have unpaired the computer after the restored store was saved, and the mark of
+    // that is missing here. That holds for every computer while the journal of unpairings can't
+    // be read, whether or not the older store knows it.
+    let ask = marked(tx, &hex) || held_after_restore(tx, &hex)? || hold_needs_journal(tx)?;
+    Ok(if row.person_said_yes || (allowed && !ask) {
         State::Accepted
     } else if row.state == State::Accepted {
         // The permission that this acceptance rested on is gone.
