@@ -91,9 +91,24 @@ async fn send(
     service: &dyn ModuleService,
     notice: Value,
 ) -> Result<(), ServiceError> {
-    service
+    match service
         .call("notice.post", notice.clone(), POST_TIMEOUT)
-        .await?;
+        .await
+    {
+        Ok(_) => {}
+        // Agent Coordination looked at this notice and doesn't take it. It wouldn't
+        // take it later either.
+        Err(error)
+            if error
+                .code
+                .as_deref()
+                .is_some_and(|code| code.starts_with("notice.")) =>
+        {
+            tracing::warn!(target: "runtime", code = error.code.as_deref().unwrap_or("none"),
+                "Agent Coordination refused a notice to the person; it is not posted again");
+        }
+        Err(error) => return Err(error),
+    }
     let store = Arc::clone(store);
     let forgotten = run_blocking("forget a notice", move || store.forget_notice(&notice)).await;
     if !matches!(forgotten, Ok(Ok(()))) {

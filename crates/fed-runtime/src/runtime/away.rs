@@ -12,6 +12,10 @@ pub(super) enum ModuleList {
     Known,
 }
 
+/// About an hour, with 30 seconds between two tries. An agent that couldn't be told in that
+/// time finds out with its next call.
+const MAX_TRIES: usize = 120;
+
 #[derive(Default)]
 pub(super) struct MachineScopes {
     pub(super) scopes: VecDeque<subc_protocol::scope::ScopeStamp>,
@@ -279,7 +283,7 @@ impl PeerAdmission {
         // Waiting for the next try keeps nothing of a device alive that is gone.
         let admission = Arc::downgrade(self);
         tokio::spawn(async move {
-            loop {
+            for _ in 0..MAX_TRIES {
                 registration.mark_unchanged();
                 let Some(admission) = admission.upgrade() else {
                     return;
