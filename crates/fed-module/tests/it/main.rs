@@ -47,7 +47,7 @@ mod signing_root_guards;
 mod source_scan;
 mod sqlite_memstatus;
 mod std_lock_interop;
-mod test_includes;
+use fed_base::source_scan_context::test_includes;
 mod test_support_guards;
 mod two_daemon_e2e;
 mod vault_transport_guards;
