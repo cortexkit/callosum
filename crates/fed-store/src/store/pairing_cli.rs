@@ -847,9 +847,12 @@ impl FedStore {
     ///
     /// The journal lies beside the store and isn't put back with it, so an older copy of the
     /// store has the row of a device that was unpaired since. Every retirement that the store
-    /// doesn't know takes the saved device away and leaves the mark that makes another computer's
-    /// introduction ask a person first. A row that waits for a pairing stays, because it carries
-    /// no trust. The journal has the line already, so none is written.
+    /// doesn't know ends the pairing, takes the saved device away and leaves the mark that makes
+    /// another computer's introduction ask a person first. In an older copy the device and the
+    /// missing mark count without a pairing, too. In the store that was used last they don't: an
+    /// earlier version didn't note which retirements it knew, and the person may have entered the
+    /// device by hand since. A row that waits for a pairing stays, because it carries no trust.
+    /// The journal has the line already, so none is written.
     ///
     /// A copy also doesn't know which devices the account removed, and the journal doesn't tell.
     /// So its devices are held as after a trust import. If the journal can't be read either, they
@@ -889,6 +892,12 @@ impl FedStore {
                     }
                     changed = true;
                     known[*hex] = line.clone();
+                    let entry = super::roster::roster_entry_conn(tx, hex)?.filter(|entry| {
+                        entry.provenance == Provenance::Local(LocalTrust::Verified)
+                    });
+                    if entry.is_none() && opened == super::instance::Opened::Same {
+                        continue;
+                    }
                     let peer =
                         PublicKey::from_hex(hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
                     let name = super::paired_devices::paired_device_name_conn(tx, peer)?
@@ -901,9 +910,7 @@ impl FedStore {
                         [hex],
                     )?;
                     delete_saved_device_tx(tx, hex)?;
-                    let Some(entry) = super::roster::roster_entry_conn(tx, hex)?.filter(|entry| {
-                        entry.provenance == Provenance::Local(LocalTrust::Verified)
-                    }) else {
+                    let Some(entry) = entry else {
                         continue;
                     };
                     delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;

@@ -184,11 +184,17 @@ impl Rig {
     }
 
     /// The start of the serving module after `copy` was put back in the place of
-    /// this computer's store. What lies beside the store is as it is now.
+    /// this computer's store. What lies beside the store is as it is now, so the
+    /// file that names the store in use names another one than the copy.
     pub fn start_with(&self, copy: &TestDir) -> FedStore {
         std::fs::copy(
             self.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL),
             copy.path.join(ROSTER_RETIREMENTS_JOURNAL),
+        )
+        .unwrap();
+        std::fs::write(
+            copy.path.join(super::instance::STORE_INSTANCE_FILE),
+            br#"{"instances":["the-store-in-use"]}"#,
         )
         .unwrap();
         FedStore::open_for_serving(&StorageDescriptor {

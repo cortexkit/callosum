@@ -1131,7 +1131,7 @@ fn an_introduction_after_an_unpairing_counts_without_its_line_in_the_journal() {
 /// unpairing still counts: another computer can't bring the computer back without a question.
 #[test]
 fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
-    let (rig, _, c, at) = receiver();
+    let (rig, a, c, at) = receiver();
     let saved = |store: &FedStore| {
         let devices = store.device_configuration().unwrap().devices;
         devices.iter().any(|device| device.public_key == c)
@@ -1164,6 +1164,11 @@ fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
     let store = rig.start_with(&copy);
     assert!(store.unpaired_again().is_empty(), "nothing was paired");
     assert!(!saved(&store), "the person took it off the list");
+    // The account's list releases the introducer, which the copy knew. Only the mark is left to
+    // ask for a person.
+    let binding = store.qr_account_binding().unwrap();
+    let released = store.trust_restore_release_listed(binding.as_deref(), &[a, c]);
+    assert!(released.unwrap().contains(&a));
     let state = store
         .introduction_open(rig.own(), at, c, &machine(0xc0), now_unix_ms())
         .unwrap();
@@ -1173,6 +1178,18 @@ fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
     save_by_hand();
     rig.store().end_retired_pairings(Opened::Same).unwrap();
     assert!(saved(rig.store()));
+
+    // The same at the first start after an update: the previous version didn't note that it knew
+    // the unpairing. Neither the entry nor the question before an introduction may change.
+    let mark = "DELETE FROM introduction_marks WHERE device_key = ?1";
+    rig.sql(mark, &[&c.to_hex()]);
+    let known = "DELETE FROM fed_enrollment_state WHERE name = ?1";
+    assert_eq!(rig.sql(known, &[&"known_retirements"]), 1);
+    let start = rig.store().end_retired_pairings(Opened::Same).unwrap();
+    assert!(start.unpaired_again.is_empty());
+    assert!(saved(rig.store()));
+    assert!(!rig.marked(c));
+    assert_eq!(rig.sql(known, &[&"known_retirements"]), 1, "it's noted now");
 }
 
 /// A pairing that a person confirms while the journal can't be read must not end when somebody
