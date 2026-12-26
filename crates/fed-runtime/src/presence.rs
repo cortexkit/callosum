@@ -19,7 +19,7 @@ use subc_protocol::session::{
     AnyDevicePresenceRequest, PresenceOutcome, PresenceReply, PresenceRequest,
     PresenceReviewOutcome,
 };
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -1054,6 +1054,8 @@ pub struct PresenceRegistry {
     // cannot use a key it read before the removal committed.
     key_gate: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<State>,
+    /// Tells every waiting request to look whether its time is over.
+    pub(crate) clock_looks: watch::Sender<()>,
     // Work that outlives the call that started it, which shutdown waits for.
     tasks: TaskTracker,
     stopping: CancellationToken,
@@ -1093,6 +1095,7 @@ impl PresenceRegistry {
             alert_slots: Arc::new(Semaphore::new(MAX_ALERT_LIFECYCLES)),
             key_gate: Arc::default(),
             state: Mutex::default(),
+            clock_looks: watch::Sender::default(),
             tasks: TaskTracker::new(),
             stopping: CancellationToken::new(),
         });
@@ -1113,6 +1116,12 @@ impl PresenceRegistry {
         tokio::time::timeout(budget, self.tasks.wait())
             .await
             .is_ok()
+    }
+
+    /// End the requests whose time is over by the wall clock. For the moment when
+    /// the computer wakes up: their own timers can have stood still.
+    pub(crate) fn look_at_clock(&self) {
+        self.clock_looks.send_replace(());
     }
 
     /// Run `work` in the background, where shutdown waits for it.
@@ -1289,11 +1298,24 @@ impl PresenceRegistry {
         mut end: oneshot::Receiver<RequestResult>,
     ) -> RequestResult {
         let id = req.fields().id;
+        let mut looks = self.clock_looks.subscribe();
+        let over = async {
+            loop {
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => return,
+                    Ok(()) = looks.changed() => {
+                        if (self.now_ms)() >= req.fields().expires_at_ms {
+                            return;
+                        }
+                    }
+                }
+            }
+        };
         let terminal = tokio::select! {
             outcome = &mut end => return outcome.unwrap_or_else(|_| RequestResult::unavailable("internal")),
             () = cancel.cancelled() => End::Withdrawn,
             () = self.stopping.cancelled() => End::Withdrawn,
-            () = tokio::time::sleep_until(deadline) => End::Expired,
+            () = over => End::Expired,
         };
         {
             let Ok(mut state) = lock_or_refuse(&self.state) else {

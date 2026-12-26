@@ -3070,6 +3070,30 @@ async fn presence_checks_every_signed_member_and_the_current_key() {
     assert_eq!(reply(task).await.outcome, PresenceOutcome::Verified);
 }
 
+/// The request's time ran out while the computer slept. Its timer still has almost five
+/// minutes to go, and the module that asked must not wait for them.
+#[tokio::test]
+async fn a_request_that_expired_during_sleep_ends_at_the_next_look() {
+    use std::sync::atomic::AtomicU64;
+    static NOW: AtomicU64 = AtomicU64::new(EXPIRES - 290_000);
+    let mut f = Fixture::new();
+    f.configure(|registry| registry.now_ms = || NOW.load(Ordering::Relaxed));
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let task = f.start(f.req(1), CancellationToken::new());
+    notice(&mut *watch).await;
+
+    NOW.store(EXPIRES - 1, Ordering::Relaxed);
+    f.registry.look_at_clock();
+    no_presence_notice(&mut *watch).await;
+    assert!(!task.is_finished(), "a short sleep ended the request");
+
+    NOW.store(EXPIRES, Ordering::Relaxed);
+    f.registry.look_at_clock();
+    assert_eq!(reply(task).await, unavailable("timed_out"));
+    assert_eq!(notice(&mut *watch).await["ended"], "expired");
+}
+
 #[tokio::test]
 async fn presence_vectors_production_matches_published_samples() {
     let f = Fixture::new();

@@ -92,8 +92,9 @@ impl Drop for TurnedClock {
 }
 
 impl RendezvousRuntime {
-    /// At every wake, check the connection to the account service once, and tell
-    /// each peer's manager. `wakes` is the signal of [`crate::wake`].
+    /// At every wake, check the connection to the account service once, tell each
+    /// peer's manager, and end the questions whose time ran out during the sleep.
+    /// `wakes` is the signal of [`crate::wake`].
     pub fn spawn_wake_checks(
         self: &Arc<Self>,
         mut wakes: watch::Receiver<Duration>,
@@ -103,7 +104,13 @@ impl RendezvousRuntime {
             loop {
                 tokio::select! {
                     () = runtime.shared.shutdown.cancelled() => return,
-                    () = crate::wake::woke(&mut wakes) => runtime.check_connections(),
+                    () = crate::wake::woke(&mut wakes) => {
+                        runtime.check_connections();
+                        if let Some(presence) = runtime.shared.dispatch.presence() {
+                            presence.look_at_clock();
+                        }
+                        runtime.router.inner.cpair.look_at_clock();
+                    }
                 }
             }
         })

@@ -1,5 +1,6 @@
-// What becomes of an open session when this computer wakes up. That a wake also
-// ends a dialer's pause is tested beside the other events that do.
+// What becomes of an open session when this computer wakes up, and who else
+// hears of it. That a wake also ends a dialer's pause is tested beside the other
+// events that do.
 
 use super::*;
 
@@ -63,6 +64,34 @@ async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
 
     shared.shutdown.cancel();
     timeout(Duration::from_secs(30), turns)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Only that the signal arrives. That a request or window whose time is over then ends
+/// is tested in `presence_tests.rs` and `cpair_runtime_tests.rs`.
+#[tokio::test]
+async fn a_wake_makes_open_requests_and_pairing_windows_look_at_the_clock() {
+    let RelayManagerFixture { root, shared, .. } = dormant_relay_test_manager("wake-looks");
+    let (_peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let presence = shared.dispatch.presence().expect("the presence service");
+    let looks = [
+        presence.clock_looks.subscribe(),
+        runtime.router.inner.cpair.clock_looks.subscribe(),
+    ];
+    let (wakes, receiver) = watch::channel(Duration::ZERO);
+    let checks = runtime.spawn_wake_checks(receiver);
+    wakes.send_replace(Duration::from_secs(3_600));
+    for mut look in looks {
+        timeout(Duration::from_secs(30), look.changed())
+            .await
+            .expect("nobody was told to look at the clock")
+            .unwrap();
+    }
+    shared.shutdown.cancel();
+    timeout(Duration::from_secs(30), checks)
         .await
         .unwrap()
         .unwrap();

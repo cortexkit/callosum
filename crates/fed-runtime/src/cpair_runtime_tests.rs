@@ -2961,6 +2961,39 @@ async fn a_window_ends_after_its_lifetime_even_if_the_clock_was_set_back() {
     assert_eq!(a.window(id).state, CpairState::Expired);
 }
 
+/// The window's five minutes ran out while the computer slept. Its timer still has almost
+/// all of them to go, but the code on the screen is worth nothing any more.
+#[tokio::test]
+async fn a_window_that_expired_during_sleep_ends_at_the_next_look() {
+    let (a, b) = pair().await;
+    let window = a.open(b.key());
+    let mut watch = a.hub.watch(window.id).unwrap().unwrap();
+    let look_at = |now| {
+        *a.hub.test_hooks.now_ms.lock().unwrap() = Some(now);
+        a.hub.look_at_clock();
+    };
+    look_at(window.expires_at_ms - 1);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            watch.wait_for(WatchState::is_terminal),
+        )
+        .await
+        .is_err(),
+        "a short sleep ended the window"
+    );
+    look_at(window.expires_at_ms);
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        watch.wait_for(WatchState::is_terminal),
+    )
+    .await
+    .expect("a watcher hears that the window ended")
+    .unwrap();
+    assert_eq!(*watch.borrow(), WatchState::Expired { by: "here".into() });
+    assert_eq!(a.window(window.id).state, CpairState::Expired);
+}
+
 /// Unpairing a computer and pairing it again, with nothing else in
 /// between, as the texts of `ck callosum pair --computer` tell a person to do.
 #[tokio::test]
