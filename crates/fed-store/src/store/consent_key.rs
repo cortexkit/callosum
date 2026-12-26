@@ -319,12 +319,12 @@ pub(super) fn voucher_can_confirm(
 }
 
 /// Whether the computer `confirmer`, which may add apps here, may also say which
-/// approval key this app has. It may for an app that it added itself, and for one
-/// whose present key it vouched for. Otherwise a computer with that permission
-/// could put its own key in the place of the one that another computer's app has,
-/// and confirm things here in the name of that app. Who added an app isn't
-/// recorded if it was paired by code here. Such an app can get its first key
-/// from any computer with the permission, but no other one after it.
+/// approval key this app has. It may if the app has no key here: an answer must
+/// also come over the app's own connection, so a key alone gives that computer
+/// nothing, and an app that a third computer added could otherwise never confirm
+/// anything here. A key that is there may be replaced only by the computer that
+/// added the app or that vouched for this key. Otherwise a computer could put its
+/// own key in the place of the one that another computer's app uses.
 fn may_vouch_for(
     conn: &rusqlite::Connection,
     confirmer: &str,
@@ -332,14 +332,11 @@ fn may_vouch_for(
     counter: u64,
     pairing: &str,
 ) -> rusqlite::Result<bool> {
-    let added_by = super::remote_pair::added_by_conn(conn, device, counter)?;
-    if added_by.as_deref() == Some(confirmer) {
+    let Some(present) = read_registration(conn, device, pairing)? else {
         return Ok(true);
-    }
-    Ok(match read_registration(conn, device, pairing)? {
-        Some(present) => present.vouched_by.as_deref() == Some(confirmer),
-        None => added_by.is_none(),
-    })
+    };
+    Ok(present.vouched_by.as_deref() == Some(confirmer)
+        || super::remote_pair::added_by_conn(conn, device, counter)?.as_deref() == Some(confirmer))
 }
 
 pub(super) fn fleet_records_conn(
@@ -1386,8 +1383,8 @@ impl FedStore {
 
     /// A vouch may only write against the same snapshot that grants permission
     /// to the confirming computer and establishes the app's current pairing.
-    /// The permission to add apps covers only those that this computer added,
-    /// see [`may_vouch_for`].
+    /// The permission to add apps doesn't cover the key that another computer's app
+    /// has already, see [`may_vouch_for`].
     /// No outcome means the confirming session itself is no longer admissible.
     pub fn approval_key_vouch(
         &self,

@@ -213,9 +213,11 @@ fn added_by(store: &FedStore, app: PublicKey, confirmer: PublicKey) {
 }
 
 /// Two computers may add apps here. One of them must not replace the key of an app that
-/// the other one added: it would confirm things here in the name of that app.
+/// the other one uses: it would confirm things here in the name of that app. But the
+/// computer that added an app isn't always the one that the app runs on, so the first key
+/// may come from any of them.
 #[test]
-fn a_computer_vouches_only_for_the_apps_that_it_added() {
+fn a_computer_does_not_replace_the_key_of_another_ones_app() {
     use fed_core::approval_key::{Outcome, Refusal, State};
     let dir = temp_dir("consent-key-vouch-origin");
     drop(FedStore::open(&descriptor(&dir)).unwrap());
@@ -256,9 +258,11 @@ fn a_computer_vouches_only_for_the_apps_that_it_added() {
         key.unwrap().unwrap().map(|key| key.as_bytes().to_vec())
     };
 
-    assert_eq!(vouch(other, added, Some(9)), Err(Refusal::NotAllowed));
-    assert_eq!(has(added), None);
-    assert_eq!(vouch(adder, added, Some(1)), Ok(State::Registered));
+    // The app runs on the other computer, and got here through the adder.
+    assert_eq!(vouch(other, added, Some(9)), Ok(State::Registered));
+    assert_eq!(vouch(other, added, Some(8)), Ok(State::Replaced));
+    assert_eq!(has(added), Some(key(8).to_vec()));
+    assert_eq!(vouch(adder, added, Some(1)), Ok(State::Replaced));
     for byte in [Some(9), Some(1), None] {
         assert_eq!(vouch(other, added, byte), Err(Refusal::NotAllowed));
     }
