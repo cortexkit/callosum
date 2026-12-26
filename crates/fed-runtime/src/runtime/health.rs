@@ -269,12 +269,13 @@ impl BusPublishHealth {
 pub(super) struct HealthIssues {
     failing: Option<&'static str>,
     pub(super) degraded: [Option<Cow<'static, str>>; 16],
+    sign_in_again: bool,
     /// What the person should know although everything works, or although only they
     /// can go on. It leaves the status alone, because `ck upgrade` judges an update by
     /// the status: it takes the update back if a module that was `ok` before stays
     /// `degraded` after it. A sentence that an older version didn't have would
     /// otherwise undo every update that brings it.
-    notes: [Option<Cow<'static, str>>; 4],
+    notes: [Option<Cow<'static, str>>; 3],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -401,7 +402,8 @@ impl HealthIssues {
         self.failing.is_some() || self.degraded.iter().any(Option::is_some)
     }
 
-    /// The reasons for the status, or the notes if there is none.
+    /// Lead with the sign-in fix: restoring the sign-in may clear the reasons
+    /// that follow it. Other notes come after the reasons if space permits.
     fn summary(self, identity_ready: bool) -> Option<String> {
         let reasons = self
             .failing
@@ -411,27 +413,30 @@ impl HealthIssues {
                 "waiting for the vault to load this computer's identity",
             )))
             .chain(self.degraded.into_iter().flatten());
-        Self::line(reasons).or_else(|| Self::line(self.notes.into_iter().flatten()))
-    }
-
-    /// The first of `reasons`, and the second one if it fits.
-    fn line(mut reasons: impl Iterator<Item = Cow<'static, str>>) -> Option<String> {
-        let mut line = reasons.next()?.into_owned();
+        let parts = self
+            .sign_in_again
+            .then_some(Cow::Borrowed(SIGN_IN_AGAIN))
+            .into_iter()
+            .chain(reasons.take(2))
+            .chain(self.notes.into_iter().flatten());
+        let mut line = String::new();
+        let mut remaining = subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS;
+        for part in parts {
+            let separator = if line.is_empty() { 0 } else { "; ".len() };
+            let len = separator + part.chars().count();
+            if len > remaining {
+                continue;
+            }
+            if separator != 0 {
+                line.push_str("; ");
+            }
+            line.push_str(&part);
+            remaining -= len;
+        }
         if let Some(first_letter) = line.get_mut(..1) {
             first_letter.make_ascii_uppercase();
         }
-        // A second reason is added only when both fit the daemon's summary
-        // limit; some reasons, such as a listen address that could not be
-        // opened, are long enough to fill most of it alone.
-        if let Some(second) = reasons.next() {
-            if line.chars().count() + "; ".len() + second.chars().count()
-                <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
-            {
-                line.push_str("; ");
-                line.push_str(&second);
-            }
-        }
-        Some(line)
+        (!line.is_empty()).then_some(line)
     }
 }
 
@@ -1909,10 +1914,10 @@ impl HealthState {
                     "could not exchange shared feature lists with a paired device",
                 )),
             ],
+            sign_in_again,
             notes: [
                 unpaired_again.map(Cow::Owned),
                 retirements_unreadable.then_some(Cow::Borrowed(RETIREMENTS_UNREADABLE)),
-                sign_in_again.then_some(Cow::Borrowed(SIGN_IN_AGAIN)),
                 spare_port.map(Cow::Owned),
             ],
         }

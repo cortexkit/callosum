@@ -115,6 +115,14 @@ pub(crate) const KEY_CHANGED: &str =
     "The signing key of this account isn't the one that this computer knows. If you reset the \
      account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.";
 
+const KEY_CHANGED_WHILE_SIGNED_IN: &str =
+    "The signing key of this account isn't the one that this computer knows. This computer is still \
+     signed in, so it can't accept a new key. Stop and ask for help.";
+
+const KEY_CHANGED_SIGN_IN_UNKNOWN: &str =
+    "The signing key of this account isn't the one that this computer knows. This computer couldn't \
+     check its sign-in. Stop and ask for help.";
+
 /// Refused: the step cannot succeed with this input or in this state.
 pub const REFUSED: &str = "fed_join_refused";
 
@@ -511,6 +519,16 @@ fn credential_present(context: &Context) -> Result<bool, JoinError> {
         Ok(Some(SignInFault::Lost)) => Ok(false),
         Ok(Some(SignInFault::OtherKey)) => Err(refused(AccountKeyMismatch, KEY_CHANGED)),
         Ok(None) | Err(_) => Err(unavailable(reason)),
+    }
+}
+
+/// Use the same definition of signed out as the command that can accept the
+/// new key. An unreadable sign-in isn't permission to give up that key.
+pub(crate) fn account_key_mismatch_message(context: &Context) -> &'static str {
+    match credential_present(context) {
+        Ok(true) => KEY_CHANGED_WHILE_SIGNED_IN,
+        Ok(false) | Err(JoinError::Refused(AccountKeyMismatch, ..)) => KEY_CHANGED,
+        Err(_) => KEY_CHANGED_SIGN_IN_UNKNOWN,
     }
 }
 

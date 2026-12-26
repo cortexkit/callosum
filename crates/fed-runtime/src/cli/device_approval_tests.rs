@@ -1863,12 +1863,15 @@ fn other_device_removal_and_rotation_and_cancel_use_verified_d_proofs() {
 }
 
 #[test]
-fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision() {
+fn legacy_removal_cancel_checks_code_confirmation_and_the_current_sign_in() {
     use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
     use subc_protocol::Principal;
 
     let owner = crate::rdv_renew::tests::Harness::new(30 * 86_400_000);
     let token: &'static str = Box::leak(owner.original.device_token.clone().into_boxed_str());
+    let renewed: &'static str = Box::leak(
+        crate::rdv_renew::tests::token(&owner.keypair, 1_900_000_000_000).into_boxed_str(),
+    );
     let target = DeviceKeypair::generate().unwrap();
     let mut pending = removal(&target, "pending");
     pending.device_name = "lap\u{200b}top".into();
@@ -1877,28 +1880,30 @@ fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision(
     let challenge = d_challenge(&pending, &owner.keypair, "cancel");
     let mut decided = pending.clone();
     decided.state = "cancelled".into();
-    let list = || {
+    let list = |bearer| {
         Step::get(
             "/v1/device/removals",
             json!({"removals":[&pending],"cursor":null}),
         )
-        .bearer(Some(token))
+        .bearer(Some(bearer))
     };
     let server = Server::new(vec![
-        list(),
-        list(),
-        list(),
-        Step::post(&format!("/v1/device/removals/{ID}/challenge"), &challenge).bearer(Some(token)),
+        list(token),
+        list(token),
+        list(token),
+        Step::post(&format!("/v1/device/removals/{ID}/challenge"), &challenge)
+            .bearer(Some(renewed)),
         Step::post(
             &format!("/v1/device/removals/{ID}/cancel"),
             json!({"removal":decided}),
         )
-        .bearer(Some(token))
+        .bearer(Some(renewed))
         .check(signature_check(
             &owner.keypair,
             &challenge.transcript,
             "signature",
         )),
+        list(renewed),
     ]);
     let context = Arc::new(
         crate::secret_ops::Context::new(
@@ -1932,6 +1937,9 @@ fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision(
                         summary,
                         "Keep \"laptop\" (macos) in your account? Somebody asked to remove it."
                     );
+                    if verdict.is_ok() {
+                        assert!(owner.secrets.renew_token(token, renewed.into()).unwrap());
+                    }
                     std::future::ready(verdict)
                 },
                 std::future::pending(),
@@ -1951,8 +1959,22 @@ fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision(
                 (other, expected) => panic!("expected {expected:?}; got {other:?}"),
             }
         }
+        let request = json!({"params":{"removal_id":ID,"code":code}});
+        let result = crate::secret_ops::cancel_removal(Some(context.clone()), Some(&Principal::Direct), &request,
+            |_| async {
+                use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+                let mut claims: Value = crate::rdv_renew::decode_token_claims(renewed).unwrap();
+                claims["account_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+                let new_token = format!("{}.seal", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap()));
+                let request = json!({"params":{"device_token":new_token,"account_signing_key":owner.original.account_signing_key}});
+                let result = crate::secret_ops::handle(Some(context.clone()), crate::secret_ops::LOGIN, Some(&Principal::Direct), request).await;
+                assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+                Ok(())
+            }, std::future::pending()).await;
+        assert!(matches!(result, HandlerOutcome::Error { ref code, ref message }
+            if code == "fed_operation_failed" && message == "The account changed. Refresh devices list and try again."), "{result:?}");
     });
-    assert_eq!(server.finish(), 5);
+    assert_eq!(server.finish(), 6);
 }
 
 #[test]
@@ -2729,7 +2751,7 @@ async fn daemon_action_revocation_and_repeated_expiry_refuse_without_extra_renew
 }
 
 #[tokio::test]
-async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
+async fn daemon_enrollment_guides_a_still_signed_in_computer_and_resumes_with_the_known_key() {
     let dir = Dir::new();
     let (device, key, public) = install_keys(&dir);
     let ready = view(&device, "active");
@@ -2747,13 +2769,24 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
         ),
     );
     let installed_token = credential.device_token.clone();
-    let server = Server::new(vec![
-        Step::get(&path(""), status(&ready)),
-        Step::post(&path("/proof/challenge"), &challenge),
-        Step::post(&path("/collect"), EnrollmentSuccess::Active(credential)).check(
-            signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
-        ),
-    ]);
+    let collect =
+        |reply| {
+            [
+                Step::get(&path(""), status(&ready)),
+                Step::post(&path("/proof/challenge"), &challenge),
+                Step::post(&path("/collect"), EnrollmentSuccess::Active(reply)).check(
+                    signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
+                ),
+            ]
+        };
+    let mut reset = credential.clone();
+    reset.account_signing_key = AccountSigningKeyPair::from_seed("reset-key", [8; 32]).pin();
+    let server = Server::new(
+        collect(reset)
+            .into_iter()
+            .chain(collect(credential.clone()))
+            .collect(),
+    );
     let pending_path = rdv_pending::pending_path(&dir.credential());
     // Write the historical format, not bytes emitted by the new serializer.
     let raw = serde_json::to_vec(&json!({
@@ -2763,6 +2796,10 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
     .unwrap();
     atomic_replace(&pending_path, &raw).unwrap();
     let source = dir.secrets();
+    let previous = crate::rdv_renew::tests::token(&device, 1_900_000_000_000);
+    source
+        .publish_sign_in(previous.clone(), credential.account_signing_key)
+        .unwrap();
     let context = Arc::new(
         crate::secret_ops::Context::new(
             source.clone(),
@@ -2774,6 +2811,20 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
         )
         .unwrap(),
     );
+    let refused = context
+        .handle(
+            crate::secret_ops::ENROLL,
+            Some(&subc_protocol::Principal::Direct),
+            json!({"resume":true}),
+        )
+        .await;
+    assert!(
+        matches!(refused, subc_client_rs::HandlerOutcome::Error { ref code, ref message }
+        if code == "fed_operation_failed" && message.contains("This computer is still signed in, so it can't accept a new key. Stop and ask for help.")
+            && !message.contains("accept-new-key")),
+        "{refused:?}"
+    );
+    assert_eq!(source.token().unwrap(), previous);
     let reply = context
         .handle(
             crate::secret_ops::ENROLL,
@@ -2800,7 +2851,7 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
     );
     assert!(!pending_path.exists());
     assert!(!enrollment_transition_path(&dir.credential()).exists());
-    assert_eq!(server.finish(), 3);
+    assert_eq!(server.finish(), 6);
 }
 
 type RemovalLookupPark = (PathBuf, Box<dyn FnOnce() + Send>);

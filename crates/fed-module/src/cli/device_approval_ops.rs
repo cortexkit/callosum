@@ -348,7 +348,12 @@ pub(super) async fn execute_in(
         // A lost device has no screen, so the card keeps its code and the
         // retype confirms the deliberate choice of that device.
         let name = card["device_name"].as_str().unwrap_or("");
-        write!(output, "Retype the 12-digit code to remove \"{name}\": ")
+        let verb = if decision == "cancel" {
+            "keep"
+        } else {
+            "remove"
+        };
+        write!(output, "Retype the 12-digit code to {verb} \"{name}\": ")
             .and_then(|_| output.flush())
             .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     }
@@ -604,28 +609,32 @@ mod tests {
     }
     #[tokio::test]
     async fn removal_prompt_names_device_and_keeps_local_check() {
-        let ops = Ops {
-            calls: Mutex::new(vec![]),
-        };
-        let mut output = Vec::new();
-        execute(
-            &ops,
-            &["approve".into(), "removal".into(), ID.into()],
-            false,
-            &b"123456789012\n"[..],
-            &mut output,
-        )
-        .await
-        .unwrap();
-        let shown = String::from_utf8(output).unwrap();
-        assert!(
-            shown.contains("Retype the 12-digit code to remove \"Old computer\": "),
-            "removal prompt names the device: {shown}"
-        );
-        assert!(
-            shown.contains("123456789012"),
-            "removal card keeps its code: {shown}"
-        );
+        for (action, verb) in [("approve", "remove"), ("cancel", "keep")] {
+            let ops = Ops {
+                calls: Mutex::new(vec![]),
+            };
+            let mut output = Vec::new();
+            execute(
+                &ops,
+                &[action.into(), "removal".into(), ID.into()],
+                false,
+                &b"123456789012\n"[..],
+                &mut output,
+            )
+            .await
+            .unwrap();
+            let shown = String::from_utf8(output).unwrap();
+            assert!(
+                shown.contains(&format!(
+                    "Retype the 12-digit code to {verb} \"Old computer\": "
+                )),
+                "removal prompt names the device: {shown}"
+            );
+            assert!(
+                shown.contains("123456789012"),
+                "removal card keeps its code: {shown}"
+            );
+        }
     }
 
     fn apply_list(

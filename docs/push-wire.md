@@ -1813,7 +1813,9 @@ with reason `unsupported_platform`), the direct caller's typed code counts as
 the operator act, as for computer pairing. Any other refusal, error, backoff or
 cancellation before submission sends nothing.
 Cancelling a join never prompts. Cancelling a removal asks `Keep "<name>"
-(<platform>) in your account? Somebody asked to remove it.` A typed code
+(<platform>) in your account? Somebody asked to remove it.` For `rotate-token`,
+it asks `Leave the sign-in of "<name>" (<platform>) as it is? Somebody asked to
+replace it.` A typed code
 does not replace this confirmation, even when the computer can't ask. See
 [the removal cancellation examples](../test-vectors/device-approval-ops-v1.9/).
 After consent, callosum renews possession if needed
@@ -5879,7 +5881,8 @@ the test-vector set that publishes them.
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
 | `device-approval-ops-v1.9` | Cancelling a removal (`callosum.device_approval_answer` with `kind: "removal"` and `decision: "cancel"`, and `callosum.device_removal_cancel`) asks the person to verify it's them, because it keeps a device in the account. An app that gave up after a few seconds needs the same patience as for an approval. No member changed. |
-| Sign-ins and keys on a desktop | The vault's `connectors.list` and `manage.*` operations are no longer for phones only: a paired desktop app may call them, too ([fed-wire.md](fed-wire.md)). |
+| `device-access-v1.6` | Saving or resetting device access asks the person to verify it's them if it turns actions back on. Preview replies add `asks` so an app can say so before saving. Save and reset need the same patience as an approval. |
+| Sign-ins and keys on a desktop | An already paired Alfonso can list this computer's sign-ins and keys (`connectors.list`) with the existing Credential Vault, unless that access was switched off. The paired app can also call `manage.*` when the vault supports it ([fed-wire.md](fed-wire.md)). |
 | `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added or vouched for. No request or reply changed. |
 | Pairing a device again | A device that another computer pairs again while it's paired here keeps its group and its switches. No member changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |

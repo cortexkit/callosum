@@ -315,6 +315,12 @@ pub(crate) fn keep_removal_summary(view: &RemovalView) -> String {
     let name = display_safe(&view.device_name);
     let platform = display_safe(&view.platform);
     crate::trust_confirmation::fit_prompt(&[&name, &platform], |names| {
+        if view.kind == "rotate-token" {
+            return format!(
+                "Leave the sign-in of \"{}\" ({}) as it is? Somebody asked to replace it.",
+                names[0], names[1]
+            );
+        }
         format!(
             "Keep \"{}\" ({}) in your account? Somebody asked to remove it.",
             names[0], names[1]

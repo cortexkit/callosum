@@ -811,7 +811,7 @@ fn removal_identity(
 pub(crate) fn prepare_removal_cancel(
     context: &crate::secret_ops::Context,
     params: &crate::secret_ops::RemovalParams,
-) -> Result<(RemovalView, String), CliError> {
+) -> Result<RemovalView, CliError> {
     validate_daemon_removal(context, params, true)?;
     let token = context.secrets.token().map_err(cli_error)?;
     let (account, _) = removal_identity(context, &token)?;
@@ -836,18 +836,26 @@ pub(crate) fn prepare_removal_cancel(
     if params.code.replace('-', "") != expected.replace('-', "") {
         return Err(CliError::usage("device approval code does not match"));
     }
-    Ok((view, token))
+    Ok(view)
 }
 
 pub(crate) fn submit_removal_cancel(
     context: &crate::secret_ops::Context,
     view: &RemovalView,
-    token: &str,
 ) -> Result<Value, CliError> {
+    // The question can outlast the token, and a different account may have
+    // signed in while it was open. Use the current credential for this card.
+    let token = context.secrets.token().map_err(cli_error)?;
+    let (account, _) = removal_identity(context, &token)?;
+    if account != view.account {
+        return Err(cli_error(
+            "The account changed. Refresh devices list and try again.",
+        ));
+    }
     let http = Http::new(&context.control_url).map_err(cli_error)?;
     let device = context.secrets.keypair();
     let view =
-        submit_removal_action(&http, token, &device, view, "cancel").map_err(removal_error)?;
+        submit_removal_action(&http, &token, &device, view, "cancel").map_err(removal_error)?;
     serde_json::to_value(view).map_err(cli_error)
 }
 
