@@ -502,7 +502,7 @@ impl ReachabilityMemory for NoMemory {
     }
 }
 
-fn silent_mapping() -> PortMappingController<SilentIgd, NoEcho, NoMemory> {
+pub(super) fn silent_mapping() -> PortMappingController<SilentIgd, NoEcho, NoMemory> {
     PortMappingController::new(
         SilentIgd,
         NoEcho,

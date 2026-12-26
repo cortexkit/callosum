@@ -335,9 +335,9 @@ pub(super) struct CandidatePublicationState {
     pub(super) last_published: Option<CandidateSet>,
     pub(super) pending: Option<CandidateSet>,
     pub(super) mdns_installed: Option<Option<MdnsAdvertisement>>,
-    /// The addresses are being read because this computer woke up. A change is
-    /// then published at once, and no address at all isn't published: right
-    /// after waking it only means that the network isn't up yet.
+    /// The addresses are being read because this computer woke up. A new address
+    /// is then published at once, and one that is only missing isn't withdrawn
+    /// (see [`only_lacks_addresses`]).
     pub(super) after_wake: bool,
 }
 
@@ -1062,8 +1062,8 @@ async fn refresh_local_candidates_with_mapping<M, C, E, R>(
 /// refresh, which is what was already published, so a stable mapping causes no
 /// extra change and each enumeration still counts once towards the one-interval
 /// settle rule. `published` fires right after that first publication. Right
-/// after a wake, a set without any address changes nothing: it must neither
-/// withdraw the known addresses nor give up the router mapping.
+/// after a wake, a set that only lacks known addresses changes nothing: it must
+/// neither withdraw them nor give up the router mapping.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     shared: &Shared,
@@ -1083,12 +1083,19 @@ pub(super) async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     E: ObservedAddressEcho + ReachabilityProbe + Sync,
     R: ReachabilityMemory,
 {
-    if candidate_publication.after_wake
-        && base
-            .as_ref()
-            .is_ok_and(configured_listener_has_no_candidates)
-    {
-        return;
+    if let (true, Ok(seen)) = (candidate_publication.after_wake, &base) {
+        let mapped = mapping
+            .as_deref()
+            .and_then(PortMappingController::candidate);
+        let only_lacks = |published| only_lacks_addresses(seen, published, mapped.as_ref());
+        if configured_listener_has_no_candidates(seen)
+            || candidate_publication
+                .last_published
+                .as_ref()
+                .is_some_and(only_lacks)
+        {
+            return;
+        }
     }
     let signal_published = |published: Option<tokio::sync::oneshot::Sender<()>>| {
         if let Some(published) = published {
@@ -1216,6 +1223,32 @@ pub(super) async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     if pending.is_some() {
         candidate_publication.pending = pending;
     }
+}
+
+/// Whether the interfaces have nothing new, and some published address of
+/// theirs is gone.
+///
+/// Right after a wake that mostly means that one network isn't up yet, while
+/// another interface, such as a VPN's, kept its address. The ordinary polls
+/// withdraw an address that stays away. `mapped` is the address at the router:
+/// it was published too, but no interface ever has it.
+pub(super) fn only_lacks_addresses(
+    seen: &CandidateSet,
+    published: &CandidateSet,
+    mapped: Option<&PublicCandidate>,
+) -> bool {
+    let has = |set: &CandidateSet, address: &str| candidate_addrs(set).any(|a| a == address);
+    seen.listen_port == published.listen_port
+        && candidate_addrs(seen).all(|address| has(published, address))
+        && candidate_addrs(published).any(|address| {
+            !has(seen, address) && mapped.is_none_or(|mapped| mapped.addr != address)
+        })
+}
+
+fn candidate_addrs(set: &CandidateSet) -> impl Iterator<Item = &str> {
+    let lan = set.lan_candidates.iter().map(|entry| entry.addr.as_str());
+    let public = set.public_candidates.iter();
+    lan.chain(public.map(|entry| entry.addr.as_str()))
 }
 
 pub(super) fn prioritize_mapped_public_candidate(
