@@ -30,11 +30,13 @@ enum Computer {
     Introducer,
 }
 
-/// The first account has every computer. The second one doesn't have [`Lost`].
+/// The first account has every computer. The others don't have [`Lost`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Account {
     First,
     Second,
+    /// The first account after it was reset: the same name with another signing key.
+    FirstAfterReset,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +47,17 @@ enum Step {
     Unpair(Computer),
     /// The introducer introduces it, without anybody asking for that.
     Introduce(Computer),
+    /// A person has opened a pairing by code with it, and the answers are still missing.
+    PairingStarts(Computer),
+    /// Both persons say yes to the pairing that was started, if it still counts.
+    PairingAnswered,
+    /// The introducer has offered it, and this computer has agreed.
+    IntroductionStarts(Computer),
+    /// The introducer says that both sides have agreed.
+    IntroductionAgreed,
 
+    /// The sign-in is saved, as the join does it at its end. Whether a join gets that far with
+    /// what is left of an earlier sign-in is tested with the join itself.
     SignIn(Account),
     /// The account has removed this computer.
     SignOut,
@@ -65,6 +77,11 @@ enum Step {
     PutBack,
     /// Into an empty store in the same folder, from a backup of the copy.
     Import,
+    /// The computer is set up anew: its folder and its vault are empty.
+    NewComputer,
+    /// The whole folder is copied, with what lies beside the store.
+    TakeFolder,
+    PutFolderBack,
     DamageJournal,
     MendJournal,
 
@@ -168,6 +185,35 @@ const ORDERS: &[Row] = &[
         &[SignIn(First), List, Pair(Lost), Unpair(Lost), DamageJournal, Pair(Lost),
           MendJournal, Start],
         &[Lost], false),
+    // Known limit: the journal and the file that names the store are as old as the store.
+    row("the whole folder is put back",
+        &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeFolder, Unpair(Lost),
+          PutFolderBack, Start, Trusted(&[Lost, Kept]), List],
+        &[Lost, Kept], false),
+    row("a pairing by code and an introduction were under way at the copy",
+        &[SignIn(First), List, Pair(Introducer), PairingStarts(Kept), IntroductionStarts(Lost),
+          TakeCopyInThisRun, Start, AccountRemoves(Lost),
+          PutBack, Start, PairingAnswered, IntroductionAgreed, Trusted(&[]),
+          List, PairingAnswered, IntroductionAgreed],
+        &[Introducer], false),
+
+    // The store and the vault don't have the same sign-in.
+    row("the store knows an account that this computer isn't signed in to any more",
+        &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeCopyInThisRun, Start, SignOut,
+          PutBack, Start, Start, List, Trusted(&[]), SignIn(First), List],
+        &[Lost, Kept], false),
+    row("the vault has the sign-in of another account, and the person stays there",
+        &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeCopyInThisRun, Start, SignOut, SignIn(Second),
+          PutBack, Start, List, Trusted(&[]), SignIn(Second), List],
+        &[Kept], false),
+    row("the vault has the sign-in of another account, and the person goes back to the first",
+        &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeCopyInThisRun, Start, SignOut, SignIn(Second),
+          PutBack, Start, List, Trusted(&[]), SignIn(First), List],
+        &[Lost, Kept], false),
+    row("the account was reset since the copy",
+        &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeCopyInThisRun, Start, SignOut, SignIn(FirstAfterReset),
+          PutBack, Start, List, Trusted(&[]), SignIn(FirstAfterReset), List],
+        &[Kept], false),
 
     // Nobody replaced the store.
     row("a version from before the store's id served it meanwhile",
@@ -179,6 +225,10 @@ const ORDERS: &[Row] = &[
         &[Kept], false),
 
     // A trust import.
+    row("the backup names an account, and the computer is new",
+        &[SignIn(First), List, Pair(Lost), Pair(Kept), TakeCopy, AccountRemoves(Lost),
+          NewComputer, Import, Start, Start, List, Trusted(&[]), SignIn(First), List],
+        &[Kept], false),
     row("a person paired one again after an import",
         &[Pair(Lost), Pair(Kept), TakeCopy, SignIn(First), List,
           Import, Start, Trusted(&[]), Pair(Kept), Start],
@@ -256,12 +306,18 @@ struct World {
     lists: u64,
     introductions: u8,
     asked: bool,
+    /// What the other side of an attempt that was started still has.
+    pairing: Option<(Computer, CpairWindow)>,
+    introduction: Option<ReceivedId>,
     /// Every id that a pairing had. The vault keeps what a person allowed for one, so no later
     /// pairing may have it again.
     pairing_ids: std::collections::BTreeSet<String>,
 }
 
 const UNREADABLE_LINE: &str = "no entry";
+
+/// The files that say what happened to the store, and that an older store doesn't replace.
+const BESIDE_THE_STORE: [&str; 2] = [ROSTER_RETIREMENTS_JOURNAL, STORE_INSTANCE_FILE];
 
 impl Computer {
     fn byte(self) -> u8 {
@@ -284,7 +340,7 @@ impl Computer {
 impl Account {
     fn name(self) -> &'static str {
         match self {
-            First => "first",
+            First | FirstAfterReset => "first",
             Second => "second",
         }
     }
@@ -318,6 +374,12 @@ impl World {
                     .map(|computer| (computer, member("in-the-second")))
                     .into(),
             ),
+            (
+                FirstAfterReset,
+                [Kept, Introducer]
+                    .map(|computer| (computer, member("after-the-reset")))
+                    .into(),
+            ),
         ]);
         let mut world = Self {
             running: None,
@@ -328,6 +390,8 @@ impl World {
             lists: 0,
             introductions: 0,
             asked: false,
+            pairing: None,
+            introduction: None,
             pairing_ids: Default::default(),
         };
         world.start();
@@ -377,6 +441,32 @@ impl World {
                 "{place}"
             ),
             Introduce(computer) => self.introduce(computer, place),
+            PairingStarts(computer) => {
+                let window = code_window_in(self.store(), Self::own(), computer.key());
+                self.pairing = Some((computer, window));
+            }
+            PairingAnswered => {
+                let (computer, window) = self.pairing.as_ref().expect("a pairing was started");
+                // Whether it still counts shows in who is trusted.
+                code_outcome_in(
+                    self.store(),
+                    Self::own(),
+                    window,
+                    &computer.machine(),
+                    PairingAllows::default(),
+                );
+            }
+            IntroductionStarts(computer) => {
+                let (at, state) = self.offer(computer);
+                assert_eq!(state, State::Accepted, "{place}");
+                self.introduction = Some(at);
+            }
+            IntroductionAgreed => {
+                let at = self.introduction.expect("an introduction was started");
+                self.store()
+                    .introduction_commit(Self::own(), at, now_unix_ms())
+                    .unwrap();
+            }
             SignIn(account) => self.sign_in(account),
             SignOut => {
                 let account = self.vault.take().expect("signed in");
@@ -406,6 +496,35 @@ impl World {
             PutBack => {
                 self.stop_and_remove_store();
                 fs::copy(self.copy_path(), self.store_path()).unwrap();
+            }
+            NewComputer => {
+                self.stop_and_remove_store();
+                self.vault = None;
+                for name in BESIDE_THE_STORE {
+                    let _ = fs::remove_file(self.folder.path.join(name));
+                }
+            }
+            TakeFolder => {
+                self.take(TakeCopyInThisRun, place);
+                for name in BESIDE_THE_STORE {
+                    let from = self.folder.path.join(name);
+                    if from.exists() {
+                        fs::copy(from, self.copy_path().with_file_name(name)).unwrap();
+                    }
+                }
+            }
+            PutFolderBack => {
+                self.take(PutBack, place);
+                for name in BESIDE_THE_STORE {
+                    let (from, to) = (
+                        self.copy_path().with_file_name(name),
+                        self.folder.path.join(name),
+                    );
+                    let _ = fs::remove_file(&to);
+                    if from.exists() {
+                        fs::copy(from, to).unwrap();
+                    }
+                }
             }
             Import => {
                 let backup = export_trust_document(&self.copy_path()).unwrap();
@@ -456,10 +575,11 @@ impl World {
         let descriptor = trust_store_descriptor(&self.store_path());
         self.running = Some(FedStore::open_for_serving(&descriptor).unwrap());
         self.select_sign_in();
-        let presence = if self.vault.is_some() {
+        self.store().recover_pairing_windows(now_unix_ms()).unwrap();
+        let presence = if self.online().is_some() {
             AccountPresence::SignedIn
-        } else if self.account_in_store().is_some() {
-            // The vault lost the credential of an account that the store still knows.
+        } else if self.vault.is_some() || self.stored("account_id").is_some() {
+            // The store and the vault don't make a sign-in together.
             AccountPresence::Unknown
         } else {
             AccountPresence::NotSignedIn
@@ -469,17 +589,16 @@ impl World {
             .unwrap();
     }
 
-    fn account_in_store(&self) -> Option<String> {
-        self.store()
-            .enrollment_field("account_id")
-            .unwrap()
-            .and_then(|account| account.as_str().map(str::to_owned))
+    fn stored(&self, field: &str) -> Option<serde_json::Value> {
+        self.store().enrollment_field(field).unwrap()
     }
 
     /// The account whose messages arrive: the vault's sign-in, if it fits the store.
     fn online(&self) -> Option<Account> {
-        self.vault
-            .filter(|account| self.account_in_store().as_deref() == Some(account.name()))
+        self.vault.filter(|account| {
+            self.stored("account_id") == Some(account.name().into())
+                && self.stored("account_signing_key") == Some(serde_json::json!(account.pin()))
+        })
     }
 
     fn sign_in(&mut self, account: Account) {
@@ -495,7 +614,7 @@ impl World {
 
     fn select_sign_in(&self) {
         self.store()
-            .qr_select_vault_credential(self.vault.is_some(), now_unix_ms())
+            .qr_select_vault_credential(self.online().is_some(), now_unix_ms())
             .unwrap();
     }
 
@@ -664,7 +783,8 @@ impl World {
         assert!(self.pairing_ids.insert(id), "{place}: an id came back");
     }
 
-    fn introduce(&mut self, computer: Computer, place: &str) {
+    /// The introducer offers a computer, and this one decides.
+    fn offer(&mut self, computer: Computer) -> (ReceivedId, State) {
         self.introductions += 1;
         let store = self.store();
         let at = ReceivedId {
@@ -684,9 +804,14 @@ impl World {
                 now_unix_ms(),
             )
             .unwrap();
+        (at, state)
+    }
+
+    fn introduce(&mut self, computer: Computer, place: &str) {
+        let (at, state) = self.offer(computer);
         match state {
             State::Accepted => {
-                store
+                self.store()
                     .introduction_commit(Self::own(), at, now_unix_ms())
                     .unwrap();
             }
