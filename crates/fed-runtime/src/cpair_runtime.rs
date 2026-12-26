@@ -58,6 +58,9 @@ use crate::{
 pub(crate) const HOLD_DEADLINE: Duration = fed_core::transport::HANDSHAKE_TIMEOUT;
 /// Pause between dial passes while no attempt owns the window.
 const DIAL_RETRY: Duration = Duration::from_secs(2);
+/// Pause between tries to end a window whose time is over while the store can't
+/// be written. That can last, for example while the disk is full.
+const WINDOW_END_RETRY: Duration = Duration::from_secs(30);
 /// How long the direct addresses are tried before the relay is asked, too. Two
 /// computers in one network need no relay, and one of them answers well within
 /// this time. Computers in different networks only know useless private
@@ -527,8 +530,8 @@ pub(crate) struct TestHooks {
     pub(crate) dial_passes: std::sync::atomic::AtomicUsize,
     /// Make the next read of a window's state fail as a store error would.
     pub(crate) fail_window_read: std::sync::atomic::AtomicBool,
-    /// Make the next end of a window by its timer fail as a store error would.
-    pub(crate) fail_window_expiry: std::sync::atomic::AtomicBool,
+    /// Make so many ends of a window by its timer fail as a store error would.
+    pub(crate) fail_window_expiry: std::sync::atomic::AtomicUsize,
     /// Don't start the dial loop, so a test drives the dialer's attempts.
     pub(crate) no_dial: std::sync::atomic::AtomicBool,
     /// Sleep this long in the hold's blocking write, before it runs.
@@ -863,15 +866,20 @@ impl CpairHub {
     /// End the window whose five minutes are over, unless an attempt owns it. Returns whether
     /// it has ended. The computer that waits to be called has nothing else that ends its
     /// screen, so a store that couldn't be written is tried again until something else ends
-    /// the window.
+    /// the window. Only the first failure is logged: more lines would push out the ones that
+    /// explain what is wrong with the store.
     async fn end_when_over(&self, id: i64, cancel: &CancellationToken) -> bool {
+        let mut logged = false;
         loop {
             let store = Arc::clone(&self.store);
             #[cfg(test)]
             let fail = self
                 .test_hooks
                 .fail_window_expiry
-                .swap(false, Ordering::SeqCst);
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
             let ended = crate::blocking::run_blocking("pairing window expiry", move || {
                 #[cfg(test)]
                 if fail {
@@ -885,11 +893,13 @@ impl CpairHub {
                 Ok(Err(error)) => error.to_string(),
                 Err(error) => error.to_string(),
             };
-            tracing::warn!(target: "runtime", window_id = id, %error,
-                "could not end a computer pairing window whose time is over");
+            if !std::mem::replace(&mut logged, true) {
+                tracing::warn!(target: "runtime", window_id = id, %error,
+                    "could not end a computer pairing window whose time is over; trying again until it works");
+            }
             tokio::select! {
                 () = cancel.cancelled() => return false,
-                () = tokio::time::sleep(DIAL_RETRY) => {}
+                () = tokio::time::sleep(WINDOW_END_RETRY) => {}
             }
         }
     }
