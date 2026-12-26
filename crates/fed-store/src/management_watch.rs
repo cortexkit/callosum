@@ -19,6 +19,7 @@ pub struct Signals {
     /// This computer began or stopped standing outside the shared permissions.
     shared_permissions: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
+    replacement: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
     /// An introduction between two computers changed in this process.
     introductions: watch::Sender<u64>,
@@ -256,6 +257,15 @@ impl Signals {
     }
     pub fn device_removed_changes(&self) -> watch::Receiver<u64> {
         self.device_removed.subscribe()
+    }
+
+    pub(crate) fn replacement_changed(&self) {
+        self.replacement
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub fn subscribe_replacement(&self) -> watch::Receiver<u64> {
+        self.replacement.subscribe()
     }
 
     pub fn notify_device_configuration(&self) {

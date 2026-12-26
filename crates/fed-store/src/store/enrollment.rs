@@ -238,7 +238,9 @@ impl FedStore {
             account_id,
             &serde_json::Value::Null,
             removed_at_ms,
+            None,
         )
+        .map(|_| ())
     }
 
     /// Record that this computer was removed from an account, which it may join
@@ -246,26 +248,38 @@ impl FedStore {
     /// here: a join of the same account must present the same key. From now on
     /// this computer stands outside the shared permissions
     /// (`store::shared_permissions`). `sign_in` is as in
-    /// [`Self::record_sign_out_of_deleted_account`].
+    /// [`Self::record_sign_out_of_deleted_account`]. When the removal also named
+    /// a replacement, its row is written in this same transaction; the returned
+    /// boolean says whether a new row was inserted (`false` for a plain removal
+    /// or when `at_ms` is not newer than the stored replacement).
     pub fn record_sign_out_of_removed_computer(
         &self,
         account_id: &str,
         sign_in: &serde_json::Value,
         removed_at_ms: u64,
-    ) -> Result<(), StoreError> {
-        let began = with_write_transaction(self, |tx| {
+        replacement: Option<&NewReplacement>,
+    ) -> Result<bool, StoreError> {
+        let (began, inserted) = with_write_transaction(self, |tx| {
             let mut record = serde_json::json!({"account_id": account_id,
                 "removed_at_ms": removed_at_ms, "sign_in": sign_in});
             if let Some(pin) = read_field(tx, "account_signing_key")? {
                 record["account_signing_key"] = pin;
             }
             record_sign_out(tx, REMOVED_FROM_ACCOUNT, record)?;
-            super::shared_permissions::begin(tx, account_id, &self.vault_group)
+            let began = super::shared_permissions::begin(tx, account_id, &self.vault_group)?;
+            let inserted = match replacement {
+                Some(new) => super::replacement::insert_replacement_tx(tx, new)?,
+                None => false,
+            };
+            Ok((began, inserted))
         })?;
         if began {
             self.management_signals.shared_permissions_changed();
         }
-        Ok(())
+        if inserted {
+            self.management_signals.replacement_changed();
+        }
+        Ok(inserted)
     }
 
     /// Forget the signing key that the record of a removal keeps, if the record
