@@ -60,6 +60,7 @@ impl Default for HealthState {
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
             listen_failure: std::sync::Mutex::new(None),
+            spare_port: std::sync::Mutex::new(None),
             bus_publish: StdMutex::default(),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
@@ -267,7 +268,13 @@ impl BusPublishHealth {
 #[derive(Default)]
 pub(super) struct HealthIssues {
     failing: Option<&'static str>,
-    pub(super) degraded: [Option<Cow<'static, str>>; 17],
+    pub(super) degraded: [Option<Cow<'static, str>>; 16],
+    /// What the person should know although everything works, or although only they
+    /// can go on. It leaves the status alone, because `ck upgrade` judges an update by
+    /// the status: it takes the update back if a module that was `ok` before stays
+    /// `degraded` after it. A sentence that an older version didn't have would
+    /// otherwise undo every update that brings it.
+    notes: [Option<Cow<'static, str>>; 4],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -279,9 +286,10 @@ pub(super) const AUDIT_ROWS_UNRECORDED: &str =
 const CHECK_FAILED: &str =
     "Connected Devices couldn't check its own health; see the Connected Devices log";
 
-/// The health reason when only one half of the sign-in is left, the credential or
+/// The health note when only one half of the sign-in is left, the credential or
 /// the account in the store, or the two are of different accounts. That is so after
-/// an older copy of the store was put back, or after a trust import.
+/// an older copy of the store was put back, or after a trust import. For everything
+/// else this computer is signed out then, which is a normal state.
 pub(super) const SIGN_IN_AGAIN: &str =
     "this computer has to sign in to your CortexKit account again; run ck account login --pair";
 
@@ -290,12 +298,12 @@ const IDENTITY_IN_USE_ELSEWHERE: &str =
     "another computer uses this computer's CortexKit identity, for example because its home \
      folder was copied to a new computer; stop CortexKit on one of the two";
 
-/// The health reason when the start couldn't read which devices were unpaired
+/// The health note when the start couldn't read which devices were unpaired
 /// here. Nothing can have come back, but a later start would need the record.
 pub(super) const RETIREMENTS_UNREADABLE: &str =
     "the record of the devices you unpaired can't be read; run ck doctor";
 
-/// The same when an older copy of the store was put back, too. Its devices could
+/// A health reason, when an older copy of the store was put back, too. Its devices could
 /// have been unpaired since, so they are refused. Another computer still lists
 /// this one as paired and opens no window for it until it's unpaired there.
 pub(super) const DEVICES_WAIT_FOR_RETIREMENTS: &str =
@@ -303,10 +311,10 @@ pub(super) const DEVICES_WAIT_FOR_RETIREMENTS: &str =
      devices stay blocked; run ck doctor or pair again; another computer has to unpair \
      this one first";
 
-/// The health reason when the start unpaired devices again, because the store
+/// The health note when the start unpaired devices again, because the store
 /// that was put back is from before their unpairing. `None` without such a device.
 /// The person can copy this line into a public report, so only the log names them.
-pub(super) fn unpaired_again_reason(devices: usize) -> Option<String> {
+pub(super) fn unpaired_again_note(devices: usize) -> Option<String> {
     match devices {
         0 => None,
         1 => Some(
@@ -319,6 +327,11 @@ pub(super) fn unpaired_again_reason(devices: usize) -> Option<String> {
              the device list was put back; the Connected Devices log names them"
         )),
     }
+}
+
+/// The health note when the configured port was taken and the program took a spare one.
+fn spare_port_note(taken: u16, used: u16) -> String {
+    format!("port {taken} is taken on this computer, so Connected Devices listens on port {used}")
 }
 
 /// The listen address that could not be opened, kept for health.
@@ -388,8 +401,9 @@ impl HealthIssues {
         self.failing.is_some() || self.degraded.iter().any(Option::is_some)
     }
 
+    /// The reasons for the status, or the notes if there is none.
     fn summary(self, identity_ready: bool) -> Option<String> {
-        let mut reasons = self
+        let reasons = self
             .failing
             .map(Cow::Borrowed)
             .into_iter()
@@ -397,6 +411,11 @@ impl HealthIssues {
                 "waiting for the vault to load this computer's identity",
             )))
             .chain(self.degraded.into_iter().flatten());
+        Self::line(reasons).or_else(|| Self::line(self.notes.into_iter().flatten()))
+    }
+
+    /// The first of `reasons`, and the second one if it fits.
+    fn line(mut reasons: impl Iterator<Item = Cow<'static, str>>) -> Option<String> {
         let mut line = reasons.next()?.into_owned();
         if let Some(first_letter) = line.get_mut(..1) {
             first_letter.make_ascii_uppercase();
@@ -1238,6 +1257,12 @@ impl HealthState {
         });
     }
 
+    /// Record that the configured port was taken at startup, so this computer uses another
+    /// one. A firewall rule has to name that one, so health says it until a restart.
+    pub(crate) fn set_spare_port(&self, taken: u16, used: u16) {
+        *crate::lock_poison::lock(&self.spare_port) = Some((taken, used));
+    }
+
     pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
         *self
             .candidate_publication
@@ -1705,7 +1730,8 @@ impl HealthState {
     ///
     /// The first boolean marks failure: nothing is connected and at least one
     /// device is unavailable, there are no devices and rendezvous is refused,
-    /// or the account key does not match the saved key. The second also
+    /// or the account key does not match the saved key. A computer that only has to
+    /// sign in again counts as signed out and not as refused. The second also
     /// includes an unavailable device beside a connected one, a session that
     /// ended in a fault with no good session since, a refused catalog, a device
     /// whose changes are refused because its ledger is full, and
@@ -1720,7 +1746,6 @@ impl HealthState {
             .device_policy_report()
             .is_some_and(|report| report.status != StoredPolicyStatus::Current);
         let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
-        let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused);
         let candidate_publication = *self
             .candidate_publication
             .lock()
@@ -1784,16 +1809,12 @@ impl HealthState {
         let store = self.audit_store();
         let unpaired_again = store
             .as_ref()
-            .and_then(|store| unpaired_again_reason(store.unpaired_again().len()));
-        let retirements_unreadable = store.and_then(|store| {
-            if store.devices_wait_for_retirement_journal() {
-                Some(DEVICES_WAIT_FOR_RETIREMENTS)
-            } else {
-                store
-                    .retirement_journal_unreadable()
-                    .then_some(RETIREMENTS_UNREADABLE)
-            }
-        });
+            .and_then(|store| unpaired_again_note(store.unpaired_again().len()));
+        let devices_wait = store
+            .as_ref()
+            .is_some_and(|store| store.devices_wait_for_retirement_journal());
+        let retirements_unreadable =
+            !devices_wait && store.is_some_and(|store| store.retirement_journal_unreadable());
         // Without a sign-in that can be used, the service was never asked. While a new one
         // waits for approval, there is nothing more to do here.
         let sign_in_again = self.sign_in_again.load(Ordering::Relaxed)
@@ -1801,15 +1822,11 @@ impl HealthState {
                 rendezvous,
                 RendezvousHealth::Refused | RendezvousHealth::Unreachable
             );
-        let refused = if sign_in_again {
-            SIGN_IN_AGAIN
-        } else {
-            "the device connection service refused the connection"
-        };
+        let refused = "the device connection service refused the connection";
+        let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused) && !sign_in_again;
         let rendezvous_failure = total == 0 && rendezvous_down;
         let rendezvous_reason = match rendezvous {
-            _ if sign_in_again && !rendezvous_failure => Some(SIGN_IN_AGAIN),
-            RendezvousHealth::Refused if !rendezvous_failure => Some(refused),
+            RendezvousHealth::Refused if rendezvous_down && !rendezvous_failure => Some(refused),
             RendezvousHealth::ProxyFault(fault) => {
                 use cortexkit_fed_client::internet::Fault;
                 match fault {
@@ -1845,6 +1862,8 @@ impl HealthState {
         let listen_failure = crate::lock_poison::lock(&self.listen_failure)
             .as_ref()
             .map(|failure| Cow::Owned(failure.reason.clone()));
+        let spare_port = crate::lock_poison::lock(&self.spare_port)
+            .map(|(taken, used)| spare_port_note(taken, used));
         let bus_unreachable = self.bus_unreachable_duration().map(|elapsed| {
             let minutes = elapsed.as_secs() / 60;
             let unit = if minutes == 1 { "minute" } else { "minutes" };
@@ -1861,8 +1880,7 @@ impl HealthState {
                 // Before what follows from it, such as devices that come and go.
                 self.identity_in_use_elsewhere()
                     .then_some(Cow::Borrowed(IDENTITY_IN_USE_ELSEWHERE)),
-                unpaired_again.map(Cow::Owned),
-                retirements_unreadable.map(Cow::Borrowed),
+                devices_wait.then_some(Cow::Borrowed(DEVICES_WAIT_FOR_RETIREMENTS)),
                 audit_broken.then_some(Cow::Borrowed(
                     "device activity history could not be verified",
                 )),
@@ -1890,6 +1908,12 @@ impl HealthState {
                 catalog_refused.then_some(Cow::Borrowed(
                     "could not exchange shared feature lists with a paired device",
                 )),
+            ],
+            notes: [
+                unpaired_again.map(Cow::Owned),
+                retirements_unreadable.then_some(Cow::Borrowed(RETIREMENTS_UNREADABLE)),
+                sign_in_again.then_some(Cow::Borrowed(SIGN_IN_AGAIN)),
+                spare_port.map(Cow::Owned),
             ],
         }
     }

@@ -436,6 +436,9 @@ pub struct HealthState {
     /// Why the listen address could not be opened at startup, when it could
     /// not. Never cleared: the address changes only on a restart.
     listen_failure: std::sync::Mutex<Option<ListenFailure>>,
+    /// The configured port and the spare one in use, if the first was taken at
+    /// startup.
+    spare_port: std::sync::Mutex<Option<(u16, u16)>>,
     bus_publish: std::sync::Mutex<BusPublishHealth>,
     /// The mapping state and the last reachability verdict, written together
     /// from the same mapping-controller step.

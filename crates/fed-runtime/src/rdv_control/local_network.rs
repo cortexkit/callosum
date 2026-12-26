@@ -337,14 +337,17 @@ pub(super) fn hold_first_free(
     for address in addresses {
         match bind_candidate_socket(address) {
             Ok(socket) => {
-                if address != configured {
-                    tracing::info!(target: "rdv-control", %address,
-                        "the default port is taken on this computer; using a spare one");
-                }
                 let listener =
                     DirectListener::new(address, socket, Arc::clone(health)).map_err(|error| {
                         format!("could not read listener address families: {error}")
                     })?;
+                if address != configured {
+                    tracing::info!(target: "rdv-control", %address,
+                        "the default port is taken on this computer; using a spare one");
+                    if let Ok(taken) = configured.parse::<SocketAddr>() {
+                        health.set_spare_port(taken.port(), listener.local_addr().port());
+                    }
+                }
                 return Ok(StartupListener {
                     bound: listener.bound.subscribe(),
                     listener: Some(listener),

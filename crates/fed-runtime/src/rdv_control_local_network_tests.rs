@@ -465,6 +465,16 @@ async fn a_taken_port_moves_to_the_next_free_one() {
     assert_eq!(listener.local_addr(), free);
     assert_eq!(startup.bound.borrow().address(), Some(&*addresses[2]));
     assert!(!health.listen_failed(), "a spare port is no fault");
+    let (status, summary, _) = health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(
+        summary.unwrap(),
+        format!(
+            "Port {} is taken on this computer, so Connected Devices listens on port {}",
+            first.local_addr().unwrap().port(),
+            free.port()
+        )
+    );
     assert!(listener.listen());
     assert_eq!(startup.bound.borrow().port_to_map(), Some(free.port()));
 
