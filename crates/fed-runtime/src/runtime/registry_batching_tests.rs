@@ -44,9 +44,11 @@ async fn vault_default_pairing_refreshes_an_existing_peers_live_grants() {
         exposed(),
         "pairing must update an admission created before the grant"
     );
+    registry.publish_paired_names([(peer, "Studio".into())]);
     let target = registry
         .sharing_target(&peer.fingerprint(), "claustrum", "vault", false)
         .unwrap();
+    assert_eq!(target.name, "Studio", "the person is asked by the new name");
     registry.sharing_commit(target, false).unwrap();
     assert!(!exposed());
     pair();

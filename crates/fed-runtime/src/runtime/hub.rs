@@ -485,23 +485,14 @@ impl RendezvousRuntime {
                 "hub must be a paired computer",
             ));
         }
+        let started_with = || {
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let (_, _, name) = peers.get(&key)?.admission.health.as_ref()?;
+            Some(name.clone())
+        };
         let name = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-            .and_then(|peer| {
-                peer.admission
-                    .health
-                    .as_ref()
-                    .map(|(_, _, name)| name.clone())
-            })
-            .or_else(|| {
-                self.shared
-                    .profile
-                    .peer_by_key(&key)
-                    .map(|peer| peer.name.clone())
-            })
+            .paired_name(key)
+            .or_else(started_with)
             .unwrap_or_else(|| fingerprint.clone());
         Ok(HubTarget {
             fingerprint: Some(fingerprint),

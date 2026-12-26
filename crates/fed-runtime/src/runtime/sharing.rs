@@ -879,24 +879,14 @@ impl RendezvousRuntime {
         .ok_or_else(|| {
             crate::sharing::error("fed_bad_request", "share is not available for this device")
         })?;
+        let started_with = || {
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let (_, _, name) = peers.get(&peer)?.admission.health.as_ref()?;
+            Some(name.clone())
+        };
         let name = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&peer)
-            .and_then(|entry| {
-                entry
-                    .admission
-                    .health
-                    .as_ref()
-                    .map(|(_, _, name)| name.clone())
-            })
-            .or_else(|| {
-                self.shared
-                    .profile
-                    .peer_by_key(&peer)
-                    .map(|peer| peer.name.clone())
-            })
+            .paired_name(peer)
+            .or_else(started_with)
             .unwrap_or_else(|| fingerprint.into());
         Ok(SharingTarget {
             peer,

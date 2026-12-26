@@ -471,6 +471,7 @@ impl RendezvousRuntime {
                     .map_or_else(|| fingerprint.clone(), |(_, _, name)| name.clone());
                 (name, None)
             });
+        let name = self.paired_name(key).unwrap_or(name);
         let exposure = match &authority {
             Some(snapshot) if snapshot.exposure_indeterminate => Vec::new(),
             Some(snapshot) => fed_core::profile::effective_expose(

@@ -20,6 +20,16 @@ impl RendezvousRuntime {
         drop(names);
         self.shared.store.management_signals.pairing_changed();
     }
+
+    /// The name that the device list shows for a paired device. The running task of
+    /// a device keeps the name that it was started with, also after a rename.
+    pub(super) fn paired_name(&self, peer: PublicKey) -> Option<String> {
+        self.paired_names
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer)
+            .cloned()
+    }
 }
 
 #[derive(Default)]

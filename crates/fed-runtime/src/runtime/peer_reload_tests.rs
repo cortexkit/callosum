@@ -307,6 +307,8 @@ async fn paired_registry_name_collision_keeps_both_peers_admitted_after_reload()
             .find(|listed| listed["fingerprint"] == peer.fingerprint())
             .unwrap();
         assert_eq!(listed["name"], expected);
+        let question = runtime.hub_target(Some(peer.fingerprint())).unwrap();
+        assert_eq!(question.name, expected, "the person is asked by this name");
         assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
         assert!(Arc::ptr_eq(
             &runtime.peers.lock().unwrap()[&peer].admission,
