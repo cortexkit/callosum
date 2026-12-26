@@ -173,25 +173,28 @@ impl FedStore {
         })
     }
 
+    /// What the store knows about one pairing, from a single snapshot.
+    ///
+    /// Every call to a module that needs the caller's scope reads this first, so
+    /// it uses the read pool: it doesn't wait for the disk flush of a write that
+    /// has nothing to do with it. An unpairing that was committed before the
+    /// read begins is always seen.
     pub fn paired_device_snapshot(
         &self,
         key: PublicKey,
     ) -> Result<Option<PairedDeviceState>, StoreError> {
-        self.store.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let Some(entry) = roster_entry_conn(&tx, &key.to_hex())? else {
+        self.store.with_read(|conn| {
+            let Some(entry) = roster_entry_conn(conn, &key.to_hex())? else {
                 return Ok(None);
             };
-            let (ceremony_counter, machine_id) = pairing_roster_identity(&tx, key)?;
-            let state = PairedDeviceState {
+            let (ceremony_counter, machine_id) = pairing_roster_identity(conn, key)?;
+            Ok(Some(PairedDeviceState {
                 key,
                 entry,
                 ceremony_counter,
                 machine_id,
-                tombstoned: rdv_is_tombstoned_conn(&tx, &key.to_hex())?,
-            };
-            tx.commit()?;
-            Ok(Some(state))
+                tombstoned: rdv_is_tombstoned_conn(conn, &key.to_hex())?,
+            }))
         })
     }
 
