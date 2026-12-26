@@ -21,6 +21,7 @@ pub(super) struct Guarded {
     pub(super) refuses_records: BTreeSet<&'static str>,
     pub(super) held: Vec<Vec<u8>>,
     pub(super) calls: Mutex<Vec<(String, String, String)>>,
+    pub(super) caught_up_params: Mutex<Vec<(String, Value)>>,
 }
 
 impl Guarded {
@@ -45,6 +46,12 @@ impl Guarded {
 #[async_trait::async_trait]
 impl GuardCaller for Guarded {
     async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
+        if method == "fleet.records_caught_up" {
+            self.caught_up_params
+                .lock()
+                .unwrap()
+                .push((guard.module.clone(), params.clone()));
+        }
         let id = params["container_b64url"]
             .as_str()
             .map_or_else(String::new, |container| {

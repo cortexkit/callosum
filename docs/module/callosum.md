@@ -1018,6 +1018,10 @@ You can also run each command as `ck-callosum <command>`, for example when
   has to leave out, because they're off or need an update.
 - `ck callosum vault-hold clear <device>`: lets a phone or desktop app added
   through another computer use this computer's Credential Vault.
+- `ck callosum use-shared-permissions` lets a returned computer use the permissions
+  for all your computers before it hears from the others. What you took away on another
+  computer meanwhile is allowed here again until that computer is on. The CortexKit
+  service asks you to verify it's you.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,

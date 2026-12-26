@@ -1,0 +1,220 @@
+{
+  "case": "no",
+  "steps": [
+    {
+      "clockMs": 1798311660000,
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "binding": {
+            "computer": "fedcba9876543210fedcba9876543210",
+            "request": "0123456789abcdef0123456789abcdef"
+          },
+          "dedup_key": "0123456789abcdef0123456789abcdef",
+          "default": "wait",
+          "facts": [
+            {
+              "label": "This computer",
+              "value": "Studio, back in your account since 26 December"
+            },
+            {
+              "label": "Couldn't reach",
+              "value": "Laptop, Server"
+            },
+            {
+              "label": "What can happen",
+              "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+            }
+          ],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+              "effect": "grant",
+              "id": "use",
+              "label": "Use them now"
+            },
+            {
+              "detail": "Fonsos on Studio ask you each time until then",
+              "effect": "decline",
+              "id": "wait",
+              "label": "Wait for the others"
+            }
+          ],
+          "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+          "require_presence": true,
+          "scope": {
+            "operation": "shared_permissions.use"
+          },
+          "target": {
+            "kind": "computer",
+            "label": "Studio"
+          },
+          "title": "Use the permissions for all your computers again?",
+          "urgency": "normal"
+        }
+      },
+      "route": "module"
+    },
+    {
+      "clockMs": 1798311720000,
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 1798311720000,
+            "answeredChoiceId": "wait",
+            "answeredDevice": "11111111111111111111111111111111",
+            "createdAtMs": 1798311660000,
+            "dedupKey": "0123456789abcdef0123456789abcdef",
+            "default": "wait",
+            "elicitationId": "el_1",
+            "facts": [
+              {
+                "label": "This computer",
+                "value": "Studio, back in your account since 26 December"
+              },
+              {
+                "label": "Couldn't reach",
+                "value": "Laptop, Server"
+              },
+              {
+                "label": "What can happen",
+                "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+              }
+            ],
+            "kind": "consent",
+            "lateExecution": "execute",
+            "materialDamage": true,
+            "noAnswer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+            "onExpiry": "deny",
+            "options": [
+              {
+                "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+                "effect": "grant",
+                "id": "use",
+                "label": "Use them now"
+              },
+              {
+                "detail": "Fonsos on Studio ask you each time until then",
+                "effect": "decline",
+                "id": "wait",
+                "label": "Wait for the others"
+              }
+            ],
+            "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+            "requesterLabel": "reserved:callosum",
+            "requesterName": "Connected Devices",
+            "requirePresence": true,
+            "scope": {
+              "operation": "shared_permissions.use"
+            },
+            "state": "answered",
+            "subject": {
+              "label": "Connected Devices"
+            },
+            "target": {
+              "kind": "computer",
+              "label": "Studio"
+            },
+            "title": "Use the permissions for all your computers again?",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      },
+      "request": {
+        "method": "consent.answer",
+        "params": {
+          "choiceId": "wait",
+          "elicitationId": "el_1"
+        }
+      },
+      "route": "phone"
+    },
+    {
+      "clockMs": 1798311780000,
+      "reply": {
+        "result": {
+          "answered_at_ms": 1798311720000,
+          "answered_choice_id": "wait",
+          "answered_device": "11111111111111111111111111111111",
+          "answered_uptime_ms": 0,
+          "binding": {
+            "computer": "fedcba9876543210fedcba9876543210",
+            "request": "0123456789abcdef0123456789abcdef"
+          },
+          "created_at_ms": 1798311660000,
+          "dedup_key": "0123456789abcdef0123456789abcdef",
+          "default": "wait",
+          "elicitation_id": "el_1",
+          "facts": [
+            {
+              "label": "This computer",
+              "value": "Studio, back in your account since 26 December"
+            },
+            {
+              "label": "Couldn't reach",
+              "value": "Laptop, Server"
+            },
+            {
+              "label": "What can happen",
+              "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+            }
+          ],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+          "on_expiry": "deny",
+          "options": [
+            {
+              "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+              "effect": "grant",
+              "id": "use",
+              "label": "Use them now"
+            },
+            {
+              "detail": "Fonsos on Studio ask you each time until then",
+              "effect": "decline",
+              "id": "wait",
+              "label": "Wait for the others"
+            }
+          ],
+          "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+          "requester_label": "reserved:callosum",
+          "require_presence": true,
+          "scope": {
+            "operation": "shared_permissions.use"
+          },
+          "state": "answered",
+          "subject": {
+            "label": "Connected Devices"
+          },
+          "target": {
+            "kind": "computer",
+            "label": "Studio"
+          },
+          "title": "Use the permissions for all your computers again?",
+          "urgency": "normal"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "module"
+    }
+  ]
+}

@@ -21,6 +21,9 @@ pub(crate) const OUTSIDE_SHARED_PERMISSIONS: &str = "outside_shared_permissions"
 /// computer has read what the others have.
 pub const CATCHING_UP_AFTER_RETURN: &str = "catching_up_after_return";
 
+/// Return nonces that may still have an approval card open, even after the return row ends.
+pub(super) const RETURNED_COMPUTER_CARDS: &str = "returned_computer_cards";
+
 /// Kept in the enrollment state table while the stored device list of the account came after the
 /// last sign-in and every row of it could be read.
 pub(crate) const DEVICE_LIST_IS_WHOLE: &str = "device_list_is_whole";
@@ -61,6 +64,10 @@ pub struct CatchingUp {
     /// New for each return, so that an answer to an earlier one can't be taken for one to this.
     pub nonce: String,
     pub since_ms: u64,
+    #[serde(default)]
+    pub use_anyway: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<ReturnAsked>,
     /// Whether the last device list from the account came after the last sign-in, and every
     /// row of it could be read.
     list_is_known: bool,
@@ -70,6 +77,18 @@ pub struct CatchingUp {
     /// Those from before the removal. Empty in a record of an earlier version.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     known_computers: KnownComputers,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnAsked {
+    Declined,
+}
+
+pub enum ReturnDecision<'a> {
+    Use { device: Option<&'a str> },
+    UseFromCommand,
+    Decline,
 }
 
 /// Whose hub the bus client is connected to.
@@ -147,13 +166,33 @@ pub(super) fn is_outside(conn: &rusqlite::Connection) -> rusqlite::Result<bool> 
 
 fn catching_up(conn: &rusqlite::Connection) -> rusqlite::Result<Option<CatchingUp>> {
     read_field(conn, CATCHING_UP_AFTER_RETURN)?
-        .map(|value| serde_json::from_value(value).map_err(conversion_error))
+        .map(|value| {
+            let state: CatchingUp = serde_json::from_value(value).map_err(conversion_error)?;
+            if state.nonce.len() != 32
+                || !state
+                    .nonce
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(conversion_error(serde::de::Error::custom(
+                    "invalid return nonce",
+                )));
+            }
+            Ok(state)
+        })
         .transpose()
 }
 
 fn write_catching_up(conn: &rusqlite::Connection, state: &CatchingUp) -> rusqlite::Result<()> {
     let value = serde_json::to_value(state).map_err(conversion_error)?;
     write_fields(conn, &[(CATCHING_UP_AFTER_RETURN, value)])
+}
+
+fn returned_computer_cards(conn: &rusqlite::Connection) -> rusqlite::Result<BTreeSet<String>> {
+    read_field(conn, RETURNED_COMPUTER_CARDS)?
+        .map(|value| serde_json::from_value(value).map_err(conversion_error))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 /// The connection's own word on its hub, `connected`, is compared with the certificate pin that
@@ -366,6 +405,8 @@ pub(super) fn end_by_sign_in(
             account_id: outside.still_behind.unwrap_or(outside.account_id),
             nonce: hex::encode(rand::random::<[u8; 16]>()),
             since_ms: now_unix_ms(),
+            use_anyway: false,
+            asked: None,
             list_is_known: false,
             list_came: false,
             known_computers: outside.known_computers,
@@ -443,6 +484,142 @@ impl FedStore {
                 delete(tx, CATCHING_UP_AFTER_RETURN)?;
             }
             Ok(())
+        })
+    }
+
+    /// Record the person's decision only for the return they were asked about. The activity
+    /// row and the yes commit together, so recovering an answer cannot journal it twice.
+    pub fn decide_return(
+        &self,
+        nonce: &str,
+        decision: ReturnDecision<'_>,
+    ) -> Result<bool, StoreError> {
+        let changed = with_maybe_write_transaction(self, |tx| {
+            let Some(mut state) = catching_up(tx)? else {
+                return Ok((false, false));
+            };
+            if is_outside(tx)? || state.nonce != nonce || state.use_anyway {
+                return Ok((false, false));
+            }
+            match decision {
+                ReturnDecision::Decline if state.asked.is_none() => {
+                    state.asked = Some(ReturnAsked::Declined);
+                }
+                ReturnDecision::Decline => return Ok((false, false)),
+                ReturnDecision::Use { .. } if state.asked.is_some() => return Ok((false, false)),
+                ReturnDecision::Use { .. } | ReturnDecision::UseFromCommand => {
+                    let device = match decision {
+                        ReturnDecision::Use { device } => device,
+                        _ => None,
+                    };
+                    state.use_anyway = true;
+                    audit::append_audit_rows_tx(
+                        tx,
+                        &[AuditEvent {
+                            ts_unix_ms: now_unix_ms(),
+                            peer_fingerprint: device.unwrap_or_default().into(),
+                            incarnation: String::new(),
+                            seq: 0,
+                            module: "callosum".into(),
+                            tool: "callosum.shared_permissions_use".into(),
+                            decision: "allowed".into(),
+                            outcome: Some("shared_permissions_used_without_others".into()),
+                            duration_ms: None,
+                            detail: Some("A person let the permissions for all computers count here without waiting for the others.".into()),
+                        }],
+                    )?;
+                }
+            }
+            write_catching_up(tx, &state)?;
+            Ok((true, true))
+        })?;
+        if changed {
+            if !matches!(decision, ReturnDecision::Decline) {
+                self.notify_audit_append(1);
+            }
+            self.management_signals.shared_permissions_changed();
+        }
+        Ok(changed)
+    }
+
+    pub fn returned_computer_cards(&self) -> Result<BTreeSet<String>, StoreError> {
+        self.store.with_read(returned_computer_cards)
+    }
+
+    /// The local date of the return and the signed names for the computers it is waiting for.
+    pub fn returned_computer_card_details(
+        &self,
+        since_ms: u64,
+        computers: &[PublicKey],
+    ) -> Result<((u8, u8), Vec<String>), StoreError> {
+        self.store.with_read(|conn| {
+            let date = conn.query_row(
+                "SELECT CAST(strftime('%d', ?1, 'unixepoch', 'localtime') AS INTEGER),
+                        CAST(strftime('%m', ?1, 'unixepoch', 'localtime') AS INTEGER)",
+                [sql_integer(since_ms / 1000)?],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            // A partial list cannot prove that the computer is alone, but it can still name
+            // computers in the account of the return.
+            let account = read_field(conn, "account_id")?;
+            let in_account = catching_up(conn)?
+                .filter(|state| state.list_came)
+                .is_some_and(|state| {
+                    account.is_some_and(|account| account == state.account_id.as_str())
+                });
+            let fallback = if computers.is_empty() && in_account {
+                account_computers(conn)?
+                    .map(|list| list.others)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let mut query = conn
+                .prepare_cached("SELECT name FROM qr_account_devices WHERE peer_pubkey_hex = ?1")?;
+            let mut names = Vec::new();
+            for computer in computers.iter().chain(&fallback) {
+                if let Some(name) = query
+                    .query_row([computer.to_hex()], |row| row.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                {
+                    names.push(name);
+                }
+            }
+            Ok((date, names))
+        })
+    }
+
+    /// Remember the key before filing: even a lost reply can have left a card open.
+    pub fn remember_returned_computer_card(&self, nonce: &str) -> Result<bool, StoreError> {
+        with_maybe_write_transaction(self, |tx| {
+            let current = catching_up(tx)?.is_some_and(|state| {
+                state.nonce == nonce && !state.use_anyway && state.asked.is_none()
+            });
+            if !current || is_outside(tx)? {
+                return Ok((false, false));
+            }
+            let mut cards = returned_computer_cards(tx)?;
+            let added = cards.insert(nonce.into());
+            if added {
+                let value = serde_json::to_value(cards).map_err(conversion_error)?;
+                write_fields(tx, &[(RETURNED_COMPUTER_CARDS, value)])?;
+            }
+            Ok((true, added))
+        })
+    }
+
+    pub fn forget_returned_computer_card(&self, nonce: &str) -> Result<(), StoreError> {
+        with_maybe_write_transaction(self, |tx| {
+            let mut cards = returned_computer_cards(tx)?;
+            let removed = cards.remove(nonce);
+            if removed && cards.is_empty() {
+                delete(tx, RETURNED_COMPUTER_CARDS)?;
+            } else if removed {
+                let value = serde_json::to_value(cards).map_err(conversion_error)?;
+                write_fields(tx, &[(RETURNED_COMPUTER_CARDS, value)])?;
+            }
+            Ok(((), removed))
         })
     }
 

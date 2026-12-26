@@ -445,6 +445,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::REMOVED_FROM_ACCOUNT
                     | super::OUTSIDE_SHARED_PERMISSIONS
                     | super::CATCHING_UP_AFTER_RETURN
+                    | super::shared_permissions::RETURNED_COMPUTER_CARDS
                     | super::DEVICE_LIST_IS_WHOLE
                     | super::waiting_notices::WAITING_NOTICES
                     | super::instance::STORE_INSTANCE

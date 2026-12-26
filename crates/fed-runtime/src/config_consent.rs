@@ -210,6 +210,11 @@ pub struct ConfigPlanSupport {
 /// uses [`ManagementService`]; tests script the replies.
 #[async_trait::async_trait]
 pub trait ModuleService: Send + Sync {
+    /// Whether this registration can file a returned-computer card with no deadline.
+    async fn returned_computer_cards(&self) -> bool {
+        false
+    }
+
     /// What this Approvals registration supports on a `config_plan` card.
     async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
         Some(ConfigPlanSupport::default())
@@ -250,25 +255,35 @@ impl ManagementService {
             ..Self::new(client, CINGULATE)
         }
     }
+
+    async fn provides<const N: usize>(&self, capabilities: [&str; N]) -> Option<[bool; N]> {
+        self.catalog
+            .as_ref()?
+            .running_module_provides(self.module, capabilities)
+            .await
+    }
 }
 
 #[async_trait::async_trait]
 impl ModuleService for ManagementService {
+    async fn returned_computer_cards(&self) -> bool {
+        self.provides(["card-requester-callosum/v1", "consent-no-expiry/v1"])
+            .await
+            == Some([true, true])
+    }
+
     async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
-        let Some(catalog) = &self.catalog else {
+        if self.catalog.is_none() {
             return Some(ConfigPlanSupport::default());
-        };
-        let [local_answers, files, texts, no_expiry, get_by_key] = catalog
-            .running_module_provides(
-                self.module,
-                [
-                    LOCAL_CONFIG_PLAN_CAPABILITY,
-                    CONFIG_PLAN_FILES_CAPABILITY,
-                    CONFIG_PLAN_TEXTS_CAPABILITY,
-                    CONFIG_PLAN_NO_EXPIRY_CAPABILITY,
-                    GET_BY_KEY_CAPABILITY,
-                ],
-            )
+        }
+        let [local_answers, files, texts, no_expiry, get_by_key] = self
+            .provides([
+                LOCAL_CONFIG_PLAN_CAPABILITY,
+                CONFIG_PLAN_FILES_CAPABILITY,
+                CONFIG_PLAN_TEXTS_CAPABILITY,
+                CONFIG_PLAN_NO_EXPIRY_CAPABILITY,
+                GET_BY_KEY_CAPABILITY,
+            ])
             .await?;
         Some(ConfigPlanSupport {
             local_answers,

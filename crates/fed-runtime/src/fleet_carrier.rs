@@ -10,6 +10,7 @@ mod membership;
 mod protocol;
 mod publish;
 mod reading;
+mod returned_card;
 mod service_reads;
 mod settings;
 mod status;
@@ -38,6 +39,9 @@ pub use management::{
     STATUS, STATUS_WATCH,
 };
 pub(crate) use membership::ENTORHINAL_MODULE;
+pub use returned_card::{
+    handle_shared_permissions_use, COMMAND_WARNING as SHARED_PERMISSIONS_USE_WARNING,
+};
 pub use service_reads::Reads;
 
 const ROLE: &str = "fleet-guard/v1";
@@ -411,6 +415,7 @@ pub struct FleetCarrier {
     /// What the person's computers say to each other in the result bucket, known only
     /// while a watch is live.
     lines: Mutex<Option<catch_up::Lines>>,
+    returned_card: returned_card::ReturnedCard,
     /// The computers whose line about their service is broken now.
     broken_reads: Mutex<std::collections::BTreeSet<String>>,
     /// The newest name that each guard gave to a question for all its records,
@@ -458,6 +463,7 @@ impl FleetCarrier {
         dispatch: Arc<ConsumerDispatchShared>,
         entorhinal_catalog: watch::Receiver<Option<Value>>,
         daemon: subc_client_rs::ModuleHandle,
+        approvals: Arc<dyn crate::config_consent::ModuleService>,
     ) -> Arc<Self> {
         let hub = dispatch
             .bus_consumer()
@@ -489,6 +495,7 @@ impl FleetCarrier {
             delivering: Mutex::default(),
             hub_keys: Mutex::default(),
             lines: Mutex::default(),
+            returned_card: returned_card::ReturnedCard::new(approvals),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),

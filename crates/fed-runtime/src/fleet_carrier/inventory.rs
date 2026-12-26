@@ -112,6 +112,41 @@ impl Inventory {
         self.delivering = delivering;
     }
 
+    /// Keep a disconnected guard lane in order. A previous cut can still have work to do, and
+    /// removals kept on disk matter even when this run has not read a hub yet.
+    pub(super) fn resume_without_hub(&mut self, lease: &FleetLease, kept: Vec<BucketEntry>) {
+        if self.generation != lease.generation {
+            self.slots.clear();
+            self.generation = lease.generation;
+        }
+        for entry in kept {
+            self.apply(entry);
+        }
+        for slot in self.slots.values_mut().flatten() {
+            slot.in_cut = true;
+        }
+        // The absence of a connection says nothing about which records left the hub.
+        self.prune = false;
+    }
+
+    pub(super) fn return_grants(&self) -> Vec<Vec<u8>> {
+        self.slots
+            .values()
+            .flatten()
+            .filter_map(|slot| {
+                let checked = slot
+                    .checked
+                    .as_ref()
+                    .filter(|checked| checked.outcome == "deliver")?;
+                let grant = checked
+                    .record
+                    .as_ref()
+                    .filter(|record| record.kind == Kind::Grant)?;
+                Some(grant.canonical.clone())
+            })
+            .collect()
+    }
+
     /// Start from a fresh cut, keeping what was already checked in it.
     pub(super) fn load(&mut self, lease: &FleetLease, entries: Vec<BucketEntry>) {
         let mut known = std::mem::take(&mut self.slots);

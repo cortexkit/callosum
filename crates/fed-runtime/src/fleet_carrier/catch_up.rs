@@ -1,11 +1,11 @@
 //! When a guard may hear that it has all records.
 //!
-//! `fleet.records_caught_up` lets a guard's permissions count again after a pause, so it has to
-//! mean that nothing which was taken away elsewhere can still be missing here. While this
-//! computer stands outside the shared permissions nothing is said. After its return a reading of
-//! the record bucket (a "cut" in this module) counts only if the hub certainly has what the other
-//! computers did meanwhile. No hub has that by itself: this computer's own hub is as old as its
-//! removal, and the owner of another hub can have been away as well.
+//! `fleet.records_caught_up` lets a guard's permissions count again after a pause. Unless the
+//! person chooses to use them anyway, it means no change from the other computers is missing.
+//! While this computer stands outside the shared permissions nothing is said. After its return a
+//! reading of the record bucket (a "cut" in this module) counts only if the hub certainly has what
+//! the other computers did meanwhile. No hub has that by itself: this computer's own hub is as old
+//! as its removal, and the owner of another hub can have been away as well.
 //!
 //! So the returned computer asks for it with a line in the result bucket of the hub that it
 //! reads, `catch-up.<its box id>`, and each other computer answers there with
@@ -45,7 +45,7 @@ const CHECK_OUTSIDE: Duration = Duration::from_secs(60);
 /// The pause before another try to put everything on the hub for a returned computer.
 const LINES_RETRY: Duration = Duration::from_secs(30);
 /// How long a returned computer waits before people are told what it waits for.
-const TELL_PEOPLE_AFTER_MS: u64 = 10 * 60 * 1000;
+pub(super) const TELL_PEOPLE_AFTER_MS: u64 = 10 * 60 * 1000;
 
 const WAITS_FOR_OTHERS: &str = "This computer was away from your account. Permissions for all your computers count here again once it has heard from the others. Turn them on, and update CortexKit on them.";
 
@@ -66,6 +66,15 @@ impl Footing {
         Some(&state.nonce)
     }
 
+    pub(super) fn use_anyway(&self) -> bool {
+        !self.standing.outside
+            && self
+                .standing
+                .catching_up
+                .as_ref()
+                .is_some_and(|state| state.use_anyway)
+    }
+
     /// Whether a cut that began on this footing can go on, given how things are now. If not, a
     /// fresh one has to begin: guards that already heard "caught up" have to hear it again after
     /// a return, a cut of one hub says nothing about another one, and only a cut that begins
@@ -84,7 +93,7 @@ impl Footing {
     pub(super) fn allows_caught_up(&self, now: &Self) -> bool {
         self.carries(now)
             && !now.standing.outside
-            && (now.nonce().is_none() || now.answers.is_some())
+            && (now.nonce().is_none() || now.answers.is_some() || now.use_anyway())
     }
 
     /// Whether `machine`, this computer, may tell another one that its records are on the hub.
@@ -559,12 +568,23 @@ impl FleetCarrier {
     /// One line for people if this computer has waited for its other computers for a while. That
     /// isn't a fault: the person took it out of the account and brought it back.
     pub async fn waits_for_other_computers(self: &Arc<Self>) -> Option<&'static str> {
-        let lease = self.active()?;
-        let link = self.bucket.as_ref()?.link(&lease.id);
-        let footing = self.read_footing(link).await.ok()?;
-        let since = footing.standing.catching_up?.since_ms;
-        let waits = footing.answers.is_none()
-            && fed_core::time::now_ms().saturating_sub(since) >= TELL_PEOPLE_AFTER_MS;
-        waits.then_some(WAITS_FOR_OTHERS)
+        let footing = self.current_footing().await.ok()?;
+        let state = footing.standing.catching_up.as_ref()?;
+        let waits = super::returned_card::waiting(&footing).is_some()
+            && fed_core::time::now_ms().saturating_sub(state.since_ms) >= TELL_PEOPLE_AFTER_MS;
+        waits.then(|| {
+            if self.returned_card.is_open(&state.nonce) {
+                super::returned_card::WAITS_WITH_CARD
+            } else {
+                WAITS_FOR_OTHERS
+            }
+        })
+    }
+
+    pub(super) async fn current_footing(self: &Arc<Self>) -> Result<Footing, String> {
+        let link = self
+            .active()
+            .and_then(|lease| self.bucket.as_ref()?.link(&lease.id));
+        self.read_footing(link).await
     }
 }
