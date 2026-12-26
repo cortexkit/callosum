@@ -1501,7 +1501,10 @@ fn trust_export_and_import_keep_departed_computers_fleet_record_keys() {
 
 /// A store that serves, is signed in to an account, and has these devices paired. The account's
 /// list names them.
-fn serving_store_with(label: &str, devices: &[PublicKey]) -> (std::path::PathBuf, FedStore, String) {
+fn serving_store_with(
+    label: &str,
+    devices: &[PublicKey],
+) -> (std::path::PathBuf, FedStore, String) {
     let dir = temp_dir(label);
     let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
     enroll_for_restore_hold(&store);
