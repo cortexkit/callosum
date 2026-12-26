@@ -216,6 +216,18 @@ pub trait ControlHooks: Send + Sync {
         self.terminal(account, TerminalReason::DeviceRemoved).await
     }
 
+    /// As [`Self::device_removed`], and the service said that another computer took
+    /// this one's place. Called instead of it, and only on a computer. By default
+    /// it's an ordinary removal.
+    async fn device_replaced(
+        &self,
+        account: &str,
+        bearer: &str,
+        _by: &crate::renewal::ReplacedBy,
+    ) -> bool {
+        self.device_removed(account, bearer).await
+    }
+
     /// Read pending device-joined acknowledgments in publication order.
     async fn ack_outbox(&self) -> Result<Vec<String>, ControlError> {
         Ok(Vec::new())
@@ -365,12 +377,14 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         let left = match withdrawal {
                             Withdrawal::SignedOut => true,
                             Withdrawal::Removed(credential) => {
-                                self.host
-                                    .device_removed(
-                                        &credential.account_id,
-                                        &credential.device_token,
-                                    )
-                                    .await
+                                let account = &credential.account_id;
+                                let bearer = &credential.device_token;
+                                match &credential.replaced_by {
+                                    Some(by) => {
+                                        self.host.device_replaced(account, bearer, by).await
+                                    }
+                                    None => self.host.device_removed(account, bearer).await,
+                                }
                             }
                         };
                         if left {

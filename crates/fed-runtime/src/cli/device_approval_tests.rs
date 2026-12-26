@@ -4930,7 +4930,7 @@ mod join_flow {
         fn removed_with_saved_join(h: &Harness, machine: &str) {
             let old = token(&h.device, ACCOUNT, TOKEN_ID);
             sign_in(h, old);
-            assert!(h.context.secrets.sign_out_removed_computer(old));
+            assert!(h.context.secrets.sign_out_removed_computer(old, None));
             seed_pending(h, machine);
         }
 
@@ -5082,7 +5082,7 @@ mod join_flow {
             assert_eq!(detail, json!({"reason": "already_joined"}));
 
             let secrets = &h.context.secrets;
-            secrets.sign_out_removed_computer(old);
+            secrets.sign_out_removed_computer(old, None);
             // A saved join of another account doesn't concern the kept key.
             let mut other = seed_pending(&h, &ed25519_hex(6));
             other.enrollment.account = "01ARZ3NDEKTSV4RRFFQ69G5FB1".into();

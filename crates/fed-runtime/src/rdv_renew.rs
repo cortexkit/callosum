@@ -437,6 +437,244 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn replaced_by_member_is_lenient_and_never_hides_a_removal() {
+        use cortexkit_fed_client::renewal::{ReplacedBy, TerminalReason};
+        use probes::Failure;
+
+        let cases = [
+            (serde_json::json!({"error": "device_removed"}), None),
+            (
+                serde_json::json!({"error": "device_removed", "replaced_by": {"name": "Studio", "at_ms": "1798286400000"}}),
+                Some(ReplacedBy {
+                    name: Some("Studio".into()),
+                    at_ms: 1_798_286_400_000,
+                }),
+            ),
+            (
+                serde_json::json!({"error": "device_removed", "replaced_by": {"at_ms": "1798286400000"}}),
+                Some(ReplacedBy {
+                    name: None,
+                    at_ms: 1_798_286_400_000,
+                }),
+            ),
+            (
+                serde_json::json!({"error": "device_removed", "replaced_by": {"name": null, "at_ms": "1798286400000"}}),
+                Some(ReplacedBy {
+                    name: None,
+                    at_ms: 1_798_286_400_000,
+                }),
+            ),
+            (
+                serde_json::json!({"error": "device_removed", "replaced_by": {"name": "Stu\u{200b}dio\u{202e}\n", "at_ms": "1798286400000"}}),
+                Some(ReplacedBy {
+                    name: Some("Studio".into()),
+                    at_ms: 1_798_286_400_000,
+                }),
+            ),
+            (
+                serde_json::json!({"error": "device_removed", "replaced_by": {"name": " \u{200b} ", "at_ms": "1798286400000"}}),
+                Some(ReplacedBy {
+                    name: None,
+                    at_ms: 1_798_286_400_000,
+                }),
+            ),
+        ];
+        for (body, expected) in cases {
+            for challenge in [true, false] {
+                let parsed = probes::parse_wire_reply(reply(401, body.clone()), challenge);
+                assert_eq!(parsed, Some(Failure::Removed(expected.clone())), "{body}");
+            }
+            // Even with the member present or broken, renewal stops as a removal.
+            let h = Harness::new(-1);
+            h.http.push(Ok(reply(401, body)));
+            assert_eq!(h.renewal.check(true).await, CheckOutcome::Terminal);
+            assert_eq!(
+                h.renewal.terminal_reason(),
+                Some(TerminalReason::DeviceRemoved)
+            );
+        }
+
+        // A member that can't be read is a plain removal, never an unreadable answer.
+        let broken_members = [
+            serde_json::Value::Null,
+            serde_json::json!("Studio"),
+            serde_json::json!(42),
+            serde_json::json!([]),
+            serde_json::json!(true),
+            serde_json::json!({"name": "Studio"}),
+            serde_json::json!({"name": "Studio", "at_ms": 1_798_286_400_000u64}),
+            serde_json::json!({"name": "Studio", "at_ms": "abc"}),
+            serde_json::json!({"name": "Studio", "at_ms": ""}),
+            serde_json::json!({"name": "Studio", "at_ms": "-5"}),
+            serde_json::json!({"name": "Studio", "at_ms": "01798286400000"}),
+            serde_json::json!({"name": "Studio", "at_ms": "99999999999999999999999999"}),
+            serde_json::json!({"name": 123, "at_ms": "1798286400000"}),
+            serde_json::json!({"name": {"a": 1}, "at_ms": "1798286400000"}),
+        ];
+        for member in broken_members {
+            let body = serde_json::json!({"error": "device_removed", "replaced_by": member});
+            for challenge in [true, false] {
+                assert_eq!(
+                    probes::parse_wire_reply(reply(401, body.clone()), challenge),
+                    Some(Failure::Removed(None)),
+                    "{body}"
+                );
+            }
+            let h = Harness::new(-1);
+            h.http.push(Ok(reply(401, body)));
+            assert_eq!(h.renewal.check(true).await, CheckOutcome::Terminal);
+            assert_eq!(
+                h.renewal.terminal_reason(),
+                Some(TerminalReason::DeviceRemoved)
+            );
+        }
+
+        // `replaced_by` only belongs to 401 device_removed.
+        let member = serde_json::json!({"name": "Studio", "at_ms": "1798286400000"});
+        assert_eq!(
+            probes::parse_wire_reply(
+                reply(
+                    401,
+                    serde_json::json!({"error": "revoked", "replaced_by": member})
+                ),
+                true,
+            ),
+            Some(Failure::Terminal("revoked".into()))
+        );
+        assert!(matches!(
+            probes::parse_wire_reply(
+                reply(
+                    500,
+                    serde_json::json!({"error": "device_removed", "replaced_by": member})
+                ),
+                true,
+            ),
+            Some(Failure::Retry { .. })
+        ));
+
+        // Standing check (asked once on a refused connection or before a join) carries it too.
+        let h = Harness::new(10 * DAY_MS as i64);
+        h.http.push(Ok(reply(
+            401,
+            serde_json::json!({"error": "device_removed", "replaced_by": {"name": "Studio", "at_ms": "1798286400000"}}),
+        )));
+        match h.renewal.standing().await {
+            cortexkit_fed_client::renewal::CredentialStanding::Removed(checked) => {
+                assert_eq!(
+                    checked.replaced_by,
+                    Some(ReplacedBy {
+                        name: Some("Studio".into()),
+                        at_ms: 1_798_286_400_000
+                    })
+                );
+                assert_eq!(checked.device_token, h.original.device_token);
+            }
+            other => panic!("expected Removed standing, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_replaces_pretag_removal_replies_replay_through_production() {
+        use cortexkit_fed_client::renewal::{ReplacedBy, TerminalReason};
+        use probes::Failure;
+        use sha2::Digest;
+
+        let json_bytes =
+            include_bytes!("../../../test-vectors/device-replaces-pretag/device-replaces.json");
+        let sums = include_str!("../../../test-vectors/device-replaces-pretag/SHA256SUMS");
+        assert_eq!(
+            sums.trim(),
+            format!(
+                "{:x}  device-replaces.json",
+                sha2::Sha256::digest(json_bytes)
+            )
+        );
+        let entries: Vec<serde_json::Value> = serde_json::from_slice(json_bytes).unwrap();
+        assert_eq!(entries.len(), 14, "14 recorded requests");
+
+        let renewal_removed: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["request"]["method"] == "POST"
+                    && matches!(
+                        entry["request"]["path"].as_str(),
+                        Some("/v1/device/token/renew/challenge" | "/v1/device/token/renew")
+                    )
+                    && entry["reply"]["status"] == 401
+            })
+            .collect();
+        assert_eq!(
+            renewal_removed.len(),
+            5,
+            "all device_removed replies counted"
+        );
+
+        let expected = [
+            (
+                "old_asks_for_a_challenge",
+                true,
+                Some(("Studio", 1_800_000_000_000u64)),
+            ),
+            ("old_renews", false, Some(("Studio", 1_800_000_000_000u64))),
+            ("old_with_an_older_token", true, None),
+            ("removed_and_not_replaced", true, None),
+            (
+                "old_asks_again",
+                true,
+                Some(("Spare", 1_800_003_600_000u64)),
+            ),
+        ];
+        let mut with_member = 0;
+        for (name, challenge_step, expected_member) in expected {
+            let entry = renewal_removed
+                .iter()
+                .find(|entry| entry["name"] == name)
+                .unwrap_or_else(|| panic!("sample {name} missing"));
+            let step_is_challenge = entry["request"]["path"] == "/v1/device/token/renew/challenge";
+            assert_eq!(step_is_challenge, challenge_step, "{name} route");
+            let raw_body = entry["reply"]["body"].as_str().unwrap();
+            let member: Option<ReplacedBy> = expected_member.map(|(name, at_ms)| {
+                with_member += 1;
+                ReplacedBy {
+                    name: Some(name.to_owned()),
+                    at_ms,
+                }
+            });
+            let wire = || HttpReply {
+                status: 401,
+                retry_after_s: None,
+                body: raw_body.as_bytes().to_vec(),
+            };
+            assert_eq!(
+                probes::parse_wire_reply(wire(), challenge_step),
+                Some(Failure::Removed(member.clone())),
+                "parser: {name}"
+            );
+
+            // And through a real renewal engine's exchange on the route it arrived on.
+            let h = Harness::new(-1);
+            if !challenge_step {
+                h.http.push(Ok(challenge()));
+            }
+            h.http.push(Ok(wire()));
+            assert_eq!(
+                h.renewal.check(true).await,
+                CheckOutcome::Terminal,
+                "{name}"
+            );
+            assert_eq!(
+                h.renewal.terminal_reason(),
+                Some(TerminalReason::DeviceRemoved),
+                "{name}"
+            );
+            if let Some(member) = member {
+                assert_eq!(member.name.as_deref(), expected_member.map(|(n, _)| n));
+            }
+        }
+        assert_eq!(with_member, 3, "three with replaced_by, two without");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn conflict_refetches_challenge_and_is_bounded() {
         for code in ["challenge_expired", "challenge_spent"] {
             let harness = Harness::new(-1);
@@ -1540,9 +1778,8 @@ pub(crate) mod tests {
             let label = format!("{} / {name}", vector["step"]);
             let expected = match name {
                 "accepted" => None,
-                "device_removed" | "account_not_active" | "signature_invalid" => {
-                    Some(Failure::Terminal(name.into()))
-                }
+                "device_removed" => Some(Failure::Removed(None)),
+                "account_not_active" | "signature_invalid" => Some(Failure::Terminal(name.into())),
                 "auth_failed" | "revoked" if challenge_step => Some(Failure::Terminal(name.into())),
                 // Bearer failures are terminal during challenge issuance. On renew
                 // they remain unknown refusals: preserve the token and back off.
@@ -1597,7 +1834,7 @@ pub(crate) mod tests {
             let outcome = h.renewal.check(true).await;
             let count = h.http.count();
             match expected {
-                Some(Failure::Terminal(_)) => {
+                Some(Failure::Terminal(_) | Failure::Removed(_)) => {
                     assert_eq!(
                         outcome,
                         CheckOutcome::Terminal,

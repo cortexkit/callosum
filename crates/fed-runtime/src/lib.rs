@@ -70,6 +70,10 @@ pub const PUSH_TARGETS_READ_OPERATION: &str = "callosum.push_targets_read";
 pub const PEER_KEYS_WATCH_OPERATION: &str = "callosum.peer_keys_watch";
 pub const PAIRED_DEVICES_READ_OPERATION: &str = "callosum.paired_devices_read";
 pub const PAIRED_DEVICES_WATCH_OPERATION: &str = "callosum.paired_devices_watch";
+/// Local-only operations for whether this computer was replaced (`replacement/v1`).
+pub const REPLACEMENT_READ_OPERATION: &str = "callosum.replacement_read";
+pub const REPLACEMENT_WATCH_OPERATION: &str = "callosum.replacement_watch";
+pub const REPLACEMENT_KEEP_OPERATION: &str = "callosum.replacement_keep";
 pub const REMOTE_PROVIDERS_READ_OPERATION: &str = "callosum.remote_providers_read";
 pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_watch";
 
@@ -138,6 +142,7 @@ pub mod reachability;
 mod recovery;
 pub mod reexport;
 pub mod remote_providers;
+pub mod replacement;
 pub mod roster;
 pub mod runtime;
 pub mod secret_ops;
@@ -275,6 +280,11 @@ mod logger_name_tests {
             "reachability.rs",
             include_str!("reachability.rs"),
             "reachability",
+        ),
+        (
+            "replacement.rs",
+            include_str!("replacement.rs"),
+            "replacement",
         ),
         (
             "fed-client/recovery.rs",

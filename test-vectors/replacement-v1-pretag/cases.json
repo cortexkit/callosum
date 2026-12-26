@@ -1,0 +1,192 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:engram",
+      "name": "read_null",
+      "reply": {
+        "replacement": null
+      },
+      "request": {
+        "method": "callosum.replacement_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "read_replaced_named",
+      "reply": {
+        "replacement": {
+          "at_ms": 1798286400000,
+          "by": "Studio",
+          "id": "9f8405f81a72fafbba4d45fb33404834",
+          "state": "replaced"
+        }
+      },
+      "request": {
+        "method": "callosum.replacement_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "keep_accepted",
+      "reply": {
+        "replacement": {
+          "at_ms": 1798286400000,
+          "by": "Studio",
+          "id": "9f8405f81a72fafbba4d45fb33404834",
+          "state": "kept"
+        }
+      },
+      "request": {
+        "method": "callosum.replacement_keep",
+        "params": {
+          "id": "9f8405f81a72fafbba4d45fb33404834"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "read_kept",
+      "reply": {
+        "replacement": {
+          "at_ms": 1798286400000,
+          "by": "Studio",
+          "id": "9f8405f81a72fafbba4d45fb33404834",
+          "state": "kept"
+        }
+      },
+      "request": {
+        "method": "callosum.replacement_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:engram",
+      "name": "read_replaced_without_name",
+      "reply": {
+        "replacement": {
+          "at_ms": 1798286460000,
+          "id": "742033eb583fa53b346977c61420e9c3",
+          "state": "replaced"
+        }
+      },
+      "request": {
+        "method": "callosum.replacement_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:prefrontal",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.replacement_keep requires a direct caller"
+      },
+      "name": "keep_refused_module_caller",
+      "request": {
+        "method": "callosum.replacement_keep",
+        "params": {
+          "id": "9f8405f81a72fafbba4d45fb33404834"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_bad_request",
+        "detail": {
+          "reason": "not_current"
+        },
+        "message": "id does not name this computer's current replacement"
+      },
+      "name": "keep_refused_other_id",
+      "request": {
+        "method": "callosum.replacement_keep",
+        "params": {
+          "id": "00000000000000000000000000000000"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_bad_request",
+        "detail": {
+          "reason": "invalid_id"
+        },
+        "message": "id must be 32 lowercase hex characters"
+      },
+      "name": "keep_refused_malformed_id",
+      "request": {
+        "method": "callosum.replacement_keep",
+        "params": {
+          "id": "not-hex"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "detail": {
+          "reason": "declined"
+        },
+        "message": "You declined. No change was made."
+      },
+      "name": "keep_refused_declined_confirmation",
+      "request": {
+        "method": "callosum.replacement_keep",
+        "params": {
+          "id": "9f8405f81a72fafbba4d45fb33404834"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "keep_accepted_after_decline",
+      "reply": {
+        "replacement": {
+          "at_ms": 1798286400000,
+          "by": "Studio",
+          "id": "9f8405f81a72fafbba4d45fb33404834",
+          "state": "kept"
+        }
+      },
+      "request": {
+        "method": "callosum.replacement_keep",
+        "params": {
+          "id": "9f8405f81a72fafbba4d45fb33404834"
+        }
+      }
+    }
+  ],
+  "version": "replacement-v1-pretag",
+  "watch": {
+    "caller": "reserved:engram",
+    "notices": [
+      {
+        "replacement": null
+      },
+      {
+        "replacement": {
+          "at_ms": 1798286400000,
+          "by": "Studio",
+          "id": "9f8405f81a72fafbba4d45fb33404834",
+          "state": "replaced"
+        }
+      },
+      {
+        "replacement": {
+          "at_ms": 1798286400000,
+          "by": "Studio",
+          "id": "9f8405f81a72fafbba4d45fb33404834",
+          "state": "kept"
+        }
+      }
+    ],
+    "request": {
+      "method": "callosum.replacement_watch",
+      "params": {}
+    }
+  }
+}

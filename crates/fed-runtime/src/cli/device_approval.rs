@@ -886,6 +886,7 @@ pub(crate) fn daemon_remove(
                 &cortexkit_fed_client::renewal::CheckedCredential {
                     account_id: account.clone(),
                     device_token: token.clone(),
+                    replaced_by: None,
                 },
                 crate::secret_source::SignedOut::DeviceRemoved,
             );

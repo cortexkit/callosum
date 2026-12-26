@@ -2509,4 +2509,20 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // Records that this computer was replaced by another computer of its account.
+    // Unlike the sign-out record, it survives a new sign-in and stays out of trust
+    // backups, until the person keeps this computer as a new one or a newer
+    // replacement arrives.
+    Migration {
+        version: REPLACEMENT_SCHEMA,
+        statements: "
+            CREATE TABLE replacements (
+                id TEXT PRIMARY KEY,
+                by_name TEXT,
+                at_ms INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('replaced', 'kept'))
+            ) WITHOUT ROWID;
+            CREATE INDEX replacements_at_ms ON replacements (at_ms DESC);
+        ",
+    },
 ];

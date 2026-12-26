@@ -22,6 +22,7 @@ mod help;
 mod hub_join;
 mod introduce;
 mod join;
+mod keep_as_new;
 pub(crate) mod qr_pair;
 mod remote_pair_ops;
 mod secret_ops;
@@ -160,6 +161,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "remote-pair" => remote_pair_ops::run(args),
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "use-shared-permissions" => cmd_use_shared_permissions(args),
+        "keep-as-new" => keep_as_new::run(args, json),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
         "introduce" => introduce::run(args),

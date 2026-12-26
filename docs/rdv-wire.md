@@ -588,6 +588,39 @@ signing key until its next sign-in and refuses another key for the same account
 (§2.2). A sign-in installed in the meantime is never ended by an answer about the
 old one, even in the same account.
 
+**Replacement.** A `401 device_removed` answer on either renewal route
+(`POST /v1/device/token/renew/challenge` or `POST /v1/device/token/renew`) may
+carry an optional member `"replaced_by": {"name": "Studio", "at_ms": "1798286400000"}`.
+`at_ms` is a decimal string, as every number of the service; `name` is optional.
+Only the removed computer's last token gets `replaced_by`, and only when another
+computer of the account took its place; an older token, a plain removal and an
+account without a name for that computer omit it (or omit `name`). A client
+reads `replaced_by` leniently: a missing member, or one that can't be read (for
+example `at_ms` not a decimal string), means a plain removal, exactly as today,
+and never makes the answer unreadable. The name, when present, is filtered for
+display as other names from outside are filtered (`display_safe`, with a blank
+result treated as no name).
+
+A computer that gets a readable `replaced_by` signs itself out exactly as for
+any `device_removed`, and records the replacement in its store **in the same
+transaction as its sign-out record** — either both are written or neither is.
+The replacement row holds `id` (32 lowercase hex characters, computed locally
+as the first 32 hex characters of SHA-256 over the UTF-8 bytes
+`ck-replacement|v1|<x25519_pubkey_hex of this computer>|<at_ms as decimal>`;
+readers treat `id` as opaque), optional `by` (the filtered name), `at_ms`
+(number) and `state` (`replaced` or `kept`). Unlike the sign-out record, it
+survives restarts, a new sign-in, a pairing and a change of account, and it is
+in no trust export (a trust import leaves a local row alone). Order is by the
+service's `at_ms`: a reader may compare two `at_ms` with each other, but never
+with a time of its own clock. The newest row counts, hearing the same `at_ms` again adds no row and never
+turns `kept` back to `replaced`, and a newer `at_ms` adds a new row with a new
+`id` and `state: "replaced"` (an older `at_ms` is ignored). A direct caller can
+turn the present row to `kept` after confirming it is them. The local
+operations that expose and keep this state are in `push-wire.md` ("Whether
+this computer was replaced"). Recorded service replies with and without
+`replaced_by` are in
+[`device-replaces-pretag`](../test-vectors/device-replaces-pretag/README.md).
+
 **Vectors.** The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs
 the client's production exchange, transcript and signature builder, HTTP
 transport, reply parser and renewal actions against

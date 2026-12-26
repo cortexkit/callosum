@@ -121,6 +121,12 @@ pub use enrollment::{
 };
 pub use enrollment::{DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
 
+#[path = "store/replacement.rs"]
+mod replacement;
+pub use replacement::{
+    replacement_id, KeepReplacement, NewReplacement, Replacement, ReplacementState,
+};
+
 #[path = "store/shared_permissions.rs"]
 mod shared_permissions;
 pub use shared_permissions::CATCHING_UP_AFTER_RETURN;
@@ -173,6 +179,7 @@ const OUTSIDE_SHARED_PERMISSIONS_SCHEMA: u32 = 113;
 const FLEET_REMOVALS_SCHEMA: u32 = 114;
 const FLEET_REVOKE_REFUSED_SCHEMA: u32 = 115;
 const UNPAIRED_COMPUTERS_SCHEMA: u32 = 116;
+const REPLACEMENT_SCHEMA: u32 = 117;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -559,6 +566,9 @@ const DERIVED_TABLES: &[&str] = &[
     "rdv_tombstone_revision",
     "device_configuration_state",
     "sqlite_sequence",
+    // Whether this computer was replaced belongs to this computer alone. A trust
+    // import brings another computer's pairings, and must neither carry nor clear it.
+    "replacements",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
@@ -791,6 +801,10 @@ struct SharedLeaseFile {
 #[cfg(test)]
 #[path = "store/store_import_gate_tests.rs"]
 mod import_gate_tests;
+
+#[cfg(test)]
+#[path = "store/replacement_tests.rs"]
+mod replacement_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RosterJournalEntry {

@@ -13,6 +13,7 @@ use cortexkit_fed_client::control::{
     CandidateAdvertisement, ControlClient, ControlCredential, ControlCredentials, ControlError,
     ControlHooks, ControlStatus, RegistryUpdate, RegistryUpdateView, RelayControlError,
 };
+use cortexkit_fed_client::renewal::ReplacedBy;
 use fed_core::time::now_ms as unix_now_ms;
 use fed_core::{
     identity::PublicKey,
@@ -304,6 +305,32 @@ impl CallosumControl<'_> {
     fn account_online(&self) -> &AccountOnline {
         &self.shared.store.management_signals.account_online
     }
+
+    /// Whether no credential is left afterwards.
+    async fn sign_out_removed_computer(
+        &self,
+        bearer: &str,
+        replaced_by: Option<ReplacedBy>,
+    ) -> bool {
+        let Ok(secrets) = self.shared.secrets() else {
+            return false;
+        };
+        let health = Arc::clone(&self.shared.health);
+        let bearer = bearer.to_owned();
+        crate::blocking::run_blocking("removed computer sign-out", move || {
+            if secrets.sign_out_removed_computer(&bearer, replaced_by.as_ref()) {
+                health.set_rendezvous(RendezvousHealth::DeviceRemoved);
+            }
+            // The local operation that found the removal may have signed out
+            // already. A newer sign-in keeps its connection.
+            matches!(secrets.optional_authentication_credential(), Ok(None))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(target: "rdv-control", %error, "could not sign out the removed computer");
+            false
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -363,24 +390,12 @@ impl ControlHooks for CallosumControl<'_> {
     }
 
     async fn device_removed(&self, _account: &str, bearer: &str) -> bool {
-        let Ok(secrets) = self.shared.secrets() else {
-            return false;
-        };
-        let health = Arc::clone(&self.shared.health);
-        let bearer = bearer.to_owned();
-        crate::blocking::run_blocking("removed computer sign-out", move || {
-            if secrets.sign_out_removed_computer(&bearer) {
-                health.set_rendezvous(RendezvousHealth::DeviceRemoved);
-            }
-            // The local operation that found the removal may have signed out
-            // already. A newer sign-in keeps its connection.
-            matches!(secrets.optional_authentication_credential(), Ok(None))
-        })
-        .await
-        .unwrap_or_else(|error| {
-            tracing::error!(target: "rdv-control", %error, "could not sign out the removed computer");
-            false
-        })
+        self.sign_out_removed_computer(bearer, None).await
+    }
+
+    async fn device_replaced(&self, _account: &str, bearer: &str, by: &ReplacedBy) -> bool {
+        self.sign_out_removed_computer(bearer, Some(by.clone()))
+            .await
     }
 
     fn credential_error(&self, invalid: bool) {

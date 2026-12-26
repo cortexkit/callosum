@@ -182,9 +182,10 @@ impl Context {
             SignedOut::AccountDeleted => self
                 .secrets
                 .sign_out_deleted_account(&credential.account_id),
-            SignedOut::DeviceRemoved => self
-                .secrets
-                .sign_out_removed_computer(&credential.device_token),
+            SignedOut::DeviceRemoved => self.secrets.sign_out_removed_computer(
+                &credential.device_token,
+                credential.replaced_by.as_ref(),
+            ),
         };
         self.renewal.host_signed_out();
     }
@@ -812,7 +813,7 @@ mod login_tests {
         );
         // After the service actually ends the sign-in, the kept pin still
         // prevents replacement, but there is now a command that can help.
-        assert!(source.sign_out_removed_computer(&token));
+        assert!(source.sign_out_removed_computer(&token, None));
         let result = login(&token, kept).await;
         assert!(
             matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }

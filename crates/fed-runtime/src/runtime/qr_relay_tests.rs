@@ -714,7 +714,7 @@ async fn a_phone_pairs_again_over_the_relay_after_this_computer_rejoined() {
     computer.pair(&phone).await;
     let fixture = &computer.fixture;
     let bearer = fixture.secrets.token().unwrap();
-    assert!(fixture.secrets.sign_out_removed_computer(&bearer));
+    assert!(fixture.secrets.sign_out_removed_computer(&bearer, None));
     fixture.change_account("account-a", "11");
     fixture
         .store

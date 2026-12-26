@@ -749,7 +749,11 @@ impl SecretSource {
     /// paired devices and their access stay. `bearer` is the credential that
     /// the service was asked about; one installed since then is left alone,
     /// also when it belongs to the same account.
-    pub(crate) fn sign_out_removed_computer(&self, bearer: &str) -> bool {
+    pub(crate) fn sign_out_removed_computer(
+        &self,
+        bearer: &str,
+        replaced_by: Option<&cortexkit_fed_client::renewal::ReplacedBy>,
+    ) -> bool {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let current = state.token.as_ref().ok().and_then(Option::as_deref);
         if !current.is_some_and(|current| same_sign_in(current, bearer)) {
@@ -758,17 +762,32 @@ impl SecretSource {
         let Ok(account) = enrollment_account(bearer) else {
             return false;
         };
+        let replacement = replaced_by.map(|replaced| crate::store::NewReplacement {
+            own_x25519_hex: self.keypair.public().to_hex(),
+            by: replaced.name.clone(),
+            at_ms: replaced.at_ms,
+        });
         self.fence_cloud_session(&mut state);
-        tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login --pair.");
         // The record comes first: a credential that is gone without one looks
         // lost, and then neither a join nor health could tell what to do.
         // Without it the bearer stays, and the next check finds the same again.
+        // A replacement row is written in that same transaction or not at all.
         match self.store.record_sign_out_of_removed_computer(
             &account,
             &sign_in_of(bearer),
             crate::qr_pairing::now_ms(),
+            replacement.as_ref(),
         ) {
-            Ok(()) => self.remove_signed_out_bearer(&state),
+            Ok(learned_replacement) => {
+                self.remove_signed_out_bearer(&state);
+                if learned_replacement {
+                    let name = replaced_by.and_then(|r| r.name.as_deref()).unwrap_or("");
+                    // `name` is a local-only field that problem reports never print.
+                    tracing::info!(target: "secret-source", name = %name, "this computer was replaced by another computer and signed out");
+                } else {
+                    tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login --pair.");
+                }
+            }
             Err(error) => {
                 tracing::error!(target: "secret-source", %error, "could not record why this computer is signed out; keeping its credential until the next check");
             }
