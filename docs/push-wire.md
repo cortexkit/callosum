@@ -2632,7 +2632,7 @@ joined an account reports `not_enrolled`, without a summary.
 
 ### Identity health in `health.check`
 
-The nullable `identity_error` metric carries only two fixed safe strings:
+The nullable `identity_error` metric carries only four fixed safe strings:
 
 - `identity_unavailable`: startup is waiting for the vault. Registration and
   health are available, but callosum serves no federation or local management
@@ -2641,13 +2641,22 @@ The nullable `identity_error` metric carries only two fixed safe strings:
   `unknown_method`, meaning that vault version doesn't support module secrets.
   Health is Failing and no federation or management operations are available.
   Update Credential Vault and restart Connected Devices.
+- `identity_missing`: other devices know this computer by an identity that the vault
+  doesn't have any more, for example because the vault was emptied. Health is Failing.
+- `identity_of_another_computer`: the vault has an identity, but not this computer's.
+  Either of its two keys can differ. Health is Failing.
+
+In the last two states callosum stays registered, creates nothing and serves only
+health. It looks again every five seconds and goes on by itself once the vault has this
+computer's identity again. A reader that doesn't know the two strings can treat them as
+any other value that isn't `null`.
 
 The metric is `null` after vault-backed identity startup succeeds. It never
 contains a path, key, token, vault error text or version taken from a response.
 Consumers must not use it for authorization; older builds omit it. Missing items
 are not evidence that the vault is old: a successful module-secret list is
 required before any put, and a recorded public identity with no vault identity
-refuses startup rather than silently replacing it.
+is never replaced.
 
 ## Local access change setting
 

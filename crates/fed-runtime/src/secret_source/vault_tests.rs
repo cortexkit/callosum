@@ -605,21 +605,7 @@ fn vault_recorded_identity_missing_refuses_instead_of_minting() {
     h.store
         .record_public_key(old.public(), old.cloud_signing_public_hex())
         .unwrap();
-    let Err(StartupError::Invalid(message)) = h.start() else {
-        panic!("must refuse missing recorded identity");
-    };
-    assert!(
-        message.contains("identity is missing from the vault"),
-        "{message}"
-    );
-    assert!(
-        message.contains("restore the Credential Vault"),
-        "{message}"
-    );
-    assert!(
-        !message.contains("file"),
-        "no file can bring the identity back: {message}"
-    );
+    assert!(matches!(h.start(), Err(StartupError::IdentityMissing)));
     assert!(h.vault.state.lock().unwrap().puts.is_empty());
     assert_eq!(
         h.store.recorded_public_identity().unwrap(),
@@ -659,6 +645,83 @@ async fn vault_unavailable_start_waits_reports_safe_health_then_recovers() {
     assert!(source.keypair().has_cloud_signing_key());
     assert!(health.snapshot()["identity_error"].is_null());
 }
+/// Somebody put another vault in the place of this computer's own, or emptied it. The start
+/// creates nothing, says what helps, and goes on by itself once the right one is back.
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_until_this_computers_own_identity_is_back() {
+    const MISSING: &str = "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back.";
+    const ANOTHER: &str = "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back.";
+    let original = DeviceKeypair::generate().unwrap();
+    let own = original.secret_bytes().unwrap().to_vec();
+    let mut other_ed25519 = own.clone();
+    other_ed25519[33] ^= 1;
+    let another = DeviceKeypair::generate().unwrap().secret_bytes().unwrap();
+    for (found, code, sentence) in [
+        (None, "identity_missing", MISSING),
+        (
+            Some(another.to_vec()),
+            "identity_of_another_computer",
+            ANOTHER,
+        ),
+        (Some(other_ed25519), "identity_of_another_computer", ANOTHER),
+    ] {
+        let h = Harness::new();
+        h.store
+            .record_public_key(original.public(), original.cloud_signing_public_hex())
+            .unwrap();
+        if let Some(found) = found {
+            h.vault.insert(IDENTITY, found, true);
+        }
+        let there = h.vault.state.lock().unwrap().items.clone();
+        let health = Arc::new(crate::runtime::HealthState::default());
+        let start = tokio::spawn(wait_for_identity(
+            h.key.clone(),
+            h.store.clone(),
+            h.vault.clone(),
+            health.clone(),
+        ));
+        // Long enough for several looks.
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!start.is_finished(), "{code}");
+        let (status, summary, metrics) = health.report_async().await;
+        assert_eq!(status, subc_protocol::session::HealthStatus::Failing);
+        assert_eq!(summary.as_deref(), Some(sentence));
+        assert_eq!(metrics["identity_error"], code);
+        assert!(!health.identity_ready(), "no operation is served");
+        {
+            let state = h.vault.state.lock().unwrap();
+            assert!(state.puts.is_empty(), "{code}");
+            assert!(state.items == there, "{code}");
+        }
+        assert_eq!(
+            h.store.recorded_public_identity().unwrap(),
+            Some(original.public().to_hex())
+        );
+
+        h.vault.insert(IDENTITY, own.clone(), true);
+        let source = tokio::time::timeout(std::time::Duration::from_secs(30), start)
+            .await
+            .unwrap_or_else(|_| panic!("{code}: the start doesn't go on"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(source.keypair().public(), original.public());
+        assert!(health.identity_ready());
+        assert!(health.snapshot()["identity_error"].is_null());
+    }
+
+    // A real first start: nobody knows an identity of this computer yet.
+    let h = Harness::new();
+    let health = Arc::new(crate::runtime::HealthState::default());
+    let source = wait_for_identity(h.key.clone(), h.store.clone(), h.vault.clone(), health)
+        .await
+        .unwrap();
+    assert_eq!(h.vault.state.lock().unwrap().puts.len(), 1);
+    assert_eq!(
+        h.store.recorded_public_identity().unwrap(),
+        Some(source.keypair().public().to_hex())
+    );
+}
+
 #[tokio::test]
 async fn vault_old_unknown_method_creates_nothing_and_reports_upgrade() {
     let h = Harness::new();
@@ -808,10 +871,7 @@ fn vault_lost_renewal_reply_and_read_outage_reconciles_before_retry() {
 
 #[test]
 fn vault_identity_that_differs_from_the_recorded_one_refuses_without_changes() {
-    for (changed_byte, refusal) in [
-        (33, "Ed25519 companion"),
-        (5, "differs from recorded public identity"),
-    ] {
+    for (changed_byte, changed) in [(33, "the Ed25519 half"), (5, "the X25519 half")] {
         let h = Harness::new();
         let original = DeviceKeypair::generate().unwrap();
         h.store
@@ -820,10 +880,10 @@ fn vault_identity_that_differs_from_the_recorded_one_refuses_without_changes() {
         let mut replacement = original.secret_bytes().unwrap();
         replacement[changed_byte] ^= 1;
         h.vault.insert(IDENTITY, replacement.to_vec(), true);
-        let Err(StartupError::Invalid(message)) = h.start() else {
-            panic!("must refuse: {refusal}");
-        };
-        assert!(message.contains(refusal), "{message}");
+        assert!(
+            matches!(h.start(), Err(StartupError::OtherIdentity)),
+            "{changed}"
+        );
         assert!(h.vault.state.lock().unwrap().puts.is_empty());
         assert_eq!(
             h.store.recorded_public_identity().unwrap(),

@@ -172,6 +172,38 @@ async fn unsupported_vault_reports_a_failing_start_with_one_summary_line() {
     );
 }
 
+/// The two sentences stand alone, also beside the startup stage and other news.
+#[tokio::test]
+async fn an_identity_that_is_not_this_computers_reports_a_failing_start() {
+    let handler = tests::test_handler();
+    handler.state.set_startup_stage(Some((
+        "identity",
+        "Waiting for the vault to load this computer's identity",
+    )));
+    for (missing, code, start) in [
+        (
+            true,
+            "identity_missing",
+            "This computer's identity isn't in",
+        ),
+        (
+            false,
+            "identity_of_another_computer",
+            "The Credential Vault holds another computer's identity",
+        ),
+    ] {
+        if missing {
+            handler.state.health.set_identity_missing();
+        } else {
+            handler.state.health.set_identity_of_another_computer();
+        }
+        let report = checked_health(&handler).await;
+        assert_eq!(report.status, HealthStatus::Failing);
+        assert!(report.summary.unwrap().starts_with(start));
+        assert_eq!(report.metrics.unwrap()["identity_error"], code);
+    }
+}
+
 fn active_view(effective: Value) -> ConfigView {
     ConfigView::new(
         1,

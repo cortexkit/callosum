@@ -73,9 +73,10 @@ There is no command that generates or upgrades a key.
    secrets. While the vault is unreachable, startup waits and only health is
    served until the identity has loaded. On a first start, with no identity in
    the vault and none recorded in the store, callosum creates a protected
-   identity. A store that already records a public identity refuses to mint a
-   replacement: restore the Credential Vault data that holds the original
-   identity before restarting, or existing pairings break.
+   identity. A store that already records a public identity never gets a
+   replacement, because existing pairings would break. If the vault doesn't hold
+   that identity, health says so and callosum waits: restore the Credential Vault
+   data that holds it, and the start goes on without a restart.
 4. Print the recorded fingerprint, then exchange public keys and add peers as
    in §3:
 

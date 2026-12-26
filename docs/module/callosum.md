@@ -1007,6 +1007,14 @@ reasons, separated by `;`. The reasons are:
   served until it does. Check that Credential Vault is running.
 - **Update the Credential Vault: Connected Devices needs a newer version to
   start** (failing). Update Credential Vault and restart Connected Devices.
+- **This computer's identity isn't in the Credential Vault any more, so no device can
+  connect** (failing). Your other devices know this computer by a key in Credential
+  Vault, and that key is gone, for example because the vault's data was emptied. Put the
+  vault's data from before back. Connected Devices then starts by itself. It never makes
+  a new key in this state.
+- **The Credential Vault holds another computer's identity, so no device can connect**
+  (failing). The vault's data comes from another computer. Put this computer's own
+  vault data back. Connected Devices then starts by itself.
 - **No paired device can be reached** (failing). No device is connected, and at
   least one paired device is unavailable, which is explained below. A device
   that's only asleep, closed or switched off never causes this.
