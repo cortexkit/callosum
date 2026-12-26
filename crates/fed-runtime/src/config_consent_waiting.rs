@@ -48,6 +48,10 @@ const MAX_TEXTS_LEN: usize = 32 * 1024;
 
 const MAX_EARLY_REQUESTS: usize = 16;
 
+/// How long the card of a request that came during the start waits for the daemon
+/// to ask again. The daemon does that within a few minutes.
+const EARLY_KEPT: Duration = Duration::from_secs(600);
+
 /// The members with the display texts, in a request and in a filing.
 const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
 
@@ -132,9 +136,9 @@ fn expired(request: &ConsentRequest) -> ConsentReply {
 
 /// The plans of waiting requests that came while Callosum was still starting. Each
 /// got an error, and the daemon asks again only minutes later, so their cards must
-/// not count as forgotten until then.
+/// not count as forgotten until then, or until [`EARLY_KEPT`] after the first one.
 #[derive(Default)]
-pub struct EarlyRequests(Mutex<HashSet<String>>);
+pub struct EarlyRequests(Mutex<HashMap<String, Instant>>);
 
 impl EarlyRequests {
     /// Remember the plan of this `consent/v1` request if it waits.
@@ -146,11 +150,11 @@ impl EarlyRequests {
         };
         let mut digests = self.digests();
         if digests.len() < MAX_EARLY_REQUESTS {
-            digests.insert(digest.into());
+            digests.entry(digest.into()).or_insert_with(Instant::now);
         }
     }
 
-    fn digests(&self) -> MutexGuard<'_, HashSet<String>> {
+    fn digests(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -220,6 +224,8 @@ struct WaitingState {
     /// The latest request for each plan since the start. The daemon still wants
     /// the cards of these plans.
     asked: HashMap<String, u64>,
+    /// The plans asked for since the last sweep, whatever became of the requests.
+    asked_since_sweep: HashSet<String>,
     open: HashMap<String, OpenRequest>,
     /// The plans that a person has answered in this process.
     settled: HashSet<String>,
@@ -280,6 +286,7 @@ impl WaitingCards {
         state.last_number += 1;
         let number = state.last_number;
         state.asked.insert(plan_digest.clone(), number);
+        state.asked_since_sweep.insert(plan_digest.clone());
         drop(state);
         Turn {
             cards: Arc::clone(self),
@@ -483,19 +490,25 @@ impl WaitingCards {
     }
 
     /// Let go of every row that no request has asked for. `false` means that some
-    /// of it has to be tried again.
+    /// of it has to be looked at again.
     async fn sweep(&self, early: &EarlyRequests) -> bool {
+        // A plan that was asked for again is in `asked` as long as the daemon wants
+        // its card, so what came during the start says nothing about it any more.
+        let asked_again = std::mem::take(&mut self.state().asked_since_sweep);
+        early
+            .digests()
+            .retain(|digest, noted| !asked_again.contains(digest) && noted.elapsed() < EARLY_KEPT);
         let Some(rows) = self.with_store(FedStore::waiting_cards).await else {
             return false;
         };
         let mut done = true;
         for row in rows {
             let _changing = self.changing.lock().await;
-            let wanted = self.state().asked.contains_key(&row.plan_digest)
-                || early.digests().contains(&row.plan_digest);
-            if !wanted {
-                done &= self.let_go(&row).await;
+            if self.state().asked.contains_key(&row.plan_digest) {
+                continue;
             }
+            let came_early = early.digests().contains_key(&row.plan_digest);
+            done &= !came_early && self.let_go(&row).await;
         }
         done
     }
@@ -533,8 +546,8 @@ impl ConsentHandler {
     }
 
     /// Withdraw the cards of an earlier process that the daemon doesn't ask for
-    /// within two minutes, and later those whose withdrawal failed. It runs until
-    /// it's dropped.
+    /// within two minutes, and later those whose withdrawal failed or whose request
+    /// came during the start and never again. It runs until it's dropped.
     pub async fn withdraw_unclaimed_cards(&self, early: &EarlyRequests) {
         let Some(cards) = &self.waiting else {
             return;

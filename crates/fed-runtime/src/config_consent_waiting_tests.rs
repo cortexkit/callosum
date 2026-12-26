@@ -1059,6 +1059,32 @@ async fn cards_nobody_asks_for_are_withdrawn_two_minutes_after_the_start() {
     let mut states = fixture.approvals.states();
     states.sort();
     assert_eq!(states, ["pending", "withdrawn"]);
+
+    // The daemon never asks for the other one again.
+    tokio::time::sleep(EARLY_KEPT).await;
+    eventually(|| fixture.row(&wanted).is_none()).await;
+    assert_eq!(fixture.approvals.states(), ["withdrawn", "withdrawn"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_during_the_start_doesnt_keep_a_card_that_was_cancelled_later() {
+    let fixture = Fixture::new();
+    let process = fixture.start();
+    process.early.note(&waiting(&request()));
+    let _sweep = process.sweep();
+    let cancel = CancellationToken::new();
+    let asked = process.serve(waiting(&request()), &cancel);
+    fixture.approvals.called("consent.await", 1).await;
+    fixture.approvals.fail(Some(("consent.withdraw", None)));
+    cancel.cancel();
+    assert_eq!(outcome(asked).await, "expired");
+    fixture.approvals.called("consent.withdraw", 1).await;
+    assert!(fixture.row(&request()).is_some());
+
+    fixture.approvals.fail(None);
+    two_minutes_later().await;
+    eventually(|| fixture.row(&request()).is_none()).await;
+    assert_eq!(fixture.approvals.states(), ["withdrawn"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1264,7 +1290,7 @@ fn only_waiting_requests_are_remembered_during_the_start() {
     early.note(&json!({"waits": true, "plan_digest": "short"}));
     assert!(early.digests().is_empty());
     early.note(&waiting(&request()));
-    assert!(early.digests().contains(request().plan_digest.as_str()));
+    assert!(early.digests().contains_key(request().plan_digest.as_str()));
 }
 
 /// Whether the real connection tells a CANCEL from its own loss.

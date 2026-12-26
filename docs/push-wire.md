@@ -4120,7 +4120,9 @@ A CANCEL for a waiting request withdraws its card, a lost connection doesn't. To
 them apart, Connected Devices calls the daemon once after either: only a connection
 that still works answers. A CANCEL after the daemon has announced that it will stop
 Connected Devices keeps the card too. Two minutes after its start, Connected Devices
-withdraws every card for which no request has come. If its filing was never
+withdraws every card for which no request has come. A request that came while
+Connected Devices was still starting, and so got an error, keeps its card for ten
+minutes: the daemon asks again within that time. If its filing was never
 confirmed, the card is looked up with `consent.get {"dedup_key"}`, for which
 Approvals must provide `consent-get-by-key/v1`. Without that, the row is kept for a
 later request, at most 30 days.
