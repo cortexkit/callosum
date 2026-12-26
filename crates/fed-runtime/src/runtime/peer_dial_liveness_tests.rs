@@ -139,6 +139,81 @@ async fn later_direct_candidate_starts_before_slow_noise_leg_closes() {
     );
 }
 
+/// The next address and the relay wait for a direct attempt that is under way,
+/// not for one that has already failed.
+#[tokio::test]
+async fn the_relay_waits_only_while_a_direct_attempt_is_running() {
+    let fixture = dormant_relay_test_manager("no-head-start-after-failure");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let direct = DirectCandidate {
+        source: CandidateSource::StaticProfile,
+        kind: DirectCandidateKind::StaticProfile,
+        provenance: None,
+        addr: Some(listener.local_addr().unwrap().to_string()),
+    };
+    let relay = DirectCandidate {
+        source: CandidateSource::PersistedDiscovery,
+        kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
+        provenance: None,
+        addr: None,
+    };
+    let (control, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+    let sweep = |candidates: Vec<DirectCandidate>| {
+        let control = control.clone();
+        let local = Arc::clone(&fixture.shared.keypair);
+        let store = Arc::clone(&fixture.shared.store);
+        let admission = Arc::clone(&fixture.manager.runtime.admission);
+        let peer_key = fixture.peer_key.public();
+        tokio::spawn(async move {
+            ConnectionManager::dial_candidates_with(
+                local,
+                store,
+                peer_key,
+                "failing-direct-peer".into(),
+                &candidates,
+                (Some(control), CancellationToken::new()),
+                admission,
+            )
+            .await
+        })
+    };
+
+    // The listener's backlog takes the connection, and nobody answers there.
+    let running = sweep(vec![direct.clone(), relay.clone()]);
+    let (stalled, _) = timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .expect("the direct address was not contacted")
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(500), relay_requests.recv())
+            .await
+            .is_err(),
+        "the relay started although a direct attempt was running"
+    );
+    running.abort();
+    assert!(running.await.is_err());
+    drop(stalled);
+
+    // With a stagger after each failure ten addresses take three seconds, and
+    // the relay's own delay is two.
+    let closes_everything = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let mut candidates = vec![direct; 10];
+    candidates.push(relay);
+    let failing = sweep(candidates);
+    let request = timeout(Duration::from_millis(1_500), relay_requests.recv())
+        .await
+        .expect("the relay waited although every direct address had failed");
+    assert!(request.is_some());
+    failing.abort();
+    closes_everything.abort();
+    fixture.shared.shutdown.cancel();
+    std::fs::remove_dir_all(fixture.root).ok();
+}
+
 #[tokio::test]
 async fn failed_outbound_hello_tries_later_direct_candidate_before_backoff() {
     let RelayManagerFixture {

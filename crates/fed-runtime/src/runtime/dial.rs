@@ -2105,9 +2105,13 @@ impl ConnectionManager {
         };
         let relay_target = relay_candidate.zip(relay_control.as_ref());
         let mut relay_pending = relay_target.is_some();
+        let no_direct_left = tokio::sync::Notify::new();
         let relay = async {
             let ((index, source), control) = relay_target.expect("relay leg is enabled");
-            tokio::time::sleep_until(relay_at).await;
+            tokio::select! {
+                () = tokio::time::sleep_until(relay_at) => {}
+                () = no_direct_left.notified() => {}
+            }
             (index, legs.relay(control, source).await)
         };
         tokio::pin!(relay);
@@ -2147,7 +2151,18 @@ impl ConnectionManager {
             };
             sweep.attempted.push(index);
             match result {
-                Ok(None) => continue,
+                Ok(None) => {
+                    // The stagger and the relay's delay are a head start for a
+                    // direct attempt that is under way. With none running there
+                    // is nothing to wait for.
+                    if direct.is_empty() {
+                        next_launch = tokio::time::Instant::now();
+                        if next_direct.is_empty() {
+                            no_direct_left.notify_one();
+                        }
+                    }
+                    continue;
+                }
                 Ok(Some(winner)) => sweep.winner = Some(winner),
                 Err(_) => {}
             }
