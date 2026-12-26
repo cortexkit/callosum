@@ -917,6 +917,97 @@ async fn sigterm_tears_down_then_dies_by_signal_and_is_respawned() {
     );
 }
 
+/// Measures how long a computer needs until it is connected to a device again
+/// after its program stood still for a minute, as during sleep. The other side
+/// has given the connection up long before that.
+///
+/// A stopped program isn't quite a computer that sleeps: its `Instant` goes on.
+/// So the timers of the session and of the dialer are due at once here even
+/// without the wake signal, and the number shows no gain from it. What this
+/// proves is that the real program notices the pause and is back soon.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "builds sibling binaries, binds loopback ports and takes over a minute"]
+async fn a_program_that_stood_still_for_a_minute_is_connected_again_soon() {
+    let rig = start_fed_rig().await;
+    let data_home = rig.origin.rig.join("data");
+    let mut probe = EndingProbe::connect(&rig.origin).await;
+    let pid = probe
+        .registered_pid_other_than("callosum", None, SETUP_TIMEOUT)
+        .await
+        .expect("callosum never registered with the origin daemon");
+    wait_until_past_startup(&rig, &mut probe, pid).await;
+    let connections = || {
+        callosum_log(&data_home)
+            .matches("the hello with a peer settled")
+            .count()
+    };
+    let before = connections();
+    assert!(before > 0, "the first connection wasn't logged");
+
+    // The rig daemon's own child: the pid came from its supervisor.
+    let signal = |name: &str| {
+        let status = std::process::Command::new("kill")
+            .args([name, &pid.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill {name} {pid} failed");
+    };
+    signal("-STOP");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let woke = Instant::now();
+    signal("-CONT");
+    while connections() == before {
+        assert!(
+            woke.elapsed() < Duration::from_secs(90),
+            "not connected again after {:?}",
+            woke.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let connected = woke.elapsed();
+
+    let fed_id = format!("fed:{}:stub", rig.serving_fp);
+    let mut corr = 60_000;
+    loop {
+        let route = route_open(&mut probe.stream, &fed_id, corr, READ_TIMEOUT).await;
+        let reply = tool_call(
+            &mut probe.stream,
+            route,
+            corr + 1,
+            "stub_echo",
+            READ_TIMEOUT,
+        )
+        .await;
+        if reply.header.ty == FrameType::Response {
+            break;
+        }
+        assert!(
+            woke.elapsed() < Duration::from_secs(90),
+            "no call went through: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        corr += 2;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!(
+        "after 60 s of standing still: connected after {connected:?}, first call after {:?}",
+        woke.elapsed()
+    );
+    assert_eq!(
+        probe.live_pid("callosum").await,
+        Some(pid),
+        "the supervisor replaced the program, so the numbers are those of a start"
+    );
+    assert_eq!(
+        callosum_log(&data_home)
+            .matches("this computer slept")
+            .count(),
+        1,
+        "one line for one wake"
+    );
+}
+
 /// A supervised stop (what `ck module stop` sends) closes the registration
 /// connection: callosum must run its logged teardown and exit 0, and the
 /// module must stay stopped.

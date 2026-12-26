@@ -772,7 +772,7 @@ pub(super) async fn run_local_candidate_advertiser<M, C, E, R>(
         initial_mapping(|| port_to_map(&network), |port| port.and_then(&new_mapping));
     // The waits until the next looks that a wake asks for, and whether the next
     // tick is such a look.
-    let mut looks_after_wake = [].iter();
+    let mut looks_after_wake: std::slice::Iter<'_, Duration> = [].iter();
     let mut look_scheduled = false;
     candidate_refresh.tick().await;
     // The caller waits for `ready` before starting the control client, so it

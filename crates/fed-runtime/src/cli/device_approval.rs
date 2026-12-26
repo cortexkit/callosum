@@ -41,6 +41,15 @@ fn cli_error(e: impl ToString) -> CliError {
     CliError::new(EXIT_FAILURE, e.to_string())
 }
 
+const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+/// How long a signed request waits for its first answer, how soon the repeat
+/// follows, and how long that one waits. Together they stay within
+/// `REQUEST_LIMIT`. None is measured from the start of the first request: where
+/// that clock goes on during sleep, a repeat after a sleep would have no time.
+const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
+const REPEAT_AFTER: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
+const REPEAT_LIMIT: Duration = Duration::from_secs(14);
+
 pub(crate) struct Reply<T> {
     pub(crate) value: T,
 }
@@ -54,7 +63,7 @@ impl Http {
         Ok(Self {
             base: parse_control_base(base).map_err(invalid)?,
             client: blocking_http_client_builder()
-                .timeout(Duration::from_secs(30))
+                .timeout(REQUEST_LIMIT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(invalid)?,
@@ -67,6 +76,48 @@ impl Http {
         bearer: Option<&str>,
         body: Option<&Value>,
     ) -> Result<Reply<T>, Failure> {
+        self.send(path, bearer, body, REQUEST_LIMIT)
+    }
+
+    /// Send a request that carries a signature, and exactly the same request
+    /// once more if no usable answer comes. The connection can have died, for
+    /// example while this computer slept, after the service took the decision.
+    /// The service returns the answer of a used challenge to the same signature,
+    /// so the repeat neither counts twice nor needs a second yes of the person
+    /// (rdv-wire.md §3.6, "After a signed request").
+    ///
+    /// `keeps_answer` is false for this computer's removal of itself, whose
+    /// answer the service forgets when the challenge expires.
+    fn request_signed<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: &Value,
+        keeps_answer: bool,
+    ) -> Result<Reply<T>, Failure> {
+        let first = match self.send(path, bearer, Some(body), FIRST_ANSWER_LIMIT) {
+            Err(failure) if is_no_usable_answer(&failure) => failure,
+            answered => return answered,
+        };
+        std::thread::sleep(REPEAT_AFTER);
+        self.send(path, bearer, Some(body), REPEAT_LIMIT)
+            .map_err(|second| {
+                if is_no_usable_answer(&second) || settles_the_first(&second, keeps_answer) {
+                    second
+                } else {
+                    // This refusal doesn't say whether the first request counted.
+                    first
+                }
+            })
+    }
+
+    fn send<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+        limit: Duration,
+    ) -> Result<Reply<T>, Failure> {
         let url = self.base.join(path).map_err(invalid)?;
         let mut request = if let Some(body) = body {
             self.client.post(url).json(body)
@@ -76,7 +127,10 @@ impl Http {
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        let response = request.send().map_err(|_| Failure::Transport)?;
+        let response = request
+            .timeout(limit)
+            .send()
+            .map_err(|_| Failure::Transport)?;
         let status = response.status();
         let retry = response
             .headers()
@@ -122,6 +176,38 @@ impl Http {
         Ok(Reply {
             value: serde_json::from_value(value).map_err(invalid)?,
         })
+    }
+}
+
+/// Whether the service may have acted on a signed request that ended like this.
+/// It answers `removal_conflict`, and most refusals with a 5xx status, also when
+/// only a step after the decision failed.
+fn is_no_usable_answer(failure: &Failure) -> bool {
+    match failure {
+        Failure::Transport | Failure::Invalid(_) => true,
+        Failure::Refusal { code, status, .. } => {
+            code == "removal_conflict" || (*status >= 500 && code != "activation_pending")
+        }
+    }
+}
+
+/// Whether this refusal of the repeat also says that the first request didn't
+/// count. The service gives these only after it has looked for the stored answer
+/// of the challenge; any other one can come before that.
+fn settles_the_first(refusal: &Failure, keeps_answer: bool) -> bool {
+    let Failure::Refusal { code, .. } = refusal else {
+        return false;
+    };
+    match code.as_str() {
+        "challenge_expired" | "challenge_spent" => keeps_answer,
+        "signature_invalid"
+        | "sequence_exhausted"
+        | "enrollment_conflict"
+        | "enrollment_cancelled"
+        | "enrollment_already_active"
+        | "activation_pending"
+        | "removal_already_decided" => true,
+        _ => false,
     }
 }
 
@@ -244,10 +330,11 @@ pub(crate) fn submit_enrollment_action(
         let transcript = c
             .build(view, action, &device.public().to_hex())
             .map_err(invalid)?;
-        let result: Result<Reply<EnrollmentResult>, _> = http.request(
+        let result: Result<Reply<EnrollmentResult>, _> = http.request_signed(
             &format!("{path}/{action}"),
             Some(token),
-            Some(&json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?})),
+            &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
+            true,
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
@@ -323,10 +410,11 @@ pub(crate) fn submit_removal_action(
         let transcript = c
             .build(view, action, &device.public().to_hex())
             .map_err(invalid)?;
-        let result: Result<Reply<RemovalResult>, _> = http.request(
+        let result: Result<Reply<RemovalResult>, _> = http.request_signed(
             &format!("{path}/{action}"),
             Some(token),
-            Some(&json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?})),
+            &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
+            true,
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
@@ -495,10 +583,11 @@ fn self_revoke(
     for attempt in 0..2 {
         let c: RemovalChallenge = http.request("v1/device/removals/self/challenge", None, Some(&json!({"account":account,"target_roster":"rendezvous","target_device_id":own_id,"actor_key_id":"-","kind":"revoke"})))?.value;
         let transcript = c.build_self(account, &own_id, &own_ed).map_err(invalid)?;
-        let result: Result<Reply<RemovalResult>, _> = http.request(
+        let result: Result<Reply<RemovalResult>, _> = http.request_signed(
             "v1/device/removals/self",
             None,
-            Some(&json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?})),
+            &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
+            false,
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
