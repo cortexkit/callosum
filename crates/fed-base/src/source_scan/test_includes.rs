@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-use crate::source_scan::{strip_comments, test_only_mask};
+use super::test_items::{strip_comments, test_only_mask};
 
 /// Find the files reached only through test-only module and include edges.
 /// Unclassified files remain visible to the production scanners.
