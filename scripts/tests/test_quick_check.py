@@ -309,6 +309,7 @@ if name == "cargo" and "--ignored" in args:
 
     def test_e2e_retains_every_suite_and_propagates_failure(self):
         self.env["CALLOSUM_IN_JOB"] = "1"
+        self.env["CALLOSUM_PREVIOUS_ROOT"] = str(self.root)
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]

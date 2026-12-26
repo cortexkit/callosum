@@ -47,7 +47,13 @@ if args[:2] == ["motor", "run"]:
         code = subprocess.call(["bash", "-c", args[args.index("--") + 1]])
 sys.exit(code or 0)
 ''')
-        self.executable("git", '#!/usr/bin/env bash\nprintf "%s\\n" "$MOCK_COMMON"\n')
+        self.executable("git", '''#!/usr/bin/env bash
+case "$1" in
+    tag) printf "%s" "$MOCK_TAG" ;;
+    worktree) mkdir -p "$4" ;;
+    *) printf "%s\\n" "$MOCK_COMMON" ;;
+esac
+''')
         for tool in ("cargo", "rustc"):
             self.executable(tool, f'#!/usr/bin/env bash\necho "{tool} mock-version"\n')
 
@@ -62,7 +68,8 @@ sys.exit(code or 0)
         source = Path(__file__).resolve().parents[1] / "e2e-remote.sh"
         shutil.copyfile(source, scripts / "e2e-remote.sh")
         (scripts / "lib").mkdir()
-        shutil.copyfile(source.parent / "lib/motor_submit.sh", scripts / "lib/motor_submit.sh")
+        for library in ("motor_submit.sh", "previous_public.sh"):
+            shutil.copyfile(source.parent / "lib" / library, scripts / "lib" / library)
         gate = scripts / "e2e-gates.sh"
         gate.write_text('''#!/usr/bin/env bash
 printf '%s\\n%s\\n' "$SUBCONSCIOUS_ROOT" "$CALLOSUM_SUBC_TARGET_DIR" > "$MOCK_BASE/env"
@@ -95,6 +102,16 @@ exit "${MOCK_SUITE_EXIT:-0}"
         self.assertIn(r"CALLOSUM_E2E_ONLY=introduce\ two-daemon", self.calls()[0][-1])
         self.assertEqual(self.run_wrapper("--all").returncode, 2)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_the_last_public_version_goes_along(self):
+        previous = self.base / "last public"
+        self.env.update(MOCK_TAG="v0.1.0\n", CALLOSUM_PREVIOUS_DIR=str(previous))
+        result = self.run_wrapper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        call, = self.calls()
+        siblings = [call[i + 1] for i, arg in enumerate(call) if arg == "--sibling"]
+        self.assertEqual(siblings, [str(self.sibling), str(previous)])
+        self.assertIn(r"CALLOSUM_PREVIOUS_ROOT=" + str(previous).replace(" ", r"\ "), call[-1])
 
     def test_suite_failure_is_propagated(self):
         self.env["MOCK_SUITE_EXIT"] = "7"

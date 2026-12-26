@@ -238,7 +238,10 @@ logs. If you don't have access to that service, set `CALLOSUM_LOCAL=1` to run
 `scripts/quick-check.sh` or `scripts/local-gates.sh` on your own machine. Their
 daemon end-to-end lanes still submit through `scripts/e2e-remote.sh`; on Linux,
 run `scripts/e2e-gates.sh` directly instead. To look again at suites that were red,
-name them: `scripts/e2e-remote.sh introduce`. That run is no gate.
+name them: `scripts/e2e-remote.sh introduce`. That run is no gate. The suite
+`update_from_public` needs the sources of the last public version: `e2e-remote.sh`
+checks them out from its tag, and with `e2e-gates.sh` you name a checkout in
+`CALLOSUM_PREVIOUS_ROOT`.
 
 Run `scripts/quick-check.sh [base]` (default `origin/master`) for changed-crate
 tests, formatting, workspace Clippy and scans. Quick check snapshots the

@@ -64,6 +64,8 @@ source scripts/lib/motor_submit.sh
 # working directory, so that checkout must be sent along as a sibling.
 sibling="${SUBCONSCIOUS_ROOT:-$(dirname "$main_root")/subconscious}"
 sibling=$(cd "$sibling" && pwd -P) || die "could not find the subconscious checkout at $sibling; set SUBCONSCIOUS_ROOT"
+source scripts/lib/previous_public.sh
+previous=$(previous_public_checkout "$commit") || die "could not check out the last public version"
 
 # One submission attempt. Only the job's stderr is captured, because that is
 # where ck prints the job id; the job's own output could contain the same text.
@@ -75,10 +77,11 @@ gate_run_once() {
     # The sibling is mounted read-only in the job, so its ck-subc builds go to a
     # target directory inside this checkout instead (as motor_submit.sh does).
     local command
-    printf -v command 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 SUBCONSCIOUS_ROOT=%q CALLOSUM_SUBC_TARGET_DIR="$PWD/target/subc" scripts/local-gates.sh --e2e' "$sibling"
+    printf -v command 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 SUBCONSCIOUS_ROOT=%q CALLOSUM_PREVIOUS_ROOT=%q CALLOSUM_SUBC_TARGET_DIR="$PWD/target/subc" scripts/local-gates.sh --e2e' "$sibling" "$previous"
     {
         ck motor run --vcpus 16 --timeout 5400 --queue-wait 14400 --secret-file "$tmp/secret" --cwd "$gate" \
             --sibling "$sibling" \
+            ${previous:+--sibling "$previous"} \
             -- "$command" \
             2>&1 1>&3 3>&- | tee "$tmp/stderr" >&2 3>&-
         status=${PIPESTATUS[0]}

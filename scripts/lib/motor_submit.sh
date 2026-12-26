@@ -46,6 +46,7 @@ motor_reattach() {
     return "$code"
 }
 
+# CALLOSUM_SECOND_SIBLING names one more checkout that the job needs.
 motor_submit() (
     local name="$1" vcpus="$2" timeout="$3"
     shift 3
@@ -91,7 +92,9 @@ exit "$status"' "$sibling" "$run" "$name" "$name"
         # can need more than the default 30 minutes, so wait up to 4 hours.
         ck motor run --vcpus "$vcpus" --timeout "$timeout" --queue-wait 14400 \
             --secret-file "$logs/secret" \
-            --sibling "$sibling" -- "$command" 2>&1 | tee "$logs/run.log"
+            --sibling "$sibling" \
+            ${CALLOSUM_SECOND_SIBLING:+--sibling "$CALLOSUM_SECOND_SIBLING"} \
+            -- "$command" 2>&1 | tee "$logs/run.log"
         return "${PIPESTATUS[0]}"
     }
     code=0

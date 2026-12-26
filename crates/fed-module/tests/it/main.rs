@@ -49,6 +49,7 @@ mod std_lock_interop;
 use fed_base::source_scan_context::test_includes;
 mod test_support_guards;
 mod two_daemon_e2e;
+mod update_from_public;
 mod vault_transport_guards;
 #[cfg(windows)]
 mod windows_program_info;

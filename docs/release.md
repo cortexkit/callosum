@@ -12,7 +12,9 @@
    `docs/module/callosum.md`, whose public address must answer before step 4.
 3. Land the release commit on `master` and wait for its push CI to pass the
    native tests on all five targets and on macOS 15, including the Linux x64 two-daemon loopback
-   tests.
+   tests. Run `scripts/e2e-remote.sh` on the same commit. Its suite
+   `update_from_public` signs a computer in and pairs a phone with the last public
+   version, and then starts this version over the same store and settings.
 4. Start the Release workflow by hand on `master` (a `workflow_dispatch` run). It
    requires the commit to be on `origin/master` with these test results, builds and
    signs the packages, and keeps them as the run's artifact `release-assets`. It

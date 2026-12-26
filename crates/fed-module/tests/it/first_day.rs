@@ -213,8 +213,13 @@ async fn callosum_pid(daemon: &DaemonRig) -> Option<u64> {
 
 /// Run `ck callosum <args>` as a person or `ck account` does, against the
 /// running program. Returns what it printed.
-async fn ck_callosum(daemon: &DaemonRig, args: &[&str], input: Option<&Value>) -> String {
-    let mut child = Command::new(ckdev_callosum())
+async fn ck_callosum(
+    daemon: &DaemonRig,
+    program: &Path,
+    args: &[&str],
+    input: Option<&Value>,
+) -> String {
+    let mut child = Command::new(program)
         .args(args)
         .env("SUBC_CONNECTION_FILE", &daemon.connection_file)
         .env("XDG_CONFIG_HOME", daemon.rig.join("config"))
@@ -250,8 +255,8 @@ async fn ck_callosum(daemon: &DaemonRig, args: &[&str], input: Option<&Value>) -
 }
 
 /// One step of `ck callosum join`: JSON in, one JSON object out.
-async fn join_step(daemon: &DaemonRig, step: &str, input: Option<&Value>) -> Value {
-    let printed = ck_callosum(daemon, &["join", step], input).await;
+async fn join_step(daemon: &DaemonRig, program: &Path, step: &str, input: Option<&Value>) -> Value {
+    let printed = ck_callosum(daemon, program, &["join", step], input).await;
     serde_json::from_str(printed.trim())
         .unwrap_or_else(|error| panic!("`join {step}` printed no JSON ({error}): {printed}"))
 }
@@ -259,7 +264,7 @@ async fn join_step(daemon: &DaemonRig, step: &str, input: Option<&Value>) -> Val
 /// What `ck account login --pair` does once the person has signed in in the
 /// browser: get the account machine key from the vault, register both halves of
 /// this computer with one request, and hand over the half that is Callosum's.
-async fn sign_in(daemon: &DaemonRig, service: &AccountService) {
+async fn sign_in(daemon: &DaemonRig, program: &Path, service: &AccountService) {
     let machine = DeviceKeypair::generate().unwrap();
     let machine_key = machine.cloud_signing_public_hex().unwrap();
     std::fs::write(
@@ -269,7 +274,7 @@ async fn sign_in(daemon: &DaemonRig, service: &AccountService) {
     .unwrap();
 
     let input = json!({ "machine_key_id": MACHINE_KEY });
-    let material = join_step(daemon, "material", Some(&input)).await;
+    let material = join_step(daemon, program, "material", Some(&input)).await;
     assert_eq!(
         material["rendezvous_url"],
         service.base_url(),
@@ -299,7 +304,7 @@ async fn sign_in(daemon: &DaemonRig, service: &AccountService) {
     ] {
         input[member] = challenge[member].clone();
     }
-    let proofs = join_step(daemon, "proofs", Some(&input)).await;
+    let proofs = join_step(daemon, program, "proofs", Some(&input)).await;
     let challenge_id = challenge["challenge_id"].as_str().unwrap();
     let registration = service
         .pair(challenge_id, &machine_sig, &proofs)
@@ -313,12 +318,12 @@ async fn sign_in(daemon: &DaemonRig, service: &AccountService) {
         "challenge_id": challenge_id,
     });
     assert_eq!(
-        join_step(daemon, "adopt", Some(&input)).await,
+        join_step(daemon, program, "adopt", Some(&input)).await,
         json!({"enrollment_id": enrollment_id, "already_saved": false})
     );
     let deadline = Instant::now() + WAIT;
     loop {
-        let status = join_step(daemon, "status", None).await;
+        let status = join_step(daemon, program, "status", None).await;
         if status["state"] == "active" {
             assert_eq!(status["enrollment_id"], enrollment_id, "{status}");
             assert_eq!(status["account"], ACCOUNT, "{status}");
@@ -552,6 +557,7 @@ async fn alert_targets(daemon: &DaemonRig) -> Value {
 /// What has to work again after a restart in which nobody changed anything.
 async fn everything_is_back(
     daemon: &DaemonRig,
+    program: &Path,
     home: &FixedAddress,
     phone: &mut App,
     phone_key: PublicKey,
@@ -567,7 +573,7 @@ async fn everything_is_back(
     wait_pinned(&daemon.connection_file, MODULE, None, WAIT).await;
     home.lead_to(&listen_address(&health));
 
-    let status = join_step(daemon, "status", None).await;
+    let status = join_step(daemon, program, "status", None).await;
     assert_eq!(status["state"], "active", "signed out {when}: {status}");
     assert_eq!(status["account"], ACCOUNT, "{when}: {status}");
     let terminal = connect(daemon).await;
@@ -657,6 +663,13 @@ fn environment(files: &Path) -> [(&'static str, OsString); 2] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
 async fn a_customers_first_day_in_the_real_order() {
+    first_day(ckdev_callosum()).await;
+}
+
+/// The whole day with the program `first`. The last start is this version's, over
+/// everything that `first` has written.
+pub(crate) async fn first_day(first: PathBuf) {
+    let this_version = ckdev_callosum();
     // This process stands for programs that the person runs. Started inside a
     // module, it would show that module's identity to the daemon.
     for name in ["SUBC_MODULE_ID", "SUBC_LAUNCH_NONCE"] {
@@ -681,12 +694,12 @@ async fn a_customers_first_day_in_the_real_order() {
     let alerts = ProviderLink::start(FLEET, Driver::RouteRecorder(unused)).await;
     let mut alerts_module = alerts.module_config();
     alerts_module["env"][FLEET_ORIGIN_ENV] = json!("1");
-    let config = json!({
+    let mut config = json!({
         "version": 1,
         "storage": { "backend": "sqlite" },
         "modules": {
             "callosum": {
-                "program": ckdev_callosum(),
+                "program": first,
                 // The account service's stand-in has no certificate for TLS.
                 "env": { "CALLOSUM_ALLOW_INSECURE_ENROLLMENT": "1" },
                 "reserved": true,
@@ -737,7 +750,7 @@ async fn a_customers_first_day_in_the_real_order() {
     let computer = PublicKey::from_hex(&computer_hex).unwrap();
 
     println!("step 3: the computer signs in as the account's first computer");
-    sign_in(&daemon, &service).await;
+    sign_in(&daemon, &first, &service).await;
 
     println!("step 4: the account connection comes up without a restart");
     health_until(
@@ -784,7 +797,7 @@ async fn a_customers_first_day_in_the_real_order() {
     let phone_fingerprint = phone_key.fingerprint();
     let deadline = Instant::now() + WAIT;
     loop {
-        let news = ck_callosum(&daemon, &["devices"], None).await;
+        let news = ck_callosum(&daemon, &first, &["devices"], None).await;
         if news.contains(PHONE_NAME) && news.contains(&phone_fingerprint) {
             break;
         }
@@ -808,7 +821,7 @@ async fn a_customers_first_day_in_the_real_order() {
             "--operation",
             operation,
         ];
-        ck_callosum(&daemon, &expose, None).await;
+        ck_callosum(&daemon, &first, &expose, None).await;
     }
     home.lead_to(&listen);
     pair_by_code(&daemon, &mut phone, phone_key, computer, &home.address).await;
@@ -868,7 +881,10 @@ async fn a_customers_first_day_in_the_real_order() {
         panic!("the first alert needs exactly the one phone: {targets}");
     };
     assert_eq!(target["fingerprint"], phone_fingerprint, "{targets}");
-    assert_eq!(target["name"], PHONE_NAME, "{targets}");
+    if first == this_version {
+        // Version 0.1.0 still named the fingerprint here.
+        assert_eq!(target["name"], PHONE_NAME, "{targets}");
+    }
     // The app under test has no key for alerts, and the service says so.
     assert_eq!(
         target["push"],
@@ -922,6 +938,7 @@ async fn a_customers_first_day_in_the_real_order() {
     }
     everything_is_back(
         &daemon,
+        &first,
         &home,
         &mut phone,
         phone_key,
@@ -932,9 +949,11 @@ async fn a_customers_first_day_in_the_real_order() {
 
     println!("step 7: the whole CortexKit service stops and starts again");
     let rig = stop_daemon_retaining(daemon, WAIT).await;
+    config["modules"]["callosum"]["program"] = json!(this_version);
     let mut daemon = start_installed_daemon(&subc, rig, config, WAIT, &environment).await;
     everything_is_back(
         &daemon,
+        &this_version,
         &home,
         &mut phone,
         phone_key,
@@ -942,6 +961,11 @@ async fn a_customers_first_day_in_the_real_order() {
         "after the restart of the CortexKit service",
     )
     .await;
+    wait_pinned(&daemon.connection_file, FLEET, None, WAIT).await;
+    let targets = alert_targets(&daemon).await;
+    let target = &targets["targets"][0];
+    assert_eq!(target["fingerprint"], phone_fingerprint, "{targets}");
+    assert_eq!(target["name"], PHONE_NAME, "{targets}");
 
     assert_eq!(phone.end().await, [] as [Value; 0]);
     daemon.shutdown(WAIT).await.unwrap();
