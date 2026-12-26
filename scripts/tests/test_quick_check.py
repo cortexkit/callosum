@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,6 @@ assert spec is not None and spec.loader is not None
 quick = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(quick)
 
-
 MEMBERS = {
     "crates/fed-core": "cortexkit-fed-core",
     **{f"crates/{crate}": crate for crate in quick.PROGRAM_CRATES},
@@ -29,6 +29,7 @@ MEMBERS = {
 
 def plan(paths):
     return quick.plan(paths, ROOT, MEMBERS)
+
 
 class SelectionTests(unittest.TestCase):
     def test_critical_paths_require_daemons(self):
@@ -53,19 +54,19 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(plan(["crates/fed-client/README.md"]),
                          (False, [["cargo", "test", "--locked", "-p", "cortexkit-fed-client"]]))
 
-    def test_fed_client_source_requires_daemons(self):
     def test_stdio_source_selects_the_app_without_daemons(self):
         e2e, commands = plan(["crates/app-stdio/src/server.rs"])
         self.assertFalse(e2e)
         self.assertIn(["cargo", "test", "--locked", "-p", "fed-app-stdio"], commands)
 
+    def test_fed_client_source_requires_daemons(self):
         for path in ("crates/fed-client/src/lib.rs", "crates/fed-client/src/dial/relay.rs"):
             with self.subTest(path=path):
                 e2e, commands = plan([path])
                 self.assertTrue(e2e)
                 self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-client"], commands)
-                for guard in ("runtime_makes_no_raw_network_write", "fed_client_does_not_recover_poisoned_locks"):
                 self.assertIn(["cargo", "test", "--locked", "-p", "fed-app-stdio"], commands)
+                for guard in ("runtime_makes_no_raw_network_write", "fed_client_does_not_recover_poisoned_locks"):
                     self.assertIn(["cargo", "test", "--locked", "-p", "fed-runtime", "--lib", "runtime::tests::" + guard],
                                   commands)
 
@@ -191,12 +192,12 @@ class GateTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
         shutil.copytree(ROOT / "scripts", self.root / "scripts")
-        self.bin = self.root / "bin"
         guard_dir = pathlib.Path("crates/fed-module/tests/it")
         guards = self.root / guard_dir
         guards.mkdir(parents=True)
         for filename in ("main.rs", *(guard.removesuffix("::") + ".rs" for guard in quick.fed_module_source_guards(ROOT))):
             shutil.copyfile(ROOT / guard_dir / filename, guards / filename)
+        self.bin = self.root / "bin"
         self.bin.mkdir()
         self.trace = self.root / "trace"
         shim = self.bin / "shim"
@@ -232,7 +233,6 @@ if name == "ck" and args[:2] == ["motor", "run"]:
 if name in ("cargo", "rustc"):
     if os.environ.get("CALLOSUM_IN_JOB") != "1" and os.environ.get("CALLOSUM_LOCAL") != "1":
         sys.exit("compiler invoked on submitting machine")
-    print(name + " mock-version")
     if name == "cargo" and args[0] == "metadata":
         members = json.loads(os.environ["MOCK_MEMBERS"])
         packages = [{"id": directory, "name": name,
@@ -241,6 +241,7 @@ if name in ("cargo", "rustc"):
         packages.append({"id": "external", "name": "external", "manifest_path": "/external/Cargo.toml"})
         print(json.dumps({"workspace_members": list(members), "packages": packages}))
         sys.exit(0)
+    print(name + " mock-version")
 if name == "cargo" and "ck-subc-under-test" in args:
     built = pathlib.Path(args[args.index("--target-dir") + 1]) / "debug" / "ck-subc-under-test"
     built.parent.mkdir(parents=True, exist_ok=True)
@@ -258,8 +259,8 @@ if name == "cargo" and "--ignored" in args:
         sibling.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TRACE=str(self.trace), TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
-                        SUBCONSCIOUS_ROOT=str(sibling))
                         MOCK_MEMBERS=json.dumps(MEMBERS),
+                        SUBCONSCIOUS_ROOT=str(sibling))
         # In a build job, CALLOSUM_SUBC_TARGET_DIR names the real build folder, and
         # the cargo stand-in above writes there.
         for key in ("CALLOSUM_IN_JOB", "CALLOSUM_LOCAL", "CALLOSUM_QUICK_BASE_SHA", "MOCK_JOB_DEPTH",
@@ -315,16 +316,27 @@ if name == "cargo" and "--ignored" in args:
         self.assertEqual(sorted(suites), sorted(self.daemon_suites()))
         self.assertEqual(len(calls), len(suites), "every daemon suite is a module of `it`")
 
-    def daemon_suites(self):
-        """Every integration module with an ignored test, so that a new one
-        can't be left out of the gate."""
-        # These need another project's checkout, or real computers on a network.
-        elsewhere = {"aft_federation_e2e", "quota_federation_e2e", "wan_acceptance", "wan_mutating"}
-        root = ROOT / "crates/fed-module/tests/it"
-        found = {path.relative_to(root).parts[0].removesuffix(".rs")
-                 for path in root.rglob("*.rs") if "#[ignore" in path.read_text(encoding="utf-8")}
-        self.assertLessEqual(elsewhere, found, "an exception that no longer exists")
-        return found - elsewhere
+    def daemon_suites(self, root=ROOT / "crates/fed-module/tests/it"):
+        """Every integration module with an ignored test that is a suite entry point."""
+        found = set()
+        for path in root.rglob("*.rs"):
+            ignores = re.findall(r'(?m)^\s*#\[ignore(?:\s*=\s*"([^"\n]*)")?\s*\]',
+                                 path.read_text(encoding="utf-8"))
+            # Child processes and fixture generators aren't suites; a reason
+            # names the parent process or the fixture they produce.
+            if any(not re.fullmatch(r"(?:child process|generator):\s*\S.*", reason) for reason in ignores):
+                found.add(path.relative_to(root).parts[0].removesuffix(".rs"))
+        return found
+
+    def test_only_ignored_child_processes_and_generators_may_skip_the_daemon_gate(self):
+        root = self.root / "crates/fed-module/tests/it"
+        for name, ignore in [("child", '#[ignore = "child process: launched by the parent test"]'),
+                             ("vector", '#[ignore = "generator: enrollment samples"]'),
+                             ("unmarked", '#[ignore]'),
+                             ("unused", '#[ignore = "needs another computer"]'),
+                             ("empty_reason", '#[ignore = "generator:"]')]:
+            (root / f"{name}.rs").write_text(f"{ignore}\n#[test]\nfn case() {{}}\n")
+        self.assertEqual(self.daemon_suites(root), {"unmarked", "unused", "empty_reason"})
 
     def test_e2e_empty_suite_fails_and_names_suite(self):
         self.env["CALLOSUM_IN_JOB"] = "1"
@@ -475,6 +487,7 @@ if name == "cargo" and "--ignored" in args:
         result = self.run_gate("quick-check.sh", "HEAD")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("SKIP  e2e", result.stdout)
+        self.assertEqual(self.calls().count(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]), 1)
         self.assertIn(["python3", "test-vectors/scan-vendored-ids.py"], self.calls())
         self.assertIn(["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"], self.calls())
         self.assertIn(["cargo", "check", "--locked", "-p", "fed-module", "--lib", "--bins"], self.calls())
@@ -487,7 +500,6 @@ if name == "cargo" and "--ignored" in args:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("gates FAILED: production-build", result.stdout)
 
-        self.assertEqual(self.calls().count(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]), 1)
     def test_quick_untracked_rig_selects_e2e_and_fails_closed(self):
         self.init_git()
         rig = self.root / "crates/fed-module/tests/new_rig.rs"

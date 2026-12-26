@@ -355,6 +355,10 @@ async fn origin_6_1_local_without_transmission() {
         "OW: call frame before later origin call anchor"
     );
     assert_eq!(
+        calls[0].0, fixture.session,
+        "the body refusal must leave the session usable"
+    );
+    assert_eq!(
         count_origin_send_log_rows(&fixture.origin.daemon.rig.join("data"), "n"),
         before + 1,
         "OS: anchor call wrote one row"
