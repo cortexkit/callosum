@@ -393,7 +393,10 @@ impl WaitingCards {
             .clone()
             .filter(|_| card.settled_ms.is_none());
         if card.elicitation_id.is_none() {
-            if !self.approvals.config_plan_support().await.get_by_key {
+            let Some(support) = self.approvals.config_plan_support().await else {
+                return false;
+            };
+            if !support.get_by_key {
                 return true;
             }
             match self.find(card).await {
@@ -750,7 +753,11 @@ impl ConsentHandler {
             cards.stands(turn, &card, replaced).await;
             return Ok((card, true));
         }
-        let support = self.cingulate.config_plan_support().await;
+        let Some(support) = self.cingulate.config_plan_support().await else {
+            return Err(ConsentReply::unavailable(
+                "couldn't check what Approvals supports",
+            ));
+        };
         if let Some(card) = known.as_mut().filter(|_| support.get_by_key) {
             let Ok(found) = cards.find(card).await else {
                 return Err(ConsentReply::unavailable(
@@ -766,11 +773,13 @@ impl ConsentHandler {
             }
         }
         let directory = Arc::clone(&self.directory);
-        let any_key = crate::blocking::run_blocking("consent key check", move || {
+        let keys = crate::blocking::run_blocking("consent key check", move || {
             directory.any_current_key(support.local_answers)
         })
-        .await
-        .unwrap_or(false);
+        .await;
+        let Ok(Ok(any_key)) = keys else {
+            return Err(super::approval_keys_unreadable());
+        };
         if !any_key {
             tracing::info!(target: "consent",
                 "no available approval surface has an eligible key; the waiting request cannot be raised");

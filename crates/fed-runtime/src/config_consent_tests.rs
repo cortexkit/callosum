@@ -43,20 +43,26 @@ pub(super) struct Directory {
 }
 
 impl PhoneDirectory for Directory {
-    fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        (device_fingerprint == phone().fingerprint()).then(|| CurrentPhone {
-            peer: phone(),
-            pairing_id: PAIRING.into(),
-        })
+    fn current_phone(&self, device_fingerprint: &str) -> Result<Option<CurrentPhone>, StoreError> {
+        Ok(
+            (device_fingerprint == phone().fingerprint()).then(|| CurrentPhone {
+                peer: phone(),
+                pairing_id: PAIRING.into(),
+            }),
+        )
     }
 
-    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
-        (self.key && peer == phone() && pairing_id == PAIRING)
-            .then(|| ApprovalKey::parse(&registered_key()).unwrap())
+    fn approval_key(
+        &self,
+        peer: PublicKey,
+        pairing_id: &str,
+    ) -> Result<Option<ApprovalKey>, StoreError> {
+        Ok((self.key && peer == phone() && pairing_id == PAIRING)
+            .then(|| ApprovalKey::parse(&registered_key()).unwrap()))
     }
 
-    fn any_current_key(&self, _: bool) -> bool {
-        self.key
+    fn any_current_key(&self, _: bool) -> Result<bool, StoreError> {
+        Ok(self.key)
     }
 }
 
@@ -253,6 +259,10 @@ fn declined(request: &ConsentRequest) -> ConsentReply {
     ConsentReply::Response(ConsentResponse::new(request, ConsentDecision::Declined))
 }
 
+fn expired(request: &ConsentRequest) -> ConsentReply {
+    ConsentReply::Response(ConsentResponse::new(request, ConsentDecision::Expired))
+}
+
 #[tokio::test]
 async fn a_verified_approval_approves_and_echoes_the_binding() {
     let cingulate = FakeCingulate::new(|method, _, filing| match method {
@@ -297,6 +307,71 @@ async fn a_verified_approval_approves_and_echoes_the_binding() {
     let await_params = &cingulate.params("consent.await")[0];
     assert_eq!(await_params["elicitation_id"], json!("el_filed_card"));
     assert!(await_params["timeout_ms"].as_u64().unwrap() <= 120_000);
+}
+
+#[tokio::test]
+async fn unreadable_approval_keys_cant_be_asked_or_make_a_signed_answer_wrong() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FaultyDirectory {
+        before_filing: bool,
+        answer_reads: AtomicUsize,
+    }
+    impl PhoneDirectory for FaultyDirectory {
+        fn current_phone(&self, fingerprint: &str) -> Result<Option<CurrentPhone>, StoreError> {
+            if self.answer_reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(StoreError::Backend("scripted pairing read failure".into()));
+            }
+            Directory { key: true }.current_phone(fingerprint)
+        }
+        fn approval_key(
+            &self,
+            peer: PublicKey,
+            pairing: &str,
+        ) -> Result<Option<ApprovalKey>, StoreError> {
+            Directory { key: true }.approval_key(peer, pairing)
+        }
+        fn any_current_key(&self, _: bool) -> Result<bool, StoreError> {
+            if self.before_filing {
+                return Err(StoreError::Backend("scripted key read failure".into()));
+            }
+            Ok(true)
+        }
+    }
+
+    for before_filing in [true, false] {
+        let cingulate = FakeCingulate::new(|method, _, filing| match method {
+            "consent.request" => filed(),
+            "consent.await" => {
+                Reply::Now(Ok(answered(1, "approve", Some(statement(filing, |_| {})))))
+            }
+            other => panic!("unexpected {other}"),
+        });
+        let directory = Arc::new(FaultyDirectory {
+            before_filing,
+            answer_reads: AtomicUsize::new(0),
+        });
+        let mut handler = handler(Arc::clone(&cingulate), true);
+        handler.directory = directory.clone();
+        let request = request();
+        let reply = handler
+            .handle(request.clone(), BUDGET, CancellationToken::new())
+            .await;
+        if before_filing {
+            assert_eq!(
+                reply,
+                ConsentReply::unavailable("couldn't read the approval keys")
+            );
+            assert!(cingulate.methods().is_empty());
+        } else {
+            assert_eq!(reply, approved(&request));
+            assert_eq!(directory.answer_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                cingulate.methods(),
+                ["consent.request", "consent.await", "consent.await"]
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -431,7 +506,7 @@ async fn ambiguous_unverified_report_only_retries_the_current_answer() {
 }
 
 #[tokio::test]
-async fn an_approval_that_cannot_be_reopened_declines() {
+async fn an_approval_that_cannot_be_reopened_expires() {
     let cingulate = FakeCingulate::new(|method, _, filing| match method {
         "consent.request" => filed(),
         "consent.await" => Reply::Now(Ok(answered(
@@ -451,7 +526,7 @@ async fn an_approval_that_cannot_be_reopened_declines() {
     let reply = handler(Arc::clone(&cingulate), true)
         .handle(request.clone(), BUDGET, CancellationToken::new())
         .await;
-    assert_eq!(reply, declined(&request));
+    assert_eq!(reply, expired(&request));
     assert_eq!(
         cingulate.params("consent.report_unverified")[0]["code"],
         json!("time")
@@ -459,7 +534,7 @@ async fn an_approval_that_cannot_be_reopened_declines() {
 }
 
 #[tokio::test]
-async fn a_cancel_withdraws_the_card_and_declines() {
+async fn a_cancel_withdraws_the_card_and_expires() {
     let cingulate = FakeCingulate::new(|method, _, _| match method {
         "consent.request" => filed(),
         "consent.await" => Reply::Hang,
@@ -486,7 +561,7 @@ async fn a_cancel_withdraws_the_card_and_declines() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reply, declined(&request));
+    assert_eq!(reply, expired(&request));
     assert_eq!(
         cingulate.params("consent.withdraw"),
         [json!({"elicitation_id": "el_1"})]
@@ -508,12 +583,12 @@ async fn a_cancel_before_the_answer_is_checked_never_approves() {
     let reply = handler(Arc::clone(&cingulate), true)
         .handle(request.clone(), BUDGET, cancel)
         .await;
-    assert_eq!(reply, declined(&request));
+    assert_eq!(reply, expired(&request));
     assert_eq!(cingulate.params("consent.withdraw").len(), 1);
 }
 
 #[tokio::test]
-async fn the_budget_running_out_withdraws_and_declines() {
+async fn the_budget_running_out_withdraws_and_expires() {
     let cingulate = FakeCingulate::new(|method, _, _| match method {
         "consent.request" => filed(),
         "consent.await" => Reply::Hang,
@@ -528,7 +603,7 @@ async fn the_budget_running_out_withdraws_and_declines() {
             CancellationToken::new(),
         )
         .await;
-    assert_eq!(reply, declined(&request));
+    assert_eq!(reply, expired(&request));
     assert_eq!(
         cingulate.params("consent.request")[0]["expires_in_ms"],
         json!(200)
@@ -537,7 +612,7 @@ async fn the_budget_running_out_withdraws_and_declines() {
 }
 
 #[tokio::test]
-async fn an_expired_card_declines() {
+async fn an_expired_card_expires() {
     let expiry = vector("config-plan-v1/expiry.json");
     let cingulate = FakeCingulate::new(move |method, _, _| match method {
         "consent.request" => filed(),
@@ -548,7 +623,7 @@ async fn an_expired_card_declines() {
     let reply = handler(Arc::clone(&cingulate), true)
         .handle(request.clone(), BUDGET, CancellationToken::new())
         .await;
-    assert_eq!(reply, declined(&request));
+    assert_eq!(reply, expired(&request));
 }
 
 #[tokio::test]
@@ -805,7 +880,7 @@ fn desktop_consent_rejects_non_approving_device_class() {
         verify_desktop(&directory, &card, &statement, &signature),
         Err(Check::Device)
     );
-    assert!(!directory.any_current_key(false));
+    assert!(!directory.any_current_key(false).unwrap());
 }
 
 #[test]
@@ -821,7 +896,7 @@ fn desktop_consent_rejects_an_old_pairing_even_with_a_key() {
         verify_desktop(&directory, &card, &statement, &signature),
         Err(Check::Device)
     );
-    assert!(!directory.any_current_key(false));
+    assert!(!directory.any_current_key(false).unwrap());
 }
 
 #[derive(Clone, Copy)]
@@ -887,7 +962,7 @@ fn desktop_case(case: DesktopCase) -> Value {
     assert_eq!(verdict, expected, "{name}");
     if matches!(case, DesktopCase::RsaOnPhone) {
         assert!(
-            !directory.any_current_key(false),
+            !directory.any_current_key(false).unwrap(),
             "RSA on a phone cannot answer a card"
         );
     }
@@ -903,7 +978,7 @@ fn desktop_case(case: DesktopCase) -> Value {
     });
     let (verdict, check, reason_code) = match verdict {
         Ok(()) => ("accepted", None, None),
-        Err(check) => ("refused", Some(check.name()), Some(check.report_code())),
+        Err(check) => ("refused", Some(check.name()), check.report_code()),
     };
     json!({
         "name": name,
@@ -1128,7 +1203,7 @@ async fn local_statement_case(rsa: bool, approve: bool) -> Value {
     let checked = handler.check_answer(&record, &card).await;
     assert_eq!(checked, expected);
     let settled = handler
-        .wait_for_answer("el_1", &card, Instant::now() + BUDGET)
+        .follow_card("el_1", &card, Some(Instant::now() + BUDGET))
         .await;
     let outcome = match settled {
         Settled::Approved => "approved",
@@ -1313,9 +1388,9 @@ async fn local_route_mismatch(case: RouteMismatch) -> Value {
         "{name}"
     );
     let settled = handler
-        .wait_for_answer("el_1", &card, Instant::now() + BUDGET)
+        .follow_card("el_1", &card, Some(Instant::now() + BUDGET))
         .await;
-    assert!(matches!(settled, Settled::Declined), "{name}");
+    assert!(matches!(settled, Settled::Over), "{name}");
     assert_eq!(
         cingulate.methods(),
         [
@@ -2345,7 +2420,7 @@ fn desktop_consent_v71_p256_forms_match_production() {
 }
 
 #[tokio::test]
-async fn an_inconsistent_request_declines_without_a_card() {
+async fn an_inconsistent_request_is_refused_without_a_card() {
     let mut request = request();
     request.base_revision += 1;
     assert!(!request.is_consistent());
@@ -2353,7 +2428,10 @@ async fn an_inconsistent_request_declines_without_a_card() {
     let reply = handler(Arc::clone(&cingulate), true)
         .handle(request.clone(), BUDGET, CancellationToken::new())
         .await;
-    assert_eq!(reply, declined(&request));
+    assert_eq!(
+        reply,
+        ConsentReply::unavailable("the request binding does not describe its plan")
+    );
 }
 
 #[tokio::test]
@@ -2935,7 +3013,7 @@ async fn a_plan_without_these_facts_reads_no_catalog_for_a_paired_key() {
 
     #[async_trait::async_trait]
     impl ModuleService for NoCatalog {
-        async fn config_plan_support(&self) -> ConfigPlanSupport {
+        async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
             panic!("the plan has nothing that needs a capability");
         }
 
@@ -4292,7 +4370,7 @@ async fn cingulates_samples_drive_a_refusal_and_an_expiry() {
     let reply = handler(Arc::clone(&cingulate), true)
         .handle(request.clone(), BUDGET, CancellationToken::new())
         .await;
-    assert_eq!(reply, declined(&request));
+    assert_eq!(reply, expired(&request));
     assert_eq!(
         cingulate.params("consent.report_unverified"),
         [expected_report]
@@ -4357,7 +4435,7 @@ async fn an_await_for_a_card_that_is_gone_ends_at_once() {
         let reply = handler(Arc::clone(&cingulate), true)
             .handle(request.clone(), BUDGET, CancellationToken::new())
             .await;
-        assert_eq!(reply, declined(&request), "{code}");
+        assert_eq!(reply, expired(&request), "{code}");
         assert_eq!(cingulate.params("consent.await").len(), 1, "{code}");
         assert_eq!(started.elapsed(), Duration::ZERO, "{code}");
     }
@@ -4456,7 +4534,7 @@ async fn a_card_learned_too_late_is_withdrawn() {
         let reply = handler(Arc::clone(&cingulate), true)
             .handle(request.clone(), budget, cancel)
             .await;
-        assert_eq!(reply, declined(&request));
+        assert_eq!(reply, expired(&request));
         assert_filed_twice(&cingulate);
         assert_eq!(
             cingulate.params("consent.withdraw"),
