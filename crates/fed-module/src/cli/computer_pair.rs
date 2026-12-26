@@ -975,10 +975,10 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
         let name = fed_core::pairing::display_safe(name);
         lines.push(match unpaired["reason"].as_str() {
             Some("removed") => format!("Your main computer {name} was removed from your account. Run `ck hub move <this computer>`."),
-            // Both ways out are right for a computer that was never paired, too. The record of
-            // unpairings began with a later version, so a main computer that was unpaired before
-            // that also counts as never paired.
-            _ => format!("Pair with {name} again, or run `ck hub move <this computer>`."),
+            Some("unpaired") => format!("Pair with {name} again, or run `ck hub move <this computer>`."),
+            // Both ways out are right for a computer that was never paired, too. One that was
+            // unpaired before the record of unpairings began counts as never paired as well.
+            _ => format!("Pair with {name}, or run `ck hub move <this computer>`."),
         });
     }
     for device in hub_choices(inventory) {
