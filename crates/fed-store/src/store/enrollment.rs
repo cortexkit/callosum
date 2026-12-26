@@ -292,6 +292,27 @@ impl FedStore {
         })
     }
 
+    /// The same for the key that is saved with the account itself. The caller has made sure that
+    /// no sign-in uses it.
+    pub fn forget_unused_account_key(
+        &self,
+        account_id: &str,
+        pin: &fed_core::rdv::AccountSigningKeyPin,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            if read_field(tx, "account_id")? != Some(serde_json::json!(account_id))
+                || read_field(tx, "account_signing_key")? != Some(serde_json::json!(pin))
+            {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM fed_enrollment_state WHERE name = 'account_signing_key'",
+                [],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn publish_join_material(
         &self,
         attempt: serde_json::Value,

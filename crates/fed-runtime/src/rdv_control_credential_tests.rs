@@ -783,10 +783,25 @@ fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
     std::fs::remove_file(&path).unwrap();
     // Reload from the same store as on restart, after the bearer disappears.
     secrets.initialize_credential(&path).unwrap();
-    let error = super::super::CallosumCredentials(shared)
+    let error = super::super::CallosumCredentials(shared.clone())
         .credential()
         .err()
         .expect("the missing bearer cannot authenticate");
+    shared
+        .health
+        .set_rendezvous(crate::runtime::RendezvousHealth::Refused);
+    let (_, summary, _) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(shared.health.report_async());
+    assert!(
+        summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("run ck account login --pair")),
+        "only a sign-in helps: {summary:?}"
+    );
+    drop(shared);
     assert!(
         matches!(&error, ControlError::LocalCredential(message) if message.contains("device token is missing")),
         "{error}"
@@ -1067,7 +1082,7 @@ async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sig
     assert_eq!(metrics["account"], "device_removed");
     assert_eq!(
         summary.as_deref(),
-        Some("This computer was removed from your account. To add it again, run ck account login.")
+        Some("This computer was removed from your account. To add it again, run ck account login --pair.")
     );
     assert!(test_records_since(mark).iter().any(|record| {
         record.level == tracing::Level::INFO
@@ -1181,6 +1196,45 @@ fn an_interrupted_sign_out_is_finished_at_the_next_start() {
     assert_eq!(again.token().unwrap(), token);
 }
 
+/// If the note that the account is gone can't be written, the credential stays. Without both, the
+/// computer would look as if it had only lost its sign-in.
+#[test]
+fn a_deleted_account_that_can_not_be_recorded_keeps_its_credential() {
+    use crate::secret_source::{SecretSource, SignedOut};
+    let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+    let token = h.original.device_token.clone();
+    let pin = h.original.account_signing_key.clone();
+    h.secrets.publish_sign_in(token.clone(), pin).unwrap();
+    let account = h.secrets.account_id().unwrap().unwrap();
+    let store = h.secrets.store_for_test();
+    let state = std::fs::read_dir(h.path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with(".public-state"))
+        .unwrap();
+    let conn = rusqlite::Connection::open(state.join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_deleted BEFORE INSERT ON fed_enrollment_state
+         WHEN NEW.name = 'deleted_account'
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+    assert!(h.secrets.sign_out_deleted_account(&account));
+    assert!(!h.secrets.sign_in_recorded().unwrap(), "it isn't used");
+    conn.execute_batch("DROP TRIGGER refuse_deleted;").unwrap();
+
+    // The next start has the sign-in again, and the service says once more that it's over.
+    let reopened = SecretSource::from_keypair(h.keypair.clone(), store);
+    reopened.initialize_credential(&h.path).unwrap();
+    assert_eq!(reopened.token().unwrap(), token);
+    assert!(reopened.sign_out_deleted_account(&account));
+    assert_eq!(
+        reopened.signed_out().unwrap(),
+        Some(SignedOut::AccountDeleted)
+    );
+    assert!(!h.path.exists());
+}
+
 /// `ck upgrade --undo` puts the store back, but not the credential. If the store then says that
 /// an earlier sign-in ended, that says nothing about the one that came later.
 #[test]
@@ -1224,7 +1278,11 @@ fn a_sign_out_in_an_older_store_does_not_end_a_newer_sign_in() {
             assert_eq!(credential.account_signing_key, pin);
         } else {
             assert!(reopened.authentication_credential().is_err(), "{case}");
-            assert_eq!(reopened.credential_without_account(), Ok(true), "{case}");
+            assert_eq!(
+                reopened.sign_in_fault(),
+                Ok(Some(crate::secret_source::SignInFault::Lost)),
+                "{case}"
+            );
         }
     }
 }

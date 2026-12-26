@@ -1250,6 +1250,12 @@ retry in the same directory: inspect the result or move the target aside and
 import into a fresh directory. A computer whose device key survived the loss
 of its store should re-enroll instead of importing.
 
+Then start Connected Devices and sign in with `ck account login --pair`. The backup
+names the account, but the sign-in itself isn't in it. Until then, health says that
+this computer has to sign in again, and the restored devices stay blocked. The new
+sign-in must present the account key from the backup. If you reset the account since,
+run `ck callosum join accept-new-key` first.
+
 Step 2 records a machine id in the trust document: the one stored in the
 backed-up store (`fed_identity.machine_id`, written by the daemon that served
 it), never the id of the computer running the export. A store served only by a
@@ -1328,8 +1334,11 @@ computer. If it has, the devices of an older copy stay held on a computer that i
 signed out as well, at this start and every later one, because the copy may be from
 before the computer joined that account. The same goes for a trust import into a
 folder that has the file. An import into a folder without it, for example on a new
-computer, knows of no removal and releases as described above. Sign in, so that the account's list releases the
-devices, or pair them again as described above. Pairing with another computer needs
+computer, knows of no removal. It releases as described above only if the backup is of
+a computer that was in no account. A backup that names an account can be older than a
+removal by it, so its devices stay held until this computer has signed in again. Sign in
+with `ck account login --pair`, so that the account's list releases the devices, or pair
+them again as described above. Pairing with another computer needs
 the sign-in, too. A computer from which no account ever removed a
 device releases them as described above. If the file can't be read, it counts as if
 an account had removed one. If it couldn't be written at the time of the removal

@@ -1570,9 +1570,15 @@ another sign-in over the join.
   it still counts, for at most 5 seconds. If the computer was removed or the
   account was deleted, this computer signs out of it and the call goes on. An
   expired credential of a computer that is still in the account still counts. If the cloud doesn't answer, the call returns
-  `fed_target_unavailable` and nothing changes. A credential whose account and
-  account key callosum's store doesn't know at all, for example after an older copy
-  of the store was put back, doesn't count: the join replaces it.
+  `fed_target_unavailable` and nothing changes.
+  Half a sign-in doesn't count, and the join replaces it: the store knows an account
+  and the vault has no credential, the credential is of another account than the
+  store's, or the store knows neither the account nor its key. That is so after a
+  trust import, or after an older copy of the store was put back. If the store has
+  the account's key, a sign-in to that account must still present it. A credential
+  that was saved with another key of the same account refuses the call with
+  `account_key_mismatch`. The way on is then `join_accept_new_key`, and after it this
+  call again.
 - `callosum.join_proofs` takes exactly `{"machine_key_id","account","flow_id",
   "challenge_id","nonce","expires_at_ms","server_eph_x25519_pubkey",
   "pair_approval_fingerprint","metadata_sha256","machine_ed25519_pubkey_hex",
@@ -1604,8 +1610,8 @@ another sign-in over the join.
   `detail.enrollment_id` for a join that ended (cancelled, refused or expired);
   `{"state":"none"}` when no join has run since the last `join_material`. A cloud
   that does not answer is `fed_target_unavailable`, with the join kept. If this
-  computer was signed out of the same account before and the account's signing key
-  has changed since, the call is refused with `account_key_mismatch`. The join
+  computer still knows the account from an earlier sign-in and the account's signing
+  key has changed since, the call is refused with `account_key_mismatch`. The join
   stays saved until the person accepts the new key, or removes this computer from
   the account on another device; the next `join_status` then answers `ended`. Nothing
   else polls a saved join, so `ck account` calls this each time it checks its own
@@ -1626,7 +1632,7 @@ another sign-in over the join.
   `{"cancelled": true}`, or `false` when there was nothing to stop. A join that a
   person has approved can't be stopped: the computer is in the account by then. The
   call is refused with `already_active` and `detail.enrollment_id`, and the join
-  stays saved. `ck account login` finishes it, and removing the computer on another
+  stays saved. `ck account login --pair` finishes it, and removing the computer on another
   device takes it off the account.
   A join also ends here alone if what is saved about it can't be read, if how it
   stands in the cloud can't be read, or if a key of its half-saved sign-in is gone
@@ -1634,8 +1640,8 @@ another sign-in over the join.
   devices on another device. A vault that doesn't answer is
   `fed_target_unavailable` and ends nothing.
 - `callosum.join_accept_new_key` takes `{}` and accepts the new signing key of the
-  account that this computer was signed out of. A person runs it as `ck callosum
-  join accept-new-key`, after resetting the account. Callosum first asks the
+  account that this computer was signed out of, or whose sign-in it lost. A person
+  runs it as `ck callosum join accept-new-key`, after resetting the account. Callosum first asks the
   person to verify that it's them. Where the computer has no prompt for that, it
   refuses with `fed_operator_typed_confirmation_required`, and the call is
   repeated with the `confirm` token from `detail` after a typed yes. A declined
@@ -1643,7 +1649,7 @@ another sign-in over the join.
   with the [reason](#why-a-confirmation-is-missing) in `detail`, and changes
   nothing. Callosum then forgets only the key it kept for that account, runs one
   status round of the saved join and answers as `join_status` does. With no join
-  saved it replies `{"state":"none"}`, and the person runs `ck account login`. It
+  saved it replies `{"state":"none"}`, and the person runs `ck account login --pair`. It
   asks nothing if no key is kept for the saved join's account. On a computer that
   is signed in it is refused with `already_joined`.
 
@@ -2595,7 +2601,7 @@ This field does not change the `rendezvous` status values or their severity rule
 The diagnostic can appear while the status is still `unreachable`, before a
 repeated local failure reaches `refused`. Missing/legacy credentials and readable
 JSON with a missing or non-string token allow the daemon to run for repair through
-`ck callosum login`; readable public pins and revocations are imported first.
+`ck account login --pair`, after a damaged file was moved aside; readable public pins and revocations are imported first.
 
 The diagnostic clears when the next local authentication snapshot and identity
 checks succeed, or when rendezvous is connected, disabled or waiting for device
@@ -2611,7 +2617,7 @@ had joined. Health stays `ok`, and the summary is one of these sentences:
 | `rendezvous` and `account` | Summary |
 | --- | --- |
 | `account_deleted` | Signed out: this computer's CortexKit account was deleted. |
-| `device_removed` | This computer was removed from your account. To add it again, run ck account login. |
+| `device_removed` | This computer was removed from your account. To add it again, run ck account login --pair. |
 
 The state survives a restart and ends with the next sign-in. A computer that never
 joined an account reports `not_enrolled`, without a summary.

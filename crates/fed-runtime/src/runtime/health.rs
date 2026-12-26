@@ -253,10 +253,11 @@ pub(super) struct HealthIssues {
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
 
-/// The health reason when a credential is here, but the store doesn't know its
-/// account, for example because an older copy of the store was put back.
+/// The health reason when only one half of the sign-in is left, the credential or
+/// the account in the store, or the two are of different accounts. That is so after
+/// an older copy of the store was put back, or after a trust import.
 pub(super) const SIGN_IN_AGAIN: &str =
-    "this computer has to sign in to your CortexKit account again; run ck account login";
+    "this computer has to sign in to your CortexKit account again; run ck account login --pair";
 
 /// The health reason when the start couldn't read which devices were unpaired
 /// here. Nothing can have come back, but a later start would need the record.
@@ -1143,8 +1144,8 @@ impl HealthState {
             .store(invalid, Ordering::Relaxed);
     }
 
-    /// Whether only a new sign-in brings the account connection back, because the store
-    /// doesn't know the account of this computer's credential.
+    /// Whether only a new sign-in brings the account connection back, because the credential and
+    /// the store's account don't make a sign-in together.
     pub(crate) fn set_sign_in_again(&self, needed: bool) {
         self.sign_in_again.store(needed, Ordering::Relaxed);
     }

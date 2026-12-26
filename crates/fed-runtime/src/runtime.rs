@@ -414,7 +414,7 @@ pub struct HealthState {
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
-    /// The store doesn't know the account of this computer's credential.
+    /// The credential and the store's account don't make a sign-in together.
     sign_in_again: AtomicBool,
     /// Whether the saved request to join an account can't be read, which keeps this computer
     /// off its account until the person cancels it.
@@ -664,7 +664,7 @@ impl RendezvousHealth {
                 Some("Signed out: this computer's CortexKit account was deleted.")
             }
             Self::DeviceRemoved => Some(
-                "This computer was removed from your account. To add it again, run ck account login.",
+                "This computer was removed from your account. To add it again, run ck account login --pair.",
             ),
             _ => None,
         }
