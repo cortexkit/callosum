@@ -1377,6 +1377,9 @@ online, plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone` and
   pending one in place, and the window flushes at its end.
 - `generation` (a decimal string) increments with each accepted candidate-set
   write; §5.6 has the exception. Deltas carry the full new candidate set.
+  Within an account the `generation` of a device's addresses only grows, also when
+  the device leaves and enrolls again with the same key. It isn't comparable
+  between accounts.
 - The device cap is 50 per account (`enroll_limit`, §3.6). Registry reads exist only
   as signed snapshots and deltas over the WS.
 

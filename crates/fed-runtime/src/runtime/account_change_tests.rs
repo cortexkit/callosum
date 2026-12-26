@@ -234,6 +234,29 @@ async fn a_removal_ends_with_its_account_and_leaves_no_trust() {
         );
         assert!(told.has_changed().unwrap(), "watchers must hear of it");
         assert_eq!(computer.addresses(peer), [NEW_ADDRESS]);
+
+        // The vault knows the removal and hears that it's over, once the device is paired again.
+        let ended = || {
+            let snapshot = computer.shared.store.paired_devices_account_snapshot(true);
+            let devices = snapshot.unwrap().devices.into_iter();
+            devices
+                .filter(|row| row.device.key == peer)
+                .find_map(|row| row.ended_removal)
+        };
+        assert_eq!(ended(), None, "list: {as_list}");
+        computer.pair_again(peer).await;
+        assert_eq!(ended(), Some(removal(peer, "in-first", Some(41))));
+        // The next removal counts, and later takes the place of the older one.
+        let mut later = removal(peer, "in-second", Some(2));
+        later.issued_at_ms = DecimalString::from(5);
+        assert!(computer.remove(&later, &second).await);
+        assert_eq!(ended(), None, "list: {as_list}");
+        let first = computer.sign_in(FIRST);
+        let mut again = row(peer, "in-first-again", 43, OLD_ADDRESS);
+        again.reenrolled_after_tombstone = true;
+        assert!(computer.list(&[again], &first).await);
+        computer.pair_again(peer).await;
+        assert_eq!(ended(), Some(later), "list: {as_list}");
         drop(runtime);
         computer.finish();
     }

@@ -250,6 +250,69 @@ fn forget_tx(tx: &rusqlite::Transaction<'_>, peer_hex: &str) -> rusqlite::Result
     super::consent_key::voucher_after(tx, peer_hex, before)
 }
 
+/// Kept in the enrollment state table: for each device whose numbered removals were dropped with
+/// their account, the newest of them.
+///
+/// The vault keeps a removal by its group and doesn't know that this computer changed its
+/// account. Only being told that the removal is over ends it there, so the removal has to be
+/// nameable after its numbers have lost their meaning here. It bans nobody.
+const ENDED_REMOVALS: &str = "ended_removals";
+
+/// Remember the removal that stands for all of the device's numbered ones, before they are
+/// deleted. If it is a permanent one, the device never comes back, so there is nothing to end.
+fn keep_ended_removal_tx(tx: &rusqlite::Transaction<'_>, peer_hex: &str) -> rusqlite::Result<()> {
+    let Some(removal) = super::rendezvous::controlling_tombstone_conn(tx, peer_hex)?
+        .filter(|removal| removal.supersession_generation.is_some())
+    else {
+        return Ok(());
+    };
+    let Some(newest) = newer_removal(Some(removal), ended_removal(tx, peer_hex)?)? else {
+        return Ok(());
+    };
+    let mut kept = super::enrollment::read_field(tx, ENDED_REMOVALS)?
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    kept[peer_hex] = serde_json::json!(newest);
+    super::enrollment::write_fields(tx, &[(ENDED_REMOVALS, kept)])
+}
+
+/// The newest removal of the device that a change of the account ended, if there was one.
+pub(super) fn ended_removal(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<LocalTombstoneRecord>> {
+    super::enrollment::read_field(conn, ENDED_REMOVALS)?
+        .and_then(|mut kept| kept.get_mut(peer_hex).map(serde_json::Value::take))
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| {
+            domain_error(
+                StoreDomain::Tombstone,
+                &format!("ended removal deserialization: {error}"),
+            )
+        })
+}
+
+/// The one that was issued last. Every account's service sets the time, so it compares across
+/// accounts, unlike the numbers.
+pub(super) fn newer_removal(
+    a: Option<LocalTombstoneRecord>,
+    b: Option<LocalTombstoneRecord>,
+) -> rusqlite::Result<Option<LocalTombstoneRecord>> {
+    let issued = |removal: &LocalTombstoneRecord| {
+        removal.issued_at_ms.parse_u64().map_err(|error| {
+            domain_error(
+                StoreDomain::Tombstone,
+                &format!("tombstone issue time is invalid: {error}"),
+            )
+        })
+    };
+    Ok(match (a, b) {
+        (Some(a), Some(b)) => Some(if issued(&b)? > issued(&a)? { b } else { a }),
+        (a, b) => a.or(b),
+    })
+}
+
 /// A removal without a supersession generation is for a key that must never come back, in any
 /// account. It stays, and so does a history that can't be read, because it could hold one.
 fn forget_removals_tx(tx: &rusqlite::Transaction<'_>, peer_hex: &str) -> rusqlite::Result<()> {
@@ -259,6 +322,7 @@ fn forget_removals_tx(tx: &rusqlite::Transaction<'_>, peer_hex: &str) -> rusqlit
     ) {
         return Ok(());
     }
+    keep_ended_removal_tx(tx, peer_hex)?;
     tx.execute(
         "DELETE FROM rdv_tombstones
           WHERE x25519_pubkey_hex = ?1 AND supersession_generation IS NOT NULL",

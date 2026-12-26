@@ -4798,7 +4798,9 @@ and it was paired here again. `removal_id` is the one that `tombstones` showed. 
 member is absent when there is no such device, never `[]`. An entry stays as long as
 it holds, so a reader that was off misses nothing, and a new removal takes it out
 again. Its device is always in `devices` and never in `tombstones`, and a permanent
-removal never appears.
+removal never appears. The removal can come from another account than the present one:
+if both computers changed the account since and were paired again, the entry names the
+last removal in any of them. A reader that doesn't know that removal has nothing to do.
 
 **Only `returned` ends a removal for the vault,** together with every older removal
 of the same device, by the `issued_at_ms` at the front of their ids. That a device

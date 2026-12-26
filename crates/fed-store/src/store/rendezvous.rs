@@ -2521,8 +2521,9 @@ fn current_account_tombstone_conn(
         .map(Some)
 }
 
-/// The last removal of a device that the account let in anew afterwards. `None` while the
-/// device counts as removed, and if this store never saw a removal of it.
+/// The last removal of a device that the account, or another one that this computer moved to,
+/// let in anew afterwards. `None` while the device counts as removed, and if this store never
+/// saw a removal of it.
 pub(super) fn ended_account_tombstone_conn(
     conn: &rusqlite::Connection,
     key_hex: &str,
@@ -2530,11 +2531,14 @@ pub(super) fn ended_account_tombstone_conn(
     if rdv_is_tombstoned_conn(conn, key_hex)? {
         return Ok(None);
     }
-    controlling_tombstone_conn(conn, key_hex)
+    peer_account::newer_removal(
+        controlling_tombstone_conn(conn, key_hex)?,
+        peer_account::ended_removal(conn, key_hex)?,
+    )
 }
 
 /// The one removal that stands for all stored removals of a key, whether or not they still count.
-fn controlling_tombstone_conn(
+pub(super) fn controlling_tombstone_conn(
     conn: &rusqlite::Connection,
     key_hex: &str,
 ) -> rusqlite::Result<Option<LocalTombstoneRecord>> {
