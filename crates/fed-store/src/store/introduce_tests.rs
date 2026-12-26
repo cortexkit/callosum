@@ -95,6 +95,41 @@ fn without_the_permission_a_person_decides() {
     }
 }
 
+/// A computer that came on the word of another one stays among the new devices, so
+/// that the person hears of it. If they said yes to it here, or paired it by code,
+/// they know it already.
+#[test]
+fn only_a_persons_word_here_takes_an_introduced_computer_off_the_new_devices() {
+    for (allows, person) in [(ALL, false), (PairingAllows::default(), true)] {
+        let (rig, _, c, at) = receiver_with(allows);
+        let joins = |event: &str| {
+            rig.store()
+                .rdv_insert_join_notice(event, c, "Laptop", "macos", "10", "enrollment-1")
+                .unwrap();
+        };
+        let new = || {
+            let notices = rdv_cli_unanswered_join_notices(&rig.fixture.path).unwrap();
+            let mut events: Vec<_> = notices.into_iter().map(|it| it.join_event_id).collect();
+            events.sort();
+            events
+        };
+        joins("before");
+        rig.open(at, c, &machine(0xc0));
+        if person {
+            assert_eq!(rig.answer(at, QuestionAnswer::Yes), State::Accepted);
+        }
+        assert_eq!(rig.commit(at).granted, Some(c));
+        joins("later");
+        let expected: &[&str] = if person { &[] } else { &["before", "later"] };
+        assert_eq!(new(), expected);
+
+        rig.unpair(c);
+        rig.pair_by_code(c, &machine(0xc0), ALL);
+        joins("last");
+        assert_eq!(new(), [""; 0], "a person paired it by code");
+    }
+}
+
 #[test]
 fn a_no_is_remembered_and_a_missing_answer_is_not() {
     let (rig, a, c, at) = receiver_with(false.into());

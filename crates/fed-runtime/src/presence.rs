@@ -1040,8 +1040,29 @@ fn log_alert(operation: &str, request_ref: &str, outcome: &str) {
     tracing::info!(target: "presence", operation, request_ref_prefix = %&request_ref[..8], outcome, "confirmation phone alert");
 }
 
+/// One question about an introduced computer that waits for its answer now.
+struct IntroductionAsked {
+    question: String,
+    introducer: PublicKey,
+}
+
+/// Leaves the introducer's own devices out of one question for as long as it's
+/// kept, see [`PresenceRegistry::introduction_asked`].
+pub(crate) struct IntroductionQuestion {
+    registry: Arc<PresenceRegistry>,
+    asked: Arc<IntroductionAsked>,
+}
+
+impl Drop for IntroductionQuestion {
+    fn drop(&mut self) {
+        crate::lock_poison::lock(&self.registry.introductions)
+            .retain(|asked| !Arc::ptr_eq(asked, &self.asked));
+    }
+}
+
 pub struct PresenceRegistry {
     store: Arc<FedStore>,
+    introductions: Mutex<Vec<Arc<IntroductionAsked>>>,
     directory: StoreDirectory,
     computer: String,
     drain: Arc<ServingDrain>,
@@ -1086,6 +1107,7 @@ impl PresenceRegistry {
         let registry = Arc::new(Self {
             directory: StoreDirectory::new(Arc::clone(&store)),
             store,
+            introductions: Mutex::default(),
             computer: computer.to_hex(),
             drain,
             release_proven: Box::new(release_proven),
@@ -1227,13 +1249,25 @@ impl PresenceRegistry {
             return RequestResult::unavailable("bad_request");
         }
         let key_guard = self.key_gate.lock().await;
+        // A device that connects later, or gets a late alert, has to be among the
+        // recipients that are chosen here.
+        let left_out = match self.left_out(fields.summary).await {
+            Ok(devices) => devices,
+            Err(reason) => return RequestResult::unavailable(reason),
+        };
         let (recipients, candidates) = match target {
             Some(device) => match self.target_device(device).await {
+                Ok(owner) if left_out.contains(&owner.peer) => {
+                    return RequestResult::unavailable("not_connected")
+                }
                 Ok(owner) => (Recipients::Device(owner), Vec::new()),
                 Err(reason) => return RequestResult::unavailable(reason),
             },
             None => match self.any_candidates().await {
-                Ok(owners) => (Recipients::AnyDevice(Vec::new()), owners),
+                Ok(mut owners) => {
+                    owners.retain(|candidate| !left_out.contains(&candidate.peer));
+                    (Recipients::AnyDevice(Vec::new()), owners)
+                }
                 Err(reason) => return RequestResult::unavailable(reason),
             },
         };
@@ -1401,6 +1435,64 @@ impl PresenceRegistry {
             .await
             .map_err(|error| read_failed(READ, error))?
             .map_err(|error| read_failed(READ, error))?
+    }
+
+    /// Says that `question` asks about a computer that `introducer` introduced. Until
+    /// the returned value is dropped, a request with this text doesn't go to devices
+    /// that the introducer itself added here: with a permission for apps alone it
+    /// could otherwise say yes to its own introductions.
+    ///
+    /// The text has to do, because the service names neither the module nor the
+    /// operation in a request, and promises to pass the text on unchanged. If
+    /// something else ever asks the same question at the same time, it only reaches
+    /// fewer devices.
+    pub(crate) fn introduction_asked(
+        self: &Arc<Self>,
+        question: &str,
+        introducer: PublicKey,
+    ) -> IntroductionQuestion {
+        let asked = Arc::new(IntroductionAsked {
+            question: question.to_owned(),
+            introducer,
+        });
+        crate::lock_poison::lock(&self.introductions).push(Arc::clone(&asked));
+        IntroductionQuestion {
+            registry: Arc::clone(self),
+            asked,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn introductions_asked(&self) -> Vec<(String, PublicKey)> {
+        crate::lock_poison::lock(&self.introductions)
+            .iter()
+            .map(|asked| (asked.question.clone(), asked.introducer))
+            .collect()
+    }
+
+    /// The devices that may not answer a request with this text. An unreadable store
+    /// ends the request, because then nobody knows whom to leave out.
+    async fn left_out(&self, question: &str) -> Result<HashSet<PublicKey>, &'static str> {
+        const READ: &str = "devices of an introducer";
+        let introducers: Vec<_> = crate::lock_poison::lock(&self.introductions)
+            .iter()
+            .filter(|asked| asked.question == question)
+            .map(|asked| asked.introducer)
+            .collect();
+        if introducers.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let store = Arc::clone(&self.store);
+        crate::blocking::run_blocking(READ, move || {
+            let mut devices = HashSet::new();
+            for introducer in introducers {
+                devices.extend(store.remote_pair_added_by(introducer)?);
+            }
+            Ok::<_, StoreError>(devices)
+        })
+        .await
+        .map_err(|error| read_failed(READ, error))?
+        .map_err(|error| read_failed(READ, error))
     }
 
     async fn any_candidates(&self) -> Result<Vec<PresenceCandidate>, &'static str> {

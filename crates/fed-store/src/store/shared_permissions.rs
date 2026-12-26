@@ -43,7 +43,14 @@ struct Outside {
     /// with the computers of that account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     still_behind: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    known_computers: KnownComputers,
 }
+
+/// The computers that were in the account together with this one, by their public key in hex,
+/// each with its enrollment there. A device that is taken out of an account and joins it again
+/// gets a new enrollment.
+type KnownComputers = BTreeMap<String, String>;
 
 /// This computer is back in an account, and hasn't read yet what the others there have.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -57,6 +64,12 @@ pub struct CatchingUp {
     /// Whether the last device list from the account came after the last sign-in, and every
     /// row of it could be read.
     list_is_known: bool,
+    /// Whether any device list came after the last sign-in.
+    #[serde(default)]
+    list_came: bool,
+    /// Those from before the removal. Empty in a record of an earlier version.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    known_computers: KnownComputers,
 }
 
 /// Whose hub the bus client is connected to.
@@ -76,6 +89,10 @@ pub struct SharedStanding {
     /// The other computers in the account of the return. `None` if that isn't known, and while
     /// this computer isn't catching up.
     pub other_computers: Option<Vec<PublicKey>>,
+    /// The computers that can know what happened while this one was away: they were in the
+    /// account before its removal, and have been in it ever since. Empty while this computer
+    /// isn't catching up.
+    pub witnesses: BTreeSet<PublicKey>,
 }
 
 /// The account's computers by its device list.
@@ -179,6 +196,50 @@ fn other_computers(
     listed_computers(conn, own)
 }
 
+/// The computers in the last device list that this computer got, for the record of its removal.
+///
+/// They come from the table of enrollments and not from the device list itself, because that one
+/// is cleared as soon as the sign-in is gone. The service doesn't say when it removed this
+/// computer, and the computer may have been off then. So a joining time could only be compared
+/// with the moment at which it noticed the removal, and a computer that joined in between would
+/// pass for one that had been there.
+fn known_computers(conn: &rusqlite::Connection) -> rusqlite::Result<KnownComputers> {
+    let mut known = KnownComputers::new();
+    let mut query = conn.prepare_cached(
+        "SELECT peer_pubkey_hex, enrollment_id, capabilities FROM rdv_registry_platform
+         WHERE enrollment_id IS NOT NULL",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        if super::rendezvous::registry_row_serves(row, 2)? {
+            known.insert(row.get(0)?, row.get(1)?);
+        }
+    }
+    Ok(known)
+}
+
+/// See [`SharedStanding::witnesses`]. Nobody is one before a device list has come after the
+/// return: the stored one can still name a computer that was taken out meanwhile.
+fn witnesses(
+    conn: &rusqlite::Connection,
+    state: &CatchingUp,
+) -> rusqlite::Result<BTreeSet<PublicKey>> {
+    let mut witnesses = BTreeSet::new();
+    if !state.list_came {
+        return Ok(witnesses);
+    }
+    let mut query = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM rdv_registry_platform
+             WHERE peer_pubkey_hex = ?1 AND enrollment_id = ?2)",
+    )?;
+    for (key, enrollment) in &state.known_computers {
+        if query.query_row([key, enrollment], |row| row.get(0))? {
+            witnesses.extend(PublicKey::from_hex(key).ok());
+        }
+    }
+    Ok(witnesses)
+}
+
 /// The computers besides `own` in the stored device list. `None` if a key in it can't be read.
 fn listed_computers(
     conn: &rusqlite::Connection,
@@ -237,8 +298,9 @@ pub(super) fn note_device_list(tx: &rusqlite::Connection, complete: bool) -> rus
     let Some(mut state) = catching_up(tx)? else {
         return Ok(());
     };
-    if state.list_is_known != complete && super::pairing::bound(tx)? {
+    if (state.list_is_known != complete || !state.list_came) && super::pairing::bound(tx)? {
         state.list_is_known = complete;
+        state.list_came = true;
         write_catching_up(tx, &state)?;
     }
     Ok(())
@@ -255,10 +317,16 @@ pub(super) fn begin(
     if is_outside(tx)? {
         return Ok(false);
     }
+    // A computer that hadn't caught up yet still needs a witness from before its first removal.
+    let (still_behind, known_computers) = match catching_up(tx)? {
+        Some(state) => (Some(state.account_id), state.known_computers),
+        None => (None, known_computers(tx)?),
+    };
     let outside = Outside {
         account_id: account_id.to_owned(),
         group: vault_group.at_removal(),
-        still_behind: catching_up(tx)?.map(|state| state.account_id),
+        still_behind,
+        known_computers,
     };
     write(tx, &outside)?;
     delete(tx, CATCHING_UP_AFTER_RETURN)?;
@@ -274,8 +342,11 @@ pub(super) fn end_by_sign_in(
     // The device list that is stored now came before this sign-in.
     delete(tx, DEVICE_LIST_IS_WHOLE)?;
     let Some(outside) = read_field(tx, OUTSIDE_SHARED_PERMISSIONS)? else {
-        if let Some(mut state) = catching_up(tx)?.filter(|state| state.list_is_known) {
+        if let Some(mut state) =
+            catching_up(tx)?.filter(|state| state.list_is_known || state.list_came)
+        {
             state.list_is_known = false;
+            state.list_came = false;
             write_catching_up(tx, &state)?;
         }
         return Ok(false);
@@ -289,6 +360,8 @@ pub(super) fn end_by_sign_in(
             nonce: hex::encode(rand::random::<[u8; 16]>()),
             since_ms: now_unix_ms(),
             list_is_known: false,
+            list_came: false,
+            known_computers: outside.known_computers,
         };
         write_catching_up(tx, &state)?;
     }
@@ -305,15 +378,16 @@ impl FedStore {
     pub fn shared_standing(&self, connected: Option<&str>) -> Result<SharedStanding, StoreError> {
         self.store.with_read(|conn| {
             let catching_up = catching_up(conn)?;
-            let other_computers = match &catching_up {
-                Some(state) => other_computers(conn, state)?,
-                None => None,
+            let (other_computers, witnesses) = match &catching_up {
+                Some(state) => (other_computers(conn, state)?, witnesses(conn, state)?),
+                None => (None, BTreeSet::new()),
             };
             Ok(SharedStanding {
                 outside: is_outside(conn)?,
                 catching_up,
                 hub: connected_hub(conn, connected)?,
                 other_computers,
+                witnesses,
             })
         })
     }

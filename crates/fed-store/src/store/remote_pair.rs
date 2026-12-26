@@ -157,6 +157,22 @@ pub(super) fn verified_generation(
     .optional()
 }
 
+/// The key, in hex, of the computer that added this device here, if that's how
+/// the pairing with this counter came about.
+pub(super) fn added_by_conn(
+    conn: &rusqlite::Connection,
+    device: &str,
+    counter: u64,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT confirmer FROM remote_pair_grants
+         WHERE peer_pubkey_hex = ?1 AND pairing_generation = ?2",
+        rusqlite::params![device, sql_integer(counter)?],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub(super) fn permission_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
@@ -265,6 +281,26 @@ impl FedStore {
             }
         }
         Ok(saved)
+    }
+
+    /// The devices that `confirmer` added here and that are still paired in this
+    /// way: what the device list shows as `confirmed_devices` of that computer. An
+    /// entry that can't be read is an error, so that nobody is missing.
+    pub fn remote_pair_added_by(
+        &self,
+        confirmer: PublicKey,
+    ) -> Result<std::collections::HashSet<PublicKey>, StoreError> {
+        self.store.with_conn(|conn| {
+            let added = conn
+                .prepare_cached(
+                    "SELECT g.peer_pubkey_hex FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
+                     WHERE g.confirmer = ?1 AND g.pairing_generation = r.ceremony_counter",
+                )?
+                .query_map([confirmer.to_hex()], |row| row.get::<_, String>(0))?
+                .map(|hex| PublicKey::from_hex(&hex?).map_err(|_| rusqlite::Error::InvalidQuery))
+                .collect();
+            added
+        })
     }
 
     pub fn remote_pair_vault_hold(&self, peer: PublicKey) -> Result<Option<u64>, StoreError> {
@@ -873,6 +909,7 @@ impl FedStore {
                     window.lineage.as_deref(),
                     window.roster_version,
                     None,
+                    false,
                 )
                 .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
             if !granted {

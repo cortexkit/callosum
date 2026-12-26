@@ -1317,6 +1317,7 @@ impl FedStore {
                     pins.lineage.as_deref(),
                     pins.roster_version,
                     Some(&machine_id),
+                    row.person_said_yes,
                 )
                 .map_err(sql)?;
             if !granted {

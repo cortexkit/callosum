@@ -318,6 +318,30 @@ pub(super) fn voucher_can_confirm(
     Ok(super::remote_pair::permission_conn(conn, hex, generation)?.app)
 }
 
+/// Whether the computer `confirmer`, which may add apps here, may also say which
+/// approval key this app has. It may for an app that it added itself, and for one
+/// whose present key it vouched for. Otherwise a computer with that permission
+/// could put its own key in the place of the one that another computer's app has,
+/// and confirm things here in the name of that app. Who added an app isn't
+/// recorded if it was paired by code here. Such an app can get its first key
+/// from any computer with the permission, but no other one after it.
+fn may_vouch_for(
+    conn: &rusqlite::Connection,
+    confirmer: &str,
+    device: &str,
+    counter: u64,
+    pairing: &str,
+) -> rusqlite::Result<bool> {
+    let added_by = super::remote_pair::added_by_conn(conn, device, counter)?;
+    if added_by.as_deref() == Some(confirmer) {
+        return Ok(true);
+    }
+    Ok(match read_registration(conn, device, pairing)? {
+        Some(present) => present.vouched_by.as_deref() == Some(confirmer),
+        None => added_by.is_none(),
+    })
+}
+
 pub(super) fn fleet_records_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
@@ -1362,6 +1386,8 @@ impl FedStore {
 
     /// A vouch may only write against the same snapshot that grants permission
     /// to the confirming computer and establishes the app's current pairing.
+    /// The permission to add apps covers only those that this computer added,
+    /// see [`may_vouch_for`].
     /// No outcome means the confirming session itself is no longer admissible.
     pub fn approval_key_vouch(
         &self,
@@ -1387,6 +1413,8 @@ impl FedStore {
             } else {
                 match (eligible_pairing_counter(&tx, &device_hex, |class| class == DeviceClass::App)?, approval_key) {
                     (None, _) => Outcome::Refused(Refusal::NotPaired),
+                    (Some(counter), _) if !may_vouch_for(&tx, &confirmer.to_hex(), &device_hex, counter, &pairing_id(self.incarnation(), counter))? =>
+                        Outcome::Refused(Refusal::NotAllowed),
                     (_, None) => Outcome::Refused(Refusal::BadKey),
                     (Some(counter), Some(key)) => {
                         let pairing_id = pairing_id(self.incarnation(), counter);

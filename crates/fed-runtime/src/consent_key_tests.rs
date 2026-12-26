@@ -742,6 +742,15 @@ async fn desktop_app_status_vectors_match_production() {
     assert_eq!(reply["fleet_since_ms"], Value::Null);
     assert!(reply.get("source").is_none());
     desktop.push(json!({"name": "desktop_status_unvouched", "request": status(), "reply": reply}));
+    // Only the computer that added the app may vouch for it now that it has a key.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+             VALUES (?1, 3, ?2, 0)",
+            [app.to_hex(), voucher_second.to_hex()],
+        )
+        .unwrap();
     let (generation, _) = fixture
         .store
         .remote_pair_permission(voucher_second)

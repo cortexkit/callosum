@@ -233,6 +233,11 @@ where
             let name =
                 crate::devices_read::resolve_account_name(Some(Arc::clone(&hub.store)), own).await;
             let summary = question_text(name.as_deref(), &question);
+            // Ends with this block, however the question ends.
+            let _asked = hub
+                .presence
+                .get()
+                .map(|presence| presence.introduction_asked(&summary, at.introducer));
             tokio::select! {
                 biased;
                 () = ended => Asked::Later,

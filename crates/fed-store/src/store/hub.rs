@@ -156,6 +156,13 @@ fn just_paired_by_person(
     )
 }
 
+/// How far above the stored choice another computer's choice may count. The highest
+/// one wins, and nobody can choose again after the largest that the wire allows. One
+/// computer could otherwise jump there and fix the hub for everybody, for good. A
+/// person never comes near this step, and with it a computer needs nine million
+/// million hellos to get to the end.
+const MAX_GENERATION_STEP: u64 = 1_000_000;
+
 /// What one peer's hub announcement did to the stored hub row.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct HubMerge {
@@ -180,6 +187,9 @@ pub(super) fn merge(
     )?;
     let incoming = incoming.filter(|hub| hub.choice.kind != "hosted");
     let old = read(conn)?;
+    let known = old.as_ref().map_or(0, |hub| hub.choice.generation);
+    let jumps = incoming
+        .is_some_and(|hub| hub.choice.generation.saturating_sub(known) > MAX_GENERATION_STEP);
     if !already_joined {
         let Some(fingerprint) = incoming.and_then(|hub| hub.choice.fingerprint.as_deref()) else {
             conn.execute(
@@ -199,15 +209,23 @@ pub(super) fn merge(
             )?;
             return Ok(HubMerge::default());
         }
-        conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
-        conn.execute(
-            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
-            [&key],
-        )?;
+        if !jumps {
+            conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
+            conn.execute(
+                "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+                [&key],
+            )?;
+        }
     }
     let Some(incoming) = incoming else {
         return Ok(HubMerge::default());
     };
+    if jumps {
+        tracing::warn!(target: "store", peer_id = %sender.fingerprint(),
+            generation = incoming.choice.generation, known,
+            "a computer sent a choice of the main computer whose number is far above every real one; ignoring it");
+        return Ok(HubMerge::default());
+    }
     let mut next = match &old {
         Some(old) if !incoming.choice.supersedes(&old.choice) => old.clone(),
         // A newer choice of the same hub computer keeps its pin: the pin

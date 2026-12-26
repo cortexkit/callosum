@@ -1065,7 +1065,7 @@ fn grant_window(
     {
         return Ok(Err(QrRefusal::DeviceChanged));
     }
-    if !roster_cli_compare_and_grant_tx(tx, &hex, enrollment.as_deref(), version, None)
+    if !roster_cli_compare_and_grant_tx(tx, &hex, enrollment.as_deref(), version, None, true)
         .map_err(|error| sql_error(QrPairingError::new(error.to_string())))?
     {
         return Ok(Err(QrRefusal::DeviceChanged));

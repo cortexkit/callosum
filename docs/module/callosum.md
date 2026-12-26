@@ -199,7 +199,7 @@ the laptop is paired with those two as well:
   asking you. You're asked about that when you pair two computers. To allow it
   later, run `ck callosum remote-pair allow studio --class computer` on server.
 - **Otherwise server asks you once**, on its own screen and on every phone and
-  Alfonso that is paired with it. If you say no, or unpair the laptop on server
+  Alfonso that is paired with it, except those that studio added there. If you say no, or unpair the laptop on server
   later, studio can't bring it back without asking you.
 - **A computer that is switched off** is paired when it's on again, within 30 days.
 
@@ -220,8 +220,10 @@ hand instead.
 
 **What to know about safety:** somebody who controls studio and can also sign in to
 your account could pair a computer of theirs where you allowed studio to add
-computers. If you no longer trust a computer, unpair it on each of the others. The
-command names the computers that came through it, so that you can unpair them too.
+computers. Without that permission you are asked, but never on a phone or in an app that
+studio itself added to that computer. If you no longer trust a computer, unpair it on each
+of the others. The command names the computers that came through it, so that you can unpair
+them too.
 
 ### Use a server without a screen from Alfonso on your laptop
 
@@ -1006,7 +1008,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   you know them, then paired devices that were removed from your account, and
   removed devices that need pairing again. A new device isn't listed if you pair
   it with this computer or approve its joining here. An approval on another
-  device doesn't count.
+  device doesn't count, and neither does a pairing that another computer made here
+  because you allowed it to add devices.
 - `ck callosum devices ack <fingerprint>`: says that you know a device that joined
   your account, so that it isn't listed as new any more. If it joins again later,
   it is listed again.

@@ -135,16 +135,29 @@ fn approved_here(
     )
 }
 
-/// Whether the device is paired with this computer now. Only a person's own
-/// confirmation gives a device this local trust; membership of an organization
-/// or a removed device's old pairing doesn't count.
-fn paired_here(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
-    Ok(
-        super::roster::roster_entry_conn(conn, peer_hex)?.is_some_and(|entry| {
-            entry.provenance == Provenance::Local(LocalTrust::Verified)
-                && entry.effective_verified()
-        }) && !rdv_is_tombstoned_conn(conn, peer_hex)?,
-    )
+/// Whether the device is paired with this computer now, and a person here
+/// confirmed this very device. Membership of an organization or a removed
+/// device's old pairing doesn't count, and neither does a pairing on the word of
+/// another computer that may add devices here.
+fn confirmed_here(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
+    let paired = super::roster::roster_entry_conn(conn, peer_hex)?.is_some_and(|entry| {
+        entry.provenance == Provenance::Local(LocalTrust::Verified) && entry.effective_verified()
+    }) && !rdv_is_tombstoned_conn(conn, peer_hex)?;
+    if !paired {
+        return Ok(false);
+    }
+    let brought_along: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
+                 WHERE g.peer_pubkey_hex = ?1 AND g.pairing_generation = r.ceremony_counter)
+             OR EXISTS(SELECT 1 FROM introduced_computers i JOIN roster r USING (peer_pubkey_hex)
+                 WHERE i.peer_pubkey_hex = ?1 AND i.pairing_generation = r.ceremony_counter
+                   AND NOT EXISTS(SELECT 1 FROM introductions_received a
+                       WHERE a.introducer_key = i.introducer_key
+                         AND a.introduction_id = i.introduction_id AND a.person_said_yes = 1))",
+        [peer_hex],
+        |row| row.get(0),
+    )?;
+    Ok(!brought_along)
 }
 
 /// If the person knows the device, acknowledge every join notice that waits for
@@ -198,7 +211,7 @@ pub(super) fn acknowledge_joins_of_paired_devices(store: &SqliteStore) -> Result
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for peer_hex in devices {
-            acknowledge_known_device_tx(&tx, &peer_hex, paired_here(&tx, &peer_hex));
+            acknowledge_known_device_tx(&tx, &peer_hex, confirmed_here(&tx, &peer_hex));
         }
         tx.commit()
     })
@@ -1177,7 +1190,7 @@ impl FedStore {
                 return Ok(0);
             }
             let known = approved_here(tx, &peer_hex, enrollment_id)
-                .and_then(|approved| Ok(approved || paired_here(tx, &peer_hex)?));
+                .and_then(|approved| Ok(approved || confirmed_here(tx, &peer_hex)?));
             Ok(acknowledge_known_device_tx(tx, &peer_hex, known))
         })?;
         if acknowledged != 0 {

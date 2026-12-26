@@ -1070,6 +1070,7 @@ impl FedStore {
                 row.pinned_enrollment_id.as_deref(),
                 roster_version,
                 Some(peer_machine_id),
+                true,
             )
             .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
             if !granted {
