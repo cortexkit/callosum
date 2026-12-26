@@ -408,6 +408,7 @@ fn confirm_pairing(
                     ceremony.expected_enrollment_id.as_deref(),
                     ceremony.expected_roster_version,
                     machine_id,
+                    true,
                 )? {
                     note_known_retirement_tx(
                         &transaction,
@@ -1277,6 +1278,7 @@ pub fn roster_cli_compare_and_grant(
         expected_enrollment_id,
         expected_roster_version,
         None,
+        true,
     )?;
     transaction.commit().map_err(|error| {
         StoreError::Backend(format!("commit conditional roster grant: {error}"))
@@ -1291,14 +1293,17 @@ pub fn roster_cli_compare_and_grant(
 /// and stamps `ceremony_counter` with the next value of the store-wide
 /// ceremony sequence, so a session begun before this ceremony can tell. Old
 /// build proof is cleared here; only a QR grant can replace it in this transaction.
-/// The notices that the device joined the account are acknowledged as well; the
-/// caller wakes the account connection after the commit.
+/// If a person here confirmed this very device (`confirmed_here`), the notices that
+/// it joined the account are acknowledged as well; the caller wakes the account
+/// connection after the commit. A device that another computer brought along on a
+/// permission stays new in the list, so that the person hears of it.
 pub(super) fn roster_cli_compare_and_grant_tx(
     transaction: &rusqlite::Transaction<'_>,
     peer_pubkey_hex: &str,
     expected_enrollment_id: Option<&str>,
     expected_roster_version: u64,
     machine_id: Option<&MachineId>,
+    confirmed_here: bool,
 ) -> Result<bool, StoreError> {
     let machine_id = machine_id.map(MachineId::as_str);
     let expected_version = decimal_sql_value(expected_roster_version, "roster_version")?;
@@ -1516,8 +1521,11 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(
             |error| StoreError::Backend(format!("retire old voucher permission: {error}")),
         )?;
-        // Pairing the device answers whether the person knows it.
-        super::rendezvous::acknowledge_known_device_tx(transaction, peer_pubkey_hex, Ok(true));
+        super::rendezvous::acknowledge_known_device_tx(
+            transaction,
+            peer_pubkey_hex,
+            Ok(confirmed_here),
+        );
     }
     Ok(changed == 1)
 }

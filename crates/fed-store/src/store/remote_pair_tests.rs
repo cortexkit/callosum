@@ -1297,8 +1297,10 @@ fn a_waiting_row_without_a_kind_does_not_refuse_a_pairing() {
     }
 }
 
+/// Only a person's own confirmation at this computer does. A device that another
+/// computer added on its permission stays among the new ones.
 #[test]
-fn pairing_a_device_answers_its_join_notices() {
+fn pairing_a_device_here_answers_its_join_notices() {
     for (way, pair) in PAIRING_WAYS {
         let rig = FirstAppRig::new();
         rig.pair(rig.other, "prompt", true);
@@ -1314,6 +1316,12 @@ fn pairing_a_device_answers_its_join_notices() {
         assert_eq!(unanswered(&rig).len(), 5, "{way}");
 
         let device = pair(&rig);
+        if way == "through another computer" {
+            joins(&rig, "late", device, "enrollment");
+            assert_eq!(unanswered(&rig).len(), 6, "{way}");
+            assert!(rig.store.rdv_ack_outbox().unwrap().is_empty(), "{way}");
+            continue;
+        }
         let (of_device, others): (Vec<_>, Vec<_>) = rig
             .store
             .rdv_join_notices()
