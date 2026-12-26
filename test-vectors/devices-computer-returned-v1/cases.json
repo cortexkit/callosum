@@ -5,7 +5,7 @@
       "reply": {
         "devices": [
           {
-            "away_since_ms": null,
+            "away_since_ms": 1795876000000,
             "device_class": "computer",
             "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
             "last_seen_unix_ms": null,
@@ -16,7 +16,7 @@
             "since_unix_ms": 1795876000000,
             "subscriptions_live": 0,
             "trust": "suspended",
-            "tunnel": "awaiting_dial"
+            "tunnel": "away"
           }
         ],
         "hub": null,

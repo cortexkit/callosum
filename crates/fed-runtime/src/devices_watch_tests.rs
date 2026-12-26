@@ -923,6 +923,9 @@ async fn a_computer_that_returned_names_the_ones_to_be_paired_again() {
         let read = async || {
             let mut reply = local_network_sample(&devices_read_reply(&fixture).await);
             reply["devices"][0]["name"] = json!("Studio computer");
+            if reply["devices"][0]["away_since_ms"].is_u64() {
+                reply["devices"][0]["away_since_ms"] = json!(1795876000000_i64);
+            }
             reply
         };
         join();

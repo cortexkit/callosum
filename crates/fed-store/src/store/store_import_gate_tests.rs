@@ -59,8 +59,14 @@ fn gate_tables() -> rusqlite::Connection {
         .copied()
         .chain(TRUST_TABLES.iter().map(|spec| spec.name))
     {
+        // The gate leaves out one row of the enrollment state by its name.
+        let name = if table == "fed_enrollment_state" {
+            ", name TEXT"
+        } else {
+            ""
+        };
         conn.execute_batch(&format!(
-            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, body TEXT)"
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, body TEXT{name})"
         ))
         .unwrap();
     }

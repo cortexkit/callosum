@@ -20,6 +20,12 @@ pub struct Fixture {
     pub secret: [u8; 32],
 }
 
+impl Default for Fixture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fixture {
     pub fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("qr-pairing-{}", uuid::Uuid::new_v4()));
