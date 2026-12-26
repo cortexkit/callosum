@@ -11,7 +11,7 @@ use fed_core::{
 };
 use serde_json::Value;
 use std::path::Path;
-use tokio::{task::JoinHandle, time::timeout};
+use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
 
 const WAIT: Duration = Duration::from_secs(30);
 /// Long enough for a wrong step to show. A wait for something that must not
@@ -327,6 +327,108 @@ async fn a_new_computer_is_paired_with_the_others_without_a_question() {
         introduced[c.key().as_bytes()].fingerprint,
         a.key().fingerprint()
     );
+}
+
+/// Keeps the titles of the notices that a computer posts.
+struct Notices(mpsc::UnboundedSender<String>);
+
+#[async_trait::async_trait]
+impl crate::config_consent::ModuleService for Notices {
+    async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        _: Duration,
+    ) -> Result<Value, crate::config_consent::ServiceError> {
+        assert_eq!(method, "notice.post");
+        self.0
+            .send(params["title"].as_str().unwrap().to_owned())
+            .unwrap();
+        Ok(json!({}))
+    }
+}
+
+fn notices_of(node: &Node) -> mpsc::UnboundedReceiver<String> {
+    let (send, receive) = mpsc::unbounded_channel();
+    assert!(node.hub.notices.set(Arc::new(Notices(send))).is_ok());
+    receive
+}
+
+/// The enrollments of a computer that joined the account and of one that joined
+/// five seconds after it.
+const EARLIER: &str = "01JGFJJZ00AAAAAAAAAAAAAAAA";
+const LATER: &str = "01JGFJK3W8AAAAAAAAAAAAAAAA";
+
+/// Tell `node` when it joined the account itself and when `other` did.
+fn joined(node: &Node, own: &str, other: &Node, others: &str) {
+    node.rig
+        .register(other.key(), "macos", r#"["fed-serve"]"#, others);
+    node.rig
+        .store()
+        .set_enrollment_field(
+            crate::pair_join::RESULT_FIELD,
+            &json!({"enrollment_id": own, "account": "account-a", "state": "active"}),
+        )
+        .unwrap();
+}
+
+/// B is new, and A pairs it with C, all within ten minutes. The person at B has
+/// read that C follows. C says that B was added, although its own pairing with A
+/// is just as fresh.
+#[tokio::test]
+async fn every_computer_but_the_new_one_tells_of_the_added_computer() {
+    // Without the join times nobody knows which one is new, so both tell.
+    for known in [true, false] {
+        let [a, b, c] = star(true, true);
+        if known {
+            joined(&b, LATER, &c, EARLIER);
+            joined(&c, EARLIER, &b, LATER);
+        }
+        let (mut at_b, mut at_c) = (notices_of(&b), notices_of(&c));
+        let _ab = connect(&a, &b).await;
+        let _ac = connect(&a, &c).await;
+        let title = timeout(WAIT, at_c.recv()).await.unwrap().unwrap();
+        assert!(
+            title.contains("is now paired with this computer, through"),
+            "{title}"
+        );
+        until("both are paired", || b.paired(&c) && c.paired(&b)).await;
+        if known {
+            tokio::time::sleep(QUIET).await;
+            assert!(at_b.try_recv().is_err());
+        } else {
+            assert!(timeout(WAIT, at_b.recv()).await.unwrap().is_some());
+        }
+    }
+}
+
+/// B was paired with A first, and then A gets C. B tells of it, although it joined
+/// the account after C: when it was paired, A didn't have C.
+#[tokio::test]
+async fn a_computer_that_was_paired_first_tells_of_the_next_one() {
+    let keys = [0x20, 0x40, 0x60].map(|seed| keypair(seed).public());
+    let [a, b, c] = [0x20, 0x40, 0x60].map(|seed| Node::new(seed, &keys));
+    joined(&b, LATER, &c, EARLIER);
+    b.rig.pair_by_code(a.key(), &machine(0xa0), BOTH);
+    a.rig
+        .pair_by_code(b.key(), &machine(0xb0), PairingAllows::default());
+    let mut at_b = notices_of(&b);
+    let _ab = connect(&a, &b).await;
+    until("B knows A's computers", || {
+        !b.hub.introductions.lock().first_links.is_empty()
+    })
+    .await;
+
+    c.rig.pair_by_code(a.key(), &machine(0xa0), BOTH);
+    a.rig
+        .pair_by_code(c.key(), &machine(0xc0), PairingAllows::default());
+    let _ac = connect(&a, &c).await;
+    let title = timeout(WAIT, at_b.recv()).await.unwrap().unwrap();
+    assert!(
+        title.contains("is now paired with this computer, through"),
+        "{title}"
+    );
+    assert!(b.paired(&c));
 }
 
 #[tokio::test]

@@ -37,8 +37,9 @@ const DEVICE_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 50 } else
 /// Longer than the service waits for a person's answer. A yes that comes later
 /// than this, time asleep included, doesn't count.
 const ASK_DEADLINE: Duration = Duration::from_secs(300);
-/// A computer that was itself paired with the introducer this recently has
-/// its person in front of it, who knows what is going on.
+/// A computer that is itself new, and was paired with the introducer this
+/// recently, has its person in front of it, who has just read that the
+/// introducer's other computers follow.
 const FRESHLY_PAIRED_MS: u64 = 10 * 60 * 1000;
 
 /// The most answers that can wait to be sent to one computer, so that one that
@@ -68,6 +69,9 @@ struct Live {
     told: HashMap<PublicKey, Told>,
     /// The computers that each computer is paired with, as it said last.
     links: HashMap<PublicKey, Vec<Fingerprint>>,
+    /// The first such list under each pairing, by the pairing's generation: the
+    /// computers that the other one had when this pairing was made.
+    first_links: HashMap<(PublicKey, u64), Vec<Fingerprint>>,
     /// The state of each received introduction that its introducer has got.
     reported: HashMap<ReceivedId, State>,
     /// Frames that must be answered even if the state is an old one.
@@ -594,6 +598,8 @@ impl RemotePairHub {
         live.reported.retain(|at, _| stored.contains(at));
         live.owed
             .retain(|at, _| computers.contains(&(at.introducer, at.generation)));
+        live.first_links
+            .retain(|pairing, _| computers.contains(pairing));
     }
 
     /// What this session has to be told now, in order.
@@ -773,6 +779,9 @@ impl RemotePairHub {
             IntroduceFrame::Links(links) => {
                 let changed = {
                     let mut live = self.introductions.lock();
+                    live.first_links
+                        .entry((control.key, control.generation))
+                        .or_insert_with(|| links.clone());
                     live.links.insert(control.key, links.clone()) != Some(links)
                 };
                 if changed {
@@ -896,8 +905,24 @@ impl RemotePairHub {
         {
             return;
         }
+        let Some(config) = self.config() else {
+            return;
+        };
         let store = Arc::clone(&self.store);
-        let from = introducer.key;
+        let (own, from) = (config.keypair.public(), introducer.key);
+        // Every computer says when one was added to it. Only the new one of the
+        // two stays silent, for the ten minutes after its own pairing. The frames
+        // don't say which one that is, but two facts do, and both have to agree:
+        // the introducer had the other computer already when it paired with this
+        // one, and this one joined the account later. After a restart the first
+        // is unknown to a list that has grown meanwhile, so it isn't enough alone.
+        // Whatever can't be told ends in a notice.
+        let had_it = self
+            .introductions
+            .lock()
+            .first_links
+            .get(&(from, introducer.generation))
+            .is_some_and(|links| links.contains(&fingerprint_bytes(device)));
         let read = run_blocking("introduced computer", move || {
             let name = store
                 .paired_device_name_rows()?
@@ -905,7 +930,15 @@ impl RemotePairHub {
                 .find(|row| row.key == device)
                 .and_then(|row| row.name);
             let since = fed_core::time::now_ms().saturating_sub(FRESHLY_PAIRED_MS);
-            Ok::<_, cortexkit_store::StoreError>((name, store.paired_by_code_since(from, since)?))
+            let expected = had_it && store.paired_by_code_since(from, since)? && {
+                let facts = store.devices_metadata_many(&[device], own)?;
+                let joined = facts.devices.first().and_then(|row| row.account_joined_ms);
+                facts
+                    .own_account_joined_ms
+                    .zip(joined)
+                    .is_some_and(|(own, other)| own > other)
+            };
+            Ok::<_, cortexkit_store::StoreError>((name, expected))
         })
         .await;
         let (name, expected) = match read {

@@ -3634,8 +3634,11 @@ The service asks at this computer and on every paired device that may answer.
 
 When a computer was paired that way, Callosum posts the notice
 `<name> is now paired with this computer, through <name>.` on it, with the key
-`introduced:<fingerprint>`. It leaves the notice out if it was itself paired by code
-with the introducer less than ten minutes before.
+`introduced:<fingerprint>`. Each of the two computers does so, so that every computer
+tells when one was added. Only the newer one of the two leaves the notice out, if it was
+itself paired by code with the introducer less than ten minutes before. It takes itself
+for the newer one if the introducer had the other computer already at that pairing and it
+joined the account after the other one. If it can't tell, it posts the notice.
 
 ### Confirming a desktop approval key
 
