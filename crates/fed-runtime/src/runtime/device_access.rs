@@ -479,10 +479,8 @@ impl RendezvousRuntime {
             )
             .to_vec(),
             None => self
-                .shared
-                .profile
-                .peer_by_key(&key)
-                .map_or_else(Vec::new, |peer| peer.expose.clone()),
+                .configured_peer(key)
+                .map_or_else(Vec::new, |peer| peer.expose),
         };
         let level = if class == DeviceClass::Phone {
             // People also change access while the phone is away. Then the

@@ -347,11 +347,11 @@ impl RendezvousRuntime {
             }
         }
         let mut direct = dial::plan_rendezvous_candidates(&fresh, &sources, true);
-        if let Some(peer) = self.shared.profile.peer_by_key(&key) {
+        if let Some(peer) = self.configured_peer(key) {
             direct.insert(
                 0,
                 DirectCandidate {
-                    addr: peer.address.clone(),
+                    addr: peer.address,
                     kind: DirectCandidateKind::StaticProfile,
                     provenance: None,
                     source: CandidateSource::StaticProfile,

@@ -904,6 +904,9 @@ pub struct RendezvousRuntime {
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
+    /// The device policy of the last pass over the store, at first the one of the
+    /// start.
+    device_policy: Arc<StdRwLock<Arc<Profile>>>,
     /// The one inventory reader shared by every open `callosum.devices_watch`.
     devices_feed: Arc<crate::devices_watch::InventoryFeed>,
     pub(crate) peer_keys_feed: Arc<crate::peer_keys::PeerKeyFeed>,

@@ -21,7 +21,7 @@ pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut Relay
 
 pub(super) fn select_push_targets(
     entries: Vec<(PublicKey, RosterEntry)>,
-    profile: &Profile,
+    names: &HashMap<PublicKey, String>,
     mut tombstoned: impl FnMut(PublicKey) -> bool,
 ) -> Vec<PushTarget> {
     let mut targets: Vec<_> = entries
@@ -30,9 +30,9 @@ pub(super) fn select_push_targets(
         .filter(|(_, entry)| entry.effective_verified())
         .filter(|(key, _)| !tombstoned(*key))
         .map(|(public_key, _)| PushTarget {
-            name: profile
-                .peer_by_key(&public_key)
-                .map(|peer| peer.name.clone())
+            name: names
+                .get(&public_key)
+                .cloned()
                 .unwrap_or_else(|| public_key.fingerprint()),
             public_key,
         })
@@ -964,6 +964,10 @@ impl RendezvousRuntime {
                 return Err((blocked, true));
             }
         }
+        *self
+            .device_policy
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Arc::new(profile.clone());
         let next_names = pairing_names(profile);
         let names_changed = {
             let mut names = self.paired_names.write().unwrap_or_else(|p| p.into_inner());
@@ -1133,6 +1137,16 @@ impl RegistryScopeFacts {
 }
 
 impl RendezvousRuntime {
+    /// What the stored device policy says about a device now. `Shared::profile`
+    /// holds the policy that this process started with.
+    pub(super) fn configured_peer(&self, key: PublicKey) -> Option<Peer> {
+        self.device_policy
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .peer_by_key(&key)
+            .cloned()
+    }
+
     pub(crate) fn access_settings(&self) -> crate::settings::AccessSettings {
         self.shared
             .live_settings()
@@ -1162,6 +1176,7 @@ impl RendezvousRuntime {
     pub(super) fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         let runtime = Self {
             paired_names: Arc::new(StdRwLock::new(pairing_names(&shared.profile))),
+            device_policy: Arc::new(StdRwLock::new(Arc::new(shared.profile.clone()))),
             shared,
             router,
             peers: Arc::default(),

@@ -3798,8 +3798,8 @@ receive `fed_not_authorized`, and non-empty or non-object params receive
 
 The reply is `{"targets":[...],"complete":true}`, with targets ordered by
 fingerprint. Each entry contains
-`fingerprint` (32 lowercase hex), the operator profile `name` (or fingerprint
-when absent), `device_class: "phone"`, and `target_x25519_pubkey_hex` (64
+`fingerprint` (32 lowercase hex), the phone's `name` as `callosum.devices_read`
+shows it (or fingerprint when it has none), `device_class: "phone"`, and `target_x25519_pubkey_hex` (64
 lowercase hex). Only effectively verified, non-tombstoned roster phones appear;
 simulators, computers, unclassified, pending and revoked peers do not.
 

@@ -58,7 +58,12 @@ impl RendezvousRuntime {
             .collect();
         let durable = self.durable_tombstones_failing_closed(&candidates);
         let mut complete = true;
-        let targets = select_push_targets(entries, &self.shared.profile, |key| {
+        let names = self
+            .paired_names
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let targets = select_push_targets(entries, &names, |key| {
             if self.router.transiently_tombstoned(key) {
                 return true;
             }

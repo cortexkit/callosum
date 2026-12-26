@@ -326,6 +326,76 @@ async fn paired_registry_name_collision_keeps_both_peers_admitted_after_reload()
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The lists answer with the devices of now, not with those of the start: a phone
+/// that was paired since has the same name everywhere, and the address of an
+/// unpaired device isn't dialled any more.
+#[tokio::test]
+async fn a_phone_paired_since_the_start_has_its_name_and_address_in_every_list() {
+    let (root, shared) = catalog_test_shared("phone-paired-since-start", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let key = DeviceKeypair::generate().unwrap().public();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    let entry = shared.store.roster_upsert(key, entry).unwrap();
+    runtime.publish_roster_entry_startup(key, entry);
+    let reload = |devices: Vec<PairedDevice>| {
+        let runtime = Arc::clone(&runtime);
+        tokio::task::spawn_blocking(move || {
+            let store = &runtime.shared.store;
+            let revision = store.device_configuration_revision().unwrap();
+            store
+                .edit_device_configuration(|state| {
+                    state.devices = devices;
+                    Ok(())
+                })
+                .unwrap();
+            runtime
+                .reload_device_configuration(revision)
+                .unwrap()
+                .unwrap();
+        })
+    };
+    reload(vec![PairedDevice {
+        public_key: key,
+        name: "Ana's phone".into(),
+        address: Some("127.0.0.1:9".into()),
+        bind_session: "phone-session".into(),
+        permission_group: None,
+    }])
+    .await
+    .unwrap();
+
+    assert_eq!(
+        runtime.push_targets_read().unwrap().targets,
+        vec![PushTarget {
+            public_key: key,
+            name: "Ana's phone".into(),
+        }]
+    );
+    let inventory = runtime.devices_read().unwrap();
+    assert_eq!(inventory["devices"][0]["fingerprint"], key.fingerprint());
+    assert_eq!(inventory["devices"][0]["name"], "Ana's phone");
+    let addresses = || {
+        runtime
+            .peer_direct_candidates(key)
+            .unwrap()
+            .into_iter()
+            .filter_map(|candidate| candidate.addr)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(addresses(), ["127.0.0.1:9"]);
+
+    reload(Vec::new()).await.unwrap();
+    assert!(addresses().is_empty());
+    assert!(runtime.configured_peer(key).is_none());
+
+    shared.shutdown.cancel();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Another process can unpair a device by writing the store. Until
 /// the next check of the roster, this process still has the old row in memory. A
 /// runtime that is created for the device in between must not trust it: this

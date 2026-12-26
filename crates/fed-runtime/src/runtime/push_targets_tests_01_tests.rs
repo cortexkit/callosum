@@ -10,15 +10,7 @@
     #[cfg(test)]
     #[test]
     fn push_targets_population_uses_roster_trust_and_phone_class() {
-        let profile = Profile::parse(
-            &serde_json::json!({"device_key_path":"/fixture/device.key","peers":[{
-                "name":"operator's handset", "public_key_hex":key(0x11).to_hex(),
-                "bind_identity":{"project_root":"/phone-project","session":"phone-session"}
-            }]})
-            .to_string(),
-            key(0xff),
-        )
-        .unwrap();
+        let names = HashMap::from([(key(0x11), "operator's handset".to_owned())]);
         let mut entries = Vec::new();
         for (byte, class, trust) in [
             (0x11, Some(DeviceClass::Phone), LocalTrust::Verified),
@@ -46,7 +38,7 @@
             entries.push((key(byte), entry));
         }
         entries.reverse();
-        let targets = select_push_targets(entries, &profile, |peer| peer == key(0x77));
+        let targets = select_push_targets(entries, &names, |peer| peer == key(0x77));
         let mut expected = vec![
             PushTarget {
                 public_key: key(0x11),
