@@ -206,6 +206,286 @@ async fn a_connected_device_cannot_postpone_the_delete_past_the_limit() {
     assert!(is_listed(&mapping, 7841));
 }
 
+/// The router fails to answer one renewal. The lease has half an hour left, so
+/// the port stays, and with it every device connected through it. While one is
+/// connected, no other port is asked for either, because a move cuts it as well.
+#[tokio::test(start_paused = true)]
+async fn one_failed_renewal_keeps_the_mapping_and_is_repeated() {
+    for connected in [false, true] {
+        let now = Instant::now();
+        let mut router = FakeRouter::listing([]);
+        *router.add_results.lock().unwrap() = VecDeque::from([Ok(()), no_answer()]);
+        if !connected {
+            router.any_port_result = Err("timed out".into());
+        }
+        let mut mapping = mapping_on(router, now);
+        refresh_at(&mut mapping, now).await;
+        let _phone = connected.then(|| connect(&mapping, "8.8.8.8:50000").unwrap());
+        // Half a minute after the failure the renewal is tried again.
+        let retry = minutes(30) + Duration::from_secs(30);
+        for (at, adds) in [
+            (minutes(30), 2),
+            (retry - Duration::from_secs(1), 2),
+            (retry, 3),
+            (minutes(59), 3),
+        ] {
+            let update = refresh_at(&mut mapping, now + at).await;
+            assert_eq!(update, MappingUpdate::UNCHANGED, "{connected} {at:?}");
+            assert_eq!(leases(&mapping), vec![HOUR; adds], "{connected} {at:?}");
+            assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+        }
+        assert_eq!(
+            *scripted_router(&mapping).any_port_calls.lock().unwrap(),
+            u32::from(!connected)
+        );
+        assert!(mapping.client.released.is_empty(), "{connected}");
+        assert_eq!(deletes(&mapping), 0, "{connected}");
+    }
+}
+
+/// A router that never renews again: the tries grow apart, the last one comes
+/// ten minutes before the lease ends, and only then is the mapping given up.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_keeps_failing_gives_the_mapping_up_shortly_before_its_end() {
+    let now = Instant::now();
+    let mut router = FakeRouter::listing([]);
+    *router.add_results.lock().unwrap() = std::iter::once(Ok(()))
+        .chain(std::iter::repeat_with(no_answer).take(20))
+        .collect();
+    router.any_port_result = Err("timed out".into());
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    let mut tried = Vec::new();
+    for half_minute in 60..100 {
+        let before = leases(&mapping).len();
+        let update = refresh_at(&mut mapping, now + Duration::from_secs(30 * half_minute)).await;
+        assert!(!update.withdraw_immediately, "{half_minute}");
+        assert!(mapping.candidate().is_some(), "{half_minute}");
+        if leases(&mapping).len() > before {
+            tried.push(half_minute);
+        }
+    }
+    assert_eq!(tried, [60, 61, 63, 67, 75, 91], "in half minutes");
+    let update = refresh_at(&mut mapping, now + LAST_RENEWAL_AFTER).await;
+    assert!(update.withdraw_immediately);
+    assert!(mapping.candidate().is_none());
+    assert!(matches!(mapping.state(), MappingState::Lost { .. }));
+}
+
+/// An entry that a router the computer has left still holds.
+fn left_on(gateway: u8, external_port: u16, drop_at: Instant) -> MappingDelete<u8> {
+    MappingDelete {
+        gateway,
+        external_port,
+        internal_addr: "192.168.3.4:7841".parse().unwrap(),
+        drop_at,
+    }
+}
+
+/// The ports of the entries that still have to be deleted, oldest first.
+fn left_ports(mapping: &Controller) -> Vec<u16> {
+    let records = mapping.pending_deletes.iter();
+    records.map(|record| record.external_port).collect()
+}
+
+/// A laptop that has left several networks can't delete its entries there.
+/// That neither stops a new mapping nor costs the one in use its renewals, and
+/// each record goes when its lease ends.
+#[tokio::test(start_paused = true)]
+async fn entries_left_on_other_routers_never_cost_the_mapping_in_use() {
+    for left in [3, 4] {
+        let now = Instant::now();
+        let mut mapping = mapping_on(FakeRouter::listing([]), now);
+        for index in 0..left {
+            let record = left_on(7 + index, 2001 + u16::from(index), now + minutes(60));
+            mapping.remember_delete(record);
+        }
+        for (at, adds) in [(0, 1), (30, 2), (59, 2)] {
+            refresh_at(&mut mapping, now + minutes(at)).await;
+            assert_eq!(leases(&mapping), vec![HOUR; adds], "{left} after {at}");
+            assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+            assert_eq!(left_ports(&mapping).len(), usize::from(left));
+        }
+        refresh_at(&mut mapping, now + minutes(60)).await;
+        assert!(left_ports(&mapping).is_empty(), "{left}");
+        assert!(mapping.client.released.is_empty(), "{left}");
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    }
+}
+
+/// An old entry on the router in use is deleted while the mapping stays, but
+/// not in the pass that renews it: a long list can use up that pass's time.
+#[tokio::test(start_paused = true)]
+async fn an_old_entry_on_the_router_in_use_goes_between_two_renewals() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::listing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let old = left_on(mapping.client.gateway, 2001, now + minutes(60));
+    mapping.remember_delete(old);
+    let router = scripted_router(&mapping);
+    router.entry_at.lock().unwrap().insert(2001, own_entry());
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR]);
+    assert_eq!(deletes(&mapping), 0);
+    refresh_at(&mut mapping, now + minutes(31)).await;
+    let removed = scripted_router(&mapping).removed.lock().unwrap().clone();
+    assert_eq!(removed, [2001]);
+    assert!(left_ports(&mapping).is_empty());
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+}
+
+/// Refreshes every 30 seconds and returns when old entries were tried to be
+/// deleted, in half minutes since `start`.
+async fn delete_tries(
+    mapping: &mut Controller,
+    start: Instant,
+    half_minutes: std::ops::RangeInclusive<u64>,
+) -> Vec<u64> {
+    let mut tries = Vec::new();
+    for at in half_minutes {
+        let before = mapping.client.released.len();
+        refresh_at(mapping, start + Duration::from_secs(30 * at)).await;
+        if mapping.client.released.len() > before {
+            tries.push(at);
+        }
+    }
+    tries
+}
+
+/// A mapping in use on a router that deletes nothing and still holds two old
+/// entries of ours. A third one is on the router with the number 2.
+async fn mapping_beside_undeletable_entries(now: Instant) -> Controller {
+    let mut router = FakeRouter::listing([]);
+    router.remove_result = Err("refused".into());
+    for port in 2001..=2004 {
+        router.entry_at.lock().unwrap().insert(port, own_entry());
+    }
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    let in_use = mapping.client.gateway;
+    for (gateway, port) in [(in_use, 2001), (in_use, 2002), (2, 2003)] {
+        mapping.remember_delete(left_on(gateway, port, now + minutes(24 * 60)));
+    }
+    mapping
+}
+
+/// Asking for an entry can cost the router its whole list, so a router that
+/// doesn't let it go is asked less and less often, down to every 30 minutes.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_the_router_keeps_is_asked_for_less_and_less_often() {
+    let now = Instant::now();
+    let mut mapping = mapping_beside_undeletable_entries(now).await;
+    let tries = delete_tries(&mut mapping, now, 1..=190).await;
+    assert_eq!(tries, [1, 2, 4, 8, 16, 32, 64, 124, 184]);
+    assert_eq!(left_ports(&mapping), [2001, 2002, 2003]);
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+}
+
+/// After 20 minutes the pause has grown to 16. Whatever gives a new reason to
+/// try starts it over at 30 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_new_reason_to_delete_starts_the_growing_pause_over() {
+    for (reason, expected) in [
+        // The pause runs on, and the pass that ends it deletes one of the two.
+        ("one deleted", vec![64, 65, 67]),
+        ("new entry", vec![41, 42, 44, 48, 56]),
+        // The first pass after waking renews the mapping in use.
+        ("wake", vec![42, 43, 45, 49, 57]),
+        ("other router", vec![41, 42, 44, 48, 56]),
+    ] {
+        let now = Instant::now();
+        let mut mapping = mapping_beside_undeletable_entries(now).await;
+        let tries = delete_tries(&mut mapping, now, 1..=40).await;
+        assert_eq!(tries, [1, 2, 4, 8, 16, 32], "{reason}");
+        match reason {
+            "one deleted" => {
+                let router = scripted_router(&mapping);
+                router.entry_at.lock().unwrap().remove(&2002);
+            }
+            "new entry" => {
+                let in_use = mapping.client.gateway;
+                mapping.remember_delete(left_on(in_use, 2004, now + minutes(24 * 60)));
+            }
+            "wake" => {
+                let awake_and_asleep = minutes(20 + 10).as_millis() as u64;
+                let wall_ms = mapping.wall_origin_ms + awake_and_asleep;
+                mapping.wall_clock = Arc::new(move || wall_ms);
+            }
+            _ => {
+                // The mapping is lost, and the search finds the other router.
+                mapping.client.gateway = 2;
+                mapping.held = None;
+            }
+        }
+        let tries = delete_tries(&mut mapping, now, 41..=70).await;
+        assert_eq!(tries, expected, "{reason}");
+    }
+}
+
+/// Without room for another record, the oldest one of another router goes, and
+/// only then the oldest one of the router in use.
+#[tokio::test(start_paused = true)]
+async fn a_full_list_of_deletes_gives_up_the_oldest_of_another_router_first() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::listing([]), now);
+    let in_use = mapping.client.gateway;
+    let end = now + minutes(60);
+    for (gateway, port) in [(in_use, 2001), (7, 2002), (in_use, 2003), (8, 2004)] {
+        mapping.remember_delete(left_on(gateway, port, end));
+    }
+    for (port, kept) in [
+        (2005, [2001, 2003, 2004, 2005]),
+        (2006, [2001, 2003, 2005, 2006]),
+        (2007, [2003, 2005, 2006, 2007]),
+    ] {
+        mapping.remember_delete(left_on(in_use, port, end));
+        assert_eq!(left_ports(&mapping), kept);
+    }
+}
+
+/// The router refuses to delete our entry. The record goes when the router
+/// drops the entry by itself, and after a day when it never does.
+#[tokio::test(start_paused = true)]
+async fn a_failed_delete_is_tried_until_the_lease_has_ended() {
+    for lease in [
+        GrantedLease::Hour,
+        GrantedLease::Day,
+        GrantedLease::Permanent,
+    ] {
+        let now = Instant::now();
+        let (mut mapping, leased) = if lease == GrantedLease::Day {
+            learned(now).await
+        } else {
+            let router = FakeRouter::listing([]);
+            if lease == GrantedLease::Permanent {
+                *router.add_results.lock().unwrap() =
+                    VecDeque::from([Err(PreferredPortRefusal::PermanentLeaseOnly("725".into()))]);
+            }
+            router.entry_at.lock().unwrap().insert(7841, own_entry());
+            let mut mapping = mapping_on(router, now);
+            refresh_at(&mut mapping, now).await;
+            (mapping, now)
+        };
+        mapping.client.router.as_mut().unwrap().remove_result = Err("refused".into());
+        mapping.client.bound_interface = Err("no route to the gateway".into());
+        let lost = leased + minutes(1);
+        refresh_at(&mut mapping, lost).await;
+        let ends = match lease {
+            GrantedLease::Hour => leased + minutes(60),
+            GrantedLease::Day => leased + minutes(24 * 60),
+            GrantedLease::Permanent => lost + minutes(24 * 60),
+        };
+        refresh_at(&mut mapping, ends - minutes(1)).await;
+        assert_eq!(left_ports(&mapping), [7841], "{lease:?}");
+        refresh_at(&mut mapping, ends).await;
+        assert!(left_ports(&mapping).is_empty(), "{lease:?}");
+    }
+}
+
+fn no_answer() -> Result<(), PreferredPortRefusal> {
+    Err(PreferredPortRefusal::Other("timed out".into()))
+}
+
 /// Reading the router's entry can take seconds; a device that connects in that
 /// time is not cut off either.
 #[tokio::test(start_paused = true)]

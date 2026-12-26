@@ -63,6 +63,35 @@ async fn gateway_check_recovers_a_vanished_mapping_before_renewal() {
     assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
 }
 
+/// Some routers list our entry with a wrong internal port. The mapping was
+/// accepted in spite of that, so the check between renewals must not take it
+/// for lost. An entry of another computer at the port still counts as a loss.
+#[tokio::test(start_paused = true)]
+async fn gateway_check_keeps_a_mapping_listed_with_a_wrong_internal_port() {
+    let now = Instant::now();
+    let mut router = FakeRouter::listing([]);
+    router.reported_internal_port = Some(1);
+    let fake = FakeIgd {
+        router: Some(router),
+        ..FakeIgd::default()
+    };
+    let mut mapping = controller(fake, [], now);
+    refresh_at(&mut mapping, now).await;
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    for minutes in [5, 10, 15] {
+        let update = refresh_at(&mut mapping, now + Duration::from_secs(minutes * 60)).await;
+        assert_eq!(update, MappingUpdate::UNCHANGED, "after {minutes} minutes");
+        assert_eq!(mapping.client.requested.len(), 1);
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    }
+
+    *scripted_router(&mapping).listed.lock().unwrap() =
+        vec![listed(7841, "192.168.3.77:7841", IGD_MAPPING_DESCRIPTION)];
+    refresh_at(&mut mapping, now + Duration::from_secs(20 * 60)).await;
+    assert_eq!(mapping.client.requested.len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn gateway_check_reprobes_the_public_address_after_wan_change() {
     let now = Instant::now();
@@ -289,6 +318,128 @@ async fn native_list_budget_covers_several_prompt_rows() {
     server.await.unwrap();
 }
 
+/// A router whose list has 40 rows and takes 100 ms for each, longer than one
+/// request may take. Our entry is the last row. Returns the ports it was asked
+/// to delete.
+async fn router_with_a_long_list() -> (NativeGateway, Arc<Mutex<Vec<u16>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ROWS: u16 = 40;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gateway = loopback_gateway(listener.local_addr().unwrap());
+    gateway.control_schema.insert(
+        "DeletePortMapping".into(),
+        vec!["NewExternalPort".into(), "NewProtocol".into()],
+    );
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&deleted);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.ends_with(b"</s:Envelope>") {
+                match socket.read(&mut buf).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buf[..read]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let number = |field: &str| -> Option<u16> {
+                let (_, rest) = request.split_once(&format!("<{field}>"))?;
+                rest.split_once('<')?.0.parse().ok()
+            };
+            let (status, answer) = if let Some(port) = number("NewExternalPort") {
+                seen.lock().unwrap().push(port);
+                (
+                    "200 OK",
+                    r#"<u:DeletePortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>"#.to_string(),
+                )
+            } else if let Some(index) = number("NewPortMappingIndex").filter(|row| *row < ROWS) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let (port, description) = if index == ROWS - 1 {
+                    (7841, IGD_MAPPING_DESCRIPTION)
+                } else {
+                    (20000 + index, "other")
+                };
+                (
+                    "200 OK",
+                    format!(
+                        r#"<u:GetGenericPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>7841</NewInternalPort><NewInternalClient>192.168.3.4</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:GetGenericPortMappingEntryResponse>"#
+                    ),
+                )
+            } else {
+                (
+                    "500 Internal Server Error",
+                    r#"<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>713</errorCode><errorDescription>SpecifiedArrayIndexInvalid</errorDescription></UPnPError></detail></s:Fault>"#.to_string(),
+                )
+            };
+            let body = format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>{answer}</s:Body></s:Envelope>"#
+            );
+            // A lookup that ran out of time has closed its connection.
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    (gateway, deleted)
+}
+
+/// Turning the port mapping off closes the port on a router with a long list
+/// too, and so does the cleanup of an old entry while the mapping stays on. An
+/// old entry isn't deleted at shutdown when there is no time to read the list:
+/// the router may be another one with the same address.
+#[tokio::test]
+async fn a_long_router_list_does_not_leave_our_port_open() {
+    let run = |case: &'static str| async move {
+        let now = Instant::now();
+        let (gateway, deleted) = router_with_a_long_list().await;
+        let watch = ProbeWatch::default();
+        let client = NativeIgdPortMapper {
+            gateway: Some(Arc::new(gateway)),
+            mapping_entries: None,
+            interfaces: None,
+        };
+        let mut mapping = PortMappingController::new_with_unix_ms(
+            client,
+            FakeEcho::new([], watch.clone()),
+            FakeMemory::default(),
+            watch,
+            7841,
+            now,
+            1_789_000_000_000,
+        );
+        let held = HeldMapping::new(ip(LAN), 7841, GrantedLease::Permanent, now);
+        mapping.hold_mapping(held);
+        match case {
+            "turned off" => mapping.shutdown().await,
+            "old entry" => {
+                mapping.retire_held(now);
+                mapping.retry_deletes(now).await;
+            }
+            _ => {
+                mapping.retire_held(now);
+                mapping.shutdown().await;
+            }
+        }
+        let deleted = deleted.lock().unwrap().clone();
+        (deleted, mapping.pending_deletes.len())
+    };
+    let (off, old, old_at_shutdown) = tokio::join!(
+        run("turned off"),
+        run("old entry"),
+        run("old entry at shutdown"),
+    );
+    assert_eq!(off, (vec![7841], 0));
+    assert_eq!(old, (vec![7841], 0));
+    assert_eq!(old_at_shutdown, (vec![], 1));
+}
+
 /// Some routers misreport the internal port of the row they just created. The
 /// row at the requested port that is ours by client and description is the
 /// mapping the router confirmed; an older exact row elsewhere is not.
@@ -483,12 +634,20 @@ async fn sleep_longer_than_the_lease_renews_and_reverifies_at_once() {
     mapping.wall_origin_ms = wall.load(Ordering::SeqCst);
     mapping.refresh(now, &lan()).await;
     assert!(mapping.candidate().is_some());
+    // An entry on a router the computer has left ends during the sleep too.
+    mapping.remember_delete(MappingDelete {
+        gateway: 7,
+        external_port: 2001,
+        internal_addr: our_addr(),
+        drop_at: now + Duration::from_secs(3600),
+    });
 
     // Ten awake seconds pass with no sleep: nothing to do.
     wall.fetch_add(10_000, Ordering::SeqCst);
     let update = mapping.refresh(now + Duration::from_secs(10), &lan()).await;
     assert_eq!(update, MappingUpdate::UNCHANGED);
     assert_eq!(mapping.client.requested.len(), 1);
+    assert_eq!(mapping.pending_deletes.len(), 1);
 
     // The machine sleeps for two hours; the monotonic clock moves 5 s.
     wall.fetch_add(2 * 3600 * 1000 + 5_000, Ordering::SeqCst);
@@ -498,6 +657,7 @@ async fn sleep_longer_than_the_lease_renews_and_reverifies_at_once() {
         2,
         "a sleep longer than the lease must renew the mapping at once"
     );
+    assert!(mapping.pending_deletes.is_empty());
     assert_eq!(
         mapping.echo.probes.lock().unwrap().len(),
         2,

@@ -35,7 +35,8 @@ pub(crate) const MAPPING_RENEW_AFTER: Duration = Duration::from_secs(30 * 60);
 const LONG_MAPPING_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
 const LONG_MAPPING_RENEW_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
 /// A renewal that waits for a connected device goes ahead this long before the
-/// lease ends, because an expired mapping cuts the device off as well.
+/// lease ends, because an expired mapping cuts the device off as well. Until
+/// then a failed renewal keeps the mapping and is tried again.
 const MAPPING_RENEW_MARGIN: Duration = Duration::from_secs(10 * 60);
 const LONG_MAPPING_RENEW_MARGIN: Duration = Duration::from_secs(30 * 60);
 const MAPPING_CHECK_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -50,6 +51,9 @@ const PROBE_WINDOW: Duration = Duration::from_secs(5);
 const ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAPPING_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PENDING_MAPPING_DELETES: usize = 4;
+/// How long the controller keeps trying to delete an entry that has no end of
+/// its own. The router that holds it may never be seen again.
+const PERMANENT_DELETE_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const SOAP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAPPING_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const IGD_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -65,6 +69,9 @@ const GENERIC_MAPPING_SCAN_LIMIT: u32 = 128;
 /// that answers each row promptly but holds a few dozen rows could never be
 /// listed. It stays capped so a slow router cannot use up the whole refresh.
 const GENERIC_MAPPING_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+/// Budget for deleting old entries during a refresh: one reading of the list
+/// and one delete. A router with a short list gets several done in it.
+const PENDING_DELETES_TIMEOUT: Duration = GENERIC_MAPPING_LIST_TIMEOUT.saturating_add(SOAP_TIMEOUT);
 /// How far the wall clock may run ahead of the monotonic clock between two
 /// refreshes before the controller concludes the machine was asleep. The
 /// monotonic clock stops during sleep on macOS and Linux, so after a long
@@ -117,8 +124,13 @@ struct HeldMapping {
     internal_ip: IpAddr,
     external_port: u16,
     renew_at: Instant,
-    /// When a renewal that waits for a connected device goes ahead anyway.
+    /// When a renewal that waits for a connected device goes ahead anyway, and
+    /// a failed one gives the mapping up.
     renew_by: Instant,
+    /// How long the next failed renewal waits before it is tried again.
+    renew_retry_delay: Duration,
+    /// When the router drops the mapping by itself; `None` for a permanent one.
+    lease_ends: Option<Instant>,
     /// The router refused to renew this mapping in place, and the renewal now
     /// waits for the connected devices to leave.
     waiting: bool,
@@ -130,20 +142,28 @@ struct HeldMapping {
 }
 
 impl HeldMapping {
-    fn new(internal_ip: IpAddr, external_port: u16, long_lease: bool, now: Instant) -> Self {
-        let (renew_after, renew_by) = if long_lease {
-            (
+    fn new(internal_ip: IpAddr, external_port: u16, lease: GrantedLease, now: Instant) -> Self {
+        let (renew_after, renew_by) = match lease {
+            GrantedLease::Day => (
                 LONG_MAPPING_RENEW_AFTER,
                 LONG_MAPPING_LEASE - LONG_MAPPING_RENEW_MARGIN,
-            )
-        } else {
-            (MAPPING_RENEW_AFTER, MAPPING_LEASE - MAPPING_RENEW_MARGIN)
+            ),
+            GrantedLease::Hour | GrantedLease::Permanent => {
+                (MAPPING_RENEW_AFTER, MAPPING_LEASE - MAPPING_RENEW_MARGIN)
+            }
+        };
+        let lease_ends = match lease {
+            GrantedLease::Hour => Some(now + MAPPING_LEASE),
+            GrantedLease::Day => Some(now + LONG_MAPPING_LEASE),
+            GrantedLease::Permanent => None,
         };
         Self {
             internal_ip,
             external_port,
             renew_at: now + renew_after,
             renew_by: now + renew_by,
+            renew_retry_delay: LOST_RETRY_INITIAL,
+            lease_ends,
             waiting: false,
             check_at: now + MAPPING_CHECK_AFTER,
             verify_at: now + MAPPING_RENEW_AFTER,
@@ -178,11 +198,34 @@ impl RenewalPolicy {
     }
 }
 
+/// How long the router keeps a mapping it accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantedLease {
+    Hour,
+    Day,
+    /// The router accepts only mappings without an end.
+    Permanent,
+}
+
+impl GrantedLease {
+    /// The lease granted for a request that asked for `requested`, where zero
+    /// asks for no end.
+    fn of(requested: Duration) -> Self {
+        if requested.is_zero() {
+            Self::Permanent
+        } else if requested == LONG_MAPPING_LEASE {
+            Self::Day
+        } else {
+            Self::Hour
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MapOutcome {
     Mapped {
         external_port: u16,
-        long_lease: bool,
+        lease: GrantedLease,
         /// The router refused to renew our own entry, so it was deleted and
         /// added again with a lease.
         replaced: bool,
@@ -193,21 +236,61 @@ pub(crate) enum MapOutcome {
 }
 
 impl MapOutcome {
-    /// A mapping the router accepted without deleting anything first.
+    /// A one-hour mapping the router accepted without deleting anything first.
+    #[cfg(test)]
     pub(crate) fn mapped(external_port: u16) -> Self {
+        Self::kept(external_port, GrantedLease::Hour)
+    }
+
+    fn kept(external_port: u16, lease: GrantedLease) -> Self {
         Self::Mapped {
             external_port,
-            long_lease: false,
+            lease,
             replaced: false,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// An entry of ours on a router that still has to be deleted there.
 struct MappingDelete<G> {
     gateway: G,
     external_port: u16,
     internal_addr: SocketAddr,
+    /// When the record goes although nothing was deleted: the lease has ended,
+    /// so the router has dropped the entry by itself.
+    drop_at: Instant,
+}
+
+impl<G: PartialEq> MappingDelete<G> {
+    fn is_for(&self, gateway: &G, external_port: u16, internal_addr: SocketAddr) -> bool {
+        self.gateway == *gateway
+            && self.external_port == external_port
+            && self.internal_addr == internal_addr
+    }
+}
+
+/// Between two renewals, old entries that a router didn't let go are asked for
+/// again after a pause that grows. Reading the list costs a weak router one
+/// request for each row, and such a record can live for a day.
+struct DeletesPause<G> {
+    /// The router it was that kept an entry; another one has no pause yet.
+    router: G,
+    until: Instant,
+    /// The pause after the next pass that deletes nothing.
+    next: Duration,
+}
+
+/// What a release does when the router's list can't be read, so nobody knows
+/// whose entry is at the port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadEntry {
+    /// Leave it: it may belong to another computer by now.
+    Keep,
+    /// Delete it, when the list wasn't read within `look`. This is only for the
+    /// mapping that is in use on the connected router while Callosum stops
+    /// using it: there may be no later try, and without an end to the lease the
+    /// port would stay open for good.
+    Delete { look: Duration },
 }
 
 /// Result of one mapping lifecycle step.
@@ -672,11 +755,13 @@ pub(crate) trait IgdPortMapper: Send {
     /// one that holds our mapping: after a renewal moved ports, and after the
     /// local address or network changed. Returns whether the router confirmed
     /// that our entry was removed, is absent, or no longer belongs to us.
+    /// `unread` says what to do when the router's list can't be read.
     async fn release_own_tcp(
         &mut self,
         gateway: &Self::Gateway,
         external_port: u16,
         internal_addr: SocketAddr,
+        unread: UnreadEntry,
     ) -> bool;
     /// Delete our other entries for `internal_addr`, keeping only
     /// `kept_external_port`. Best effort: never fails.
@@ -975,6 +1060,23 @@ async fn holds_own_entry<R: IgdRouterOps + ?Sized>(
     )
 }
 
+/// Whether the router's list shows our own entry at `external_port`, or why the
+/// list couldn't be read. This has to use the rule by which the mapping was
+/// accepted: with the internal port compared as well, a router that reports it
+/// wrongly would seem to have lost the mapping at every check. Whether the port
+/// really leads to this computer is for the probe from outside to find out.
+async fn lists_own_entry<R: IgdRouterOps + ?Sized>(
+    router: &R,
+    external_port: u16,
+    internal_addr: SocketAddr,
+) -> Result<bool, String> {
+    let entries = router.list_tcp_entries().await?;
+    Ok(entries.iter().any(|entry| {
+        entry.external_port == external_port
+            && is_own_entry(&entry.internal_client, &entry.description, internal_addr)
+    }))
+}
+
 /// When a router refuses to re-add the port we already hold, the conflicting
 /// entry is often our own. Delete it and add it again, but only after checking
 /// that it is ours by [`is_own_entry`]. The new entry gets the long lease, so
@@ -1097,17 +1199,14 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
     }
     let refusal = match added {
         Ok(()) => {
-            return Ok(MapOutcome::Mapped {
-                external_port: assigned_port(
-                    router,
-                    internal_addr,
-                    requested_external_port,
-                    observed_entries,
-                )
-                .await?,
-                long_lease: lease == LONG_MAPPING_LEASE,
-                replaced: false,
-            })
+            let external_port = assigned_port(
+                router,
+                internal_addr,
+                requested_external_port,
+                observed_entries,
+            )
+            .await?;
+            return Ok(MapOutcome::kept(external_port, GrantedLease::of(lease)));
         }
         Err(refusal) => refusal,
     };
@@ -1139,11 +1238,20 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                         "kept the port after the router refused to map the same port again; deleted and re-added our own entry");
                     return Ok(MapOutcome::Mapped {
                         external_port: assigned?,
-                        long_lease,
+                        lease: if long_lease {
+                            GrantedLease::Day
+                        } else {
+                            GrantedLease::Hour
+                        },
                         replaced: true,
                     });
                 }
-                ReclaimOutcome::Kept => return Ok(MapOutcome::mapped(requested_external_port)),
+                ReclaimOutcome::Kept => {
+                    return Ok(MapOutcome::kept(
+                        requested_external_port,
+                        GrantedLease::Permanent,
+                    ))
+                }
                 ReclaimOutcome::Waiting => return Ok(MapOutcome::Waiting),
                 ReclaimOutcome::NotReclaimed(reason) => Some(reason),
             }
@@ -1156,6 +1264,12 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         }
         None => format!("preferred port {requested_external_port} refused ({refusal})"),
     };
+    // A move to another port releases this one, which cuts the device that is
+    // connected through it. One failed answer isn't worth that while the lease
+    // still runs: the caller keeps the mapping and asks again.
+    if policy.must_wait() {
+        return Err(not_kept);
+    }
     match router
         .add_any_port(internal_addr, lease_seconds(lease))
         .await
@@ -1164,7 +1278,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         // usable, and publishing it would only fail the probe.
         Ok(0) => {
             tracing::info!(target: "wan-mapping", error = %not_kept,
-                "lost the router mapping; asked for any port, and the router answered port 0");
+                "the router refused the port; asked for any port, and it answered port 0");
             Err(format!(
                 "{not_kept}; router-assigned fallback returned port 0"
             ))
@@ -1175,11 +1289,11 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
             let verified = assigned_port(router, internal_addr, assigned, observed_entries).await?;
             tracing::info!(target: "wan-mapping", address = verified, error = %not_kept,
                 "moved the router mapping to another port");
-            Ok(MapOutcome::mapped(verified))
+            Ok(MapOutcome::kept(verified, GrantedLease::of(lease)))
         }
         Err(assigned_error) => {
             tracing::info!(target: "wan-mapping", error = %not_kept, detail = %assigned_error,
-                "lost the router mapping; the router also refused to assign any other port");
+                "the router refused the port and also refused to assign any other");
             Err(format!(
                 "{not_kept}; router-assigned fallback failed: {assigned_error}"
             ))
@@ -1193,24 +1307,32 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
 /// forwarding a port we no longer publish, and after a local address or
 /// network change, when the remembered gateway address may now belong to a
 /// different router whose entry at that port is someone else's. A failed
-/// lookup or delete leaves the cleanup pending; not every router supports
-/// an expiring lease.
+/// lookup leaves the cleanup pending unless `unread` says otherwise, and so
+/// does a failed delete; not every router supports an expiring lease.
 async fn release_own_entry<R: IgdRouterOps + ?Sized>(
     router: &R,
     old_external_port: u16,
     internal_addr: SocketAddr,
+    unread: UnreadEntry,
 ) -> bool {
-    let entry = match router.tcp_entry_at(old_external_port).await {
-        Ok(Some(entry)) => entry,
-        Ok(None) => return true,
+    let lookup = router.tcp_entry_at(old_external_port);
+    let entry = match unread {
+        UnreadEntry::Keep => lookup.await,
+        UnreadEntry::Delete { look } => timeout(look, lookup)
+            .await
+            .unwrap_or_else(|_| Err("no time left to read the list".into())),
+    };
+    match entry {
+        Ok(Some(entry))
+            if is_own_entry(&entry.internal_client, &entry.description, internal_addr) => {}
+        Ok(_) => return true,
         Err(error) => {
             tracing::debug!(target: "wan-mapping", address = old_external_port, %error,
                 "could not read the router's entry at the old port");
-            return false;
+            if unread == UnreadEntry::Keep {
+                return false;
+            }
         }
-    };
-    if !is_own_entry(&entry.internal_client, &entry.description, internal_addr) {
-        return true;
     }
     if let Err(error) = router.remove_port(old_external_port).await {
         tracing::debug!(target: "wan-mapping", address = old_external_port, %error,
@@ -1366,13 +1488,10 @@ impl IgdPortMapper for NativeIgdPortMapper {
         gateway: &Self::Gateway,
         old_external_port: u16,
         internal_addr: SocketAddr,
+        unread: UnreadEntry,
     ) -> bool {
-        timeout(
-            SOAP_TIMEOUT,
-            release_own_entry(gateway.as_ref(), old_external_port, internal_addr),
-        )
-        .await
-        .unwrap_or(false)
+        // The lookup and the delete each have their own deadline.
+        release_own_entry(gateway.as_ref(), old_external_port, internal_addr, unread).await
     }
 
     async fn remove_stale_tcp(&mut self, kept_external_port: u16, internal_addr: SocketAddr) {
@@ -1406,12 +1525,7 @@ impl IgdPortMapper for NativeIgdPortMapper {
         external_port: u16,
         internal_addr: SocketAddr,
     ) -> Result<bool, String> {
-        Ok(self
-            .gateway()?
-            .list_tcp_entries()
-            .await?
-            .iter()
-            .any(|entry| entry.external_port == external_port && maps_to_us(entry, internal_addr)))
+        lists_own_entry(self.gateway()?, external_port, internal_addr).await
     }
 
     async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
@@ -1466,9 +1580,10 @@ pub(crate) struct PortMappingController<C: IgdPortMapper, E, M> {
     /// request returns, so only the requested port can be recorded up front.
     pending_mapping: Option<MappingDelete<C::Gateway>>,
     pending_deletes: Vec<MappingDelete<C::Gateway>>,
+    /// `None` when the old entries can be tried again at once.
+    deletes_pause: Option<DeletesPause<C::Gateway>>,
     /// Kept in memory only: a wrong guess after a restart costs one renewal.
     refusing_router: Option<RefusingRouter<C::Gateway>>,
-    cleanup_cap_logged: bool,
     /// Reads the wall clock in Unix milliseconds. Compared with the monotonic
     /// clock to notice that the machine slept; replaceable in tests.
     wall_clock: WallClock,
@@ -1542,8 +1657,8 @@ where
             gateway_route_failing: false,
             pending_mapping: None,
             pending_deletes: Vec::new(),
+            deletes_pause: None,
             refusing_router: None,
-            cleanup_cap_logged: false,
             wall_clock,
             wall_origin_ms,
             slept: Duration::ZERO,
@@ -1579,6 +1694,7 @@ where
         // The echo throttle is measured on the monotonic clock too; the real
         // time since the last echo is at least the sleep.
         self.last_echo_at = None;
+        self.deletes_pause = None;
         if let Some(held) = self.held.as_mut() {
             tracing::info!(target: "wan-mapping", slept_ms = gap.as_millis(),
                 address = held.external_port,
@@ -1586,6 +1702,12 @@ where
             held.renew_at = now;
             held.verify_at = now;
             held.renew_by = held.renew_by.checked_sub(gap).unwrap_or(now);
+            held.lease_ends = held
+                .lease_ends
+                .map(|ends| ends.checked_sub(gap).unwrap_or(now));
+        }
+        for record in &mut self.pending_deletes {
+            record.drop_at = record.drop_at.checked_sub(gap).unwrap_or(now);
         }
     }
 
@@ -1630,6 +1752,7 @@ where
 
     async fn refresh_inner(&mut self, now: Instant, lan_ips: &[IpAddr]) -> MappingUpdate {
         self.account_for_sleep(now);
+        self.pending_deletes.retain(|record| now < record.drop_at);
         // Only the presence of an IPv4 address is checked here; the address
         // to map is the one on the gateway's subnet, found by `gateway_lan_ip`.
         if !lan_ips.iter().any(IpAddr::is_ipv4) {
@@ -1642,7 +1765,6 @@ where
         network_ips.dedup();
 
         if let Some(held) = self.held.clone() {
-            self.retry_deletes(false).await;
             let internal_ip = match self.gateway_lan_ip(lan_ips).await {
                 Ok(ip) => ip,
                 Err(error) => return self.drop_stale_mapping(now, &error).await,
@@ -1652,7 +1774,7 @@ where
                 // The old mapping targets an address this host no longer
                 // uses on the gateway's subnet; delete it only if the router
                 // still lists it as ours.
-                self.retire_held();
+                self.retire_held(now);
                 self.echoed_ip = None;
                 return self.acquire(now, true, network_ips).await;
             }
@@ -1677,6 +1799,16 @@ where
                 }
                 return self.refresh_echo(now).await;
             }
+            // Old entries can wait, so they get a pass in which the mapping in
+            // use needs no renewal and no new probe. Reading a long list takes
+            // seconds, and a refresh that runs out of time gives up the mapping.
+            let pausing = self
+                .deletes_pause
+                .as_ref()
+                .is_some_and(|pause| now < pause.until);
+            if !pausing {
+                self.retry_deletes(now).await;
+            }
             return MappingUpdate::UNCHANGED;
         }
 
@@ -1693,7 +1825,9 @@ where
     }
 
     /// Renew the held mapping. `None` means the renewal waits for a connected
-    /// device and the mapping stays as it is.
+    /// device and the mapping stays as it is. It also stays, with its address,
+    /// when the router doesn't renew it before `renew_by`: the lease still runs,
+    /// and dropping it would cut every device connected through it.
     async fn renew(
         &mut self,
         now: Instant,
@@ -1710,46 +1844,42 @@ where
             self.note_waiting();
             return None;
         }
-        // Renewal can allocate a different port. Reserve room to retain
-        // both mappings if the old one cannot be deleted right away.
-        if self.pending_deletes.len() + 1 >= MAX_PENDING_MAPPING_DELETES {
-            return Some(
-                self.drop_stale_mapping(now, "pending mapping deletes are full")
-                    .await,
-            );
-        }
         let was_mapped = matches!(self.state, MappingState::Mapped { .. });
         let requested_port = held.external_port;
         let outcome = self
             .client
             .map_tcp(requested_port, internal_addr, policy)
             .await;
-        let (external_port, long_lease, replaced) = match outcome {
+        let (external_port, lease, replaced) = match outcome {
             Ok(MapOutcome::Mapped {
                 external_port,
-                long_lease,
+                lease,
                 replaced,
-            }) => (external_port, long_lease, replaced),
+            }) => (external_port, lease, replaced),
             Ok(MapOutcome::Waiting) => {
                 self.note_waiting();
                 return None;
+            }
+            Err(error) if now < held.renew_by => {
+                self.retry_renewal_later(now, &error);
+                return Some(MappingUpdate::UNCHANGED);
             }
             Err(error) => return Some(self.withdraw(now, format!("renewal failed: {error}"))),
         };
         let port_changed = external_port != requested_port;
         if port_changed {
-            self.retire_held();
+            self.retire_held(now);
         }
         self.hold_mapping(HeldMapping {
             gateway_wan_ip: held.gateway_wan_ip,
-            ..HeldMapping::new(internal_addr.ip(), external_port, long_lease, now)
+            ..HeldMapping::new(internal_addr.ip(), external_port, lease, now)
         });
         self.ever_held = true;
         if replaced {
-            self.learn_refused_renewal(long_lease).await;
+            self.learn_refused_renewal(lease).await;
         }
         if port_changed {
-            self.retry_deletes(false).await;
+            self.retry_deletes(now).await;
         }
         self.remember_gateway_wan_ip().await;
         self.note_refusing_router_wan_ip();
@@ -1766,6 +1896,26 @@ where
             candidate_changed: port_changed || echo_update.candidate_changed,
             withdraw_immediately: port_changed || echo_update.withdraw_immediately,
         })
+    }
+
+    /// Plans the next try after a failed renewal, at the latest when the renewal
+    /// can't wait any longer. Only the first failure in a row logs at info.
+    fn retry_renewal_later(&mut self, now: Instant, error: &str) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        let delay = held.renew_retry_delay;
+        if delay == LOST_RETRY_INITIAL {
+            tracing::info!(target: "wan-mapping", address = held.external_port, %error,
+                retry_ms = delay.as_millis(),
+                "renewing the router mapping failed; its lease still runs, so it stays in use; will retry");
+        } else {
+            tracing::debug!(target: "wan-mapping", address = held.external_port, %error,
+                retry_ms = delay.as_millis(),
+                "renewing the router mapping failed again; will retry");
+        }
+        held.renew_at = (now + delay).min(held.renew_by);
+        held.renew_retry_delay = (delay * 2).min(MAPPING_RETRY_AFTER);
     }
 
     /// Records that the held mapping's renewal waits, and logs it once per wait.
@@ -1788,7 +1938,7 @@ where
             && self.client.bound_interface().await.as_ref() == Ok(&known.interface)
     }
 
-    async fn learn_refused_renewal(&mut self, long_lease: bool) {
+    async fn learn_refused_renewal(&mut self, lease: GrantedLease) {
         if !self.router_refuses_renewal().await {
             let Ok(interface) = self.client.bound_interface().await else {
                 return;
@@ -1807,7 +1957,7 @@ where
         if let Some(known) = self
             .refusing_router
             .as_mut()
-            .filter(|known| long_lease && !known.announced)
+            .filter(|known| lease == GrantedLease::Day && !known.announced)
         {
             known.announced = true;
             tracing::info!(target: "wan-mapping",
@@ -1974,21 +2124,7 @@ where
         self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
         self.discovery_failing = false;
         self.failed_discovery_lan_ips = None;
-        self.retry_deletes(false).await;
-        if self.pending_deletes.len() >= MAX_PENDING_MAPPING_DELETES {
-            if !self.cleanup_cap_logged {
-                tracing::warn!(target: "wan-mapping", "too many unresolved router mapping deletes; waiting for a cleanup before mapping another port");
-                self.cleanup_cap_logged = true;
-            }
-            self.retry_at = now + ECHO_MIN_INTERVAL;
-            let mut gated = self.gate_echo(
-                now,
-                self.echoed_ip,
-                "pending mapping deletes are full".into(),
-            );
-            gated.withdraw_immediately |= replaced_mapping;
-            return gated;
-        }
+        self.retry_deletes(now).await;
         let internal_addr = match self.gateway_lan_ip(&network_ips).await {
             Ok(ip) => SocketAddr::new(ip, self.listen_port),
             Err(reason) => {
@@ -2051,7 +2187,9 @@ where
             long_lease: self.refusing_router.is_some(),
             wait_for: None,
         };
-        self.pending_mapping = self.delete_record(self.listen_port, internal_addr);
+        // An unanswered request can still have got any of the leases.
+        self.pending_mapping =
+            self.delete_record(self.listen_port, internal_addr, now + LONG_MAPPING_LEASE);
         let mapped = self
             .client
             .map_tcp(self.listen_port, internal_addr, policy)
@@ -2059,22 +2197,22 @@ where
             .and_then(|outcome| match outcome {
                 MapOutcome::Mapped {
                     external_port,
-                    long_lease,
+                    lease,
                     replaced,
-                } => Ok((external_port, long_lease, replaced)),
+                } => Ok((external_port, lease, replaced)),
                 MapOutcome::Waiting => Err("the router still holds our previous entry".into()),
             });
         self.pending_mapping = None;
         match mapped {
-            Ok((external_port, long_lease, replaced)) => {
+            Ok((external_port, lease, replaced)) => {
                 self.hold_mapping(HeldMapping::new(
                     internal_addr.ip(),
                     external_port,
-                    long_lease,
+                    lease,
                     now,
                 ));
                 if replaced {
-                    self.learn_refused_renewal(long_lease).await;
+                    self.learn_refused_renewal(lease).await;
                 }
                 self.echoed_ip = None;
                 self.state = MappingState::Gated {
@@ -2410,8 +2548,8 @@ where
         cached_until: u64,
         freshly_probed: bool,
     ) -> MappingUpdate {
-        if self.retire_held() {
-            self.retry_deletes(false).await;
+        if self.retire_held(now) {
+            self.retry_deletes(now).await;
         }
         self.echoed_ip = None;
         self.last_verdict = Some(WanReachabilityReport {
@@ -2445,15 +2583,15 @@ where
     }
 
     async fn drop_stale_mapping(&mut self, now: Instant, reason: &str) -> MappingUpdate {
-        if !self.retire_held() {
+        if !self.retire_held(now) {
             return MappingUpdate::UNCHANGED;
         }
-        self.retry_deletes(false).await;
+        self.retry_deletes(now).await;
         self.withdraw(now, reason.to_string())
     }
 
     fn withdraw(&mut self, now: Instant, reason: String) -> MappingUpdate {
-        self.retire_held();
+        self.retire_held(now);
         self.echoed_ip = None;
         let retry_delay = self.lost_retry_delay;
         self.retry_at = now + retry_delay;
@@ -2474,28 +2612,53 @@ where
         &self,
         external_port: u16,
         internal_addr: SocketAddr,
+        drop_at: Instant,
     ) -> Option<MappingDelete<C::Gateway>> {
         Some(MappingDelete {
             gateway: self.client.current_gateway()?.clone(),
             external_port,
             internal_addr,
+            drop_at,
         })
     }
 
+    /// Notes an entry that is still to be deleted. Without room, the oldest
+    /// record gives way, one of another router first: that router may never be
+    /// seen again. What is lost then is one cleanup, and most entries end by
+    /// themselves, so it's never a reason to give up the mapping in use.
     fn remember_delete(&mut self, record: MappingDelete<C::Gateway>) {
-        if !self.pending_deletes.contains(&record) {
-            debug_assert!(self.pending_deletes.len() < MAX_PENDING_MAPPING_DELETES);
-            self.pending_deletes.push(record);
+        let known = self.pending_deletes.iter_mut().find(|known| {
+            known.is_for(&record.gateway, record.external_port, record.internal_addr)
+        });
+        if let Some(known) = known {
+            known.drop_at = known.drop_at.max(record.drop_at);
+            return;
         }
+        if self.pending_deletes.len() >= MAX_PENDING_MAPPING_DELETES {
+            let current = self.client.current_gateway();
+            let oldest = self
+                .pending_deletes
+                .iter()
+                .position(|known| Some(&known.gateway) != current)
+                .unwrap_or(0);
+            let given_up = self.pending_deletes.remove(oldest);
+            tracing::info!(target: "wan-mapping", address = given_up.external_port,
+                "too many old router mappings couldn't be deleted; leaving the oldest to the router");
+        }
+        if self.client.current_gateway() == Some(&record.gateway) {
+            self.deletes_pause = None;
+        }
+        self.pending_deletes.push(record);
     }
 
-    fn retire_held(&mut self) -> bool {
+    fn retire_held(&mut self, now: Instant) -> bool {
         let Some(held) = self.held.take() else {
             return false;
         };
         if let Some(record) = self.delete_record(
             held.external_port,
             SocketAddr::new(held.internal_ip, self.listen_port),
+            held.lease_ends.unwrap_or(now + PERMANENT_DELETE_KEPT),
         ) {
             self.remember_delete(record);
         }
@@ -2506,50 +2669,57 @@ where
         // A successful acquisition can reuse a port whose old delete failed.
         // Its cleanup is owned by the live lease again; do not delete it from
         // the retry queue while it is being advertised.
-        if let Some(record) = self.delete_record(
-            held.external_port,
-            SocketAddr::new(held.internal_ip, self.listen_port),
-        ) {
-            self.pending_deletes.retain(|pending| *pending != record);
+        let internal_addr = SocketAddr::new(held.internal_ip, self.listen_port);
+        if let Some(gateway) = self.client.current_gateway() {
+            self.pending_deletes
+                .retain(|record| !record.is_for(gateway, held.external_port, internal_addr));
         }
         self.held = Some(held);
     }
 
-    async fn retry_deletes(&mut self, all_gateways: bool) {
-        let current = self.client.current_gateway().cloned();
-        let count = self
+    /// Tries to delete the old entries on the current router. Records survive
+    /// the timeout. What is left there sets the pause until the next try
+    /// between two renewals.
+    async fn retry_deletes(&mut self, now: Instant) {
+        let Some(current) = self.client.current_gateway().cloned() else {
+            return;
+        };
+        let before = self.pending_deletes.len();
+        let _ = timeout(PENDING_DELETES_TIMEOUT, async {
+            let mut index = 0;
+            while let Some(record) = self.pending_deletes.get(index) {
+                if record.gateway == current
+                    && self
+                        .client
+                        .release_own_tcp(
+                            &record.gateway,
+                            record.external_port,
+                            record.internal_addr,
+                            UnreadEntry::Keep,
+                        )
+                        .await
+                {
+                    self.pending_deletes.remove(index);
+                } else {
+                    index += 1;
+                }
+            }
+        })
+        .await;
+        let deleted_any = self.pending_deletes.len() < before;
+        let left_any = self
             .pending_deletes
             .iter()
-            .filter(|record| all_gateways || current.as_ref() == Some(&record.gateway))
-            .count();
-        if count == 0 {
-            return;
-        }
-        // A silent router must not take the entire budget before shutdown can
-        // try the other gateways. Records survive any timeout or cancellation.
-        let budget = MAPPING_SHUTDOWN_TIMEOUT / count as u32;
-        let mut index = 0;
-        while let Some(record) = self.pending_deletes.get(index) {
-            if (all_gateways || current.as_ref() == Some(&record.gateway))
-                && timeout(
-                    budget,
-                    self.client.release_own_tcp(
-                        &record.gateway,
-                        record.external_port,
-                        record.internal_addr,
-                    ),
-                )
-                .await
-                .unwrap_or(false)
-            {
-                self.pending_deletes.remove(index);
-            } else {
-                index += 1;
-            }
-        }
-        if self.pending_deletes.len() < MAX_PENDING_MAPPING_DELETES {
-            self.cleanup_cap_logged = false;
-        }
+            .any(|record| record.gateway == current);
+        let delay = match &self.deletes_pause {
+            Some(pause) if !deleted_any && pause.router == current => pause.next,
+            _ => LOST_RETRY_INITIAL,
+        };
+        self.deletes_pause = left_any.then(|| DeletesPause {
+            router: current,
+            until: now + delay,
+            next: (delay * 2).min(MAPPING_RETRY_AFTER),
+        });
     }
 
     pub(crate) fn resume(&mut self, now: Instant) {
@@ -2557,12 +2727,48 @@ where
         self.last_echo_at = None;
     }
 
+    /// Deletes the mapping in use and every old entry, on whichever router it
+    /// is. What fails stays recorded, in case the mapping is turned on again.
     pub(crate) async fn shutdown(&mut self) {
-        self.retire_held();
+        let in_use = self.held.as_ref().map(|held| {
+            let internal_addr = SocketAddr::new(held.internal_ip, self.listen_port);
+            (held.external_port, internal_addr)
+        });
+        self.retire_held(Instant::now());
         if let Some(pending) = self.pending_mapping.take() {
             self.remember_delete(pending);
         }
-        let _ = timeout(MAPPING_SHUTDOWN_TIMEOUT, self.retry_deletes(true)).await;
+        if self.pending_deletes.is_empty() {
+            return;
+        }
+        // A silent router must not take the entire budget before the entries on
+        // the other routers have had their try.
+        let budget = MAPPING_SHUTDOWN_TIMEOUT / self.pending_deletes.len() as u32;
+        let current = self.client.current_gateway().cloned();
+        let mut index = 0;
+        while let Some(record) = self.pending_deletes.get(index) {
+            // Any other record may be from a network this computer has left. A
+            // router with the same address elsewhere isn't ours, so nothing is
+            // deleted there without having seen our entry.
+            let is_in_use = in_use == Some((record.external_port, record.internal_addr))
+                && current.as_ref() == Some(&record.gateway);
+            let unread = if is_in_use {
+                UnreadEntry::Delete { look: budget / 2 }
+            } else {
+                UnreadEntry::Keep
+            };
+            let release = self.client.release_own_tcp(
+                &record.gateway,
+                record.external_port,
+                record.internal_addr,
+                unread,
+            );
+            if timeout(budget, release).await.unwrap_or(false) {
+                self.pending_deletes.remove(index);
+            } else {
+                index += 1;
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -2576,6 +2782,9 @@ mod tests {
 
     use super::*;
     use crate::reachability::{PROBE_MAGIC, PROBE_PREFACE_BYTES};
+
+    /// How long after a one-hour lease began a failed renewal gives it up.
+    const LAST_RENEWAL_AFTER: Duration = Duration::from_secs(50 * 60);
 
     fn interface() -> BoundInterface {
         BoundInterface {
@@ -2639,6 +2848,9 @@ mod tests {
         /// Accept adds without listing them, like a router whose list does not
         /// show the mapping it just created.
         unlisted_adds: bool,
+        /// The internal port the list shows for every entry of ours, like a
+        /// router that reports it wrongly.
+        reported_internal_port: Option<u16>,
     }
 
     impl FakeRouter {
@@ -2662,6 +2874,7 @@ mod tests {
                 loses_long_answer: false,
                 during_lookup: Mutex::new(None),
                 unlisted_adds: false,
+                reported_internal_port: None,
             }
         }
 
@@ -2700,7 +2913,7 @@ mod tests {
             listed.push(ListedTcpEntry {
                 external_port,
                 internal_client: internal_addr.ip().to_string(),
-                internal_port: internal_addr.port(),
+                internal_port: self.reported_internal_port.unwrap_or(internal_addr.port()),
                 description: IGD_MAPPING_DESCRIPTION.to_string(),
             });
         }
@@ -2865,10 +3078,11 @@ mod tests {
             _gateway: &u8,
             old_external_port: u16,
             internal_addr: SocketAddr,
+            unread: UnreadEntry,
         ) -> bool {
             self.released.push((old_external_port, internal_addr));
             if let Some(router) = self.router.as_ref() {
-                release_own_entry(router, old_external_port, internal_addr).await
+                release_own_entry(router, old_external_port, internal_addr, unread).await
             } else {
                 true
             }
@@ -2904,9 +3118,7 @@ mod tests {
             let Some(router) = self.router.as_ref() else {
                 return Ok(true);
             };
-            Ok(router.list_tcp_entries().await?.iter().any(|entry| {
-                entry.external_port == external_port && maps_to_us(entry, internal_addr)
-            }))
+            lists_own_entry(router, external_port, internal_addr).await
         }
 
         async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
@@ -3415,7 +3627,10 @@ mod tests {
         assert!(changed.candidate_changed);
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:25845");
         let withdrawn = mapping
-            .refresh(now + MAPPING_RENEW_AFTER * 2, &[ip([192, 168, 3, 4])])
+            .refresh(
+                now + MAPPING_RENEW_AFTER + LAST_RENEWAL_AFTER,
+                &[ip([192, 168, 3, 4])],
+            )
             .await;
         assert!(withdrawn.withdraw_immediately);
         assert_eq!(mapping.candidate(), None);
@@ -3446,7 +3661,7 @@ mod tests {
         let lan = [ip([192, 168, 3, 4])];
         mapping.refresh(now, &lan).await;
         assert!(mapping.candidate().is_some());
-        let update = mapping.refresh(now + MAPPING_RENEW_AFTER, &lan).await;
+        let update = mapping.refresh(now + LAST_RENEWAL_AFTER, &lan).await;
         assert!(update.withdraw_immediately);
         assert!(mapping.candidate().is_none());
 
@@ -4736,7 +4951,7 @@ mod tests {
         let mut reachable = controller(reachable_fake, [Ok(ip([8, 8, 8, 8]))], now);
         reachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         reachable
-            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
+            .refresh(now + LAST_RENEWAL_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert!(matches!(
             reachable.state(),

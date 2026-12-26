@@ -446,6 +446,7 @@ impl IgdPortMapper for SilentIgd {
         _gateway: &(),
         _external_port: u16,
         _internal_addr: SocketAddr,
+        _unread: crate::wan_mapping::UnreadEntry,
     ) -> bool {
         false
     }
