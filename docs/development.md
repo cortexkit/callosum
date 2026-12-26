@@ -123,8 +123,9 @@ show a new one.
 - The same error has a `reason`, which says why there is no connection to the
   computer: `connecting` (no attempt has failed yet), `restarting` (the computer
   said so), `no_network`, `not_answering`, `closed_without_answer` (as a computer
-  does to a device it doesn't know), `not_paired` (this device has no pairing),
-  `failed`, or `other` for one that this program doesn't know.
+  does to a device it doesn't know), `removed_by_computer` (the computer said
+  that it doesn't accept this device any more), `not_paired` (this device has no
+  pairing), `failed`, or `other` for one that this program doesn't know.
   Without `reason`, the connection was just lost or has just come back.
 - The error `computer_removed` means that the account's device list no longer
   offers the computer. The program stops dialing it.

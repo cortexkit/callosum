@@ -3122,6 +3122,98 @@ async fn leaf_rekey_routes_watch_end_read_before_its_bye() {
     );
 }
 
+/// The computer ends the pairing while this device replaces an old session:
+/// first with a call still running, then with this device's own goodbye queued.
+#[tokio::test]
+async fn leaf_rekey_notices_that_the_computer_ended_the_pairing() {
+    for call_running in [true, false] {
+        let client = Arc::new(Client::new(MemoryStore::new()));
+        let ((local, leaf_noise), (mut remote, mut server_noise)) = leaf_transport().await;
+        let computer = leaf_noise.peer_static();
+        client
+            .store_call(move |store| store.pin_peer(computer))
+            .await
+            .unwrap();
+        let writes = Gate::default();
+        let local = GatedStream {
+            inner: local,
+            reads: Gate::default(),
+            writes: writes.clone(),
+        };
+        let (trigger, rekey) = oneshot::channel();
+        let opened = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .open_leaf(local, leaf_noise, leaf_hello(), None, None, |driver| {
+                        let _ = trigger.send(driver.rekey_trigger());
+                    })
+                    .await
+            }
+        });
+        let hello = exchange_hello(&mut remote, &mut server_noise, &serving_hello())
+            .await
+            .unwrap();
+        let (driver, handle, events) =
+            SessionDriver::new(remote, server_noise, hello.clone(), serving_hello());
+        let mut peer = LeafPeer {
+            handle,
+            events,
+            driver: tokio::spawn(driver.run()),
+            hello,
+        };
+        peer.empty_catalog().await;
+        let (session, routed) = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
+
+        if call_running {
+            session
+                .apply_catalog(
+                    1,
+                    br#"{"modules":[{"module_id":"remote","management":{"operations":[{"name":"upload.chunk","kind":"query"}]}}]}"#,
+                )
+                .unwrap();
+            let (client, session) = (Arc::clone(&client), session.clone());
+            tokio::spawn(async move { unary_chunk(&client, &session).await });
+            assert!(matches!(
+                peer.next_frame().await.header,
+                FedHeader::Call { .. }
+            ));
+        } else {
+            // The driver takes no goodbye while it writes a frame.
+            writes.close();
+            session
+                .handle
+                .send(OutboundFrame {
+                    header_json: br#"{"type":"keepalive"}"#.to_vec(),
+                    body: Vec::new(),
+                })
+                .await
+                .unwrap();
+            timeout(GUARD, async {
+                while writes.0.waker.lock().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert!(rekey.await.unwrap().request());
+        timeout(GUARD, async {
+            while session.accepting_calls() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        peer.handle.bye("fed_tombstoned").await.unwrap();
+        let exit = timeout(GUARD, routed).await.unwrap().unwrap();
+        assert!(
+            exit == crate::leaf_session::LeafExit::RemovedByComputer,
+            "call running: {call_running}"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
     assert_leaf_startup_recovery(false).await;

@@ -617,7 +617,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         report.ended(TerminalReason::AccountDeleted);
                         return;
                     }
-                    report.disconnected(exit == Some(LeafExit::Restarting));
+                    report.disconnected(exit);
                     if self.work.is_stopped() {
                         return;
                     }
