@@ -314,6 +314,8 @@ the one in front of you. The two computers must already be paired.
   says so. On an unpaired computer, unpair this one there too, or pair them
   again. In the desktop app, open **Computers**, expand the computer, and
   press **Unpair**, then **Press again to unpair**.
+  If you remove a computer on your phone, that computer still sends alerts to
+  the phone. To stop the alerts, unpair the phone on that computer, too.
 - **Remove a device from your account.** A computer has two keys in your account,
   and neither leaves with the other: its account key, and the key of Connected
   Devices. Phones and Alfonso have only the key of Connected Devices. For a
