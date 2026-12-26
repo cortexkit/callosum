@@ -358,6 +358,10 @@ fn sweep_tx(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<usize>
         "DELETE FROM introductions_received WHERE opened_ms <= ?1",
         [oldest],
     )?;
+    if made + received != 0 {
+        tracing::info!(target: "store", made, received,
+            "deleted introductions between computers that began 30 days ago or earlier");
+    }
     Ok(made + received)
 }
 
@@ -953,6 +957,11 @@ fn decide_tx(tx: &rusqlite::Transaction<'_>, row: &mut Received) -> rusqlite::Re
     };
     if !replaceable {
         return Ok(State::Refused(Refused::Removed));
+    }
+    // This computer can be without the account's device list for a while, for example after it
+    // was signed out. Then nobody can say whether the other one was removed.
+    if !pairing::bound(tx)? {
+        return Ok(State::Waiting(Waiting::Account));
     }
     let Some(found) = account_computer(tx, row.device)? else {
         return Ok(if row.pins.is_some() {

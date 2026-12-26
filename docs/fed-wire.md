@@ -1011,7 +1011,7 @@ counts only for the peer and the generation of the session on which it came.
 
 | `state` | `reason` | Meaning |
 | --- | --- | --- |
-| `waiting` | `account`: the computer isn't in this side's device list yet. `person`: this side's person has to answer. `surface`: nobody can be asked now | Not decided. A keeps the introduction open |
+| `waiting` | `account`: the computer isn't in this side's device list yet, or this side has no device list at the moment, for example because it is signed out. `person`: this side's person has to answer. `surface`: nobody can be asked now | Not decided. A keeps the introduction open |
 | `accepted` | none | This side agrees. It gives nothing yet |
 | `paired` | none | The pairing stands here, by this introduction or from before |
 | `refused` | `declined`, `no_answer`, `machine_already_paired`, `removed`, `changed`, `ended`, `unknown`, `too_many` | Final for this id |
@@ -1023,7 +1023,7 @@ counts only for the peer and the generation of the session on which it came.
 | `declined` | The person said no |
 | `no_answer` | The question ran out |
 | `machine_already_paired` | Another pairing, or this side itself, has this machine id |
-| `removed` | The computer was removed from the account or is known there as something other than a computer |
+| `removed` | This side has a device list of the account, and the computer isn't in it any more, or it is known there as something other than a computer |
 | `changed` | The computer isn't the one that was introduced any more: its enrollment changed, the id came with another key or machine id, or its first hello named another machine id |
 | `ended` | The introducer took it back, isn't paired there any more, or lost the permission on which the acceptance rested |
 | `unknown` | Nothing is stored for this id |
