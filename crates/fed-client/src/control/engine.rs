@@ -123,6 +123,14 @@ pub trait ControlHooks: Send + Sync {
     /// Observe a connection health transition.
     fn status(&self, _status: ControlStatus) {}
 
+    /// The service closed the connection because another one has signed in with
+    /// this device's key (close code 4002). Once can be this device itself, whose
+    /// former connection the network had lost. Again and again means that a
+    /// second device has the same key, for example a copy of this one, and that
+    /// the two push each other off for as long as both run. The engine goes on
+    /// connecting as after any other end.
+    fn superseded(&self) {}
+
     /// Observe whether the local credential is usable.
     fn credential_error(&self, _invalid: bool) {}
 
@@ -1385,7 +1393,7 @@ where
             //
             // Logged specifically because the generic text is
             // "websocket closed", which reads as a network fault. The
-            // The rendezvous service evicts on 4002 only when another connection
+            // rendezvous service evicts on 4002 only when another connection
             // completes hello with THIS device key, so the cause is
             // always a second holder of the key, never the network.
             tracing::warn!(target: "rdv-control",
@@ -1393,6 +1401,7 @@ where
                  connection authenticated with this device key. Two clients sharing one \
                  enrolled key will evict each other indefinitely. Reconnecting with backoff."
             );
+            context.client.host.superseded();
         }
     }
     let bytes = match message {

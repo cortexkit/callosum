@@ -75,6 +75,7 @@ pub(super) struct HookSignals {
     statuses: Option<mpsc::UnboundedSender<ControlStatus>>,
     outbox: Option<mpsc::UnboundedSender<()>>,
     outbox_updates: Option<watch::Receiver<u64>>,
+    superseded: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl HookSignals {
@@ -105,6 +106,12 @@ impl ControlHooks for HookSignals {
     fn status(&self, status: ControlStatus) {
         if let Some(tx) = &self.statuses {
             let _ = tx.send(status);
+        }
+    }
+
+    fn superseded(&self) {
+        if let Some(tx) = &self.superseded {
+            let _ = tx.send(());
         }
     }
 
@@ -185,6 +192,46 @@ async fn control_retires_old_session_after_account_change() {
     })
     .await
     .unwrap();
+}
+
+/// A person has to hear that two devices share one key, so the host learns of
+/// each connection that a newer one with this key has replaced, and of no other
+/// end.
+#[tokio::test]
+async fn control_tells_the_host_when_another_connection_has_the_same_key() {
+    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+    for (code, told) in [(4002, 1), (4008, 0)] {
+        let cloud = CloudScript::new().await;
+        let stop = CancellationToken::new();
+        let (superseded, mut reports) = mpsc::unbounded_channel();
+        let host = HookSignals {
+            superseded: Some(superseded),
+            ..HookSignals::default()
+        };
+        let client = cloud.client(&host, &stop);
+        let (_relay, mut requests) = relay_control_channel();
+        let service = async {
+            let mut ws = cloud.accept_hello().await;
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(code),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+            ws
+        };
+        let (result, _ws) = timeout(GUARD, async {
+            tokio::join!(client.run_once(&mut requests, None), service)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err(), "close {code}: {result:?}");
+        let mut heard = 0;
+        while reports.try_recv().is_ok() {
+            heard += 1;
+        }
+        assert_eq!(heard, told, "close {code}");
+    }
 }
 
 #[tokio::test]

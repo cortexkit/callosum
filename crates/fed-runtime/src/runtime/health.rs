@@ -55,6 +55,7 @@ impl Default for HealthState {
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
             sign_in_again: AtomicBool::new(false),
+            shared_identity: shared_identity::SharedIdentity::new(sleep_clock()),
             saved_request_unreadable: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
@@ -266,7 +267,7 @@ impl BusPublishHealth {
 #[derive(Default)]
 pub(super) struct HealthIssues {
     failing: Option<&'static str>,
-    pub(super) degraded: [Option<Cow<'static, str>>; 16],
+    pub(super) degraded: [Option<Cow<'static, str>>; 17],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -283,6 +284,11 @@ const CHECK_FAILED: &str =
 /// an older copy of the store was put back, or after a trust import.
 pub(super) const SIGN_IN_AGAIN: &str =
     "this computer has to sign in to your CortexKit account again; run ck account login --pair";
+
+/// The health reason while another computer uses this computer's key.
+const IDENTITY_IN_USE_ELSEWHERE: &str =
+    "another computer uses this computer's CortexKit identity, for example because its home \
+     folder was copied to a new computer; stop CortexKit on one of the two";
 
 /// The health reason when the start couldn't read which devices were unpaired
 /// here. Nothing can have come back, but a later start would need the record.
@@ -1171,6 +1177,18 @@ impl HealthState {
         self.sign_in_again.store(needed, Ordering::Relaxed);
     }
 
+    /// The account service closed this computer's connection because another one signed in with
+    /// the same key.
+    pub(crate) fn connection_superseded(&self) {
+        self.shared_identity.connection_superseded();
+    }
+
+    /// Whether that happened twice within an hour, the last time less than an hour ago. It
+    /// stays true while this computer is connected again.
+    pub(super) fn identity_in_use_elsewhere(&self) -> bool {
+        self.shared_identity.in_use_elsewhere()
+    }
+
     pub fn set_saved_request_unreadable(&self, unreadable: bool) {
         self.saved_request_unreadable
             .store(unreadable, Ordering::Relaxed);
@@ -1840,6 +1858,9 @@ impl HealthState {
                 // First, because only the person can end it.
                 self.saved_request_unreadable()
                     .then_some(Cow::Borrowed(crate::rdv_pending::UNREADABLE_REQUEST)),
+                // Before what follows from it, such as devices that come and go.
+                self.identity_in_use_elsewhere()
+                    .then_some(Cow::Borrowed(IDENTITY_IN_USE_ELSEWHERE)),
                 unpaired_again.map(Cow::Owned),
                 retirements_unreadable.map(Cow::Borrowed),
                 audit_broken.then_some(Cow::Borrowed(

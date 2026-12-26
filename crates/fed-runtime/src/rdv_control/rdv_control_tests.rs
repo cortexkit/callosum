@@ -992,6 +992,52 @@ fn sessions_evicted_by_a_twin_daemon_still_back_off_to_the_cap() {
     );
 }
 
+/// The account service replaces the older of two connections with one key. When
+/// that happens twice, another computer has this computer's identity.
+#[tokio::test]
+async fn control_connections_replaced_by_the_same_key_reach_health() {
+    for (code, in_use_elsewhere) in [(4008, false), (4002, true)] {
+        let (root, shared, runtime) = test_runtime("control-superseded");
+        let account_key = AccountSigningKeyPair::from_seed("account-test", [7; 32]);
+        for _ in 0..2 {
+            let (_relay_handle, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+            let (_candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
+            let (credential, claims, config, challenge) =
+                authenticated_session_inputs(&shared, &account_key);
+            let mut socket = ScriptedControlSocket::replay(vec![Message::Close(Some(
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: "".into(),
+                },
+            ))]);
+            test_authenticated_control_session(
+                &mut socket,
+                &shared,
+                &runtime,
+                &config,
+                &credential,
+                &claims,
+                challenge,
+                runtime.begin_control_reconnect(),
+                &mut relay_requests,
+                &mut candidate_updates,
+            )
+            .await
+            .unwrap_err();
+        }
+        shared.health.set_rendezvous(RendezvousHealth::Connected);
+        let summary = shared.health.report_async().await.1.unwrap_or_default();
+        assert_eq!(
+            summary.contains("Another computer uses this computer's CortexKit identity"),
+            in_use_elsewhere,
+            "close {code}: {summary}"
+        );
+        shared.shutdown.cancel();
+        drop((runtime, shared));
+        std::fs::remove_dir_all(root).ok();
+    }
+}
+
 #[tokio::test]
 async fn control_4008_and_closed_inputs_preserve_failure_backoff() {
     let (root, shared, runtime) = test_runtime("control-failure-backoff");

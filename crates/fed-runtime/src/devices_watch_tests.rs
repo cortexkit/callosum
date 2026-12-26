@@ -761,6 +761,39 @@ async fn devices_local_network_name_vectors_match_production() {
     }
 }
 
+/// The published sample of `self.identity_in_use_elsewhere`: the account service
+/// has twice closed this computer's connection because of another one with the same
+/// key, and this computer is connected again.
+#[tokio::test]
+async fn devices_identity_in_use_vectors_match_production() {
+    let fixture = local_network_fixture();
+    let health = &fixture.shared.health;
+    health.set_rendezvous(crate::runtime::RendezvousHealth::Connected);
+    health.connection_superseded();
+    let once = local_network_sample(&devices_read_reply(&fixture).await);
+    assert!(once["self"].get("identity_in_use_elsewhere").is_none());
+    health.connection_superseded();
+    let twice = local_network_sample(&devices_read_reply(&fixture).await);
+    let mut expected = once;
+    expected["self"]["identity_in_use_elsewhere"] = json!(true);
+    assert_eq!(twice, expected, "only the member comes");
+
+    let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+    let cases = json!({"cases": [
+        {"name": "identity_in_use_elsewhere", "request": request, "reply": twice},
+    ]});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("DEVICES_IDENTITY_IN_USE_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/devices-identity-in-use-v1/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
 /// The published samples of `self.local_network`: the production reply while
 /// macOS refuses the local network, and after it was allowed. A watch sends
 /// the same bodies, so it has no samples of its own.

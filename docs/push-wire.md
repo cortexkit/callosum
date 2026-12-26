@@ -2167,6 +2167,17 @@ announcement or router port mapping is running, so the check itself never makes
 macOS ask. Reading the inventory sends nothing. See the
 [samples](../test-vectors/devices-local-network-v1/README.md).
 
+`self.identity_in_use_elsewhere` is `true` while another computer uses this
+computer's identity, for example because the home folder was copied to a new
+computer. The account service keeps one connection for each key and closes the
+older one with `4002`. The member appears when that has happened to this computer
+twice within an hour, and disappears an hour after the last time. It's absent
+otherwise and never `false`. Once isn't enough, because this can be the computer's
+own connection from before the network was lost. `self.rendezvous` still says
+how the connection is now: it comes and goes while both computers run. Only one of
+the two may run CortexKit. A sample is in
+[`devices-identity-in-use-v1`](../test-vectors/devices-identity-in-use-v1/README.md).
+
 `self.expose_profiles` is ordered by profile name and reflects the latest profile
 successfully accepted by the live exposure applier, not just the boot-time
 profile or an edit that has not yet been applied. `operation_count` is the number
@@ -2604,7 +2615,7 @@ snapshot when a device appears or leaves, or when any device's `trust`,
 changed since the last notice. When a conflict ends, the next snapshot omits
 its `hub_conflict` member. When macOS's refusal of the local network appears or
 ends, the next snapshot adds or omits `self.local_network` and its
-`self.local_network_name`. Changes to only
+`self.local_network_name`, and in the same way `self.identity_in_use_elsewhere`. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
 least one second apart, so changes inside that second arrive as one
@@ -5783,6 +5794,7 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
 | `join-enroll-v1` | Added `callosum.join_enroll`: it enrolls only Connected Devices, for a computer whose account machine key works already. `callosum.join_status` and `callosum.join_cancel` cover such a request with their usual replies. |

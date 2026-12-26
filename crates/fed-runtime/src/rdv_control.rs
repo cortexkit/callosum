@@ -336,6 +336,10 @@ impl ControlHooks for CallosumControl<'_> {
         });
     }
 
+    fn superseded(&self) {
+        self.shared.health.connection_superseded();
+    }
+
     async fn terminal(
         &self,
         account: &str,
