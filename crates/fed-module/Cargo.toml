@@ -1,6 +1,6 @@
 [package]
 name = "fed-module"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -45,10 +45,11 @@ default = []
 # `ck-callosum` binary's unit tests read through. Release and plain debug
 # builds leave it off, so a deployed binary has no way to inject a fault;
 # every test build turns it on through the self dev-dependency below.
-fault-hooks = ["dep:tracing-subscriber", "fed-core/profile-limit-fixtures"]
+fault-hooks = ["dep:tracing-subscriber", "fed-core/profile-limit-fixtures", "fed-base/fault-hooks"]
 
 [dependencies]
 cortexkit-fed-client = { path = "../fed-client", features = ["daemon-host"] }
+fed-base = { path = "../fed-base" }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }

@@ -9,11 +9,11 @@ const MAX_JSON_INTEGER: u64 = (1 << 53) - 1;
 
 /// What the newest signed row said about one device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Report {
-    pub(crate) online: bool,
+pub struct Report {
+    pub online: bool,
     /// Unix milliseconds. `None` if the service never saw the device, which it
     /// writes as 0, or if the number is too large to hand on.
-    pub(crate) last_seen_ms: Option<u64>,
+    pub last_seen_ms: Option<u64>,
 }
 
 impl Report {
@@ -40,10 +40,10 @@ impl Report {
 /// It is kept in memory only. Each connection starts empty, so nothing that an
 /// earlier connection or another account reported can be shown.
 #[derive(Default)]
-pub(crate) struct AccountOnline(watch::Sender<Reports>);
+pub struct AccountOnline(watch::Sender<Reports>);
 
 #[derive(Default)]
-pub(crate) struct Reports {
+pub struct Reports {
     /// The account and signing key that the devices below belong to.
     binding: Option<String>,
     devices: HashMap<PublicKey, Report>,
@@ -68,7 +68,7 @@ impl Reports {
 
 impl AccountOnline {
     /// Applies the signed device list, which replaces everything known before.
-    pub(crate) fn replace(&self, binding: Option<&str>, rows: &[RegistryRow]) {
+    pub fn replace(&self, binding: Option<&str>, rows: &[RegistryRow]) {
         self.edit(|reports| {
             reports.belong_to(binding);
             reports.devices = rows
@@ -82,7 +82,7 @@ impl AccountOnline {
     }
 
     /// Applies the row of a single signed change other than a removal.
-    pub(crate) fn update(&self, binding: Option<&str>, row: &RegistryRow) {
+    pub fn update(&self, binding: Option<&str>, row: &RegistryRow) {
         let Ok(device) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             return;
         };
@@ -92,20 +92,20 @@ impl AccountOnline {
         });
     }
 
-    pub(crate) fn remove(&self, device: PublicKey) {
+    pub fn remove(&self, device: PublicKey) {
         self.edit(|reports| {
             reports.devices.remove(&device);
         });
     }
 
     /// Forgets everything, because the connection that reported it has ended.
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         self.edit(|reports| *reports = Reports::default());
     }
 
     /// The reports for the account with this binding; empty if the known ones
     /// belong to another account.
-    pub(crate) fn of_account(&self, binding: Option<&str>) -> HashMap<PublicKey, Report> {
+    pub fn of_account(&self, binding: Option<&str>) -> HashMap<PublicKey, Report> {
         let reports = self.0.borrow();
         if binding.is_some() && reports.binding.as_deref() == binding {
             reports.devices.clone()
@@ -116,7 +116,7 @@ impl AccountOnline {
 
     /// Wakes when a device's `online` changes or becomes unknown, and never for
     /// a new `last_seen_ms` alone.
-    pub(crate) fn subscribe(&self) -> watch::Receiver<Reports> {
+    pub fn subscribe(&self) -> watch::Receiver<Reports> {
         self.0.subscribe()
     }
 

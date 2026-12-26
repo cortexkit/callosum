@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::device_access::{Catalog, Kind, Operation};
+use crate::runtime::device_access::OperationNames as _;
 
 /// Changed operations remembered for one device. A device over the limit
 /// loses the record, and every call checked before that moment is refused.

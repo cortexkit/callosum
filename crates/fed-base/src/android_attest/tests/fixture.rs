@@ -4,7 +4,7 @@
 
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 
-use super::super::{
+use super::{
     verify_attestation, AndroidAttestError, Attestation, ExpectedApp, KeyProfile, StatusList,
     TrustedRoot, VerifiedKey,
 };
@@ -13,13 +13,13 @@ pub(crate) const DAY: u64 = 24 * 60 * 60;
 /// 1 January 2030, when the provisioned chain is fresh.
 pub(crate) const NOW: u64 = 1_893_456_000;
 pub(crate) const CHALLENGE: [u8; 32] = [0xc4; 32];
-pub(crate) const PACKAGE: &str = "io.example.phone";
-pub(crate) const DIGEST: [u8; 32] = [0xd1; 32];
+pub const PACKAGE: &str = "io.example.phone";
+pub const DIGEST: [u8; 32] = [0xd1; 32];
 pub(crate) const OTHER_DIGEST: [u8; 32] = [0xd2; 32];
 pub(crate) const BOOT_KEY: [u8; 32] = [0xb0; 32];
 pub(crate) const BOOT_HASH: [u8; 32] = [0xb1; 32];
 
-pub(crate) const SOFTWARE: u8 = 0;
+pub const SOFTWARE: u8 = 0;
 pub(crate) const TRUSTED_ENVIRONMENT: u8 = 1;
 pub(crate) const STRONG_BOX: u8 = 2;
 
@@ -49,7 +49,7 @@ pub(crate) fn octets(bytes: &[u8]) -> Vec<u8> {
     tlv(&[0x04], bytes)
 }
 
-pub(crate) fn null() -> Vec<u8> {
+pub fn null() -> Vec<u8> {
     vec![0x05, 0x00]
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn boolean(value: u8) -> Vec<u8> {
     vec![0x01, 1, value]
 }
 
-pub(crate) fn integer(value: u64) -> Vec<u8> {
+pub fn integer(value: u64) -> Vec<u8> {
     let bytes = value.to_be_bytes();
     let start = bytes.iter().position(|byte| *byte != 0).unwrap_or(7);
     let mut content = bytes[start..].to_vec();
@@ -108,7 +108,7 @@ fn signing_key(seed: u8) -> SigningKey {
     SigningKey::from_slice(&[seed; 32]).unwrap()
 }
 
-pub(crate) fn public_key(seed: u8) -> [u8; 65] {
+pub fn public_key(seed: u8) -> [u8; 65] {
     signing_key(seed)
         .verifying_key()
         .to_encoded_point(false)
@@ -117,21 +117,21 @@ pub(crate) fn public_key(seed: u8) -> [u8; 65] {
         .unwrap()
 }
 
-pub(crate) fn sign(seed: u8, message: &[u8]) -> Vec<u8> {
+pub fn sign(seed: u8, message: &[u8]) -> Vec<u8> {
     let signature: Signature = signing_key(seed).sign(message);
     signature.to_der().as_bytes().to_vec()
 }
 
 #[derive(Clone)]
-pub(crate) struct CertificateSpec {
+pub struct CertificateSpec {
     /// The content bytes of the INTEGER.
-    pub(crate) serial: Vec<u8>,
+    pub serial: Vec<u8>,
     pub(crate) subject: Vec<u8>,
     pub(crate) issuer: Vec<u8>,
     pub(crate) not_before: &'static str,
     pub(crate) not_after: &'static str,
     /// Seeds of the certified key and of the key that signs the certificate.
-    pub(crate) key: u8,
+    pub key: u8,
     pub(crate) signer: u8,
     /// Replaces the bytes of the certified key.
     pub(crate) point: Option<Vec<u8>>,
@@ -218,12 +218,12 @@ pub(crate) fn second_key_description(key: &KeySpec) -> Vec<u8> {
 pub(crate) type Entries = Vec<(u32, Vec<u8>)>;
 
 #[derive(Clone)]
-pub(crate) struct KeySpec {
+pub struct KeySpec {
     pub(crate) attestation_level: u8,
-    pub(crate) keymint_level: u8,
-    pub(crate) challenge: Vec<u8>,
-    pub(crate) software: Entries,
-    pub(crate) hardware: Entries,
+    pub keymint_level: u8,
+    pub challenge: Vec<u8>,
+    pub software: Entries,
+    pub hardware: Entries,
     /// Bytes after the last of the eight fields, inside the sequence.
     pub(crate) trailing: Vec<u8>,
 }
@@ -251,13 +251,13 @@ impl KeySpec {
     }
 }
 
-pub(crate) fn put(entries: &mut Entries, number: u32, value: Vec<u8>) {
+pub fn put(entries: &mut Entries, number: u32, value: Vec<u8>) {
     entries.retain(|(entry, _)| *entry != number);
     entries.push((number, value));
     entries.sort_by_key(|(entry, _)| *entry);
 }
 
-pub(crate) fn remove(entries: &mut Entries, number: u32) -> Vec<u8> {
+pub fn remove(entries: &mut Entries, number: u32) -> Vec<u8> {
     let index = entries
         .iter()
         .position(|(entry, _)| *entry == number)
@@ -265,7 +265,7 @@ pub(crate) fn remove(entries: &mut Entries, number: u32) -> Vec<u8> {
     entries.remove(index).1
 }
 
-pub(crate) fn root_of_trust(locked: u8, boot_state: u8) -> Vec<u8> {
+pub fn root_of_trust(locked: u8, boot_state: u8) -> Vec<u8> {
     sequence(&[
         octets(&BOOT_KEY),
         boolean(locked),
@@ -278,7 +278,7 @@ pub(crate) fn package(name: &str) -> Vec<u8> {
     sequence(&[octets(name.as_bytes()), integer(41)])
 }
 
-pub(crate) fn application(packages: &[&str], digests: &[[u8; 32]]) -> Vec<u8> {
+pub fn application(packages: &[&str], digests: &[[u8; 32]]) -> Vec<u8> {
     let packages: Vec<_> = packages.iter().map(|name| package(name)).collect();
     let digests: Vec<_> = digests.iter().map(|digest| octets(digest)).collect();
     octets(&sequence(&[set(&packages), set(&digests)]))
@@ -312,7 +312,7 @@ pub(crate) fn release_key() -> KeySpec {
 }
 
 /// Turns a release key into one that asks for the person each time.
-pub(crate) fn into_approval_key(key: &mut KeySpec) {
+pub fn into_approval_key(key: &mut KeySpec) {
     remove(&mut key.hardware, 503);
     put(&mut key.hardware, 504, integer(3));
 }
@@ -382,15 +382,15 @@ fn root() -> CertificateSpec {
 
 /// Everything that the verifier gets, ready to be changed by a test.
 #[derive(Clone)]
-pub(crate) struct Case {
+pub struct Case {
     /// The key first, the root last.
-    pub(crate) chain: Vec<CertificateSpec>,
+    pub chain: Vec<CertificateSpec>,
     pub(crate) challenge: [u8; 32],
     pub(crate) digests: Vec<[u8; 32]>,
     pub(crate) now: u64,
     pub(crate) status: StatusList,
     pub(crate) profile: KeyProfile,
-    pub(crate) roots: Vec<TrustedRoot>,
+    pub roots: Vec<TrustedRoot>,
 }
 
 impl Case {
@@ -407,7 +407,7 @@ impl Case {
     }
 
     /// Four certificates, like a phone whose maker installed the signing key.
-    pub(crate) fn factory() -> Self {
+    pub fn factory() -> Self {
         let maker = name(&[(5, "0a0a"), (12, "TEE")]);
         let series = name(&[(5, "0b0b"), (12, "TEE")]);
         Self::new(vec![
@@ -466,7 +466,7 @@ impl Case {
         Self::new(vec![leaf(phone), attestation, intermediate, top, root()])
     }
 
-    pub(crate) fn approval() -> Self {
+    pub fn approval() -> Self {
         let mut case = Self::provisioned();
         case.profile = KeyProfile::Approval;
         into_approval_key(case.key());
@@ -474,18 +474,18 @@ impl Case {
     }
 
     /// A second key, which asks nobody.
-    pub(crate) fn tap() -> Self {
+    pub fn tap() -> Self {
         let mut case = Self::provisioned();
         case.profile = KeyProfile::Tap;
         case
     }
 
     /// The statements about the attested key.
-    pub(crate) fn key(&mut self) -> &mut KeySpec {
+    pub fn key(&mut self) -> &mut KeySpec {
         self.chain[0].attested.as_mut().unwrap()
     }
 
-    pub(crate) fn encode(&self) -> Vec<Vec<u8>> {
+    pub fn encode(&self) -> Vec<Vec<u8>> {
         self.chain.iter().map(CertificateSpec::encode).collect()
     }
 
@@ -524,8 +524,8 @@ impl Case {
     }
 }
 
-pub(crate) fn leaf_public_key() -> [u8; 65] {
+pub fn leaf_public_key() -> [u8; 65] {
     public_key(LEAF_KEY)
 }
 
-pub(crate) const LEAF_SEED: u8 = LEAF_KEY;
+pub const LEAF_SEED: u8 = LEAF_KEY;

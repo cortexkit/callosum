@@ -1,6 +1,7 @@
 use super::*;
 use crate::device_access::Operation;
 use crate::forwarder::DispatchOutcome;
+use crate::runtime::device_access::OperationNames as _;
 use crate::subc::{ModulePhoneDeclaration, PhoneAudience, PhoneOperationSurface};
 use crate::subscription::{ModuleWatch, ModuleWatchEnd};
 use serde_json::{json, Value};

@@ -1063,10 +1063,9 @@ mod tests {
             }
         }
         let mut found = Vec::new();
-        scan(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        for sources in crate::source_scan_context::program_source_dirs() {
+            scan(&sources, &mut found);
+        }
         found.sort();
         let uses = |file: &str| {
             found

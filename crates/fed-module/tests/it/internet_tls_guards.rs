@@ -88,6 +88,7 @@ mod tests {
     for source in [
         "fed-client",
         "fed-module",
+        "fed-base",
         "fed-core",
         "app-stdio",
         "winnet",

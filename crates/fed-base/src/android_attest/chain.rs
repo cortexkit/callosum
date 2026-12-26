@@ -55,7 +55,7 @@ const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.84
 /// certificate of its RSA root several times with the same key, and older
 /// phones still send the older ones, so only the key is compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TrustedRoot(Vec<u8>);
+pub struct TrustedRoot(Vec<u8>);
 
 impl TrustedRoot {
     /// Naming a root is a decision to trust it.
@@ -66,7 +66,7 @@ impl TrustedRoot {
 
 /// Who put the signing key into the phone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Provisioning {
+pub enum Provisioning {
     /// The maker, at the factory. These certificates can't be renewed, so many
     /// have expired on phones that are still in use.
     Factory,

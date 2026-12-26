@@ -16,12 +16,16 @@ mod extension;
 mod reader;
 mod status_list;
 
+#[cfg(any(test, feature = "fault-hooks"))]
+#[path = "android_attest/tests/fixture.rs"]
+pub mod fixture;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
-pub(crate) use chain::{Provisioning, TrustedRoot};
-pub(crate) use extension::SecurityLevel;
-pub(crate) use status_list::{StatusList, StatusListError, MAX_STATUS_LIST_BYTES};
+pub(crate) use chain::Provisioning;
+pub use chain::TrustedRoot;
+pub use extension::SecurityLevel;
+pub use status_list::{StatusList, StatusListError, MAX_STATUS_LIST_BYTES};
 
 use crate::approval_public_key::{p256_signature_verifies, uncompressed_p256_key};
 use chain::Chain;
@@ -52,7 +56,7 @@ const APP_SIGNING_DIGESTS: &[[u8; 32]] = &[[
     0xeb, 0xff, 0xb1, 0x35, 0x00, 0x3c, 0xec, 0xe9, 0xf2, 0x74, 0xac, 0x6a, 0x1c, 0x67, 0x3c, 0x0d,
 ]];
 
-pub(crate) fn google_roots() -> Result<Vec<TrustedRoot>, AndroidAttestError> {
+pub fn google_roots() -> Result<Vec<TrustedRoot>, AndroidAttestError> {
     GOOGLE_ROOTS
         .iter()
         .map(|root| TrustedRoot::from_der(root))
@@ -61,12 +65,12 @@ pub(crate) fn google_roots() -> Result<Vec<TrustedRoot>, AndroidAttestError> {
 
 /// The app that must own an attested key.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ExpectedApp<'a> {
-    pub(crate) package: &'a str,
-    pub(crate) signing_digests: &'a [[u8; 32]],
+pub struct ExpectedApp<'a> {
+    pub package: &'a str,
+    pub signing_digests: &'a [[u8; 32]],
 }
 
-pub(crate) fn expected_app() -> ExpectedApp<'static> {
+pub fn expected_app() -> ExpectedApp<'static> {
     ExpectedApp {
         package: APP_PACKAGE,
         signing_digests: APP_SIGNING_DIGESTS,
@@ -75,7 +79,7 @@ pub(crate) fn expected_app() -> ExpectedApp<'static> {
 
 /// What the attested key is for, which decides who must confirm its use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeyProfile {
+pub enum KeyProfile {
     /// Proves the genuine app at each connection, so it signs without asking.
     ReleaseProof,
     /// Signs approvals: the person confirms every single use. The validity
@@ -89,38 +93,38 @@ pub(crate) enum KeyProfile {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Attestation<'a> {
+pub struct Attestation<'a> {
     /// DER certificates, the key's own first and the root last.
-    pub(crate) chain: &'a [Vec<u8>],
-    pub(crate) challenge: &'a [u8; 32],
-    pub(crate) app: ExpectedApp<'a>,
-    pub(crate) roots: &'a [TrustedRoot],
+    pub chain: &'a [Vec<u8>],
+    pub challenge: &'a [u8; 32],
+    pub app: ExpectedApp<'a>,
+    pub roots: &'a [TrustedRoot],
     /// Seconds since 1970.
-    pub(crate) now: u64,
-    pub(crate) status: &'a StatusList,
-    pub(crate) profile: KeyProfile,
+    pub now: u64,
+    pub status: &'a StatusList,
+    pub profile: KeyProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerifiedKey {
+pub struct VerifiedKey {
     /// SEC1 uncompressed P-256 point, including the 0x04 prefix.
-    pub(crate) public_key: [u8; 65],
+    pub public_key: [u8; 65],
     /// Serial numbers of the whole chain in the form of Google's status list,
     /// to be kept: they can't be recovered when one is revoked later.
-    pub(crate) serials: Vec<String>,
-    pub(crate) security_level: SecurityLevel,
-    pub(crate) provisioning: Provisioning,
+    pub serials: Vec<String>,
+    pub security_level: SecurityLevel,
+    pub provisioning: Provisioning,
     /// For the log, as Android writes them: 140000 is Android 14, 202408 the
     /// patches of August 2024.
-    pub(crate) os_version: Option<u64>,
-    pub(crate) os_patch_level: Option<u64>,
+    pub os_version: Option<u64>,
+    pub os_patch_level: Option<u64>,
     /// For the log: the phone deviated from strict DER in a harmless way.
-    pub(crate) written_loosely: bool,
+    pub written_loosely: bool,
 }
 
 /// Each names the check that failed, never what was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AndroidAttestError {
+pub enum AndroidAttestError {
     ChainSize,
     CertificateEncoding,
     SerialNumber,
@@ -175,7 +179,7 @@ impl From<reader::Malformed> for AndroidAttestError {
 
 /// The few reasons that the phone can explain to its user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     Unlocked,
     NotHardware,
     Revoked,
@@ -184,7 +188,7 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Unlocked => "unlocked",
             Self::NotHardware => "not_hardware",
@@ -199,7 +203,7 @@ impl AndroidAttestError {
     /// The reason for an approval key or a second key. Beside those of a
     /// release proof, the former may fail to ask the person before every single
     /// use, and the latter may ask although it must not.
-    pub(crate) fn approval_refusal(self) -> &'static str {
+    pub fn approval_refusal(self) -> &'static str {
         match self {
             Self::AuthRequired | Self::AuthNotRequired | Self::AuthTimeout | Self::UserAuthType => {
                 "person_check"
@@ -208,7 +212,7 @@ impl AndroidAttestError {
         }
     }
 
-    pub(crate) fn refusal(self) -> Refusal {
+    pub fn refusal(self) -> Refusal {
         match self {
             Self::DeviceUnlocked | Self::BootNotVerified => Refusal::Unlocked,
             // An emulator's chain ends in a root that isn't Google's hardware
@@ -249,7 +253,7 @@ impl AndroidAttestError {
     }
 }
 
-pub(crate) fn verify_attestation(
+pub fn verify_attestation(
     attestation: &Attestation<'_>,
 ) -> Result<VerifiedKey, AndroidAttestError> {
     verify_with_challenge(attestation, attestation.challenge)
@@ -290,7 +294,7 @@ fn verify_with_challenge(
 
 /// Checks a session's DER signature by an attested key. The phone signs with
 /// `SHA256withECDSA`, so the challenge is the message and is hashed once more.
-pub(crate) fn verify_session_signature(
+pub fn verify_session_signature(
     public_key: &[u8; 65],
     challenge: &[u8; 32],
     signature: &[u8],

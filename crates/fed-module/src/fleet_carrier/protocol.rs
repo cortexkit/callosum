@@ -7,6 +7,8 @@ use cortexkit_fleet_records::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+pub(super) use fed_base::fleet_carrier::lacks_deny;
+
 use super::{DENY, GRANT, LIFT, REVOKE, SETTING};
 
 pub(super) const PERMISSIONS: &[Kind] = &[
@@ -39,11 +41,6 @@ pub(super) fn key_held_by_guards(key: &str) -> bool {
     ["grant.", "revoke.", "deny.", "lift."]
         .iter()
         .any(|prefix| key.starts_with(prefix))
-}
-
-/// Whether the answer says that the deny a lift names isn't here yet.
-pub(super) fn lacks_deny(answer: &ResultRecord) -> bool {
-    answer.state == State::Waiting && answer.reason.as_deref() == Some("deny_unknown")
 }
 
 /// Whether the answer says that this computer wants the person's check for a

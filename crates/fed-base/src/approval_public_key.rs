@@ -6,8 +6,8 @@ use der::{Decode, Encode, Sequence};
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-pub(crate) const RSA_SPKI_LEN: usize = 294;
-pub(crate) const RSA_SIGNATURE_LEN: usize = 256;
+pub const RSA_SPKI_LEN: usize = 294;
+pub const RSA_SIGNATURE_LEN: usize = 256;
 const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 
 /// A parsed public key for a device's approval signatures.
@@ -72,7 +72,7 @@ impl Rsa2048 {
 }
 
 impl ApprovalKey {
-    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
         match bytes.len() {
             65 => uncompressed_p256_key(bytes).map(Key::P256).map(Self),
             RSA_SPKI_LEN => Rsa2048::parse(bytes)
@@ -83,18 +83,18 @@ impl ApprovalKey {
         }
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
             Key::P256(key) => key,
             Key::Rsa2048(key) => &key.spki,
         }
     }
 
-    pub(crate) fn is_rsa(&self) -> bool {
+    pub fn is_rsa(&self) -> bool {
         matches!(&self.0, Key::Rsa2048(_))
     }
 
-    pub(crate) fn verify(&self, statement: &[u8], signature: Option<&[u8]>) -> bool {
+    pub fn verify(&self, statement: &[u8], signature: Option<&[u8]>) -> bool {
         match &self.0 {
             Key::P256(key) => p256_signature_verifies(key, statement, signature),
             Key::Rsa2048(key) => signature.is_some_and(|signature| {
@@ -138,7 +138,7 @@ pub(crate) fn p256_signature_verifies(
     key.verify(statement, &signature).is_ok()
 }
 
-pub(crate) fn fingerprint(bytes: &[u8]) -> [u8; 32] {
+pub fn fingerprint(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
@@ -147,23 +147,25 @@ pub fn key_fingerprint(bytes: &[u8]) -> String {
     hex::encode(fingerprint(bytes))
 }
 
-#[cfg(test)]
-pub(crate) mod fixture {
+#[cfg(any(test, feature = "fault-hooks"))]
+pub mod fixture {
     use aws_lc_rs::{
         rand::SystemRandom,
         signature::{RsaKeyPair, RSA_PKCS1_SHA256},
     };
 
-    pub(crate) const SPKI: &[u8] =
-        include_bytes!("../tests/fixtures/approval-rsa/test-only-rsa-primary.spki.der");
-    pub(crate) const FINGERPRINT: &str =
+    pub const SPKI: &[u8] = include_bytes!(
+        "../../fed-module/tests/fixtures/approval-rsa/test-only-rsa-primary.spki.der"
+    );
+    pub const FINGERPRINT: &str =
         "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3";
-    const PKCS8: &[u8] =
-        include_bytes!("../tests/fixtures/approval-rsa/test-only-rsa-primary.pk8.der");
+    const PKCS8: &[u8] = include_bytes!(
+        "../../fed-module/tests/fixtures/approval-rsa/test-only-rsa-primary.pk8.der"
+    );
     const WRONG_PKCS8: &[u8] =
-        include_bytes!("../tests/fixtures/approval-rsa/test-only-rsa-wrong.pk8.der");
+        include_bytes!("../../fed-module/tests/fixtures/approval-rsa/test-only-rsa-wrong.pk8.der");
 
-    pub(crate) fn sign(statement: &[u8], wrong_key: bool) -> [u8; super::RSA_SIGNATURE_LEN] {
+    pub fn sign(statement: &[u8], wrong_key: bool) -> [u8; super::RSA_SIGNATURE_LEN] {
         let signer = RsaKeyPair::from_pkcs8(if wrong_key { WRONG_PKCS8 } else { PKCS8 }).unwrap();
         let mut signature = [0; super::RSA_SIGNATURE_LEN];
         signer

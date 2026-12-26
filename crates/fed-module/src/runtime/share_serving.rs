@@ -5,6 +5,7 @@ use crate::device_access::Operation;
 use crate::forwarder::{
     LocalDispatch, PreparedDispatch, RelayTarget, SurfaceDispatch, FED_NOT_READY,
 };
+use crate::runtime::device_access::OperationNames as _;
 use crate::store::{
     AuditEvent, PairingProof, ShareAdmit, ShareReply, ShareRequest, StoredPairingProof,
 };

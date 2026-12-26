@@ -1220,6 +1220,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "fed-base"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "blake3",
+ "cortexkit-doctor",
+ "cortexkit-fed-core",
+ "cortexkit-fleet-records",
+ "der",
+ "fed-base",
+ "hex",
+ "p256",
+ "rand 0.9.4",
+ "rusqlite",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "subc-control",
+ "subc-protocol",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "x509-cert",
+]
+
+[[package]]
 name = "fed-module"
 version = "0.1.0"
 dependencies = [
@@ -1245,6 +1273,7 @@ dependencies = [
  "der",
  "ed25519-dalek",
  "fed-app-stdio",
+ "fed-base",
  "fed-module",
  "futures-util",
  "hex",

@@ -56,7 +56,9 @@ fn self_harness_has_one_constructor_and_peer_routes_cannot_build_it() {
     let mut files = Vec::new();
     // Out-of-line test modules are included by their parents under cfg(test).
     rust_files(&root.join("fed-core/src"), &mut files);
-    rust_files(&root.join("fed-module/src"), &mut files);
+    for sources in fed_base::source_scan_context::program_source_dirs() {
+        rust_files(&sources, &mut files);
+    }
     let mut constructors = Vec::new();
     for path in files {
         let text = production_text(&std::fs::read_to_string(&path).unwrap());

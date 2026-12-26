@@ -504,7 +504,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/call-origin-v1/calls.jsonl": {
         "sha256": "87ff9c767604864cc6bdd7183df320fe4bd9cfa1b5858381790d2351f0ada67b",
         "source_repo": "callosum (production-generated call-origin-v1 vectors)",
-        "source_path": "crates/fed-module/src/claims.rs:call_origin_vectors_match_production_builders",
+        "source_path": "crates/fed-base/src/claims.rs:call_origin_vectors_match_production_builders",
     },
     **{
         f"test-vectors/remote-pairing-batch-v1/{name}": {

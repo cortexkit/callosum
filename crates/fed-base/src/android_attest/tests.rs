@@ -1,4 +1,3 @@
-pub(crate) mod fixture;
 mod random;
 mod recorded;
 
@@ -7,7 +6,7 @@ use std::collections::HashSet;
 use sha2::{Digest, Sha256};
 
 use super::{
-    expected_app, google_roots, verify_session_signature,
+    expected_app, fixture, google_roots, verify_session_signature,
     AndroidAttestError::{self as Error, *},
     KeyProfile, Provisioning, Refusal, SecurityLevel, StatusList, StatusListError, TrustedRoot,
 };

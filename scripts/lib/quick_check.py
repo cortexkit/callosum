@@ -34,7 +34,10 @@ E2E_PATHS = (
     "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/local-gates.sh", "scripts/lib/gates.sh",
     "scripts/lib/motor_submit.sh",
 )
-CRATES = {"fed-core": "cortexkit-fed-core", "fed-module": "fed-module", "fed-client": "cortexkit-fed-client", "winnet": "winnet"}
+# The crates that the program ck-callosum is made of. Each has the name of its folder.
+PROGRAM_CRATES = ("fed-base", "fed-module")
+CRATES = {"fed-core": "cortexkit-fed-core", **{crate: crate for crate in PROGRAM_CRATES},
+          "fed-client": "cortexkit-fed-client", "winnet": "winnet"}
 FED_CLIENT_SOURCE_GUARDS = (
     "runtime::tests::runtime_makes_no_raw_network_write",
     "runtime::tests::fed_client_does_not_recover_poisoned_locks",
@@ -50,10 +53,10 @@ PROVIDER_PATHS = (
 # Shared vectors are read by tests by relative path rather than through Cargo,
 # so a vector edit selects nothing by itself. Run the consuming crates in full.
 VECTOR_PREFIX = "test-vectors/"
-VECTOR_CRATES = ("fed-core", "fed-module")
-# These integration tests scan fed-module's whole source and test trees, so a
-# change to any file there can break them, not only a change to the guard
-# itself. They take seconds, so every fed-module change runs all of them.
+VECTOR_CRATES = ("fed-core", *PROGRAM_CRATES)
+# These integration tests scan the whole source of the program's crates and the
+# tests of fed-module, so a change to any file there can break them, not only a
+# change to the guard itself. They take seconds, so every such change runs all.
 FED_MODULE_SOURCE_GUARDS = (
     "ckdev_binary_guard::", "launch_nonce_readers::", "n1_structural_guards::",
     "r2_structural_guards::", "rig_profile_guard::",
@@ -89,7 +92,7 @@ def plan(paths, root):
             for crate in VECTOR_CRATES:
                 selections[crate].add(())
         if any(fnmatch.fnmatchcase(path, pattern) for pattern in PROVIDER_PATHS):
-            for crate in ("fed-core", "fed-module"):
+            for crate in ("fed-core", *PROGRAM_CRATES):
                 selections[crate].add(("--lib",))
             continue
         for crate in CRATES:
@@ -116,7 +119,7 @@ def plan(paths, root):
                 if "/" not in target and (root / path).is_file():
                     selection = ("--test", target)
             selections[crate].add(selection)
-    if any(path.startswith("crates/fed-module/") for path in paths):
+    if any(path.startswith(f"crates/{crate}/") for path in paths for crate in PROGRAM_CRATES):
         for guard in FED_MODULE_SOURCE_GUARDS:
             selections["fed-module"].add(("--test", "it", guard))
     if any(path.startswith(FED_CLIENT_SOURCE) for path in paths):

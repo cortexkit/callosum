@@ -75,16 +75,14 @@ pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_wa
 /// Local management operation that submits a sealed push through rendezvous.
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
-pub(crate) mod account_online;
+use fed_base::account_online;
 pub mod admission;
-// The profile for approval keys has no caller yet: a phone with an Android
-// proof can't register one.
-#[allow(dead_code, unused_imports)]
-mod android_attest;
+use fed_base::android_attest;
 pub mod android_proof;
-mod approval_public_key;
-mod backoff;
-pub mod blocking;
+use fed_base::approval_public_key;
+use fed_base::backoff;
+pub use fed_base::blocking;
+#[path = "claim_names.rs"]
 mod claims;
 pub mod cli;
 pub mod computer_pairing;
@@ -93,7 +91,7 @@ pub mod config_consent;
 pub mod consent_key;
 pub mod consent_statement;
 pub mod cpair_runtime;
-mod device_access;
+use fed_base::device_access;
 pub mod device_approvals;
 mod device_name;
 pub mod device_names;
@@ -103,6 +101,7 @@ pub mod devices_read;
 mod hybrid_tls;
 #[path = "runtime/remote_pair.rs"]
 pub mod remote_pair_runtime;
+#[path = "sharing_operation.rs"]
 pub mod sharing;
 pub mod signing_keys;
 mod trust_confirmation;
@@ -118,7 +117,7 @@ pub mod kept_yes;
 pub mod ledger;
 mod listener_rate;
 pub mod local_approval_key;
-mod lock_poison;
+use fed_base::lock_poison;
 pub mod management_watch;
 mod notice;
 pub mod pair_join;
@@ -158,11 +157,10 @@ pub use admission::{
 };
 
 #[cfg(test)]
-mod source_scan;
+use fed_base::source_scan;
 
 #[cfg(test)]
-#[path = "source_scan/context.rs"]
-mod source_scan_context;
+use fed_base::source_scan_context;
 
 #[cfg(test)]
 mod split_module_source_tests;
@@ -174,7 +172,11 @@ mod logger_name_tests {
     /// logger name `callosum.<target>`; `main.rs` uses the module id itself,
     /// which the logger renders as the bare root `callosum`.
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
-        ("blocking.rs", include_str!("blocking.rs"), "blocking"),
+        (
+            "blocking.rs",
+            include_str!("../../fed-base/src/blocking.rs"),
+            "blocking",
+        ),
         ("forwarder.rs", include_str!("forwarder.rs"), "forwarder"),
         (
             "forwarder/audit_queue.rs",

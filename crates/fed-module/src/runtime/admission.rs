@@ -1,4 +1,5 @@
 use super::*;
+use crate::runtime::device_access::OperationNames as _;
 
 impl AccessProjection {
     pub(super) fn matches_context(

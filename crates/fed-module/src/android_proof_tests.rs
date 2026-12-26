@@ -11,7 +11,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    android_attest::tests::fixture::{self, Case},
+    android_attest::fixture::{self, Case},
     runtime::qr_pairing_tests::Fixture,
 };
 

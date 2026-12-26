@@ -622,8 +622,12 @@ esac
 ''')
         self.tool("cargo", f'''case "$1" in
   metadata) printf '%s\\n' '{{"packages":[{{"name":"fed-module","version":"{VERSION}"}}]}}' ;;
-  tree) printf '%s\\n' 'fed-module v{VERSION} (/checkout/crates/fed-module)|' \
-    "cortexkit-fed-client v{VERSION} (/checkout/crates/fed-client)|daemon-host${{EXTRA_FEATURE:-}}" ;;
+  tree) for crate in {' '.join(sorted(assets.PROGRAM_CRATES))}; do
+      [ "$crate" = "${{MISSING_CRATE:-}}" ] && continue
+      features=; [ "$crate" = "${{FEATURE_CRATE:-}}" ] && features=fault-hooks
+      printf '%s\\n' "$crate v{VERSION} (/checkout/crates/$crate)|$features"
+    done
+    printf '%s\\n' "cortexkit-fed-client v{VERSION} (/checkout/crates/fed-client)|daemon-host${{EXTRA_FEATURE:-}}" ;;
   build)
     [ "$*" = 'build --locked --release --no-default-features -p fed-module --bin ck-callosum' ] || exit 91
     [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
@@ -760,6 +764,12 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
             with self.subTest(feature=feature):
                 self.assert_failed(self.run_script("release-build.sh", EXTRA_FEATURE=f",{feature}"),
                                    "test features in release graph")
+        for crate in assets.PROGRAM_CRATES:
+            with self.subTest(crate=crate):
+                self.assert_failed(self.run_script("release-build.sh", FEATURE_CRATE=crate),
+                                   f"test features in release graph: {crate} ")
+                self.assert_failed(self.run_script("release-build.sh", MISSING_CRATE=crate),
+                                   f"incomplete release feature graph; missing {crate}")
         self.assertFalse((self.root / "built").exists())
 
     def test_binary_checker_rejects_fault_hook_marker(self):

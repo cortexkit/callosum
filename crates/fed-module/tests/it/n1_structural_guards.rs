@@ -5,7 +5,7 @@
 //! named only inside a closed list of functions, and `RosterEntry` (which the
 //! admission code reads) has no field for either.
 //!
-//! The scan covers every Rust source file in this crate. Comments and test
+//! The scan covers every Rust source file of the program's crates. Comments and test
 //! code (`#[cfg(test)]` items) are ignored; everything else, identifiers and
 //! string literals alike, counts.
 
@@ -275,10 +275,9 @@ fn rust_sources(directory: &Path, files: &mut Vec<PathBuf>) {
 
 fn crate_sources() -> Vec<(String, ScannedFile)> {
     let mut files = Vec::new();
-    rust_sources(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut files,
-    );
+    for sources in fed_base::source_scan_context::program_source_dirs() {
+        rust_sources(&sources, &mut files);
+    }
     files.sort();
     assert!(!files.is_empty());
     files

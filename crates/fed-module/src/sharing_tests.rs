@@ -5,7 +5,9 @@ use crate::{
 };
 use fed_core::identity::PublicKey;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use subc_control::CatalogEntry;
 use subc_protocol::{
     manifest::{Concurrency, ManagementOperation, ManagementOperationKind, ProviderRole},
     Principal,

@@ -2,7 +2,7 @@
 //! show, and what a refusal leaves behind.
 use super::*;
 use crate::{
-    android_attest::tests::fixture::{self, Case},
+    android_attest::fixture::{self, Case},
     android_proof::tests::{
         approval_chain_with, list_json, passed, trust_test_chains, unlocked, ListAnswer,
         ScriptedList, APPROVAL_SEED, APPROVAL_SERIAL, OTHER_SERIAL,

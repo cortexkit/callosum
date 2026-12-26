@@ -1,0 +1,45 @@
+[package]
+name = "fed-base"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "MIT"
+repository = "https://github.com/cortexkit/callosum"
+description = "Values and small helpers of callosum's module that need neither its store nor a connection."
+
+[features]
+default = []
+# Lets the test builds of the crates above this one use its test helpers and
+# fault seams. Only a dev-dependency may turn it on; see `fault-hooks` in
+# fed-module.
+fault-hooks = ["dep:cortexkit-doctor", "dep:tracing-subscriber"]
+
+[dependencies]
+fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
+subc-protocol = { workspace = true }
+subc-control = { workspace = true }
+cortexkit-doctor = { version = "=0.7.2", optional = true }
+cortexkit-fleet-records = "=0.2.6"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_jcs = "0.2"
+tokio = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+sha2 = { workspace = true }
+blake3 = { workspace = true }
+hex = { workspace = true }
+# Only for the trait that reads a device class from a row.
+rusqlite = { workspace = true }
+p256 = { workspace = true }
+der = { workspace = true }
+# Certificate chains of Android key attestation.
+x509-cert = { workspace = true }
+aws-lc-rs = { version = "1.19", default-features = false }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
+
+[dev-dependencies]
+# Turns the test helpers on for this crate's own tests.
+fed-base = { path = ".", features = ["fault-hooks"] }

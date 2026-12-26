@@ -72,13 +72,7 @@ const ACCEPT_NEW_KEY_PROMPT: &str = "Accept the new signing key of your CortexKi
 /// id and Connected Devices reads that key itself.
 const MACHINE_KEY_PREFIX: &str = "signing:ck-account-machine:";
 
-/// Kept in the enrollment state table: the staged push-seal key, and once proofs were made,
-/// what they were made for.
-pub(crate) const ATTEMPT_FIELD: &str = "pair_join_attempt";
-
-/// Kept in the enrollment state table: how the last join ended, so `status` answers for
-/// that join after its pending record is gone, and only for it.
-pub(crate) const RESULT_FIELD: &str = "pair_join_result";
+pub(crate) use fed_base::pair_join::{ATTEMPT_FIELD, RESULT_FIELD};
 
 /// How many signed registrations an attempt remembers. `ck account` asks for a fresh
 /// challenge when a registration reply is lost, so an earlier registration may be the one

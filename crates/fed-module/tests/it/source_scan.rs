@@ -1,4 +1,4 @@
-#[path = "../../src/source_scan/test_items.rs"]
+#[path = "../../../fed-base/src/source_scan/test_items.rs"]
 mod test_items;
 pub use test_items::{production_text, strip_comments, test_only_mask};
 

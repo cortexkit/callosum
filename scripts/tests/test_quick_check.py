@@ -63,7 +63,8 @@ class SelectionTests(unittest.TestCase):
                 _, commands = quick.plan(["crates/fed-core/src/" + path,
                                           "crates/fed-core/src/catalog.rs"], ROOT)
                 self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib"],
-                                            ["cargo", "test", "--locked", "-p", "fed-module", "--lib"]])
+                                            *(["cargo", "test", "--locked", "-p", crate, "--lib"]
+                                              for crate in quick.PROGRAM_CRATES)])
 
     def test_provider_full_library_suites_keep_selected_integration_tests(self):
         _, commands = quick.plan(["crates/fed-core/src/transport/provider.rs",
@@ -86,7 +87,7 @@ class SelectionTests(unittest.TestCase):
     def test_manifest_supersedes_module_filter(self):
         _, commands = quick.plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"], ROOT)
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate]
-                                    for crate in ("cortexkit-fed-core", "fed-module", "cortexkit-fed-client", "winnet")])
+                                    for crate in ("cortexkit-fed-core", *quick.PROGRAM_CRATES, "cortexkit-fed-client", "winnet")])
 
     def test_test_target_and_multiple_crates(self):
         _, commands = quick.plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"], ROOT)
@@ -97,10 +98,15 @@ class SelectionTests(unittest.TestCase):
     def test_any_fed_module_change_runs_every_source_guard(self):
         # A guard scans every source or test file, so a change to an unrelated
         # test (here a CLI test) must still run it.
-        _, commands = quick.plan(["crates/fed-module/tests/it/fed_cli.rs"], ROOT)
-        for guard in quick.FED_MODULE_SOURCE_GUARDS:
-            with self.subTest(guard=guard):
-                self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", guard], commands)
+        for path in ("crates/fed-module/tests/it/fed_cli.rs",
+                     *(f"crates/{crate}/src/lib.rs" for crate in quick.PROGRAM_CRATES)):
+            _, commands = quick.plan([path], ROOT)
+            if path == "crates/fed-module/src/lib.rs":
+                self.assertIn(["cargo", "test", "--locked", "-p", "fed-module"], commands)
+                continue
+            for guard in quick.FED_MODULE_SOURCE_GUARDS:
+                with self.subTest(path=path, guard=guard):
+                    self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", guard], commands)
 
     def test_listed_source_guards_exist(self):
         # A renamed or deleted guard would make its filter select zero tests and
@@ -119,15 +125,16 @@ class SelectionTests(unittest.TestCase):
     def test_docs_do_not_select_rust_or_daemon_tests(self):
         self.assertEqual(quick.plan(["docs/runbook.md"], ROOT), (False, []))
 
-    def test_vector_change_runs_both_crates_in_full(self):
-        # Both crates read test-vectors/ at test time, so editing a fixture can
+    def test_vector_change_runs_every_reading_crate_in_full(self):
+        # These crates read test-vectors/ at test time, so editing a fixture can
         # break a test that no Rust change selected.
         for path in ("test-vectors/rdv-wire/vectors.json", "test-vectors/scan-vendored-ids.py",
                      "test-vectors/room2-fed-exposure-carriage.json"):
             with self.subTest(path=path):
                 self.assertEqual(quick.plan([path], ROOT),
                                  (False, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core"],
-                                          ["cargo", "test", "--locked", "-p", "fed-module"]]))
+                                          *(["cargo", "test", "--locked", "-p", crate]
+                                            for crate in quick.PROGRAM_CRATES)]))
 
     def test_vector_change_supersedes_module_filter(self):
         _, commands = quick.plan(["test-vectors/push-submit/x.json", "crates/fed-core/src/catalog.rs"], ROOT)

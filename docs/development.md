@@ -162,8 +162,8 @@ the words.
 
 ## Doctor log-template manifest
 
-After changing logging calls or doctor manifest metadata in `crates/fed-module`,
-regenerate the embedded manifest through the `cortexkit-log-manifest` library API:
+After changing logging calls or doctor manifest metadata in a crate that
+`ck-callosum` is made of, regenerate the embedded manifest through the `cortexkit-log-manifest` library API:
 
 ```sh
 CK_CALLOSUM_WRITE_DOCTOR_MANIFEST=1 cargo test --locked -p fed-module --lib \

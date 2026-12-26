@@ -486,7 +486,7 @@ pub struct NoOwnKeyRecord;
 pub const MSGSIG_KIND: &str = "msgsig_ed25519";
 pub const VAULT_TRANSFER_KIND: &str = "vault_transfer_x25519";
 pub const FLEET_EPOCH_WRAP_KIND: &str = "fleet_epoch_wrap_x25519";
-pub const FLEET_RECORD_KIND: &str = "fleet_record_ed25519";
+pub use fed_base::fleet_carrier::FLEET_RECORD_KIND;
 pub const BUS_SEAL_KIND: &str = "bus_seal_x25519";
 
 /// How often this machine re-reads its own keys when a watch is unavailable.
@@ -2775,8 +2775,7 @@ mod providers;
 use providers::*;
 
 mod reexport;
-mod release_proof;
-pub(crate) use release_proof::{ProofLevel, ReleaseProof};
+pub(crate) use fed_base::release_proof::{ProofLevel, ReleaseProof};
 pub(crate) mod remote_providers;
 #[cfg(test)]
 use reexport::*;
@@ -2849,8 +2848,8 @@ source_files!(
         "runtime/declared_operations.rs",
         "runtime/device_access.rs",
         "runtime/device_access_tests.rs",
-        "device_access.rs",
-        "device_access_tests.rs",
+        "../../fed-base/src/device_access.rs",
+        "../../fed-base/src/device_access_tests.rs",
         "runtime/compaction.rs",
         "runtime/cpair_dial.rs",
         "runtime/dial.rs",
@@ -2868,7 +2867,7 @@ source_files!(
         "runtime/peer_session.rs",
         "runtime/providers.rs",
         "runtime/reexport.rs",
-        "runtime/release_proof.rs",
+        "../../fed-base/src/release_proof.rs",
         "runtime/remote_providers.rs",
         "runtime/remote_pair.rs",
         "runtime/remote_pair/approval_key.rs",

@@ -6,6 +6,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_store::StoreError;
+pub(crate) use fed_base::paired_devices_read::{DeviceRemovedEvent, PairedTombstone};
 use fed_core::identity::{DeviceKeypair, PublicKey};
 use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
@@ -94,50 +95,6 @@ fn valid_approval_public_key(form: &Value, encoded: &Value) -> bool {
         .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
         .and_then(|bytes| ApprovalKey::parse(&bytes));
     key.is_some_and(|key| form == approval_key_form(&key))
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct PairedTombstone {
-    pub(crate) fingerprint: String,
-    pub(crate) removal_id: String,
-}
-
-impl PairedTombstone {
-    pub(crate) fn from_record(
-        key: PublicKey,
-        record: &fed_core::rdv::LocalTombstoneRecord,
-    ) -> Self {
-        Self {
-            fingerprint: key.fingerprint(),
-            removal_id: format!(
-                "{}:{}:{}",
-                record.issued_at_ms.as_str(),
-                record
-                    .supersession_generation
-                    .as_ref()
-                    .map_or("permanent", fed_core::rdv::DecimalString::as_str),
-                record.generation.as_str()
-            ),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct DeviceRemovedEvent {
-    pub(crate) fingerprint: String,
-    pub(crate) removal_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) box_id: Option<String>,
-}
-
-impl DeviceRemovedEvent {
-    pub(crate) fn new(tombstone: PairedTombstone, box_id: Option<String>) -> Self {
-        Self {
-            fingerprint: tombstone.fingerprint,
-            removal_id: tombstone.removal_id,
-            box_id,
-        }
-    }
 }
 
 /// The vault reads pairing identities; ck-bus reads only membership facts.

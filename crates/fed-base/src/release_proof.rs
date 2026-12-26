@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// Two different questions hang on the proof, so they are never one flag: a
 /// phone whose proof was withdrawn keeps the first and loses the second.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum ProofLevel {
+pub enum ProofLevel {
     /// No valid proof in this session.
     #[default]
     None,
@@ -18,23 +18,23 @@ pub(crate) enum ProofLevel {
 
 impl ProofLevel {
     /// In the order of [`Self::index`].
-    pub(super) const ALL: [Self; Self::COUNT] = [Self::None, Self::OffersOnly, Self::Full];
-    pub(crate) const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::None, Self::OffersOnly, Self::Full];
+    pub const COUNT: usize = 3;
 
     /// Whether the actions that modules declare for phones are offered.
-    pub(crate) fn offers_declared_actions(self) -> bool {
+    pub fn offers_declared_actions(self) -> bool {
         self != Self::None
     }
 
     /// Whether the session carries the mark for modules (`build_class:
     /// production`). Everything that approves, registers a key or touches the
     /// vault asks this.
-    pub(crate) fn carries_mark(self) -> bool {
+    pub fn carries_mark(self) -> bool {
         self == Self::Full
     }
 
     /// A place in an array with one entry for each level.
-    pub(super) fn index(self) -> usize {
+    pub fn index(self) -> usize {
         self as usize
     }
 
@@ -52,16 +52,16 @@ const CLOSED: u8 = u8::MAX;
 /// The level of one live session. It starts at [`ProofLevel::None`], is raised
 /// at most once by the session's own signature, and ends with the session.
 #[derive(Debug, Default)]
-pub(crate) struct ReleaseProof(AtomicU8);
+pub struct ReleaseProof(AtomicU8);
 
 impl ReleaseProof {
-    pub(crate) fn level(&self) -> ProofLevel {
+    pub fn level(&self) -> ProofLevel {
         ProofLevel::from_index(self.0.load(Ordering::Acquire))
     }
 
     /// Record what the session's signature proved. Returns whether it counts:
     /// not after [`Self::close`].
-    pub(crate) fn raise(&self, level: ProofLevel) -> bool {
+    pub fn raise(&self, level: ProofLevel) -> bool {
         self.0
             .compare_exchange(0, level as u8, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -70,22 +70,22 @@ impl ReleaseProof {
     /// Take the level away for good. The phone's stored proof changed, and a
     /// signature that is still being checked against the old one must not
     /// raise this session again.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.0.store(CLOSED, Ordering::Release);
     }
 }
 
 /// Many tests only need a session with the full proof or with none, so they
 /// pass `true` or `false`.
-#[cfg(test)]
+#[cfg(any(test, feature = "fault-hooks"))]
 impl ReleaseProof {
-    pub(crate) fn new(proven: bool) -> Self {
+    pub fn new(proven: bool) -> Self {
         let proof = Self::default();
         proof.store(proven, Ordering::Release);
         proof
     }
 
-    pub(crate) fn store(&self, proven: bool, order: Ordering) {
+    pub fn store(&self, proven: bool, order: Ordering) {
         let level = if proven {
             ProofLevel::Full
         } else {
@@ -94,7 +94,7 @@ impl ReleaseProof {
         self.0.store(level as u8, order);
     }
 
-    pub(crate) fn load(&self, _order: Ordering) -> bool {
+    pub fn load(&self, _order: Ordering) -> bool {
         self.level().carries_mark()
     }
 }

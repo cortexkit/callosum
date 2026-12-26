@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/fed-core", "crates/fed-module", "crates/fed-client", "crates/winnet", "crates/app-stdio"]
+members = ["crates/fed-core", "crates/fed-module", "crates/fed-base", "crates/fed-client", "crates/winnet", "crates/app-stdio"]
 
 # callosum — the InterSUBC federation module (cross-machine subc-to-subc:
 # Noise IK data plane, catalog re-export, exposure-gated cross-machine tool calls).
@@ -83,6 +83,9 @@ tokio-tungstenite = { version = "0.26", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 
 [workspace.package]
+# The version of the program `ck-callosum`, shared by the crates it is made of.
+# The published crates keep versions of their own.
+version = "0.1.0"
 edition = "2021"
 publish = false
 # The newest API the code relies on, `AtomicU64::try_update`, is stable since

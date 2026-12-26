@@ -1,12 +1,12 @@
 //! Lexical filtering for source guards: prose must not stand in for code.
 
 /// Mask comments and literals without moving code offsets or line boundaries.
-pub(crate) fn code(source: &str) -> String {
+pub fn code(source: &str) -> String {
     mask(source, true)
 }
 
 /// SQL and logging guards need literal contents, but never comment contents.
-pub(crate) fn without_comments(source: &str) -> String {
+pub fn without_comments(source: &str) -> String {
     mask(source, false)
 }
 

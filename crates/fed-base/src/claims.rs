@@ -9,16 +9,13 @@ use subc_protocol::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Origin {
-    pub(crate) principal: Principal,
-    pub(crate) project: Option<FederatedProject>,
+pub struct Origin {
+    pub principal: Principal,
+    pub project: Option<FederatedProject>,
 }
 
 impl Origin {
-    pub(crate) fn derive(
-        principal: Option<&Principal>,
-        scope: Option<&ScopeStamp>,
-    ) -> Option<Self> {
+    pub fn derive(principal: Option<&Principal>, scope: Option<&ScopeStamp>) -> Option<Self> {
         let principal = principal?;
         if !matches!(principal, Principal::Direct | Principal::Reserved { .. }) {
             return None;
@@ -35,7 +32,7 @@ impl Origin {
         })
     }
 
-    pub(crate) fn parse(value: &Value) -> Result<Self, String> {
+    pub fn parse(value: &Value) -> Result<Self, String> {
         if !value.is_object()
             || value.get("project").is_some_and(|project| {
                 !project.is_object() || !project.get("root_key").is_some_and(Value::is_object)
@@ -69,7 +66,7 @@ impl Origin {
         })
     }
 
-    pub(crate) fn wire(&self) -> Value {
+    pub fn wire(&self) -> Value {
         let principal = match &self.principal {
             Principal::Direct => "direct".into(),
             Principal::Reserved { module_id } => format!("reserved:{module_id}"),
@@ -84,13 +81,13 @@ impl Origin {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Attribution {
-    pub(crate) claim: Option<Claim>,
-    pub(crate) origin: Option<Origin>,
+pub struct Attribution {
+    pub claim: Option<Claim>,
+    pub origin: Option<Origin>,
 }
 
 impl Attribution {
-    pub(crate) fn call_header(&self, header: &[u8], on_behalf: bool, call_origin: bool) -> Vec<u8> {
+    pub fn call_header(&self, header: &[u8], on_behalf: bool, call_origin: bool) -> Vec<u8> {
         let call_origin = on_behalf && call_origin;
         let claim = self.claim.as_ref().filter(|_| on_behalf).map(|claim| {
             let mut wire = claim.wire();
@@ -122,7 +119,7 @@ fn strip_call_origin_members(value: &mut Value) {
     }
 }
 
-pub(crate) fn validate_call_origin(
+pub fn validate_call_origin(
     supported: bool,
     claim: Option<&Value>,
     origin: Option<&Value>,
@@ -140,7 +137,7 @@ pub(crate) fn validate_call_origin(
 
 /// Keep legacy ledger metadata byte-compatible. An array cannot be mistaken for
 /// even a malformed wire claim, since `on_behalf_of` must be an object.
-pub(crate) fn replay_identity(claim: Option<Value>, origin: Option<&Value>) -> Option<Value> {
+pub fn replay_identity(claim: Option<Value>, origin: Option<&Value>) -> Option<Value> {
     let claim = identity(&claim);
     match origin {
         Some(origin) => Some(json!([claim, origin])),
@@ -148,7 +145,7 @@ pub(crate) fn replay_identity(claim: Option<Value>, origin: Option<&Value>) -> O
     }
 }
 
-pub(crate) fn canonical_replay_identity(value: &Value) -> Result<Value, String> {
+pub fn canonical_replay_identity(value: &Value) -> Result<Value, String> {
     match value.as_array().map(Vec::as_slice) {
         Some([claim, origin]) => {
             let origin = Origin::parse(origin)?.wire();
@@ -164,7 +161,7 @@ pub(crate) fn canonical_replay_identity(value: &Value) -> Result<Value, String> 
 }
 
 /// Names are deliberately absent from equality, ledger metadata and scope keys.
-pub(crate) fn identity(claim: &Option<Value>) -> Option<Value> {
+pub fn identity(claim: &Option<Value>) -> Option<Value> {
     claim.as_ref().map(|value| {
         Claim::parse(value)
             .map(|claim| claim.canonical_value())
@@ -184,7 +181,7 @@ fn without_display_names(value: &Value) -> Value {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Claim {
+pub struct Claim {
     // Keep the identity name-free; attach display names only for wire and scope stamps.
     remote: RemoteClaim,
     agent_name: Option<String>,
@@ -192,7 +189,7 @@ pub(crate) struct Claim {
 }
 
 impl Claim {
-    pub(crate) fn parse(value: &Value) -> Result<Self, String> {
+    pub fn parse(value: &Value) -> Result<Self, String> {
         if value
             .get("on_behalf_of")
             .is_some_and(|value| !value.is_string())
@@ -242,7 +239,7 @@ impl Claim {
         })
     }
 
-    pub(crate) fn remote_claim(&self) -> RemoteClaim {
+    pub fn remote_claim(&self) -> RemoteClaim {
         self.add_display_names(self.remote.clone())
     }
 
@@ -256,7 +253,7 @@ impl Claim {
         remote
     }
 
-    pub(crate) fn refreshed_display_names(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
+    pub fn refreshed_display_names(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
         self.display_names_over(stored)
             .filter(|updated| updated != stored)
     }
@@ -264,12 +261,12 @@ impl Claim {
     /// `stored` with this claim's display names, whether or not they differ:
     /// `None` when this claim carries none, since omission never erases a
     /// label.
-    pub(crate) fn display_names_over(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
+    pub fn display_names_over(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
         (self.agent_name.is_some() || self.flow_name.is_some())
             .then(|| self.add_display_names(stored.clone()))
     }
 
-    pub(crate) fn canonical_value(&self) -> Value {
+    pub fn canonical_value(&self) -> Value {
         serde_json::to_value(&self.remote).expect("claim identity serializes")
     }
 
@@ -280,18 +277,18 @@ impl Claim {
         value
     }
 
-    pub(crate) fn wire(&self) -> Value {
+    pub fn wire(&self) -> Value {
         serde_json::to_value(self.remote_claim()).expect("wire claim serializes")
     }
 
-    pub(crate) fn requires_support(&self) -> bool {
+    pub fn requires_support(&self) -> bool {
         matches!(
             self.remote,
             RemoteClaim::Flow { .. } | RemoteClaim::Run { .. }
         )
     }
 
-    pub(crate) fn name_subject(&self) -> Option<(&'static str, &str)> {
+    pub fn name_subject(&self) -> Option<(&'static str, &str)> {
         match &self.remote {
             RemoteClaim::Agent { agent_id, .. } | RemoteClaim::Run { agent_id, .. } => {
                 Some(("agent", agent_id))
@@ -305,7 +302,7 @@ impl Claim {
         }
     }
 
-    pub(crate) fn with_name(mut self, name: Option<&str>) -> Self {
+    pub fn with_name(mut self, name: Option<&str>) -> Self {
         let name = name
             .map(|name| {
                 fed_core::pairing::display_safe(name)
@@ -323,7 +320,7 @@ impl Claim {
     }
 }
 
-pub(crate) fn derive(scope: Option<&ScopeStamp>) -> Result<Option<Claim>, String> {
+pub fn derive(scope: Option<&ScopeStamp>) -> Result<Option<Claim>, String> {
     let Some(scope) = scope.filter(|scope| scope.owner_authorized) else {
         return Ok(None);
     };
@@ -374,53 +371,6 @@ pub(crate) fn derive(scope: Option<&ScopeStamp>) -> Result<Option<Claim>, String
         agent_name: None,
         flow_name: None,
     }))
-}
-
-pub(crate) async fn with_local_name(
-    claim: Claim,
-    records: &dyn crate::subc::LocalManagementCall,
-) -> Claim {
-    let Some((kind, id)) = claim.name_subject() else {
-        return claim;
-    };
-    let name = if kind == "agent" {
-        let request = serde_json::json!({"method": "agent.fleet_identity", "params": {}});
-        records
-            .call_management(
-                "entorhinal",
-                request.to_string().into_bytes(),
-                std::time::Duration::from_secs(2),
-            )
-            .await
-            .ok()
-            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-            .and_then(|value| {
-                value["result"]["agents"].as_array().and_then(|agents| {
-                    agents
-                        .iter()
-                        .find(|agent| agent["agentId"].as_str() == Some(id))
-                        .and_then(|agent| agent["displayName"].as_str())
-                        .map(str::to_owned)
-                })
-            })
-    } else {
-        let request = serde_json::json!({"method":"flow.display","params":{
-            "flow_id":id,"flow_version":claim.canonical_value()["flow_version"],
-        }});
-        records
-            .call_management(
-                // Basal owns flow installs and approvals, so it holds the
-                // title the person sees for a flow.
-                "basal",
-                request.to_string().into_bytes(),
-                std::time::Duration::from_secs(2),
-            )
-            .await
-            .ok()
-            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-            .and_then(|value| value["result"]["title"].as_str().map(str::to_owned))
-    };
-    claim.with_name(name.as_deref())
 }
 
 #[cfg(test)]
@@ -827,95 +777,6 @@ mod tests {
             .unwrap()
             .validate()
             .unwrap();
-    }
-
-    struct NameRecords(bool);
-    #[async_trait::async_trait]
-    impl crate::subc::LocalManagementCall for NameRecords {
-        async fn call_management(
-            &self,
-            module: &str,
-            body: Vec<u8>,
-            _: std::time::Duration,
-        ) -> Result<Vec<u8>, String> {
-            assert_eq!(module, "entorhinal");
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({"method":"agent.fleet_identity","params":{}})
-            );
-            if self.0 {
-                Ok(
-                    json!({"result":{"agents":[{"agentId":"sage","displayName":"Sage"}]}})
-                        .to_string()
-                        .into_bytes(),
-                )
-            } else {
-                Err("identity service unavailable".into())
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn claims_local_fleet_names_are_optional_and_lookup_failure_keeps_identity() {
-        let claim = Claim::parse(&json!({"kind":"agent","agent_id":"sage"})).unwrap();
-        assert_eq!(
-            with_local_name(claim.clone(), &NameRecords(true))
-                .await
-                .wire()["agent_name"],
-            "Sage"
-        );
-        assert_eq!(
-            with_local_name(claim.clone(), &NameRecords(false))
-                .await
-                .wire(),
-            claim.wire()
-        );
-    }
-
-    struct FlowNameRecords(u8);
-
-    #[async_trait::async_trait]
-    impl crate::subc::LocalManagementCall for FlowNameRecords {
-        async fn call_management(
-            &self,
-            module: &str,
-            body: Vec<u8>,
-            timeout: std::time::Duration,
-        ) -> Result<Vec<u8>, String> {
-            assert_eq!(module, "basal");
-            assert_eq!(timeout, std::time::Duration::from_secs(2));
-            assert_eq!(
-                serde_json::from_slice::<Value>(&body).unwrap(),
-                json!({"method":"flow.display","params":{"flow_id":"digest","flow_version":3}})
-            );
-            match self.0 {
-                0 => Ok(json!({"result":{"title":"Morning digest"}})
-                    .to_string()
-                    .into_bytes()),
-                1 => Ok(json!({"result":{"title":null}}).to_string().into_bytes()),
-                _ => Err("flow display unavailable".into()),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn claims_flow_display_name_is_optional_and_does_not_change_identity() {
-        let claim = Claim::parse(&json!({"kind":"flow","flow_id":"digest","flow_version":3,
-            "flow_install_id":"install","flow_code_hash":"a".repeat(64)}))
-        .unwrap();
-        let named = with_local_name(claim.clone(), &FlowNameRecords(0))
-            .await
-            .wire();
-        assert_eq!(named["flow_name"], "Morning digest");
-        assert_eq!(identity(&Some(named)), Some(claim.canonical_value()));
-        for reply in [1, 2] {
-            assert_eq!(
-                with_local_name(claim.clone(), &FlowNameRecords(reply))
-                    .await
-                    .wire(),
-                claim.wire()
-            );
-        }
     }
 
     #[test]

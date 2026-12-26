@@ -30,7 +30,7 @@ pub(super) mod tag {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SecurityLevel {
+pub enum SecurityLevel {
     Software,
     TrustedEnvironment,
     StrongBox,

@@ -3613,6 +3613,7 @@ fn parse_subc_arg() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[path = "../../fed-base/src/source_scan.rs"]
 mod source_scan;
 
 #[cfg(test)]

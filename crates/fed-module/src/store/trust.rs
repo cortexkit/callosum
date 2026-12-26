@@ -1,22 +1,5 @@
 use super::*;
 
-impl rusqlite::types::FromSql for DeviceClass {
-    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        match value.as_str()? {
-            "phone" => Ok(Self::Phone),
-            "sim" => Ok(Self::Sim),
-            "app" => Ok(Self::App),
-            "computer" => Ok(Self::Computer),
-            other => Err(rusqlite::types::FromSqlError::Other(Box::new(
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unknown device_class {other:?}"),
-                ),
-            ))),
-        }
-    }
-}
-
 // Count statement issuance at the SQL boundary even when a prepared statement
 // is reused. SQLite's authorizer only observes preparation, not each execution.
 #[inline]

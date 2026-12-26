@@ -1,3 +1,5 @@
+pub(crate) use fed_base::devices_read::paired_display_name;
+
 use crate::{runtime::RendezvousRuntime, store::FedStore, DEVICES_READ_OPERATION};
 use fed_core::identity::DeviceKeypair;
 use serde_json::Value;
@@ -189,15 +191,6 @@ fn inventory_or_log(
             None
         }
     }
-}
-
-/// Filter a stored paired-device name for display: strip invisible or
-/// disguising characters, and treat a blank result or a bare fingerprint as
-/// no name at all. `devices_read` serves the stored names that its callers
-/// filter this way; `computers_read` and `device_names` apply it directly.
-pub(crate) fn paired_display_name(name: &str, fingerprint: &str) -> Option<String> {
-    let name = fed_core::pairing::display_safe(name);
-    (!name.trim().is_empty() && name != fingerprint).then_some(name)
 }
 
 #[cfg(test)]

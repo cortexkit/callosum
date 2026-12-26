@@ -7974,10 +7974,9 @@ fn only_startup_reads_the_configured_listen_address() {
         }
     }
     let mut reads = Vec::new();
-    scan(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut reads,
-    );
+    for sources in crate::source_scan_context::program_source_dirs() {
+        scan(&sources, &mut reads);
+    }
     // main.rs copies the setting into the profile and hands it to the bind.
     assert_eq!(reads, [("main.rs".to_owned(), 2)]);
 }

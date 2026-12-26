@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::{
-    android_attest::tests::fixture as chains,
+    android_attest::fixture as chains,
     android_proof::tests::{
         approval_chain_with, tap_chain_with, unlocked, APPROVAL_SEED, OTHER_SERIAL,
     },

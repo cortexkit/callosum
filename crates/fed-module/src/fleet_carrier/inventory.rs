@@ -10,17 +10,12 @@ use std::{
     time::Duration,
 };
 
-use cortexkit_fleet_records::{
-    bucket_key, fingerprint, result::State, Computers, Context, Kind, Record, Refusal,
-};
+use cortexkit_fleet_records::{bucket_key, fingerprint, Computers, Context, Kind, Record, Refusal};
 use subc_protocol::fleet_settings::FleetDeliverRecord;
 
 use super::{
     keybook::FleetKeyBook,
-    protocol::{
-        decode_record, is_removal, lacks_deny, prefilter, Decision, Meta, CLOCK_SKEW_MS,
-        PERMISSIONS,
-    },
+    protocol::{decode_record, is_removal, prefilter, Decision, Meta, CLOCK_SKEW_MS, PERMISSIONS},
     settings::{self, SettingDelivery, SettingsSweep},
     BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
 };
@@ -653,22 +648,4 @@ fn decide_for_named(
         _ => own,
     };
     Some(decide(lease, book, now, machine, bytes).0)
-}
-
-/// What a stored answer says about its record.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Answer {
-    Settled,
-    /// The guard looked at a lift and doesn't have its deny.
-    LacksDeny,
-    /// The guard is still waiting and has not decided anything yet.
-    Open,
-}
-
-pub(crate) fn read_answer(answer: &[u8]) -> Answer {
-    match Record::decode(answer) {
-        Ok(Record::Result(result)) if result.state != State::Waiting => Answer::Settled,
-        Ok(Record::Result(result)) if lacks_deny(&result) => Answer::LacksDeny,
-        _ => Answer::Open,
-    }
 }

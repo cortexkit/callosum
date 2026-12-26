@@ -33,6 +33,8 @@ APP_FILES = frozenset({
 APP_REQUIRED = APP_FILES - {APP_TICKET}
 APP_DIRS = {str(parent) for name in APP_FILES for parent in PurePosixPath(name).parents if parent.parts}
 PACKAGE = "fed-module"
+# The crates that the program is made of. Each has the feature `fault-hooks`.
+PROGRAM_CRATES = frozenset({PACKAGE, "fed-base"})
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 SCRIPTS = Path(__file__).resolve().parents[1]
@@ -138,7 +140,7 @@ def check_features():
         ["cargo", "tree", "--locked", "--edges", "normal,build", "--no-default-features",
          "--package", PACKAGE, "--prefix", "none", "--format", "{p}|{f}"], text=True
     )
-    required = {PACKAGE, "cortexkit-fed-client"}
+    required = PROGRAM_CRATES | {"cortexkit-fed-client"}
     seen = set()
     for line in tree.splitlines():
         package, features = line.removesuffix(" (*)").split("|", maxsplit=1)

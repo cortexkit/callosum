@@ -3,23 +3,23 @@
 
 use std::time::Duration;
 
-pub(crate) struct Backoff {
+pub struct Backoff {
     pub initial: Duration,
     pub cap: Duration,
     jitter_fraction: f64,
 }
 
-pub(crate) const PEER_DIAL: Backoff = Backoff {
+pub const PEER_DIAL: Backoff = Backoff {
     initial: Duration::from_secs(1),
     cap: Duration::from_secs(60),
     jitter_fraction: 0.2,
 };
-pub(crate) const CONTROL_RECONNECT: Backoff = Backoff {
+pub const CONTROL_RECONNECT: Backoff = Backoff {
     initial: Duration::from_secs(1),
     cap: Duration::from_secs(60),
     jitter_fraction: 0.2,
 };
-pub(crate) const EXPOSURE_RECOVERY: Backoff = Backoff {
+pub const EXPOSURE_RECOVERY: Backoff = Backoff {
     initial: Duration::from_secs(1),
     cap: Duration::from_secs(60),
     jitter_fraction: 0.2,

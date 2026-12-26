@@ -197,8 +197,14 @@ fn resolve_requirement(catalog: &model::Catalog, module: &str, reference: &str) 
     }
 }
 
-impl Operation {
-    pub(crate) fn for_call(surface: CallSurfaceKind, module: &str, name: &str) -> Self {
+/// How a call and an exposure entry name an operation.
+pub(crate) trait OperationNames {
+    fn for_call(surface: CallSurfaceKind, module: &str, name: &str) -> Self;
+    fn for_exposure(entry: &ExposeEntry) -> Self;
+}
+
+impl OperationNames for Operation {
+    fn for_call(surface: CallSurfaceKind, module: &str, name: &str) -> Self {
         Self {
             module: module.to_owned(),
             surface: PhoneOperationSurface::from(surface).into(),
@@ -206,7 +212,7 @@ impl Operation {
         }
     }
 
-    pub(super) fn for_exposure(entry: &ExposeEntry) -> Self {
+    fn for_exposure(entry: &ExposeEntry) -> Self {
         match entry {
             ExposeEntry::Tool { module, tool } => {
                 Self::for_call(CallSurfaceKind::Tool, module, tool)

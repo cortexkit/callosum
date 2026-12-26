@@ -301,7 +301,7 @@ pub fn production_text(source: &str) -> String {
 
 /// Blank test modules but retain standalone test helper methods. SQL plan
 /// inventories deliberately cover the statements in those helpers too.
-pub(crate) fn without_test_modules(source: &str) -> String {
+pub fn without_test_modules(source: &str) -> String {
     let (chars, in_literal) = strip_comments(source);
     let mut mask = vec![false; chars.len()];
     let mut at = 0;

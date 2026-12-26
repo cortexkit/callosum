@@ -493,7 +493,7 @@ async fn a_signed_session_gets_what_the_state_of_its_proof_allows() {
 /// can't even ask about it, and nothing is left for anybody to accept.
 #[tokio::test]
 async fn an_android_phones_approval_key_lives_as_long_as_its_accepted_proof() {
-    use crate::android_attest::tests::fixture;
+    use crate::android_attest::fixture;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
     let computer = Computer::with(DeviceClass::Phone).await;

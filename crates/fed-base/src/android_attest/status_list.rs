@@ -6,10 +6,10 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 
 /// The list has about 190 KB at the end of 2026.
-pub(crate) const MAX_STATUS_LIST_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_STATUS_LIST_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StatusListError {
+pub enum StatusListError {
     TooLarge,
     /// Not JSON, a needed member is missing or has another type, or a serial
     /// number isn't hexadecimal.
@@ -38,12 +38,12 @@ struct Entry {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct StatusList {
+pub struct StatusList {
     serials: HashSet<String>,
 }
 
 impl StatusList {
-    pub(crate) fn parse(json: &[u8]) -> Result<Self, StatusListError> {
+    pub fn parse(json: &[u8]) -> Result<Self, StatusListError> {
         if json.len() > MAX_STATUS_LIST_BYTES {
             return Err(StatusListError::TooLarge);
         }
@@ -58,7 +58,7 @@ impl StatusList {
 
     /// Whether a certificate with this serial number, in the form of
     /// [`super::VerifiedKey::serials`], is on the list.
-    pub(crate) fn contains(&self, serial: &str) -> bool {
+    pub fn contains(&self, serial: &str) -> bool {
         self.serials.contains(serial)
     }
 }

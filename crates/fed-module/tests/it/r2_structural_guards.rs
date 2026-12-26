@@ -64,7 +64,10 @@ fn source_tree_has_no_role_acls_in_authz() {
         .expect("fed-module has a workspace parent");
     let mut violations = Vec::new();
     let scanned = visit_production_sources(&workspace.join("fed-core/src"), &mut violations)
-        + visit_production_sources(&manifest.join("src"), &mut violations);
+        + fed_base::source_scan_context::program_source_dirs()
+            .iter()
+            .map(|sources| visit_production_sources(sources, &mut violations))
+            .sum::<usize>();
     // A moved source directory would leave nothing to scan and an empty
     // violation list; both crates hold far more files than this.
     assert!(scanned >= 10, "scanned only {scanned} production files");

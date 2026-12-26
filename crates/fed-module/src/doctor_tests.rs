@@ -675,10 +675,11 @@ fn log_manifest_metadata() -> cortexkit_log_manifest::ManifestMetadata {
 }
 
 /// The packages whose log lines a problem report may show.
-fn logging_packages() -> [PathBuf; 3] {
+fn logging_packages() -> [PathBuf; 4] {
     let module = Path::new(env!("CARGO_MANIFEST_DIR"));
     [
         module.to_owned(),
+        module.join("../fed-base"),
         module.join("../fed-core"),
         module.join("../fed-client"),
     ]

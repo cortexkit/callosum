@@ -217,7 +217,15 @@
                 "production trust mints after test modules must remain visible"
             );
         }
-        let source = store_trust_source(crate::store::SOURCE);
+        let mut source = store_trust_source(crate::store::SOURCE);
+        // A mint outside of the store would be one more way, so the rest of the
+        // program is scanned as well.
+        let program = crate::source_scan_context::program_production_files();
+        assert!(program.iter().any(|(path, _)| path == "fed-base/src/roster.rs"));
+        for (_, text) in &program {
+            source.push('\n');
+            source.push_str(&store_trust_source(text));
+        }
         let sites = verified_trust_mint_sites(&source);
 
         let mut expected = vec![

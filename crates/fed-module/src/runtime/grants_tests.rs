@@ -2,6 +2,7 @@
 // may call. Every step is forced, so no test here depends on timing.
 
 use super::*;
+use crate::runtime::device_access::OperationNames as _;
 use crate::{
     device_access::{Choice, Operation},
     forwarder::DispatchOutcome,

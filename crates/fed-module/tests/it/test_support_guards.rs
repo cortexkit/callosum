@@ -55,26 +55,38 @@ const OWNER_RULING_MARKER: &str = "boot read kept per owner ruling";
 /// that carries the marker above; adding to this list is a deliberate act, not
 /// a way to quiet the scan.
 const ALLOWED_UNUSED: &[(&str, &str)] = &[
-    ("src/lock_poison.rs", "lock_or_refuse_write"),
-    ("src/runtime.rs", "AuthorityBootStatus"),
-    ("src/runtime.rs", "AuthorityAxisStatus"),
-    ("src/runtime/authority.rs", "booted"),
-    ("src/runtime/authority.rs", "status"),
-    ("src/runtime.rs", "org_floors"),
-    ("src/runtime.rs", "legacy_unattributed_fence"),
-    ("src/runtime/authority.rs", "reconstruct"),
-    ("src/runtime/authority.rs", "install_boot_snapshot"),
-    ("src/runtime/authority.rs", "fail_boot"),
-    ("src/store.rs", "AuthorityBootAccount"),
-    ("src/store.rs", "AuthorityBootSnapshot"),
-    ("src/store/authority.rs", "authority_boot_snapshot"),
-    ("src/store/authority.rs", "authority_boot_snapshot_conn"),
-    ("src/store/authority.rs", "validate_authority_boot_key"),
+    ("fed-base/src/lock_poison.rs", "lock_or_refuse_write"),
+    ("fed-module/src/runtime.rs", "AuthorityBootStatus"),
+    ("fed-module/src/runtime.rs", "AuthorityAxisStatus"),
+    ("fed-module/src/runtime/authority.rs", "booted"),
+    ("fed-module/src/runtime/authority.rs", "status"),
+    ("fed-module/src/runtime.rs", "org_floors"),
+    ("fed-module/src/runtime.rs", "legacy_unattributed_fence"),
+    ("fed-module/src/runtime/authority.rs", "reconstruct"),
+    (
+        "fed-module/src/runtime/authority.rs",
+        "install_boot_snapshot",
+    ),
+    ("fed-module/src/runtime/authority.rs", "fail_boot"),
+    ("fed-module/src/store.rs", "AuthorityBootAccount"),
+    ("fed-module/src/store.rs", "AuthorityBootSnapshot"),
+    (
+        "fed-module/src/store/authority.rs",
+        "authority_boot_snapshot",
+    ),
+    (
+        "fed-module/src/store/authority.rs",
+        "authority_boot_snapshot_conn",
+    ),
+    (
+        "fed-module/src/store/authority.rs",
+        "validate_authority_boot_key",
+    ),
 ];
 
 /// One shipped source file.
 struct Source {
-    /// The path relative to the crate, for failure messages.
+    /// The path relative to `crates/`, for failure messages.
     path: String,
     text: String,
 }
@@ -92,7 +104,7 @@ impl Source {
     }
 }
 
-/// Every `.rs` file under the crate's `src/` and `tests/`.
+/// Every `.rs` file under the `src/` of the program's crates and under `tests/`.
 fn load_sources() -> Vec<Source> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<Source>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -116,10 +128,13 @@ fn load_sources() -> Vec<Source> {
             }
         }
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+    let module = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = module.parent().unwrap();
     let mut sources = Vec::new();
-    walk(&root, &root.join("src"), &mut sources);
-    walk(&root, &root.join("tests"), &mut sources);
+    for crate_sources in fed_base::source_scan_context::program_source_dirs() {
+        walk(root, &crate_sources, &mut sources);
+    }
+    walk(root, &module.join("tests"), &mut sources);
     assert!(
         sources.len() > 20,
         "the scan must read the crate's sources, found {}",
@@ -382,7 +397,7 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
     ];
     assert!(
-        is_allowed_unused("src/runtime/authority.rs", &direct, &direct, 0),
+        is_allowed_unused("fed-module/src/runtime/authority.rs", &direct, &direct, 0),
         "a named item with the reasoned marker is exempt"
     );
     let derived = [
@@ -391,7 +406,7 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub(crate) enum AuthorityBootStatus {",
     ];
     assert!(
-        is_allowed_unused("src/runtime.rs", &derived, &derived, 0),
+        is_allowed_unused("fed-module/src/runtime.rs", &derived, &derived, 0),
         "a derive between the marker and the type keeps the exemption"
     );
     let unmarked = [
@@ -399,16 +414,21 @@ fn the_owner_ruling_exemption_is_narrow() {
         "pub fn reconstruct(store: &FedStore) -> Arc<Self> {",
     ];
     assert!(
-        !is_allowed_unused("src/runtime/authority.rs", &unmarked, &unmarked, 0),
+        !is_allowed_unused(
+            "fed-module/src/runtime/authority.rs",
+            &unmarked,
+            &unmarked,
+            0
+        ),
         "an allowance without the reasoned marker is not exempt"
     );
     let unnamed = [marked.as_str(), "pub fn something_else() {"];
     assert!(
-        !is_allowed_unused("src/runtime.rs", &unnamed, &unnamed, 0),
+        !is_allowed_unused("fed-module/src/runtime.rs", &unnamed, &unnamed, 0),
         "a marker that names no exempt item is not exempt"
     );
     assert!(
-        !is_allowed_unused("src/subc.rs", &direct, &direct, 0),
+        !is_allowed_unused("fed-module/src/subc.rs", &direct, &direct, 0),
         "an exempt item named in another file is not exempt"
     );
 }
@@ -425,7 +445,7 @@ fn no_test_seam_reaches_a_production_build() {
         // Every file under `tests/` is a test target, which cargo compiles
         // only for tests. This guard's own file also has to spell the seams
         // out to look for them.
-        if source.path.starts_with("tests/") {
+        if source.path.starts_with("fed-module/tests/") {
             continue;
         }
         // Only tests compile these files either, so nothing in them can ship.

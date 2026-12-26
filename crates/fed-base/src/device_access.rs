@@ -6,20 +6,20 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Surface {
+pub enum Surface {
     Management,
     Tool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct Operation {
+pub struct Operation {
     pub module: String,
     pub surface: Surface,
     pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct Requirement {
+pub struct Requirement {
     pub module: String,
     pub surface: Option<Surface>,
     pub name: String,
@@ -37,14 +37,14 @@ impl Requirement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Kind {
+pub enum Kind {
     Read,
     Change,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Source {
+pub enum Source {
     Profile,
     Declared,
     Both,
@@ -52,14 +52,14 @@ pub(crate) enum Source {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Reason {
+pub enum Reason {
     RequiresUnavailable,
     ReleaseBuildRequired,
     ModuleNotRunning,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Facts {
+pub struct Facts {
     pub kind: Option<Kind>,
     pub title: Option<String>,
     pub description: Option<String>,
@@ -68,35 +68,35 @@ pub(crate) struct Facts {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Member {
+pub struct Member {
     pub source: Source,
     pub facts: Facts,
     pub unavailable: Option<Reason>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupFacts {
+pub struct GroupFacts {
     pub title: String,
     pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ModuleFacts {
+pub struct ModuleFacts {
     pub display_name: String,
     pub groups: BTreeMap<String, GroupFacts>,
     pub operations: BTreeMap<(Surface, String), Facts>,
 }
 
-pub(crate) type Catalog = BTreeMap<String, ModuleFacts>;
+pub type Catalog = BTreeMap<String, ModuleFacts>;
 
 #[derive(Default)]
-pub(crate) struct Universe {
+pub struct Universe {
     pub members: BTreeMap<Operation, Member>,
     pub catalog: Arc<Catalog>,
 }
 
 impl Universe {
-    pub(crate) fn same_facts(&self, other: &Self) -> bool {
+    pub fn same_facts(&self, other: &Self) -> bool {
         self.members == other.members
             && self.members.iter().all(|(operation, member)| {
                 let left = self.catalog.get(&operation.module);
@@ -113,7 +113,7 @@ impl Universe {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
-pub(crate) enum Change {
+pub enum Change {
     Operation(OperationChange),
     Group(GroupChange),
     ViewOnly(ViewOnlyChange),
@@ -122,7 +122,7 @@ pub(crate) enum Change {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OperationChange {
+pub struct OperationChange {
     pub module: String,
     pub surface: Surface,
     pub name: String,
@@ -131,7 +131,7 @@ pub(crate) struct OperationChange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct GroupChange {
+pub struct GroupChange {
     module: String,
     group: String,
     enabled: bool,
@@ -139,7 +139,7 @@ pub(crate) struct GroupChange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ViewOnlyChange {
+pub struct ViewOnlyChange {
     module: String,
     view_only: bool,
     enabled: bool,
@@ -147,7 +147,7 @@ pub(crate) struct ViewOnlyChange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ModuleChange {
+pub struct ModuleChange {
     module: String,
     enabled: bool,
 }
@@ -189,7 +189,7 @@ impl Change {
         }
     }
 
-    pub(crate) fn enables_operations(&self) -> bool {
+    pub fn enables_operations(&self) -> bool {
         match self {
             Self::Operation(change) => change.enabled,
             Self::Group(change) => change.enabled,
@@ -204,7 +204,7 @@ impl Change {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Choice {
+pub struct Choice {
     pub change: Change,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     also_on: BTreeSet<Operation>,
@@ -238,7 +238,7 @@ impl Choice {
     }
 }
 
-pub(crate) fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> {
+pub fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> {
     let mut history = previous.to_vec();
     for next in incoming {
         if history
@@ -304,7 +304,7 @@ pub(crate) struct GroupRow {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct ModuleRow {
+pub struct ModuleRow {
     module: String,
     display_name: String,
     state: Aggregate,
@@ -313,20 +313,20 @@ pub(crate) struct ModuleRow {
     operations: Vec<OperationRow>,
 }
 
-pub(crate) struct Access<'a> {
+pub struct Access<'a> {
     pub enabled: BTreeSet<Operation>,
     unavailable: BTreeMap<Operation, Reason>,
     universe: &'a Universe,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Refusal {
+pub struct Refusal {
     target: Operation,
     reason: Reason,
 }
 
 #[derive(Debug, Default, Serialize)]
-pub(crate) struct Preview {
+pub struct Preview {
     pub also_on: BTreeSet<Operation>,
     pub also_off: BTreeSet<Operation>,
     pub refused: Vec<Refusal>,
@@ -340,19 +340,19 @@ struct Graph<'a> {
     unavailable: BTreeMap<Operation, Reason>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fault-hooks"))]
 std::thread_local! {
     static GRAPH_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn graph_builds() -> usize {
+#[cfg(any(test, feature = "fault-hooks"))]
+pub fn graph_builds() -> usize {
     GRAPH_BUILDS.get()
 }
 
 impl<'a> Graph<'a> {
     fn new(members: &'a BTreeMap<Operation, Member>) -> Self {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "fault-hooks"))]
         GRAPH_BUILDS.set(GRAPH_BUILDS.get() + 1);
         let mut graph = Self {
             members,
@@ -529,7 +529,7 @@ fn reachable<I: IntoIterator<Item = Operation>>(
     seen
 }
 
-pub(crate) fn preview(universe: &Universe, choices: &[Choice], changes: &[Change]) -> Preview {
+pub fn preview(universe: &Universe, choices: &[Choice], changes: &[Change]) -> Preview {
     let graph = Graph::new(&universe.members);
     let mut requested = graph.replay(choices);
     let mut preview = Preview::default();
@@ -559,7 +559,7 @@ fn aggregate(rows: impl IntoIterator<Item = State>) -> Aggregate {
     }
 }
 
-pub(crate) fn evaluate<'a>(universe: &'a Universe, choices: &[Choice]) -> Access<'a> {
+pub fn evaluate<'a>(universe: &'a Universe, choices: &[Choice]) -> Access<'a> {
     let graph = Graph::new(&universe.members);
     let enabled = graph.close(&graph.replay(choices));
     Access {
@@ -570,7 +570,7 @@ pub(crate) fn evaluate<'a>(universe: &'a Universe, choices: &[Choice]) -> Access
 }
 
 impl Access<'_> {
-    pub(crate) fn modules(&self) -> Vec<ModuleRow> {
+    pub fn modules(&self) -> Vec<ModuleRow> {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
         for (operation, member) in &self.universe.members {
             let reason = self.unavailable.get(operation).copied();

@@ -1,30 +1,11 @@
 //! Local hub discovery and account-wide hub choice.
 use crate::runtime::RendezvousRuntime;
+pub(crate) use fed_base::hub::{AfterPairingChoice, UnconfirmedSelfChoice, AFTER_PAIRING_LIFETIME};
 use fed_core::frame::{valid_machine_id, HubAnnouncement};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 use subc_protocol::Principal;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnconfirmedSelfChoice {
-    AlreadySelected,
-    FirstChoice,
-    ConfirmationRequired,
-}
-
-/// What became of a hub choice that asked to go without a question.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AfterPairingChoice {
-    AlreadySelected,
-    Chosen,
-    ConfirmationRequired,
-}
-
-/// How long after a person confirmed a pairing the choice of the hub between
-/// the two computers can go without a second question.
-pub(crate) const AFTER_PAIRING_LIFETIME: std::time::Duration =
-    std::time::Duration::from_secs(5 * 60);
 
 /// The capability for `after_pairing` in `callosum.hub_set`.
 pub const HUB_SET_AFTER_PAIRING_CAPABILITY: &str = "hub-set-after-pairing/v1";
