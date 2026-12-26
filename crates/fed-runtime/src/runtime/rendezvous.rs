@@ -1,4 +1,4 @@
-use super::account_change::is_former_removal;
+use super::account_change::{end_removed_peer, is_former_removal, is_superseded_removal};
 use super::*;
 use cortexkit_fed_client::control::{ControlError, RegistryMirror};
 
@@ -155,6 +155,9 @@ impl PeerControlHandle {
         // revocations and assertion-grace refusals cannot use a lossy wake.
         if matches!(&command, PeerControl::RosterChanged(entry) if !entry.effective_verified())
             || matches!(&command, PeerControl::LocalMembershipChanged { .. })
+            // Behind a `Tombstone`, which marks the device as removed once more, only this
+            // command takes the mark off. The dialer doesn't ask the store while it's there.
+            || matches!(&command, PeerControl::TombstoneCleared)
         {
             self.send_terminal(command);
             return;
@@ -170,7 +173,7 @@ impl PeerControlHandle {
     /// Terminal controls cannot be dropped after their synchronous admission
     /// barrier, because the manager must write the peer-visible reason before
     /// publishing the authority fence that stops the session driver.
-    fn send_terminal(&self, command: PeerControl) {
+    pub(super) fn send_terminal(&self, command: PeerControl) {
         match self.tx.try_send(command) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -361,7 +364,7 @@ impl AcceptRouter {
             .remove(&pubkey);
     }
 
-    fn tombstone_gate(&self, pubkey: PublicKey) -> Arc<StdMutex<()>> {
+    pub(super) fn tombstone_gate(&self, pubkey: PublicKey) -> Arc<StdMutex<()>> {
         self.inner
             .tombstone_gates
             .lock()
@@ -4447,12 +4450,15 @@ impl RendezvousRuntime {
 /// holding the authority lock over store I/O. A latch is cleared only after the
 /// durable predicate is false and every pending publication is at or below the
 /// durable supersession watermark.
+///
+/// Returns whether a removal of the device still counts. What can't be read or
+/// compared counts, and its refusal stays.
 fn reconcile_tombstone_inner(
     store: &FedStore,
     peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     router: &AcceptRouter,
     pubkey: PublicKey,
-) {
+) -> bool {
     let durable_tombstoned = match store.rdv_is_tombstoned(pubkey) {
         Ok(value) => value,
         Err(error) => {
@@ -4467,18 +4473,18 @@ fn reconcile_tombstone_inner(
                 admission.close_tombstone_admission();
                 control.send_terminal(PeerControl::Tombstone);
             }
-            return;
+            return true;
         }
     };
     if durable_tombstoned {
-        return;
+        return true;
     }
-    let watermark = match store.rdv_supersession_for(pubkey) {
-        Ok(state) => state.map(|state| state.superseded_through_generation),
+    let supersession = match store.rdv_supersession_for(pubkey) {
+        Ok(state) => state,
         Err(error) => {
             tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
                 "tombstone reconciliation watermark lookup failed; refusal remains active");
-            return;
+            return true;
         }
     };
     let target = peers
@@ -4487,37 +4493,47 @@ fn reconcile_tombstone_inner(
         .get(&pubkey)
         .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
     let Some((admission, control)) = target else {
-        return;
+        return false;
     };
     let roster = match store.roster_entry(pubkey) {
         Ok(roster) => roster,
         Err(error) => {
             tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
                 "tombstone reconciliation roster lookup failed; refusal remains active");
-            return;
+            return true;
         }
     };
     if let Some(entry) = roster {
         if entry.effective_verified() {
-            // An untombstone must never resurrect a durable Verified row. The
-            // authoritative re-enrollment path must downgrade it first.
-            return;
-        }
-        if admission.effective_verified() {
+            // An untombstone must never resurrect a durable Verified row from
+            // before the removal. The re-enrollment downgrades that one first
+            // and notes the new enrollment in it, which a later pairing keeps.
+            // So this one is newer than the removal.
+            let paired_again = supersession.as_ref().is_some_and(|state| {
+                entry.reenrollment_enrollment_id.as_deref()
+                    == Some(state.reenrollment_enrollment_id.as_str())
+            });
+            if !paired_again {
+                return true;
+            }
+        } else if admission.effective_verified() {
             admission.publish_roster_downgrade(entry.clone());
             router.publish_roster_refusal(pubkey);
         }
     } else if admission.effective_verified() {
         // Missing roster authority is fail-closed even if a test-only or stale
         // in-memory projection says Verified.
-        return;
+        return true;
     }
-    if router.reconcile_tombstone_and_admission(pubkey, watermark, &admission)
-        == TombstoneOutcome::Kept
-    {
-        return;
+    let watermark = supersession.map(|state| state.superseded_through_generation);
+    match router.reconcile_tombstone_and_admission(pubkey, watermark, &admission) {
+        TombstoneOutcome::Kept => true,
+        TombstoneOutcome::NothingToClear => false,
+        TombstoneOutcome::Cleared => {
+            control.try_send(PeerControl::TombstoneCleared);
+            false
+        }
     }
-    control.try_send(PeerControl::TombstoneCleared);
 }
 
 pub(super) async fn apply_tombstone_inner(
@@ -4591,15 +4607,20 @@ fn apply_tombstone_blocking(
     if is_former_removal(store, pubkey, binding.as_deref()) {
         return true;
     }
-    // Refusal is published synchronously before storage I/O. A failed append
-    // therefore leaves both accepted and future peer authorities fail-closed.
+    // Unless the store already says that the removal is over, refusal is
+    // published synchronously before it is stored. A failed append therefore
+    // leaves both accepted and future peer authorities fail-closed.
+    let superseded = is_superseded_removal(store, pubkey, record, binding.as_deref());
     let supersession_generation = tombstone_supersession_generation(pubkey, record);
-    let target = peers
+    let admission = peers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&pubkey)
-        .map(|entry| (Arc::clone(&entry.admission), entry.control.clone()));
-    if let Some((admission, _)) = target.as_ref() {
+        .map(|entry| Arc::clone(&entry.admission));
+    if superseded {
+        // Stored below all the same: the removal is named once more when the
+        // vault has to hear that it's over.
+    } else if let Some(admission) = admission.as_ref() {
         // Publish refusal directly so startup-buffered calls cannot execute
         // while the terminal control waits for channel capacity. The per-peer
         // lock prevents reconciliation from clearing the refusal until matching
@@ -4614,15 +4635,17 @@ fn apply_tombstone_blocking(
         router.publish_tombstone(pubkey, supersession_generation, &record.enrollment_id);
     }
 
-    let settled = match store.rdv_append_tombstone_bound(record, binding.as_deref()) {
+    let (settled, counts) = match store.rdv_append_tombstone_bound(record, binding.as_deref()) {
         Ok(crate::store::TombstoneAppend::Stored) => {
             router.confirm_tombstone_durable(
                 pubkey,
                 supersession_generation,
                 &record.enrollment_id,
             );
-            reconcile_tombstone_inner(store, peers, router, pubkey);
-            true
+            (
+                true,
+                reconcile_tombstone_inner(store, peers, router, pubkey),
+            )
         }
         Ok(crate::store::TombstoneAppend::Refused(refusal)) => {
             // Retrying cannot change a permanent refusal, so no retry is
@@ -4633,7 +4656,7 @@ fn apply_tombstone_blocking(
             tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
                 generation = record.generation.as_str(), detail = %refusal,
                 "store permanently refused a rendezvous tombstone; refusal remains active and the record is not retried");
-            true
+            (true, true)
         }
         Err(error) => {
             tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
@@ -4647,14 +4670,12 @@ fn apply_tombstone_blocking(
                 record.clone(),
                 binding,
             );
-            false
+            (false, !superseded)
         }
     };
 
-    if let Some((_, control)) = target {
-        // Admission is already closed, but the terminal control must eventually
-        // reach the manager so the peer receives its reason before the fence.
-        control.send_terminal(PeerControl::Tombstone);
+    if counts {
+        end_removed_peer(store, peers, router, pubkey);
     }
     settled
 }
@@ -4714,9 +4735,8 @@ pub(super) fn spawn_tombstone_retry(
                     crate::store::TombstoneAppend::Stored => {
                         let generation = tombstone_supersession_generation(pubkey, pending);
                         publisher.confirm_tombstone_durable(pubkey, generation, &pending.enrollment_id);
-                        reconcile_tombstone_inner(&store, &peers, &publisher, pubkey);
-                        if let Some(peer) = peers.lock().unwrap_or_else(|p| p.into_inner()).get(&pubkey) {
-                            peer.control.send_terminal(PeerControl::Tombstone);
+                        if reconcile_tombstone_inner(&store, &peers, &publisher, pubkey) {
+                            end_removed_peer(&store, &peers, &publisher, pubkey);
                         }
                         tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
                             generation = pending.generation.as_str(),

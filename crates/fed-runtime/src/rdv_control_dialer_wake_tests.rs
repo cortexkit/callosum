@@ -83,6 +83,13 @@ impl Waiting {
     }
 
     async fn deliver(&mut self, payload: impl FnOnce(DecimalString) -> SignedPayload) {
+        self.try_deliver(payload).await.unwrap();
+    }
+
+    async fn try_deliver(
+        &mut self,
+        payload: impl FnOnce(DecimalString) -> SignedPayload,
+    ) -> Result<(), ControlError> {
         self.seq += 1;
         deliver_signed_value(
             &self.runtime,
@@ -93,7 +100,6 @@ impl Waiting {
             serde_json::to_value(payload(self.seq.into())).unwrap(),
         )
         .await
-        .unwrap();
     }
 
     fn row(&self, online: bool) -> RegistryRow {
@@ -107,7 +113,11 @@ impl Waiting {
     }
 
     async fn list(&mut self, online: bool) {
-        let devices = vec![self.row(online)];
+        self.list_row(self.row(online)).await;
+    }
+
+    async fn list_row(&mut self, row: RegistryRow) {
+        let devices = vec![row];
         self.deliver(|server_seq| {
             SignedPayload::RegistrySnapshot(RegistrySnapshot {
                 server_seq,
@@ -127,6 +137,33 @@ impl Waiting {
             })
         })
         .await;
+    }
+
+    /// The service sends the removal of the enrollment that had this number.
+    async fn remove(&mut self, enrollment: &str, number: u64) -> Result<(), ControlError> {
+        let peer = self.peer;
+        self.try_deliver(|server_seq| {
+            SignedPayload::Tombstone(Tombstone {
+                server_seq,
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: enrollment.into(),
+                generation: number.into(),
+                supersession_generation: Some(number.into()),
+                issued_at_ms: number.into(),
+            })
+        })
+        .await
+    }
+
+    /// The person pairs the peer again, as any pairing does it: the stored row
+    /// keeps the enrollment that it was reset for.
+    async fn pair_again(&self) {
+        let mut entry = self.shared.store.roster_entry(self.peer).unwrap().unwrap();
+        entry.provenance = Provenance::Local(crate::roster::LocalTrust::Verified);
+        self.shared.store.roster_commit(self.peer, entry).unwrap();
+        self.runtime
+            .refresh_roster_entry_from_store(self.peer)
+            .await;
     }
 
     /// The next time the dialer asks for a relay, and how long that took.
@@ -293,6 +330,95 @@ async fn a_row_that_clears_a_tombstone_wakes_the_dialer() {
             waited < Duration::from_secs(1),
             "restarted {restarted}: {waited:?}"
         );
+        waiting.end();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Rejoin {
+    /// The account's list, with the new enrollment of the peer.
+    List,
+    /// The removal of its former enrollment.
+    Removal,
+    /// The same, but the store can't save it.
+    Unsaved,
+    /// The store saves it when it's tried again.
+    Saved,
+    /// The person pairs the peer again.
+    Pair,
+}
+
+/// A removed peer joins the account again and is paired again. What this
+/// computer hears of it can come in any of these orders: one that was off gets
+/// the list first and the old removal after it, a removal is repeated until it
+/// is confirmed, and one that couldn't be saved is saved later. The real dialer
+/// runs, because it keeps a mark of its own that the store doesn't know about.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_joined_again_is_dialed_once_it_is_paired_again() {
+    use Rejoin::*;
+    let orders: [&[Rejoin]; 9] = [
+        &[Removal, List, Pair],
+        &[List, Removal, Pair],
+        &[List, Pair, Removal],
+        &[Removal, List, Removal, Pair],
+        &[Removal, List, Pair, Removal],
+        &[Unsaved, Saved, List, Pair],
+        &[Unsaved, List, Saved, Pair],
+        &[Unsaved, List, Pair, Saved],
+        &[List, Unsaved, Pair, Saved],
+    ];
+    for order in orders {
+        let mut waiting = Waiting::new("orders-of-rejoin", true).await;
+        let store = Arc::clone(&waiting.shared.store);
+        let mut paired = false;
+        for step in order {
+            match step {
+                List => {
+                    let row = RegistryRow {
+                        enrollment_id: "enrollment-again".into(),
+                        supersession_generation: Some(5.into()),
+                        reenrolled_after_tombstone: true,
+                        ..waiting.row(true)
+                    };
+                    waiting.list_row(row).await;
+                }
+                Removal => waiting.remove("enrollment-test", 3).await.unwrap(),
+                Unsaved => {
+                    store.fault_hooks().arm(FaultPoint::RdvAppendTombstone);
+                    let refused = waiting.remove("enrollment-test", 3).await;
+                    assert!(matches!(refused, Err(ControlError::TombstoneNotDurable)));
+                }
+                Saved => {
+                    while store.rdv_tombstones(waiting.peer).unwrap().is_empty() {
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                Pair => {
+                    waiting.pair_again().await;
+                    paired = true;
+                }
+            }
+            let allowed = || waiting.runtime.new_session_allowed_for_test(waiting.peer);
+            assert_eq!(allowed(), Some(paired), "{order:?}, right after {step:?}");
+            // The dialer hears of it a moment later. It must not take the peer
+            // for removed again.
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(allowed(), Some(paired), "{order:?}, after {step:?}");
+        }
+        let (request, _) = waiting.asks().await;
+        assert!(
+            waiting.state.authoritative_peers.contains(&waiting.peer),
+            "{order:?}: it isn't asked for its addresses any more"
+        );
+
+        // A removal of the new enrollment counts, although the peer is paired.
+        waiting.remove("enrollment-again", 6).await.unwrap();
+        let allowed = waiting.runtime.new_session_allowed_for_test(waiting.peer);
+        assert_eq!(allowed, Some(false), "{order:?}");
+        waiting.removed(true).await;
+        assert!(request.response.is_closed(), "{order:?}");
+        assert!(store.rdv_is_tombstoned(waiting.peer).unwrap());
+        assert!(!waiting.state.authoritative_peers.contains(&waiting.peer));
         waiting.end();
     }
 }

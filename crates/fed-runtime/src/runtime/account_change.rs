@@ -54,6 +54,22 @@ impl RendezvousRuntime {
         }
     }
 
+    /// Whether a removal of the device counts: in the store, or only in memory because it isn't
+    /// stored yet or can't be compared. A failed read counts as well.
+    pub(crate) async fn counts_as_removed(&self, peer: PublicKey) -> bool {
+        let marked = crate::lock_poison::lock(&self.peers)
+            .get(&peer)
+            .is_some_and(|entry| entry.admission.is_tombstoned());
+        if marked || self.router.transiently_tombstoned(peer) {
+            return true;
+        }
+        let store = Arc::clone(&self.shared.store);
+        !matches!(
+            run_blocking("removal lookup", move || store.rdv_is_tombstoned(peer)).await,
+            Ok(Ok(false))
+        )
+    }
+
     /// Take a device out of the account's list after a change that says so. The removal record
     /// comes as a message of its own, but the device loses its access without it, too.
     pub(crate) async fn withdraw_registry_peer(
@@ -87,4 +103,51 @@ pub(super) fn is_former_removal(
             "ignored a removal from an account that this computer has left");
     }
     former
+}
+
+/// Whether the store already knows that the device joined again after this removal. Such a removal
+/// refuses nobody, not even for the moment until it is stored. If the store can't tell, it counts.
+pub(super) fn is_superseded_removal(
+    store: &FedStore,
+    pubkey: PublicKey,
+    record: &LocalTombstoneRecord,
+    binding: Option<&str>,
+) -> bool {
+    let superseded = store
+        .rdv_removal_is_superseded(record, binding)
+        .unwrap_or(false);
+    if superseded {
+        tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
+            "a removal of a device that has joined the account again since changes nothing");
+    }
+    superseded
+}
+
+/// Tell the device's task that a removal of the device counts, so that it closes the connection
+/// with that reason and stays away.
+///
+/// A row of the account's list can end the removal at the same time. It takes the mark off under
+/// this gate and tells the task afterwards, so the task hears of the end last. If it was first,
+/// there is nothing left to tell.
+pub(super) fn end_removed_peer(
+    store: &FedStore,
+    peers: &StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>,
+    router: &AcceptRouter,
+    pubkey: PublicKey,
+) {
+    let target = crate::lock_poison::lock(peers)
+        .get(&pubkey)
+        .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
+    let Some((admission, control)) = target else {
+        return;
+    };
+    let gate = router.tombstone_gate(pubkey);
+    let _guard = crate::lock_poison::lock(&gate);
+    if !admission.is_tombstoned() {
+        if !store.rdv_is_tombstoned(pubkey).unwrap_or(true) {
+            return;
+        }
+        admission.close_tombstone_admission();
+    }
+    control.send_terminal(PeerControl::Tombstone);
 }

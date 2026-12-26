@@ -428,6 +428,10 @@ impl ControlHooks for CallosumControl<'_> {
         Ok(())
     }
 
+    async fn removal_counts(&self, peer: PublicKey) -> bool {
+        self.runtime.counts_as_removed(peer).await
+    }
+
     async fn snapshot_row_committed(&self, row: &RegistryRow) {
         self.runtime.notify_registry_row(row).await;
     }

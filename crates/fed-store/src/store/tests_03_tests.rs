@@ -1592,6 +1592,48 @@
     }
     #[cfg(test)]
     #[test]
+    fn a_removal_is_over_only_for_an_enrollment_that_came_after_it() {
+        let dir = temp_dir("rdv-removal-superseded");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let over = |removal: &LocalTombstoneRecord| {
+            store.rdv_removal_is_superseded(removal, None).unwrap()
+        };
+        let old = supersession_tombstone(peer, 1, Some(3), "old");
+        assert!(!over(&old), "no list has named the device");
+        store.rdv_record_supersession(peer, 4, "new", 1).unwrap();
+        assert!(over(&old), "it isn't stored yet, and it's older than the list");
+        for (removal, why) in [
+            (supersession_tombstone(peer, 2, Some(4), "new"), "it's as new"),
+            (supersession_tombstone(peer, 1, None, "old"), "it's final"),
+        ] {
+            assert!(!over(&removal), "{why}");
+        }
+
+        // A pairing from before the removal, that nothing has reset, is no new one.
+        let mut pairing = RosterEntry::local(LocalTrust::Verified, 1);
+        for (enrollment, paired_again) in [(None, false), (Some("old"), false), (Some("new"), true)]
+        {
+            pairing.reenrollment_enrollment_id = enrollment.map(str::to_owned);
+            store.roster_commit(peer, pairing.clone()).unwrap();
+            assert_eq!(over(&old), paired_again, "{enrollment:?}");
+        }
+
+        store.rdv_append_tombstone(&old).unwrap();
+        assert!(over(&old), "the same one a second time");
+        let mut other = old.clone();
+        other.enrollment_id = "other".into();
+        assert!(!over(&other), "it contradicts the stored one");
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 2, Some(5), "new"))
+            .unwrap();
+        assert!(!over(&old), "the device is removed once more");
+
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[cfg(test)]
+    #[test]
     fn missing_or_corrupt_tombstone_summary_fails_closed_and_is_not_cached() {
         let dir = temp_dir("rdv-tombstone-summary-corrupt");
         let store = FedStore::open(&descriptor(&dir)).unwrap();

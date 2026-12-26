@@ -1922,6 +1922,49 @@ impl FedStore {
         Ok(outcome)
     }
 
+    /// Whether the device has joined the account again since `record` removed it, so that the
+    /// removal takes nothing from it any more. A computer that was off gets the account's list
+    /// first and the old removal after it, and a removal can be delivered twice.
+    ///
+    /// `false` unless everything says so: the list has named a newer enrollment, no stored
+    /// removal counts, the stored one with the same number is this very one, and a pairing that
+    /// exists was made for the newer enrollment. An error isn't an answer, so the caller goes on
+    /// refusing the device then.
+    pub fn rdv_removal_is_superseded(
+        &self,
+        record: &LocalTombstoneRecord,
+        binding: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let Ok(Some(generation)) = validate_tombstone(record) else {
+            return Ok(false);
+        };
+        let peer_hex = &record.x25519_pubkey_hex;
+        self.store.with_read(|conn| {
+            if peer_account::moves(conn, peer_hex, binding)?
+                || matches!(
+                    stored_tombstone_outcome(conn, record)?,
+                    Some(TombstoneAppend::Refused(_))
+                )
+                || rdv_is_tombstoned_conn(conn, peer_hex)?
+            {
+                return Ok(false);
+            }
+            let Some((superseded_through, enrollment_id)) =
+                supersession_tuple_conn(conn, peer_hex)?
+            else {
+                return Ok(false);
+            };
+            if generation >= superseded_through {
+                return Ok(false);
+            }
+            Ok(roster_entry_conn(conn, peer_hex)?.is_none_or(|entry| {
+                !entry.effective_verified()
+                    || (enrollment_id.is_some()
+                        && entry.reenrollment_enrollment_id == enrollment_id)
+            }))
+        })
+    }
+
     /// The write-transaction half of [`Self::rdv_append_tombstone_classified`].
     /// The returned flag says whether the transaction must commit; it is false
     /// when a row was already stored and nothing was written.
