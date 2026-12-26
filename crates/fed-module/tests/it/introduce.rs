@@ -220,6 +220,9 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     let studio = Computer::new("studio");
     let server = Computer::new("server");
     let laptop = Computer::new("laptop");
+    // Alfonso runs on this one. An app whose key the studio vouched for couldn't answer a
+    // question that the studio itself raises.
+    let den = Computer::new("den");
     let app = DeviceKeypair::generate().unwrap();
     let approval = SigningKey::from_slice(&[0x5a; 32]).unwrap();
 
@@ -245,7 +248,7 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
                 rusqlite::params![
                     app.public().to_hex(),
                     approval.verifying_key().to_encoded_point(false).as_bytes(),
-                    studio.public().to_hex()
+                    den.public().to_hex()
                 ],
             );
         },

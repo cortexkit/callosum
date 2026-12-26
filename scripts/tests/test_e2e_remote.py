@@ -73,8 +73,8 @@ exit "${MOCK_SUITE_EXIT:-0}"
 ''')
         gate.chmod(0o755)
 
-    def run_wrapper(self):
-        return subprocess.run(["bash", str(self.root / "scripts/e2e-remote.sh")],
+    def run_wrapper(self, *suites):
+        return subprocess.run(["bash", str(self.root / "scripts/e2e-remote.sh"), *suites],
                               env=self.env, text=True, capture_output=True)
 
     def calls(self):
@@ -89,6 +89,12 @@ exit "${MOCK_SUITE_EXIT:-0}"
         self.assertEqual((self.base / "env").read_text().splitlines(),
                          [str(self.sibling), str(self.root / "target/subc")])
         self.assertIn("test result: mock full suite output", result.stdout)
+
+    def test_names_reach_the_job_and_anything_else_is_refused(self):
+        self.assertEqual(self.run_wrapper("introduce", "two-daemon").returncode, 0)
+        self.assertIn(r"CALLOSUM_E2E_ONLY=introduce\ two-daemon", self.calls()[0][-1])
+        self.assertEqual(self.run_wrapper("--all").returncode, 2)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_suite_failure_is_propagated(self):
         self.env["MOCK_SUITE_EXIT"] = "7"
