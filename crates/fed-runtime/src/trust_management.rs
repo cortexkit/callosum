@@ -10,7 +10,7 @@ use subc_protocol::Principal;
 
 use crate::{
     blocking::run_blocking,
-    roster::{DeviceClass, RosterEntry},
+    roster::{DeviceClass, LocalTrust, OrgMembership, Provenance, RosterEntry},
     sharing::error,
     store::{DeviceConfiguration, FedStore, PairedDevice},
     trust_confirmation as confirmation,
@@ -148,6 +148,17 @@ fn prepare(
     let name = |device: &PairedDevice| display_safe(&device.name);
     let subject = |key| (key, lookup(key).cloned());
     let verified = |key| lookup(key).is_some_and(RosterEntry::effective_verified);
+    // A pairing can resume by itself when the account lists the device again or
+    // lifts a suspension. Its saved access must not widen without consent.
+    let has_pairing = |key| {
+        lookup(key).is_some_and(|row| {
+            matches!(
+                row.provenance,
+                Provenance::Local(LocalTrust::Verified)
+                    | Provenance::OrgGrant(OrgMembership::Member | OrgMembership::Suspended)
+            )
+        })
+    };
     let class = |key| {
         lookup(key)
             .and_then(|row| row.device_class)
@@ -218,7 +229,7 @@ fn prepare(
             // Sharing and exposure are separate grants even if both name the
             // same operation. Count configured grants even while a module is down.
             let count = added_profile_entries(&current, before, after);
-            if count > 0 && verified(device.public_key) {
+            if count > 0 && has_pairing(device.public_key) {
                 edit.summary = Some(confirmation::fit_prompt(&[&name(device)], |names| {
                     format!("Give \"{}\" access to {count} more operations?", names[0])
                 }));
@@ -299,7 +310,7 @@ fn prepare(
                 .extend(devices.iter().map(|d| subject(d.public_key)));
             let affected: Vec<_> = devices
                 .iter()
-                .filter(|d| verified(d.public_key))
+                .filter(|d| has_pairing(d.public_key))
                 .map(|d| name(d))
                 .collect();
             let devices: Vec<_> = devices
@@ -500,7 +511,7 @@ where
         return confirmation::stale();
     }
     // Recompute the decision under the writer lock. In particular, a device
-    // that became verified during a no-prompt edit must not gain access.
+    // that paired during a no-prompt edit must not gain access.
     match run_blocking("trust edit commit", move || {
         store.commit_trust_edit(|state, roster| {
             let actual =

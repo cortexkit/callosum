@@ -87,6 +87,68 @@ fn snapshot(f: &Fixture) -> (DeviceConfiguration, RosterEntry) {
 }
 
 #[tokio::test]
+async fn widening_for_a_device_missing_from_the_account_list_still_asks() {
+    let f = fixture();
+    // This is the bit that an authoritative account list changes without
+    // deleting the verified pairing or its configured permission group.
+    let changed = rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute(
+            "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+            [f.phone.to_hex()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    let (state, row) = snapshot(&f);
+    assert!(row.gone_from_account && !row.effective_verified());
+    for (request, expected) in requests().into_iter().skip(1) {
+        let refuse_terminal = handle_with(
+            f.store.clone(),
+            f.local.public(),
+            Some(&Principal::Direct),
+            &request,
+            false,
+            |_| -> std::future::Ready<Result<(), OperatorConfirmError>> {
+                panic!("the app-only setting must refuse before prompting")
+            },
+        )
+        .await;
+        assert_eq!(code(refuse_terminal), "fed_app_only");
+        let declined = call(&f, &request, |summary| {
+            assert_eq!(summary, expected);
+            ready(Err(OperatorConfirmError::Declined))
+        })
+        .await;
+        assert_eq!(code(declined), confirmation::REFUSED);
+        assert_eq!(snapshot(&f).0, state);
+    }
+    let expose = &requests()[2].0;
+    let approved = call(&f, expose, |_| ready(Ok(()))).await;
+    let HandlerOutcome::Response(body) = approved else {
+        panic!("{approved:?}")
+    };
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        body["devices"],
+        json!([{"name":"My device","verified":false}])
+    );
+    assert_ne!(snapshot(&f).0, state);
+
+    let mut suspended = row;
+    suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+    suspended.gone_from_account = false;
+    let profile: Request = serde_json::from_value(requests()[1].0.clone()).unwrap();
+    let edit = prepare(
+        &mut state.clone(),
+        &[(f.phone, suspended)],
+        f.local.public(),
+        &profile,
+    )
+    .unwrap();
+    assert_eq!(edit.summary.as_deref(), Some(requests()[1].1));
+}
+
+#[tokio::test]
 async fn future_profiles_and_their_exposure_prompt_only_for_widening() {
     let f = fixture();
     f.store

@@ -2786,12 +2786,14 @@ federated, even if a permission group lists them.
   a group used for future remote pairings, it also returns `used_for_future_devices: true`.
 
 Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
-verified device to a group that adds operations asks `Give "<name>" access to
+device with a verified pairing to a group that adds operations asks `Give "<name>" access to
 <n> more operations?`. Assigning a group for future remote pairings asks when
 it adds operations compared with the previous group. Exposure and sharing are
-counted separately. Adding an entry to a group used by verified devices or
+counted separately. Adding an entry to a group used by devices with verified pairings or
 selected for future remote pairings asks `Give the "<group>" group 1 more
-operation (used by <devices>)?`. Removing operations, clearing a group,
+operation (used by <devices>)?`. A verified pairing still counts for these
+checks and for the app-only setting if the device is missing from the account's
+list or temporarily suspended. Removing operations, clearing a group,
 changing groups without adding access, and configuring a group for an unpaired
 device do not ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
