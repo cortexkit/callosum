@@ -462,7 +462,7 @@ impl SecretSource {
 
     /// An unreadable sign-in is not a sign-out. Keep the saved device list
     /// and the pairing windows that need it until the sign-in can be checked.
-    pub fn select_startup_pairing_credential(&self) -> Result<(), crate::store::StoreError> {
+    pub fn select_startup_pairing_credential(&self) -> Result<(), cortexkit_store::StoreError> {
         if let Ok(available) = self.sign_in_recorded() {
             self.store
                 .qr_select_vault_credential(available, fed_core::time::now_ms())?;

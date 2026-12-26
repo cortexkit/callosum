@@ -57,7 +57,7 @@ const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
 
 /// The members of a `consent/v1` request that the pinned `subc-protocol` doesn't
 /// know yet. Its `ConsentRequest` skips unknown members. Once it has these, only
-/// this type, [`RequestExtras::read`] and [`expired`] change.
+/// this type, [`RequestExtras::read`] and [`ConsentReply::expired`] change.
 #[derive(Default)]
 pub(super) struct RequestExtras {
     pub waits: bool,
@@ -126,12 +126,6 @@ pub(super) fn remove_texts(filing: &mut Value) -> bool {
     let before = members.len();
     members.retain(|member, _| !TEXT_MEMBERS.contains(&member.as_str()));
     members.len() != before
-}
-
-/// The answer to a waiting request that ended without a person's answer.
-fn expired(request: &ConsentRequest) -> ConsentReply {
-    let decision = ConsentDecision::from("expired".to_owned());
-    ConsentReply::Response(ConsentResponse::new(request, decision))
 }
 
 /// The plans of waiting requests that came while Callosum was still starting. Each
@@ -682,7 +676,7 @@ impl ConsentHandler {
             let Some(settled) = settled else {
                 tracing::info!(target: "consent",
                     "a newer request took the place of a waiting settings approval");
-                return expired(request);
+                return ConsentReply::expired(request);
             };
             let decision = match settled {
                 Settled::Approved => ConsentDecision::Approved,
@@ -698,12 +692,12 @@ impl ConsentHandler {
                     cards.delete(&card).await;
                     tracing::info!(target: "consent",
                         "a waiting settings card ended without an answer");
-                    return expired(request);
+                    return ConsentReply::expired(request);
                 }
-                Settled::Cancelled => return expired(request),
+                Settled::Cancelled => return ConsentReply::expired(request),
             };
             if !cards.settle(turn, &card, cancel, (self.clock)()).await {
-                return expired(request);
+                return ConsentReply::expired(request);
             }
             tracing::info!(target: "consent", decision = decision.as_str(),
                 "a person answered a waiting settings change");

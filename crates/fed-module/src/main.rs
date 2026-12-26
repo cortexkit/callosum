@@ -5079,7 +5079,7 @@ mod tests {
             fn current_phone(
                 &self,
                 _: &str,
-            ) -> Result<Option<CurrentPhone>, fed_module::store::StoreError> {
+            ) -> Result<Option<CurrentPhone>, cortexkit_store::StoreError> {
                 panic!("a declined answer does not need phone verification")
             }
 
@@ -5087,11 +5087,11 @@ mod tests {
                 &self,
                 _: fed_core::identity::PublicKey,
                 _: &str,
-            ) -> Result<Option<Key>, fed_module::store::StoreError> {
+            ) -> Result<Option<Key>, cortexkit_store::StoreError> {
                 panic!("a declined answer does not need a signature key")
             }
 
-            fn any_current_key(&self, _: bool) -> Result<bool, fed_module::store::StoreError> {
+            fn any_current_key(&self, _: bool) -> Result<bool, cortexkit_store::StoreError> {
                 Ok(self.0)
             }
         }

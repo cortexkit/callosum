@@ -88,7 +88,7 @@ impl PhoneDirectory for Directory {
     fn current_phone(
         &self,
         device_fingerprint: &str,
-    ) -> Result<Option<CurrentPhone>, crate::store::StoreError> {
+    ) -> Result<Option<CurrentPhone>, cortexkit_store::StoreError> {
         Ok(
             (self.phone_paired && device_fingerprint == phone().fingerprint()).then(|| {
                 CurrentPhone {
@@ -103,14 +103,14 @@ impl PhoneDirectory for Directory {
         &self,
         peer: PublicKey,
         pairing_id: &str,
-    ) -> Result<Option<ApprovalKey>, crate::store::StoreError> {
+    ) -> Result<Option<ApprovalKey>, cortexkit_store::StoreError> {
         Ok((peer == phone() && pairing_id == self.current_pairing)
             .then_some(self.key)
             .flatten()
             .map(|key| ApprovalKey::parse(&key).unwrap()))
     }
 
-    fn any_current_key(&self, _: bool) -> Result<bool, crate::store::StoreError> {
+    fn any_current_key(&self, _: bool) -> Result<bool, cortexkit_store::StoreError> {
         Ok(self.phone_paired && self.key.is_some())
     }
 }

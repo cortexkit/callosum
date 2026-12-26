@@ -260,7 +260,7 @@ fn declined(request: &ConsentRequest) -> ConsentReply {
 }
 
 fn expired(request: &ConsentRequest) -> ConsentReply {
-    ConsentReply::Response(ConsentResponse::new(request, ConsentDecision::Expired))
+    ConsentReply::expired(request)
 }
 
 #[tokio::test]

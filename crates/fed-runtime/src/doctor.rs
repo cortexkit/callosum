@@ -319,7 +319,7 @@ fn journal_error_line(raw: &[u8], message: &str) -> Option<u64> {
 }
 
 fn integrity_failed(connection: &Connection) -> rusqlite::Result<bool> {
-    let rows = {
+    let rows: Vec<String> = {
         let mut statement = connection.prepare("PRAGMA integrity_check")?;
         let rows = statement
             .query_map([], |row| row.get(0))?

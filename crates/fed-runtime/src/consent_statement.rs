@@ -168,12 +168,12 @@ pub trait PhoneDirectory: Send + Sync {
     fn current_phone(
         &self,
         device_fingerprint: &str,
-    ) -> Result<Option<CurrentPhone>, crate::store::StoreError>;
+    ) -> Result<Option<CurrentPhone>, cortexkit_store::StoreError>;
     /// The peer whose fingerprint this is, when it is a current, verified app pairing.
     fn current_app(
         &self,
         _device_fingerprint: &str,
-    ) -> Result<Option<CurrentPhone>, crate::store::StoreError> {
+    ) -> Result<Option<CurrentPhone>, cortexkit_store::StoreError> {
         Ok(None)
     }
     /// The approval key registered for exactly this pairing of the peer.
@@ -181,17 +181,17 @@ pub trait PhoneDirectory: Send + Sync {
         &self,
         peer: PublicKey,
         pairing_id: &str,
-    ) -> Result<Option<ApprovalKey>, crate::store::StoreError>;
+    ) -> Result<Option<ApprovalKey>, cortexkit_store::StoreError>;
     /// The key registered in this computer's local Desktop slot.
-    fn local_approval_key(&self) -> Result<Option<ApprovalKey>, crate::store::StoreError> {
+    fn local_approval_key(&self) -> Result<Option<ApprovalKey>, cortexkit_store::StoreError> {
         Ok(None)
     }
     /// Whether any current key can answer, including the local slot only when
     /// the live Approvals registration supports local settings answers.
-    fn any_current_key(&self, local_supported: bool) -> Result<bool, crate::store::StoreError>;
+    fn any_current_key(&self, local_supported: bool) -> Result<bool, cortexkit_store::StoreError>;
 }
 
-fn unreadable(error: crate::store::StoreError) -> Check {
+fn unreadable(error: cortexkit_store::StoreError) -> Check {
     tracing::debug!(target: "consent", %error, "could not read a stored record that a settings approval needs");
     Check::Unreadable
 }

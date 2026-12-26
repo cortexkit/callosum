@@ -148,8 +148,11 @@ impl ConsentReply {
         Self::Response(ConsentResponse::new(request, ConsentDecision::Declined))
     }
 
+    /// The card ended without a person's answer. The pinned `subc-protocol` has no name for
+    /// this decision yet.
     fn expired(request: &ConsentRequest) -> Self {
-        Self::Response(ConsentResponse::new(request, ConsentDecision::Expired))
+        let decision = ConsentDecision::from("expired".to_owned());
+        Self::Response(ConsentResponse::new(request, decision))
     }
 
     fn unavailable(message: &str) -> Self {
