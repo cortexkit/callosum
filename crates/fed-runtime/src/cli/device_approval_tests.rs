@@ -1427,6 +1427,24 @@ fn a_signed_answer_without_a_reply_is_sent_once_more() {
             Err("transport failed"),
         ),
         (
+            "neither does a refusal that can also follow the decision",
+            vec![
+                ask(),
+                refused(503, "approval_unavailable"),
+                refused(503, "approval_unavailable"),
+            ],
+            Err("transport failed"),
+        ),
+        (
+            "nor one that has nothing to do with it",
+            vec![
+                ask(),
+                refused(503, "approval_unavailable"),
+                refused(401, "revoked"),
+            ],
+            Err("transport failed"),
+        ),
+        (
             "there is no third time",
             vec![ask(), lost(), lost()],
             Err("transport failed"),
@@ -1454,6 +1472,42 @@ fn a_signed_answer_without_a_reply_is_sent_once_more() {
             _ => panic!("{what}: {result:?}"),
         }
         assert_eq!(server.finish(), requests, "{what}");
+    }
+}
+
+/// `removal_conflict` says that the removal is stored. The person must not read
+/// that it was refused, or believe that a lost device still has access.
+#[test]
+fn a_stored_removal_isnt_called_refused() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = removal(&target, "pending");
+    let c = d_challenge(&v, &actor, "authorize");
+    // The first answer says that it is stored, so no later one can deny it.
+    for second in ["removal_conflict", "removal_already_decided"] {
+        let decide = |code| {
+            Step::post(&format!("/v1/device/removals/{ID}/authorize"), Value::Null)
+                .bearer(Some("device-secret"))
+                .refusal(409, code)
+        };
+        let server = Server::new(vec![
+            Step::post(&format!("/v1/device/removals/{ID}/challenge"), &c)
+                .bearer(Some("device-secret")),
+            decide("removal_conflict"),
+            decide(second),
+        ]);
+        let result = submit_removal_action(
+            &Http::new(&server.url).unwrap(),
+            "device-secret",
+            &actor,
+            &v,
+            "authorize",
+        );
+        assert!(
+            matches!(result, Err(Failure::Transport)),
+            "{second}: {result:?}"
+        );
+        assert_eq!(server.finish(), 3);
     }
 }
 
@@ -1755,6 +1809,7 @@ fn self_revoke_is_bearer_free_and_signature_verified() {
         ACCOUNT,
         Cursor::new(v.validate().unwrap()),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(result.state, "retiring");
     assert_eq!(server.finish(), 2);
@@ -3951,16 +4006,24 @@ mod join_flow {
         }
 
         /// A removal that the service has recorded but not finished isn't proof by itself;
-        /// the check that follows it is.
+        /// the check that follows it is. `removal_conflict` says the same: the removal is
+        /// stored, and only a later step failed.
         #[tokio::test]
         async fn a_removal_that_is_still_retiring_is_checked_once() {
-            for (removed, expected) in [
-                (true, Some(crate::secret_source::SignedOut::DeviceRemoved)),
-                (false, None),
+            use crate::secret_source::SignedOut::DeviceRemoved;
+            for (removed, conflict, expected) in [
+                (true, false, Some(DeviceRemoved)),
+                (false, false, None),
+                (true, true, Some(DeviceRemoved)),
+                (false, true, None),
             ] {
                 let device = Arc::new(DeviceKeypair::generate().unwrap());
                 let token = token(&device, ACCOUNT, TOKEN_ID);
                 let mut steps = self_removal(&device, "retiring");
+                if conflict {
+                    let answer = steps.pop().unwrap();
+                    steps.push(answer.refusal(409, "removal_conflict"));
+                }
                 steps.push(if removed {
                     renewal_challenge(token).refusal(401, "device_removed")
                 } else {

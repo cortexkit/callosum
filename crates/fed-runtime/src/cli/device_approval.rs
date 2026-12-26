@@ -86,27 +86,31 @@ impl Http {
     /// so the repeat neither counts twice nor needs a second yes of the person
     /// (rdv-wire.md §3.6, "After a signed request").
     ///
-    /// `keeps_answer` is false for this computer's removal of itself, whose
-    /// answer the service forgets when the challenge expires.
+    /// `Failure::Transport` means that the decision may have counted. Any other
+    /// failure means that it didn't, except `removal_conflict` for
+    /// `own_removal`, this computer's removal of itself: that one is stored.
     fn request_signed<T: DeserializeOwned>(
         &self,
         path: &str,
         bearer: Option<&str>,
         body: &Value,
-        keeps_answer: bool,
+        own_removal: bool,
     ) -> Result<Reply<T>, Failure> {
+        let done = |failure: &Failure| own_removal && is_stored(failure);
         let first = match self.send(path, bearer, Some(body), FIRST_ANSWER_LIMIT) {
-            Err(failure) if is_no_usable_answer(&failure) => failure,
+            Err(failure) if is_no_usable_answer(&failure) && !done(&failure) => failure,
             answered => return answered,
         };
         std::thread::sleep(REPEAT_AFTER);
         self.send(path, bearer, Some(body), REPEAT_LIMIT)
             .map_err(|second| {
-                if is_no_usable_answer(&second) || settles_the_first(&second, keeps_answer) {
+                // After a first answer that the removal is stored, no refusal
+                // can deny it.
+                let settled = settles_the_first(&second, own_removal) && !is_stored(&first);
+                if settled || done(&second) {
                     second
                 } else {
-                    // This refusal doesn't say whether the first request counted.
-                    first
+                    Failure::Transport
                 }
             })
     }
@@ -179,6 +183,12 @@ impl Http {
     }
 }
 
+/// Whether the service says that it has stored the removal, and that only a later
+/// step failed.
+fn is_stored(failure: &Failure) -> bool {
+    matches!(failure, Failure::Refusal { code, .. } if code == "removal_conflict")
+}
+
 /// Whether the service may have acted on a signed request that ended like this.
 /// It answers `removal_conflict`, and most refusals with a 5xx status, also when
 /// only a step after the decision failed.
@@ -186,20 +196,21 @@ fn is_no_usable_answer(failure: &Failure) -> bool {
     match failure {
         Failure::Transport | Failure::Invalid(_) => true,
         Failure::Refusal { code, status, .. } => {
-            code == "removal_conflict" || (*status >= 500 && code != "activation_pending")
+            is_stored(failure) || (*status >= 500 && code != "activation_pending")
         }
     }
 }
 
 /// Whether this refusal of the repeat also says that the first request didn't
 /// count. The service gives these only after it has looked for the stored answer
-/// of the challenge; any other one can come before that.
-fn settles_the_first(refusal: &Failure, keeps_answer: bool) -> bool {
+/// of the challenge; any other one can come before that. It forgets its answer to
+/// a device's removal of itself when the challenge expires.
+fn settles_the_first(refusal: &Failure, own_removal: bool) -> bool {
     let Failure::Refusal { code, .. } = refusal else {
         return false;
     };
     match code.as_str() {
-        "challenge_expired" | "challenge_spent" => keeps_answer,
+        "challenge_expired" | "challenge_spent" => !own_removal,
         "signature_invalid"
         | "sequence_exhausted"
         | "enrollment_conflict"
@@ -334,7 +345,7 @@ pub(crate) fn submit_enrollment_action(
             &format!("{path}/{action}"),
             Some(token),
             &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
-            true,
+            false,
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
@@ -414,7 +425,7 @@ pub(crate) fn submit_removal_action(
             &format!("{path}/{action}"),
             Some(token),
             &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
-            true,
+            false,
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
@@ -565,12 +576,13 @@ pub(crate) fn removal_list(http: &Http, token: &str) -> Result<Vec<RemovalView>,
     }
 }
 
+/// `None` means that the service has stored the removal without finishing it.
 fn self_revoke(
     http: &Http,
     device: &DeviceKeypair,
     account: &str,
     input: impl std::io::BufRead,
-) -> Result<RemovalView, Failure> {
+) -> Result<Option<RemovalView>, Failure> {
     let own_id = device.public().to_hex();
     let own_ed = device
         .require_cloud_signing_key()
@@ -587,11 +599,12 @@ fn self_revoke(
             "v1/device/removals/self",
             None,
             &json!({"challenge_id":c.challenge_id,"signature":sign(device, &transcript)?}),
-            false,
+            true,
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
-            other => return other.map(|r| r.value.removal),
+            Err(e) if is_stored(&e) => return Ok(None),
+            other => return other.map(|r| Some(r.value.removal)),
         }
     }
     unreachable!()
@@ -774,6 +787,10 @@ pub(crate) fn daemon_remove(
         removal_action(&http, &token, &device, &view, "cancel", input).map_err(cli_error)?
     } else if params.target.as_deref() == Some(&device.public().to_hex()) {
         let view = self_revoke(&http, &device, &identity.account_id, input).map_err(cli_error)?;
+        let Some(view) = view else {
+            // The caller looks once more whether the removal is finished.
+            return Ok(json!({"state":"retiring"}));
+        };
         // Only a finished removal of exactly this computer ends its sign-in.
         if view.state == "removed"
             && view.kind == "revoke"
