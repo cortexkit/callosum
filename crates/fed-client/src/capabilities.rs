@@ -75,21 +75,35 @@ pub async fn update_device_capabilities(
     capabilities: &[String],
 ) -> Result<(), CapabilitiesError> {
     validate_capabilities(capabilities).map_err(|_| CapabilitiesError::BadRequest)?;
-    let url = capabilities_url(&config.control_url)?;
+    #[derive(Serialize)]
+    struct Update<'a> {
+        capabilities: &'a [String],
+    }
+    put(
+        capabilities_url(&config.control_url)?,
+        device_token,
+        &Update { capabilities },
+    )
+    .await
+}
+
+/// Replace something in this device's own registry row. Every such route gives
+/// the same answers.
+pub(crate) async fn put(
+    url: Url,
+    device_token: &str,
+    update: &impl Serialize,
+) -> Result<(), CapabilitiesError> {
     let client = http_client_builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
         .map_err(|_| CapabilitiesError::Transport)?;
-    #[derive(Serialize)]
-    struct Update<'a> {
-        capabilities: &'a [String],
-    }
     let mut reply = client
         .put(url)
         .bearer_auth(device_token)
-        .json(&Update { capabilities })
+        .json(update)
         .send()
         .await
         .map_err(|_| CapabilitiesError::Transport)?;
@@ -138,7 +152,7 @@ pub(crate) fn device_route_url(control_url: &str, path: &str) -> Option<Url> {
     Some(url)
 }
 
-fn parse_reply(status: u16, body: &[u8]) -> Result<(), CapabilitiesError> {
+pub(crate) fn parse_reply(status: u16, body: &[u8]) -> Result<(), CapabilitiesError> {
     use CapabilitiesError::*;
 
     if status == 426 {

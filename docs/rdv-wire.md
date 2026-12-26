@@ -654,6 +654,23 @@ Replies (normative). Every body is a JSON object, and a client decodes on
 There is no 403, 413 or 429 on this route. A client treats any other status,
 or a body that is not one of these, as a transport fault and retries later.
 
+#### 3.5.1 Renaming the device
+
+`PUT /v1/device/name` with `Authorization: Bearer <device_token>` and body
+`{"name":"<name>"}` changes the name in the caller's own registry row. As in
+§3.5, the caller is the device that the token names, and the request can't name
+another one. The service keeps the name given at enrollment (§3.1) until this
+request changes it. A name that a device only says elsewhere, for example in the
+`device_name` of a peer hello, never reaches the account.
+
+The name has 1 to 64 UTF-8 bytes, no control characters and no `|`. The client
+sends it in Unicode's composed form (NFC). The current name is accepted again.
+
+The replies are those of §3.5: `200` with `{"ok":true}`, and the same refusals
+with the same meaning. `bad_request` also answers a name that breaks the rule
+above, and a body with another or a missing member. Real exchanges are in
+`test-vectors/device-name-put-v1/`.
+
 ### 3.6 Approval before a new computer gets access
 
 **Lifecycle.** Clients that read the pending response ship before the service
@@ -2740,4 +2757,4 @@ escapes.
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
 | r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). A full account refuses a device with 409 `enroll_limit` or, for a computer pair, `key_limit` (§3.6). `relay_open` got rate limits of its own (§6.6), and a computer sends `connect_request` only to paired devices (§6.2). |
 | r7 | The service proves an account's signing key at the enrollment: `account_key_certificate` behind the header `CK-Account-Key: 1`, and the client's checks (§2.2, §3.3). |
-| r7, later amendments | The capability `approval-rows-v1`, and the rule that new values in the lists of joins and removals go only to programs that announced a capability for them (§3.6). |
+| r7, later amendments | The capability `approval-rows-v1`, and the rule that new values in the lists of joins and removals go only to programs that announced a capability for them (§3.6). The route with which a device changes its name, which computers already used (§3.5.1). |

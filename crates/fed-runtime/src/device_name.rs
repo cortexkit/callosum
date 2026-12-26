@@ -1,5 +1,6 @@
 //! This computer's device-token-authenticated registry rename.
 
+use cortexkit_fed_client::device_name::{checked_device_name, DeviceNameUpdate, DEVICE_NAME_PATH};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -38,20 +39,14 @@ impl Rename {
 
 /// The name as the account service takes it, or why it can't take it.
 pub fn checked_name(name: &str) -> Result<String, ErrorBody> {
-    let name = fed_core::rdv::to_nfc(name);
     // Rust strings only contain Unicode scalar values. The JSON decoder and
     // the CLI's UTF-8 conversion reject unpaired surrogates before this check.
-    if name.is_empty()
-        || name.len() > 64
-        || name.contains('|')
-        || name.chars().any(char::is_control)
-    {
-        return Err(refused(
+    checked_device_name(name).map_err(|_| {
+        refused(
             "invalid_name",
             "device name must be 1 to 64 UTF-8 bytes with no control characters or |",
-        ));
-    }
-    Ok(name)
+        )
+    })
 }
 
 pub(crate) async fn handle(context: &Context, params: Value) -> HandlerOutcome {
@@ -95,13 +90,13 @@ fn name_request(
     device_token: &str,
     rename: &Rename,
 ) -> Result<RequestBuilder, ErrorBody> {
-    let url = device_update_url(control_url, "/v1/device/name")
+    let url = device_update_url(control_url, DEVICE_NAME_PATH)
         .map_err(|error| ErrorBody::new(FAILED, error))?;
     Ok(device_update_client()
         .map_err(|error| ErrorBody::new(UNAVAILABLE, error.to_string()))?
         .put(url)
         .bearer_auth(device_token)
-        .json(&json!({"name": rename.name})))
+        .json(&DeviceNameUpdate { name: &rename.name }))
 }
 
 async fn put_name(control_url: &str, device_token: &str, rename: &Rename) -> Result<(), ErrorBody> {

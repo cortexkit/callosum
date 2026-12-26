@@ -19,6 +19,7 @@ pub mod approvals;
 pub mod capabilities;
 pub mod control;
 mod coordinator;
+pub mod device_name;
 /// Shared dial and hello mechanisms for hosts that own their session driver.
 pub mod dial;
 pub mod enrollment;

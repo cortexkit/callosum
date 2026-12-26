@@ -31,6 +31,14 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
     (headers, body)
 }
 
+pub(crate) fn header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+    headers
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim())
+}
+
 fn config(listener: &TcpListener) -> RendezvousConfig {
     let address = listener.local_addr().unwrap();
     RendezvousConfig {
@@ -41,12 +49,14 @@ fn config(listener: &TcpListener) -> RendezvousConfig {
     }
 }
 
-async fn reply(
+/// Answer the one request of `call`, and return its result with the headers and
+/// the body that arrived.
+pub(crate) async fn answer_once<T, F: std::future::Future<Output = T>>(
     status: u16,
     headers: &str,
     body: &str,
-    capabilities: &[String],
-) -> (Result<(), CapabilitiesError>, String, Vec<u8>) {
+    call: impl FnOnce(RendezvousConfig) -> F,
+) -> (T, String, Vec<u8>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = config(&listener);
     let server = async {
@@ -59,15 +69,22 @@ async fn reply(
         stream.write_all(response.as_bytes()).await.unwrap();
         request
     };
-    let (result, (headers, body)) = timeout(GUARD, async {
-        tokio::join!(
-            update_device_capabilities(&config, "mock.Device-Token", capabilities),
-            server
-        )
+    let (result, (headers, body)) = timeout(GUARD, async { tokio::join!(call(config), server) })
+        .await
+        .unwrap();
+    (result, headers, body)
+}
+
+async fn reply(
+    status: u16,
+    headers: &str,
+    body: &str,
+    capabilities: &[String],
+) -> (Result<(), CapabilitiesError>, String, Vec<u8>) {
+    answer_once(status, headers, body, |config| async move {
+        update_device_capabilities(&config, "mock.Device-Token", capabilities).await
     })
     .await
-    .unwrap();
-    (result, headers, body)
 }
 
 #[tokio::test]
@@ -85,13 +102,7 @@ async fn capabilities_put_sends_the_exact_replacement() {
             headers.lines().next(),
             Some("PUT /v1/device/capabilities HTTP/1.1")
         );
-        let header = |name: &str| {
-            headers
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
-                .map(|(_, value)| value.trim())
-        };
+        let header = |name| header(&headers, name);
         assert_eq!(header("authorization"), Some("Bearer mock.Device-Token"));
         assert_eq!(header("content-type"), Some("application/json"));
         assert_eq!(body, expected.as_bytes());
