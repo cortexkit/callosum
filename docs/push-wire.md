@@ -2450,7 +2450,8 @@ continue to use named sharing switches.
 - `callosum.device_access_watch {fingerprint}` sends the read body as its first
   notice, then a full body whenever it changes.
 - `callosum.device_access_preview {fingerprint, revision, changes}` returns
-  `{also_on, also_off, refused}` without writing anything.
+  `{also_on, also_off, refused, asks}` without writing anything. `asks` is true
+  if this change would ask you to verify it's you.
 - `callosum.device_access_save {fingerprint, revision, request_id, changes}`
   returns `{access: <read body>, refused}`.
 - `callosum.device_access_reset {fingerprint, revision, request_id}` returns
@@ -2510,14 +2511,24 @@ catalog after the update.
 `{module, surface, name}`. An unresolved requirement has `surface: null`.
 `refused` entries also have a `reason`. Save applies accepted changes and
 returns the refused ones; an entirely refused save does not advance revision.
-Save and reset do not prompt. The [local access change setting](#local-access-change-setting)
-applies to saves that enable access and resets that can restore access by
-removing a saved restriction. After a successful write, reusing a request ID
-returns the first response unchanged, even if the request revision is now
-stale. Replay records are kept for 24 hours, at most 64 per device. A stale
-revision on preview or a non-replayed write returns `fed_conflict` with the
-message `this device's access changed; read it again`. Use a watched revision
-or read again; the error has no revision field.
+Save and reset ask you to verify it's you before widening access, including
+when a saved change can restore access to actions that aren't available now.
+A change that only takes access away doesn't ask. A mixed change asks once
+and names the actions it turns on, including their requirements. A reset asks
+whether to restore everything that was switched off. The
+[local access change setting](#local-access-change-setting) is checked first for
+a widening request. After a successful write, reusing a request ID returns the
+first response unchanged without another question, even with a stale revision.
+Replay records are kept for 24 hours, at most 64 per device.
+
+A stale revision on preview or a non-replayed write returns `fed_conflict`
+with the message `this device's access changed; read it again`. The write also
+returns that error without making changes if a new catalog would turn on an
+action the question didn't cover. Use a watched revision or read again; the
+error has no revision field. A decline, missing confirmation surface, or
+expired question uses [the same refusal as other trust edits](#why-a-confirmation-is-missing),
+without a typed-confirmation token. See the
+[confirmation examples](../test-vectors/device-access-v1.6/README.md).
 
 Catalog, profile, pairing and choice changes wake the watch; intermediate
 updates can coalesce. Unpair and re-pair clear choices and replay, but an old
@@ -4061,8 +4072,8 @@ it.
 | `callosum.device_access_read` | Direct caller | Never federated |
 | `callosum.device_access_watch` | Direct caller | Never federated |
 | `callosum.device_access_preview` | Direct caller | Never federated |
-| `callosum.device_access_save` | Direct caller, no prompt | Never federated |
-| `callosum.device_access_reset` | Direct caller, no prompt | Never federated |
+| `callosum.device_access_save` | Direct caller; operator confirmation when widening access | Never federated |
+| `callosum.device_access_reset` | Direct caller; operator confirmation when widening access | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |

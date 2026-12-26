@@ -290,7 +290,7 @@ async fn assert_fixed_vault_actions(class: DeviceClass) {
     let fingerprint = key.fingerprint();
     let runtime = &runtime;
     let handle = |method, params| async move {
-        let reply = device_access::handle_value(
+        let reply = device_access::handle_with_test_approval(
             Some(runtime),
             Some(&subc_protocol::Principal::Direct),
             &serde_json::json!({"method":method,"params":params}),

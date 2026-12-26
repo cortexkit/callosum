@@ -453,17 +453,17 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: device_access::PREVIEW.into(),
-                    description: Some("Preview related operation changes before saving.".into()),
+                    description: Some("Preview related operation changes and whether they ask for approval.".into()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
                     name: device_access::SAVE.into(),
-                    description: Some("Save changes to a paired phone or app's operation access.".into()),
+                    description: Some("Save a paired phone or app's operation access; widening it requires operator approval.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
                     name: device_access::RESET.into(),
-                    description: Some("Restore a paired phone or app's default operation access.".into()),
+                    description: Some("Restore default operation access; widening it requires operator approval.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2243,6 +2243,8 @@ impl ModuleHandler for FedModuleHandler {
                     caller.as_ref(),
                     &request.value,
                     allow_widening,
+                    self.state.module_handle.get(),
+                    &ctx,
                 )
                 .await
             }

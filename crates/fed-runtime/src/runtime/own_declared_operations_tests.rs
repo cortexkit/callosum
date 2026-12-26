@@ -280,7 +280,7 @@ impl SwitchPeer {
     }
 
     async fn inventory(&self) -> Value {
-        let result = device_access::handle_value(
+        let result = device_access::handle_with_test_approval(
             Some(&self.runtime),
             Some(&subc_protocol::Principal::Direct),
             &json!({"method":device_access::READ, "params":{"fingerprint":self.harness.peer_public.fingerprint()}}),
@@ -308,7 +308,7 @@ impl SwitchPeer {
     async fn set_tool(&self, name: &str, enabled: bool) {
         let revision = self.choices().revision;
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        let result = device_access::handle_value(
+        let result = device_access::handle_with_test_approval(
             Some(&self.runtime),
             Some(&subc_protocol::Principal::Direct),
             &json!({"method":SAVE, "params":{"fingerprint":self.harness.peer_public.fingerprint(),
@@ -622,8 +622,13 @@ async fn what_went_off_with_its_group_stays_off_when_the_module_moves_it() {
         let runtime = &p.runtime;
         async move {
             let direct = subc_protocol::Principal::Direct;
-            let reply =
-                device_access::handle_value(Some(runtime), Some(&direct), &request, true).await;
+            let reply = device_access::handle_with_test_approval(
+                Some(runtime),
+                Some(&direct),
+                &request,
+                true,
+            )
+            .await;
             let HandlerOutcome::Response(body) = reply else {
                 panic!("{reply:?}");
             };
@@ -804,7 +809,7 @@ async fn device_access_switch_also_withdraws_profile_share_connection_access() {
         .is_ok());
 
     let revision = p.choices().revision;
-    let result = device_access::handle_value(Some(&p.runtime), Some(&subc_protocol::Principal::Direct), &json!({"method":SAVE,
+    let result = device_access::handle_with_test_approval(Some(&p.runtime), Some(&subc_protocol::Principal::Direct), &json!({"method":SAVE,
         "params":{"fingerprint":p.harness.peer_public.fingerprint(),"revision":revision,"request_id":"share-off",
             "changes":[{"module":"remote","surface":"management","name":"usage.get","enabled":false}]}
     }), true).await;
@@ -1138,7 +1143,7 @@ async fn device_access_folder_browse_session_vectors() {
         .unwrap()
         .unwrap()
         .revision;
-    let result = device_access::handle_value(
+    let result = device_access::handle_with_test_approval(
         Some(&runtime),
         Some(&subc_protocol::Principal::Direct),
         &json!({"method":SAVE,"params":{"fingerprint":harness.peer_public.fingerprint(),

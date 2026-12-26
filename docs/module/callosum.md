@@ -389,6 +389,8 @@ Turning a switch on asks for your approval. Turning it off doesn't.
 - A phone that proves it runs a release build also gets the app operations that
   your local modules declare. Only the computer (through the desktop app or
   `ck`), never the device the switch limits, can turn optional ones off or back on.
+  Turning actions back on or restoring defaults that give more access asks you
+  to verify it's you. Turning them off doesn't ask.
 - That phone's share sheet works by itself, too: sending a photo or a link into a
   chat needs no permission group. What counts is that the phone proved the
   genuine app when you paired it.
@@ -651,7 +653,8 @@ effect:
   `pair --computer`, and confirming a remote pairing;
 - recording a verified phone release build with `pair --qr --attest`;
 - setting a missing device class with `roster set-class`;
-- adding access for a verified device with `expose add` or `peer set-profile`;
+- adding access for a verified device with `expose add` or `peer set-profile`,
+  or turning actions back on for a phone or app;
 - adding access for devices that another computer will add with `expose add`
   or `remote-pair set-profile`;
 - turning a sharing switch on;

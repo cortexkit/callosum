@@ -1000,7 +1000,7 @@ async fn reviewed_connector_declarations_use_phone_routes_and_keep_switches() {
 
     let fingerprint = harness.peer_public.fingerprint();
     let direct = Some(&subc_protocol::Principal::Direct);
-    let result = device_access::handle_value(
+    let result = device_access::handle_with_test_approval(
         Some(&runtime),
         direct,
         &json!({"method":device_access::READ, "params":{"fingerprint":fingerprint}}),
@@ -1053,7 +1053,7 @@ async fn reviewed_connector_declarations_use_phone_routes_and_keep_switches() {
     assert_eq!(retry["code"], "fed_not_ready");
 
     seed_catalog_hub(&shared).await.unwrap();
-    let saved = device_access::handle_value(Some(&runtime), direct, &json!({"method":device_access::SAVE, "params":{
+    let saved = device_access::handle_with_test_approval(Some(&runtime), direct, &json!({"method":device_access::SAVE, "params":{
         "fingerprint":fingerprint, "revision":access["revision"], "request_id":"connectors-off",
         "changes":[{"module":CONNECTOR_MODULE, "surface":"management", "name":CONNECTOR_LIST, "enabled":false},
                    {"module":CONNECTOR_MODULE, "surface":"management", "name":CONNECTOR_WATCH, "enabled":false}]
