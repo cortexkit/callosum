@@ -395,6 +395,35 @@ fn hub_generation_tie_break_and_late_lower_generation_converge() {
     assert_eq!(f.shared.store.hub_read().unwrap().unwrap(), higher);
 }
 
+/// The highest number wins, so a computer that sends the largest one would fix the
+/// hub for good: nobody could choose again, not even after unpairing it.
+#[test]
+fn hub_choice_that_jumps_is_ignored_and_a_person_can_still_choose() {
+    let peer = peer();
+    for known in [0, 7] {
+        let f = crate::sharing::tests::setup(peer);
+        if known != 0 {
+            receive(&f, peer, announcement(A, known, B));
+        }
+        let before = f.shared.store.hub_read().unwrap();
+        let mut hub_watch = f.shared.store.management_signals.subscribe_hub();
+        hub_watch.mark_unchanged();
+        for jump in [i64::MAX as u64, known + 1_000_001] {
+            receive(&f, peer, announcement(A, jump, A));
+            assert_eq!(f.shared.store.hub_read().unwrap(), before, "{jump}");
+        }
+        assert!(!hub_watch.has_changed().unwrap());
+        assert_eq!(joined(&f, peer), known != 0, "a jump agrees on nothing");
+
+        let farthest = announcement(A, known + 1_000_000, A);
+        receive(&f, peer, farthest.clone());
+        assert_eq!(f.shared.store.hub_read().unwrap(), Some(farthest));
+        assert!(f.shared.store.hub_set(Some(B), B, None).unwrap());
+        let chosen = f.shared.store.hub_read().unwrap().unwrap();
+        assert_eq!(chosen.choice.generation, known + 1_000_001);
+    }
+}
+
 #[test]
 fn hub_is_learned_state_and_is_not_restored_by_trust_import() {
     let peer = peer();
