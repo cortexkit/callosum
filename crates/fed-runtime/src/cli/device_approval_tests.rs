@@ -2729,7 +2729,7 @@ async fn daemon_action_revocation_and_repeated_expiry_refuse_without_extra_renew
 }
 
 #[tokio::test]
-async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
+async fn daemon_enrollment_guides_a_still_signed_in_computer_and_resumes_with_the_known_key() {
     let dir = Dir::new();
     let (device, key, public) = install_keys(&dir);
     let ready = view(&device, "active");
@@ -2747,13 +2747,24 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
         ),
     );
     let installed_token = credential.device_token.clone();
-    let server = Server::new(vec![
-        Step::get(&path(""), status(&ready)),
-        Step::post(&path("/proof/challenge"), &challenge),
-        Step::post(&path("/collect"), EnrollmentSuccess::Active(credential)).check(
-            signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
-        ),
-    ]);
+    let collect =
+        |reply| {
+            [
+                Step::get(&path(""), status(&ready)),
+                Step::post(&path("/proof/challenge"), &challenge),
+                Step::post(&path("/collect"), EnrollmentSuccess::Active(reply)).check(
+                    signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
+                ),
+            ]
+        };
+    let mut reset = credential.clone();
+    reset.account_signing_key = AccountSigningKeyPair::from_seed("reset-key", [8; 32]).pin();
+    let server = Server::new(
+        collect(reset)
+            .into_iter()
+            .chain(collect(credential.clone()))
+            .collect(),
+    );
     let pending_path = rdv_pending::pending_path(&dir.credential());
     // Write the historical format, not bytes emitted by the new serializer.
     let raw = serde_json::to_vec(&json!({
@@ -2763,6 +2774,10 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
     .unwrap();
     atomic_replace(&pending_path, &raw).unwrap();
     let source = dir.secrets();
+    let previous = crate::rdv_renew::tests::token(&device, 1_900_000_000_000);
+    source
+        .publish_sign_in(previous.clone(), credential.account_signing_key)
+        .unwrap();
     let context = Arc::new(
         crate::secret_ops::Context::new(
             source.clone(),
@@ -2774,6 +2789,20 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
         )
         .unwrap(),
     );
+    let refused = context
+        .handle(
+            crate::secret_ops::ENROLL,
+            Some(&subc_protocol::Principal::Direct),
+            json!({"resume":true}),
+        )
+        .await;
+    assert!(
+        matches!(refused, subc_client_rs::HandlerOutcome::Error { ref code, ref message }
+        if code == "fed_operation_failed" && message.contains("This computer is still signed in, so it can't accept a new key. Stop and ask for help.")
+            && !message.contains("accept-new-key")),
+        "{refused:?}"
+    );
+    assert_eq!(source.token().unwrap(), previous);
     let reply = context
         .handle(
             crate::secret_ops::ENROLL,
@@ -2800,7 +2829,7 @@ async fn daemon_enrollment_resumes_pre_cutover_pending_record_and_installs() {
     );
     assert!(!pending_path.exists());
     assert!(!enrollment_transition_path(&dir.credential()).exists());
-    assert_eq!(server.finish(), 3);
+    assert_eq!(server.finish(), 6);
 }
 
 type RemovalLookupPark = (PathBuf, Box<dyn FnOnce() + Send>);

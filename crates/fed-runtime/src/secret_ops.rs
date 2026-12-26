@@ -66,7 +66,7 @@ struct EmptyParams {}
 enum OperationError {
     Failed(String),
     AccountKeyUnproven,
-    AccountKeyMismatch,
+    AccountKeyMismatch(&'static str),
     DeviceTokenKeyMismatch,
     Unconfirmed,
 }
@@ -293,11 +293,13 @@ impl Context {
                 message: crate::signing_keys::UNPROVEN_MESSAGE.into(),
                 detail: json!({"reason": crate::signing_keys::UNPROVEN}),
             },
-            Ok(Err(OperationError::AccountKeyMismatch)) => HandlerOutcome::ErrorWithDetail {
-                code: "fed_operation_failed".into(),
-                message: crate::pair_join::KEY_CHANGED.into(),
-                detail: json!({"reason": "account_key_mismatch"}),
-            },
+            Ok(Err(OperationError::AccountKeyMismatch(message))) => {
+                HandlerOutcome::ErrorWithDetail {
+                    code: "fed_operation_failed".into(),
+                    message: message.into(),
+                    detail: json!({"reason": "account_key_mismatch"}),
+                }
+            }
             Ok(Err(OperationError::Unconfirmed)) => {
                 crate::device_approvals::unconfirmed("fed_operation_failed")
             }
@@ -313,7 +315,7 @@ impl Context {
     }
 
     async fn run_enrollment_operation(
-        &self,
+        self: &Arc<Self>,
         operation: &str,
         params: Value,
     ) -> Result<Value, OperationError> {
@@ -326,6 +328,20 @@ impl Context {
             let _: EmptyParams = serde_json::from_value(params).map_err(decode)?;
             crate::cli::device_approval::daemon_withdraw(self).await
         };
+        if matches!(&result, Err(error) if error.kind == crate::cli::CliErrorKind::AccountKeyMismatch)
+        {
+            let context = Arc::clone(self);
+            let message =
+                crate::blocking::run_blocking("account key mismatch guidance", move || {
+                    crate::pair_join::account_key_mismatch_message(&context)
+                })
+                .await;
+            if let Ok(message) = message {
+                return Err(OperationError::Failed(format!(
+                    "account_key_mismatch: {message}"
+                )));
+            }
+        }
         result.map_err(|error| {
             if error.is_account_key_unproven() {
                 OperationError::AccountKeyUnproven
@@ -367,7 +383,9 @@ impl Context {
                         pinned_account == account && pin != params.account_signing_key
                     })
                 {
-                    return Err(OperationError::AccountKeyMismatch);
+                    return Err(OperationError::AccountKeyMismatch(
+                        crate::pair_join::account_key_mismatch_message(self),
+                    ));
                 }
                 self.secrets
                     .publish_sign_in(params.device_token, params.account_signing_key)?;
@@ -755,7 +773,9 @@ mod login_tests {
         let result = login(&token, &pin).await;
         assert!(
             matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }
-            if code == "fed_operation_failed" && message == crate::pair_join::KEY_CHANGED
+            if code == "fed_operation_failed" && message.ends_with(
+                "This computer is still signed in, so it can't accept a new key. Stop and ask for help.")
+                && !message.contains("accept-new-key")
                 && detail["reason"] == "account_key_mismatch"),
             "{result:?}"
         );
@@ -786,6 +806,16 @@ mod login_tests {
                 "device_token": token,
                 "pin_digest": cortexkit_fed_client::credential_pin_digest(&account, &pin),
             })
+        );
+        // After the service actually ends the sign-in, the kept pin still
+        // prevents replacement, but there is now a command that can help.
+        assert!(source.sign_out_removed_computer(&token));
+        let result = login(&token, kept).await;
+        assert!(
+            matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }
+            if code == "fed_operation_failed" && message.contains("run ck callosum join accept-new-key")
+                && detail["reason"] == "account_key_mismatch"),
+            "{result:?}"
         );
     }
 }
