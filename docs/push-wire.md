@@ -1383,10 +1383,13 @@ return `fed_bad_request`.
 
 The reply is `{"self":{"machine_id":"…","fingerprint":"…","name":"…"},
 "computers":[{"machine_id":"…","fingerprint":"…","name":"…"}]}`. `self` is
-always present and uses the local daemon machine id recorded by Connected Devices,
-the serving computer fingerprint and the same optional name as
-`identity_read.account_name`. If there is no recorded local identity or machine
-id yet, the read returns `fed_not_ready`.
+always present and uses the local daemon machine id recorded by Connected Devices
+and the serving computer fingerprint. Its `name` is the one from
+`identity_read.account_name`. Without that, for example when the computer has never
+been in an account, it's the system's computer name, the same one that a phone gets
+with the code on the screen. It's omitted if there's neither, and always when Callosum
+is older than 0.1.2 and the computer has no name in an account. If there is no recorded
+local identity or machine id yet, the read returns `fed_not_ready`.
 
 `computers` contains effectively verified, paired computers with a machine id
 bound at pairing. Tombstoned pairings and computers with no bound id are omitted.

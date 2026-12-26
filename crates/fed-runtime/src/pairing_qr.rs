@@ -276,17 +276,25 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
     )
 }
 
-fn computer_name() -> String {
-    let mut name = safe_label(
-        &hostname::get()
-            .ok()
-            .and_then(|name| name.into_string().ok())
-            .unwrap_or_else(|| "Computer".into()),
-    );
+/// The name that the system has for this computer. A phone gets it with the code on the
+/// screen, and pages on this computer show it as long as there's no name in an account.
+pub fn system_computer_name() -> Option<String> {
+    shown_system_name(&hostname::get().ok()?.into_string().ok()?)
+}
+
+fn shown_system_name(hostname: &str) -> Option<String> {
+    // macOS adds the ending for the local network; it isn't part of the name.
+    let mut name = safe_label(hostname.strip_suffix(".local").unwrap_or(hostname));
     while name.len() > 64 {
         name.pop();
     }
-    name
+    // Every computer has these.
+    let says_nothing = ["", "localhost", "localhost.localdomain"].contains(&name.as_str());
+    (!says_nothing).then_some(name)
+}
+
+fn computer_name() -> String {
+    system_computer_name().unwrap_or_else(|| "Computer".into())
 }
 
 impl PairingQr {
@@ -1010,6 +1018,23 @@ mod tests {
     }
     use crate::runtime::qr_pairing_tests::Fixture;
     use fed_core::pairing::{derive_psk, typed_words_audit_hash, QrPayload};
+
+    #[test]
+    fn the_systems_name_counts_only_if_it_names_this_computer() {
+        let shown = shown_system_name;
+        assert_eq!(shown("Adas-Laptop.local").as_deref(), Some("Adas-Laptop"));
+        assert_eq!(shown("web.example.com").as_deref(), Some("web.example.com"));
+        assert_eq!(shown(&"n".repeat(70)), Some("n".repeat(64)));
+        for nameless in [
+            "",
+            "localhost",
+            "localhost.localdomain",
+            ".local",
+            "\u{200b}",
+        ] {
+            assert_eq!(shown(nameless), None, "{nameless:?}");
+        }
+    }
 
     fn setup(f: &Fixture) -> Arc<PairingQr> {
         f.store

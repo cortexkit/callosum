@@ -2301,6 +2301,7 @@ impl ModuleHandler for FedModuleHandler {
                             .as_ref()
                             .map(|runtime| runtime.peer_connection(peer))
                     },
+                    fed_module::pairing_qr::system_computer_name(),
                 )
                 .await
             }

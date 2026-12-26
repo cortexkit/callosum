@@ -22,6 +22,58 @@ fn request(params: Value) -> Value {
     json!({"method":OPERATION,"params":params})
 }
 
+/// The read on a computer whose system has no name for it.
+async fn handle_value(
+    store: Arc<FedStore>,
+    keypair: Option<&DeviceKeypair>,
+    caller: Option<&Principal>,
+    value: &Value,
+    connection: impl Fn(PublicKey) -> Option<Connection> + Send + 'static,
+) -> HandlerOutcome {
+    super::handle_value(store, keypair, caller, value, connection, None).await
+}
+
+#[tokio::test]
+async fn this_computer_has_a_name_without_an_account_too() {
+    let fixture = Fixture::new();
+    let own = fixture.local.public();
+    fixture
+        .store
+        .record_machine_id(&MachineId::from_bytes([0x11; 16]))
+        .unwrap();
+    let own_name = || async {
+        let system_name = Some("studio".to_owned());
+        let caller = Some(&Principal::Direct);
+        let value = request(json!({}));
+        let store = Arc::clone(&fixture.store);
+        let local = Some(&*fixture.local);
+        let reply =
+            super::handle_value(store, local, caller, &value, not_started, system_name).await;
+        response(reply)["self"]["name"].clone()
+    };
+    assert_eq!(own_name().await, "studio");
+
+    let binding = fixture.store.qr_account_binding().unwrap().unwrap();
+    fixture
+        .store
+        .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+            &[(own, &[][..], None, None, false)],
+            2,
+            &[],
+            &[(own, "Home Desk")],
+            Some(&binding),
+            &[],
+            Some(own),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        own_name().await,
+        "Home Desk",
+        "the account's name comes first"
+    );
+}
+
 fn response(outcome: HandlerOutcome) -> Value {
     match outcome {
         HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),

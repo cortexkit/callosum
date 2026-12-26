@@ -106,6 +106,7 @@ pub async fn handle_value(
     caller: Option<&Principal>,
     value: &Value,
     connection: impl Fn(PublicKey) -> Option<Connection> + Send + 'static,
+    system_name: Option<String>,
 ) -> HandlerOutcome {
     let Some(members) = Members::of(caller) else {
         // Preserve the published refusal for existing callers.
@@ -149,7 +150,9 @@ pub async fn handle_value(
         own: Computer {
             machine_id: own_id,
             fingerprint: own_key.fingerprint(),
-            name: resolve_account_name(Some(store), own_key).await,
+            name: resolve_account_name(Some(store), own_key)
+                .await
+                .or(system_name),
             verified_by_person: None,
             introduced_by: None,
             same_account: None,
