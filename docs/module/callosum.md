@@ -1160,8 +1160,11 @@ devices still connect directly. Nothing needs to change; you can set
 - Run `ck callosum devices`. A paired device that was removed from your account
   appears there and has no access here. A removed device that is
   enrolling again appears there, too, and needs pairing again.
-- A device that got a new key (a reinstall, a wiped store or a new computer)
-  is a new device. Pair it again, then remove the old key with
-  `ck callosum roster retire`.
+- A device that got a new key (a reinstall, a wiped store, a new phone or a new
+  computer) is a new device. Pair it again, then unpair the old one with
+  `ck callosum unpair <device>`. If both have the same name, the command shows
+  their fingerprints; run it again with the old one's. If `ck callosum devices
+  list` still shows the old one, take it out of your account, too (see "Remove a
+  device").
 - Check the health summary for a reason that applies to every device, such as
   the vault or the network.

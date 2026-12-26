@@ -523,3 +523,22 @@ fn the_commands_beside_a_new_device_are_accepted() {
     drop(store);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// The old phone or computer is still paired when a person reads this advice.
+/// `ck callosum roster retire` only deletes a leftover key, and refuses the key of a
+/// device that is still paired.
+#[test]
+fn the_page_says_to_unpair_a_device_that_was_replaced() {
+    let page = include_str!("../../../../docs/module/callosum.md");
+    let advice = page
+        .split("\n- ")
+        .find(|item| item.starts_with("A device that got a new key"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for command in ["ck callosum unpair <device>", "ck callosum devices list"] {
+        assert!(advice.contains(command), "{command}: {advice}");
+    }
+    assert!(!advice.contains("roster retire"), "{advice}");
+}
