@@ -128,7 +128,7 @@ pub(super) fn is_superseded_removal(
 ///
 /// A row of the account's list can end the removal at the same time. It takes the mark off under
 /// this gate and tells the task afterwards, so the task hears of the end last. If it was first,
-/// there is nothing left to tell.
+/// there is nothing left to tell, unless the store says now that a removal counts.
 pub(super) fn end_removed_peer(
     store: &FedStore,
     peers: &StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>,
@@ -144,7 +144,7 @@ pub(super) fn end_removed_peer(
     let gate = router.tombstone_gate(pubkey);
     let _guard = crate::lock_poison::lock(&gate);
     if !admission.is_tombstoned() {
-        if !store.rdv_is_tombstoned(pubkey).unwrap_or(true) {
+        if !store.rdv_is_tombstoned(pubkey).unwrap_or(false) {
             return;
         }
         admission.close_tombstone_admission();

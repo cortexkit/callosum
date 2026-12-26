@@ -488,6 +488,22 @@ async fn a_peer_that_comes_online_during_a_dial_does_not_restart_it() {
     waiting.end();
 }
 
+/// The dialer couldn't read whether the peer was removed. It asks the store
+/// again half a minute later and goes on.
+#[tokio::test(start_paused = true)]
+async fn after_a_failed_read_the_dialer_asks_the_store_again() {
+    let mut waiting = Waiting::new("gate-failed", true).await;
+    let (request, _) = waiting.asks().await;
+    crate::blocking::fault::arm_panic("manager turn gate lookup");
+    Waiting::refuse(request);
+    let (_request, waited) = waiting.asks().await;
+    let pauses = Duration::from_secs(30)..Duration::from_secs(33);
+    assert!(pauses.contains(&waited), "{waited:?}");
+    let removed = waiting.runtime.tombstoned_for_test(waiting.peer);
+    assert_eq!(removed, Some(false));
+    waiting.end();
+}
+
 /// The service lets a computer ask for a relay ten times at once and then every
 /// six seconds, for all its peers together. It says when to ask again. That
 /// neither waits for the peer's own pause nor makes that one longer.

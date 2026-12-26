@@ -1600,14 +1600,16 @@ impl RendezvousRuntime {
         // Close both creation windows without nesting the peer-map and gate
         // locks: transient publication covers a failed append; durable lookup
         // covers a successful append whose transient gate was already cleared.
+        // A failed lookup marks nothing, because nobody would take that mark
+        // off. The peer's task and every new connection ask the store again.
         let tombstoned = self.router.transiently_tombstoned(peer.public_key)
             || match self.shared.store.rdv_is_tombstoned(peer.public_key) {
                 Ok(tombstoned) => tombstoned,
                 Err(error) => {
                     tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
                         %error,
-                        "tombstone lookup after peer insertion failed; refusing peer");
-                    true
+                        "tombstone lookup after peer insertion failed; the peer's task asks again");
+                    false
                 }
             };
         if tombstoned {
@@ -4474,7 +4476,8 @@ impl RendezvousRuntime {
 /// durable supersession watermark.
 ///
 /// Returns whether a removal of the device still counts. What can't be read or
-/// compared counts, and its refusal stays.
+/// compared counts, and its refusal stays. A failed read makes no refusal where
+/// there was none: this also runs when no removal has come.
 fn reconcile_tombstone_inner(
     store: &FedStore,
     peers: &Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
@@ -4485,16 +4488,7 @@ fn reconcile_tombstone_inner(
         Ok(value) => value,
         Err(error) => {
             tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
-                "tombstone reconciliation lookup failed; refusal remains active");
-            if let Some((admission, control)) = peers
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .get(&pubkey)
-                .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()))
-            {
-                admission.close_tombstone_admission();
-                control.send_terminal(PeerControl::Tombstone);
-            }
+                "tombstone reconciliation lookup failed; a refusal remains active");
             return true;
         }
     };

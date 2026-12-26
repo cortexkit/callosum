@@ -925,6 +925,7 @@ impl ConnectionManager {
 
             let peer = self.peer();
             let peer_name = peer.name.clone();
+            let mut unreadable = false;
             let membership_status = match self.turn_gate_async().await {
                 TurnGate::Tombstoned => {
                     self.cancel_pending_connections().await;
@@ -973,6 +974,17 @@ impl ConnectionManager {
                     }
                     continue;
                 }
+                TurnGate::Unreadable if active.is_none() => {
+                    self.wait_for_readable_store(&mut active, &mut dormant)
+                        .await;
+                    continue;
+                }
+                // The session was let in by an answer that did come. Every new
+                // connection asks the store once more before it is let in.
+                TurnGate::Unreadable => {
+                    unreadable = true;
+                    PeerMembershipStatus::Allowed
+                }
                 TurnGate::Membership(status) => status,
             };
             if membership_status != PeerMembershipStatus::Allowed {
@@ -983,7 +995,9 @@ impl ConnectionManager {
                     PeerMembershipStatus::Allowed => unreachable!("allowed status handled above"),
                     PeerMembershipStatus::Unpaired => "unpaired",
                     PeerMembershipStatus::Removed => health::TUNNEL_TOMBSTONED,
-                    PeerMembershipStatus::Refused => FED_SUSPENDED_BYE,
+                    PeerMembershipStatus::Refused | PeerMembershipStatus::Unreadable => {
+                        FED_SUSPENDED_BYE
+                    }
                 };
                 self.runtime
                     .shared
@@ -1109,6 +1123,7 @@ impl ConnectionManager {
                 drain_deadline,
                 &self.link.admission,
                 ) => event,
+                () = sleep(TOMBSTONED_BACKOFF), if unreadable => continue,
             };
             match event {
                 ActiveEvent::Prepared(joined) => {
@@ -1203,20 +1218,25 @@ impl ConnectionManager {
         &self.runtime.peer
     }
 
-    pub(super) fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+    /// Whether the peer was removed. `None` if the store can't say.
+    fn read_tombstone(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> Option<bool> {
         if admission.is_tombstoned() {
-            return true;
+            return Some(true);
         }
         match store.rdv_is_tombstoned(peer.public_key) {
-            Ok(tombstoned) => tombstoned,
+            Ok(tombstoned) => Some(tombstoned),
             Err(e) => {
                 tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
                     name = %peer.name, error = %e,
                     "tombstone lookup for a peer failed");
-                // Fail closed: a lookup error must never admit a possibly-revoked peer.
-                true
+                None
             }
         }
+    }
+
+    pub(super) fn is_tombstoned(store: &FedStore, peer: &Peer, admission: &PeerAdmission) -> bool {
+        // Fail closed: a lookup error must never admit a possibly-revoked peer.
+        Self::read_tombstone(store, peer, admission).unwrap_or(true)
     }
 
     pub(super) async fn is_tombstoned_async(
@@ -1248,21 +1268,56 @@ impl ConnectionManager {
         let roster = Arc::clone(&self.runtime.shared.roster);
         #[cfg(test)]
         count_manager_blocking_hop();
-        // A failed lookup answers Tombstoned, the same fail-closed answer a
-        // tombstone-read store error gives inside it.
+        // What memory knows counts first. A failed lookup is no answer, neither
+        // a store error inside it nor a panic of its task.
         run_blocking("manager turn gate lookup", move || {
-            if Self::is_tombstoned(&store, &peer, &admission) {
-                TurnGate::Tombstoned
-            } else if roster.restore_unconfirmed(peer.public_key) {
-                TurnGate::RestoreUnconfirmed
-            } else {
-                TurnGate::Membership(PeerAdmission::membership_status_with_store(
-                    &store, &peer, &admission, origin,
-                ))
+            let tombstoned = Self::read_tombstone(&store, &peer, &admission);
+            if tombstoned == Some(true) {
+                return TurnGate::Tombstoned;
+            }
+            if roster.restore_unconfirmed(peer.public_key) {
+                return TurnGate::RestoreUnconfirmed;
+            }
+            if tombstoned.is_none() {
+                return TurnGate::Unreadable;
+            }
+            match PeerAdmission::membership_status_with_store(&store, &peer, &admission, origin) {
+                PeerMembershipStatus::Unreadable => TurnGate::Unreadable,
+                status => TurnGate::Membership(status),
             }
         })
         .await
-        .unwrap_or(TurnGate::Tombstoned)
+        .unwrap_or(TurnGate::Unreadable)
+    }
+
+    /// The store couldn't say whether the peer may connect, and there is no
+    /// session. Wait before it is asked again. A connection that comes meanwhile
+    /// is closed, but the store is asked at once then, so that the peer's next
+    /// one doesn't wait for this pause.
+    async fn wait_for_readable_store(
+        &mut self,
+        active: &mut Option<ActivePeerSession>,
+        dormant: &mut Option<DormantPeerState>,
+    ) {
+        let left = dormant
+            .as_ref()
+            .map(|state| state.deadline.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            let _ = dormant.take();
+            self.partition_dormant("dormant reconnect grace elapsed")
+                .await;
+            return;
+        }
+        let pause = left.map_or(TOMBSTONED_BACKOFF, |left| left.min(TOMBSTONED_BACKOFF));
+        tokio::select! {
+            () = sleep(pause) => {}
+            Some(connection) = self.runtime.accepted_rx.recv() => drop(connection),
+            Some(command) = self.runtime.control_rx.recv() => {
+                self.apply_control(command, active, dormant).await;
+            }
+            // The next turn sees the shutdown first.
+            () = self.runtime.shared.shutdown.cancelled() => {}
+        }
     }
 
     pub(super) async fn dial_admitted_async(

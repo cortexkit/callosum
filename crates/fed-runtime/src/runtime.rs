@@ -962,6 +962,8 @@ enum PeerMembershipStatus {
     /// The account doesn't list the device any more.
     Removed,
     Refused,
+    /// Nothing in memory refuses the device, and its stored row couldn't be read.
+    Unreadable,
 }
 
 /// How long a live profile reload waits for a retiring peer's sessions to
@@ -1207,6 +1209,10 @@ enum TurnGate {
     /// Restored by a trust import and not yet listed by a signed account
     /// registry snapshot or paired again; refused new sessions.
     RestoreUnconfirmed,
+    /// The store couldn't say whether the device was removed or is still
+    /// paired. That is no removal: an open session stays, and nothing new is
+    /// let in until the store answers.
+    Unreadable,
     Membership(PeerMembershipStatus),
 }
 
