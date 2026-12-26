@@ -7,8 +7,9 @@
 //!
 //! The store therefore has an id, and a small file beside the store names it. The id changes at
 //! each start for serving, whenever the account takes a device away, and whenever a pairing is
-//! ended here. A copy from before such a change has an id that the file doesn't name. The file names the old and the new id before the
-//! store takes the new one, so a crash at any moment leaves the store with a named id.
+//! ended here. A copy from before such a change has an id that the file doesn't name. The file
+//! names the old and the new id before the store takes the new one, so a crash at any moment
+//! leaves the store with a named id.
 //!
 //! The id is none of the store's older ones. Earlier versions of this program renew the ledger
 //! epoch at each start without knowing the file, and an epoch can't change while sessions are open.
