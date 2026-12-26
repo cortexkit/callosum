@@ -1308,9 +1308,9 @@ paired again after a restore. When the daemon starts on a computer that is
 definitely not signed in to an account (rendezvous is off in its settings, or
 no device sign-in is recorded), no account can have removed anything from it,
 so it releases every restored device and logs each one. A sign-in it cannot
-read, for example because the vault does not answer, keeps the devices held. An
-older copy of the store on a computer that was in an account before is the
-exception described below.
+read, for example because the vault does not answer, keeps the devices held. A
+computer from which an account has ever removed a device is the exception described
+below.
 
 The same hold applies if somebody put an older copy of `store.db` in the store's
 place. The store has an id that changes at each start and whenever the account
@@ -1323,9 +1323,11 @@ if the whole folder is put back from a backup, the file and the journal are as o
 as the store, and nothing shows that it's an older copy.
 
 The file also remembers whether an account has ever removed a device from this
-computer. If it has, an older copy stays held on a computer that is signed out as
-well, at this start and every later one, because the copy may be from before the
-computer joined that account. Sign in, so that the account's list releases the
+computer. If it has, the devices of an older copy stay held on a computer that is
+signed out as well, at this start and every later one, because the copy may be from
+before the computer joined that account. The same goes for a trust import into a
+folder that has the file. An import into a folder without it, for example on a new
+computer, knows of no removal and releases as described above. Sign in, so that the account's list releases the
 devices, or pair them again as described above. Pairing with another computer needs
 the sign-in, too. A computer from which no account ever removed a
 device releases them as described above. If the file can't be read, it counts as if

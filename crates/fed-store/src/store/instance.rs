@@ -14,8 +14,8 @@
 //! They leave this id alone, so a store that one of them served meanwhile is still the same.
 //!
 //! The file also remembers whether an account has ever removed a device here. A computer that is
-//! signed out gets no list that could release the devices of a copy, and only if no account ever
-//! removed one is it safe to trust them without a list.
+//! signed out gets no list that could release the devices of a copy or of a trust import, and only
+//! if no account ever removed one is it safe to trust them without a list.
 use super::*;
 
 /// Kept in the enrollment state table. A copy from before this version has no id.
@@ -58,7 +58,7 @@ fn read_file(store_dir: &Path) -> std::io::Result<Option<NamedInstances>> {
 
 /// Whether the file says that an account removed a device here. One that can't be understood may
 /// have said so, and then no device may come back without a list.
-fn removed_devices_noted(store_dir: &Path) -> bool {
+pub(super) fn removed_devices_noted(store_dir: &Path) -> bool {
     match read_file(store_dir) {
         Ok(named) => named.is_some_and(|named| named.account_removed_devices),
         Err(_) => true,
