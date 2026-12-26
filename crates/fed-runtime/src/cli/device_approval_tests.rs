@@ -4283,7 +4283,7 @@ mod join_flow {
                     .unwrap(),
             }
             secrets.store().set_sign_in_fields(&kept).unwrap();
-            // As at a start.
+            // Load the credential again, as the program does at its start.
             secrets.initialize_credential(&h._dir.credential()).unwrap();
         }
 

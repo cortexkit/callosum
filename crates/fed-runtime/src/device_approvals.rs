@@ -171,7 +171,7 @@ pub(crate) struct PendingList {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnreadableRow {
     pub(crate) kind: &'static str,
-    /// If at least that was in its place.
+    /// The id of the request, if the entry had one.
     pub(crate) id: Option<String>,
 }
 

@@ -940,7 +940,7 @@ fn a_vault_that_went_back_takes_the_newer_value() {
             None => {
                 assert_eq!(written, conflict, "{case}");
                 assert_ne!(now.clone().unwrap().0, b"newer", "{case}");
-                // It stays one at the next try, too.
+                // The next try is refused as well.
                 assert_eq!(
                     backend.write(DEVICE_TOKEN, b"newer", false),
                     conflict,
