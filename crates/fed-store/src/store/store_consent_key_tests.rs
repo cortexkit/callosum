@@ -196,6 +196,84 @@ fn consent_key_voucher_backfill_uses_the_latest_allowed_audit_for_each_device() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Record that `confirmer` added the app here.
+fn added_by(store: &FedStore, app: PublicKey, confirmer: PublicKey) {
+    let generation = sql_integer(current_counter(store, app)).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO remote_pair_grants
+                     (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+                 VALUES (?1, ?2, ?3, 0)",
+                rusqlite::params![app.to_hex(), generation, confirmer.to_hex()],
+            )
+        })
+        .unwrap();
+}
+
+/// Two computers may add apps here. One of them must not replace the key of an app that
+/// the other one added: it would confirm things here in the name of that app.
+#[test]
+fn a_computer_vouches_only_for_the_apps_that_it_added() {
+    use fed_core::approval_key::{Outcome, Refusal, State};
+    let dir = temp_dir("consent-key-vouch-origin");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [added, by_code, adder, other] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for (peer, class) in [
+        (added, "app"),
+        (by_code, "app"),
+        (adder, "computer"),
+        (other, "computer"),
+    ] {
+        pair_as(&path, peer, class);
+    }
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    for computer in [adder, other] {
+        allow_vouching(&store, computer);
+    }
+    added_by(&store, added, adder);
+    let vouch = |computer, app: PublicKey, byte: Option<u8>| {
+        let key =
+            byte.map(|byte| crate::approval_public_key::ApprovalKey::parse(&key(byte)).unwrap());
+        let outcome = store.approval_key_vouch(
+            computer,
+            current_counter(&store, computer),
+            [1; 16],
+            *app.as_bytes(),
+            key.as_ref(),
+            || true,
+        );
+        match outcome.unwrap().unwrap() {
+            Outcome::Stored { state, .. } => Ok(state),
+            Outcome::Refused(refusal) => Err(refusal),
+        }
+    };
+    let has = |app| {
+        let key = store.consent_key_status(app, current_counter(&store, app));
+        key.unwrap().unwrap().map(|key| key.as_bytes().to_vec())
+    };
+
+    assert_eq!(vouch(other, added, Some(9)), Err(Refusal::NotAllowed));
+    assert_eq!(has(added), None);
+    assert_eq!(vouch(adder, added, Some(1)), Ok(State::Registered));
+    for byte in [Some(9), Some(1), None] {
+        assert_eq!(vouch(other, added, byte), Err(Refusal::NotAllowed));
+    }
+    assert_eq!(has(added), Some(key(1).to_vec()));
+    assert_eq!(vouch(adder, added, Some(2)), Ok(State::Replaced));
+
+    // Nobody recorded who added an app that was paired by code here.
+    assert_eq!(vouch(other, by_code, Some(3)), Ok(State::Registered));
+    assert_eq!(vouch(adder, by_code, Some(4)), Err(Refusal::NotAllowed));
+    assert_eq!(has(by_code), Some(key(3).to_vec()));
+    assert_eq!(vouch(other, by_code, Some(4)), Ok(State::Replaced));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic() {
     let dir = temp_dir("consent-key-voucher-permission");
@@ -226,7 +304,9 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
     };
     let key = crate::approval_public_key::ApprovalKey::parse(&key(1)).unwrap();
     let fingerprint = crate::approval_public_key::key_fingerprint(key.as_bytes());
+    // Each time as the computer that added the app: only that one may.
     let vouch = |peer| {
+        added_by(&store, app, peer);
         store
             .approval_key_vouch(
                 peer,
@@ -346,6 +426,7 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
 
     let retired_key = crate::approval_public_key::ApprovalKey::parse(&self::key(3)).unwrap();
     assert!(permission(second, true).unwrap());
+    added_by(&store, app, second);
     assert!(store
         .approval_key_vouch(
             second,
