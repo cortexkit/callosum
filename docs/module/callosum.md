@@ -86,8 +86,9 @@ ck account login --pair
 You sign in once, in the browser, with GitHub, Google, Apple or a passkey. That adds
 the computer to your account and to Connected Devices. On a server without a screen,
 choose to show the link and open it on another device. Unless it's the first device in
-your account, the computer then shows a 12-digit code and waits until you approve it on
-one of your other devices (see "Approve a new device joining your account").
+your account, the computer then shows a 12-digit code. You can approve it on one of
+your other devices (see "Approve a new device joining your account"). If nobody
+answers, it joins after 48 hours. Cancel it if you don't know it.
 
 If the command stops halfway, run it again; it goes on with the same request.
 
@@ -358,8 +359,8 @@ run `ck setup --uninstall` on the old computer now.
   device, sign in once more with `ck account human-token --output <file>`, then add
   `--account-file <file>` and delete the file afterwards. The command shows that
   device's name and platform. Either way, it asks you to retype a 12-digit code.
-  If your account requires approval, the removal then waits until another of your
-  computers approves it. To stop a pending removal, run `ck callosum devices
+  If your account requires approval, another of your computers can approve it.
+  If nobody answers, it's removed after 48 hours. To stop a pending removal, run `ck callosum devices
   removal-cancel <id>`.
 
 The removal stays on record; see "Security". To add a removed computer again, run
@@ -428,8 +429,8 @@ a hub's data to another computer, use `ck hub move`.
 
 ### Approve a new device joining your account
 
-When your account requires approval, a new device waits until one of your
-existing devices approves it.
+When your account requires approval, one of your existing devices can approve a
+new device. If nobody answers, it joins after 48 hours. Cancel it if you don't know it.
 
 - In the desktop app, open **Computers**, then **Device approvals**. Pick the
   request and press **Approve**, or **Cancel request** if you didn't start it.
@@ -441,7 +442,7 @@ existing devices approves it.
 Pending removals appear in the same list. Approve one with
 `ck callosum devices approve removal <id>` (or **Remove now** in the app), or
 refuse it with `ck callosum devices cancel removal <id>` (or
-**Cancel removal**).
+**Cancel removal**). If nobody answers, it's removed after 48 hours.
 
 ## Features
 
@@ -597,9 +598,10 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **Your modules, for paired devices.** A paired device can call only the
   tools and operations in its permission group, plus the operations of
   sharing switches that are on for it. Everything else is refused. Of
-  Credential Vault's operations, only a fixed set of approval and
-  sealed-secret operations can be given to a device, and only a device paired
-  as a `phone` may call them.
+  Credential Vault's operations, only a fixed set can be given to paired phones
+  and desktop apps. Both can call the approval and sealed-secret operations.
+  Package review, Sign-ins and keys, and reading secrets for phone alerts are
+  for phones only.
 - **Its own local operations.** Most of its local operations accept only you,
   through the `ck` command or the desktop app. A few accept only one specific
   module, such as Message Bus or Agent Coordination.
@@ -895,7 +897,8 @@ Default: `true`. Ask you to verify it's you on this computer when turning on or
 reapproving a sharing switch. Set it to `false` to turn on a switch without
 that check. Turning a switch off never asks. If a module adds operations to a
 switch that is already on, those operations still wait for you to reapprove
-the switch.
+the switch. Only Credential Vault's switch is different: its new operations
+count at once.
 
 ### `/devices/confirm_hub_change`
 

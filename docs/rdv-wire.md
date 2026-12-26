@@ -683,7 +683,8 @@ enrollment exists only over HTTP; it is never a hello or registry variant. No
 close code 4011 is introduced. Except for computer pairs, an active decision can
 be collected only when `access_ready` is true. A cancellation can still win
 before installation is acknowledged. An overdue pending enrollment remains
-pending.
+pending until the service decides it. After the wait, the service decides it
+automatically unless a hold prevents that decision.
 
 **Waiting client.** An enrollment token is a separate status and collection
 credential valid for seven days. It is never a device bearer and is never
