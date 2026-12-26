@@ -723,6 +723,69 @@ fn delete_saved_device_tx(
 /// (`paired_at_ms`), and every retirement up to then counts as known.
 pub(super) const KNOWN_RETIREMENTS: &str = "known_retirements";
 
+/// Kept in the enrollment state table: the highest version at which a roster row of each key was
+/// deleted. A new row of that key goes on counting from there. The runtime takes a lower version
+/// for an older state, so a new pairing that began at 1 again would be ignored by a runtime that
+/// hasn't noticed yet that the old row is gone.
+pub(super) const RETIRED_VERSIONS: &str = "retired_roster_versions";
+
+fn retired_versions(conn: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    // A command also works on a store from before this table.
+    if !table_exists(conn, "fed_enrollment_state")? {
+        return Ok(serde_json::json!({}));
+    }
+    Ok(super::enrollment::read_field(conn, RETIRED_VERSIONS)?
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({})))
+}
+
+/// Keep these versions of deleted rows, where they are higher than the kept ones.
+fn note_retired_versions<'a>(
+    conn: &rusqlite::Connection,
+    versions: impl IntoIterator<Item = (&'a str, u64)>,
+) -> rusqlite::Result<bool> {
+    let mut kept = retired_versions(conn)?;
+    let mut changed = false;
+    for (hex, version) in versions {
+        if kept[hex].as_u64().is_none_or(|kept| kept < version) {
+            kept[hex] = version.into();
+            changed = true;
+        }
+    }
+    if changed && table_exists(conn, "fed_enrollment_state")? {
+        super::enrollment::write_fields(conn, &[(RETIRED_VERSIONS, kept)])?;
+    }
+    Ok(changed)
+}
+
+/// Keep the version of a roster row that the caller deletes in the same transaction.
+pub(super) fn note_retired_version_tx(
+    tx: &rusqlite::Transaction<'_>,
+    peer_pubkey_hex: &str,
+) -> rusqlite::Result<()> {
+    let version: Option<u64> = tx
+        .query_row(
+            "SELECT roster_version FROM roster WHERE peer_pubkey_hex = ?1",
+            [peer_pubkey_hex],
+            |row| sql_unsigned(row, 0),
+        )
+        .optional()?;
+    note_retired_versions(tx, version.map(|version| (peer_pubkey_hex, version)))?;
+    Ok(())
+}
+
+/// The version of a new roster row for a key that has none.
+pub(super) fn first_roster_version(
+    conn: &rusqlite::Connection,
+    peer_pubkey_hex: &str,
+) -> rusqlite::Result<u64> {
+    retired_versions(conn)?[peer_pubkey_hex]
+        .as_u64()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))
+}
+
 /// All that a retirement line says about its key.
 fn retirement_line(roster_version_retired: u64, retired_at_ms: u64) -> serde_json::Value {
     serde_json::json!({
@@ -892,7 +955,19 @@ impl FedStore {
                 // tells them apart.
                 let mut known = known_retirements(tx)?;
                 let mut ended = Vec::new();
-                let mut changed = false;
+                // An earlier version of this program, or another copy of the store, didn't keep
+                // them here. The journal has a line for each.
+                let mut changed = note_retired_versions(
+                    tx,
+                    entries.iter().flatten().filter_map(|entry| match entry {
+                        RosterJournalEntry::Retire {
+                            peer_pubkey_hex,
+                            roster_version_retired,
+                            ..
+                        } => Some((peer_pubkey_hex.as_str(), *roster_version_retired)),
+                        RosterJournalEntry::Repair { .. } => None,
+                    }),
+                )?;
                 for (hex, line) in &retired {
                     if knows_retirement(known.get(*hex), line) {
                         continue;
@@ -1046,6 +1121,8 @@ pub(super) fn delete_roster_row_tx(
         super::consent_key::voucher_before(transaction, peer_pubkey_hex).map_err(store_error)?;
     delete_peer_projections_conn(transaction, peer_pubkey_hex)
         .map_err(|error| StoreError::Backend(format!("delete retired projections: {error}")))?;
+    note_retired_version_tx(transaction, peer_pubkey_hex)
+        .map_err(|error| StoreError::Backend(format!("keep the retired version: {error}")))?;
     transaction
         .execute(
             "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
@@ -1312,6 +1389,9 @@ pub(super) fn roster_cli_compare_and_grant_tx(
             .map_err(|error| StoreError::Backend(format!("conditional roster grant: {error}")))?
     } else if expected_roster_version == 0 {
         let ceremony_counter = next_ceremony_counter()?;
+        let first_version = first_roster_version(transaction, peer_pubkey_hex)
+            .and_then(sql_integer)
+            .map_err(|error| StoreError::Backend(format!("read the retired version: {error}")))?;
         transaction
             .execute(
                 "INSERT INTO roster
@@ -1323,7 +1403,7 @@ pub(super) fn roster_cli_compare_and_grant_tx(
                          NULL, NULL, NULL, NULL, NULL, ?3, 0, ?4, ?5)",
                 rusqlite::params![
                     peer_pubkey_hex,
-                    next_version,
+                    first_version,
                     expected_enrollment_id,
                     machine_id,
                     ceremony_counter,

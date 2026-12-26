@@ -608,6 +608,13 @@ impl World {
     fn pair(&mut self, computer: Computer, place: &str) {
         let (store, peer) = (self.store(), computer.key());
         let has_list = store.store.with_conn(bound).unwrap();
+        let retired = fs::read_to_string(self.journal_path())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|line| line["peer_pubkey_hex"] == peer.to_hex())
+            .filter_map(|line| line["roster_version_retired"].as_u64())
+            .max();
         if has_list {
             let window = code_window_in(store, Self::own(), peer);
             let allows = PairingAllows {
@@ -642,6 +649,11 @@ impl World {
                 .unwrap(),
                 "{place}"
             );
+        }
+        // The runtime takes a lower version of a row for an older one.
+        let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+        if let Some(retired) = retired {
+            assert!(version > retired, "{place}: {version} after {retired}");
         }
         let id = store
             .store
