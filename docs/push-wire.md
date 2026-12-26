@@ -1556,6 +1556,10 @@ another sign-in over the join.
   a join is already waiting (with `detail.enrollment_id`), when this computer is
   still in an account, and when the vault holds no key under that id, so `ck
   account` calls it before the sign-in page opens.
+  If a join is saved here, callosum asks the cloud about it once before it refuses.
+  A join that is over, for example because it was cancelled on another device, is
+  dropped as `join_status` does, and the call goes on. If the cloud doesn't answer,
+  the call returns `fed_target_unavailable`.
   If this computer has a credential, callosum first asks the cloud once whether
   it still counts, for at most 5 seconds. If the computer was removed or the
   account was deleted, this computer signs out of it and the call goes on. An
