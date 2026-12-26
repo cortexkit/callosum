@@ -253,8 +253,9 @@ the one in front of you. The two computers must already be paired.
 
 1. On the target, allow the computer in front of you to add devices:
    `ck callosum remote-pair allow <computer> --classes phone,app`. Use just
-   `phone` or `app` to allow one type. Without `--classes` it may add phones,
-   Alfonso and your other computers. `--off` takes the permission away.
+   `phone` or `app` to allow one type. This replaces what you allowed before; to
+   add a type and keep the others, use `--add-classes`. Without an option it may
+   add phones, Alfonso and your other computers. `--off` takes the permission away.
 2. On the computer in front of you, run `ck callosum remote-pair devices` to
    list devices you can add. Then run
    `ck callosum remote-pair add <target computer> <device>`.
@@ -918,9 +919,10 @@ You can also run each command as `ck-callosum <command>`, for example when
   adds an entry to a permission group, or removes one. `add` creates a group
   if it doesn't exist. The CortexKit service asks before adding access for verified
   devices. Removing the last entry leaves the group empty.
-- `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --off]`:
+- `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --add-classes <class,…> | --off]`:
   lets a paired computer add phones, desktop apps and your other computers to this
-  one, or only the classes you name. `--off` stops it.
+  one, or only the classes you name. `--add-classes` keeps what you allowed before.
+  `--off` stops it.
 - `ck callosum introduce <computer> <computer>`: pairs two computers with each
   other that are both paired with this one, without codes.
 - `ck callosum remote-pair devices`: lists the phones and desktop apps you can

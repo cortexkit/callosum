@@ -269,7 +269,8 @@ to allow: `ck callosum remote-pair set-profile --class phone --profile <group>`
 
 1. On the **target**, allow the confirming computer to confirm new devices:
    `ck callosum remote-pair allow <computer> --classes phone,app`. Use just
-   `phone` or `app` to allow one class. The list replaces the previous setting.
+   `phone` or `app` to allow one class. The list replaces the previous setting;
+   `--add-classes` adds to it.
    `ck callosum remote-pair allow <computer> --off` turns off both classes
    without unpairing any devices.
 2. On the **confirming computer**, run `ck callosum remote-pair devices` to
