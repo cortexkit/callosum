@@ -208,7 +208,7 @@ fn help_at_every_command_level_without_a_store() {
         ("remote-pair devices", &["devices"]),
         (
             "remote-pair set-profile",
-            &["--class", "--profile", "--clear", "--store"],
+            &["--class", "--profile", "--clear", "verify it's you"],
         ),
         ("roster", &["list", "retire", "set-class"]),
         ("roster list", &["--store"]),

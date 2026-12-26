@@ -901,7 +901,7 @@ async fn device_access_layers_conflict_replay_and_reset_vectors() {
     let refused = json!([{"target":operation_ref("unavailable"),"reason":"requires_unavailable"}]);
     assert_eq!(
         preview,
-        json!({"also_on":[],"also_off":[],"refused":refused})
+        json!({"also_on":[],"also_off":[],"refused":refused,"asks":false})
     );
     let revision = f.revision();
     assert_eq!(f.save("refused_enable", changes).await["refused"], refused);
