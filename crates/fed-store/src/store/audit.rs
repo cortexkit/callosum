@@ -219,8 +219,8 @@ struct WaitingAuditRows {
 }
 
 /// The right of one task to write what waits. If it is dropped unfinished (the
-/// write panicked, or the runtime shut down before the task ran), everybody who
-/// waits is let go, and the next rows start a new task.
+/// runtime shut down before the task ran, for example), everybody who waits is
+/// let go, and the next rows start a new task.
 struct AuditGroupTurn {
     groups: Arc<AuditGroups>,
     finished: bool,
@@ -245,7 +245,17 @@ impl AuditGroupTurn {
                 rows.extend(group.rows);
                 owners.push(group.written);
             }
-            store.append_audit_rows_or_each(&rows);
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.append_audit_rows_or_each(&rows);
+            }));
+            if written.is_err() {
+                // The rows that wait behind these belong to other sessions, so a
+                // panic must cost only the group that it happened in. Counted as
+                // a failed write, it shows in health like any other gap.
+                store.observe_audit_commit(false);
+                tracing::error!(target: "store", row_count = rows.len(),
+                    "the write of a group of audit rows panicked; rows of it are lost");
+            }
             // An owner may close the store as soon as it hears of its rows, so
             // this task must not keep it open any longer.
             drop(store);
