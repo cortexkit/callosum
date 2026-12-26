@@ -481,12 +481,14 @@ async fn removal(
 }
 
 /// Say after the removal of a computer that its account key isn't removed with it.
-/// The account keeps that key in a list of its own, and only computers have one.
+/// The account keeps that key in a list of its own, and only computers have one. This
+/// program can't see that list, and the key may be out already: the guide takes it
+/// out first.
 pub(super) fn say_account_key_stays(mut output: impl Write) -> Result<(), CliError> {
     writeln!(
         output,
-        "Its account key still works. Take that out, too: `ck account devices list`, then \
-         `ck account devices remove <key ID>`."
+        "This doesn't take out its account key. If you haven't done that yet: \
+         `ck account devices list`, then `ck account devices remove <key ID>`."
     )
     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
 }
@@ -910,11 +912,11 @@ mod tests {
         }
     }
 
-    /// The account key of a lost computer keeps working, so the person has to hear
-    /// about it. A phone and Alfonso, also on a computer, have none.
+    /// The account key of a lost computer keeps working until it's taken out itself, so
+    /// the person has to hear about it. A phone and Alfonso, also on a computer, have none.
     #[tokio::test]
     async fn only_the_removal_of_a_computer_names_the_way_to_its_account_key() {
-        const HINT: &str = "\nIts account key still works. Take that out, too: `ck account devices list`, then `ck account devices remove <key ID>`.\n";
+        const HINT: &str = "\nThis doesn't take out its account key. If you haven't done that yet: `ck account devices list`, then `ck account devices remove <key ID>`.\n";
         const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
         struct Refuses;
         impl PairOps for Refuses {

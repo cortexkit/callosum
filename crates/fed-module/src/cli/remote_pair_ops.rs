@@ -774,7 +774,7 @@ impl Selection {
     fn explain(&self, code: &str, retry_after: Option<u64>, fallback: &str) -> String {
         let text = match code {
             "fed_not_allowed" => format!(
-                "The target computer must allow this computer to confirm new devices of this class. Run on the target computer:\n  ck callosum remote-pair allow {} --add-classes {}",
+                "The target computer must allow this computer to confirm new devices of this class. Run on the target computer:\n  ck callosum remote-pair allow {} --add-classes {}\nIf it doesn't know --add-classes, update CortexKit there first.",
                 self.confirmer, self.class.as_str(),
             ),
             "fed_pairing_busy" => match retry_after {

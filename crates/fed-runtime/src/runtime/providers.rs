@@ -1090,9 +1090,9 @@ impl ProviderSet {
                     // the daemon refuses new registrations (`claim_unavailable`)
                     // and the next process registers these providers itself, so
                     // the failure is expected. Otherwise both callers retry: a
-                    // live session reconciles again and logs an error only once
-                    // its retries run out, and an away peer's stored catalog is
-                    // restored later. So a single failure is never an error.
+                    // live session reconciles again and logs an error after its
+                    // third try, and an away peer's stored catalog is restored
+                    // later. So a single failure is never an error.
                     if self.shared.shutdown.is_cancelled()
                         || self.shared.health.serving_drain().is_draining()
                     {

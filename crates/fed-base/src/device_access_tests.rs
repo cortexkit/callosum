@@ -332,8 +332,50 @@ fn a_group_that_is_off_keeps_what_joins_it_and_older_choices_get_todays_operatio
     // on goes on as before.
     let z_off = json!({"change":{"module":"m","surface":"management","name":"z","enabled":false}});
     let mut choices = older(json!([read(false), z_off, read(true)]));
-    assert!(!record_group_members(&joined.catalog, &mut choices));
+    assert!(record_group_members(&joined.catalog, &mut choices));
     assert_eq!(evaluate(&moved, &choices).enabled, names(&["a", "b", "n"]));
+}
+
+/// A group that is on takes nothing over that was off, also if both choices are older
+/// than the lists.
+#[test]
+fn an_older_group_that_is_on_does_not_switch_on_what_moves_into_it_later() {
+    let first = grouped(&[
+        ("a", Some("read")),
+        ("b", Some("read")),
+        ("o", Some("other")),
+    ]);
+    let moved = grouped(&[
+        ("a", Some("read")),
+        ("b", Some("other")),
+        ("n", Some("other")),
+        ("o", Some("other")),
+    ]);
+    let group =
+        |id: &str, enabled: bool| json!({"change":{"module":"m","group":id,"enabled":enabled}});
+    let b_off = json!({"change":{"module":"m","surface":"management","name":"b","enabled":false}});
+    for (history, today, later) in [
+        (
+            json!([group("read", false), group("other", true)]),
+            names(&["o"]),
+            names(&["n", "o"]),
+        ),
+        (
+            json!([b_off, group("other", true)]),
+            names(&["a", "o"]),
+            names(&["a", "n", "o"]),
+        ),
+    ] {
+        let mut choices: Vec<Choice> = serde_json::from_value(history.clone()).unwrap();
+        assert_eq!(evaluate(&first, &choices).enabled, today, "{history}");
+        assert!(record_group_members(&first.catalog, &mut choices));
+        assert_eq!(evaluate(&first, &choices).enabled, today, "{history}");
+        assert!(!record_group_members(&first.catalog, &mut choices));
+        assert_eq!(evaluate(&moved, &choices).enabled, later, "{history}");
+        // It's written down once. What joins the group later isn't its own.
+        record_group_members(&moved.catalog, &mut choices);
+        assert_eq!(choices[1].members, names(&["o"]), "{history}");
+    }
 }
 
 #[test]

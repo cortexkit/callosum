@@ -230,7 +230,8 @@ pub struct Choice {
     /// The operations that a group had when it was switched, and for one that is off
     /// also those that have joined it since. A module can move an operation to another
     /// group, and it must stay as the person left it. Empty means that nobody knows:
-    /// an earlier version saved the choice, or its module wasn't there.
+    /// an earlier version saved the choice, or its module wasn't there. Then
+    /// [`record_group_members`] fills it in as soon as the module is there.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     members: BTreeSet<Operation>,
 }
@@ -323,11 +324,17 @@ pub fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> 
 ///
 /// An operation that a later choice switched on again isn't added. A module that isn't
 /// in the catalog adds nothing, so a later catalog still can.
+///
+/// A group that an earlier version switched on has no operations noted. It gets those
+/// of today, once: without them it would seem to have had everything, and switch on
+/// again what its module moves into it.
 pub fn record_group_members(catalog: &Catalog, choices: &mut [Choice]) -> bool {
     let modules: BTreeSet<&str> = choices
         .iter()
         .filter_map(|choice| match &choice.change {
-            Change::Group(change) if !change.enabled => Some(change.module.as_str()),
+            Change::Group(change) if !change.enabled || choice.members.is_empty() => {
+                Some(change.module.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -356,26 +363,33 @@ pub fn record_group_members(catalog: &Catalog, choices: &mut [Choice]) -> bool {
     if members.is_empty() {
         return false;
     }
+    let in_group_now = |choice: &Choice| -> BTreeSet<Operation> {
+        members
+            .iter()
+            .filter(|(operation, member)| {
+                choice.change.matches(operation, member)
+                    && !choice.members.contains(*operation)
+                    && !choice.refused.contains(*operation)
+            })
+            .map(|(operation, _)| operation.clone())
+            .collect()
+    };
     let mut requested = Requested::new(&members);
     let mut joined: Vec<(usize, BTreeSet<Operation>)> = Vec::new();
+    let mut switched_on: Vec<(usize, BTreeSet<Operation>)> = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
         requested.apply(choice);
         for (_, operations) in &mut joined {
             operations.retain(|operation| !requested.on.contains(operation));
         }
         if choice.is_group_off() {
-            let operations = members
-                .iter()
-                .filter(|(operation, member)| {
-                    choice.change.matches(operation, member) && !choice.members.contains(*operation)
-                })
-                .map(|(operation, _)| operation.clone())
-                .collect();
-            joined.push((index, operations));
+            joined.push((index, in_group_now(choice)));
+        } else if matches!(choice.change, Change::Group(_)) && choice.members.is_empty() {
+            switched_on.push((index, in_group_now(choice)));
         }
     }
     let mut is_changed = false;
-    for (index, operations) in joined {
+    for (index, operations) in joined.into_iter().chain(switched_on) {
         is_changed |= !operations.is_empty();
         choices[index].members.extend(operations);
     }

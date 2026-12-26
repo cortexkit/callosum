@@ -659,7 +659,8 @@ impl RegistryState {
         }
     }
 
-    /// Add what has joined a device's switched-off groups in this catalog to its choices.
+    /// Add what the groups that a device's choices switched have in this catalog to those
+    /// choices, as far as they still need it.
     /// That changes nothing for the device now, so its revision stays.
     fn record_group_members(&mut self, store: &FedStore, key: PublicKey) -> Result<(), StoreError> {
         let Some(before) = self.device_choices.get(&key) else {
@@ -714,7 +715,7 @@ impl RegistryState {
 }
 
 impl PeerAdmission {
-    /// Take longer lists of what a group had when it was switched off. They change nothing
+    /// Take longer lists of what a group had when it was switched. They change nothing
     /// for the catalog that this device has now, so its calls and offers stay as they are.
     fn record_group_members(&self, before: &[Choice], after: &[Choice]) {
         let mut state = self.lock_state();

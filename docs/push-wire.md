@@ -2460,12 +2460,13 @@ by a change of a module's groups. An update of a module can move an operation to
 another group, take it out of all groups, or give the group another id. The
 operation then stays off, also in a group that is on, until somebody switches it
 on, or a group while it is in it. In the same way an operation that was switched on
-with its group stays on. A new operation follows the group that it arrives in. Two
+with its group stays on, unless it's moved into a group that was switched off after
+that. A new operation follows the group that it arrives in. Two
 choices aren't about single operations and follow what a module has at the
 moment: `{module}` and view-only. So an operation that is off only because its
 whole module was switched off comes on when it is moved to a group that was
 switched on after that. For a group that an earlier version of Connected Devices
-switched off, all this counts from the first time that the module is in the
+switched, all this counts from the first time that the module is in the
 catalog after the update.
 
 `requires`, `also_on`, `also_off` and `refused[].target` reference operations as
