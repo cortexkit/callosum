@@ -127,8 +127,8 @@ impl RendezvousRuntime {
             // What held up a change, such as another device's running call, ends
             // without a write to the store. So a change that isn't applied yet
             // is tried again by time, or it could wait for ever on a quiet
-            // computer, and at once when a device that left has ended. Without
-            // one, the watcher sleeps until the next signal.
+            // computer, and at once when a device that left has ended. While no
+            // change is left over, the watcher sleeps until the next signal.
             let mut retry_at: Option<tokio::time::Instant> = None;
             loop {
                 let due = retry_at.unwrap_or_else(tokio::time::Instant::now);

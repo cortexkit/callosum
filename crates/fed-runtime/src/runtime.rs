@@ -966,7 +966,8 @@ enum PeerMembershipStatus {
 /// close before it gives up; the next reload retries.
 const PROFILE_WITHDRAW_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The same for a peer that was already told to end before this reload began.
+/// How long a profile reload waits for a retiring peer that an earlier reload has
+/// already told to end.
 const PROFILE_WITHDRAW_AGAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 struct RendezvousPeerEntry {

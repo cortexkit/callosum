@@ -1329,7 +1329,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
             // requested port, so a misreported port is never published.
             let verified = assigned_port(router, internal_addr, assigned, observed_entries)
                 .await
-                .map_err(&failed)?;
+                .map_err(failed)?;
             tracing::info!(target: "wan-mapping", address = verified, error = %not_kept,
                 "moved the router mapping to another port");
             Ok(MapOutcome::kept(verified, GrantedLease::of(lease)))

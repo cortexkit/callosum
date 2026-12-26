@@ -539,8 +539,9 @@ async fn away_write_failure_leaves_the_process_running_and_is_made_up_for() {
     harness.cleanup();
 }
 
-/// The same when the stored row of a connected computer changes and its modules can't
-/// be stored again: they stay in use, and the next list is stored.
+/// The stored row of a connected computer changes, and its modules can't be stored
+/// again. They stay in use, no other device loses its connection, and the next list is
+/// stored.
 #[tokio::test]
 async fn a_module_list_that_cannot_be_stored_after_a_pairing_change_ends_no_connection() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
@@ -576,7 +577,11 @@ async fn a_module_list_that_cannot_be_stored_after_a_pairing_change_ends_no_conn
         .await
         .unwrap();
     assert_eq!(
-        harness.store.peer_catalog(peer).unwrap().map(|saved| saved.0),
+        harness
+            .store
+            .peer_catalog(peer)
+            .unwrap()
+            .map(|saved| saved.0),
         Some(body)
     );
     link.wait_for_provider_reconcile_quiescence().await;
