@@ -543,6 +543,15 @@ impl FleetCarrier {
         lease: &FleetLease,
         bucket: &dyn FleetBucket,
     ) -> Result<bool, String> {
+        #[cfg(test)]
+        {
+            let mut held_back = self.removals_held_back.subscribe();
+            while *held_back.borrow_and_update() {
+                let _ = held_back.changed().await;
+            }
+        }
+        let cut = self.followed_cut();
+        let mut expected = BTreeSet::new();
         let (store, fleet) = (self.store.clone(), lease.id.clone());
         let kept = run_blocking("read kept removals", move || store.fleet_removals(&fleet))
             .await
@@ -551,7 +560,10 @@ impl FleetCarrier {
         for (key, hash, verified) in kept {
             match self.hub_lacks(&key) {
                 Some(true) => {}
-                Some(false) => continue,
+                Some(false) => {
+                    expected.insert(key);
+                    continue;
+                }
                 // The next cut asks again.
                 None => return Ok(false),
             }
@@ -583,6 +595,10 @@ impl FleetCarrier {
                 Ok(()) | Err(BucketWriteError::DifferentBytes) => {}
                 Err(error) => return Err(error.to_string()),
             }
+            expected.insert(key);
+        }
+        if let Some(cut) = cut {
+            self.expect_removals(cut, expected);
         }
         Ok(true)
     }

@@ -285,7 +285,7 @@ impl Computer {
     }
 
     /// The other computer, which wasn't away, says that its records are on the hub.
-    fn others_answer(&self) {
+    pub(super) fn others_answer(&self) {
         let nonce = self.catching_up().unwrap()["nonce"].clone();
         self.write_line(ANSWER, &json!({ "nonce": nonce }).to_string());
     }

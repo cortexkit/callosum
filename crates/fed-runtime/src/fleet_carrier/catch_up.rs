@@ -56,7 +56,7 @@ pub(super) struct Footing {
 }
 
 impl Footing {
-    fn nonce(&self) -> Option<&str> {
+    pub(super) fn nonce(&self) -> Option<&str> {
         let state = self.standing.catching_up.as_ref()?;
         Some(&state.nonce)
     }

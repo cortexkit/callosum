@@ -5264,7 +5264,9 @@ current fleet. Connected Devices then sends it by these rules:
 - **While the computer is outside,** it is never sent, whatever you have answered.
 - **After a return** Connected Devices reads the whole record bucket afresh and sends it
   again, also if you heard it before. As always, you must have answered that reading's
-  revokes, denies, lifts and settings first.
+  revokes, denies, lifts and settings first. A revoke, deny or lift that this computer had kept
+  from an earlier hub, and that it puts back on this one, counts like one of the reading itself:
+  you must have answered it, too.
 - **After a return by a sign-in,** the reading counts only if the hub certainly has what the
   other computers did meanwhile. The hub alone can't say so. This computer's own hub is as old
   as the removal, and the owner of another hub can have been away as well. So the computer asks

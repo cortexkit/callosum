@@ -1,7 +1,7 @@
 //! Revokes, denies and lifts that this computer keeps for its whole group.
 
 use super::{
-    catch_up_tests::Computer,
+    catch_up_tests::{Computer, HOME},
     lanes_tests::{id, until},
     status_vectors_tests::{grant, list, revoke, PAYLOAD},
     *,
@@ -146,6 +146,43 @@ async fn a_forgery_neither_replaces_a_record_nor_takes_its_place() {
         Some(others),
         "it was there first"
     );
+    computer.stop().await;
+}
+
+/// The hub never gets it, so a returned computer must not wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_kept_forgery_doesnt_hold_up_caught_up_after_a_return() {
+    let mut computer = Computer::new();
+    computer.use_others_hub();
+    computer.remove(HOME);
+    computer.sign_in(HOME);
+    let stranger = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
+    let genuine = revoke(1, list(&[THIRD]), &"9".repeat(32));
+    let forged = revoke(2, list(&[THIRD]), &"9".repeat(32));
+    for (record, signer) in [(&genuine, &computer.device), (&forged, &stranger)] {
+        let container = signed(record, &computer.device, signer);
+        computer
+            .store()
+            .fleet_keep_removals(
+                FLEET,
+                &[crate::store::FleetRemoval {
+                    key: &key_of(record),
+                    hash: &fingerprint(&container),
+                    container: &container,
+                    is_checked: false,
+                }],
+            )
+            .unwrap();
+    }
+    computer.start();
+    computer.never_told("nobody has answered", 0).await;
+    computer.others_answer();
+    computer
+        .told_again("the hub has what it must have", 0)
+        .await;
+    computer.is_done().await;
+    assert!(computer.on_hub(&genuine).is_some());
+    assert_eq!(computer.on_hub(&forged), None);
     computer.stop().await;
 }
 
