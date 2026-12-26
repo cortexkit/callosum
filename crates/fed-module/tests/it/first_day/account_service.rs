@@ -327,7 +327,7 @@ struct Account {
 }
 
 impl Account {
-    /// A new id in the canonical form of a ULID.
+    /// A new id of 26 characters in the form of the service's ids (ULID).
     fn id(&mut self) -> String {
         self.ids += 1;
         format!("01KFHRST{:018}", self.ids)
@@ -601,8 +601,9 @@ impl Service {
         });
     }
 
-    /// Take a device into the account, tell the others, and answer as rdv-wire
-    /// §3.3 says.
+    /// Take a device into the account and tell the others. Returns the reply of
+    /// an active enrollment (rdv-wire §3.3): the device's token, the account's
+    /// key and the signed device list.
     fn admit(&self, account: &mut Account, new: NewMember, enrollment_id: String) -> Value {
         let now = now_ms();
         let expires = (now + 90 * DAY_MS).to_string();

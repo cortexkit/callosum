@@ -618,7 +618,7 @@ async fn everything_is_back(
 }
 
 /// An installation as it is before its first start: two empty folders, except
-/// for the four settings that a test computer has to change.
+/// for the few settings that a test computer has to change.
 fn install(service: &AccountService) -> PathBuf {
     let rig = unique_temp_dir("first-day");
     let _ = std::fs::remove_dir_all(&rig);
