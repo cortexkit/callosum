@@ -2568,16 +2568,8 @@ pub(super) fn rdv_is_tombstoned_conn(
 pub(super) fn current_account_tombstones_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<(PublicKey, LocalTombstoneRecord)>> {
-    let mut statement = conn.prepare(
-        "SELECT x25519_pubkey_hex FROM rdv_tombstones
-         UNION SELECT peer_pubkey_hex FROM rdv_tombstone_summary
-         UNION SELECT peer_pubkey_hex FROM rdv_tombstone_revision",
-    )?;
-    let keys = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut tombstones = Vec::new();
-    for key_hex in keys {
+    for key_hex in account_tombstone_keys_conn(conn)? {
         if let Some(record) = current_account_tombstone_conn(conn, &key_hex)? {
             let invalid = |reason: String| domain_error(StoreDomain::Tombstone, &reason);
             let key = PublicKey::from_hex(&key_hex)
@@ -2586,6 +2578,18 @@ pub(super) fn current_account_tombstones_conn(
         }
     }
     Ok(tombstones)
+}
+
+pub(super) fn account_tombstone_keys_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT x25519_pubkey_hex FROM rdv_tombstones
+         UNION SELECT peer_pubkey_hex FROM rdv_tombstone_summary
+         UNION SELECT peer_pubkey_hex FROM rdv_tombstone_revision",
+    )?;
+    let keys = statement.query_map([], |row| row.get(0))?.collect();
+    keys
 }
 
 fn current_account_tombstone_conn(

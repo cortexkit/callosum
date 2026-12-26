@@ -939,13 +939,31 @@ pub(super) fn hub_choices(inventory: &Value) -> Vec<Value> {
     devices
 }
 
+pub(super) fn chosen_hub_fingerprint(inventory: &Value) -> Option<&str> {
+    inventory["hub"]["fingerprint"]
+        .as_str()
+        .or_else(|| inventory["unpaired_hub"]["fingerprint"].as_str())
+}
+
+pub(super) fn say_hub_removal_warning(mut notices: impl Write, name: &str) -> Result<(), CliError> {
+    writeln!(
+        notices,
+        "{name} is your main computer. Without it your computers share no rooms, Fonso moves or memories. \
+         Run `ck hub move <a computer that stays>` first."
+    )
+    .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))
+}
+
 fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
     let mut lines = Vec::new();
-    if let Some(name) = inventory["unpaired_hub"]["name"].as_str() {
-        lines.push(format!(
-            "pair with {} to reach the hub",
-            fed_core::pairing::display_safe(name)
-        ));
+    let unpaired = &inventory["unpaired_hub"];
+    if let Some(name) = unpaired["name"].as_str() {
+        let name = fed_core::pairing::display_safe(name);
+        lines.push(match unpaired["reason"].as_str() {
+            Some("removed") => format!("Your main computer {name} was removed from your account. Run `ck hub move <this computer>`."),
+            Some("unpaired") => format!("Pair with {name} again, or run `ck hub move <this computer>`."),
+            _ => format!("pair with {name} to reach the hub"),
+        });
     }
     for device in hub_choices(inventory) {
         let fingerprint = device["fingerprint"].as_str().unwrap_or_default();
@@ -969,10 +987,7 @@ pub(super) fn hub_conflict_lines(inventory: &Value, fingerprint: &str) -> Option
         .find(|device| device["fingerprint"].as_str() == Some(fingerprint))?;
     let conflict = &device["hub_conflict"];
     let theirs = conflict["their_hub_fingerprint"].as_str()?;
-    let ours = inventory["hub"]["fingerprint"]
-        .as_str()
-        .or_else(|| inventory["unpaired_hub"]["fingerprint"].as_str())
-        .unwrap_or("<your hub fingerprint>");
+    let ours = chosen_hub_fingerprint(inventory).unwrap_or("<your hub fingerprint>");
     let computer = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(fingerprint));
     let paired_hub = devices
         .iter()

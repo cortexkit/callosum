@@ -4,7 +4,9 @@
 //! asks the operator to type `yes` rather than "Verify it's you", and `--yes`
 //! skips that question for non-interactive runs.
 
-use super::computer_pair::{ops_error, resolve_paired_device, PairOps};
+use super::computer_pair::{
+    chosen_hub_fingerprint, ops_error, resolve_paired_device, say_hub_removal_warning, PairOps,
+};
 use super::*;
 use std::io::{self, BufRead, IsTerminal, Write};
 
@@ -176,6 +178,9 @@ async fn unpair_with_ops(
             )
         })
         .map_err(write_error)?;
+    }
+    if chosen_hub_fingerprint(&inventory) == Some(fingerprint.as_str()) {
+        say_hub_removal_warning(&mut *notices, &name)?;
     }
     // Also with --yes, because nothing else says that these devices stay.
     if let Some(notice) = added_devices_notice(&added) {

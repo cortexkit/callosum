@@ -2019,11 +2019,14 @@ with whom it is paired. Samples are in
 [`test-vectors/introduce-v1`](../test-vectors/introduce-v1/README.md).
 
 When the stored choice names a computer that is not verified and paired here,
-`hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop"}`
-identifies the computer to pair with next. The name comes from the account's
-device list, falling back to the fingerprint. Otherwise `unpaired_hub` is
-omitted, including when a paired hub is only missing its TLS pin. See the
-[inventory examples](../test-vectors/hub-conflicts-v1/README.md).
+`hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop","reason":"never_paired"}`
+identifies that computer. The name comes from the account's device list, falling
+back to the fingerprint. `reason` is `removed` when the account removal still
+counts, `unpaired` when a local unpairing is recorded and no account removal
+counts, or `never_paired` when neither is recorded. `never_paired` also covers a
+pairing that ended before this version. Otherwise `unpaired_hub` is omitted,
+including when a paired hub is only missing its TLS pin. See the
+[inventory examples](../test-vectors/hub-conflicts-v1.3/README.md).
 
 Tunnel, carrier, transition time and live subscription count use the same
 `HealthState` entries as health.check. Tunnel values are `established`, `dormant`,

@@ -7,6 +7,7 @@ use std::sync::Mutex;
 struct FakeOps {
     calls: Mutex<Vec<(String, Value)>>,
     devices: Value,
+    hub: Value,
     unpair_reply: Result<Value, (String, String)>,
 }
 
@@ -15,6 +16,7 @@ impl FakeOps {
         Self {
             calls: Mutex::new(Vec::new()),
             devices,
+            hub: Value::Null,
             unpair_reply: Ok(serde_json::json!({})),
         }
     }
@@ -36,7 +38,9 @@ impl PairOps for FakeOps {
             .unwrap()
             .push((method.to_string(), params));
         match method {
-            "callosum.devices_read" => Ok(serde_json::json!({"devices": self.devices})),
+            "callosum.devices_read" => {
+                Ok(serde_json::json!({"devices": self.devices, "hub": self.hub}))
+            }
             "callosum.unpair" => self.unpair_reply.clone(),
             other => Err(("fed_bad_request".into(), format!("unexpected call {other}"))),
         }
@@ -453,6 +457,27 @@ fn devices_with_added_ones() -> Value {
 }
 
 const ADDED_NOTICE: &str = "It added Alfonso on laptop and Phone here. They stay paired. If you no longer trust them, unpair them too: ck callosum unpair <name>\n";
+
+#[tokio::test]
+async fn unpair_warns_about_the_chosen_hub_before_confirmation_and_with_yes() {
+    let mut ops = FakeOps::new(devices_with_added_ones());
+    ops.hub = serde_json::json!({"fingerprint": MAC_FP});
+    let warning = "Lost laptop is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n";
+
+    let (result, _, notices) = run_case(&ops, MAC_FP, false, false, true, "yes\n").await;
+    result.unwrap();
+    assert!(notices.ends_with(&format!("{warning}{ADDED_NOTICE}Type yes to unpair: ")));
+
+    let (result, output, notices) = run_case(&ops, MAC_FP, true, true, false, "").await;
+    result.unwrap();
+    assert_eq!(notices, format!("{warning}{ADDED_NOTICE}"));
+    let reply: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(reply["fingerprint"], MAC_FP);
+
+    let (result, _, notices) = run_case(&ops, PHONE_FP, true, false, false, "").await;
+    result.unwrap();
+    assert!(notices.is_empty());
+}
 
 /// The devices that a computer added stay paired when it is unpaired, so the
 /// person reads their names before answering.

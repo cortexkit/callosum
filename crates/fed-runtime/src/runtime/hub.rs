@@ -278,9 +278,11 @@ impl RendezvousRuntime {
                 let name = self
                     .hub_account_display_name(fingerprint)?
                     .unwrap_or_else(|| fingerprint.to_owned());
-                return Ok(
-                    json!({"hub": null, "unpaired_hub": {"fingerprint": fingerprint, "name": name}}),
-                );
+                let reason = self.shared.store.hub_unpaired_reason(fingerprint)?;
+                return Ok(json!({
+                    "hub": null,
+                    "unpaired_hub": {"fingerprint": fingerprint, "name": name, "reason": reason},
+                }));
             }
             return Ok(json!({"hub": null}));
         }
