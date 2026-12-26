@@ -204,67 +204,39 @@ fn epochs_persist_and_each_roster_fact_or_verification_transition_advances() {
     let other = DeviceKeypair::generate().unwrap().public();
     let store = FedStore::open(&descriptor).unwrap();
     let mut facts = attributes();
-    let encoded =
-        |facts: &FederatedAttributes, verified| serde_json::to_string(&(facts, verified)).unwrap();
-    assert_eq!(
+    let epoch = |store: &FedStore, peer, facts: &FederatedAttributes, verified| {
         store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        1
-    );
+            .federated_scope_epoch(peer, &scope_facts(facts, verified).unwrap())
+            .unwrap()
+    };
+    let started = unix_now_ms();
+    let first = epoch(&store, peer, &facts, true);
+    assert!(first >= started, "a copy from earlier can't name it");
+    assert_eq!(epoch(&store, peer, &facts, true), first);
     facts.peer_class = FederatedPeerClass::Sim;
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        2
-    );
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, false))
-            .unwrap(),
-        3
-    );
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        4
-    );
+    let mut last = epoch(&store, peer, &facts, true);
+    assert!(last > first);
+    for verified in [false, true] {
+        let next = epoch(&store, peer, &facts, verified);
+        assert!(next > last);
+        last = next;
+    }
     facts.peer_name = "Renamed locally".into();
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        5
-    );
-    assert_eq!(
-        store
-            .federated_scope_epoch(other, &encoded(&facts, true))
-            .unwrap(),
-        1
-    );
+    let renamed = epoch(&store, peer, &facts, true);
+    assert!(renamed > last);
+    let others = epoch(&store, other, &facts, true);
+    assert_eq!(epoch(&store, other, &facts, true), others);
     drop(store);
     let store = FedStore::open(&descriptor).unwrap();
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        5
-    );
+    assert_eq!(epoch(&store, peer, &facts, true), renamed);
+    // The service refused it, though the facts are the same.
+    let raised = store
+        .federated_scope_epoch_after_refusal(peer, &scope_facts(&facts, true).unwrap())
+        .unwrap();
+    assert!(raised > renamed);
+    assert_eq!(epoch(&store, peer, &facts, true), raised);
     facts.pairing_id = "store:8".into();
-    assert_eq!(
-        store
-            .federated_scope_epoch(peer, &encoded(&facts, true))
-            .unwrap(),
-        6
-    );
+    assert!(epoch(&store, peer, &facts, true) > raised);
     drop(store);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -1685,6 +1657,111 @@ fn scope_test_runtime(scopes: &FederatedScopes, directory: &std::path::Path) -> 
         Arc::new(shared),
         AcceptRouter::new(Arc::clone(&scopes.store)),
     )
+}
+
+/// The database went back to an older copy, and the service ran on.
+#[tokio::test]
+async fn a_scope_epoch_behind_the_services_is_raised_and_the_devices_calls_run() {
+    use subc_protocol::error_codes::{SCOPE_EPOCH_ENDED, SCOPE_EPOCH_REGRESSED};
+    for (code, full) in [
+        (SCOPE_EPOCH_REGRESSED, true),
+        (SCOPE_EPOCH_REGRESSED, false),
+        (SCOPE_EPOCH_ENDED, true),
+    ] {
+        let (mut scopes, mut harness, directory) = scope_test_manager("scope-epoch-behind").await;
+        let control = Arc::new(ScriptedScopeControl::default());
+        Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+        let provider = Principal::Reserved {
+            module_id: "stub".into(),
+        };
+        scopes
+            .providers
+            .write()
+            .unwrap()
+            .insert("stub".into(), opted_in(provider));
+        let peer = seed_scope_test_peer(&scopes, &directory);
+        let runtime = scope_test_runtime(&scopes, &directory);
+        scopes.reconcile(&runtime, None, true).await.unwrap();
+        let known = scopes.state.lock().unwrap().bases[&peer].record.scope_epoch;
+
+        let db = rusqlite::Connection::open(directory.join("store.db")).unwrap();
+        db.execute("UPDATE federated_scope_epochs SET epoch = 3", [])
+            .unwrap();
+        drop(db);
+        *scopes.state.lock().unwrap() = ScopeState::default();
+        *control.verdict.lock().unwrap() = Some(Box::new(move |record: &ScopeRecord| {
+            (record.scope_epoch < known).then_some(code)
+        }));
+        scopes.reconcile(&runtime, None, full).await.unwrap();
+        let selector = scopes
+            .selector_for_provider(peer, "stub")
+            .await
+            .unwrap()
+            .unwrap();
+        let live = control.live.lock().unwrap()[&selector.scope_ref].scope_epoch;
+        assert_eq!(selector.scope_epoch, Some(live));
+        assert!(live >= known);
+        assert!(scopes.state.lock().unwrap().failures.is_empty());
+        assert!(
+            control
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|call| call.end.is_empty()),
+            "nothing ends the epoch that is in use"
+        );
+        drop((runtime, scopes));
+        harness.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_scope_is_sent_again_only_if_its_epoch_was_the_reason() {
+    use subc_protocol::error_codes::{
+        SCOPE_ATTRIBUTE_NOT_PERMITTED, SCOPE_EPOCH_ENDED, SCOPE_EPOCH_REGRESSED,
+    };
+    use tracing::instrument::WithSubscriber;
+
+    for (code, sent) in [
+        (SCOPE_EPOCH_REGRESSED, 2),
+        (SCOPE_EPOCH_ENDED, 2),
+        (SCOPE_ATTRIBUTE_NOT_PERMITTED, 1),
+    ] {
+        let (mut scopes, mut harness, directory) = scope_test_manager("scope-epoch-refused").await;
+        let control = Arc::new(ScriptedScopeControl::default());
+        Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+        let peer = seed_scope_test_peer(&scopes, &directory);
+        let runtime = scope_test_runtime(&scopes, &directory);
+        *control.verdict.lock().unwrap() = Some(Box::new(move |_: &ScopeRecord| Some(code)));
+        let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::WARN);
+        for pass in 1..=2 {
+            scopes
+                .reconcile(&runtime, None, false)
+                .with_subscriber(log.dispatch())
+                .await
+                .unwrap();
+            assert!(!scopes.state.lock().unwrap().bases.contains_key(&peer));
+            let calls = control.calls.lock().unwrap();
+            let epochs: Vec<_> = calls
+                .iter()
+                .flat_map(|call| &call.upsert)
+                .map(|record| record.scope_epoch)
+                .collect();
+            assert_eq!(epochs.len(), sent * pass, "{code}");
+            assert!(epochs
+                .chunks(sent)
+                .all(|tries| tries.is_sorted_by(|a, b| a < b)));
+        }
+        let warnings = log.text();
+        let isolated = "federated base scope unavailable for peer";
+        assert_eq!(warnings.matches(isolated).count(), 1, "{warnings}");
+        assert!(warnings.contains(code), "{warnings}");
+        drop((runtime, scopes));
+        harness.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 /// An eviction whose route close hangs gives its claim up while a
