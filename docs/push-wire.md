@@ -1506,7 +1506,10 @@ at a time, because enrollment, login and withdrawal share staged state.
   while approval is outstanding. Starting needs an account token.
 - `callosum.login` takes `{"device_token","account_signing_key"}`, verifies the
   signing-key pin, publishes both for the daemon, and replies
-  `{"state":"active"}`. An empty device token is refused.
+  `{"state":"active"}`. An empty device token is refused. A different signing
+  key for the same account is refused with `fed_operation_failed` and
+  `detail.reason: "account_key_mismatch"`; nothing is published. A different
+  account is not compared with the old account's pin.
 - `callosum.withdraw` takes `{}`, withdraws a pending enrollment of this
   computer, and replies `{"state":"withdrawn"}`.
 - `callosum.device_remove` starts the removal of another device or removes this

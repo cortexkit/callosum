@@ -111,7 +111,7 @@ const LOST_SIGN_IN: &str =
 
 /// The account presents another signing key than the saved one, and the person can say that this
 /// is right.
-const KEY_CHANGED: &str =
+pub(crate) const KEY_CHANGED: &str =
     "The signing key of this account isn't the one that this computer knows. If you reset the \
      account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.";
 

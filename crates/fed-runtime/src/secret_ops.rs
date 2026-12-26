@@ -12,8 +12,9 @@ use crate::{
     secret_source::{SecretSource, SignedOut},
 };
 use cortexkit_fed_client::{
-    enrollment::{EnrollmentClient, SigningKeyList},
+    enrollment::{enrollment_account, EnrollmentClient, SigningKeyList},
     renewal::{CheckedCredential, CredentialStanding},
+    CredentialStore,
 };
 
 pub const ENROLL: &str = "callosum.enroll";
@@ -65,6 +66,7 @@ struct EmptyParams {}
 enum OperationError {
     Failed(String),
     AccountKeyUnproven,
+    AccountKeyMismatch,
     DeviceTokenKeyMismatch,
     Unconfirmed,
 }
@@ -292,6 +294,11 @@ impl Context {
                 message: crate::signing_keys::UNPROVEN_MESSAGE.into(),
                 detail: json!({"reason": crate::signing_keys::UNPROVEN}),
             },
+            Ok(Err(OperationError::AccountKeyMismatch)) => HandlerOutcome::ErrorWithDetail {
+                code: "fed_operation_failed".into(),
+                message: crate::pair_join::KEY_CHANGED.into(),
+                detail: json!({"reason": "account_key_mismatch"}),
+            },
             Ok(Err(OperationError::Unconfirmed)) => {
                 crate::device_approvals::unconfirmed("fed_operation_failed")
             }
@@ -350,6 +357,19 @@ impl Context {
                     .map_err(|error| error.to_string())?;
                 if binding.x25519_pubkey_hex != self.secrets.keypair().public().to_hex() {
                     return Err(OperationError::DeviceTokenKeyMismatch);
+                }
+                let account =
+                    enrollment_account(&params.device_token).map_err(|error| error.to_string())?;
+                // Use the ordinary sign-in pin, including a key kept after sign-out.
+                if self
+                    .secrets
+                    .account_pin()
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|(pinned_account, pin)| {
+                        pinned_account == account && pin != params.account_signing_key
+                    })
+                {
+                    return Err(OperationError::AccountKeyMismatch);
                 }
                 self.secrets
                     .publish_sign_in(params.device_token, params.account_signing_key)?;
@@ -602,7 +622,9 @@ mod login_tests {
     }
 
     #[tokio::test]
-    async fn daemon_login_publishes_token_and_pin_without_replacing_revocations() {
+    async fn daemon_login_checks_the_whole_pin_for_the_same_account_only() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
         let h = crate::rdv_renew::tests::Harness::new(1);
         let source = h.secrets.clone();
         let context = Arc::new(
@@ -617,14 +639,42 @@ mod login_tests {
             .unwrap(),
         );
         let token = crate::rdv_renew::tests::token(&h.keypair, 1_900_000_000_000);
-        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("new-pin", [8; 32]).pin();
-        let result = handle(
-            Some(context),
-            LOGIN,
-            Some(&Principal::Direct),
-            json!({"method":LOGIN,"params":{"device_token":token,"account_signing_key":pin}}),
-        )
-        .await;
+        let kept = &h.original.account_signing_key;
+        let pin =
+            fed_core::rdv::AccountSigningKeyPair::from_seed(kept.key_id.as_str(), [8; 32]).pin();
+        assert_eq!(pin.key_id, kept.key_id);
+        assert_ne!(&pin, kept);
+        let original_file = std::fs::read(&h.path).unwrap();
+        let direct = &Principal::Direct;
+        let login = |token: &str, pin: &AccountSigningKeyPin| {
+            handle(
+                Some(context.clone()),
+                LOGIN,
+                Some(direct),
+                json!({"params":{"device_token":token,"account_signing_key":pin}}),
+            )
+        };
+        let result = login(&token, &pin).await;
+        assert!(
+            matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }
+            if code == "fed_operation_failed" && message == crate::pair_join::KEY_CHANGED
+                && detail["reason"] == "account_key_mismatch"),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&h.path).unwrap(), original_file);
+        assert_eq!(&source.credential().unwrap().account_signing_key, kept);
+        assert!(matches!(
+            login(&token, kept).await,
+            HandlerOutcome::Response(_)
+        ));
+
+        let mut claims: Value = crate::rdv_renew::decode_token_claims(&token).unwrap();
+        claims["account_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+        let token = format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        );
+        let result = login(&token, &pin).await;
         assert!(matches!(result, HandlerOutcome::Response(_)));
         assert_eq!(source.token().unwrap(), token);
         let current = source.credential().unwrap();
