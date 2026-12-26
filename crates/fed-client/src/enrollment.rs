@@ -8,6 +8,7 @@ mod install;
 
 use std::{sync::Arc, time::Duration};
 
+use cortexkit_tls::Fault;
 use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
     rdv::{
@@ -296,8 +297,11 @@ pub enum EnrollmentError {
     /// The blocking job did not run or did not complete successfully.
     Task(CoordinatorError),
     /// The account service couldn't be reached, or the connection broke off
-    /// before its answer was complete. Trying again helps.
-    Transport,
+    /// before its answer was complete. Trying again can help. If the fault is the
+    /// network's proxy or the service's certificate, an app can say so: that
+    /// often stays until somebody changes it. For everything else, such as no
+    /// network at all, it's [`Fault::Other`].
+    Transport(Fault),
     /// The service no longer takes requests from a program this old (HTTP 426).
     /// Only an update helps. What was saved for joining stays, and the updated
     /// app goes on with it.
@@ -368,7 +372,13 @@ impl std::fmt::Display for EnrollmentError {
             Self::Provider(error) => error.fmt(f),
             Self::Store(error) => error.fmt(f),
             Self::Task(error) => error.fmt(f),
-            Self::Transport => f.write_str("the account service couldn't be reached"),
+            Self::Transport(fault) => {
+                f.write_str("the account service couldn't be reached")?;
+                match crate::internet::proxy_fault(*fault) {
+                    Some(why) => write!(f, ": {why}"),
+                    None => Ok(()),
+                }
+            }
             Self::AppTooOld => f.write_str("this version is too old for the account service"),
             Self::Refusal { code, status, .. } => {
                 write!(f, "device approval refused: {code} (HTTP {status})")
@@ -1423,7 +1433,7 @@ fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
         EnrollmentError::Refusal { code, .. } if code == "device_pending" => {
             Some(delay(0, 0, jitter()))
         }
-        EnrollmentError::Transport
+        EnrollmentError::Transport(_)
         | EnrollmentError::Refusal {
             status: 500..=599, ..
         } => {

@@ -121,7 +121,7 @@ fn join_fault(error: EnrollmentError, request: &Join) -> Fault {
             };
             Fault::new("join_ended", why)
         }
-        EnrollmentError::Transport => Fault::new(
+        EnrollmentError::Transport(_) => Fault::new(
             "account_service_unreachable",
             "the account service couldn't be reached",
         ),

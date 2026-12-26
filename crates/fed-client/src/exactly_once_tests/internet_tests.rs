@@ -44,6 +44,7 @@ use x509_cert::{
 };
 
 use super::{client_config, connect_websocket, http_client_builder, WebSocketConnectError};
+use crate::enrollment::EnrollmentError;
 
 /// The ports of the servers for the child, in the order of [`SERVERS`].
 const PORTS: &str = "CK_FED_CLIENT_TEST_TLS_PORTS";
@@ -495,6 +496,13 @@ async fn child_cannot_reach_target_through_proxy() {
         .await
         .unwrap_err();
     assert_eq!(fault(&http_error).as_str(), expected, "{http_error:?}");
+    // Somebody who signs in for the first time has only this error to go by.
+    let sign_in = EnrollmentError::unreachable(&http_error);
+    assert!(
+        matches!(sign_in, EnrollmentError::Transport(fault) if fault.as_str() == expected),
+        "{sign_in:?}"
+    );
+    assert!(sign_in.to_string().contains("proxy"), "{sign_in}");
     let ws_error = websocket_at(PROXY_TARGET, port).await.unwrap_err();
     assert_eq!(fault(&ws_error).as_str(), expected, "{ws_error:?}");
     assert!(ws_error.source().unwrap().is::<ProxyError>());

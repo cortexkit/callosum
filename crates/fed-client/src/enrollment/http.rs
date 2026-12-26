@@ -88,7 +88,8 @@ impl StartFailure {
 impl From<EnrollmentError> for StartFailure {
     fn from(error: EnrollmentError) -> Self {
         Self {
-            ask_again_after: matches!(error, EnrollmentError::Transport).then_some(Duration::ZERO),
+            ask_again_after: matches!(error, EnrollmentError::Transport(_))
+                .then_some(Duration::ZERO),
             error,
             cleanup: RefusedKeyCleanup::Never,
         }
@@ -198,7 +199,7 @@ impl Http {
         let response = request
             .send()
             .await
-            .map_err(|_| EnrollmentError::Transport)?;
+            .map_err(|error| EnrollmentError::unreachable(&error))?;
         let status = response.status();
         if status == StatusCode::UPGRADE_REQUIRED {
             return Err(EnrollmentError::AppTooOld.into());
@@ -291,7 +292,7 @@ impl Http {
             .bearer_auth(bearer)
             .send()
             .await
-            .map_err(|_| EnrollmentError::Transport)?;
+            .map_err(|error| EnrollmentError::unreachable(&error))?;
         let retry = retry_after(&response);
         let status = response.status();
         if status == StatusCode::UPGRADE_REQUIRED {
@@ -373,6 +374,13 @@ fn passes(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
+impl EnrollmentError {
+    /// The failed connection of a request, with whose fault it was.
+    pub(crate) fn unreachable(error: &reqwest::Error) -> Self {
+        Self::Transport(cortexkit_tls::fault(error))
+    }
+}
+
 async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, EnrollmentError> {
     let too_large = || invalid(format!("enrollment response exceeds {limit} bytes"));
     if response
@@ -385,7 +393,7 @@ async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, Enro
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| EnrollmentError::Transport)?
+        .map_err(|error| EnrollmentError::unreachable(&error))?
     {
         if chunk.len() > limit - raw.len() {
             return Err(too_large());

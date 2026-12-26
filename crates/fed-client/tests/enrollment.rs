@@ -1231,7 +1231,9 @@ async fn a_start_without_a_connection_says_so() {
     let client = staged_enrollment_client(Arc::new(Memory::default()), device, push);
     assert!(matches!(
         client.start(start_params(base, ACCOUNT)).await,
-        Err(EnrollmentError::Transport)
+        Err(EnrollmentError::Transport(
+            cortexkit_fed_client::control::Fault::Other
+        ))
     ));
 }
 

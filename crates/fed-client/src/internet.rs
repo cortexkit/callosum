@@ -153,11 +153,17 @@ impl fmt::Display for WebSocketConnectError {
 
 /// Safe text for callers that turn a connection error into a message.
 pub(crate) fn proxy_failure(error: &ProxyError) -> &'static str {
-    match cortexkit_tls::fault(error) {
-        Fault::ProxyUnreachable => "the network proxy didn't answer or couldn't be reached",
-        Fault::ProxyRefused => "the network proxy refused the connection",
-        Fault::ProxyWantsSignIn => "the network proxy wants a sign-in",
-        _ => "the proxy set on this computer can't be used",
+    proxy_fault(cortexkit_tls::fault(error))
+        .unwrap_or("the proxy set on this computer can't be used")
+}
+
+/// Safe text for a failed connection that was the proxy's fault.
+pub(crate) fn proxy_fault(fault: Fault) -> Option<&'static str> {
+    match fault {
+        Fault::ProxyUnreachable => Some("the network proxy didn't answer or couldn't be reached"),
+        Fault::ProxyRefused => Some("the network proxy refused the connection"),
+        Fault::ProxyWantsSignIn => Some("the network proxy wants a sign-in"),
+        _ => None,
     }
 }
 
