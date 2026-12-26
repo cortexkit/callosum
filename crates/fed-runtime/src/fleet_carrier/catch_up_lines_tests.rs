@@ -226,6 +226,68 @@ async fn the_returned_computers_own_hub_counts_once_the_others_put_their_records
     other.stop().await;
 }
 
+/// The other computer still has two revokes of its own to publish. One is on the hub
+/// already, and its vault doesn't know the other one any more.
+#[tokio::test(start_paused = true)]
+async fn revokes_that_the_vault_signs_no_more_dont_hold_up_a_returned_computer() {
+    use super::deny_tests::ScriptedVault;
+
+    let connected = Arc::<Connected>::default();
+    connected.set(&[OTHER_KEY]);
+    let mut returned = Computer::returned(&connected);
+    returned.start();
+    until("it asks", || returned.line(REQUEST).is_some()).await;
+
+    let mut other = Computer::joined(&returned, Guarded::default());
+    install_self_key(&other.fixture.carrier, &others_signer());
+    let [on_hub, lost] = [1, 2].map(|id| revoke(id, Computers::Fleet, &"9".repeat(32)));
+    let canonical = on_hub.canonical_bytes().unwrap();
+    let signed = OthersVault.sign(&canonical).await.unwrap();
+    let container =
+        records::encode_container(&on_hub, &signed.signer, &signed.signature, None).unwrap();
+    let key = records::bucket_key(&on_hub).unwrap();
+    other
+        .fixture
+        .bucket
+        .create_or_same(FLEET, Bucket::Records, &key, container)
+        .await
+        .unwrap();
+    for record in [&on_hub, &lost] {
+        let canonical = record.canonical_bytes().unwrap();
+        other
+            .store()
+            .fleet_queue_revoke(
+                FLEET,
+                &id(record),
+                &fingerprint(&canonical),
+                ISSUER,
+                &canonical,
+            )
+            .unwrap();
+    }
+    let vault = ScriptedVault::new(Some("revoke_not_requested"));
+    Arc::get_mut(&mut other.fixture.carrier).unwrap().signer = Some(vault);
+    other.start();
+    until("the other computer answers", || {
+        returned.line(ANSWER).is_some()
+    })
+    .await;
+    let row = |record: &Record| {
+        let digest = record.canonical_digest().unwrap();
+        let store = other.store();
+        store
+            .fleet_local_record(FLEET, &id(record), &digest)
+            .unwrap()
+    };
+    assert!(row(&on_hub).is_none());
+    assert_eq!(
+        row(&lost).unwrap().refused.as_deref(),
+        Some("revoke_not_requested")
+    );
+    returned.stop().await;
+    other.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_a_full_set_of_answers_to_this_return_counts() {
     let connected = Arc::<Connected>::default();

@@ -711,6 +711,74 @@ fn fleet_record_keys_seen_migration_copies_paired_computers_valid_keys() {
 }
 
 #[test]
+fn the_send_queue_can_note_a_refused_revoke_and_keeps_its_rows() {
+    let dir = temp_dir("fleet-revoke-refused-migration");
+    let legacy = store_at_schema(&dir, FLEET_REVOKE_REFUSED_SCHEMA - 1);
+    legacy
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO fleet_outbox VALUES ('fleet', 'revoke', 'r', 'digest-r', 'guard', x'01', NULL, NULL);
+                 INSERT INTO fleet_outbox VALUES ('fleet', 'answer', 'a', 'digest-a', 'guard', x'02', NULL, NULL);
+                 INSERT INTO fleet_outbox VALUES ('fleet', 'deny', 'd', 'digest-d', 'guard', x'03', x'04', NULL);
+                 INSERT INTO fleet_outbox VALUES ('fleet', 'deny', 'n', 'digest-n', 'guard', x'05', x'06', 'never');",
+            )
+        })
+        .unwrap();
+    drop(legacy);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let rows = store.fleet_publications("fleet").unwrap();
+    let row = |row: &FleetPublication| (row.kind.clone(), row.value.clone(), row.payload.clone());
+    assert_eq!(
+        rows.iter().map(row).collect::<Vec<_>>(),
+        [
+            ("deny".into(), vec![3], Some(vec![4])),
+            ("revoke".into(), vec![1], None),
+            ("answer".into(), vec![2], None),
+        ]
+    );
+    let refused = |id: &str, digest: &str| {
+        let row = store.fleet_local_record("fleet", id, digest).unwrap();
+        row.unwrap().refused
+    };
+    assert_eq!(refused("n", "digest-n").as_deref(), Some("never"));
+
+    let revoke = &rows[1];
+    assert!(store
+        .fleet_removal_refused("fleet", revoke, "revoke.r", "unknown")
+        .unwrap());
+    assert_eq!(refused("r", "digest-r").as_deref(), Some("unknown"));
+    assert_eq!(store.fleet_publications("fleet").unwrap().len(), 2);
+    // An answer is never refused for good.
+    assert!(store
+        .fleet_removal_refused("fleet", &rows[2], "result", "unknown")
+        .is_err());
+
+    // The guard asks for it once more.
+    store
+        .fleet_queue_revoke("fleet", "r", "digest-r", "guard", &[1])
+        .unwrap();
+    assert_eq!(refused("r", "digest-r"), None);
+    // One that was on a hub is only missing on this one, so it isn't refused for good.
+    store
+        .fleet_keep_removals(
+            "fleet",
+            &[FleetRemoval {
+                key: "revoke.r",
+                hash: "hash",
+                container: &[7],
+                is_checked: true,
+            }],
+        )
+        .unwrap();
+    assert!(!store
+        .fleet_removal_refused("fleet", revoke, "revoke.r", "unknown")
+        .unwrap());
+    assert_eq!(refused("r", "digest-r"), None);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fleet_deny_migration_keeps_what_waits_to_be_published() {
     let dir = temp_dir("fleet-deny-migration");
     let legacy = store_at_schema(&dir, FLEET_DENY_SCHEMA - 1);

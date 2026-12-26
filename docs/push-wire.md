@@ -5237,7 +5237,11 @@ wrapper.
   `{"queued": true, "record_id": "<record id>"}` means the record is durable,
   not signed or published.
   Persist the person's confirmed intent with the local removal and retry the
-  exact same record after a lost reply. If fleet identity is unavailable, the
+  exact same record after a lost reply. If the vault refuses to sign it with
+  `revoke_not_requested` and the hub doesn't have it either, Connected Devices stops
+  trying: `callosum.fleet_record_status` then says `refused`, and no other computer
+  gets the removal. That can happen after the vault was put back from an older backup.
+  The same request again starts over. If fleet identity is unavailable, the
   call refuses with retryable `fed_not_ready`. "The current fleet" is the group that
   the vault names, also on a computer that was removed from its account. There the
   key book says `null`, and the record waits in the queue until the computer is back.
@@ -5487,6 +5491,7 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 | `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
 | `unverifiable` | No authenticated fleet-record key is available: `reason: "not_paired"` for an unpaired computer, or `"key_unknown"` for a paired computer that has not announced a key. |
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
+| `refused` with `reason` `revoke_not_requested`, without `result_at_ms` and `revision` | The vault doesn't know this removal any more and will never sign it, so no other computer gets it. Only this computer's row can say so. Tell the person to remove the permission again. |
 | `refused` with `reason` `deny_not_requested` or `deny_not_addressed`, without `result_at_ms` and `revision` | The vault will never sign this deny, so no other computer gets it. Only this computer's row can say so, and only for a deny of its own that isn't signed. It replaces the guard's answer. |
 
 `refused` can carry any `reason`, so show one that you don't know as a plain refusal.

@@ -484,7 +484,8 @@ impl FleetCarrier {
     /// Put everything on the hub that this computer has and the hub lacks: the revokes, denies
     /// and lifts that it has seen, then what its guards hold, then its own that still wait to be
     /// signed. Succeeds only if the hub, over this very link, has confirmed each of them or
-    /// already has another container under its key.
+    /// already has another container under its key. One that the vault never signs counts as
+    /// done, because no other computer can ever get it.
     async fn put_everything_back(
         self: &Arc<Self>,
         lease: &FleetLease,
@@ -522,6 +523,8 @@ impl FleetCarrier {
             let signer = self.signer.as_ref().ok_or("no signer")?;
             match self.publish_one(lease, bucket, signer.as_ref(), row).await {
                 Ok(()) | Err(PublishError::DifferentBytes) => {}
+                // This computer has nothing to put there, now or later.
+                Err(error) if self.end_never_signed(lease, row, &error).await => {}
                 Err(error) => return Err(format!("a queued {} waits: {error:?}", row.kind)),
             }
         }

@@ -515,6 +515,8 @@ impl FedStore {
         })
     }
 
+    /// Queue a revoke to be signed and published. The same revoke again changes nothing,
+    /// unless the vault has refused it for good: a guard that asks again wants it signed.
     pub fn fleet_queue_revoke(
         &self,
         fleet: &str,
@@ -525,7 +527,8 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             conn.execute(
-                "INSERT OR IGNORE INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value) VALUES (?1, 'revoke', ?2, ?3, ?4, ?5)",
+                "INSERT INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value) VALUES (?1, 'revoke', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(fleet_id, kind, record_id, record_digest) DO UPDATE SET refused = NULL WHERE refused IS NOT NULL",
                 rusqlite::params![fleet, id, digest, issuer, record],
             )?;
             Ok(())
@@ -600,22 +603,26 @@ impl FedStore {
         })
     }
 
-    /// Note that the vault will never sign a queued deny. The row stays, so
-    /// that its guard and a status can still say so.
-    pub fn fleet_deny_refused(
+    /// Note that the vault will never sign a queued revoke or deny. The row stays, so
+    /// that its guard and a status can still say so. Returns `false`, without a note, if
+    /// this computer has seen a signed one under this `key` on a hub: it's kept here then,
+    /// and goes back to the hub that lacks it.
+    pub fn fleet_removal_refused(
         &self,
         fleet: &str,
-        id: &str,
-        digest: &str,
+        pending: &FleetPublication,
+        key: &str,
         code: &str,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute(
-                "UPDATE fleet_outbox SET refused = ?4
-                 WHERE fleet_id = ?1 AND kind = 'deny' AND record_id = ?2 AND record_digest = ?3",
-                [fleet, id, digest, code],
+            let noted = conn.execute(
+                "UPDATE fleet_outbox SET refused = ?6
+                 WHERE fleet_id = ?1 AND kind = ?2 AND record_id = ?3 AND record_digest = ?4
+                   AND NOT EXISTS (SELECT 1 FROM fleet_removals
+                       WHERE fleet_id = ?1 AND bucket_key = ?5 AND verified = 1)",
+                rusqlite::params![fleet, pending.kind, pending.id, pending.digest, key, code],
             )?;
-            Ok(())
+            Ok(noted != 0)
         })
     }
 
