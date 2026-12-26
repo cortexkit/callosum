@@ -84,7 +84,7 @@ pub(crate) fn parse_credential_file(
         })
     } else {
         Err(format!(
-            "rendezvous token '{}' is missing account_signing_key; rerun ck callosum login",
+            "rendezvous token '{}' is missing account_signing_key; run ck account login --pair",
             path.display()
         ))
     }

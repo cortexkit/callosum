@@ -530,6 +530,12 @@ async fn account_deletion_computer_advertises_approval_but_not_deletion() {
     request.await.unwrap();
     assert_eq!(
         body["capabilities"],
-        serde_json::json!(["alpha", "device-approval-v1", "fed-serve", "z-other"])
+        serde_json::json!([
+            "alpha",
+            "approval-rows-v1",
+            "device-approval-v1",
+            "fed-serve",
+            "z-other"
+        ])
     );
 }

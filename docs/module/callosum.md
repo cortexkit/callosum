@@ -1043,9 +1043,14 @@ reasons, separated by `;`. The reasons are:
   devices you had unpaired. Run `ck callosum doctor`, mend the record and restart
   Connected Devices, or pair the devices again that you want. For another
   computer, unpair this one on it, then pair the two again.
-- **This computer has to sign in to your CortexKit account again.** The store
-  doesn't know which account this computer's sign-in belongs to, for example
-  because an older copy of the store was put back. Run `ck account login`.
+- **This computer has to sign in to your CortexKit account again.** Only half of its
+  sign-in is left, for example because its paired devices were restored from a backup
+  on a new computer, or because an older copy of the store was put back. Run
+  `ck account login --pair`.
+- **The account signing key does not match the saved key** (failing). Your account
+  presents another key than the one this computer knows. If you reset the account,
+  run `ck callosum join accept-new-key`, then `ck account login --pair`. If you didn't,
+  stop and ask for help.
 - **A paired device last saw newer keys for this computer.** A paired device
   has seen a newer key for this computer than the one it has now. This usually
   means the computer was restored from an older backup. Until it's resolved,

@@ -879,7 +879,13 @@ async fn missing_fed_serve_capability_is_announced_with_sorted_union() {
     assert!(lower_headers.contains("authorization: bearer device-token-test"));
     assert_eq!(
         body["capabilities"],
-        serde_json::json!(["alpha", "device-approval-v1", "fed-serve", "z-other"])
+        serde_json::json!([
+            "alpha",
+            "approval-rows-v1",
+            "device-approval-v1",
+            "fed-serve",
+            "z-other"
+        ])
     );
 }
 
@@ -890,10 +896,7 @@ fn existing_reader_and_fed_serve_capabilities_need_no_announcement() {
     let mut peer_row = registry_row(DeviceKeypair::generate().unwrap().public(), Vec::new());
     peer_row.capabilities = vec!["alpha".to_string()];
     let mut self_row = registry_row(local_pubkey, Vec::new());
-    self_row.capabilities = vec![
-        DEVICE_APPROVAL_CAPABILITY.to_string(),
-        FED_SERVE_CAPABILITY.to_string(),
-    ];
+    self_row.capabilities = COMPUTER_CAPABILITIES.map(str::to_owned).to_vec();
     let rows = [peer_row, self_row];
     let current = registry_self_row_capabilities(&rows, local_pubkey)
         .expect("snapshot must locate this device's row");

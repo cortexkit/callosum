@@ -98,6 +98,8 @@ struct Fixture {
     refusal_code: Option<&'static str>,
     /// Cards the cloud lists after the fixed join and removal.
     extra: Vec<Pending>,
+    /// What it lists besides in a form that this version doesn't know.
+    unreadable: Vec<UnreadableRow>,
 }
 impl Backend for Fixture {
     async fn renew(&self, rejected: &str) -> Result<(), HandlerOutcome> {
@@ -123,6 +125,7 @@ impl Backend for Fixture {
             Ok(PendingList {
                 account: None,
                 rows: rows().into_iter().chain(self.extra.clone()).collect(),
+                unreadable: self.unreadable.clone(),
             })
         }
     }
@@ -286,6 +289,50 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
                 "Nothing was sent.",
             );
         }
+    }
+}
+
+/// The daemon refuses a question that is longer than its limit, and then nobody could answer it.
+#[tokio::test]
+async fn a_question_with_a_long_name_fits_the_prompt() {
+    let long = "A computer with a very long name ".repeat(7);
+    for (index, end) in [
+        (0, "join your account?"),
+        (1, "from your account?"),
+        (2, "connect to your other devices?"),
+    ] {
+        let mut row = rows().into_iter().chain([pair_row()]).nth(index).unwrap();
+        match &mut row {
+            Pending::Join(v) => v.device_name = long.clone(),
+            Pending::Removal(v) => v.device_name = long.clone(),
+        }
+        // Another id, so that the answer finds this one.
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FB0";
+        match &mut row {
+            Pending::Join(v) => v.enrollment_id = id.into(),
+            Pending::Removal(v) => v.removal_id = id.into(),
+        }
+        let backend = Fixture {
+            extra: vec![row.clone()],
+            ..Fixture::default()
+        };
+        let reply = answer_with(
+            Some(&backend),
+            Some(&Principal::Direct),
+            &pair_request(&row, true),
+            |summary| {
+                assert!(
+                    summary.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS,
+                    "{summary}"
+                );
+                assert!(summary.contains("A computer with"), "{summary}");
+                assert!(summary.ends_with(end), "{summary}");
+                async { Ok(()) }
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert!(matches!(reply, HandlerOutcome::Response(_)));
     }
 }
 
@@ -622,7 +669,7 @@ async fn vectors() -> Value {
             vec![pair.clone()],
         ),
         (
-            "pair_fingerprint_mismatch_refuses_the_read",
+            "pair_fingerprint_mismatch_is_only_counted",
             json!({"method":READ,"params":{}}),
             vec![pair_row_with_join_fingerprint()],
         ),
@@ -652,7 +699,32 @@ async fn vectors() -> Value {
         )
         .await,
     );
-    json!({"version":"device-approval-ops-v1.7","clock_ms":NOW,"cases":cases})
+    // Beside the two cards, the service lists a join in a form that this version can't read.
+    let newer = pair_row();
+    for (id, value) in [
+        (
+            "read_counts_what_it_cannot_read",
+            json!({"method":READ,"params":{}}),
+        ),
+        (
+            "answer_to_an_unreadable_request",
+            request_without_code(&newer, false),
+        ),
+        (
+            "answer_beside_an_unreadable_request",
+            request(&rows()[0], true),
+        ),
+    ] {
+        let backend = Fixture {
+            unreadable: vec![UnreadableRow {
+                kind: "join",
+                id: Some(newer.id().to_owned()),
+            }],
+            ..Fixture::default()
+        };
+        cases.push(backend_case(id, &direct, value, false, backend).await);
+    }
+    json!({"version":"device-approval-ops-v1.8","clock_ms":NOW,"cases":cases})
 }
 
 async fn vector_case(
@@ -722,7 +794,7 @@ async fn vectors_match_production() {
     expected.push('\n');
     if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/device-approval-ops-v1.7");
+            .join("../../test-vectors/device-approval-ops-v1.8");
         std::fs::write(root.join("cases.json"), &expected).unwrap();
         let mut sums = String::new();
         for name in ["README.md", "cases.json"] {
@@ -734,7 +806,7 @@ async fn vectors_match_production() {
     }
     assert_eq!(
         expected,
-        include_str!("../../../test-vectors/device-approval-ops-v1.7/cases.json")
+        include_str!("../../../test-vectors/device-approval-ops-v1.8/cases.json")
     );
     let cases = vectors().await;
     let cases = cases["cases"].as_array().unwrap();
@@ -800,9 +872,23 @@ async fn vectors_match_production() {
     assert_eq!(approved["effects"]["operator_prompts"], 1);
     let mismatch = cases
         .iter()
-        .find(|c| c["id"] == "pair_fingerprint_mismatch_refuses_the_read")
+        .find(|c| c["id"] == "pair_fingerprint_mismatch_is_only_counted")
         .unwrap();
-    assert_eq!(mismatch["error"]["code"], "fed_target_unavailable");
+    // A card that can't be checked is never shown, and it doesn't hide the others.
+    assert_eq!(mismatch["reply"]["unreadable"], 1);
+    assert_eq!(
+        mismatch["reply"]["approvals"],
+        cases[0]["reply"]["approvals"]
+    );
+    let of = |name: &str| cases.iter().find(|c| c["id"] == name).unwrap();
+    let counted = of("read_counts_what_it_cannot_read");
+    assert_eq!(counted["reply"], mismatch["reply"]);
+    assert!(cases[0]["reply"].get("unreadable").is_none());
+    let refused = of("answer_to_an_unreadable_request");
+    assert_eq!(refused["error"]["detail"]["reason"], "unreadable");
+    assert_eq!(refused["effects"]["cloud_writes"], 0);
+    let answered = of("answer_beside_an_unreadable_request");
+    assert_eq!(answered["effects"]["cloud_writes"], 1);
 
     // Answers a correct app can still get refused carry a reason; a malformed
     // request (an approval without a code) carries none.
@@ -818,7 +904,7 @@ async fn vectors_match_production() {
     assert!(approve_no_code["error"].get("detail").is_none());
 
     // The decision went out, so the code of a failed request alone would mislead.
-    let unconfirmed = cases.last().unwrap();
+    let unconfirmed = of("removal_approve_unconfirmed");
     assert_eq!(unconfirmed["effects"]["cloud_writes"], 1);
     assert_eq!(unconfirmed["error"]["code"], "fed_target_unavailable");
     assert_eq!(
@@ -835,6 +921,7 @@ fn vector_checksums() {
         "device-approval-ops-v1.5",
         "device-approval-ops-v1.6",
         "device-approval-ops-v1.7",
+        "device-approval-ops-v1.8",
     ] {
         assert_vector_checksums(&root.join(version));
     }

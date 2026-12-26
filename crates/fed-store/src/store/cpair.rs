@@ -31,7 +31,7 @@ pub const GRANT_WITHDRAWN: &str = "grant_withdrawn";
 
 /// The `end_detail` of a window that failed because another device paired here
 /// has the other computer's machine id: usually the same computer under its old
-/// key, or a copy of it.
+/// key, or a copy of it. Also if this computer itself has that id.
 pub const MACHINE_ALREADY_PAIRED: &str = "machine_already_paired";
 
 /// The paired device that stood in the way of a pairing.
@@ -120,6 +120,16 @@ pub struct CpairWindow {
     /// the machine id, while it is still paired here. Read with the window, not
     /// stored in it.
     pub old_device: Option<OldDevice>,
+}
+
+impl CpairWindow {
+    /// The pairing failed because the other computer has this computer's own machine id, so one
+    /// of the two is a copy of the other.
+    pub fn is_with_a_copy(&self) -> bool {
+        self.end_detail.as_deref() == Some(MACHINE_ALREADY_PAIRED)
+            && self.own_machine_id.is_some()
+            && self.own_machine_id == self.peer_machine_id
+    }
 }
 
 /// Why a window could not be opened. Nothing changed in the store.
@@ -352,7 +362,10 @@ fn is_paired(entry: &RosterEntry) -> bool {
     entry.provenance == Provenance::Local(LocalTrust::Verified)
 }
 
-fn current_pairing_id(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Result<Option<String>> {
+pub(super) fn current_pairing_id(
+    conn: &rusqlite::Connection,
+    hex: &str,
+) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT i.incarnation, r.ceremony_counter FROM roster r, fed_identity i
          WHERE i.id = 0 AND r.peer_pubkey_hex = ?1",
@@ -1004,14 +1017,22 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "interrupted", now)?;
                 return Ok(Err("the computer is already paired"));
             }
-            if machine_id_holder(tx, &hex, peer_machine_id.as_str())?.is_some() {
-                // Kept so that reading the window finds the old device.
+            // A computer with our own id would be left out wherever this computer's others are
+            // listed by id, so nobody would see that it's paired.
+            let is_a_copy = own_machine_id == peer_machine_id;
+            if is_a_copy || machine_id_holder(tx, &hex, peer_machine_id.as_str())?.is_some() {
+                // Kept so that reading the window tells the two apart and finds the old device.
                 tx.execute(
-                    "UPDATE cpair_windows SET peer_machine_id = ?2 WHERE id = ?1",
-                    rusqlite::params![id, peer_machine_id.as_str()],
+                    "UPDATE cpair_windows SET own_machine_id = ?2, peer_machine_id = ?3
+                     WHERE id = ?1",
+                    rusqlite::params![id, own_machine_id.as_str(), peer_machine_id.as_str()],
                 )?;
                 end_window(tx, &row, CpairState::Failed, MACHINE_ALREADY_PAIRED, now)?;
-                return Ok(Err("another paired device has the computer's machine id"));
+                return Ok(Err(if is_a_copy {
+                    "the computer has this computer's own machine id"
+                } else {
+                    "another paired device has the computer's machine id"
+                }));
             }
             // The row that this pairing replaces can still name the computer's
             // enrollment in a former account. The window opened for this very

@@ -18,8 +18,8 @@
 //! 5. `cancel`: stop the join and discard its staged key; after `adopt`, withdraw it. With an
 //!    `enrollment_id`, only the join that is saved under it.
 //! 6. `accept_new_key`: after the person verified it's them, forget the account signing key
-//!    that this computer kept when it was signed out, so that a join of an account that was
-//!    reset can finish.
+//!    that this computer kept when it was signed out or lost its sign-in, so that a join of an
+//!    account that was reset can finish.
 //!
 //! Who may call: any program the person runs, as for `ck callosum enroll`. The local user is
 //! the boundary: the vault signs with the account machine key for any program of that user,
@@ -53,7 +53,7 @@ use subc_protocol::Principal;
 use crate::{
     rdv_pending::{SavedRequest, UNREADABLE_REQUEST},
     secret_ops::Context,
-    secret_source::{PushSealVault, SignedOut},
+    secret_source::{PushSealVault, SignInFault, SignedOut},
     subc::{LocalManagementCall, OwnKeyReadError},
     trust_confirmation as confirmation,
 };
@@ -90,7 +90,7 @@ pub(crate) struct PollFloor {
 /// the account and refuses every withdrawal.
 pub(crate) const CANNOT_STOP: &str =
     "This computer is in your account already, so this join can't be stopped. To finish it, run \
-     ck account login. To take the computer off the account instead, remove it on another device \
+     ck account login --pair. To take the computer off the account instead, remove it on another device \
      of yours.";
 
 /// The same for a join that can't be finished either, because this computer refuses what the
@@ -103,6 +103,12 @@ const ONLY_REMOVAL_ENDS_IT: &str =
 const LOST_SIGN_IN: &str =
     "this computer's sign-in can't be completed, because a key that belongs to it is gone; run ck \
      callosum join cancel";
+
+/// The account presents another signing key than the saved one, and the person can say that this
+/// is right.
+const KEY_CHANGED: &str =
+    "The signing key of this account isn't the one that this computer knows. If you reset the \
+     account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.";
 
 /// Refused: the step cannot succeed with this input or in this state.
 pub const REFUSED: &str = "fed_join_refused";
@@ -469,13 +475,18 @@ fn platform() -> String {
 }
 
 /// A sign-in already on this computer. A store that can't be read is reported as
-/// unavailable, not as a sign-in. A credential whose account the store doesn't know doesn't
-/// count: nothing can use it, and the join replaces it.
+/// unavailable, not as a sign-in. One that is lost doesn't count: nothing can use what is left of
+/// it, and the join replaces it. If the account has another key than the saved one, the join is
+/// refused before it begins, because it could only end in the same refusal.
 fn credential_present(context: &Context) -> Result<bool, JoinError> {
-    match context.secrets.optional_authentication_credential() {
-        Ok(credential) => Ok(credential.is_some()),
-        Err(_) if context.secrets.credential_without_account() == Ok(true) => Ok(false),
-        Err(reason) => Err(unavailable(reason)),
+    let reason = match context.secrets.optional_authentication_credential() {
+        Ok(credential) => return Ok(credential.is_some()),
+        Err(reason) => reason,
+    };
+    match context.secrets.sign_in_fault() {
+        Ok(Some(SignInFault::Lost)) => Ok(false),
+        Ok(Some(SignInFault::OtherKey)) => Err(refused(AccountKeyMismatch, KEY_CHANGED)),
+        Ok(None) | Err(_) => Err(unavailable(reason)),
     }
 }
 
@@ -863,9 +874,10 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
             let result = secrets.read_pair_join_result().map_err(unavailable)?;
             if let Some(result) = &result {
                 if result.state == PairJoinState::Active {
-                    let credential = secrets
-                        .optional_authentication_credential()
-                        .map_err(unavailable)?;
+                    let credential = match secrets.optional_authentication_credential() {
+                        Err(_) if matches!(secrets.sign_in_fault(), Ok(Some(_))) => None,
+                        credential => credential.map_err(unavailable)?,
+                    };
                     let current_account = credential.as_ref().and_then(|current| {
                         cortexkit_fed_client::enrollment::enrollment_account(&current.device_token)
                             .ok()
@@ -948,10 +960,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
             Err(refused_enrollment(
                 AccountKeyMismatch,
                 if acceptable.is_some() {
-                    "The signing key of this account has changed since this computer was \
-                     removed. If you reset the account, run ck callosum join \
-                     accept-new-key. If you didn't, stop and ask for help."
-                        .to_owned()
+                    KEY_CHANGED.to_owned()
                 } else {
                     format!("{error}. {ONLY_REMOVAL_ENDS_IT}")
                 },
@@ -1072,14 +1081,15 @@ async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, Joi
 }
 
 /// The account signing key that a person may give up here: the one kept when this computer
-/// was removed, unless the saved join is for another account, which it doesn't concern.
+/// was removed or lost its sign-in, unless the saved join is for another account, which it
+/// doesn't concern.
 async fn acceptable_key(
     context: &Arc<Context>,
     joining: Option<&str>,
 ) -> Result<Option<KeptKey>, JoinError> {
     let context = Arc::clone(context);
     let kept = blocking("read kept account key", move || {
-        context.secrets.signed_out_key().map_err(unavailable)
+        context.secrets.kept_account_key().map_err(unavailable)
     })
     .await?;
     Ok(kept.filter(|(account, _)| joining.is_none_or(|joining| joining == account)))
@@ -1167,16 +1177,16 @@ where
         return confirmation::stale();
     }
     if let Some((account, pin)) = current {
-        let store = context.secrets.store();
+        let secrets = Arc::clone(&context.secrets);
         let forgotten = blocking("forget kept account key", move || {
-            store
-                .forget_removed_account_key(&account, &pin)
+            secrets
+                .give_up_kept_key(&account, &pin)
                 .map_err(unavailable)
         })
         .await;
         match forgotten {
             Ok(true) => {
-                tracing::info!(target: "secret-source", "The person accepted a new signing key for the account that this computer was signed out of.");
+                tracing::info!(target: "secret-source", "The person accepted a new signing key for the account that this computer isn't signed in to any more.");
             }
             Ok(false) => return confirmation::stale(),
             Err(error) => return outcome(Err(error)),
@@ -1195,11 +1205,16 @@ type KeptKey = (String, AccountSigningKeyPin);
 /// Whether an enrollment is saved here, and the kept key that accepting would give up.
 async fn key_to_accept(context: &Arc<Context>) -> Result<(bool, Option<KeptKey>), JoinError> {
     let saved = client(context).saved_pending().await.map_err(unavailable)?;
-    if credential_present(context)? {
-        return Err(refused(
-            AlreadyJoined,
-            "this computer is signed in to its account, so there is no new key to accept",
-        ));
+    match credential_present(context) {
+        Ok(true) => {
+            return Err(refused(
+                AlreadyJoined,
+                "this computer is signed in to its account, so there is no new key to accept",
+            ))
+        }
+        // The very state that accepting the new key ends.
+        Ok(false) | Err(JoinError::Refused(AccountKeyMismatch, ..)) => {}
+        Err(error) => return Err(error),
     }
     let account = saved
         .as_ref()

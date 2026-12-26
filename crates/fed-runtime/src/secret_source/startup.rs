@@ -84,6 +84,7 @@ impl SecretSource {
                     })
                 });
                 if let Err(error) = source.checked_token(&state) {
+                    state.refused_account = token_account(&state);
                     state.token = Err(error);
                 }
             }

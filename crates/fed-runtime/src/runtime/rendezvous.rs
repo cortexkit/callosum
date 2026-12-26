@@ -1717,7 +1717,7 @@ impl RendezvousRuntime {
             tracing::error!(target: "runtime",
                 device_id = %self.shared.keypair.public().fingerprint(),
                 enrollment_id = %record.enrollment_id,
-                "This computer was removed from its account, so it refuses every other device. Run ck account login to add it again.");
+                "This computer was removed from its account, so it refuses every other device. Run ck account login --pair to add it again.");
         }
     }
 
@@ -4419,7 +4419,7 @@ impl RendezvousRuntime {
                 // stop connecting, which reads as a network fault from both ends.
                 tracing::error!(target: "runtime", device_id = %pubkey.fingerprint(),
                     enrollment_id = %record.enrollment_id,
-                    "This computer was removed from its account, so it refuses every other device from now on. Run ck account login to add it again.");
+                    "This computer was removed from its account, so it refuses every other device from now on. Run ck account login --pair to add it again.");
                 true
             }
             Err(error) => {

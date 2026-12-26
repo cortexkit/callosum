@@ -469,6 +469,7 @@ impl FedStore {
                 "DELETE FROM peer_facts WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
             )?;
+            super::pairing_cli::note_retired_version_tx(&transaction, &hex)?;
             transaction.execute(
                 "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
@@ -1155,10 +1156,12 @@ impl FedStore {
             let current = current
                 .map(|value| nonnegative_i64(value, "roster_version"))
                 .transpose()?;
-            let next = current
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
+            let next = match current {
+                Some(current) => current
+                    .checked_add(1)
+                    .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?,
+                None => super::pairing_cli::first_roster_version(tx, &peer_hex)?,
+            };
             entry.roster_version = entry.roster_version.max(next);
             let before = super::consent_key::voucher_before(tx, &peer_hex)?;
             let ending_keys =
@@ -1249,13 +1252,10 @@ impl FedStore {
         with_pairing_write_transaction(self, |tx| {
             let current = roster_entry_conn(tx, &peer_hex)?;
             keep_stored_facts(&mut entry, current.as_ref());
-            let next = current.as_ref().map_or(Ok(1), |current| {
-                current
+            entry.roster_version =
+                entry
                     .roster_version
-                    .checked_add(1)
-                    .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))
-            })?;
-            entry.roster_version = entry.roster_version.max(next);
+                    .max(next_roster_version(tx, &peer_hex, current.as_ref())?);
             write_roster_entry_conn(tx, &peer_hex, &entry)?;
             let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
             Ok((entry.clone(), exposure))
@@ -1283,12 +1283,7 @@ impl FedStore {
             if current.as_ref() != expected_predecessor {
                 return Ok(RosterCasCommit::Superseded { current });
             }
-            desired.roster_version = expected_predecessor.map_or(Ok(1), |predecessor| {
-                predecessor
-                    .roster_version
-                    .checked_add(1)
-                    .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))
-            })?;
+            desired.roster_version = next_roster_version(tx, &peer_hex, expected_predecessor)?;
             keep_stored_facts(&mut desired, current.as_ref());
             write_roster_entry_conn(tx, &peer_hex, &desired)?;
             let exposure = carry_forward_exposure_conn(tx, &peer_hex)?;
@@ -1948,6 +1943,21 @@ fn keep_stored_facts(entry: &mut RosterEntry, stored: Option<&RosterEntry>) {
     entry.gone_from_account = stored.is_some_and(|row| row.gone_from_account);
 }
 
+/// The version after `current`, or the first one of a key without a row.
+fn next_roster_version(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    current: Option<&RosterEntry>,
+) -> rusqlite::Result<u64> {
+    match current {
+        Some(current) => current
+            .roster_version
+            .checked_add(1)
+            .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow")),
+        None => super::pairing_cli::first_roster_version(conn, peer_hex),
+    }
+}
+
 /// Send a device back to waiting for a pairing, under the enrollment it has in the account now.
 pub(super) fn reset_for_enrollment_tx(
     tx: &rusqlite::Transaction<'_>,
@@ -1955,11 +1965,7 @@ pub(super) fn reset_for_enrollment_tx(
     enrollment_id: &str,
 ) -> rusqlite::Result<RosterEntry> {
     let current = roster_entry_conn(tx, peer_hex)?;
-    let version = current
-        .as_ref()
-        .map_or(0, |entry| entry.roster_version)
-        .checked_add(1)
-        .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
+    let version = next_roster_version(tx, peer_hex, current.as_ref())?;
     let mut pending = RosterEntry::local(LocalTrust::Pending, version);
     keep_stored_facts(&mut pending, current.as_ref());
     pending.reenrollment_enrollment_id = Some(enrollment_id.to_owned());

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v12";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v13";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1268,6 +1268,31 @@ async fn machine_already_paired_cases() -> Vec<Case> {
     cases
 }
 
+/// A pairing that failed because the other computer has this computer's own machine id.
+async fn copy_of_this_computer_case() -> Case {
+    let f = Fixture::new();
+    let _pairing = synced_registry(&f);
+    let hub = ceremony_hub(&f);
+    let window = hub.open(available()).unwrap().id;
+    let changed = rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute(
+            "UPDATE cpair_windows SET state = 'failed', end_detail = 'machine_already_paired',
+                 own_machine_id = ?1, peer_machine_id = ?1",
+            ["c".repeat(32)],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    hub.test_publish_end(window).await;
+    let watching = start_watch(&hub, direct(), watch_request(window));
+    let events = watching.finish(Vec::new()).await;
+    watch_case(
+        "watch_failed_copy_of_this_computer",
+        watch_request(window),
+        events,
+    )
+}
+
 /// The candidates while this computer is connected to the account service, and
 /// after that connection has ended.
 async fn account_online_cases() -> Vec<Case> {
@@ -1835,11 +1860,12 @@ async fn generated_cases() -> String {
     cases.extend(alfonso_cases().await);
     cases.extend(machine_already_paired_cases().await);
     cases.extend(account_online_cases().await);
+    cases.push(copy_of_this_computer_case().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v12",
+            version: "computer-pairing-ops-v13",
             cases,
         })
         .unwrap()
@@ -1921,7 +1947,12 @@ async fn vectors_match_production() {
         let document: Value = serde_json::from_slice(&bytes).unwrap();
         document["cases"].as_array().unwrap().clone()
     };
-    let (v9, v10, v11) = (published("v9"), published("v10"), published("v11"));
+    let (v9, v10, v11, v12) = (
+        published("v9"),
+        published("v10"),
+        published("v11"),
+        published("v12"),
+    );
     assert_eq!(v9.len(), v5.len() + 2);
     assert_eq!(v10.len(), v9.len() + 11);
     assert_eq!(
@@ -1935,11 +1966,17 @@ async fn vectors_match_production() {
         v10[..],
         "v11 only adds cases to the end of v10"
     );
-    assert_eq!(cases.len(), v11.len() + 2);
+    assert_eq!(v12.len(), v11.len() + 2);
     assert_eq!(
-        cases[..v11.len()],
+        v12[..v11.len()],
         v11[..],
         "v12 only adds cases to the end of v11"
+    );
+    assert_eq!(cases.len(), v12.len() + 1);
+    assert_eq!(
+        cases[..v12.len()],
+        v12[..],
+        "v13 only adds cases to the end of v12"
     );
     for (now, before) in cases.iter().zip(v5) {
         let mut previous_shape = now.clone();

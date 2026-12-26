@@ -2163,6 +2163,91 @@ fn empty_approval_lists(bearer: &'static str) -> Vec<Step> {
     ]
 }
 
+/// The service can list an entry that this version doesn't know, for example with a new way to
+/// sign in. It is counted while it waits. The others can be seen and answered.
+#[tokio::test]
+async fn daemon_read_counts_what_it_cannot_read_and_shows_the_rest() {
+    const OTHER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB1";
+    let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+    let device = DeviceKeypair::generate().unwrap();
+    let account = h.secrets.account_id().unwrap().unwrap();
+    let token = h.original.device_token.clone();
+    let bearer: &'static str = Box::leak(token.into_boxed_str());
+    let join = |change: &dyn Fn(&mut Value)| {
+        let mut row = json!(view(&device, "pending"));
+        row["account"] = json!(account);
+        change(&mut row);
+        row
+    };
+    let gone = |change: &dyn Fn(&mut Value)| {
+        let mut row = json!(removal(&device, "pending"));
+        row["account"] = json!(account);
+        change(&mut row);
+        row
+    };
+    let lists = || {
+        vec![
+            Step::get(
+                "/v1/device/approvals",
+                json!({"cursor": null, "enrollments": [
+                    join(&|_| {}),
+                    join(&|row| {
+                        row["enrollment_id"] = json!(OTHER);
+                        row["signin_method"] = json!("carrier_pigeon");
+                    }),
+                    join(&|row| row["fingerprint"] = json!("00".repeat(32))),
+                ]}),
+            )
+            .bearer(Some(bearer)),
+            Step::get(
+                "/v1/device/removals",
+                json!({"cursor": null, "removals": [
+                    gone(&|_| {}),
+                    gone(&|row| row["new_member"] = json!(true)),
+                    // Over, so it asks nothing of anybody.
+                    gone(&|row| {
+                        row["state"] = json!("removed");
+                        row["new_member"] = json!(true);
+                    }),
+                ]}),
+            )
+            .bearer(Some(bearer)),
+        ]
+    };
+    let server = Server::new(lists().into_iter().chain(lists()).collect());
+    let cloud = daemon_cloud(&h, &server);
+    let subc_client_rs::HandlerOutcome::Response(reply) = daemon_read(&cloud).await else {
+        panic!("the readable requests are listed");
+    };
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    let kinds: Vec<_> = reply["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|card| card["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["join", "removal"]);
+    assert_eq!(reply["unreadable"], 3);
+
+    let refused = crate::device_approvals::answer(
+        Some(&cloud),
+        Some(&subc_protocol::Principal::Direct),
+        &json!({"params": {"kind": "join", "id": OTHER, "decision": "cancel"}}),
+        |_| async { panic!("nobody is asked about what can't be read") },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(
+            refused,
+            subc_client_rs::HandlerOutcome::ErrorWithDetail { ref detail, .. }
+                if detail["reason"] == "unreadable"
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(server.finish(), 4, "nothing was signed or sent");
+}
+
 #[tokio::test]
 async fn daemon_repeated_valid_reads_make_zero_renewal_exchanges() {
     let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
@@ -4012,7 +4097,7 @@ mod join_flow {
             assert_eq!(
                 refusal["message"],
                 "This computer is in your account already, so this join can't be stopped. To \
-                 finish it, run ck account login. To take the computer off the account instead, \
+                 finish it, run ck account login --pair. To take the computer off the account instead, \
                  remove it on another device of yours."
             );
             if command == CANCEL {
@@ -4145,13 +4230,10 @@ mod join_flow {
             let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
             sign_in(&h, token(&h.device, ACCOUNT, TOKEN_ID));
             let store = h.context.secrets.store();
-            let refused = || async {
-                let (code, _) = call(&h, MATERIAL, material_params()).await.unwrap_err();
-                assert_eq!(code, "fed_target_unavailable");
-                assert_eq!(h.context.secrets.credential_without_account(), Ok(false));
-            };
             // The service would have to say whether this sign-in still counts.
-            refused().await;
+            let (code, _) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+            assert_eq!(code, "fed_target_unavailable");
+            assert_eq!(h.context.secrets.sign_in_fault(), Ok(None));
             let mut other = active().account_signing_key;
             other.ed25519_pubkey_hex = ed25519_hex(7);
             store
@@ -4161,12 +4243,204 @@ mod join_flow {
                 ])
                 .unwrap();
             // A saved key that doesn't fit the credential stays an error.
-            refused().await;
+            let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(refusal["detail"], json!({"reason": "account_key_mismatch"}));
 
             store.record_removed_computer(ACCOUNT, 1).unwrap();
             store.set_sign_in_fields(&[]).unwrap();
             assert!(h.context.secrets.authentication_credential().is_err());
             call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Left {
+            /// The store knows the account, and the vault has no credential.
+            Account,
+            /// The vault has the credential of another account.
+            OtherAccount,
+            /// The vault has a credential of the same account, saved with another key.
+            OtherKey,
+        }
+
+        /// A store and a vault that don't fit each other, as after an older copy of the store.
+        fn half_a_sign_in(h: &Harness, left: Left) {
+            sign_in(h, token(&h.device, ACCOUNT, TOKEN_ID));
+            let secrets = &h.context.secrets;
+            let kept = [
+                ("account_signing_key", json!(active().account_signing_key)),
+                ("account_id", json!(ACCOUNT)),
+            ];
+            match left {
+                Left::Account => fs::remove_file(h._dir.credential()).unwrap(),
+                Left::OtherAccount => {
+                    sign_in(h, token(&h.device, "01ARZ3NDEKTSV4RRFFQ69G5FB1", TOKEN_ID));
+                }
+                Left::OtherKey => secrets
+                    .publish_sign_in(
+                        token(&h.device, ACCOUNT, TOKEN_ID).into(),
+                        AccountSigningKeyPair::from_seed("reset-key", [8; 32]).pin(),
+                    )
+                    .unwrap(),
+            }
+            secrets.store().set_sign_in_fields(&kept).unwrap();
+            // Load the credential again, as the program does at its start.
+            secrets.initialize_credential(&h._dir.credential()).unwrap();
+        }
+
+        /// The account is known and its credential is gone, or the credential is another
+        /// account's: a new sign-in is the only way back, so a join goes on. The saved key still
+        /// counts for a sign-in to that account, until the person gives it up.
+        #[tokio::test]
+        async fn half_a_sign_in_does_not_stop_a_join_and_keeps_the_known_key() {
+            for left in [Left::Account, Left::OtherAccount] {
+                let machine = ed25519_hex(6);
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let new = token(&device, ACCOUNT, "01ARZ3NDEKTSV4RRFFQ69G5FB5");
+                let reset = AccountSigningKeyPair::from_seed("reset-key", [8; 32]);
+                let mut steps = collect(&device, &machine, new, &reset);
+                steps.extend(collect(&device, &machine, new, &reset));
+                let server = Server::new(steps);
+                let h = harness_with_device(&server.url, Some(machine.clone()), device);
+                half_a_sign_in(&h, left);
+                call(&h, MATERIAL, material_params())
+                    .await
+                    .unwrap_or_else(|refusal| panic!("{left:?}: {refusal:?}"));
+
+                seed_pending(&h, &machine);
+                let (code, refusal) = call(&h, STATUS, json!({})).await.unwrap_err();
+                assert_eq!(code, REFUSED, "{left:?}");
+                assert_eq!(
+                    refusal["detail"],
+                    json!({"reason": "account_key_mismatch", "enrollment_id": ID}),
+                    "{left:?}"
+                );
+                let (accepted, asked) = accept(&h, json!({}), Ok(())).await;
+                assert!(asked, "{left:?}");
+                assert_eq!(
+                    replied(accepted),
+                    json!({"state": "active", "enrollment_id": ID, "account": ACCOUNT}),
+                    "{left:?}"
+                );
+                assert_eq!(h.context.secrets.token().unwrap(), new);
+                assert_eq!(server.finish(), 6);
+            }
+        }
+
+        /// Another key of the same account stops every way in, until the person says that the
+        /// account was reset. That gives up only the key that the question was about.
+        #[tokio::test]
+        async fn another_key_of_the_same_account_needs_the_persons_consent_first() {
+            use subc_client_rs::OperatorConfirmError;
+
+            let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+            half_a_sign_in(&h, Left::OtherKey);
+            let secrets = &h.context.secrets;
+            let known = Some((ACCOUNT.to_owned(), active().account_signing_key));
+            let refused = || async {
+                let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(refusal["detail"], json!({"reason": "account_key_mismatch"}));
+                // `ck callosum enroll` compares with this.
+                let compared =
+                    cortexkit_fed_client::CredentialStore::account_pin(secrets.as_ref()).unwrap();
+                assert_eq!(compared, known);
+            };
+            refused().await;
+            let (_, asked) = accept(&h, json!({}), Err(OperatorConfirmError::Declined)).await;
+            assert!(asked);
+            refused().await;
+
+            // The saved key changes while the question is open.
+            let outcome = crate::pair_join::accept_new_key(
+                Some(h.context.clone()),
+                Some(&Principal::Direct),
+                &json!({"params": {}}),
+                |_| {
+                    let mut other = active().account_signing_key;
+                    other.ed25519_pubkey_hex = ed25519_hex(9);
+                    secrets
+                        .store()
+                        .set_sign_in_fields(&[
+                            ("account_signing_key", json!(other)),
+                            ("account_id", json!(ACCOUNT)),
+                        ])
+                        .unwrap();
+                    async { Ok(()) }
+                },
+            )
+            .await;
+            assert!(
+                !matches!(outcome, subc_client_rs::HandlerOutcome::Response(_)),
+                "{outcome:?}"
+            );
+            assert!(secrets.kept_account_key().unwrap().is_some());
+
+            let (accepted, _) = accept(&h, json!({}), Ok(())).await;
+            assert_eq!(replied(accepted), json!({"state": "none"}));
+            assert_eq!(secrets.kept_account_key().unwrap(), None);
+            call(&h, MATERIAL, material_params()).await.unwrap();
+        }
+
+        /// A trust backup names the account, and a new computer's vault has no sign-in.
+        #[tokio::test]
+        async fn a_computer_restored_from_a_trust_backup_joins_its_account_again() {
+            use crate::store::{export_trust_document, import_trust_document, FedStore};
+
+            let dir = Dir::new();
+            let open = |folder: &Path| {
+                fs::create_dir_all(folder).unwrap();
+                let store = FedStore::open(&cortexkit_store::StorageDescriptor {
+                    module_id: "callosum".into(),
+                    storage_namespace: "default".into(),
+                    isolation: cortexkit_store::Isolation::Module,
+                    backend: cortexkit_store::StorageBackend::Sqlite {
+                        path: folder.join("store.db").to_string_lossy().into_owned(),
+                    },
+                })
+                .unwrap();
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let secrets =
+                    crate::secret_source::SecretSource::from_keypair(device, Arc::new(store));
+                secrets
+                    .initialize_credential(&folder.join("credential.json"))
+                    .unwrap();
+                Arc::new(secrets)
+            };
+            let (old, new) = (dir.0.join("old"), dir.0.join("new"));
+            let secrets = open(&old);
+            let signed_in = token(&secrets.keypair(), ACCOUNT, TOKEN_ID);
+            secrets
+                .publish_sign_in(signed_in.into(), active().account_signing_key)
+                .unwrap();
+            drop(secrets);
+            let backup = export_trust_document(&old.join("store.db")).unwrap();
+            fs::create_dir_all(&new).unwrap();
+            import_trust_document(&backup.bytes, &new, None).unwrap();
+            let secrets = open(&new);
+            assert_eq!(
+                secrets.kept_account_key().unwrap(),
+                Some((ACCOUNT.to_owned(), active().account_signing_key)),
+                "a sign-in is compared with the key from the backup"
+            );
+            let url = "http://127.0.0.1:9";
+            let context = crate::secret_ops::Context::new(
+                secrets.clone(),
+                new.join("device.key"),
+                url,
+                true,
+                new.join("store.db"),
+                Arc::new(crate::rdv_renew::production(secrets, url)),
+            )
+            .unwrap()
+            .with_vault(Arc::new(MachineVault(Some(ed25519_hex(6)))));
+            let outcome = Arc::new(context)
+                .handle(MATERIAL, Some(&Principal::Direct), material_params())
+                .await;
+            assert!(
+                matches!(outcome, subc_client_rs::HandlerOutcome::Response(_)),
+                "{outcome:?}"
+            );
         }
 
         fn self_removal(device: &DeviceKeypair, state: &str) -> Vec<Step> {
@@ -4578,7 +4852,7 @@ mod join_flow {
                 assert_eq!(
                     refusal,
                     json!({
-                        "message": "The signing key of this account has changed since this computer was removed. If you reset the account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.",
+                        "message": "The signing key of this account isn't the one that this computer knows. If you reset the account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.",
                         "detail": {"reason": "account_key_mismatch", "enrollment_id": ID},
                     })
                 );

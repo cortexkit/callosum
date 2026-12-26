@@ -43,6 +43,42 @@ fn cloud_failure(e: Failure) -> HandlerOutcome {
         other => failure(other),
     }
 }
+
+/// The list of joins as the service sent it. Each entry is read by itself.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Enrollments {
+    enrollments: Vec<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    cursor: Option<String>,
+}
+
+/// The states in which nobody can answer a join or a removal any more.
+const SETTLED: [&str; 6] = [
+    "active",
+    "cancelled",
+    "retiring",
+    "removed",
+    "rotated",
+    "superseded",
+];
+
+impl PendingList {
+    /// Count an entry that failed its checks. The service lists past removals as well, and what is
+    /// over by its state asks nothing of the person.
+    fn set_aside(&mut self, kind: &'static str, row: &Value, id: &str) {
+        let is_settled = row["state"]
+            .as_str()
+            .is_some_and(|state| SETTLED.contains(&state));
+        if !is_settled {
+            self.unreadable.push(UnreadableRow {
+                kind,
+                id: row[id].as_str().map(str::to_owned),
+            });
+        }
+    }
+}
+
 impl Cloud {
     fn session(&self) -> Result<(Http, String, String), HandlerOutcome> {
         let credential = self.secrets.authentication_credential().map_err(failure)?;
@@ -118,13 +154,10 @@ impl Backend for Cloud {
                 .optional_authentication_credential()
                 .map_err(failure)?
             else {
-                return Ok(PendingList {
-                    account: None,
-                    rows: Vec::new(),
-                });
+                return Ok(PendingList::default());
             };
             let (http, token, account) = this.session_with(credential)?;
-            let approvals: Approvals = http
+            let approvals: Enrollments = http
                 .request("v1/device/approvals", Some(&token), None)
                 .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))?
                 .value;
@@ -137,36 +170,31 @@ impl Backend for Cloud {
             }
             let removals = removal_list(&http, &token)
                 .map_err(|error| RequestFailure::for_bearer(cloud_failure(error), &token))?;
-            let mut rows = Vec::new();
-            for v in approvals.enrollments {
-                if v.account != account {
-                    return Err(error(
-                        "fed_target_unavailable",
-                        "approval belongs to another account",
-                    )
-                    .into());
-                }
-                v.validate().map_err(failure)?;
-                if v.state == "pending" {
-                    rows.push(Pending::Join(v));
-                }
-            }
-            for v in removals {
-                if v.account != account {
-                    return Err(error(
-                        "fed_target_unavailable",
-                        "removal belongs to another account",
-                    )
-                    .into());
-                }
-                if v.state == "pending" {
-                    rows.push(Pending::Removal(v));
+            let mut list = PendingList {
+                account: Some(account.clone()),
+                ..PendingList::default()
+            };
+            for row in approvals.enrollments {
+                let view = serde_json::from_value::<EnrollmentView>(row.clone())
+                    .ok()
+                    .filter(|view| view.account == account && view.validate().is_ok());
+                match view {
+                    Some(view) if view.state == "pending" => list.rows.push(Pending::Join(view)),
+                    Some(_) => {}
+                    None => list.set_aside("join", &row, "enrollment_id"),
                 }
             }
-            Ok(PendingList {
-                account: Some(account),
-                rows,
-            })
+            for row in removals {
+                let view = serde_json::from_value::<RemovalView>(row.clone())
+                    .ok()
+                    .filter(|view| view.account == account && view.validate().is_ok());
+                match view {
+                    Some(view) if view.state == "pending" => list.rows.push(Pending::Removal(view)),
+                    Some(_) => {}
+                    None => list.set_aside("removal", &row, "removal_id"),
+                }
+            }
+            Ok(list)
         })
         .await
         .map_err(failure)?

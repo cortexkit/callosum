@@ -858,8 +858,16 @@ fn a_removed_introducer_still_names_the_computers_that_came_through_it() {
 /// ends up with the pairing that its person confirmed.
 #[test]
 fn a_pairing_by_code_replaces_an_introduction_that_crosses_it() {
-    for introduced_first in [true, false] {
+    for (introduced_first, had_a_row) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
         let (rig, _, c, at) = receiver();
+        if had_a_row {
+            // A new row goes on counting where the former one ended.
+            let former = RosterEntry::local(LocalTrust::Pending, 5);
+            rig.store().roster_upsert(c, former).unwrap();
+            rig.store().roster_delete(c).unwrap();
+        }
         assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
         let window = rig.code_window(c);
         let before = introduced_first.then(|| {

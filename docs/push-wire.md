@@ -1570,9 +1570,15 @@ another sign-in over the join.
   it still counts, for at most 5 seconds. If the computer was removed or the
   account was deleted, this computer signs out of it and the call goes on. An
   expired credential of a computer that is still in the account still counts. If the cloud doesn't answer, the call returns
-  `fed_target_unavailable` and nothing changes. A credential whose account and
-  account key callosum's store doesn't know at all, for example after an older copy
-  of the store was put back, doesn't count: the join replaces it.
+  `fed_target_unavailable` and nothing changes.
+  Half a sign-in doesn't count, and the join replaces it: the store knows an account
+  and the vault has no credential, the credential is of another account than the
+  store's, or the store knows neither the account nor its key. That is so after a
+  trust import, or after an older copy of the store was put back. If the store has
+  the account's key, a sign-in to that account must still present it. A credential
+  that was saved with another key of the same account refuses the call with
+  `account_key_mismatch`. The way on is then `join_accept_new_key`, and after it this
+  call again.
 - `callosum.join_proofs` takes exactly `{"machine_key_id","account","flow_id",
   "challenge_id","nonce","expires_at_ms","server_eph_x25519_pubkey",
   "pair_approval_fingerprint","metadata_sha256","machine_ed25519_pubkey_hex",
@@ -1604,8 +1610,8 @@ another sign-in over the join.
   `detail.enrollment_id` for a join that ended (cancelled, refused or expired);
   `{"state":"none"}` when no join has run since the last `join_material`. A cloud
   that does not answer is `fed_target_unavailable`, with the join kept. If this
-  computer was signed out of the same account before and the account's signing key
-  has changed since, the call is refused with `account_key_mismatch`. The join
+  computer still knows the account from an earlier sign-in and the account's signing
+  key has changed since, the call is refused with `account_key_mismatch`. The join
   stays saved until the person accepts the new key, or removes this computer from
   the account on another device; the next `join_status` then answers `ended`. Nothing
   else polls a saved join, so `ck account` calls this each time it checks its own
@@ -1626,7 +1632,7 @@ another sign-in over the join.
   `{"cancelled": true}`, or `false` when there was nothing to stop. A join that a
   person has approved can't be stopped: the computer is in the account by then. The
   call is refused with `already_active` and `detail.enrollment_id`, and the join
-  stays saved. `ck account login` finishes it, and removing the computer on another
+  stays saved. `ck account login --pair` finishes it, and removing the computer on another
   device takes it off the account.
   A join also ends here alone if what is saved about it can't be read, if how it
   stands in the cloud can't be read, or if a key of its half-saved sign-in is gone
@@ -1634,8 +1640,8 @@ another sign-in over the join.
   devices on another device. A vault that doesn't answer is
   `fed_target_unavailable` and ends nothing.
 - `callosum.join_accept_new_key` takes `{}` and accepts the new signing key of the
-  account that this computer was signed out of. A person runs it as `ck callosum
-  join accept-new-key`, after resetting the account. Callosum first asks the
+  account that this computer was signed out of, or whose sign-in it lost. A person
+  runs it as `ck callosum join accept-new-key`, after resetting the account. Callosum first asks the
   person to verify that it's them. Where the computer has no prompt for that, it
   refuses with `fed_operator_typed_confirmation_required`, and the call is
   repeated with the `confirm` token from `detail` after a typed yes. A declined
@@ -1643,7 +1649,7 @@ another sign-in over the join.
   with the [reason](#why-a-confirmation-is-missing) in `detail`, and changes
   nothing. Callosum then forgets only the key it kept for that account, runs one
   status round of the saved join and answers as `join_status` does. With no join
-  saved it replies `{"state":"none"}`, and the person runs `ck account login`. It
+  saved it replies `{"state":"none"}`, and the person runs `ck account login --pair`. It
   asks nothing if no key is kept for the saved join's account. On a computer that
   is signed in it is refused with `already_joined`.
 
@@ -1656,7 +1662,12 @@ terminal clients hold no device key or cloud credential and make no cloud calls.
 `callosum.device_approvals_read` is a query with `{}`. It fetches the account's
 pending enrollment and removal views with this computer's credential, checking
 account ownership and reconstructing the fingerprint and code from full device
-keys. It replies `{"approvals":[...]}`. A computer that has never enrolled replies
+keys. It replies `{"approvals":[...]}`. If the service lists requests that callosum
+can't read, for example because they need a newer version, the reply also has
+`unreadable`, their number. They don't hide the others, their names and codes are
+never shown, and the member is absent when there are none. Tell the person that so
+many more wait, and that a newer version of CortexKit or their phone can show them.
+A computer that has never enrolled replies
 `{"approvals":[]}` without a cloud request; the watch uses the same snapshot.
 Missing credentials for a previously enrolled computer still report a failure.
 Each card has `kind` (`join` for an
@@ -1725,7 +1736,9 @@ present it must match the freshly fetched card, or the daemon returns
 `fed_bad_request` with `detail.reason: "card_changed"` and asks the caller to
 refresh before any prompt or action proof. The CLI always sends it; older
 desktop clients can omit it. An answer naming a card that is no longer pending
-gets `fed_bad_request` with `detail.reason: "not_found"`.
+gets `fed_bad_request` with `detail.reason: "not_found"`, and one that names a
+request that callosum can't read gets `detail.reason: "unreadable"`. Nothing is signed
+that callosum doesn't fully understand.
 `code` is required for a join approve and for both removal decisions, and
 optional for a join cancel: the joins worth cancelling are the ones the person
 did not start, whose screen they cannot see, and cancel only refuses entry, so
@@ -1786,8 +1799,9 @@ device's removal uses a fresh human sign-in token file (see
 `callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`;
 `device-approval-ops-v1.4` adds the card `revision`, and `device-approval-ops-v1.5`
 adds the refusal reasons of `fed_bad_request`. `device-approval-ops-v1.6` adds
-those of a missing confirmation, and `device-approval-ops-v1.7` a decision that
-the service didn't confirm.
+those of a missing confirmation, `device-approval-ops-v1.7` a decision that
+the service didn't confirm, and `device-approval-ops-v1.8` requests that callosum
+can't read.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
 no network I/O. They carry no `self.pending_approvals` member: approval notices
@@ -2595,7 +2609,7 @@ This field does not change the `rendezvous` status values or their severity rule
 The diagnostic can appear while the status is still `unreachable`, before a
 repeated local failure reaches `refused`. Missing/legacy credentials and readable
 JSON with a missing or non-string token allow the daemon to run for repair through
-`ck callosum login`; readable public pins and revocations are imported first.
+`ck account login --pair`, after a damaged file was moved aside; readable public pins and revocations are imported first.
 
 The diagnostic clears when the next local authentication snapshot and identity
 checks succeed, or when rendezvous is connected, disabled or waiting for device
@@ -2611,7 +2625,7 @@ had joined. Health stays `ok`, and the summary is one of these sentences:
 | `rendezvous` and `account` | Summary |
 | --- | --- |
 | `account_deleted` | Signed out: this computer's CortexKit account was deleted. |
-| `device_removed` | This computer was removed from your account. To add it again, run ck account login. |
+| `device_removed` | This computer was removed from your account. To add it again, run ck account login --pair. |
 
 The state survives a restart and ends with the next sign-in. A computer that never
 joined an account reports `not_enrolled`, without a summary.
@@ -3067,7 +3081,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v12/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v13/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state","online"?,"last_seen_ms"?}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -3184,7 +3198,7 @@ each change, and ends after a terminal state. An unknown id receives
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
-| `failed` (terminal) | `reason`, `old_device` (only with `machine_already_paired`) | See below |
+| `failed` (terminal) | `reason`, `old_device` or `this_computer` (only with `machine_already_paired`) | See below |
 
 `also_pairs: [{"fingerprint","name"}]` names this computer's other paired
 computers. After the pairing it introduces the new computer to each of them
@@ -3216,10 +3230,16 @@ CortexKit has to be installed on a system that never had it, so make a server
 image before CortexKit's first start. Nothing here can tell the two cases apart,
 so callosum never removes the old device itself. Name both to the person: in the
 first case they unpair the old device and start again, in the second they must
-not, because the old device is another computer that works. The other
-computer is sent `fed_pairing_failed`. It has usually saved its own half by then
-and shows `paired`; otherwise it shows `peer_failed`. In both cases its half has
-to be unpaired too before the next attempt.
+not, because the old device is another computer that works.
+
+If the other computer has this computer's own machine id, one of the two is a copy of
+the other. The state then has `this_computer: true` and no `old_device`: there is
+nothing to unpair, and only a new installation of the copy helps. A reader that
+doesn't know the member shows `machine_already_paired` without a device.
+
+In every case the other computer is sent `fed_pairing_failed`. It has usually saved
+its own half by then and shows `paired`; otherwise it shows `peer_failed`. In both
+cases its half has to be unpaired too before the next attempt.
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
 "match": <boolean>, "allow_remote_pairing": <optional boolean>, "allow_introductions": <optional boolean>, "app": <optional object>}` and replies
@@ -5673,6 +5693,8 @@ the test-vector set that publishes them.
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
+| `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
+| `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |

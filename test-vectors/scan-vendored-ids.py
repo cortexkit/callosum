@@ -1974,6 +1974,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval management operations v1.7)",
         "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
     },
+    "test-vectors/device-approval-ops-v1.8/cases.json": {
+        "sha256": "8f20172655710f1bfaf9db12c68ea8bfe6aabfbc0b4626a8e69460ce3e8462f6",
+        "source_repo": "callosum (production-generated device-approval management operations v1.8)",
+        "source_path": "crates/fed-runtime/src/device_approvals_tests.rs",
+    },
     "test-vectors/declared-operations-v1/cases.json": {
         "sha256": "c71afaa924f388eb5ad9c05b6c297f5852b389df4f4e689ce435eec0b96d9369",
         "source_repo": "callosum (production-generated declared operation switches v1)",
@@ -3243,6 +3248,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     },
     "test-vectors/computer-pairing-ops-v12/cases.json": {
         "sha256": "af8652b006cb94a658488a9cb19eecd3ffd4697451119db5bccb73a1b365ddd0",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
+    },
+    "test-vectors/computer-pairing-ops-v13/cases.json": {
+        "sha256": "cbe2d78667124bc1c9e3f2949530800af1e4e407b0526df3ea32d5048a2377d0",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },

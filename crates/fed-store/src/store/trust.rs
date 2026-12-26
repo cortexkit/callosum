@@ -436,7 +436,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // stands outside the shared permissions, or is catching up after its
         // return, belongs to that removal, too. The device list isn't in the
         // document, so neither is whether it was whole. The known retirements
-        // are lines of the journal beside this store, and the store's id and
+        // and their versions are lines of the journal beside this store, and the store's id and
         // what its held devices wait for belong to this file.
         rows.retain(|row| {
             !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
@@ -447,6 +447,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::DEVICE_LIST_IS_WHOLE
                     | super::instance::STORE_INSTANCE
                     | super::pairing_cli::KNOWN_RETIREMENTS
+                    | super::pairing_cli::RETIRED_VERSIONS
                     | HOLD_NEEDS_JOURNAL
                     | HOLD_NEEDS_ACCOUNT
                     | super::PAIRINGS_BEFORE_REJOIN))

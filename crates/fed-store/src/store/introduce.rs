@@ -430,14 +430,19 @@ pub(super) fn paired_by_code_tx(
     Ok(())
 }
 
-/// Whether the roster row of this computer, which was at `version` before, has
-/// changed only once since, by the grant of an introduction that still stands.
+/// Whether the roster row of this computer, which was at `version` before (0
+/// without a row), has changed only once since, by the grant of an introduction
+/// that still stands.
 pub(super) fn only_introduced_since(
     conn: &rusqlite::Connection,
     device_hex: &str,
     version: u64,
 ) -> rusqlite::Result<bool> {
-    let Some(next) = version.checked_add(1) else {
+    let next = if version == 0 {
+        super::pairing_cli::first_roster_version(conn, device_hex)?
+    } else if let Some(next) = version.checked_add(1) {
+        next
+    } else {
         return Ok(false);
     };
     conn.query_row(

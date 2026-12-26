@@ -95,7 +95,7 @@ async fn health_summary_names_connection_service_refusal_even_without_peers() {
 #[tokio::test]
 async fn health_says_when_only_a_new_sign_in_helps() {
     const SUMMARY: &str =
-        "This computer has to sign in to your CortexKit account again; run ck account login";
+        "This computer has to sign in to your CortexKit account again; run ck account login --pair";
     let health = Arc::new(HealthState::default());
     health.set_sign_in_again(true);
     health.set_rendezvous(RendezvousHealth::Refused);

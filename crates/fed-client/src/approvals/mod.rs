@@ -66,6 +66,12 @@ use patience::Patience;
 /// The control connection announces it when the app's hooks ask for these notices.
 pub const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
 
+/// Registry capability of a device that reads the lists of joins and removals entry by entry: one
+/// that it can't read is set aside and counted, the others are shown, and nothing is signed that
+/// isn't fully understood. [`ApprovalClient::list`] reads this way, so an app that uses it can
+/// announce this.
+pub const APPROVAL_ROWS_CAPABILITY: &str = "approval-rows-v1";
+
 const LIST_LIMIT: Duration = Duration::from_secs(60);
 const REMOVALS_PER_PAGE: usize = 50;
 const MAX_REMOVAL_PAGES: usize = 1000;

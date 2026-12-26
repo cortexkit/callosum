@@ -591,7 +591,7 @@ fn secret_source_malformed_structured_json_refuses_startup_with_recovery() {
             "move",
             "aside",
             "restart callosum",
-            "ck callosum login",
+            "ck account login --pair",
         ] {
             assert!(error.contains(expected), "{error}");
         }

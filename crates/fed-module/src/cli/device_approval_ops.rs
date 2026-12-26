@@ -66,8 +66,27 @@ fn code_in_groups(code: &str) -> Option<String> {
     ))
 }
 
-fn write_approvals_text(mut output: impl Write, approvals: &[Value]) -> Result<(), CliError> {
-    if approvals.is_empty() {
+/// How many requests wait that the running Connected Devices can't read.
+fn unreadable_count(reply: &Value) -> u64 {
+    reply["unreadable"].as_u64().unwrap_or(0)
+}
+
+fn unreadable_text(count: u64, listed: usize) -> String {
+    let more = if listed > 0 { " more" } else { "" };
+    let (requests, answer) = if count == 1 {
+        ("request is", "it")
+    } else {
+        ("requests are", "them")
+    };
+    format!("{count}{more} {requests} waiting that this computer can't read. Update CortexKit here, or answer {answer} on your phone.")
+}
+
+fn write_approvals_text(
+    mut output: impl Write,
+    approvals: &[Value],
+    unreadable: u64,
+) -> Result<(), CliError> {
+    if approvals.is_empty() && unreadable == 0 {
         return writeln!(output, "Nothing is waiting for approval.")
             .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()));
     }
@@ -118,6 +137,10 @@ fn write_approvals_text(mut output: impl Write, approvals: &[Value]) -> Result<(
             "  Refuse: ck callosum devices cancel{kind_arg} {id}"
         )
         .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    }
+    if unreadable > 0 {
+        writeln!(output, "{}", unreadable_text(unreadable, approvals.len()))
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
     }
     Ok(())
 }
@@ -236,7 +259,7 @@ pub(super) async fn execute_in(
             )
             .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
         } else {
-            write_approvals_text(&mut output, approvals)?;
+            write_approvals_text(&mut output, approvals, unreadable_count(&reply))?;
             writeln!(output).map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
             write_account_devices_text(&mut output, &account)?;
         }
@@ -250,10 +273,14 @@ pub(super) async fn execute_in(
         })
         .collect::<Vec<_>>();
     let [card] = matching.as_slice() else {
-        return Err(CliError::new(
-            EXIT_FAILURE,
-            "pending approval not found or ambiguous; refresh devices list and specify its kind",
-        ));
+        let mut message =
+            "pending approval not found or ambiguous; refresh devices list and specify its kind"
+                .to_owned();
+        if unreadable_count(&reply) > 0 {
+            message.push_str(". ");
+            message.push_str(&unreadable_text(unreadable_count(&reply), approvals.len()));
+        }
+        return Err(CliError::new(EXIT_FAILURE, message));
     };
     let revision = card["revision"].as_str().ok_or_else(|| {
         CliError::new(
@@ -936,6 +963,24 @@ mod tests {
             "listing makes only the approvals read"
         );
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn list_text_counts_requests_that_can_not_be_read() {
+        let text = |approvals: &[Value], unreadable| {
+            let mut output = Vec::new();
+            write_approvals_text(&mut output, approvals, unreadable).unwrap();
+            String::from_utf8(output).unwrap()
+        };
+        assert_eq!(text(&[], 0), "Nothing is waiting for approval.\n");
+        assert_eq!(
+            text(&[], 1),
+            "1 request is waiting that this computer can't read. Update CortexKit here, or answer it on your phone.\n"
+        );
+        let card = json!({"id": ID, "kind": "join", "device_name": "Laptop", "platform": "linux"});
+        assert!(text(&[card], 2).ends_with(
+            "\n2 more requests are waiting that this computer can't read. Update CortexKit here, or answer them on your phone.\n"
+        ));
     }
 
     #[tokio::test]

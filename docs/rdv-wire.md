@@ -720,6 +720,16 @@ After `challenge_expired` or `challenge_spent`, fetch and sign again at most
 once, then report the refusal. A changed card context requires the card to be
 shown and confirmed again, never a silent substitution.
 
+**New values in the lists of joins and removals.** The service sends a new sign-in
+method, state, hold, failure or member in these lists only to programs that have
+announced a capability for it (§3.5). Everybody else gets the nearest old value,
+which is `legacy_unknown` for a sign-in method. The capability `approval-rows-v1`
+says how a program reads the lists: entry by entry. An entry that it can't read is set
+aside and counted, the others are shown, and nothing is signed that isn't fully
+understood. A program without it can refuse the whole list for one such entry.
+Every computer announces it, and an app that reads the lists through
+`cortexkit-fed-client` can.
+
 The following templates give the exact shapes. X25519 is present only for
 rendezvous targets, and **absent, not null**, for machine targets in combined
 views. No server supplies a verification code.
@@ -2721,3 +2731,4 @@ escapes.
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
 | r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). A full account refuses a device with 409 `enroll_limit` or, for a computer pair, `key_limit` (§3.6). `relay_open` got rate limits of its own (§6.6), and a computer sends `connect_request` only to paired devices (§6.2). |
 | r7 | The service proves an account's signing key at the enrollment: `account_key_certificate` behind the header `CK-Account-Key: 1`, and the client's checks (§2.2, §3.3). |
+| r7, later amendments | The capability `approval-rows-v1`, and the rule that new values in the lists of joins and removals go only to programs that announced a capability for them (§3.6). |

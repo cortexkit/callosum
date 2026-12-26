@@ -319,6 +319,25 @@ async fn roster_point_refresh_reads_and_publishes_in_one_blocking_pass() {
         Ok(PeerControl::RosterChanged(entry)) if !entry.effective_verified()
     ));
 
+    // A device that is unpaired and paired again before anybody reads the store: only the new
+    // row counts, although it's the first one of the new pairing.
+    for _ in 0..3 {
+        shared
+            .store
+            .roster_commit(key, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+    }
+    registry.refresh_roster_entry_from_store(key).await;
+    let former = shared.roster.entry(key).unwrap();
+    shared.store.roster_delete(key).unwrap();
+    let paired_again =
+        crate::store::roster_cli_compare_and_grant(&root.join("store.db"), &key.to_hex(), None, 0);
+    assert!(paired_again.unwrap());
+    let stored = shared.store.roster_entry(key).unwrap().unwrap();
+    assert!(stored.roster_version > former.roster_version);
+    registry.refresh_roster_entry_from_store(key).await;
+    assert_eq!(shared.roster.entry(key), Some(stored));
+
     drop((runtime, registry));
     finish(root, shared);
 }

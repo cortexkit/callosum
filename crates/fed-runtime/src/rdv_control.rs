@@ -57,6 +57,13 @@ use local_network_refusal::{LocalNetworkRefusal, LocalSender};
 
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";
+/// What every computer announces: the calls it takes, the notices it stores, and how it reads the
+/// lists of joins and removals.
+const COMPUTER_CAPABILITIES: [&str; 3] = [
+    FED_SERVE_CAPABILITY,
+    DEVICE_APPROVAL_CAPABILITY,
+    cortexkit_fed_client::approvals::APPROVAL_ROWS_CAPABILITY,
+];
 
 /// The advertiser and dialers share one observed interface view. An empty
 /// snapshot keeps LAN dialing closed until an enumeration succeeds.
@@ -196,9 +203,16 @@ impl ControlCredentials for CallosumCredentials {
     fn credential(&self) -> Result<ControlCredential, ControlError> {
         let secrets = self.0.secrets().map_err(ControlError::LocalCredential)?;
         let credential = secrets.optional_authentication_credential();
-        self.0.health.set_sign_in_again(
-            credential.is_err() && secrets.credential_without_account() == Ok(true),
-        );
+        let fault = credential
+            .is_err()
+            .then(|| secrets.sign_in_fault().ok().flatten())
+            .flatten();
+        self.0
+            .health
+            .set_sign_in_again(fault == Some(crate::secret_source::SignInFault::Lost));
+        if fault == Some(crate::secret_source::SignInFault::OtherKey) {
+            return Err(ControlError::AccountKeyMismatch);
+        }
         let Some(credential) = credential.map_err(ControlError::LocalCredential)? else {
             if let Ok(Some(reason)) = secrets.signed_out() {
                 self.0.health.set_rendezvous(signed_out_health(reason));
@@ -726,7 +740,7 @@ async fn pairing_window_open(shared: &Shared, peer: PublicKey) -> bool {
 }
 
 fn needs_computer_capabilities_update(capabilities: &[String]) -> bool {
-    [FED_SERVE_CAPABILITY, DEVICE_APPROVAL_CAPABILITY]
+    COMPUTER_CAPABILITIES
         .iter()
         .any(|required| !capabilities.iter().any(|capability| capability == required))
 }
@@ -763,8 +777,7 @@ fn announce_capabilities(
     }
 
     let mut capabilities = current.to_vec();
-    capabilities.push(FED_SERVE_CAPABILITY.to_string());
-    capabilities.push(DEVICE_APPROVAL_CAPABILITY.to_string());
+    capabilities.extend(COMPUTER_CAPABILITIES.map(str::to_owned));
     capabilities.sort_unstable();
     capabilities.dedup();
     if capabilities.len() > 8 {

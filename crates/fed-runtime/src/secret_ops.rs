@@ -251,7 +251,7 @@ impl Context {
                     return error(
                         "fed_operation_failed",
                         "a computer join is in progress on this computer; finish it with \
-                         ck account login, or stop it with ck callosum join cancel",
+                         ck account login --pair, or stop it with ck callosum join cancel",
                     )
                 }
                 Err(reason) => return error("fed_target_unavailable", &reason),

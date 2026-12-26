@@ -34,6 +34,9 @@ use crate::{rdv_control::RendezvousCredential, store::FedStore};
 struct TokenState {
     path: Option<PathBuf>,
     token: Result<Option<String>, String>,
+    /// Whose credential the start refused, because it doesn't fit the store. `None` if the start
+    /// refused none, or couldn't read whose it is.
+    refused_account: Option<String>,
     pin_digest: Option<String>,
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
@@ -48,12 +51,33 @@ pub(crate) enum SignedOut {
     DeviceRemoved,
 }
 
+/// Why the credential in the vault and the account in the store don't make a sign-in together.
+/// They lie in two places, and only one of them goes back in time if an older store is put back,
+/// or travels with a trust backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignInFault {
+    /// There is no credential for the store's account, or the store doesn't know the account of
+    /// the credential. A new sign-in is needed, and it replaces what is left of the old one.
+    Lost,
+    /// The credential is of the store's account, but was saved with another signing key of it.
+    /// Only a person can say that the account really has a new key.
+    OtherKey,
+}
+
 /// The parts of a device token that a renewal keeps and a new sign-in changes.
 #[derive(PartialEq, serde::Deserialize, serde::Serialize)]
 struct SignIn {
     account_id: String,
     token_id: String,
     token_version: String,
+}
+
+/// Whose credential the vault has, if that can be read.
+fn token_account(state: &TokenState) -> Option<String> {
+    match &state.token {
+        Ok(token) => enrollment_account(token.as_deref()?).ok(),
+        Err(_) => state.refused_account.clone(),
+    }
 }
 
 fn same_sign_in(left: &str, right: &str) -> bool {
@@ -90,7 +114,7 @@ fn is_another_sign_in(record: &Value, bearer: &str) -> bool {
 }
 
 const CREDENTIAL_BINDING_ERROR: &str =
-    "device credential does not match the stored account signing pin; repair with ck callosum login";
+    "device credential does not match the stored account signing pin";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +198,7 @@ impl SecretSource {
             token: Mutex::new(TokenState {
                 path: None,
                 token: Ok(None),
+                refused_account: None,
                 pin_digest: None,
                 dirty: false,
                 backend: None,
@@ -244,6 +269,7 @@ impl SecretSource {
     pub fn initialize_credential(&self, path: &Path) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
+        state.refused_account = None;
         state.pin_digest = None;
         let stored = || VaultToken::decode(&fs::read(path).ok()?).ok();
         if self.restore_sign_out(&mut state, stored)? {
@@ -269,14 +295,14 @@ impl SecretSource {
         // input may hold revocations, so a parse failure must stop startup.
         if !raw.contains(['{', '[']) {
             state.token = Err(format!(
-                "legacy device token file '{}'; repair it with ck callosum login",
+                "legacy device token file '{}'; move it aside, restart Connected Devices, then run ck account login --pair",
                 path.display()
             ));
             return Ok(());
         }
         let malformed = |detail: &str| {
             format!(
-            "rendezvous credential '{}' has malformed structured JSON ({detail}); move '{}' aside, restart callosum, then run ck callosum login",
+            "rendezvous credential '{}' has malformed structured JSON ({detail}); move '{}' aside, restart callosum, then run ck account login --pair",
             path.display(), path.display(),
         )
         };
@@ -315,7 +341,7 @@ impl SecretSource {
             .unwrap_or_default();
         self.import_legacy_public_state(&fields, &tombstones)?;
         let Some(token) = token else {
-            state.token = Err(format!("device credential '{}' has no string device_token; repair it with ck callosum login", path.display()));
+            state.token = Err(format!("device credential '{}' has no string device_token; move it aside, restart Connected Devices, then run ck account login --pair", path.display()));
             return Ok(());
         };
         state.token = Ok(Some(token.to_owned()));
@@ -436,21 +462,71 @@ impl SecretSource {
             .map(|credential| credential.is_some())
     }
 
-    /// Whether a device credential is here whose account the store doesn't know at all: neither
-    /// the account nor its key. That is so after an older copy of the store was put back. Nothing
-    /// can use the credential then, and a new sign-in replaces it. With a saved account or key, a
-    /// credential that doesn't fit stays an error.
-    pub(crate) fn credential_without_account(&self) -> Result<bool, String> {
-        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        let there = match &state.token {
-            Ok(token) => token.is_some(),
-            // The start already found that nothing in the store fits it.
-            Err(error) => error == CREDENTIAL_BINDING_ERROR,
+    /// Why nothing can use what is saved of this computer's sign-in. `None` if the sign-in is
+    /// whole, if there is none and never was, or if it can't be told. The vault has answered by
+    /// the time that this source exists, so a missing credential is really missing.
+    pub(crate) fn sign_in_fault(&self) -> Result<Option<SignInFault>, String> {
+        self.sign_in_fault_locked(&self.token.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn sign_in_fault_locked(&self, state: &TokenState) -> Result<Option<SignInFault>, String> {
+        if state.cloud_session.is_cancelled() {
+            return Ok(None);
+        }
+        let (stored, pin) = (self.stored_account()?, self.read_pin()?);
+        let nothing_stored = stored.is_none() && pin.is_none();
+        match &state.token {
+            Ok(None) => return Ok((!nothing_stored).then_some(SignInFault::Lost)),
+            Ok(Some(_)) if pin.is_some() && self.check_binding(state, pin.as_ref()).is_ok() => {
+                return Ok(None)
+            }
+            Err(error) if error != CREDENTIAL_BINDING_ERROR => return Ok(None),
+            _ if nothing_stored => return Ok(Some(SignInFault::Lost)),
+            _ => {}
+        }
+        let (Some(account), Some(stored)) = (token_account(state), stored) else {
+            return Ok(None);
         };
-        Ok(there
-            && !state.cloud_session.is_cancelled()
-            && self.read_pin()?.is_none()
-            && self.stored_account()?.is_none())
+        // Without the key, nothing is left that a new sign-in could contradict.
+        Ok(Some(if account == stored && pin.is_some() {
+            SignInFault::OtherKey
+        } else {
+            SignInFault::Lost
+        }))
+    }
+
+    /// The account and its signing key that a sign-in to that account is compared with, although
+    /// this computer isn't signed in: those of a sign-in that can't be used any more, or of the
+    /// account that this computer was removed from.
+    pub(crate) fn kept_account_key(
+        &self,
+    ) -> Result<Option<(String, AccountSigningKeyPin)>, String> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        if self.sign_in_fault_locked(&state)?.is_some() {
+            return Ok(self.stored_account()?.zip(self.read_pin()?));
+        }
+        self.signed_out_key()
+    }
+
+    /// Forget the key that [`Self::kept_account_key`] gave, if it still is this one. The person
+    /// has confirmed that the account has a new one.
+    pub(crate) fn give_up_kept_key(
+        &self,
+        account: &str,
+        pin: &AccountSigningKeyPin,
+    ) -> Result<bool, String> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let forgotten = if self.sign_in_fault_locked(&state)?.is_some() {
+            self.store.forget_unused_account_key(account, pin)
+        } else {
+            self.store.forget_removed_account_key(account, pin)
+        }
+        .map_err(|error| error.to_string())?;
+        if forgotten {
+            // What was wrong with the sign-in is another thing now, and health says it.
+            self.enrollment_changes.send_replace(());
+        }
+        Ok(forgotten)
     }
 
     pub(crate) fn optional_authentication_credential(
@@ -468,7 +544,7 @@ impl SecretSource {
             // A sign-in leaves public account metadata even if its secret is
             // later lost. That computer needs repair, not a first enrollment.
             if self.read_pin()?.is_some() || self.stored_account()?.is_some() {
-                return Err("device token is missing; repair with ck callosum login".into());
+                return Err("device token is missing; run ck account login --pair".into());
             }
             return Ok(None);
         };
@@ -481,7 +557,7 @@ impl SecretSource {
         })?;
         self.check_binding(&state, pin.as_ref())?;
         let account_signing_key =
-            pin.ok_or("account signing pin is missing; run ck callosum login")?;
+            pin.ok_or("account signing pin is missing; run ck account login --pair")?;
         Ok(Some(RendezvousCredential {
             device_token,
             account_signing_key,
@@ -554,6 +630,8 @@ impl SecretSource {
         // Do not serve an unacknowledged bearer or retry a superseded renewal.
         state.dirty = false;
         state.pin_digest = Some(digest);
+        // After a failure nobody knows which of the two writes took place.
+        state.refused_account = None;
         if let Err(error) = written {
             state.token = Err(CREDENTIAL_BINDING_ERROR.into());
             self.set_approval_account(None);
@@ -647,16 +725,19 @@ impl SecretSource {
         let ended = state.token.as_ref().ok().and_then(Option::as_deref);
         let ended = ended.map_or(Value::Null, sign_in_of);
         self.fence_cloud_session(&mut state);
-        // Leave the marker before deleting the bearer so a crash cannot make
-        // a deleted account look like one that merely lost a credential.
-        if let Err(error) = self.store.record_sign_out_of_deleted_account(
+        // The record comes first, as for a removed computer: a credential that is gone without
+        // one looks lost. If the record can't be written, the credential stays. After the next
+        // start the service says once more that the account is gone.
+        match self.store.record_sign_out_of_deleted_account(
             account,
             &ended,
             crate::qr_pairing::now_ms(),
         ) {
-            tracing::error!(target: "secret-source", %error, "could not record deleted account");
+            Ok(()) => self.remove_signed_out_bearer(&state),
+            Err(error) => {
+                tracing::error!(target: "secret-source", %error, "could not record deleted account; keeping its credential until the next check");
+            }
         }
-        self.remove_signed_out_bearer(&state);
         true
     }
 
@@ -674,7 +755,7 @@ impl SecretSource {
             return false;
         };
         self.fence_cloud_session(&mut state);
-        tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login.");
+        tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login --pair.");
         // The record comes first: a credential that is gone without one looks
         // lost, and then neither a join nor health could tell what to do.
         // Without it the bearer stays, and the next check finds the same again.
@@ -782,6 +863,7 @@ impl SecretSource {
     fn fence_cloud_session(&self, state: &mut TokenState) {
         state.cloud_session.cancel();
         state.token = Ok(None);
+        state.refused_account = None;
         state.pin_digest = None;
         state.dirty = false;
         self.set_approval_account(None);
@@ -848,28 +930,18 @@ impl cortexkit_fed_client::CredentialStore for SecretSource {
             .token
             .lock()
             .map_err(|_| client_store_error("credential lock poisoned".into()))?;
-        if state.pin_digest.is_some() {
-            // Recovery needs the authoritative pin even when the old bearer
-            // was refused after a crash between the two sign-in writes.
-            return Ok(self
-                .stored_account()
-                .map_err(client_store_error)?
-                .zip(self.read_pin().map_err(client_store_error)?));
+        // What the store has counts also without a credential, or with one that was refused. A
+        // sign-in to that account must present the saved key, however this computer lost the
+        // former sign-in, and a sign-in that a crash interrupted is compared with it, too.
+        let pin = self.read_pin().map_err(client_store_error)?;
+        let stored = self.stored_account().map_err(client_store_error)?;
+        if state.pin_digest.is_some() || (stored.is_some() && pin.is_some()) {
+            return Ok(stored.zip(pin));
         }
         let Ok(Some(token)) = &state.token else {
             return self.signed_out_key().map_err(client_store_error);
         };
-        let Ok(account) = enrollment_account(token) else {
-            return Ok(None);
-        };
-        let pin = self
-            .store
-            .enrollment_field("account_signing_key")
-            .map_err(|error| client_store_error(error.to_string()))?
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|error| client_store_error(error.to_string()))?;
-        Ok(pin.map(|pin| (account, pin)))
+        Ok(enrollment_account(token).ok().zip(pin))
     }
 
     fn publish_sign_in(

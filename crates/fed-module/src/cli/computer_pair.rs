@@ -384,6 +384,17 @@ pub(crate) async fn pair_computer(
                 .map_err(io)?;
                 return Ok(false);
             }
+            "failed"
+                if event["reason"] == crate::store::MACHINE_ALREADY_PAIRED
+                    && event["this_computer"] == true =>
+            {
+                writeln!(
+                    output,
+                    "Not paired: {name} has this computer's ID, so one of the two is a copy of the other. CortexKit can't use the copy as a computer of its own: install it on a system that never had CortexKit. If {name} reports that it paired, unpair this computer there.",
+                )
+                .map_err(io)?;
+                return Ok(false);
+            }
             "failed" if event["reason"] == crate::store::MACHINE_ALREADY_PAIRED => {
                 let why = match event["old_device"].as_object() {
                     Some(old) => {
