@@ -1151,7 +1151,12 @@ later `trust import` (see "Restoring trust from a backup") apply the retirement
 again when the restored snapshot predates it. The snapshot carries the old row
 and nothing saying it was removed, so without the journal a restore would give
 the retired key its trust back. Do not delete or edit the journal. A re-pair of
-the same key appends its own line, and the last line for each key wins. Limit:
+the same key appends its own line, and the last line for each key wins. The
+serving module reads the journal at each start as well, before it lets anybody
+in: a device whose last line is a retirement that its pairing didn't know is
+unpaired again, for example after an older copy of `store.db` was put back. The
+log and health name the device. A journal that can't be read ends no pairing, and
+health says so. Limit:
 if the whole computer is lost, the journal is restored from the same backup as
 the store and has the same gap; only a store replacement on a surviving
 computer is covered.

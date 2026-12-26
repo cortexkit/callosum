@@ -955,3 +955,174 @@ fn a_pairing_by_code_still_ends_after_any_other_change_of_the_computer() {
         );
     }
 }
+
+/// What this computer has stored after it joined `account`, whose list names
+/// these computers with their enrollments there.
+fn join_account(rig: &Rig, account: &str, computers: &[(PublicKey, &str)]) {
+    rig.fixture.change_account(account, "33");
+    let binding = rig.store().qr_account_binding().unwrap();
+    let rows: Vec<_> = computers
+        .iter()
+        .map(|(key, enrollment)| (*key, &[][..], Some(1), Some(*enrollment), false))
+        .collect();
+    let names: Vec<_> = computers
+        .iter()
+        .map(|(key, _)| (*key, "Computer"))
+        .collect();
+    rig.store()
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &rows,
+            1,
+            &[],
+            &names,
+            binding.as_deref(),
+            &[],
+        )
+        .unwrap();
+    for (computer, enrollment) in computers {
+        rig.register(*computer, "macos", r#"["fed-serve"]"#, enrollment);
+    }
+}
+
+/// Every account gives a computer an enrollment of its own, and the rows of the
+/// old pairings still name the former one, or none. Neither way to pair
+/// computers may be refused for that.
+#[test]
+fn computers_that_all_moved_to_another_account_can_be_paired_again() {
+    for former in [Some("former-enrollment"), None] {
+        let (a, c) = (key(0x0a), key(0x0c));
+        let rig = Rig::new(&[a, c]);
+        if let Some(former) = former {
+            join_account(&rig, "account-former", &[(a, former), (c, former)]);
+        }
+        rig.pair_by_code(a, &machine(0xa0), ALL);
+        rig.pair_by_code(c, &machine(0xc0), ALL);
+        rig.store()
+            .record_removed_computer("account-former", now_unix_ms())
+            .unwrap();
+        join_account(&rig, "account-new", &[(a, "a-new"), (c, "c-new")]);
+        let enrollment = |peer| {
+            rig.store()
+                .roster_entry(peer)
+                .unwrap()
+                .unwrap()
+                .reenrollment_enrollment_id
+        };
+        for peer in [a, c] {
+            assert!(!rig.paired(peer), "this computer's return ended it");
+            assert_eq!(enrollment(peer).as_deref(), former);
+        }
+
+        // An enrollment that changes while the two compare codes still refuses.
+        let window = rig.code_window(a);
+        let rename = "UPDATE rdv_supersession SET reenrollment_enrollment_id = ?2
+             WHERE peer_pubkey_hex = ?1";
+        rig.sql(rename, &[&a.to_hex(), &"a-newer"]);
+        assert!(matches!(
+            rig.code_outcome(&window, &machine(0xa0), ALL),
+            CpairGrantOutcome::Refused(_)
+        ));
+        assert!(!rig.paired(a));
+        assert_eq!(enrollment(a).as_deref(), former, "nothing was written");
+        rig.sql(rename, &[&a.to_hex(), &"a-new"]);
+
+        // By code, and then through an introduction by the computer just paired.
+        let generation = rig.pair_by_code(a, &machine(0xa0), ALL);
+        assert!(rig.paired(a));
+        assert_eq!(enrollment(a).as_deref(), Some("a-new"));
+        let at = ReceivedId {
+            introducer: a,
+            generation,
+            id: [1; 16],
+        };
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c));
+        assert!(rig.paired(c));
+        assert_eq!(enrollment(c).as_deref(), Some("c-new"));
+    }
+}
+
+/// An older copy of the store has the row of a computer that was unpaired since. The journal
+/// beside the store isn't put back with it, and it says so.
+#[test]
+fn a_store_from_before_an_unpairing_does_not_bring_the_pairing_back() {
+    let (peer, other) = (key(0x0a), key(0x0c));
+    let rig = Rig::new(&[peer, other]);
+    rig.pair_by_code(peer, &machine(0xa0), ALL);
+    rig.pair_by_code(other, &machine(0xc0), ALL);
+    let [before, once_more] = ["before-unpairing", "before-pairing-again"].map(|it| rig.copy(it));
+    let trusted = |store: &FedStore, key: PublicKey| {
+        let entry = store.roster_entry(key).unwrap();
+        entry.is_some_and(|entry| entry.effective_verified())
+    };
+
+    rig.unpair(peer);
+    let store = rig.start_with(&before);
+    let journal = |folder: &Path| std::fs::read(folder.join(ROSTER_RETIREMENTS_JOURNAL)).unwrap();
+    assert_eq!(
+        journal(&before.path),
+        journal(rig.store().data_dir()),
+        "the line that is there is enough"
+    );
+    assert!(store.roster_entry(peer).unwrap().is_none());
+    assert!(trusted(&store, other), "nobody unpaired this one");
+    let devices = store.device_configuration().unwrap().devices;
+    assert_eq!(
+        devices.iter().map(|it| it.public_key).collect::<Vec<_>>(),
+        [other]
+    );
+    assert!(marked(
+        &rusqlite::Connection::open(before.path.join("store.db")).unwrap(),
+        &peer.to_hex()
+    ));
+    assert_eq!(store.unpaired_again(), ["computer 0a"]);
+    assert!(!store.retirement_journal_unreadable());
+    drop(store);
+    let store = rig.start_with(&before);
+    assert!(store.unpaired_again().is_empty(), "it's done");
+    drop(store);
+
+    // The person paired it again before the copy was put back, so that counts.
+    rig.pair_by_code(peer, &machine(0xa0), ALL);
+    let store = rig.start_with(&once_more);
+    assert!(trusted(&store, peer) && trusted(&store, other));
+    assert!(store.unpaired_again().is_empty());
+}
+
+/// Without the journal nobody knows who was unpaired. That ends no pairing, but it's reported.
+#[test]
+fn an_unreadable_retirement_journal_ends_no_pairing() {
+    let peer = key(0x0a);
+    let rig = Rig::new(&[peer]);
+    rig.pair_by_code(peer, &machine(0xa0), ALL);
+    let copy = rig.copy("unreadable-journal");
+    rig.unpair(peer);
+    let journal = rig.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+    let mut lines = std::fs::read(&journal).unwrap();
+    lines.extend_from_slice(b"no entry\n");
+    std::fs::write(&journal, lines).unwrap();
+    let store = rig.start_with(&copy);
+    let entry = store.roster_entry(peer).unwrap().unwrap();
+    assert!(entry.effective_verified());
+    assert!(store.unpaired_again().is_empty());
+    assert!(store.retirement_journal_unreadable());
+}
+
+/// As for the other ways to pair: the new pairing knows the unpairing before it, although a
+/// crash kept its own line out of the journal.
+#[test]
+fn an_introduction_after_an_unpairing_counts_without_its_line_in_the_journal() {
+    let (rig, _, c, at) = receiver();
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    rig.unpair(c);
+    assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON);
+    assert_eq!(rig.answer(at, QuestionAnswer::Yes), State::Accepted);
+    assert_eq!(rig.commit(at).granted, Some(c));
+    let journal = rig.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+    let lines = std::fs::read_to_string(&journal).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+    std::fs::write(&journal, format!("{}\n", lines.lines().next().unwrap())).unwrap();
+    let ended = rig.store().end_retired_pairings().unwrap();
+    assert!(ended.unpaired_again.is_empty());
+    assert!(rig.paired(c));
+}

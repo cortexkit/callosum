@@ -493,16 +493,38 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
     Ok(())
 }
 
+/// Refuses while an enrollment of this computer waits. A join can have been cancelled on
+/// another device, and then its saved request would refuse every new one until somebody asked
+/// for its status. So the service is asked first, and a join that is over is dropped here.
+async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
+    let Some(saved) = saved_request(context, &client(context)).await? else {
+        return Ok(());
+    };
+    if saved.enrollment.roster == "pair" {
+        // The person starts a new join now, so the delay between two polls doesn't apply.
+        *crate::lock_poison::lock(&context.join_poll_floor) = None;
+        match status(context).await {
+            Ok(reply) if reply["state"] == "active" => return Err(already_joined(context)),
+            Err(error @ JoinError::Unavailable(_)) => return Err(error),
+            Err(JoinError::Refused(Ended, ..))
+                if saved_request(context, &client(context)).await?.is_none() =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Err(refused_enrollment(
+        AlreadyWaiting,
+        "this computer is already waiting for a join to be approved",
+        &saved.enrollment.enrollment_id,
+    ))
+}
+
 async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Value, JoinError> {
     // First, because the service may not be asked with the old credential while an enrollment
     // of this computer's keys waits.
-    if let Some(saved) = saved_request(context, &client(context)).await? {
-        return Err(refused_enrollment(
-            AlreadyWaiting,
-            "this computer is already waiting for a join to be approved",
-            &saved.enrollment.enrollment_id,
-        ));
-    }
+    refuse_if_waiting(context).await?;
     leave_former_account(context).await?;
     machine_key(context, &params.machine_key_id).await?;
     let context_for_store = Arc::clone(context);

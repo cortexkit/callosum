@@ -244,13 +244,45 @@ impl BusPublishHealth {
 #[derive(Default)]
 pub(super) struct HealthIssues {
     failing: Option<&'static str>,
-    pub(super) degraded: [Option<Cow<'static, str>>; 14],
+    pub(super) degraded: [Option<Cow<'static, str>>; 16],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
 /// within the summary limit even beside the longest other reason.
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
+
+/// The health reason when the start couldn't read which devices were unpaired
+/// here, so nothing keeps such a device out if an older store was put back.
+pub(super) const RETIREMENTS_UNREADABLE: &str =
+    "the record of unpaired devices can't be read, so a device you unpaired could be back; \
+     check your list of paired devices";
+
+/// The longest device name in [`unpaired_again_reason`]. The whole line has to
+/// stay within the daemon's summary limit.
+const UNPAIRED_AGAIN_NAME_CHARS: usize = 40;
+
+/// The health reason when the start unpaired devices again, because the store
+/// that was put back is from before their unpairing. `None` without a name.
+pub(super) fn unpaired_again_reason(names: &[String]) -> Option<String> {
+    let (first, others) = names.split_first()?;
+    // The daemon drops a summary with brackets or backticks.
+    let first: String = first
+        .chars()
+        .filter(|ch| !matches!(ch, '{' | '[' | '`'))
+        .take(UNPAIRED_AGAIN_NAME_CHARS)
+        .collect();
+    Some(match others.len() {
+        0 => format!(
+            "{first} was unpaired on this computer and is unpaired again after an older copy \
+             of the list was put back. Pair it again if you want it back"
+        ),
+        count => format!(
+            "{first} and {count} more were unpaired on this computer and are unpaired again after \
+             an older copy of the list was put back. Pair them again if you want them back"
+        ),
+    })
+}
 
 /// The listen address that could not be opened, kept for health.
 pub(super) struct ListenFailure {
@@ -1691,6 +1723,12 @@ impl HealthState {
         let audit_unrecorded = self
             .audit_store()
             .is_some_and(|store| store.audit_rows_unrecorded());
+        let store = self.audit_store();
+        let unpaired_again = store
+            .as_ref()
+            .and_then(|store| unpaired_again_reason(&store.unpaired_again()));
+        let retirements_unreadable =
+            store.is_some_and(|store| store.retirement_journal_unreadable());
         const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
         let rendezvous_failure = total == 0 && rendezvous_down;
         let rendezvous_reason = match rendezvous {
@@ -1743,6 +1781,8 @@ impl HealthState {
                 // First, because only the person can end it.
                 self.saved_request_unreadable()
                     .then_some(Cow::Borrowed(crate::rdv_pending::UNREADABLE_REQUEST)),
+                unpaired_again.map(Cow::Owned),
+                retirements_unreadable.then_some(Cow::Borrowed(RETIREMENTS_UNREADABLE)),
                 audit_broken.then_some(Cow::Borrowed(
                     "device activity history could not be verified",
                 )),

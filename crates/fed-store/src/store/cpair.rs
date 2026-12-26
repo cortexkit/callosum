@@ -430,6 +430,35 @@ pub(super) fn computer_pairing_ended_by_rejoin(
         && pairing_ended_by_rejoin(conn, hex, entry)?)
 }
 
+/// The verified computers whose pairing ended when this computer joined the account again, for
+/// readers of the whole inventory. A row without a class is left out: it may be a phone's, and
+/// phones don't end a pairing for that.
+pub(super) fn computers_ended_by_own_rejoin(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let Some(remembered) = super::enrollment::read_field(conn, super::PAIRINGS_BEFORE_REJOIN)?
+    else {
+        return Ok(Default::default());
+    };
+    let mut statement = conn.prepare_cached(
+        "SELECT r.peer_pubkey_hex, i.incarnation, r.ceremony_counter FROM roster r, fed_identity i
+         WHERE i.id = 0 AND r.provenance = 'local_verified' AND r.device_class = 'computer'",
+    )?;
+    let paired = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                super::consent_key::pairing_id(&row.get::<_, String>(1)?, sql_unsigned(row, 2)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(paired
+        .into_iter()
+        .filter(|(hex, id)| remembered[hex.as_str()].as_str() == Some(id.as_str()))
+        .map(|(hex, _)| hex)
+        .collect())
+}
+
 /// [`pairing_ended_by_rejoin`] for a phone, a simulator or a desktop app. A row
 /// without a class may be a computer's, so it doesn't count.
 pub(super) fn device_pairing_ended_by_rejoin(
@@ -960,6 +989,27 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, MACHINE_ALREADY_PAIRED, now)?;
                 return Ok(Err("another paired device has the computer's machine id"));
             }
+            // The row of a pairing that is over can still name the computer's
+            // enrollment in a former account. The window opened for this very
+            // row, so the pairing takes it over with the pinned enrollment.
+            let replaces_ended = match super::roster::roster_entry_conn(tx, &hex)? {
+                Some(entry) if !introduced => {
+                    entry.provenance == Provenance::Local(LocalTrust::Pending)
+                        || computer_pairing_ended_by_rejoin(tx, &hex, Some(&entry))?
+                }
+                _ => false,
+            };
+            if replaces_ended
+                && !pairing::adopt_enrollment(
+                    tx,
+                    &hex,
+                    row.pinned_roster_version,
+                    row.pinned_enrollment_id.as_deref(),
+                )?
+            {
+                end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
+                return Ok(Err("the roster row changed since the window opened"));
+            }
             let granted = roster_cli_compare_and_grant_tx(
                 tx,
                 &hex,
@@ -972,6 +1022,7 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
                 return Ok(Err("the roster row changed since the window opened"));
             }
+            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &hex)?;
             tx.execute(
                 "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
                 [&hex],

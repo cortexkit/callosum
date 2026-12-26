@@ -79,6 +79,11 @@ pub struct DeviceMetadata {
     /// Unix milliseconds of this device's current enrollment in the account,
     /// read from its enrollment ULID; `None` when unknown or not in the list.
     pub account_joined_ms: Option<u64>,
+    /// Another computer that the account lists, whose pairing ended because the computer with
+    /// this store was removed from the account and joined it again. The row still says verified,
+    /// because only the other computer saw the removal, but that one refuses until the two are
+    /// paired again.
+    pub needs_pairing_again: bool,
 }
 
 pub struct DevicesMetadataBatch {
@@ -371,6 +376,7 @@ impl FedStore {
                     .and_then(fed_core::time::ulid_time_ms),
                 None => own_credential_joined_ms(&snapshot)?,
             };
+            let ended_by_return = super::cpair::computers_ended_by_own_rejoin(&snapshot)?;
             let mut platform = snapshot.prepare_cached(
                 "SELECT platform FROM rdv_registry_platform
                  WHERE peer_pubkey_hex = ?1 AND platform <> ''",
@@ -440,6 +446,8 @@ impl FedStore {
                             .map(|proof| proof.state),
                         app_version: super::app_version::seen_conn(&snapshot, &hex)?,
                         account_joined_ms,
+                        needs_pairing_again: listed.contains_key(&hex)
+                            && ended_by_return.contains(&hex),
                     })
                 })
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2521,8 +2529,9 @@ fn current_account_tombstone_conn(
         .map(Some)
 }
 
-/// The last removal of a device that the account let in anew afterwards. `None` while the
-/// device counts as removed, and if this store never saw a removal of it.
+/// The last removal of a device that the account, or another one that this computer moved to,
+/// let in anew afterwards. `None` while the device counts as removed, and if this store never
+/// saw a removal of it.
 pub(super) fn ended_account_tombstone_conn(
     conn: &rusqlite::Connection,
     key_hex: &str,
@@ -2530,11 +2539,14 @@ pub(super) fn ended_account_tombstone_conn(
     if rdv_is_tombstoned_conn(conn, key_hex)? {
         return Ok(None);
     }
-    controlling_tombstone_conn(conn, key_hex)
+    peer_account::newer_removal(
+        controlling_tombstone_conn(conn, key_hex)?,
+        peer_account::ended_removal(conn, key_hex)?,
+    )
 }
 
 /// The one removal that stands for all stored removals of a key, whether or not they still count.
-fn controlling_tombstone_conn(
+pub(super) fn controlling_tombstone_conn(
     conn: &rusqlite::Connection,
     key_hex: &str,
 ) -> rusqlite::Result<Option<LocalTombstoneRecord>> {

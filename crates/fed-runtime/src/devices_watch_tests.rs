@@ -816,15 +816,15 @@ async fn devices_local_network_vectors_match_production() {
     }
 }
 
-/// Pair the fixture's phone in the store too, where the version is kept.
-fn pair_in_store(fixture: &InventoryFixture, peer: PublicKey) -> i64 {
+/// Pair the fixture's device in the store too, where the inventory reads the facts of a pairing.
+fn pair_in_store(fixture: &InventoryFixture, peer: PublicKey, class: &str) -> i64 {
     let store = &fixture.shared.store;
     let entry = store
         .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 1))
         .unwrap();
     // An upsert never writes the class; only a pairing does.
     let path = fixture.store_root.as_ref().unwrap().join("store.db");
-    crate::store::roster_cli_set_class(&path, peer, entry.roster_version, None, "phone").unwrap();
+    crate::store::roster_cli_set_class(&path, peer, entry.roster_version, None, class).unwrap();
     store.roster_ceremony_counter(peer).unwrap().unwrap()
 }
 
@@ -835,7 +835,7 @@ async fn app_version_row_vectors_match_production() {
     const SEEN_MS: u64 = 1_795_876_800_000;
     let fixture = local_network_fixture();
     let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
-    let counter = pair_in_store(&fixture, peer);
+    let counter = pair_in_store(&fixture, peer, "phone");
     let record = |build: &str, seen_ms| {
         let named = fed_core::app_version::AppVersion::new("1.1", build).unwrap();
         let store = &fixture.shared.store;
@@ -883,5 +883,82 @@ async fn app_version_row_vectors_match_production() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/app-version-v1/devices-read.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
+/// This computer was removed from its account and joined it again. The other computers saw the
+/// removal, so they refuse the old pairing, although its row here is still verified. A phone may
+/// not have ended it. The published sample is the row of such a computer.
+#[tokio::test]
+async fn a_computer_that_returned_names_the_ones_to_be_paired_again() {
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("home", [7; 32]).pin();
+    for class in [DeviceClass::Computer, DeviceClass::Phone] {
+        let fixture = local_network_fixture();
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 2);
+        entry.device_class = Some(class);
+        fixture.runtime.publish_roster_entry_startup(peer, entry);
+        pair_in_store(&fixture, peer, class.as_str());
+        let store = &fixture.shared.store;
+        let join = || {
+            store
+                .set_sign_in_fields(&[
+                    ("account_signing_key", json!(pin)),
+                    ("account_id", json!("home")),
+                ])
+                .unwrap();
+            store.qr_select_vault_credential(true, 1).unwrap();
+            let binding = store.qr_account_binding().unwrap();
+            store
+                .rdv_apply_authoritative_registry_snapshot_bound(
+                    &[(peer, &[][..], Some(1), Some("enrollment"), false)],
+                    1,
+                    &[(peer, "macos")],
+                    &[(peer, "Studio computer")],
+                    binding.as_deref(),
+                    &[],
+                )
+                .unwrap();
+        };
+        let read = async || {
+            let mut reply = local_network_sample(&devices_read_reply(&fixture).await);
+            reply["devices"][0]["name"] = json!("Studio computer");
+            reply
+        };
+        join();
+        let before = read().await;
+        assert_eq!(before["devices"][0]["trust"], "verified");
+        store.record_removed_computer("home", 1).unwrap();
+        join();
+        let returned = read().await;
+        let mut expected = before;
+        if class == DeviceClass::Computer {
+            expected["devices"][0]["trust"] = json!("suspended");
+        }
+        assert_eq!(returned, expected, "{class:?}");
+        fixture.shared.health.set_connected_for_tests(peer);
+        assert_eq!(
+            read().await["devices"][0]["trust"],
+            "verified",
+            "a session shows that the pairing still works"
+        );
+        if class != DeviceClass::Computer {
+            continue;
+        }
+
+        let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+        let cases = json!({"cases": [
+            {"name": "needs_pairing_again", "request": request, "reply": returned},
+        ]});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+        if let Some(output) = std::env::var_os("DEVICES_COMPUTER_RETURNED_VECTOR_OUTPUT") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join("cases.json"), bytes).unwrap();
+        } else {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/devices-computer-returned-v1/cases.json");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+        }
     }
 }

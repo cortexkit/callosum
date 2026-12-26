@@ -2788,6 +2788,7 @@ mod join_flow {
         let pending = status(&pair_view(&device, &machine, "pending"));
         let server = Server::new(vec![
             Step::get(&path(""), pending.clone()),
+            Step::get(&path(""), pending.clone()),
             Step::get(&path(""), pending),
         ]);
         let h = harness_with_device(&server.url, Some(machine.clone()), device);
@@ -2877,14 +2878,14 @@ mod join_flow {
             call(&h, ADOPT, adopt(CHALLENGE)).await.unwrap(),
             json!({"enrollment_id": ID, "already_saved": true})
         );
-        // While that join waits, no second one can start.
+        // While that join waits, no second one can start. The service was asked once more.
         let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
         assert_eq!(code, REFUSED);
         assert_eq!(
             refusal["detail"],
             json!({"reason": "already_waiting", "enrollment_id": ID})
         );
-        assert_eq!(server.finish(), 2);
+        assert_eq!(server.finish(), 3);
     }
 
     #[tokio::test]
@@ -3486,6 +3487,56 @@ mod join_flow {
             call(&h, STATUS, json!({})).await.unwrap_err().0,
             "fed_target_unavailable"
         );
+    }
+
+    /// A join that was cancelled on another device is still saved here until somebody asks. It
+    /// must not refuse the next one, but only the service can say that it's over.
+    #[tokio::test]
+    async fn a_join_that_was_cancelled_elsewhere_does_not_stop_the_next_one() {
+        use cortexkit_fed_client::enrollment::PushSealProvider;
+
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let answer = |state: &str| status(&pair_view(&device, &machine, state));
+        let server = Server::new(vec![
+            Step::get(&path(""), answer("pending")),
+            Step::get(&path(""), answer("pending")),
+            Step::get(&path(""), answer("cancelled")),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine.clone()), device.clone());
+        let staged = |material: &Value| {
+            material["push_seal_pubkey_hex"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        let old = staged(&material);
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        call(&h, ADOPT, adopt_params(&h, &machine, CHALLENGE))
+            .await
+            .unwrap();
+        // This poll sets the delay to the next one, which a new join doesn't wait for.
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap()["state"],
+            "pending"
+        );
+        let new = staged(&call(&h, MATERIAL, material_params()).await.unwrap());
+        assert_ne!(new, old);
+        assert!(push(&h).find_staged(&old).unwrap().is_none());
+        assert!(push(&h).find_staged(&new).unwrap().is_some());
+        assert_eq!(server.finish(), 3);
+
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        seed_pending(&h, &machine);
+        let (code, _) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+        assert_eq!(code, "fed_target_unavailable");
     }
 
     #[tokio::test]

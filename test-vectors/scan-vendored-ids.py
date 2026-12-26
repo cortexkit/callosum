@@ -855,6 +855,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated devices-local-network-v1.1 vectors)",
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_local_network_name_vectors_match_production",
     },
+    "test-vectors/devices-computer-returned-v1/README.md": {
+        "sha256": "f36b7999ab2de2e3553c520bf2043cd32819a4342ff9bb84c4aba962f7a1a0ea",
+        "source_repo": "callosum (devices-computer-returned-v1 vectors)",
+        "source_path": "test-vectors/devices-computer-returned-v1/README.md",
+    },
+    "test-vectors/devices-computer-returned-v1/SHA256SUMS": {
+        "sha256": "74021beff2bab324270d5f25789e483e0a3146981b5bfa0fc5e6d7f45f346765",
+        "source_repo": "callosum (devices-computer-returned-v1 vectors)",
+        "source_path": "test-vectors/devices-computer-returned-v1/SHA256SUMS",
+    },
+    "test-vectors/devices-computer-returned-v1/cases.json": {
+        "sha256": "ce98d1ce1397c3d2e1cf33675af7c4758c8bbf9d1472a12dd7a2e7ddb2243a5b",
+        "source_repo": "callosum (production-generated devices-computer-returned-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:a_computer_that_returned_names_the_ones_to_be_paired_again",
+    },
     "test-vectors/app-version-v1/README.md": {
         "sha256": "e72839753d2ecc5c8de9d82768445a7bc3c3da0007053dcd53570d6023237b0a",
         "source_repo": "callosum (app-version-v1 vectors)",
@@ -2819,6 +2834,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/computers-read-v1.4/cases.json": {
         "sha256": "e024362dfc45ef98b6f091d636f038935e731fc1280b36c056ecc5c4f233dc04",
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.5/README.md": {
+        "sha256": "07ffbd771686bdc54b646e59a2c7feaf434d55ee58ed418f35783a6cfdb47d32",
+        "source_repo": "callosum (production-generated computers-read-v1.5 vectors)",
+        "source_path": "test-vectors/computers-read-v1.5/README.md",
+    },
+    "test-vectors/computers-read-v1.5/SHA256SUMS": {
+        "sha256": "d62ee147672a9f16d4302e8adf3f0ecc496a3a1be0569db921adb078f4ee5b2e",
+        "source_repo": "callosum (production-generated computers-read-v1.5 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.5/cases.json": {
+        "sha256": "fe96e1c817cdfc19810d56c3eef6b4b1bbe8111641ab441cd25c277347a66cff",
+        "source_repo": "callosum (production-generated computers-read-v1.5 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
     "test-vectors/vault-approval-key-v1/README.md": {

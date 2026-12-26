@@ -33,7 +33,8 @@ pub trait ControlCredentials: Send + Sync + 'static {
     /// Subscribe to changes in the active credential or pending enrollment.
     /// Notify after publication; the engine re-reads both and ends an open
     /// session if the credential binding changed or approval now blocks it.
-    /// Without a receiver, an unenrolled engine stays parked until shutdown.
+    /// Without a receiver, an unenrolled engine stays parked until shutdown, and
+    /// one whose pinned signing key didn't match ends.
     fn enrollment_changes(&self) -> Option<watch::Receiver<()>> {
         None
     }
@@ -76,7 +77,9 @@ pub enum ControlStatus {
     /// loop goes on, because the service may speak an older version again.
     /// Reported at the first refusal.
     NoCommonVersion(OlderSide),
-    /// The pinned signing key did not match; the loop stopped.
+    /// The pinned signing key did not match. Nothing connects until
+    /// [`ControlCredentials::enrollment_changes`] reports a change; without a
+    /// receiver from it, the loop has stopped.
     AccountKeyMismatch,
 }
 
@@ -290,8 +293,9 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         }
     }
 
-    /// Run until cancellation, a pinned account-key mismatch, or an account
-    /// deletion not handled by the host. A removal of this device is reported to
+    /// Run until cancellation, a pinned account-key mismatch if the credentials
+    /// have no [`enrollment_changes`](ControlCredentials::enrollment_changes) to
+    /// wait for, or an account deletion not handled by the host. A removal of this device is reported to
     /// the host and never ends the run by itself. Pass `None`
     /// for candidates on a dial-only device; it will not publish addresses or
     /// send candidate exchange requests. Cancel and await this future to let
@@ -531,7 +535,22 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         tracing::error!(target: "rdv-control",
                             "rendezvous account signing key mismatch; cloud state is locked out until interactive reset");
                         self.host.status(ControlStatus::AccountKeyMismatch);
-                        return None;
+                        // Only a new sign-in can end the lockout, and nothing
+                        // connects before one is saved. The next session checks
+                        // the service's key against the saved one again, so any
+                        // other change of the enrollment ends here once more.
+                        let Some(changes) = &mut enrollment_changes else {
+                            return None;
+                        };
+                        renewal_enabled.send_replace(false);
+                        tokio::select! {
+                            change = changes.changed() => if change.is_err() { return None; },
+                            () = self.shutdown.cancelled() => return None,
+                        }
+                        deterministic_refusal.reset();
+                        proxy_faults = ProxyFaults::default();
+                        backoff = CONTROL_BACKOFF_INITIAL;
+                        continue;
                     }
                     Err(ControlError::CredentialExpired) => {
                         self.host.status(ControlStatus::Refused);

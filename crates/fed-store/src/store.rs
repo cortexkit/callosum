@@ -1786,6 +1786,7 @@ pub struct FedStore {
     audit_groups: Arc<audit::AuditGroups>,
     relay_retention: Mutex<RelayRetentionSchedule>,
     relay_attempt_boot_boundary: i64,
+    start_retirements: StartRetirements,
     #[cfg(feature = "fault-hooks")]
     fault_hooks: FaultHooks,
     #[cfg(any(test, feature = "fault-hooks"))]

@@ -314,6 +314,65 @@ async fn control_waits_until_the_app_names_the_networks_proxy() {
     .unwrap();
 }
 
+/// The person signs in again after the service showed another key than the
+/// saved one. Nothing connects before that, and no restart is needed after it.
+#[tokio::test]
+async fn control_connects_again_after_a_new_sign_in_ends_a_key_mismatch() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let renewal = cloud.renewal();
+    let source = cloud.changing_credentials(false);
+    let former = AccountSigningKeyPair::from_seed("former-key", [25; 32]);
+    source.current.lock().unwrap().1 = former.pin();
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let (registry, mut commits) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        registry: Some(registry),
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        source.clone(),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        let mut refused = cloud.accept_hello().await;
+        assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
+        send_server(&mut refused, cloud.signed(cloud.snapshot())).await;
+        assert_eq!(
+            reports.recv().await,
+            Some(ControlStatus::AccountKeyMismatch)
+        );
+        assert!(
+            timeout(ABSENCE, cloud.listener.accept()).await.is_err(),
+            "it connected again although nobody signed in"
+        );
+
+        source.current.lock().unwrap().1 = cloud.account_key.pin();
+        source.changed.send_replace(());
+        let mut ws = cloud.accept_hello().await;
+        assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
+        send_server(&mut ws, cloud.signed(cloud.snapshot())).await;
+        let binding = account_binding_for_pin(RENEW_ACCOUNT, &cloud.account_key.pin());
+        assert_eq!(
+            commits.recv().await.as_deref(),
+            Some(binding.as_str()),
+            "the list signed with the refused key must never be applied"
+        );
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), script);
+    })
+    .await
+    .unwrap();
+}
+
 /// The app hears it at the first refusal, and the loop goes on, because the
 /// service may speak an older version again.
 #[tokio::test]

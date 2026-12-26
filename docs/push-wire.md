@@ -1395,14 +1395,15 @@ fingerprint. When `machine_ids` is supplied, the array contains only matching
 paired computers; unknown ids are absent. An empty filter still returns `self`
 and an empty `computers` array. There is no watch.
 
-Two callers receive additional members on `computers` rows, never on `self`:
+Three callers receive additional members on `computers` rows, never on `self`:
 
 | Caller | Additional members |
 | --- | --- |
+| `reserved:claustrum` | `connected`, `last_seen_ms` |
 | `reserved:entorhinal` | `verified_by_person`, `introduced_by` |
 | `reserved:engram` | `verified_by_person`, `introduced_by`, `same_account`, `connected`, `last_seen_ms` |
 
-`verified_by_person` is always present for both. It is true only for a
+`verified_by_person` is always present for the last two. It is true only for a
 locally verified pairing with a recorded ceremony; a migrated trust bit or an
 organization grant is not evidence that a person paired the computer here, and
 neither is an introduction by another computer (fed-wire §3.12).
@@ -1429,7 +1430,7 @@ milliseconds; it's omitted until Callosum has heard from it. The time is not
 stored, so after a restart it's missing for a computer that hasn't connected
 again. Both are omitted while Callosum is still starting its peer connections.
 Other callers' replies are unchanged.
-See `test-vectors/computers-read-v1.4/` for samples.
+See `test-vectors/computers-read-v1.5/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -1556,6 +1557,10 @@ another sign-in over the join.
   a join is already waiting (with `detail.enrollment_id`), when this computer is
   still in an account, and when the vault holds no key under that id, so `ck
   account` calls it before the sign-in page opens.
+  If a join is saved here, callosum asks the cloud about it once before it refuses.
+  A join that is over, for example because it was cancelled on another device, is
+  dropped as `join_status` does, and the call goes on. If the cloud doesn't answer,
+  the call returns `fed_target_unavailable`.
   If this computer has a credential, callosum first asks the cloud once whether
   it still counts, for at most 5 seconds. If the computer was removed or the
   account was deleted, this computer signs out of it and the call goes on. An
@@ -1839,6 +1844,11 @@ or learned platform. `trust` is `tombstoned` when the durable/transient tombston
 gate or roster tombstone applies, or when the account that named the device last
 doesn't list it any more, otherwise `verified` for local Verified or org
 Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
+It is also `suspended` for a computer whose pairing ended because this computer was
+removed from the account and joined it again, while that computer is in the
+account's list and no session with it is up. The two have to be paired again
+([`devices-computer-returned-v1`](../test-vectors/devices-computer-returned-v1/README.md)
+has such a row).
 Names use the runtime/profile name, falling back to the fingerprint.
 
 A verified paired computer has `hub_conflict: {"their_hub_fingerprint":"<32 lowercase hex>"}`
@@ -4807,7 +4817,9 @@ and it was paired here again. `removal_id` is the one that `tombstones` showed. 
 member is absent when there is no such device, never `[]`. An entry stays as long as
 it holds, so a reader that was off misses nothing, and a new removal takes it out
 again. Its device is always in `devices` and never in `tombstones`, and a permanent
-removal never appears.
+removal never appears. The removal can come from another account than the present one:
+if both computers changed the account since and were paired again, the entry names the
+last removal in any of them. A reader that doesn't know that removal has nothing to do.
 
 **Only `returned` ends a removal for the vault,** together with every older removal
 of the same device, by the `issued_at_ms` at the front of their ids. That a device
@@ -5642,7 +5654,9 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
+| `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |
 | `app-version-v1` | Added the optional `app_version` to the rows of phones, simulators and apps in `callosum.devices_read` and `callosum.devices_watch`: the version that the device named last, and when. Rows without it keep their bytes. |

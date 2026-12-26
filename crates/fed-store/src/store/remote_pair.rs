@@ -854,17 +854,33 @@ impl FedStore {
                 return Ok((Err(RefusalCode::ClassNotAllowed), false));
             }
             let ended = super::cpair::device_pairing_ended_by_rejoin(tx, device.key)?;
-            let granted = roster_cli_compare_and_grant_tx(
-                tx,
-                &peer_hex,
-                window.lineage.as_deref(),
-                window.roster_version,
-                None,
-            )
-            .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
+            // The device's old row can still name its enrollment in a former
+            // account. The same rows count as replaceable as for a pairing by
+            // QR code.
+            let replaces = matches!(
+                pairing::saved_pairing(tx, device.key)?,
+                pairing::SavedPairing::Replaceable { .. }
+            );
+            let adopted = !replaces
+                || pairing::adopt_enrollment(
+                    tx,
+                    &peer_hex,
+                    window.roster_version,
+                    window.lineage.as_deref(),
+                )?;
+            let granted = adopted
+                && roster_cli_compare_and_grant_tx(
+                    tx,
+                    &peer_hex,
+                    window.lineage.as_deref(),
+                    window.roster_version,
+                    None,
+                )
+                .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))?;
             if !granted {
                 return Ok((Err(RefusalCode::NotAccountDevice), false));
             }
+            note_known_retirement_tx(tx, &mut journal, self.data_dir(), &peer_hex)?;
             tx.execute(
                 "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer_hex, window.class.as_str()],

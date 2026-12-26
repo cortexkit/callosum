@@ -48,9 +48,12 @@ fn open(
 
 /// Remote pairing never refused a device that is still saved here, so a rejoined
 /// one gets through. Its new pairing must not keep the old device's settings.
+///
+/// The same holds if both devices are in another account now. The old row names
+/// the enrollment of the former one, which must not refuse the new pairing.
 #[test]
 fn remote_pairing_after_a_rejoin_keeps_nothing_of_the_old_device() {
-    for rejoined in [true, false] {
+    for (rejoined, other_account) in [(true, false), (true, true), (false, false)] {
         let (fixture, confirmer, generation) = setup();
         enable(&fixture, confirmer, generation);
         let raw = rusqlite::Connection::open(&fixture.path).unwrap();
@@ -104,7 +107,41 @@ fn remote_pairing_after_a_rejoin_keeps_nothing_of_the_old_device() {
             [],
         )
         .unwrap();
-        if rejoined {
+        if other_account {
+            fixture
+                .store
+                .record_removed_computer("account-a", now_unix_ms())
+                .unwrap();
+            fixture.change_account("account-b", "22");
+            let binding = fixture.store.qr_account_binding().unwrap();
+            let listed = |key, enrollment| (key, &[][..], Some(1), Some(enrollment), false);
+            fixture
+                .store
+                .rdv_apply_authoritative_registry_snapshot_bound(
+                    &[
+                        listed(confirmer, "confirmer-new"),
+                        listed(fixture.phone, "enrollment-new"),
+                    ],
+                    1,
+                    &[],
+                    &[(fixture.phone, "Test phone")],
+                    binding.as_deref(),
+                    &[],
+                )
+                .unwrap();
+            raw.execute(
+                "INSERT OR REPLACE INTO rdv_registry_platform (peer_pubkey_hex, platform,
+                     registry_name, updated_ms, enrollment_id, supersession_generation, capabilities)
+                 VALUES (?1, 'ios', 'Test phone', 0, 'enrollment-new', '1', '[]')",
+                [fixture.phone.to_hex()],
+            )
+            .unwrap();
+            let old = fixture.store.roster_entry(fixture.phone).unwrap().unwrap();
+            assert_ne!(
+                old.reenrollment_enrollment_id.as_deref(),
+                Some("enrollment-new")
+            );
+        } else if rejoined {
             let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
             pending.reenrollment_enrollment_id = Some("enrollment-new".into());
             fixture.store.roster_commit(fixture.phone, pending).unwrap();
@@ -1189,6 +1226,42 @@ const PAIRING_WAYS: [PairingWay; 3] = [
         rig.apps[0]
     }),
 ];
+
+/// A pairing writes its line to the journal after its commit, so a crash can lose the line. The
+/// journal then ends with the unpairing before it, which must not end the new pairing.
+#[test]
+fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
+    for (way, pair) in PAIRING_WAYS {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.other, "prompt", true);
+        let device = pair(&rig);
+        rdv_cli_unpair_device(&rig.path, device).unwrap();
+        assert_eq!(pair(&rig), device, "{way}");
+        let journal = rig.store.data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+        let lines = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(lines.lines().count(), 2, "{way}");
+        let unpairing = format!("{}\n", lines.lines().next().unwrap());
+        std::fs::write(&journal, &unpairing).unwrap();
+        let ended = || rig.store.end_retired_pairings().unwrap().unpaired_again;
+        assert!(ended().is_empty(), "{way}");
+        let entry = rig.store.roster_entry(device).unwrap().unwrap();
+        assert!(entry.effective_verified(), "{way}");
+
+        // A pairing from before the store kept the last retirement with each pairing can't be told
+        // from one that an older copy of the store brought back.
+        rusqlite::Connection::open(&rig.path)
+            .unwrap()
+            .execute(
+                "DELETE FROM fed_enrollment_state WHERE name = 'known_retirements'",
+                [],
+            )
+            .unwrap();
+        let ended: Vec<_> = ended().into_iter().map(|(key, _)| key).collect();
+        assert_eq!(ended, [device], "{way}");
+        assert!(rig.store.roster_entry(device).unwrap().is_none(), "{way}");
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), unpairing);
+    }
+}
 
 #[test]
 fn pairing_a_device_answers_its_join_notices() {

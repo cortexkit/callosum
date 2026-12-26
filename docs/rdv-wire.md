@@ -205,7 +205,8 @@ lockout:
 - it surfaces the condition loudly;
 - it leaves the lockout only through a fresh interactive login plus an
   explicit local reset of the pinned account key. Enrollment never resets the
-  pin by itself.
+  pin by itself. A device that is running connects again as soon as that login
+  is saved, and compares the key with the new pin then.
 
 A computer that was signed out because it was removed keeps the pin of that
 account (§3.3). If it joins the same account
@@ -1379,6 +1380,9 @@ online, plus `ed25519_pubkey_hex`, `reenrolled_after_tombstone` and
   pending one in place, and the window flushes at its end.
 - `generation` (a decimal string) increments with each accepted candidate-set
   write; §5.6 has the exception. Deltas carry the full new candidate set.
+  Within an account the `generation` of a device's addresses only grows, also when
+  the device leaves and enrolls again with the same key. It isn't comparable
+  between accounts.
 - The device cap is 50 per account (`enroll_limit`, §3.6). Registry reads exist only
   as signed snapshots and deltas over the WS.
 

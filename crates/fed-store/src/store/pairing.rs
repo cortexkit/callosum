@@ -342,7 +342,7 @@ fn window(conn: &rusqlite::Connection, id: Option<i64>) -> rusqlite::Result<Opti
 
 /// What this computer has saved about a device that is to be paired by code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SavedPairing {
+pub(super) enum SavedPairing {
     /// No pairing. A device that was only entered by hand counts here, and its
     /// name and address stay.
     None,
@@ -356,7 +356,10 @@ enum SavedPairing {
     Other,
 }
 
-fn saved_pairing(conn: &rusqlite::Connection, peer: PublicKey) -> rusqlite::Result<SavedPairing> {
+pub(super) fn saved_pairing(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<SavedPairing> {
     let hex = peer.to_hex();
     let Some(entry) = super::roster::roster_entry_conn(conn, &hex)? else {
         return Ok(SavedPairing::None);
@@ -998,7 +1001,10 @@ pub fn qr_cli_confirm_managed(
             Err(QrRefusal::WrongWords)
         };
         match granted {
-            Ok(_) => audit(&tx, &row, "granted", &digest, now)?,
+            Ok((peer, _)) => {
+                note_known_retirement_tx(&tx, &mut journal, store_dir, &peer.to_hex())?;
+                audit(&tx, &row, "granted", &digest, now)?;
+            }
             Err(QrRefusal::WrongWords) => decline(&tx, &row, "words_mismatch", &digest, now)?,
             Err(_) => decline(&tx, &row, "declined", &digest, now)?,
         }
@@ -1095,11 +1101,15 @@ fn grant_window(
 }
 
 /// Give the roster row that a new pairing replaces the enrollment that the
-/// device had in the account when it scanned the code. A row can still name
-/// another one, or none if the account's list came only after that pairing, and
-/// the grant refuses such a row. Returns `false`, with nothing written, if the
-/// row or the enrollment changed after the scan.
-fn adopt_enrollment(
+/// device had in the account when it scanned the code, or when the window of
+/// another kind of pairing opened. A row can still name another one: one of a
+/// former account of the two devices, or none if the account's list came only
+/// after that pairing. The grant refuses such a row. Returns `false`, with
+/// nothing written, if the row or the enrollment changed since then.
+///
+/// Call it only for a row that the caller's kind of pairing may replace, in the
+/// transaction of the grant.
+pub(super) fn adopt_enrollment(
     tx: &rusqlite::Transaction<'_>,
     peer_hex: &str,
     version: u64,
