@@ -310,6 +310,49 @@ where
 {
     answer_with(cloud, caller, value, operator, cancelled).await
 }
+
+pub(crate) fn keep_removal_summary(view: &RemovalView) -> String {
+    let name = display_safe(&view.device_name);
+    let platform = display_safe(&view.platform);
+    crate::trust_confirmation::fit_prompt(&[&name, &platform], |names| {
+        format!(
+            "Keep \"{}\" ({}) in your account? Somebody asked to remove it.",
+            names[0], names[1]
+        )
+    })
+}
+
+pub(crate) async fn confirm_answer<F, Fut>(
+    summary: String,
+    typed_code_can_stand_in: bool,
+    operator: F,
+    cancelled: impl Future<Output = ()>,
+) -> Result<(), HandlerOutcome>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    tokio::pin!(cancelled);
+    let confirmed = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(error("fed_operator_confirmation_refused", "approval request cancelled")),
+        result = operator(summary) => result,
+    };
+    match confirmed {
+        Ok(()) => Ok(()),
+        Err(error)
+            if typed_code_can_stand_in
+                && crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(crate::trust_confirmation::refused(
+            &error,
+            "Nothing was sent.",
+        )),
+    }
+}
+
 async fn answer_with<B: Backend, F, Fut>(
     backend: Option<&B>,
     caller: Option<&Principal>,
@@ -418,31 +461,24 @@ where
         return e;
     }
     tokio::pin!(cancelled);
-    if approve {
+    if approve || !is_join_cancel {
         let name = card["device_name"].as_str().unwrap_or("");
         let platform = card["platform"].as_str().unwrap_or("");
-        let summary = crate::trust_confirmation::fit_prompt(&[name], |names| {
-            let name = &names[0];
-            match &row {
-                Pending::Join(v) if v.is_computer_pair() => format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?"),
-                Pending::Join(_) => format!("Let \"{name}\" ({platform}) join your account?"),
-                Pending::Removal(_) => format!("Remove \"{name}\" ({platform}) from your account?"),
-            }
-        });
-        let confirmed = tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), result = operator(summary) => result };
-        // Only on a platform the daemon says has no operator prompt,
-        // the direct caller's typed code counts as the operator act, as for
-        // computer pairing. Every other refusal fails closed.
-        let confirmed = match confirmed {
-            Err(error)
-                if crate::cpair_runtime::presence_unavailable_is_platform_absence(&error) =>
-            {
-                Ok(())
-            }
-            other => other,
+        let summary = match &row {
+            Pending::Removal(view) if !approve => keep_removal_summary(view),
+            _ => crate::trust_confirmation::fit_prompt(&[name], |names| {
+                let name = &names[0];
+                match &row {
+                    Pending::Join(v) if v.is_computer_pair() => format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?"),
+                    Pending::Join(_) => format!("Let \"{name}\" ({platform}) join your account?"),
+                    Pending::Removal(_) => format!("Remove \"{name}\" ({platform}) from your account?"),
+                }
+            }),
         };
-        if let Err(e) = confirmed {
-            return crate::trust_confirmation::refused(&e, "Nothing was sent.");
+        // The directly typed code can stand in for the existing approval path
+        // on unsupported platforms, not for a cancellation that keeps a device in.
+        if let Err(refusal) = confirm_answer(summary, approve, operator, &mut cancelled).await {
+            return refusal;
         }
     }
     tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), _ = std::future::ready(()) => {} }

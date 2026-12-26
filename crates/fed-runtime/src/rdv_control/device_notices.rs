@@ -63,12 +63,13 @@ fn notice_line(payload: &SignedPayload) -> Result<Box<dyn FnOnce() + Send>, Cont
             })
         }
         SignedPayload::DeviceRemovalPending(n) => {
-            let code = n.removal.validate().map_err(ControlError::Protocol)?;
+            // The code belongs on the approval card, not in diagnostic logs.
+            n.removal.validate().map_err(ControlError::Protocol)?;
             let name = escaped_name(&n.removal.device_name);
             let time = card_time_utc(&n.removal.execute_after_ms);
             Box::new(move || {
-                tracing::info!(target: "rdv-control", %name, detail = %format_args!("code {code}"), %time,
-                    "a device is scheduled for removal; cancel it with `ck callosum devices removal-cancel` if you didn't ask for this");
+                tracing::info!(target: "rdv-control", %name, %time,
+                    "a device is scheduled for removal; review it with `ck callosum devices list`");
             })
         }
         SignedPayload::DeviceMergePending(n) => {
@@ -108,4 +109,38 @@ fn notice_line(payload: &SignedPayload) -> Result<Box<dyn FnOnce() + Send>, Cont
 /// disguise itself, while keeping ordinary punctuation and accents readable.
 fn escaped_name(name: &str) -> String {
     fed_core::pairing::display_safe(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_removal_log_points_to_the_card_without_printing_its_code() {
+        let payload =
+            include_str!("../../../../test-vectors/rdv-wire/device-approval-notices.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find_map(|row| {
+                    let payload = &row["frame"]["payload"];
+                    (payload["type"] == "device_removal_pending").then(|| payload.clone())
+                })
+                .unwrap();
+        let payload = serde_json::from_value(payload).unwrap();
+        let SignedPayload::DeviceRemovalPending(notice) = &payload else {
+            unreachable!()
+        };
+        let code = notice.removal.validate().unwrap();
+        let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::INFO);
+        log.during(notice_line(&payload).unwrap());
+        let text = log.text();
+        assert!(
+            text.contains(
+                "a device is scheduled for removal; review it with `ck callosum devices list`"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains(&code));
+        assert!(!text.contains(&code.replace('-', "")));
+    }
 }

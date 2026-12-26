@@ -406,13 +406,24 @@ impl FedStore {
             }
             let usage_exists = usage.is_some();
             let mut current = usage.unwrap_or_default();
-            let quota_exempt = incarnation_is_quota_exempt(
+            if incarnation_is_quota_exempt(
                 &transaction,
                 peer_fp,
                 &effect.incarnation,
                 current.superseded_through_generation,
-            )?;
-            if !quota_exempt {
+            )? {
+                // A new call proves that this store is still in use. Charge its
+                // existing rows before checking whether the new one fits.
+                Self::note_incarnation_generation_conn(
+                    &transaction,
+                    peer_fp,
+                    &effect.incarnation,
+                    current.superseded_through_generation,
+                )?;
+                current = query_usage_row(&transaction, peer_fp)?
+                    .ok_or_else(|| counter_error("missing usage after reactivating an incarnation"))?;
+            }
+            {
                 let limits = LedgerLimits {
                     rows: max_rows_per_peer,
                     bytes: max_bytes_per_peer,
@@ -484,7 +495,7 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
             }
 
-            if !quota_exempt {
+            {
                 let next_usage = LedgerUsageRow {
                     row_count: checked_counter_add(current.row_count, 1, "row_count")?,
                     reserved_bytes: checked_counter_add(
@@ -1101,7 +1112,8 @@ impl FedStore {
     ///
     /// A missing supersession row intentionally leaves the incarnation unmapped:
     /// only a durable authoritative generation can release quota.  This read and
-    /// the mapping write run during session admission, never on the call path.
+    /// the mapping write run during session admission. New calls under an older
+    /// incarnation reuse the generation already recorded for the peer.
     pub fn ledger_note_attested_incarnation(
         &self,
         peer_fp: &str,
@@ -1129,7 +1141,8 @@ impl FedStore {
     /// and its rows count again if they had stopped.
     ///
     /// The counters in `ledger_peer_usage` let admission check the limits
-    /// without reading the rows. Only this rare session path recounts them.
+    /// without reading the rows. They are recounted only when an incarnation
+    /// starts or stops counting.
     pub(crate) fn ledger_note_incarnation_generation(
         &self,
         peer_fp: &str,
@@ -1137,94 +1150,103 @@ impl FedStore {
         generation: u64,
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |conn| {
-            let prior_usage = query_usage_row(conn, peer_fp)?;
-            let mut usage = prior_usage.unwrap_or_default();
-            let prior_generation = usage.superseded_through_generation;
-            let mappings = ledger_incarnation_generations(conn, peer_fp)?;
-            let mapped = mappings
-                .iter()
-                .find(|(known, _)| known == incarnation)
-                .map(|(_, generation)| *generation);
-            let used_at = mapped.map_or(generation, |mapped| mapped.max(generation));
-            if mapped != Some(used_at) {
-                conn.execute(
-                    "INSERT INTO ledger_incarnation_generation
+            Self::note_incarnation_generation_conn(conn, peer_fp, incarnation, generation)
+        })
+    }
+
+    fn note_incarnation_generation_conn(
+        conn: &rusqlite::Connection,
+        peer_fp: &str,
+        incarnation: &str,
+        generation: u64,
+    ) -> rusqlite::Result<()> {
+        let prior_usage = query_usage_row(conn, peer_fp)?;
+        let mut usage = prior_usage.unwrap_or_default();
+        let prior_generation = usage.superseded_through_generation;
+        let mappings = ledger_incarnation_generations(conn, peer_fp)?;
+        let mapped = mappings
+            .iter()
+            .find(|(known, _)| known == incarnation)
+            .map(|(_, generation)| *generation);
+        let used_at = mapped.map_or(generation, |mapped| mapped.max(generation));
+        if mapped != Some(used_at) {
+            conn.execute(
+                "INSERT INTO ledger_incarnation_generation
                      (peer_fp, incarnation, attested_generation)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT(peer_fp, incarnation) DO UPDATE SET
                          attested_generation = excluded.attested_generation",
-                    rusqlite::params![peer_fp, incarnation, used_at.to_string()],
-                )?;
-            }
-            usage.superseded_through_generation = prior_generation.max(generation);
-            // An app can use a new incarnation at every start. Without rows, an
-            // earlier one has nothing to count, and if it is ever used again,
-            // its session notes it again.
-            conn.execute(
-                "DELETE FROM ledger_incarnation_generation AS known
+                rusqlite::params![peer_fp, incarnation, used_at.to_string()],
+            )?;
+        }
+        usage.superseded_through_generation = prior_generation.max(generation);
+        // An app can use a new incarnation at every start. Without rows, an
+        // earlier one has nothing to count, and if it is ever used again,
+        // its session notes it again.
+        conn.execute(
+            "DELETE FROM ledger_incarnation_generation AS known
                   WHERE peer_fp = ?1 AND incarnation != ?2 AND NOT EXISTS (
                       SELECT 1 FROM dedup_ledger AS d
                        WHERE d.peer_fp = known.peer_fp AND d.incarnation = known.incarnation)",
-                rusqlite::params![peer_fp, incarnation],
-            )?;
+            rusqlite::params![peer_fp, incarnation],
+        )?;
 
-            // An incarnation without a generation counts, as in
-            // `incarnation_is_quota_exempt`.
-            let counted = |known: Option<u64>| known.is_none_or(|known| known >= prior_generation);
-            let newest_generation = usage.superseded_through_generation;
-            let counts = |known: u64| known >= newest_generation;
-            let mut changed: Vec<(&str, bool)> = mappings
-                .iter()
-                .filter(|(known, _)| known != incarnation)
-                .filter(|(_, known)| counted(Some(*known)) && !counts(*known))
-                .map(|(known, _)| (known.as_str(), false))
-                .collect();
-            if counted(mapped) != counts(used_at) {
-                changed.push((incarnation, counts(used_at)));
+        // An incarnation without a generation counts, as in
+        // `incarnation_is_quota_exempt`.
+        let counted = |known: Option<u64>| known.is_none_or(|known| known >= prior_generation);
+        let newest_generation = usage.superseded_through_generation;
+        let counts = |known: u64| known >= newest_generation;
+        let mut changed: Vec<(&str, bool)> = mappings
+            .iter()
+            .filter(|(known, _)| known != incarnation)
+            .filter(|(_, known)| counted(Some(*known)) && !counts(*known))
+            .map(|(known, _)| (known.as_str(), false))
+            .collect();
+        if counted(mapped) != counts(used_at) {
+            changed.push((incarnation, counts(used_at)));
+        }
+        for (incarnation, now_counts) in changed {
+            let rows = ledger_usage_for_incarnation(conn, peer_fp, incarnation)?;
+            for (total, part, name) in [
+                (&mut usage.row_count, rows.row_count, "row_count"),
+                (
+                    &mut usage.reserved_bytes,
+                    rows.reserved_bytes,
+                    "reserved_bytes",
+                ),
+                (
+                    &mut usage.settled_bytes,
+                    rows.settled_bytes,
+                    "settled_bytes",
+                ),
+            ] {
+                let part = checked_nonnegative(part, name)? as u64;
+                *total = if now_counts {
+                    checked_counter_add(*total, part, name)?
+                } else {
+                    checked_counter_sub(*total, part, name)?
+                };
             }
-            for (incarnation, now_counts) in changed {
-                let rows = ledger_usage_for_incarnation(conn, peer_fp, incarnation)?;
-                for (total, part, name) in [
-                    (&mut usage.row_count, rows.row_count, "row_count"),
-                    (
-                        &mut usage.reserved_bytes,
-                        rows.reserved_bytes,
-                        "reserved_bytes",
-                    ),
-                    (
-                        &mut usage.settled_bytes,
-                        rows.settled_bytes,
-                        "settled_bytes",
-                    ),
-                ] {
-                    let part = checked_nonnegative(part, name)? as u64;
-                    *total = if now_counts {
-                        checked_counter_add(*total, part, name)?
-                    } else {
-                        checked_counter_sub(*total, part, name)?
-                    };
-                }
-            }
+        }
 
-            if prior_usage.is_some() {
-                update_usage_row(conn, peer_fp, usage)?;
-            } else if generation > prior_generation {
-                conn.execute(
-                    "INSERT INTO ledger_peer_usage
+        if prior_usage.is_some() {
+            update_usage_row(conn, peer_fp, usage)?;
+        } else if generation > prior_generation {
+            conn.execute(
+                "INSERT INTO ledger_peer_usage
                      (peer_fp, row_count, reserved_bytes, settled_bytes,
                       superseded_through_generation)
                      VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![
-                        peer_fp,
-                        usage.row_count,
-                        usage.reserved_bytes,
-                        usage.settled_bytes,
-                        usage.superseded_through_generation.to_string(),
-                    ],
-                )?;
-            }
-            Ok(())
-        })
+                rusqlite::params![
+                    peer_fp,
+                    usage.row_count,
+                    usage.reserved_bytes,
+                    usage.settled_bytes,
+                    usage.superseded_through_generation.to_string(),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Current quota usage for one peer across all non-superseded incarnations.

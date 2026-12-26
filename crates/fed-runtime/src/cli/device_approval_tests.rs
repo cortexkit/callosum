@@ -1863,6 +1863,99 @@ fn other_device_removal_and_rotation_and_cancel_use_verified_d_proofs() {
 }
 
 #[test]
+fn legacy_removal_cancel_checks_code_and_confirmation_before_sending_a_decision() {
+    use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+    use subc_protocol::Principal;
+
+    let owner = crate::rdv_renew::tests::Harness::new(30 * 86_400_000);
+    let token: &'static str = Box::leak(owner.original.device_token.clone().into_boxed_str());
+    let target = DeviceKeypair::generate().unwrap();
+    let mut pending = removal(&target, "pending");
+    pending.device_name = "lap\u{200b}top".into();
+    pending.platform = "macos".into();
+    let code = pending.validate().unwrap();
+    let challenge = d_challenge(&pending, &owner.keypair, "cancel");
+    let mut decided = pending.clone();
+    decided.state = "cancelled".into();
+    let list = || {
+        Step::get(
+            "/v1/device/removals",
+            json!({"removals":[&pending],"cursor":null}),
+        )
+        .bearer(Some(token))
+    };
+    let server = Server::new(vec![
+        list(),
+        list(),
+        list(),
+        Step::post(&format!("/v1/device/removals/{ID}/challenge"), &challenge).bearer(Some(token)),
+        Step::post(
+            &format!("/v1/device/removals/{ID}/cancel"),
+            json!({"removal":decided}),
+        )
+        .bearer(Some(token))
+        .check(signature_check(
+            &owner.keypair,
+            &challenge.transcript,
+            "signature",
+        )),
+    ]);
+    let context = Arc::new(
+        crate::secret_ops::Context::new(
+            owner.secrets.clone(),
+            owner.path.with_extension("identity"),
+            &server.url,
+            true,
+            owner.path.with_extension("store"),
+            owner.renewal.clone(),
+        )
+        .unwrap(),
+    );
+    test_runtime().block_on(async {
+        for (typed, verdict, expected_error) in [
+            ("000000000000", Ok(()), Some("fed_bad_request")),
+            (
+                code.as_str(),
+                Err(OperatorConfirmError::Declined),
+                Some("fed_operator_confirmation_refused"),
+            ),
+            (code.as_str(), Ok(()), None),
+        ] {
+            let request = json!({"params":{"removal_id":ID,"code":typed}});
+            let result = crate::secret_ops::cancel_removal(
+                Some(context.clone()),
+                Some(&Principal::Direct),
+                &request,
+                |summary| {
+                    assert_ne!(typed, "000000000000", "wrong code must not prompt");
+                    assert_eq!(
+                        summary,
+                        "Keep \"laptop\" (macos) in your account? Somebody asked to remove it."
+                    );
+                    std::future::ready(verdict)
+                },
+                std::future::pending(),
+            )
+            .await;
+            match (result, expected_error) {
+                (
+                    HandlerOutcome::Error { code, .. }
+                    | HandlerOutcome::ErrorWithDetail { code, .. },
+                    Some(expected),
+                ) => assert_eq!(code, expected),
+                (HandlerOutcome::Response(body), None) => {
+                    let reply: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(reply["removal_id"], ID);
+                    assert_eq!(reply["state"], "cancelled");
+                }
+                (other, expected) => panic!("expected {expected:?}; got {other:?}"),
+            }
+        }
+    });
+    assert_eq!(server.finish(), 5);
+}
+
+#[test]
 fn self_revoke_is_bearer_free_and_signature_verified() {
     let device = DeviceKeypair::generate().unwrap();
     let v = removal(&device, "pending");

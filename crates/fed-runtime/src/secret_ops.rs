@@ -1,10 +1,10 @@
 //! Direct local requests whose signatures and credentials belong to the daemon.
-use std::{path::PathBuf, sync::Arc};
+use std::{future::Future, path::PathBuf, sync::Arc};
 
 use fed_core::rdv::AccountSigningKeyPin;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use subc_client_rs::HandlerOutcome;
+use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
 
 use crate::{
@@ -12,8 +12,9 @@ use crate::{
     secret_source::{SecretSource, SignedOut},
 };
 use cortexkit_fed_client::{
-    enrollment::{EnrollmentClient, SigningKeyList},
+    enrollment::{enrollment_account, EnrollmentClient, SigningKeyList},
     renewal::{CheckedCredential, CredentialStanding},
+    CredentialStore,
 };
 
 pub const ENROLL: &str = "callosum.enroll";
@@ -65,6 +66,7 @@ struct EmptyParams {}
 enum OperationError {
     Failed(String),
     AccountKeyUnproven,
+    AccountKeyMismatch,
     DeviceTokenKeyMismatch,
     Unconfirmed,
 }
@@ -203,7 +205,7 @@ impl Context {
         if crate::pair_join::is_operation(operation) {
             return crate::pair_join::handle(self, operation, params).await;
         }
-        if matches!(operation, REMOVE | REMOVAL_CANCEL) {
+        if operation == REMOVE {
             let removal: RemovalParams = match serde_json::from_value(params.clone()) {
                 Ok(removal) => removal,
                 Err(_) => return error("fed_bad_request", "invalid removal parameters"),
@@ -215,9 +217,8 @@ impl Context {
             // after renewal because the target can change across that await.
             let preflight = {
                 let context = Arc::clone(self);
-                let cancel = operation == REMOVAL_CANCEL;
                 crate::blocking::run_blocking("device removal preflight", move || {
-                    crate::cli::device_approval::validate_daemon_removal(&context, &removal, cancel)
+                    crate::cli::device_approval::validate_daemon_removal(&context, &removal, false)
                         .map_err(|refusal| refusal.to_string())
                 })
                 .await
@@ -292,6 +293,11 @@ impl Context {
                 message: crate::signing_keys::UNPROVEN_MESSAGE.into(),
                 detail: json!({"reason": crate::signing_keys::UNPROVEN}),
             },
+            Ok(Err(OperationError::AccountKeyMismatch)) => HandlerOutcome::ErrorWithDetail {
+                code: "fed_operation_failed".into(),
+                message: crate::pair_join::KEY_CHANGED.into(),
+                detail: json!({"reason": "account_key_mismatch"}),
+            },
             Ok(Err(OperationError::Unconfirmed)) => {
                 crate::device_approvals::unconfirmed("fed_operation_failed")
             }
@@ -351,22 +357,32 @@ impl Context {
                 if binding.x25519_pubkey_hex != self.secrets.keypair().public().to_hex() {
                     return Err(OperationError::DeviceTokenKeyMismatch);
                 }
+                let account =
+                    enrollment_account(&params.device_token).map_err(|error| error.to_string())?;
+                // Use the ordinary sign-in pin, including a key kept after sign-out.
+                if self
+                    .secrets
+                    .account_pin()
+                    .map_err(|error| error.to_string())?
+                    .is_some_and(|(pinned_account, pin)| {
+                        pinned_account == account && pin != params.account_signing_key
+                    })
+                {
+                    return Err(OperationError::AccountKeyMismatch);
+                }
                 self.secrets
                     .publish_sign_in(params.device_token, params.account_signing_key)?;
                 self.secrets.clear_boot_recovery();
                 Ok(json!({"state":"active"}))
             }
-            REMOVE | REMOVAL_CANCEL => {
+            REMOVE => {
                 let params: RemovalParams = serde_json::from_value(params).map_err(decode)?;
-                crate::cli::device_approval::daemon_remove(
-                    self,
-                    params,
-                    operation == REMOVAL_CANCEL,
+                crate::cli::device_approval::daemon_remove(self, params).map_err(
+                    |error| match error.kind {
+                        crate::cli::CliErrorKind::Unconfirmed => OperationError::Unconfirmed,
+                        _ => OperationError::Failed(error.to_string()),
+                    },
                 )
-                .map_err(|error| match error.kind {
-                    crate::cli::CliErrorKind::Unconfirmed => OperationError::Unconfirmed,
-                    _ => OperationError::Failed(error.to_string()),
-                })
             }
             _ => Err(OperationError::Failed(
                 "unknown local secret operation".into(),
@@ -457,13 +473,97 @@ pub async fn handle(
     context.handle(operation, caller, params.clone()).await
 }
 
+/// Cancel a pending removal without changing the existing command reply shape.
+pub async fn cancel_removal<F, Fut>(
+    context: Option<Arc<Context>>,
+    caller: Option<&Principal>,
+    request: &Value,
+    operator: F,
+    cancelled: impl Future<Output = ()>,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    use crate::cli::{device_approval, CliErrorKind};
+
+    if let Err(refusal) = authorize_operation(REMOVAL_CANCEL, caller) {
+        return refusal;
+    }
+    let Some(context) = context else {
+        return error(
+            "fed_not_ready",
+            "rendezvous is not configured or Connected Devices is still starting",
+        );
+    };
+    let Ok(params) = serde_json::from_value::<RemovalParams>(request["params"].clone()) else {
+        return error("fed_bad_request", "invalid removal parameters");
+    };
+    let _writer = context.writer.lock().await;
+    if let Err(refusal) = device_approval::validate_daemon_removal(&context, &params, true) {
+        return error("fed_bad_request", &refusal.to_string());
+    }
+    if let Err(refusal) = context.renewal.ensure_unexpired().await {
+        return renewal_refused(&refusal);
+    }
+    let prepared = crate::blocking::run_blocking("prepare removal cancellation", {
+        let context = Arc::clone(&context);
+        move || device_approval::prepare_removal_cancel(&context, &params)
+    })
+    .await;
+    let (view, token) = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(refusal)) if refusal.kind == CliErrorKind::Usage => {
+            return error("fed_bad_request", &refusal.to_string());
+        }
+        Ok(Err(refusal)) => return error("fed_operation_failed", &refusal.to_string()),
+        Err(_) => {
+            return error(
+                "fed_target_unavailable",
+                "local operation could not complete",
+            )
+        }
+    };
+    tokio::pin!(cancelled);
+    let summary = crate::device_approvals::keep_removal_summary(&view);
+    if let Err(refusal) =
+        crate::device_approvals::confirm_answer(summary, false, operator, &mut cancelled).await
+    {
+        return refusal;
+    }
+    tokio::select! {
+        biased;
+        _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"),
+        _ = std::future::ready(()) => {}
+    }
+    // Send only the stored card the person answered, not a freshly fetched target.
+    let submit = crate::blocking::run_blocking("submit removal cancellation", {
+        let context = Arc::clone(&context);
+        move || device_approval::submit_removal_cancel(&context, &view, &token)
+    })
+    .await;
+    match submit {
+        Ok(Ok(value)) => {
+            HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))
+        }
+        Ok(Err(refusal)) if refusal.kind == CliErrorKind::Unconfirmed => {
+            crate::device_approvals::unconfirmed("fed_operation_failed")
+        }
+        Ok(Err(refusal)) => error("fed_operation_failed", &refusal.to_string()),
+        Err(_) => error(
+            "fed_target_unavailable",
+            "local operation could not complete",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn secret_operations_require_a_direct_caller_before_reading_params_or_secrets() {
-        for operation in [ENROLL, LOGIN, REMOVE, REMOVAL_CANCEL, WITHDRAW] {
+        for operation in [ENROLL, LOGIN, REMOVE, WITHDRAW] {
             for caller in [None, Some(Principal::Unverified)] {
                 let result = handle(
                     None,
@@ -480,6 +580,22 @@ mod tests {
             assert!(
                 matches!(handle(None, operation, Some(&Principal::Direct), json!({})).await, HandlerOutcome::Error { ref code, .. } if code == "fed_not_ready")
             );
+        }
+        for caller in [None, Some(Principal::Unverified), Some(Principal::Direct)] {
+            let expected = if matches!(caller, Some(Principal::Direct)) {
+                "fed_not_ready"
+            } else {
+                "fed_not_authorized"
+            };
+            let result = cancel_removal(
+                None,
+                caller.as_ref(),
+                &json!({}),
+                |_| async { panic!("a refused caller or missing context must not prompt") },
+                std::future::pending(),
+            )
+            .await;
+            assert!(matches!(result, HandlerOutcome::Error { ref code, .. } if code == expected));
         }
     }
 }
@@ -525,7 +641,7 @@ mod login_tests {
         assert_eq!(std::fs::read(&h.path).unwrap(), original_file);
     }
 
-    /// Confirming a removal takes the person, and only the approval answer asks.
+    /// Only the approval answer can approve a removal that is already pending.
     #[tokio::test]
     async fn a_removal_can_be_cancelled_here_but_not_confirmed() {
         let h = crate::rdv_renew::tests::Harness::new(1);
@@ -602,7 +718,9 @@ mod login_tests {
     }
 
     #[tokio::test]
-    async fn daemon_login_publishes_token_and_pin_without_replacing_revocations() {
+    async fn daemon_login_checks_the_whole_pin_for_the_same_account_only() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
         let h = crate::rdv_renew::tests::Harness::new(1);
         let source = h.secrets.clone();
         let context = Arc::new(
@@ -617,14 +735,42 @@ mod login_tests {
             .unwrap(),
         );
         let token = crate::rdv_renew::tests::token(&h.keypair, 1_900_000_000_000);
-        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("new-pin", [8; 32]).pin();
-        let result = handle(
-            Some(context),
-            LOGIN,
-            Some(&Principal::Direct),
-            json!({"method":LOGIN,"params":{"device_token":token,"account_signing_key":pin}}),
-        )
-        .await;
+        let kept = &h.original.account_signing_key;
+        let pin =
+            fed_core::rdv::AccountSigningKeyPair::from_seed(kept.key_id.as_str(), [8; 32]).pin();
+        assert_eq!(pin.key_id, kept.key_id);
+        assert_ne!(&pin, kept);
+        let original_file = std::fs::read(&h.path).unwrap();
+        let direct = &Principal::Direct;
+        let login = |token: &str, pin: &AccountSigningKeyPin| {
+            handle(
+                Some(context.clone()),
+                LOGIN,
+                Some(direct),
+                json!({"params":{"device_token":token,"account_signing_key":pin}}),
+            )
+        };
+        let result = login(&token, &pin).await;
+        assert!(
+            matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }
+            if code == "fed_operation_failed" && message == crate::pair_join::KEY_CHANGED
+                && detail["reason"] == "account_key_mismatch"),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read(&h.path).unwrap(), original_file);
+        assert_eq!(&source.credential().unwrap().account_signing_key, kept);
+        assert!(matches!(
+            login(&token, kept).await,
+            HandlerOutcome::Response(_)
+        ));
+
+        let mut claims: Value = crate::rdv_renew::decode_token_claims(&token).unwrap();
+        claims["account_id"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FAW");
+        let token = format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        );
+        let result = login(&token, &pin).await;
         assert!(matches!(result, HandlerOutcome::Response(_)));
         assert_eq!(source.token().unwrap(), token);
         let current = source.credential().unwrap();

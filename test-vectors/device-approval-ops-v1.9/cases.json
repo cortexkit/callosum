@@ -1,0 +1,89 @@
+{
+  "cases": [
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 0,
+        "operator_prompts": 1
+      },
+      "id": "removal_cancel_accepted",
+      "reply": {
+        "approval": {
+          "automatic_hold": null,
+          "code": "877037854794",
+          "created_at_ms": "4000000000000",
+          "device_name": "Old computer",
+          "execute_after_ms": "4000172800000",
+          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal",
+          "platform": "linux",
+          "revision": "1"
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal"
+        }
+      },
+      "summary": "Keep \"Old computer\" (linux) in your account? Somebody asked to remove it."
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 1
+      },
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "detail": {"reason": "declined"},
+        "message": "You declined. Nothing was sent."
+      },
+      "id": "removal_cancel_declined",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal"
+        }
+      },
+      "summary": "Keep \"Old computer\" (linux) in your account? Somebody asked to remove it."
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 1
+      },
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "detail": {"reason": "unavailable"},
+        "message": "This computer couldn't ask whether it's you. Nothing was sent."
+      },
+      "id": "removal_cancel_no_prompt_surface",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+          "kind": "removal"
+        }
+      },
+      "summary": "Keep \"Old computer\" (linux) in your account? Somebody asked to remove it."
+    }
+  ],
+  "version": "device-approval-ops-v1.9"
+}

@@ -1506,7 +1506,10 @@ at a time, because enrollment, login and withdrawal share staged state.
   while approval is outstanding. Starting needs an account token.
 - `callosum.login` takes `{"device_token","account_signing_key"}`, verifies the
   signing-key pin, publishes both for the daemon, and replies
-  `{"state":"active"}`. An empty device token is refused.
+  `{"state":"active"}`. An empty device token is refused. A different signing
+  key for the same account is refused with `fed_operation_failed` and
+  `detail.reason: "account_key_mismatch"`; nothing is published. A different
+  account is not compared with the old account's pin.
 - `callosum.withdraw` takes `{}`, withdraws a pending enrollment of this
   computer, and replies `{"state":"withdrawn"}`.
 - `callosum.device_remove` starts the removal of another device or removes this
@@ -1514,7 +1517,10 @@ at a time, because enrollment, login and withdrawal share staged state.
   take a required `code`; the first also takes `target`, `confirmed`,
   `account_token` and `rotate_token`, the second `removal_id`. Confirming a
   pending removal asks the person, so only `callosum.device_approval_answer` does
-  it; `callosum.device_remove` with a `removal_id` is refused. The request is checked against the store before any
+  it; `callosum.device_remove` with a `removal_id` is refused. Cancelling a
+  removal also asks you to verify it's you, after checking the typed code,
+  with the same question and refusal as `callosum.device_approval_answer`.
+  The request is checked against the store before any
   cloud call, and invalid parameters or a refused check return
   `fed_bad_request`. Except when this computer removes itself, callosum first
   looks whether its device token is still valid by its own clock. Only if it
@@ -1806,7 +1812,11 @@ daemon reports that it has no operator prompt (`operator_presence_unavailable`
 with reason `unsupported_platform`), the direct caller's typed code counts as
 the operator act, as for computer pairing. Any other refusal, error, backoff or
 cancellation before submission sends nothing.
-Cancellation never prompts. After consent, callosum renews possession if needed
+Cancelling a join never prompts. Cancelling a removal asks `Keep "<name>"
+(<platform>) in your account? Somebody asked to remove it.` A typed code
+does not replace this confirmation, even when the computer can't ask. See
+[the removal cancellation examples](../test-vectors/device-approval-ops-v1.9/).
+After consent, callosum renews possession if needed
 and submits the signed cloud action (`authorize` for removal approval). It
 reconstructs and checks challenge bytes locally and retries once with a fresh
 challenge when the cloud reports the challenge expired or spent. Success replies
@@ -2786,12 +2796,14 @@ federated, even if a permission group lists them.
   a group used for future remote pairings, it also returns `used_for_future_devices: true`.
 
 Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
-verified device to a group that adds operations asks `Give "<name>" access to
+device with a verified pairing to a group that adds operations asks `Give "<name>" access to
 <n> more operations?`. Assigning a group for future remote pairings asks when
 it adds operations compared with the previous group. Exposure and sharing are
-counted separately. Adding an entry to a group used by verified devices or
+counted separately. Adding an entry to a group used by devices with verified pairings or
 selected for future remote pairings asks `Give the "<group>" group 1 more
-operation (used by <devices>)?`. Removing operations, clearing a group,
+operation (used by <devices>)?`. A verified pairing still counts for these
+checks and for the app-only setting if the device is missing from the account's
+list or temporarily suspended. Removing operations, clearing a group,
 changing groups without adding access, and configuring a group for an unpaired
 device do not ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
@@ -4091,7 +4103,7 @@ it.
 | `callosum.login` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.rename` | Direct caller (`ck`, trusted desktop app) | Never federated |
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
-| `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands); operator confirmation | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.join_material` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_proofs` | Direct caller (`ck account`) | Never federated |

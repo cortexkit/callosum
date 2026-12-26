@@ -164,6 +164,12 @@ const CONFIRMING: &[(&str, &str)] = &[
         crate::trust_management::SET_CLASS,
     ),
     ("devices approve join 01", crate::device_approvals::ANSWER),
+    ("devices cancel removal 01", crate::device_approvals::ANSWER),
+    ("devices cancel 01", crate::device_approvals::ANSWER),
+    (
+        "devices removal-cancel 01",
+        crate::secret_ops::REMOVAL_CANCEL,
+    ),
     ("join accept-new-key", crate::pair_join::ACCEPT_NEW_KEY),
 ];
 
@@ -196,7 +202,6 @@ fn a_command_that_only_reads_or_takes_access_away_starts_nothing() {
         "devices list",
         "devices cancel join 01",
         "devices remove studio",
-        "devices removal-cancel 01",
         "enroll --resume",
         "expose show",
         "expose remove --profile a --module b --tool c",
