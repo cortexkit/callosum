@@ -204,21 +204,30 @@ jobs:
     name: Test (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    env:
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.debug }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The macOS machines have 7 GB of memory, and one compiler process for
+          # fed-module's library tests needs 11 GB. Without debug information it
+          # needs 10 and swaps less. Backtraces there have no line numbers, but the
+          # message of a panic still names its file and line.
           - target: darwin-arm64
             runner: macos-latest
             rust_target: aarch64-apple-darwin
+            debug: none
           # The oldest macOS that CortexKit supports. The release starts its
           # finished program there, too.
           - target: macos-15
             runner: macos-15
             rust_target: aarch64-apple-darwin
+            debug: none
           - target: linux-arm64
             runner: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-gnu
+            debug: line-tables-only
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
@@ -255,7 +264,11 @@ jobs:
         include:
           - target: windows-x64
             part: libraries
-            tests: --lib
+            # Without the cfg, Cargo first builds fed-module's library itself, which
+            # its unit tests don't use; see the end of fed-module's Cargo.toml.
+            tests: >-
+              --lib --features fault-hooks
+              --config 'target."cfg(all())".rustflags=["--cfg","library_tests_only"]'
             runner: windows-latest
             arch: X64
             rust_target: x86_64-pc-windows-msvc
@@ -267,7 +280,9 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
           - target: windows-arm64
             part: libraries
-            tests: --lib
+            tests: >-
+              --lib --features fault-hooks
+              --config 'target."cfg(all())".rustflags=["--cfg","library_tests_only"]'
             runner: windows-11-arm
             arch: ARM64
             rust_target: aarch64-pc-windows-msvc
