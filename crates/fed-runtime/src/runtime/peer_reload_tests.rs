@@ -425,6 +425,62 @@ async fn a_runtime_created_right_after_an_unpair_does_not_trust_the_device() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// It comes back as the paired device that it was, although its settings haven't
+/// changed, and the watcher looks at them only once an hour here.
+#[tokio::test]
+async fn a_device_whose_task_panicked_runs_again_with_its_permissions() {
+    let (root, shared) = catalog_test_shared("peer-panic-restart", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let key = DeviceKeypair::generate().unwrap().public();
+    *runtime.before_peer_run.lock().unwrap() = Some(Box::new(|| panic!("injected peer panic")));
+    let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
+    commit_test_policy(&shared.store, Some(key), true);
+    let until = async |done: &dyn Fn() -> bool, what: &str| {
+        timeout(Duration::from_secs(30), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+    let known = || runtime.peers.lock().unwrap().contains_key(&key);
+    until(
+        &|| runtime.panicked_peers.waits(key) && !known(),
+        "the task didn't panic",
+    )
+    .await;
+
+    // A row of the account must not start it without its permissions, as it starts
+    // a device that isn't paired.
+    runtime
+        .notify_registry_row(&snapshot_registry_row(key))
+        .await;
+    if runtime.panicked_peers.waits(key) {
+        assert!(!known(), "started before its pause was over");
+    }
+    until(&known, "the device never came back").await;
+    {
+        let peers = runtime.peers.lock().unwrap();
+        assert_eq!(peers[&key].origin, PeerOrigin::StaticProfile);
+        assert_eq!(peers[&key].admission.lock_state().static_expose.len(), 2);
+    }
+
+    shared.shutdown.cancel();
+    worker.await.unwrap();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn the_pause_after_a_panic_grows_until_the_task_has_run_for_a_while() {
+    let panicked = crate::runtime::peer_restart::PanickedPeers::default();
+    let key = DeviceKeypair::generate().unwrap().public();
+    let pause = |ran| panicked.panicked(key, Duration::from_secs(ran)).as_secs();
+    assert_eq!([0; 10].map(pause), [1, 2, 4, 8, 16, 32, 64, 128, 256, 300]);
+    assert_eq!([299, 300, 0].map(pause), [300, 1, 2]);
+}
+
 #[tokio::test]
 async fn deferred_device_policy_reports_health_until_the_store_update_applies() {
     let (root, shared) = catalog_test_shared("deferred-device-policy", Vec::new());

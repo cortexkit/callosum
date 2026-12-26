@@ -98,6 +98,31 @@ async fn each_wake_asks_the_account_service_once() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// Nothing else would notice that this computer has no connection to the account
+/// service any more. The daemon starts the program again.
+#[tokio::test]
+async fn the_end_of_the_account_connections_task_ends_the_program() {
+    type Task = Pin<Box<dyn Future<Output = ()> + Send>>;
+    let run = async |task: Task, stopping: bool| {
+        let mark = crate::rdv_control::install_test_logger();
+        let shutdown = CancellationToken::new();
+        if stopping {
+            shutdown.cancel();
+        }
+        spawn_needed_until_shutdown(shutdown.clone(), task)
+            .await
+            .expect("a panic must not escape");
+        let logged = crate::rdv_control::test_records_since(mark)
+            .iter()
+            .any(|line| line.message.contains("although it is needed"));
+        (shutdown.is_cancelled(), logged)
+    };
+    let panics: Task = Box::pin(async { panic!("injected panic") });
+    assert_eq!(run(panics, false).await, (true, true));
+    assert_eq!(run(Box::pin(async {}), false).await, (true, true));
+    assert_eq!(run(Box::pin(async {}), true).await, (true, false));
+}
+
 /// Wi-Fi and a VPN, whose interface keeps its address while the Wi-Fi has none.
 fn wifi_and_vpn(wifi: &[&str]) -> CandidateSet {
     set_for_table(fake_interface_table(

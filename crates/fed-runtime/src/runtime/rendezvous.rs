@@ -1188,6 +1188,8 @@ impl RendezvousRuntime {
             peer_lifecycle: Arc::new(Mutex::new(())),
             peer_tasks: Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new()))),
             withdrawn_peer_ended: Arc::default(),
+            missing_peer: Arc::default(),
+            panicked_peers: Arc::default(),
             executor: tokio::runtime::Handle::try_current().ok(),
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             devices_feed: Arc::default(),
@@ -1284,6 +1286,7 @@ impl RendezvousRuntime {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains_key(&peer.public_key)
+                || self.panicked_peers.waits(peer.public_key)
             {
                 continue;
             }
@@ -2305,6 +2308,10 @@ impl RendezvousRuntime {
             }
             return;
         }
+        if self.panicked_peers.waits(pubkey) {
+            // It is started again after its pause, with this row.
+            return;
+        }
         let registry = self.clone();
         let row = row.clone();
         let _ = run_supervised_blocking(&self.shared, "discovered peer creation", move || {
@@ -2387,6 +2394,7 @@ impl RendezvousRuntime {
         use futures_util::FutureExt;
 
         let pubkey = runtime.peer.public_key;
+        let origin = runtime.origin;
         let registry = self.clone();
         let admission = Arc::clone(&runtime.admission);
         let peer = Arc::clone(&runtime.peer);
@@ -2400,6 +2408,7 @@ impl RendezvousRuntime {
         #[cfg(test)]
         let before_run = self.before_peer_run.lock().unwrap().take();
         tasks.spawn(async move {
+            let started = tokio::time::Instant::now();
             let run = async move {
                 #[cfg(test)]
                 if let Some(hook) = before_run {
@@ -2409,15 +2418,16 @@ impl RendezvousRuntime {
             };
             let outcome = std::panic::AssertUnwindSafe(run).catch_unwind().await;
             if let Err(panic) = outcome {
-                let detail = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("non-string panic");
+                let detail = crate::blocking::panic_message(&*panic);
+                let pause = registry.panicked_peers.panicked(pubkey, started.elapsed());
                 tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), error = detail,
-                    "peer runtime panicked");
+                    retry_ms = pause.as_millis(),
+                    "peer runtime panicked; it is started again after a pause");
                 registry.shared.unregister_active_peer(&peer);
                 registry.retire_failed_peer(pubkey, &admission);
+                // Nothing of the failed runtime stays during the pause.
+                drop((admission, peer, panic));
+                registry.restart_peer_after(pubkey, origin, pause).await;
                 return;
             }
             #[cfg(test)]

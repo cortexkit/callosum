@@ -316,6 +316,32 @@ fn discard_previous_account(
         }
     });
 }
+
+/// Held by the hub's one refresh task, for which `HubState::running` stands. If the
+/// task ends without clearing that, because a read has panicked, this does it, so
+/// that the next list to be opened starts a new task. The open lists end, because
+/// nothing would come any more.
+struct RefreshMark {
+    hub: Arc<ApprovalsHub>,
+    /// The task has cleared `running` itself.
+    given_back: bool,
+}
+
+impl Drop for RefreshMark {
+    fn drop(&mut self) {
+        if self.given_back {
+            return;
+        }
+        let mut state = crate::lock_poison::lock(&self.hub.state);
+        state.running = false;
+        state.in_flight = false;
+        state.snapshots = watch::Sender::default();
+        drop(state);
+        tracing::error!(target: "management-watch",
+            "the refresh of the device approvals watch ended early; the open lists end");
+    }
+}
+
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut state = self.hub.state.lock().unwrap();
@@ -382,6 +408,10 @@ impl ApprovalsHub {
         R: Fn() -> RF,
         RF: Future<Output = Result<ApprovalSnapshot, HandlerOutcome>>,
     {
+        let mut mark = RefreshMark {
+            hub: Arc::clone(&self),
+            given_back: false,
+        };
         changes.borrow_and_update();
         let mut active_account = accounts.borrow_and_update().clone();
         let mut pending = std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
@@ -415,6 +445,7 @@ impl ApprovalsHub {
                         if state.subscribers == 0 {
                             state.snapshots.send_replace(None);
                             state.running = false;
+                            mark.given_back = true;
                             return;
                         }
                     }
@@ -507,6 +538,7 @@ impl ApprovalsHub {
         let mut state = self.state.lock().unwrap();
         state.snapshots.send_replace(None);
         state.running = false;
+        mark.given_back = true;
     }
 }
 

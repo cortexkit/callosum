@@ -130,6 +130,9 @@ impl RendezvousRuntime {
             // computer, and at once when a device that left has ended. While no
             // change is left over, the watcher sleeps until the next signal.
             let mut retry_at: Option<tokio::time::Instant> = None;
+            // A device of the policy has no runtime, so the next pass has to look
+            // at all of it, also if it is still the one of the last pass.
+            let mut unconditional = false;
             loop {
                 let due = retry_at.unwrap_or_else(tokio::time::Instant::now);
                 tokio::select! {
@@ -139,14 +142,19 @@ impl RendezvousRuntime {
                     changed = external.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep_until(due), if retry_at.is_some() => {},
                     () = runtime.withdrawn_peer_ended.notified(), if retry_at.is_some() => {},
+                    () = runtime.missing_peer.notified() => unconditional = true,
                 }
                 let worker = Arc::clone(&runtime);
+                let last = (!unconditional).then_some(revision);
                 let result = run_blocking("paired device configuration", move || {
-                    worker.reload_device_configuration(revision)
+                    worker.reload_device_configuration(last)
                 })
                 .await;
                 retry_at = match &result {
-                    Ok(Ok(_)) => None,
+                    Ok(Ok(_)) => {
+                        unconditional = false;
+                        None
+                    }
                     Ok(Err(_)) | Err(_) => Some(tokio::time::Instant::now() + poll),
                 };
                 let mut health = crate::lock_poison::lock(&shared.health.stored_policy);
@@ -174,11 +182,13 @@ impl RendezvousRuntime {
 
     /// External writers use their own SQLite connection. The backstop checks
     /// just the revision, so idle ticks never decode policy or change which
-    /// device requests are admitted.
+    /// device requests are admitted. Without a `last` revision to compare with,
+    /// the policy is applied in any case.
     pub(super) fn reload_device_configuration(
         &self,
-        last: u64,
+        last: impl Into<Option<u64>>,
     ) -> Result<Option<(u64, Vec<GroupSummary>)>, StoredPolicyReport> {
+        let last: Option<u64> = last.into();
         let unreadable = |error: StoreError| StoredPolicyReport::unreadable(error.to_string());
         // Before the policy is read, so that no later change is missed.
         let policy_changes = self
@@ -186,13 +196,12 @@ impl RendezvousRuntime {
             .store
             .management_signals
             .device_configuration_changes();
-        if self
+        let revision = self
             .shared
             .store
             .device_configuration_revision()
-            .map_err(unreadable)?
-            == last
-        {
+            .map_err(unreadable)?;
+        if last == Some(revision) {
             return Ok(None);
         }
         let policy = self

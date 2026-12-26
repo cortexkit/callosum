@@ -28,6 +28,15 @@ pub enum BlockingFailure {
     Cancelled,
 }
 
+/// The message of a caught panic, when it was a string.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&'static str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".to_owned())
+}
+
 /// A blocking-pool task that ended without returning. `label` names the work
 /// (for example "roster publication") in logs and error text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,14 +47,9 @@ pub struct BlockingTaskFailed {
 
 impl BlockingTaskFailed {
     fn from_panic(label: &'static str, payload: Box<dyn std::any::Any + Send>) -> Self {
-        let message = payload
-            .downcast_ref::<&'static str>()
-            .map(|message| (*message).to_owned())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "non-string panic payload".to_owned());
         Self {
             label,
-            failure: BlockingFailure::Panicked(message),
+            failure: BlockingFailure::Panicked(panic_message(&*payload)),
         }
     }
 

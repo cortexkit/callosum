@@ -915,6 +915,10 @@ pub struct RendezvousRuntime {
     /// Wakes the policy watcher when a runtime that a reload didn't wait for any
     /// longer has ended, so that its replacement starts at once.
     withdrawn_peer_ended: Arc<Notify>,
+    /// Asks the policy watcher for a pass over the stored policy although it
+    /// hasn't changed, because a device of it has no runtime.
+    missing_peer: Arc<Notify>,
+    panicked_peers: Arc<peer_restart::PanickedPeers>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
@@ -2818,6 +2822,7 @@ pub use own_key::spawn_own_key_record_refresh;
 use own_key::*;
 
 mod peer_link;
+mod peer_restart;
 use peer_link::*;
 
 mod peer_session;
