@@ -49,7 +49,7 @@ pub(crate) enum SignedOut {
 }
 
 /// The parts of a device token that a renewal keeps and a new sign-in changes.
-#[derive(PartialEq, serde::Deserialize)]
+#[derive(PartialEq, serde::Deserialize, serde::Serialize)]
 struct SignIn {
     account_id: String,
     token_id: String,
@@ -59,6 +59,23 @@ struct SignIn {
 fn same_sign_in(left: &str, right: &str) -> bool {
     let decode = crate::rdv_renew::decode_token_claims::<SignIn>;
     left == right || decode(left).is_ok_and(|left| decode(right).is_ok_and(|right| left == right))
+}
+
+/// What the record of a sign-out keeps about the sign-in that it ended.
+fn sign_in_of(bearer: &str) -> Value {
+    json!(crate::rdv_renew::decode_token_claims::<SignIn>(bearer).ok())
+}
+
+/// Whether `bearer` belongs to another sign-in than the one that this record of a sign-out is
+/// about. A record from before it named the sign-in can tell only accounts apart.
+fn is_another_sign_in(record: &Value, bearer: &str) -> bool {
+    let Ok(stored) = crate::rdv_renew::decode_token_claims::<SignIn>(bearer) else {
+        return false;
+    };
+    match serde_json::from_value::<SignIn>(record["sign_in"].clone()) {
+        Ok(ended) => ended != stored,
+        Err(_) => record["account_id"].as_str() != Some(stored.account_id.as_str()),
+    }
 }
 
 const CREDENTIAL_BINDING_ERROR: &str =
@@ -217,7 +234,8 @@ impl SecretSource {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
         state.pin_digest = None;
-        if self.restore_sign_out(&mut state)? {
+        let stored = || VaultToken::decode(&fs::read(path).ok()?).ok();
+        if self.restore_sign_out(&mut state, stored)? {
             return Ok(());
         }
         match fs::metadata(path) {
@@ -598,13 +616,16 @@ impl SecretSource {
         if current.as_deref() != Some(account) {
             return false;
         }
+        let ended = state.token.as_ref().ok().and_then(Option::as_deref);
+        let ended = ended.map_or(Value::Null, sign_in_of);
         self.fence_cloud_session(&mut state);
         // Leave the marker before deleting the bearer so a crash cannot make
         // a deleted account look like one that merely lost a credential.
-        if let Err(error) = self
-            .store
-            .record_deleted_account(account, crate::qr_pairing::now_ms())
-        {
+        if let Err(error) = self.store.record_sign_out_of_deleted_account(
+            account,
+            &ended,
+            crate::qr_pairing::now_ms(),
+        ) {
             tracing::error!(target: "secret-source", %error, "could not record deleted account");
         }
         self.remove_signed_out_bearer(&state);
@@ -629,10 +650,11 @@ impl SecretSource {
         // The record comes first: a credential that is gone without one looks
         // lost, and then neither a join nor health could tell what to do.
         // Without it the bearer stays, and the next check finds the same again.
-        match self
-            .store
-            .record_removed_computer(&account, crate::qr_pairing::now_ms())
-        {
+        match self.store.record_sign_out_of_removed_computer(
+            &account,
+            &sign_in_of(bearer),
+            crate::qr_pairing::now_ms(),
+        ) {
             Ok(()) => self.remove_signed_out_bearer(&state),
             Err(error) => {
                 tracing::error!(target: "secret-source", %error, "could not record why this computer is signed out; keeping its credential until the next check");
@@ -642,13 +664,49 @@ impl SecretSource {
     }
 
     /// Finish a sign-out that a crash interrupted before it removed the bearer.
-    fn restore_sign_out(&self, state: &mut TokenState) -> Result<bool, String> {
-        if self.signed_out()?.is_none() {
+    ///
+    /// If the store was put back from an older copy, its record can be about an earlier sign-in
+    /// than the stored credential's. That sign-in isn't ended by it, so the record goes.
+    fn restore_sign_out(
+        &self,
+        state: &mut TokenState,
+        stored: impl FnOnce() -> Option<VaultToken>,
+    ) -> Result<bool, String> {
+        let Some((_, record)) = self.signed_out_record()? else {
+            return Ok(false);
+        };
+        if let Some(stored) = stored().filter(|it| is_another_sign_in(&record, &it.device_token)) {
+            self.repeat_sign_in(&record, &stored)?;
             return Ok(false);
         }
         self.fence_cloud_session(state);
         self.remove_signed_out_bearer(state);
         Ok(true)
+    }
+
+    /// Save again what the store forgot about the sign-in of the stored credential. The account's
+    /// key comes from the record of the earlier sign-out, and only if the credential was bound to
+    /// that very key. Without a key the credential stays, but the person has to sign in again.
+    fn repeat_sign_in(&self, record: &Value, stored: &VaultToken) -> Result<(), String> {
+        let account = enrollment_account(&stored.device_token).ok();
+        let pin =
+            serde_json::from_value::<AccountSigningKeyPin>(record["account_signing_key"].clone())
+                .ok()
+                .filter(|pin| {
+                    let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), pin);
+                    stored.pin_digest.as_ref() == Some(&digest)
+                });
+        let fields = pin.map(|pin| {
+            vec![
+                ("account_signing_key", json!(pin)),
+                ("account_id", json!(account)),
+            ]
+        });
+        tracing::warn!(target: "secret-source", key_known = fields.is_some(),
+            "the store says that an earlier sign-in ended, probably because an older copy of it was put back; keeping the newer sign-in");
+        self.store
+            .set_sign_in_fields(&fields.unwrap_or_default())
+            .map_err(|error| error.to_string())
     }
 
     fn sign_out_record(&self, name: &str) -> Result<Option<Value>, String> {
@@ -660,12 +718,16 @@ impl SecretSource {
     /// Why this computer is signed out, until its next sign-in. `None` also
     /// means that it never joined an account.
     pub(crate) fn signed_out(&self) -> Result<Option<SignedOut>, String> {
+        Ok(self.signed_out_record()?.map(|(reason, _)| reason))
+    }
+
+    fn signed_out_record(&self) -> Result<Option<(SignedOut, Value)>, String> {
         for (name, reason) in [
             (crate::store::DELETED_ACCOUNT, SignedOut::AccountDeleted),
             (crate::store::REMOVED_FROM_ACCOUNT, SignedOut::DeviceRemoved),
         ] {
-            if self.sign_out_record(name)?.is_some() {
-                return Ok(Some(reason));
+            if let Some(record) = self.sign_out_record(name)? {
+                return Ok(Some((reason, record)));
             }
         }
         Ok(None)

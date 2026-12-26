@@ -1181,6 +1181,53 @@ fn an_interrupted_sign_out_is_finished_at_the_next_start() {
     assert_eq!(again.token().unwrap(), token);
 }
 
+/// `ck upgrade --undo` puts the store back, but not the credential. If the store then says that
+/// an earlier sign-in ended, that says nothing about the one that came later.
+#[test]
+fn a_sign_out_in_an_older_store_does_not_end_a_newer_sign_in() {
+    use crate::secret_source::SecretSource;
+    const OTHER_ACCOUNT: &str = "01KDY02188DE1E710000000099";
+    for (deleted, account) in [
+        (false, REMOVED_ACCOUNT),
+        (false, OTHER_ACCOUNT),
+        (true, OTHER_ACCOUNT),
+    ] {
+        let case = format!("deleted: {deleted}, now in {account}");
+        let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+        let pin = h.original.account_signing_key.clone();
+        let first = device_token(&h.keypair, REMOVED_ACCOUNT, FIRST_SIGN_IN);
+        h.secrets
+            .publish_sign_in(first.clone(), pin.clone())
+            .unwrap();
+        if deleted {
+            assert!(h.secrets.sign_out_deleted_account(REMOVED_ACCOUNT));
+        } else {
+            assert!(h.secrets.sign_out_removed_computer(&first));
+        }
+        // The later sign-in, which this store knows nothing about.
+        let next = device_token(&h.keypair, account, SECOND_SIGN_IN);
+        SecretSource::for_test(&h.path, h.keypair.clone())
+            .unwrap()
+            .publish_sign_in(next.clone(), pin.clone())
+            .unwrap();
+        let saved = std::fs::read(&h.path).unwrap();
+
+        let store = h.secrets.store_for_test();
+        let reopened = SecretSource::from_keypair(h.keypair.clone(), store);
+        reopened.initialize_credential(&h.path).unwrap();
+        assert_eq!(std::fs::read(&h.path).unwrap(), saved, "{case}");
+        assert_eq!(reopened.signed_out().unwrap(), None, "{case}");
+        if account == REMOVED_ACCOUNT {
+            // The record of the sign-out still had this account's key.
+            let credential = reopened.authentication_credential().unwrap();
+            assert_eq!(credential.device_token, next);
+            assert_eq!(credential.account_signing_key, pin);
+        } else {
+            assert!(reopened.authentication_credential().is_err(), "{case}");
+        }
+    }
+}
+
 /// Without the record, a missing bearer would look lost and block every join.
 #[test]
 fn a_sign_out_that_cannot_be_recorded_keeps_the_bearer() {

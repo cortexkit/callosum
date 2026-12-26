@@ -200,33 +200,62 @@ impl FedStore {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "fault-hooks"))]
     pub fn record_deleted_account(
         &self,
         account_id: &str,
+        deleted_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.record_sign_out_of_deleted_account(account_id, &serde_json::Value::Null, deleted_at_ms)
+    }
+
+    /// Record that the account of this computer was deleted. `sign_in` says which sign-in this
+    /// ended, so that a store from before a later sign-in can't end that one, too. `Null` if it
+    /// isn't known.
+    pub fn record_sign_out_of_deleted_account(
+        &self,
+        account_id: &str,
+        sign_in: &serde_json::Value,
         deleted_at_ms: u64,
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
             record_sign_out(
                 tx,
                 DELETED_ACCOUNT,
-                serde_json::json!({"account_id": account_id, "deleted_at_ms": deleted_at_ms}),
+                serde_json::json!({"account_id": account_id, "deleted_at_ms": deleted_at_ms,
+                    "sign_in": sign_in}),
             )
         })
+    }
+
+    #[cfg(any(test, feature = "fault-hooks"))]
+    pub fn record_removed_computer(
+        &self,
+        account_id: &str,
+        removed_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.record_sign_out_of_removed_computer(
+            account_id,
+            &serde_json::Value::Null,
+            removed_at_ms,
+        )
     }
 
     /// Record that this computer was removed from an account, which it may join
     /// again. Because that account can come back, its signing key stays pinned
     /// here: a join of the same account must present the same key. From now on
     /// this computer stands outside the shared permissions
-    /// (`store::shared_permissions`).
-    pub fn record_removed_computer(
+    /// (`store::shared_permissions`). `sign_in` is as in
+    /// [`Self::record_sign_out_of_deleted_account`].
+    pub fn record_sign_out_of_removed_computer(
         &self,
         account_id: &str,
+        sign_in: &serde_json::Value,
         removed_at_ms: u64,
     ) -> Result<(), StoreError> {
         let began = with_write_transaction(self, |tx| {
-            let mut record =
-                serde_json::json!({"account_id": account_id, "removed_at_ms": removed_at_ms});
+            let mut record = serde_json::json!({"account_id": account_id,
+                "removed_at_ms": removed_at_ms, "sign_in": sign_in});
             if let Some(pin) = read_field(tx, "account_signing_key")? {
                 record["account_signing_key"] = pin;
             }

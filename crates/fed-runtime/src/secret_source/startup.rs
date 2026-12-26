@@ -65,23 +65,7 @@ impl SecretSource {
         let mut source = Self::from_keypair(Arc::new(keypair), store);
         source.backend = Some(backend.clone());
         let current = backend.read(DEVICE_TOKEN)?;
-        {
-            let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
-            state.backend = Some(backend.clone());
-            state.token = current
-                .as_deref()
-                .map(VaultToken::decode)
-                .transpose()
-                .map(|record| {
-                    record.map(|record| {
-                        state.pin_digest = record.pin_digest;
-                        record.device_token
-                    })
-                });
-            if let Err(error) = source.checked_token(&state) {
-                state.token = Err(error);
-            }
-        }
+        let decode = || current.as_deref().map(VaultToken::decode).transpose();
         source.boot_request = Mutex::new(Ok(crate::rdv_pending::check_saved(
             backend.read(PENDING)?,
             Path::new(""),
@@ -90,7 +74,19 @@ impl SecretSource {
         source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         {
             let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
-            source.restore_sign_out(&mut state)?;
+            state.backend = Some(backend.clone());
+            // First, because it can save the key again that the credential is checked against.
+            if !source.restore_sign_out(&mut state, || decode().ok().flatten())? {
+                state.token = decode().map(|record| {
+                    record.map(|record| {
+                        state.pin_digest = record.pin_digest;
+                        record.device_token
+                    })
+                });
+                if let Err(error) = source.checked_token(&state) {
+                    state.token = Err(error);
+                }
+            }
         }
         source
             .store
