@@ -61,6 +61,7 @@ impl IgdPortMapper for RecordingIgd {
         _gateway: &(),
         external_port: u16,
         _internal_addr: SocketAddr,
+        _unread: crate::wan_mapping::UnreadEntry,
     ) -> bool {
         note(&self.0, format!("unmap {external_port}"));
         true

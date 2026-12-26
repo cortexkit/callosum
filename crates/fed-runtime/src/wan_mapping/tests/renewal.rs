@@ -313,6 +313,27 @@ async fn entries_left_on_other_routers_never_cost_the_mapping_in_use() {
     }
 }
 
+/// An old entry on the router in use is deleted while the mapping stays, but
+/// not in the pass that renews it: a long list can use up that pass's time.
+#[tokio::test(start_paused = true)]
+async fn an_old_entry_on_the_router_in_use_goes_between_two_renewals() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::listing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let old = left_on(mapping.client.gateway, 2001, now + minutes(60));
+    mapping.remember_delete(old);
+    let router = scripted_router(&mapping);
+    router.entry_at.lock().unwrap().insert(2001, own_entry());
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR]);
+    assert_eq!(deletes(&mapping), 0);
+    refresh_at(&mut mapping, now + minutes(31)).await;
+    let removed = scripted_router(&mapping).removed.lock().unwrap().clone();
+    assert_eq!(removed, [2001]);
+    assert!(left_ports(&mapping).is_empty());
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+}
+
 /// Without room for another record, the oldest one of another router goes, and
 /// only then the oldest one of the router in use.
 #[tokio::test(start_paused = true)]

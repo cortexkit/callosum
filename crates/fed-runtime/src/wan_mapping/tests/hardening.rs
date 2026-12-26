@@ -289,6 +289,128 @@ async fn native_list_budget_covers_several_prompt_rows() {
     server.await.unwrap();
 }
 
+/// A router whose list has 40 rows and takes 100 ms for each, longer than one
+/// request may take. Our entry is the last row. Returns the ports it was asked
+/// to delete.
+async fn router_with_a_long_list() -> (NativeGateway, Arc<Mutex<Vec<u16>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ROWS: u16 = 40;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gateway = loopback_gateway(listener.local_addr().unwrap());
+    gateway.control_schema.insert(
+        "DeletePortMapping".into(),
+        vec!["NewExternalPort".into(), "NewProtocol".into()],
+    );
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&deleted);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0; 4096];
+            while !request.ends_with(b"</s:Envelope>") {
+                match socket.read(&mut buf).await {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buf[..read]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let number = |field: &str| -> Option<u16> {
+                let (_, rest) = request.split_once(&format!("<{field}>"))?;
+                rest.split_once('<')?.0.parse().ok()
+            };
+            let (status, answer) = if let Some(port) = number("NewExternalPort") {
+                seen.lock().unwrap().push(port);
+                (
+                    "200 OK",
+                    r#"<u:DeletePortMappingResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/>"#.to_string(),
+                )
+            } else if let Some(index) = number("NewPortMappingIndex").filter(|row| *row < ROWS) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let (port, description) = if index == ROWS - 1 {
+                    (7841, IGD_MAPPING_DESCRIPTION)
+                } else {
+                    (20000 + index, "other")
+                };
+                (
+                    "200 OK",
+                    format!(
+                        r#"<u:GetGenericPortMappingEntryResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewRemoteHost></NewRemoteHost><NewExternalPort>{port}</NewExternalPort><NewProtocol>TCP</NewProtocol><NewInternalPort>7841</NewInternalPort><NewInternalClient>192.168.3.4</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>{description}</NewPortMappingDescription><NewLeaseDuration>0</NewLeaseDuration></u:GetGenericPortMappingEntryResponse>"#
+                    ),
+                )
+            } else {
+                (
+                    "500 Internal Server Error",
+                    r#"<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>713</errorCode><errorDescription>SpecifiedArrayIndexInvalid</errorDescription></UPnPError></detail></s:Fault>"#.to_string(),
+                )
+            };
+            let body = format!(
+                r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>{answer}</s:Body></s:Envelope>"#
+            );
+            // A lookup that ran out of time has closed its connection.
+            let _ = socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    (gateway, deleted)
+}
+
+/// Turning the port mapping off closes the port on a router with a long list
+/// too, and so does the cleanup of an old entry while the mapping stays on. An
+/// old entry isn't deleted at shutdown when there is no time to read the list:
+/// the router may be another one with the same address.
+#[tokio::test]
+async fn a_long_router_list_does_not_leave_our_port_open() {
+    let run = |case: &'static str| async move {
+        let now = Instant::now();
+        let (gateway, deleted) = router_with_a_long_list().await;
+        let watch = ProbeWatch::default();
+        let client = NativeIgdPortMapper {
+            gateway: Some(Arc::new(gateway)),
+            mapping_entries: None,
+            interfaces: None,
+        };
+        let mut mapping = PortMappingController::new_with_unix_ms(
+            client,
+            FakeEcho::new([], watch.clone()),
+            FakeMemory::default(),
+            watch,
+            7841,
+            now,
+            1_789_000_000_000,
+        );
+        let held = HeldMapping::new(ip(LAN), 7841, GrantedLease::Permanent, now);
+        mapping.hold_mapping(held);
+        match case {
+            "turned off" => mapping.shutdown().await,
+            "old entry" => {
+                mapping.retire_held(now);
+                mapping.retry_deletes().await;
+            }
+            _ => {
+                mapping.retire_held(now);
+                mapping.shutdown().await;
+            }
+        }
+        let deleted = deleted.lock().unwrap().clone();
+        (deleted, mapping.pending_deletes.len())
+    };
+    let (off, old, old_at_shutdown) = tokio::join!(
+        run("turned off"),
+        run("old entry"),
+        run("old entry at shutdown"),
+    );
+    assert_eq!(off, (vec![7841], 0));
+    assert_eq!(old, (vec![7841], 0));
+    assert_eq!(old_at_shutdown, (vec![], 1));
+}
+
 /// Some routers misreport the internal port of the row they just created. The
 /// row at the requested port that is ours by client and description is the
 /// mapping the router confirmed; an older exact row elsewhere is not.
