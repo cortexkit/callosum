@@ -91,10 +91,13 @@ pub(crate) use crate::store::ExposureProvenance;
 use crate::store::{RosterCasCommit, RosterRetryCommit};
 
 #[cfg(test)]
-use crate::forwarder::TestInlineOutputWait;
+use crate::{
+    admission::{OrgBindingRefusal, OrgTransportAdmission},
+    forwarder::TestInlineOutputWait,
+};
 
 use crate::{
-    admission::{OrgAuthoritySnapshot, OrgBindingRefusal, OrgTransportAdmission, OrgTransportGate},
+    admission::{OrgAuthoritySnapshot, OrgTransportGate},
     forwarder::{
         CallSurfaceKind, EffectAdmission, EffectRegistry, ExecutionBudget, Forwarder, InboundCall,
         OutboundCallFrame, RingAdmission,

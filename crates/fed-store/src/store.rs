@@ -2500,7 +2500,6 @@ mod rdv_cli;
 pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_pairing_candidate;
 pub use rdv_cli::rdv_cli_pairing_candidates;
-pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
 pub use rdv_cli::rdv_cli_registry_account_devices;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use rdv_cli::rdv_cli_registry_pairing_devices;

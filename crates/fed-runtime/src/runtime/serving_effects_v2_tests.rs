@@ -63,7 +63,7 @@ fn list_limiter_debits_atomically_and_keeps_saturation_separate() {
         "a list the bucket cannot pay for must not re-arm the busy reply"
     );
     assert_eq!(limiter.tokens, 31.0);
-    limiter.outstanding = 16;
+    limiter.outstanding = EFFECT_STATUS_CONCURRENT_LIMIT;
     limiter.rate_limited_once = false;
     assert!(matches!(
         limiter.admit_at(1, now),

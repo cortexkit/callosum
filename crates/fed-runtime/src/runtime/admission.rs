@@ -1855,6 +1855,7 @@ impl PeerAdmission {
 
     /// Hold the pure predicate result until `final_install` performs the
     /// generation and membership checks under the authority lock.
+    #[cfg(test)]
     pub(super) fn hold_org_transport_result(
         &self,
         generation: u64,

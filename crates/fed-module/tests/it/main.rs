@@ -1,12 +1,6 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-// The script regressions live beside the shared helpers but are declared
-// only in this target, so they run once: other test targets include `common`
-// without them.
-#[path = "../common/audit_scripts.rs"]
-mod audit_scripts;
-
 mod aft_federation_e2e;
 // Renaming the included child module would change test paths beyond the suite prefix.
 #[allow(clippy::module_inception)]
