@@ -1853,29 +1853,60 @@ struct ModuleSettings {
 }
 
 impl ModuleSettings {
+    /// Wait until an answer about the settings lets Connected Devices start.
+    ///
+    /// A refusal keeps everything but health off, because the default settings
+    /// can allow what the person has switched off. The service sends new settings
+    /// by itself once it has some to give, for example when the person has
+    /// corrected the settings file, and the start goes on with them.
+    ///
+    /// When no usable answer came, the service has no reason to send another
+    /// one. That is an error, and the caller has to end the program with it: the
+    /// service starts a failed module again, so the new process asks again. The
+    /// service also limits how often it does that.
     async fn ready_at_start(
         &self,
         connection_end: &mut tokio::sync::oneshot::Receiver<ConnectionEnd>,
     ) -> Result<Result<fed_module::settings::Delivery, ConnectionEnd>, String> {
         use fed_module::settings::Delivery;
 
-        let mut delivery = self.active.delivery();
-        tokio::select! {
-            result = delivery.wait_for(Option::is_some) => {
-                drop(result.map_err(|_| "settings delivery closed")?);
+        let mut answers = self.active.start();
+        // An answer that came before this call counts, too.
+        answers.mark_changed();
+        let mut refused = false;
+        loop {
+            tokio::select! {
+                // The end of the connection can also be why a request got no
+                // answer. A planned stop then mustn't look like a failure.
+                biased;
+                end = &mut *connection_end => return Ok(Err(end.unwrap_or(ConnectionEnd::Closed))),
+                changed = answers.changed() => changed.map_err(|_| "settings delivery closed")?,
             }
-            end = &mut *connection_end => return Ok(Err(end.unwrap_or(ConnectionEnd::Closed))),
+            let answer = answers.borrow_and_update().clone();
+            match answer {
+                None => {}
+                Some(Delivery::Unanswered(failure)) => {
+                    tracing::error!(target: "callosum", code = %failure.code, error = %failure.message,
+                        "no usable answer about the settings from the CortexKit service; ending, so that it starts Connected Devices again");
+                    return Err(format!(
+                        "no usable answer about the settings from the CortexKit service: {}: {}",
+                        failure.code, failure.message
+                    ));
+                }
+                Some(Delivery::Failed(failure)) => {
+                    refused = true;
+                    tracing::warn!(target: "callosum", code = %failure.code, error = %failure.message,
+                        "no settings to start with; Connected Devices stays off until the CortexKit service sends some");
+                }
+                Some(delivery) => {
+                    if refused {
+                        tracing::info!(target: "callosum", detail = delivery.as_str(),
+                            "the CortexKit service sent settings; Connected Devices goes on starting");
+                    }
+                    return Ok(Ok(delivery));
+                }
+            }
         }
-        let first = self
-            .active
-            .first_delivery()
-            .expect("first settings delivery");
-        if matches!(first, Delivery::Failed(_)) {
-            // Stay registered for health without opening the store or importing
-            // legacy settings and secrets. A restart can try a new declaration.
-            return Ok(Err(connection_end.await.unwrap_or(ConnectionEnd::Closed)));
-        }
-        Ok(Ok(first.clone()))
     }
 }
 
@@ -2947,8 +2978,19 @@ impl ModuleHandler for FedModuleHandler {
             .settings
             .as_ref()
             .and_then(|settings| settings.active.delivery().borrow().clone());
-        let summary =
-            settings_health::compose(&mut status, summary, &mut metrics, first, latest.as_ref());
+        let may_start = self
+            .state
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.active.may_start());
+        let summary = settings_health::compose(
+            &mut status,
+            summary,
+            &mut metrics,
+            first,
+            latest.as_ref(),
+            may_start,
+        );
         metrics["listen_addr"] =
             serde_json::json!(self.state.held_listen_addr().map(|addr| addr.to_string()));
         // Read-summary rows the store could not commit, and how many reads a

@@ -386,6 +386,12 @@ pub fn rdv_cli_registry_removal_card(
     if !table_has_column(&conn, "rdv_registry_approval_keys", "binding")? {
         return Ok(None);
     }
+    // A store that an older Connected Devices still serves can lack the column.
+    let capabilities = if table_has_column(&conn, "rdv_registry_platform", "capabilities")? {
+        "p.capabilities"
+    } else {
+        "NULL"
+    };
     let snapshot = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(|e| StoreError::Backend(format!("begin removal card read: {e}")))?;
@@ -395,16 +401,26 @@ pub fn rdv_cli_registry_removal_card(
         {
             return Ok(None);
         }
-        let row = snapshot.query_row(
-            "SELECT k.ed25519_pubkey_hex, p.registry_name, p.platform
+        let query = format!(
+            "SELECT k.ed25519_pubkey_hex, p.registry_name, p.platform, {capabilities}
              FROM rdv_registry_approval_keys k JOIN qr_account_devices d USING(peer_pubkey_hex)
              JOIN rdv_registry_platform p USING(peer_pubkey_hex)
              LEFT JOIN roster r USING(peer_pubkey_hex)
              WHERE k.peer_pubkey_hex = ?1 AND k.binding = ?2 AND p.registry_name IS NOT NULL
-             AND COALESCE(r.provenance IN ('local_revoked','org_tombstoned','org_dissolved'), 0) = 0",
-            rusqlite::params![peer.to_hex(), binding], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
-        ).optional()?;
-        let Some((ed25519_pubkey_hex, name, platform)) = row else {
+             AND COALESCE(r.provenance IN ('local_revoked','org_tombstoned','org_dissolved'), 0) = 0"
+        );
+        let row = snapshot
+            .query_row(&query, rusqlite::params![peer.to_hex(), binding], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    // It only chooses a hint, so an unreadable value doesn't stop a removal.
+                    super::rendezvous::registry_row_serves(r, 3).unwrap_or(false),
+                ))
+            })
+            .optional()?;
+        let Some((ed25519_pubkey_hex, name, platform, serves)) = row else {
             return Ok(None);
         };
         if ed25519_pubkey_hex
@@ -418,9 +434,17 @@ pub fn rdv_cli_registry_removal_card(
             ed25519_pubkey_hex,
             name,
             platform,
+            serves,
         }))
     })();
     read.map_err(|e| StoreError::Backend(format!("read removal card: {e}")))
+}
+
+impl RegistryRemovalCard {
+    /// A phone has another platform, and Alfonso on a computer doesn't serve.
+    pub fn is_computer(&self) -> bool {
+        self.serves && COMPUTER_PLATFORMS.contains(&self.platform.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

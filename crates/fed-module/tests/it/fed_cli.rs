@@ -125,6 +125,7 @@ fn help_at_every_command_level_without_a_store() {
                 "this-computer",
                 "fingerprint",
                 "devices list",
+                "ck account devices remove <key ID>",
             ],
         ),
         ("devices removal-cancel", &["<removal>", "--store"]),

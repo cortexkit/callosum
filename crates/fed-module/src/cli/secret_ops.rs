@@ -315,6 +315,7 @@ async fn removal(
     let mut params = RemovalParams::default();
     let mut account_file = None;
     let mut store = None;
+    let mut removes_a_computer = false;
     let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "removal argument")?.as_str() {
@@ -350,10 +351,11 @@ async fn removal(
             .map_err(|_| CliError::usage("invalid removal reference; see devices list"))?;
         if command == "remove" {
             // The same confirmation as `devices approve`, which asks the person.
-            return super::device_approval_ops::execute(
+            return super::device_approval_ops::execute_in(
                 ops,
                 &["approve".into(), "removal".into(), id.into()],
                 false,
+                store,
                 input,
                 output,
             )
@@ -400,14 +402,15 @@ async fn removal(
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
         let public = removal_target_key(&store, wanted, own)?;
         let target = public.to_hex();
-        let ed25519 = if public == own {
+        let (ed25519, is_computer) = if public == own {
             if params.rotate_token {
                 return Err(CliError::usage("self-revoke does not rotate tokens"));
             }
             writeln!(output, "Remove this computer — {target}")
                 .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
-            crate::store::identity_cli_signing_key(&store)
-                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+            let ed25519 = crate::store::identity_cli_signing_key(&store)
+                .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+            (ed25519, true)
         } else {
             if account_file.is_none() {
                 return Err(CliError::new(
@@ -434,8 +437,11 @@ async fn removal(
                 card.name, card.platform
             )
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
-            card.ed25519_pubkey_hex
+            let is_computer = card.is_computer();
+            (card.ed25519_pubkey_hex, is_computer)
         };
+        // Another sign-in token leaves the device in the account.
+        removes_a_computer = is_computer && !params.rotate_token;
         let (fingerprint, code) = fed_core::rdv::approval_wire::fingerprint_code(
             "rendezvous",
             &target,
@@ -464,7 +470,60 @@ async fn removal(
         )
         .await
         .map_err(ops_error)?;
-    print_reply(output, &reply)
+    print_reply(&mut output, &reply)?;
+    // `retiring` means that the service has stored the removal and still has to finish it.
+    let taken =
+        reply["ok"] == true || matches!(reply["state"].as_str(), Some("retiring" | "removed"));
+    if removes_a_computer && taken {
+        say_account_key_stays(&mut output)?;
+    }
+    Ok(())
+}
+
+/// Say after the removal of a computer that its account key isn't removed with it.
+/// The account keeps that key in a list of its own, and only computers have one.
+pub(super) fn say_account_key_stays(mut output: impl Write) -> Result<(), CliError> {
+    writeln!(
+        output,
+        "Its account key still works. Take that out, too: `ck account devices list`, then \
+         `ck account devices remove <key ID>`."
+    )
+    .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
+}
+
+/// Whether the pending removal with this approval fingerprint is one of a computer.
+/// The removal says neither which key it takes out nor whether the device is a
+/// computer or Alfonso on one. So look for the device in this computer's copy of the
+/// account's device list: the fingerprint is made of the device's keys. `false` when
+/// it isn't found there.
+pub(super) fn removes_a_computer(store: Option<PathBuf>, approval_fingerprint: &str) -> bool {
+    let Some(store) = daemon_store_path(store).filter(|path| path.exists()) else {
+        return false;
+    };
+    let is_target = |key: PublicKey, ed25519: &str| {
+        let id = key.to_hex();
+        fed_core::rdv::approval_wire::fingerprint_code("rendezvous", &id, ed25519, Some(&id))
+            .is_ok_and(|(fingerprint, _)| fingerprint == approval_fingerprint)
+    };
+    let own = crate::store::identity_cli_public_key(&store)
+        .and_then(|key| Ok((key, crate::store::identity_cli_signing_key(&store)?)));
+    if own.is_ok_and(|(key, ed25519)| is_target(key, &ed25519)) {
+        return true;
+    }
+    let Ok(Some(binding)) = crate::store::enrollment_cli_account_binding(&store) else {
+        return false;
+    };
+    let Ok(list) = crate::store::rdv_cli_registry_account_devices(&store) else {
+        return false;
+    };
+    list.devices.iter().any(|device| {
+        crate::store::rdv_cli_registry_removal_card(&store, device.public_key, &binding)
+            .ok()
+            .flatten()
+            .is_some_and(|card| {
+                card.is_computer() && is_target(card.public_key, &card.ed25519_pubkey_hex)
+            })
+    })
 }
 
 /// What to do when the sign-in file for another device's removal is missing.
@@ -848,6 +907,131 @@ mod tests {
                 "{shown}"
             );
             assert!(shown.contains(&other_hex), "{shown}");
+        }
+    }
+
+    /// The account key of a lost computer keeps working, so the person has to hear
+    /// about it. A phone and Alfonso, also on a computer, have none.
+    #[tokio::test]
+    async fn only_the_removal_of_a_computer_names_the_way_to_its_account_key() {
+        const HINT: &str = "\nIts account key still works. Take that out, too: `ck account devices list`, then `ck account devices remove <key ID>`.\n";
+        const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        struct Refuses;
+        impl PairOps for Refuses {
+            async fn call(&self, _: &str, _: Value) -> Result<Value, (String, String)> {
+                Err(("fed_operation_failed".into(), "refused".into()))
+            }
+            async fn watch(
+                &self,
+                _: i64,
+            ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+                panic!("no watch")
+            }
+        }
+        let f = fed_runtime::fixture::Fixture::new();
+        let [own, laptop, app, phone, unlisted] =
+            std::array::from_fn(|_| DeviceKeypair::generate().unwrap());
+        let ed = |device: &DeviceKeypair| device.cloud_signing_public_hex().unwrap();
+        let approval = |device: &DeviceKeypair| {
+            let id = device.public().to_hex();
+            let (fingerprint, code) = fed_core::rdv::approval_wire::fingerprint_code(
+                "rendezvous",
+                &id,
+                &ed(device),
+                Some(&id),
+            )
+            .unwrap();
+            (fingerprint, code.replace('-', ""))
+        };
+        f.store
+            .record_public_key(own.public(), own.cloud_signing_public_hex())
+            .unwrap();
+        seed_removal_registry(
+            &f,
+            &[
+                (own.public(), "This computer", "linux", ed(&own).as_str()),
+                (laptop.public(), "Old laptop", "macos", ed(&laptop).as_str()),
+                (app.public(), "Alfonso", "macos", ed(&app).as_str()),
+                (phone.public(), "Old phone", "ios", ed(&phone).as_str()),
+            ],
+        );
+        let changed = rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE rdv_registry_platform SET capabilities = '[]' WHERE peer_pubkey_hex = ?1",
+                [app.public().to_hex()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+
+        let ok = json!({"ok":true});
+        let state = |state: &str| json!({"state": state});
+        for (device, name, rotate, reply, expected) in [
+            (&laptop, "Old laptop", false, ok.clone(), true),
+            (&laptop, "Old laptop", false, state("removed"), true),
+            (&laptop, "Old laptop", false, state("retiring"), true),
+            (&laptop, "Old laptop", false, state("pending"), false),
+            (&laptop, "Old laptop", true, ok.clone(), false),
+            (&own, "this-computer", false, state("retiring"), true),
+            (&app, "Alfonso", false, ok.clone(), false),
+            (&phone, "Old phone", false, ok, false),
+        ] {
+            let mut args = removal_args(name, &f);
+            args.extend(rotate.then(|| OsString::from("--rotate-token")));
+            let typed = format!("{}\n", approval(device).1);
+            let mut output = Vec::new();
+            let ops = Ops::new(vec![reply.clone()]);
+            execute(&ops, "remove", &args, typed.as_bytes(), &mut output)
+                .await
+                .unwrap();
+            let shown = String::from_utf8(output).unwrap();
+            assert_eq!(
+                shown.ends_with(HINT),
+                expected,
+                "{name}, {rotate}, {reply}: {shown}"
+            );
+            assert_eq!(shown.contains("ck account"), expected, "{shown}");
+
+            let mut output = Vec::new();
+            execute(&Refuses, "remove", &args, typed.as_bytes(), &mut output)
+                .await
+                .unwrap_err();
+            let shown = String::from_utf8(output).unwrap();
+            assert!(!shown.contains("ck account"), "{shown}");
+        }
+
+        // A removal that waited for its confirmation comes with the platform only.
+        for (device, expected) in [
+            (&own, true),
+            (&laptop, true),
+            (&app, false),
+            (&phone, false),
+            (&unlisted, false),
+        ] {
+            let (fingerprint, code) = approval(device);
+            let card = json!({"approvals":[{
+                "kind":"removal", "id":ID, "revision":"5", "code":code,
+                "fingerprint":fingerprint, "device_name":"Old device", "platform":"macos",
+            }]});
+            let ops = Ops::new(vec![card, json!({"approval":{"id":ID}})]);
+            let args: Vec<OsString> = vec![
+                "--removal".into(),
+                ID.into(),
+                "--store".into(),
+                f.path.clone().into_os_string(),
+            ];
+            let mut output = Vec::new();
+            execute(
+                &ops,
+                "remove",
+                &args,
+                format!("{code}\n").as_bytes(),
+                &mut output,
+            )
+            .await
+            .unwrap();
+            let shown = String::from_utf8(output).unwrap();
+            assert_eq!(shown.ends_with(HINT), expected, "{shown}");
         }
     }
 

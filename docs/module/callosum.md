@@ -313,8 +313,14 @@ the one in front of you. The two computers must already be paired.
   says so. On an unpaired computer, unpair this one there too, or pair them
   again. In the desktop app, open **Computers**, expand the computer, and
   press **Unpair**, then **Press again to unpair**.
-- **Remove a device from your account.** First run `ck callosum devices list` to
-  see the devices in your account, as this computer last heard. Then run `ck
+- **Remove a device from your account.** A computer has two keys in your account,
+  and neither leaves with the other: its account key, and the key of Connected
+  Devices. Phones and Alfonso have only the key of Connected Devices. For a
+  computer, take out the account key first: run `ck account devices list`, then
+  `ck account devices remove <key ID>`.
+
+  For every device, run `ck callosum devices list` to see the devices in your
+  account, as this computer last heard. Then run `ck
   callosum devices remove <device>` with a device's name from that list; its
   fingerprint or full 64-hex-digit public key also works. For the computer you're
   on, write `this-computer`. If two devices share a name, the command refuses it
@@ -963,7 +969,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   removes a device from your account, or with `--rotate-token` replaces
   another device's account token instead. `<device>` is a name, fingerprint
   or full public key from `ck callosum devices list`; a name two devices share
-  is refused.
+  is refused. After the removal of a computer, it names the commands that take out
+  the computer's account key, too.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by
   its id, after you retype its 12-digit code and verify it's you.
 - `ck callosum devices removal-cancel <id>`: cancels a pending removal.
@@ -1059,9 +1066,18 @@ reasons, separated by `;`. The reasons are:
 - **Using default settings until your settings are approved.** Connected
   Devices is running with its built-in settings. Review and approve the
   settings in desktop Settings.
-- **Connected Devices settings were refused by the CortexKit service.** If the first
-  settings delivery was refused, Connected Devices serves only health. Check
-  the reported error, then restart Connected Devices.
+- **Connected Devices settings were refused by the CortexKit service.** The line
+  ends with the reason. If this happens at the start, Connected Devices stays off
+  and no device can connect (failing). Correct what the line names, for example
+  a mistake in `callosum.jsonc`. As soon as the service accepts the settings,
+  Connected Devices goes on by itself. If it was running already, it keeps the
+  settings it has.
+- **Connected Devices got no usable answer about its settings from the CortexKit
+  service.** This can happen when the computer is very busy. At the start,
+  Connected Devices then ends, and the service starts it again, so that it asks
+  once more. After several tries in a row the service waits longer before the next
+  one, at most an hour. To try at once, run `ck module restart callosum`. If
+  Connected Devices was running already, it keeps the settings it has.
 - **N of M paired devices are unavailable** (or **A device is unavailable**).
   Another device is connected, but these can't be used until something
   changes. A device is unavailable when its membership is suspended, or when it
@@ -1144,8 +1160,11 @@ devices still connect directly. Nothing needs to change; you can set
 - Run `ck callosum devices`. A paired device that was removed from your account
   appears there and has no access here. A removed device that is
   enrolling again appears there, too, and needs pairing again.
-- A device that got a new key (a reinstall, a wiped store or a new computer)
-  is a new device. Pair it again, then remove the old key with
-  `ck callosum roster retire`.
+- A device that got a new key (a reinstall, a wiped store, a new phone or a new
+  computer) is a new device. Pair it again, then unpair the old one with
+  `ck callosum unpair <device>`. If both have the same name, the command shows
+  their fingerprints; run it again with the old one's. If `ck callosum devices
+  list` still shows the old one, take it out of your account, too (see "Remove a
+  device").
 - Check the health summary for a reason that applies to every device, such as
   the vault or the network.

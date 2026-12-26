@@ -171,6 +171,18 @@ pub(super) async fn execute(
     ops: &impl PairOps,
     args: &[OsString],
     json: bool,
+    input: impl BufRead,
+    output: impl Write,
+) -> Result<(), CliError> {
+    execute_in(ops, args, json, None, input, output).await
+}
+
+/// `store` is the store to read the account's device list from instead of the default.
+pub(super) async fn execute_in(
+    ops: &impl PairOps,
+    args: &[OsString],
+    json: bool,
+    mut store: Option<PathBuf>,
     mut input: impl BufRead,
     mut output: impl Write,
 ) -> Result<(), CliError> {
@@ -179,7 +191,6 @@ pub(super) async fn execute(
         .map(|v| string_arg(v, "device approval argument"))
         .collect::<Result<Vec<_>, _>>()?;
     let action = required_argument(words.first(), "action")?;
-    let mut store = None;
     let (decision, kind, id) = match action.as_str() {
         "list" => {
             let mut i = 1;
@@ -333,6 +344,12 @@ pub(super) async fn execute(
             "device approval code does not match; nothing sent",
         ));
     }
+    // The device leaves the list with its removal, so look before that.
+    let removes_a_computer = kind == "removal"
+        && decision.as_str() == "approve"
+        && card["fingerprint"]
+            .as_str()
+            .is_some_and(|fingerprint| super::secret_ops::removes_a_computer(store, fingerprint));
     let reply = ops
         .call(
             crate::device_approvals::ANSWER,
@@ -345,7 +362,11 @@ pub(super) async fn execute(
         "{}",
         serde_json::to_string_pretty(&reply).expect("approval result")
     )
-    .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))
+    .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    if removes_a_computer {
+        super::secret_ops::say_account_key_stays(&mut output)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run(args: &[OsString], json: bool) -> Result<(), CliError> {

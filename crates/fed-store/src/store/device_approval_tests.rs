@@ -95,6 +95,8 @@ fn snapshot_fills_legacy_keyless_row_and_bound_delta_updates_the_card() {
     assert_eq!(card.ed25519_pubkey_hex, ED);
     assert_eq!(card.name, "Office computer");
     assert_eq!(card.platform, "linux");
+    // An older list doesn't say who serves, and there it may well be a computer.
+    assert!(card.is_computer());
     f.store
         .rdv_apply_authoritative_registry_row_bound(
             (f.phone, &[], None, None, false),
