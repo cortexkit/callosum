@@ -11,7 +11,9 @@ pub(crate) struct GrantPublisher(OnceLock<std::sync::Weak<RendezvousRuntime>>);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GrantPublication {
     Published,
+    /// The pairing is saved, but it may not be usable yet.
     TimedOut,
+    /// The device was unpaired in the meantime. Only a read of the store says so.
     Withdrawn,
 }
 
@@ -64,16 +66,30 @@ impl GrantPublisher {
         // a publication timeout, turn a withdrawn grant into a wire success.
         let store = Arc::clone(store);
         let verified = crate::blocking::run_blocking("check current pairing grant", move || {
-            matches!(store.rdv_is_tombstoned(peer), Ok(false))
-                && store
-                    .roster_entry(peer)
-                    .is_ok_and(|entry| entry.is_some_and(|entry| entry.effective_verified()))
-                && !runtime.is_some_and(|runtime| runtime.router.transiently_tombstoned(peer))
+            if runtime.is_some_and(|runtime| runtime.router.transiently_tombstoned(peer))
+                || store.rdv_is_tombstoned(peer)?
+            {
+                return Ok(false);
+            }
+            Ok::<_, cortexkit_store::StoreError>(
+                store
+                    .roster_entry(peer)?
+                    .is_some_and(|entry| entry.effective_verified()),
+            )
         })
         .await
-        .unwrap_or(false);
-        if !verified {
-            return GrantPublication::Withdrawn;
+        .map_err(|error| error.to_string())
+        .and_then(|read| read.map_err(|error| error.to_string()));
+        match verified {
+            Ok(true) => {}
+            Ok(false) => return GrantPublication::Withdrawn,
+            // The pairing was saved a moment ago. Without an answer nobody can say
+            // that it is gone, and a person who hears "declined" pairs again.
+            Err(error) => {
+                tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "a pairing is saved, but could not be read again; its device can use it once the store answers");
+                return GrantPublication::TimedOut;
+            }
         }
         if published {
             GrantPublication::Published

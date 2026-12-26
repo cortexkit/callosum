@@ -908,6 +908,9 @@ impl RemotePairHub {
             .await
             == crate::runtime::GrantPublication::Withdrawn
         {
+            tracing::info!(target: "runtime", peer_id = %device.fingerprint(),
+                introduced_by = %introducer.key.fingerprint(),
+                "a computer that another computer introduced was unpaired before the pairing took effect");
             return;
         }
         let Some(config) = self.config() else {
