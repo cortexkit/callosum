@@ -1258,10 +1258,10 @@ integrity check. The store holds your paired devices and what each of them may d
 no keys, chats or Fonsos. Start with an empty one:
 
 1. Run `ck module stop callosum`.
-2. Move `store.db`, `store.db-wal` and `store.db-shm` out of
-   `~/.local/share/cortexkit/callosum` (on Windows,
-   `%LOCALAPPDATA%\cortexkit\callosum`), and keep them: a doctor report may need
-   them. Leave the other files where they are.
+2. Move `store.db` out of `~/.local/share/cortexkit/callosum` (on Windows,
+   `%LOCALAPPDATA%\cortexkit\callosum`), and `store.db-wal` and `store.db-shm` with
+   it if they're there. Keep them: a doctor report may need them. Leave the other
+   files where they are.
 3. Run `ck module start callosum`, then `ck account login --pair` to sign in again.
 4. Pair your devices again. A computer that still lists this one as paired has to
    unpair it first.
