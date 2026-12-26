@@ -904,6 +904,9 @@ pub struct RendezvousRuntime {
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
+    /// The device policy of the last pass over the store, at first the one of the
+    /// start.
+    device_policy: Arc<StdRwLock<Arc<Profile>>>,
     /// The one inventory reader shared by every open `callosum.devices_watch`.
     devices_feed: Arc<crate::devices_watch::InventoryFeed>,
     pub(crate) peer_keys_feed: Arc<crate::peer_keys::PeerKeyFeed>,
@@ -1652,6 +1655,9 @@ pub(crate) struct PeerAdmission {
     before_inbound_dispatch: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
     exposure_context: Option<(PublicKey, Arc<FedStore>)>,
     exposure_retry_shutdown: CancellationToken,
+    /// Set when the device was unpaired or its runtime is to be replaced. A
+    /// session that waits for its running calls then closes at once.
+    runtime_withdrawn: CancellationToken,
     #[cfg(test)]
     exposure_retry_dependency: StdMutex<Option<OneShotTestHook>>,
     #[cfg(test)]

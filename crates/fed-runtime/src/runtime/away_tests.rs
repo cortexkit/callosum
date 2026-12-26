@@ -448,6 +448,97 @@ async fn away_grace_retains_computers_reconnect_clears_and_phones_withdraw() {
     }
 }
 
+/// A session with a computer broke in a fault, so nothing has marked the computer
+/// as away yet when its modules are kept as away.
+#[tokio::test]
+async fn away_time_is_the_same_in_health_the_answer_and_the_store() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let peer = harness.peer_public;
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    harness.health.set_computer_for_peer(peer, "peer", true);
+    harness
+        .health
+        .set_established_for_peer(peer, "peer", CarrierKind::Tcp, true);
+
+    link.mark_catalog_away(peer).await;
+    let since = harness.admission.computer_away_since_ms(None);
+    assert!(since.is_some());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    harness.health.set_for_peer(peer, "peer", "dialing");
+    assert_eq!(
+        harness.health.peer_entry(peer).unwrap().away_since_ms,
+        since
+    );
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(peer)
+            .unwrap()
+            .map(|saved| saved.1),
+        since
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+/// A full or busy disk when a computer goes away costs a line in the log, not the
+/// connections of all other devices.
+#[tokio::test]
+async fn away_write_failure_leaves_the_process_running_and_is_made_up_for() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    away_test_computer(&harness);
+    let peer = harness.peer_public;
+    let (session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_reconcile_test_module_value()]);
+    link.process_catalog(harness.admission.session_generation().unwrap(), 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    harness.health.set_computer_for_peer(peer, "peer", true);
+    let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_away_update BEFORE UPDATE ON peer_catalogs
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;
+         CREATE TRIGGER fail_away_delete BEFORE DELETE ON peer_catalogs
+             BEGIN SELECT RAISE(ABORT,'disk unavailable'); END;",
+    )
+    .unwrap();
+
+    link.mark_catalog_away(peer).await;
+    assert!(!session.shared.shutdown.is_cancelled());
+    let since = harness.admission.computer_away_since_ms(None);
+    assert!(since.is_some(), "the time is kept in memory");
+    link.forget_catalog().await;
+    assert!(!session.shared.shutdown.is_cancelled());
+    assert!(harness.store.peer_catalog(peer).unwrap().is_some());
+
+    conn.execute_batch("DROP TRIGGER fail_away_update; DROP TRIGGER fail_away_delete;")
+        .unwrap();
+    drop(conn);
+    link.mark_catalog_away(peer).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        harness
+            .store
+            .peer_catalog(peer)
+            .unwrap()
+            .map(|saved| saved.1),
+        since
+    );
+    link.forget_catalog().await;
+    assert!(harness.store.peer_catalog(peer).unwrap().is_none());
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
 #[test]
 fn away_health_is_neutral_but_poison_closed_gates_and_faults_stay_loud() {
     let health = HealthState::default();

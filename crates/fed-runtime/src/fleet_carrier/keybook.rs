@@ -205,7 +205,8 @@ impl FleetCarrier {
         let peers = self
             .runtime
             .as_ref()
-            .map_or_else(Vec::new, |runtime| runtime.peer_keys_read());
+            .map_or_else(|| Ok(Vec::new()), |runtime| runtime.peer_keys_read())
+            .map_err(|e| e.to_string())?;
         let own = self
             .runtime
             .as_ref()

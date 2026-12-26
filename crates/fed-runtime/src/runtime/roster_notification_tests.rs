@@ -51,7 +51,7 @@ async fn pairing_revision_waits_for_admission_publication() {
         .unwrap();
     let reading = Arc::clone(&runtime);
     let keys = run_blocking("peer keys after roster publication", move || {
-        reading.peer_keys_read()
+        reading.peer_keys_read().unwrap()
     })
     .await
     .unwrap();

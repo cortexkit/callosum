@@ -26,6 +26,9 @@ impl RendezvousRuntime {
 pub(super) struct StoredPolicyHealth {
     pub(super) expose_profiles: Option<Vec<GroupSummary>>,
     pub(super) report: Option<StoredPolicyReport>,
+    /// How often the watcher has looked at the stored policy.
+    #[cfg(test)]
+    pub(super) reloads: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -111,19 +114,34 @@ impl RendezvousRuntime {
             let probe = shared.store.external_revision(poll);
             let mut external = probe.changes();
             let mut revision = boot_revision;
+            // What held up a change, such as another device's running call, ends
+            // without a write to the store. So a change that isn't applied yet
+            // is tried again by time, or it could wait for ever on a quiet
+            // computer. Without one, the watcher sleeps until the next signal.
+            let mut retry_at: Option<tokio::time::Instant> = None;
             loop {
+                let due = retry_at.unwrap_or_else(tokio::time::Instant::now);
                 tokio::select! {
                     biased;
                     () = shared.shutdown.cancelled() => return,
                     changed = signal.changed() => if changed.is_err() { return; },
                     changed = external.changed() => if changed.is_err() { return; },
+                    () = tokio::time::sleep_until(due), if retry_at.is_some() => {},
                 }
                 let worker = Arc::clone(&runtime);
                 let result = run_blocking("paired device configuration", move || {
                     worker.reload_device_configuration(revision)
                 })
                 .await;
+                retry_at = match &result {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(_)) | Err(_) => Some(tokio::time::Instant::now() + poll),
+                };
                 let mut health = crate::lock_poison::lock(&shared.health.stored_policy);
+                #[cfg(test)]
+                {
+                    health.reloads += 1;
+                }
                 match result {
                     Ok(Ok(Some((next_revision, expose)))) => {
                         revision = next_revision;

@@ -663,6 +663,12 @@ impl FedStore {
         &self,
         peers: impl IntoIterator<Item = PublicKey>,
     ) -> Result<LearnedFactsInventory, StoreError> {
+        #[cfg(feature = "fault-hooks")]
+        if self.fault_hooks.fail(FaultPoint::RosterRead) {
+            return Err(StoreError::Backend(
+                "fault hook rejected the read of the learned facts".to_string(),
+            ));
+        }
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
             let mut rows = LearnedFactsInventory::new();
@@ -676,6 +682,9 @@ impl FedStore {
                     let facts = match learned_facts_conn(&snapshot, &hex, self.incarnation()) {
                         Ok(Some(facts)) if facts.row_verified && !facts.row_tombstoned => facts,
                         Ok(_) => continue,
+                        // The store itself can't be read, so the other peers
+                        // would be missing, too.
+                        Err(error @ rusqlite::Error::SqliteFailure(..)) => return Err(error),
                         Err(error) => {
                             tracing::warn!(target: "store", peer_id = %peer.fingerprint(), %error,
                                 "reading the learned facts of a peer failed; serving none");

@@ -4,8 +4,10 @@
 use super::{rendezvous::project_peer_keys, *};
 
 impl RendezvousRuntime {
-    /// Every peer the one accessor serves right now, in fingerprint order.
-    pub fn peer_keys_read(&self) -> Vec<PeerKeys> {
+    /// Every peer the one accessor serves right now, in fingerprint order. A store
+    /// that can't be read is an error, never an empty list: a reader would take
+    /// that for the news that nobody is paired any more.
+    pub fn peer_keys_read(&self) -> Result<Vec<PeerKeys>, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();
         let mut admissions: Vec<(PublicKey, Arc<PeerAdmission>)> = self
@@ -16,19 +18,15 @@ impl RendezvousRuntime {
             .map(|(pubkey, entry)| (*pubkey, Arc::clone(&entry.admission)))
             .collect();
         admissions.sort_by_key(|(pubkey, _)| pubkey.fingerprint());
-        let mut facts = match self
+        let mut facts = self
             .shared
             .store
             .learned_facts_many(admissions.iter().map(|(key, _)| *key))
-        {
-            Ok(facts) => facts,
-            Err(error) => {
+            .inspect_err(|error| {
                 tracing::warn!(target: "runtime", %error,
-                    "reading the peer key inventory failed; serving none");
-                return Vec::new();
-            }
-        };
-        admissions
+                    "reading the peer key inventory failed");
+            })?;
+        Ok(admissions
             .into_iter()
             .filter_map(|(pubkey, admission)| {
                 let (facts, platform) = facts.remove(&pubkey)?;
@@ -37,7 +35,7 @@ impl RendezvousRuntime {
                 }
                 project_peer_keys(pubkey, facts, platform)
             })
-            .collect()
+            .collect())
     }
 
     /// Read durable operator changes on every discovery request, not the poller's snapshot.
@@ -58,7 +56,12 @@ impl RendezvousRuntime {
             .collect();
         let durable = self.durable_tombstones_failing_closed(&candidates);
         let mut complete = true;
-        let targets = select_push_targets(entries, &self.shared.profile, |key| {
+        let names = self
+            .paired_names
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let targets = select_push_targets(entries, &names, |key| {
             if self.router.transiently_tombstoned(key) {
                 return true;
             }
@@ -232,8 +235,9 @@ impl RendezvousRuntime {
             } else {
                 "suspended"
             };
-            let live = self.shared.health.peer_snapshot(key);
-            let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
+            let live = self.shared.health.peer_entry(key);
+            let live = live.as_ref();
+            let tunnel = live.map_or("closed:not_running", |live| live.tunnel.as_label());
             // Health also uses membership refusal labels. The inventory's
             // tunnel vocabulary represents those as closed reasons.
             let tunnel = match tunnel {
@@ -249,20 +253,20 @@ impl RendezvousRuntime {
                 "device_class": entry.device_class.map(DeviceClass::as_str).unwrap_or("unknown"),
                 "trust": trust,
                 "tunnel": tunnel,
-                "since_unix_ms": live["since_unix_ms"].as_u64().unwrap_or(0),
-                "last_seen_unix_ms": live["last_seen_unix_ms"],
-                "away_since_ms": live["away_since_ms"],
-                "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
+                "since_unix_ms": live.map_or(0, |live| live.since_unix_ms),
+                "last_seen_unix_ms": live.and_then(PeerHealthEntry::last_seen_ms),
+                "away_since_ms": live.and_then(|live| live.away_since_ms),
+                "subscriptions_live": live.map_or(0, |live| live.subscriptions_live),
                 // True only while this device's current session proved a
                 // release build (fed-wire §3.6.1), and that proof still allows approvals.
                 "release_build": entry.device_class == Some(DeviceClass::Phone)
                     && self.shared.health.proof_level(key).carries_mark(),
                 "shares": shares.remove(&key).unwrap_or_default(),
             });
-            if let Some(carrier) = live["carrier"].as_str() {
+            if let Some(carrier) = live.and_then(|live| live.carrier) {
                 device["carrier"] = serde_json::json!(carrier);
             }
-            if let Some(quantum_safe) = live["quantum_safe"].as_bool() {
+            if let Some(quantum_safe) = live.and_then(|live| live.quantum_safe) {
                 device["quantum_safe"] = serde_json::json!(quantum_safe);
             }
             if let Some(fingerprint) = hub.conflicts.get(&key.to_hex()).filter(|_| {
@@ -358,9 +362,7 @@ impl RendezvousRuntime {
         let mut reply = self.hub_projection(hub.hub.as_ref(), true)?;
         reply["devices"] = serde_json::json!(devices);
         if let Some(hub) = self.shared.remote_pairing.get() {
-            let missing = hub.missing_links(|key| {
-                self.shared.health.peer_snapshot(key)["tunnel"] == "established"
-            })?;
+            let missing = hub.missing_links(|key| self.shared.health.peer_established(key))?;
             if !missing.is_empty() {
                 reply["missing_links"] = serde_json::json!(missing);
             }
