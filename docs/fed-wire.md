@@ -592,7 +592,12 @@ it receives a well-formed RSA vouch without that feature negotiated. A legacy
 receiver only understands the 65-byte SEC1 form and would return `bad_key`.
 Malformed keys still receive `bad_key` from an otherwise eligible vouch.
 B may record either form only when A's current remote-pair allow state includes
-`app` and D is a current verified roster `app`. A refused result includes just `reason` (`not_allowed`,
+`app` and D is a current verified roster `app`. In addition, A must be the
+computer that added D to B, or must have vouched for the key that D has on B now.
+If D came to B in another way, for example by a code, B has no record of who added
+it, and A may vouch only while D has no key there. Everything else is
+`not_allowed`, also with a malformed key: a computer that may add apps must not
+replace the key of an app that another one added. A refused result includes just `reason` (`not_allowed`,
 `not_paired` or `bad_key`); a successful result includes just `fingerprint`
 (SHA-256 of the decoded SEC1 or DER bytes) and `pairing_id` in addition to the common fields.
 Successful outcomes are `registered`, `already_registered` (the same key) and
@@ -1112,7 +1117,7 @@ without repeats, at most 50. It's for the person's page only: it never grants,
 starts or ends anything.
 
 A choice of different message hubs doesn't hold up an introduction. The samples are
-in [`test-vectors/introduce-v1`](../test-vectors/introduce-v1/README.md), and
+in [`test-vectors/introduce-v1.1`](../test-vectors/introduce-v1.1/README.md), and
 push-wire.md describes the local operations.
 
 ## 4. Peer identity and fingerprints
@@ -1354,6 +1359,12 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.
+  A choice whose generation is more than 1,000,000 above the receiver's own
+  (above 0 if it has none) doesn't count, whether the two have agreed or not:
+  the receiver keeps its choice, takes no pin, passes nothing on, doesn't count
+  the pair as agreed, and logs a warning. The session goes on. Otherwise one
+  computer could send the largest generation, and nobody could choose a hub any
+  more. A person's choices raise the generation by one each time.
   A choice of a different hub clears the previous pin. A winning choice that
   names the same hub (a higher generation, or a tie won by a lower `set_by`)
   keeps the stored pin, because the pin belongs to that hub's server, which the

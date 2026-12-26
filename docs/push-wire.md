@@ -2016,7 +2016,7 @@ words change by themselves as things move on, for example from `update` once tha
 computer runs a newer version. A pair about which nothing is known isn't listed:
 two older computers that were never introduced, while neither has told this one
 with whom it is paired. Samples are in
-[`test-vectors/introduce-v1`](../test-vectors/introduce-v1/README.md).
+[`test-vectors/introduce-v1.1`](../test-vectors/introduce-v1.1/README.md).
 
 When the stored choice names a computer that is not verified and paired here,
 `hub` is `null` and the top-level `unpaired_hub: {"fingerprint":"<32 lowercase hex>","name":"Workshop","reason":"never_paired"}`
@@ -3586,14 +3586,13 @@ new device's side of the ceremony.
   `computer` leaves that one unchanged. Enabling
   any of them requires local enrollment confirmation; disabling alone does not. The
   question names what is newly allowed, and then what follows from it:
-  `May "<name>" (<4 hex> <4 hex>) add new phones, desktops and computers to this computer? Desktops can then confirm things here, and computers share like ones you pair by hand.`
-  With new desktops but no computers the second sentence is
-  `Desktops can then confirm things here.`, with new computers but no desktops
-  `Computers then share like ones you pair by hand.`, and with phones alone there is
-  none. A long name is shortened with an ellipsis. For a computer without a name the
+  `May "<name>" (<4 hex> <4 hex>) add new phones, desktops and computers to this computer? Phones and desktops can then confirm things here, and computers share like ones you pair by hand.`
+  Beside computers, the second sentence names only the kinds of device that are new.
+  Without new computers it is `They can then confirm things here.`, and with new
+  computers alone `Computers then share like ones you pair by hand.` A long name is shortened with an ellipsis. For a computer without a name the
   question is
   `May the computer with key <8 hex> confirm new <phones and desktops|phones|desktops> for this computer?`,
-  followed by ` The desktops can then confirm things here.` when `app` is turned on
+  followed by ` They can then confirm things here.`
   and by ` And add other computers? They share like one you pair by hand.` when
   `computer` is turned on too, or for `computer` alone
   `May the computer with key <8 hex> add other computers here? They share like one you pair by hand.` A
@@ -3671,7 +3670,12 @@ a computer to which another one was introduced. Only `reserved:callosum` may cal
 the service asks questions only on behalf of a caller's route, so Callosum opens
 one to itself. Its params name the introduction, and the question is made from the
 store: `Pair "<this computer>" with "<name>" (<4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand.`
-The service asks at this computer and on every paired device that may answer.
+The service asks at this computer and on every paired device that may answer, except
+those that the introducing computer itself added here (`confirmed_devices` in
+`callosum.devices_read`): with a permission for apps or phones it could otherwise say yes
+to its own introductions. They don't get the question when they connect later either, and
+no alert. If no other device can answer, the question is asked at this computer only, or it
+waits as if there were no device.
 
 When a computer was paired that way, Callosum posts the notice
 `<name> is now paired with this computer, through <name>.` on it, with the key
@@ -5523,13 +5527,22 @@ outside its account doesn't answer.
 
 **Which answers are enough.** An answer says "my records are here", not "and nobody has more":
 the computer that answers can have been away, too. It then has a request of its own on the same
-hub, and writes that before its first answer. An answer from a computer *without* a request is
-one from a computer that wasn't away, or that has caught up since. The returned computer needs
-one of these two:
+hub, and writes that before its first answer. A computer that joined the account while the
+returned one was out of it has no request, but it knows nothing of what happened before it came.
+So the returned computer needs one of these two:
 
-- at least one answer from a computer without a request, or
-- an answer from every other computer in the account's device list, if all of them have a
-  request. Then all of them were away, and nobody can know more than they do together.
+- an answer from a **witness**: a computer without a request that was in the account together with
+  the returned one before the removal, and has been in it ever since. When the returned computer
+  notes its removal, it also notes the computers in the device list that it had, each with its
+  `enrollment_id`. A witness is one that the account's present list names with the same
+  `enrollment_id`. A new name or new addresses don't change that. The time at which a computer
+  joined isn't used, because the returned computer only knows when it noticed its removal, not when
+  it was removed. After an update from a version that didn't note this, there is no witness.
+- or an answer from every other computer in the account's device list. Nobody can know more than
+  all of them do together.
+
+One case stays open: a computer that was in the account all the time, but switched off, counts as a
+witness, although it may have missed the same things. Nothing on the hub tells the two apart.
 
 On its own hub it also needs an answer from every computer that is connected to it now and uses
 that hub. A computer that is off isn't waited for: it brings its records when it comes back, as
@@ -5846,6 +5859,7 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added. No request or reply changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
