@@ -216,22 +216,23 @@ fn vault_hold_question(name: Option<&str>, fingerprint: &str) -> String {
     }
 }
 
-/// Asks for what is new in `after`, and says what follows from it. The other
-/// computer can vouch for the approval key of a desktop that it added, and this
-/// computer doesn't ask again.
+/// Asks for what is new in `after`, and says what follows from it. A phone brings
+/// its own approval key, and the other computer can vouch for the key of a desktop
+/// that it added. This computer doesn't ask again in either case.
 fn permission_question(
     name: Option<&str>,
     fingerprint: &str,
     before: RemotePairPermission,
     after: RemotePairPermission,
 ) -> String {
+    let phones = after.phone && !before.phone;
     let desktops = after.app && !before.app;
     let computers = after.computer && !before.computer;
     let Some(name) = name else {
         return unnamed_permission_question(&fingerprint[..8], before, after);
     };
     let new: Vec<_> = [
-        (after.phone && !before.phone, "phones"),
+        (phones, "phones"),
         (desktops, "desktops"),
         (computers, "computers"),
     ]
@@ -242,11 +243,18 @@ fn permission_question(
         [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
         _ => new.concat(),
     };
-    let follows = match (desktops, computers) {
-        (true, true) => " Desktops can then confirm things here, and computers share like ones you pair by hand.",
-        (true, false) => " Desktops can then confirm things here.",
-        (false, true) => " Computers then share like ones you pair by hand.",
-        (false, false) => "",
+    // With computers in the same question, "they" would say it of those, too.
+    let devices = match (phones, desktops) {
+        (true, true) => "Phones and desktops",
+        (true, false) => "Phones",
+        (false, _) => "Desktops",
+    };
+    let follows = match (phones || desktops, computers) {
+        (true, true) => format!(
+            " {devices} can then confirm things here, and computers share like ones you pair by hand."
+        ),
+        (true, false) => " They can then confirm things here.".to_owned(),
+        (false, _) => " Computers then share like ones you pair by hand.".to_owned(),
     };
     device_question(name, fingerprint, |device| {
         format!("May {device} add new {classes} to this computer?{follows}")
@@ -271,8 +279,8 @@ fn unnamed_permission_question(
     } else {
         format!("May the computer with key {key} add other computers here?")
     };
-    if after.app && !before.app {
-        question.push_str(" The desktops can then confirm things here.");
+    if adds_devices {
+        question.push_str(" They can then confirm things here.");
     }
     if after.computer && !before.computer {
         question.push_str(if adds_devices {

@@ -293,13 +293,14 @@ fn questions_name_the_device_and_only_what_is_new() {
     };
     let none = may(false, false, false);
     for (before, after, expected) in [
-        (none, may(true, true, true), "add new phones, desktops and computers to this computer? Desktops can then confirm things here, and computers share like ones you pair by hand."),
-        (none, may(true, true, false), "add new phones and desktops to this computer? Desktops can then confirm things here."),
-        (none, may(true, false, true), "add new phones and computers to this computer? Computers then share like ones you pair by hand."),
-        (none, may(true, false, false), "add new phones to this computer?"),
+        (none, may(true, true, true), "add new phones, desktops and computers to this computer? Phones and desktops can then confirm things here, and computers share like ones you pair by hand."),
+        (may(true, false, false), may(true, true, true), "add new desktops and computers to this computer? Desktops can then confirm things here, and computers share like ones you pair by hand."),
+        (none, may(true, true, false), "add new phones and desktops to this computer? They can then confirm things here."),
+        (none, may(true, false, true), "add new phones and computers to this computer? Phones can then confirm things here, and computers share like ones you pair by hand."),
+        (none, may(true, false, false), "add new phones to this computer? They can then confirm things here."),
         // What it may do already isn't asked again.
         (may(true, true, false), may(true, true, true), "add new computers to this computer? Computers then share like ones you pair by hand."),
-        (may(true, false, true), may(true, true, true), "add new desktops to this computer? Desktops can then confirm things here."),
+        (may(true, false, true), may(true, true, true), "add new desktops to this computer? They can then confirm things here."),
     ] {
         assert_eq!(
             permission_question(Some("server"), key, before, after),
@@ -326,7 +327,7 @@ fn questions_name_the_device_and_only_what_is_new() {
 
     assert_eq!(
         permission_question(None, key, none, may(true, true, true)),
-        "May the computer with key 80b46baa confirm new phones and desktops for this computer? The desktops can then confirm things here. And add other computers? They share like one you pair by hand."
+        "May the computer with key 80b46baa confirm new phones and desktops for this computer? They can then confirm things here. And add other computers? They share like one you pair by hand."
     );
     assert_eq!(
         vault_hold_question(None, key),

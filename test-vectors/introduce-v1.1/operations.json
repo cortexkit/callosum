@@ -1,0 +1,1422 @@
+{
+  "cases": [
+    {
+      "name": "missing_link_waiting_for_connection",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": 1790000000000,
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "away"
+          },
+          {
+            "away_since_ms": 1790000000000,
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "away"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "563178cd0442e9e27edfc5837991a6b7",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "waiting",
+            "waiting_for": "connection"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_waiting_for_person",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": 1790000000000,
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "away"
+          },
+          {
+            "away_since_ms": 1790000000000,
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "away"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "waiting",
+            "waiting_for": "person"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_waiting_for_update",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "waiting",
+            "waiting_for": "update"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_waiting_for_account",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "waiting",
+            "waiting_for": "account"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_waiting_for_person_without_a_way_to_ask",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "waiting",
+            "waiting_for": "person"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_declined",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "declined",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_no_answer",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "no_answer",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_machine_already_paired",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "machine_already_paired",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_removed",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "removed",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_changed",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "changed",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_ended",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "ended",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_unknown",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "unknown",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_refused_too_many",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "on": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "reason": "too_many",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "refused"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "missing_link_not_paired",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "missing_links": [
+          {
+            "left": "563178cd0442e9e27edfc5837991a6b7",
+            "right": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "state": "not_paired"
+          }
+        ],
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "no_missing_link",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "introduced_by",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "53478650902321eca613e5b638a18b2e",
+            "last_seen_unix_ms": null,
+            "name": "studio",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "remote_pairing": {
+              "confirm_classes": [
+                "phone",
+                "app",
+                "computer"
+              ],
+              "confirmed_devices": []
+            },
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": 1790000000000,
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "introduced_by": {
+              "fingerprint": "53478650902321eca613e5b638a18b2e",
+              "name": "studio"
+            },
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "platform": "macos",
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "away"
+          }
+        ],
+        "hub": null,
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "introduce",
+      "question": "Pair \"server\" and \"laptop\" with each other? This computer then vouches for each of them. They share like computers you pair by hand.",
+      "reply": {
+        "introduction_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "state": "waiting"
+      },
+      "request": {
+        "method": "callosum.introduce",
+        "params": {
+          "left": "80b46baa117fd1cda07a7a0f1e07e5a5",
+          "right": "563178cd0442e9e27edfc5837991a6b7"
+        }
+      }
+    },
+    {
+      "name": "introduce_declined",
+      "question": "Pair \"server\" and \"laptop\" with each other? This computer then vouches for each of them. They share like computers you pair by hand.",
+      "reply": {
+        "code": "fed_operator_confirmation_refused",
+        "detail": {
+          "reason": "declined"
+        },
+        "message": "You declined. No change was made."
+      },
+      "request": {
+        "method": "callosum.introduce",
+        "params": {
+          "left": "80b46baa117fd1cda07a7a0f1e07e5a5",
+          "right": "563178cd0442e9e27edfc5837991a6b7"
+        }
+      }
+    },
+    {
+      "name": "introduce_not_paired",
+      "reply": {
+        "code": "fed_not_paired",
+        "detail": {
+          "fingerprint": "abababababababababababababababab"
+        },
+        "message": "one of the two isn't a computer that is paired here"
+      },
+      "request": {
+        "method": "callosum.introduce",
+        "params": {
+          "left": "80b46baa117fd1cda07a7a0f1e07e5a5",
+          "right": "abababababababababababababababab"
+        }
+      }
+    },
+    {
+      "name": "introduce_bad_request",
+      "reply": {
+        "code": "fed_bad_request",
+        "message": "callosum.introduce requires params {\"left\": <32 lowercase hex>, \"right\": <32 lowercase hex>}"
+      },
+      "request": {
+        "method": "callosum.introduce",
+        "params": {
+          "left": "server"
+        }
+      }
+    },
+    {
+      "name": "permission_set_with_computers",
+      "question": "May \"server\" (80b4 6baa) add new phones, desktops and computers to this computer? Phones and desktops can then confirm things here, and computers share like ones you pair by hand.",
+      "reply": {},
+      "request": {
+        "method": "callosum.remote_pairing_permission_set",
+        "params": {
+          "app": true,
+          "computer": true,
+          "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+          "phone": true
+        }
+      }
+    },
+    {
+      "name": "permission_set_leaves_computers_unchanged",
+      "reply": {},
+      "request": {
+        "method": "callosum.remote_pairing_permission_set",
+        "params": {
+          "app": true,
+          "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+          "phone": true
+        }
+      }
+    },
+    {
+      "name": "computer_that_may_add_computers",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "563178cd0442e9e27edfc5837991a6b7",
+            "last_seen_unix_ms": null,
+            "name": "laptop",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          },
+          {
+            "away_since_ms": null,
+            "carrier": "direct",
+            "device_class": "computer",
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "last_seen_unix_ms": null,
+            "name": "server",
+            "pairing": "granted_here",
+            "platform": "macos",
+            "quantum_safe": true,
+            "release_build": false,
+            "remote_pairing": {
+              "confirm_classes": [
+                "phone",
+                "app",
+                "computer"
+              ],
+              "confirmed_devices": []
+            },
+            "shares": [],
+            "since_unix_ms": 1790000000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "established"
+          }
+        ],
+        "hub": null,
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 2
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "53478650902321eca613e5b638a18b2e",
+          "lan_addrs": [],
+          "listen_addr": null,
+          "rendezvous": "disabled",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "pairing_watch_code_also_pairs",
+      "notice": {
+        "also_pairs": [
+          {
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "name": "server"
+          }
+        ],
+        "code": "082 917",
+        "confirm_by_ms": 1790000120000,
+        "state": "code"
+      },
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      }
+    },
+    {
+      "name": "pairing_watch_peer_confirmed_also_pairs",
+      "notice": {
+        "also_pairs": [
+          {
+            "fingerprint": "80b46baa117fd1cda07a7a0f1e07e5a5",
+            "name": "server"
+          }
+        ],
+        "code": "082 917",
+        "confirm_by_ms": 1790000120000,
+        "state": "peer_confirmed"
+      },
+      "request": {
+        "method": "callosum.pairing_computer_watch",
+        "params": {
+          "window_id": 4294967297
+        }
+      }
+    }
+  ]
+}

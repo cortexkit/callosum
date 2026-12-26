@@ -833,12 +833,22 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
         .await;
         assert_eq!(code(&outcome), "fed_not_authorized");
     }
+    let presence = crate::presence::PresenceRegistry::new(
+        Arc::clone(&b.hub.store),
+        b.key(),
+        None,
+        crate::forwarder::ServingDrain::new(),
+        |_| true,
+    );
+    assert!(b.hub.presence.set(Arc::clone(&presence)).is_ok());
     let shown = Mutex::new(String::new());
     let outcome = serve_ask(
         Some(&b.hub),
         Some(&own),
         &params,
         |summary| {
+            // The devices that A added here are left out of exactly this question.
+            assert_eq!(presence.introductions_asked(), [(summary.clone(), a.key())]);
             *shown.lock().unwrap() = summary;
             std::future::ready(Err(OperatorConfirmError::Declined))
         },
@@ -846,6 +856,7 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
     )
     .await;
     assert_eq!(reply(outcome), json!({"answer": "no"}));
+    assert!(presence.introductions_asked().is_empty());
     let fingerprint = c.key().fingerprint();
     assert_eq!(
         *shown.lock().unwrap(),
@@ -1483,7 +1494,7 @@ mod vectors {
             ("operations.json", json!({"cases": operation_cases().await})),
         ];
         let published =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/introduce-v1");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/introduce-v1.1");
         for (name, value) in files {
             let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
             if let Some(output) = std::env::var_os(OUTPUT) {

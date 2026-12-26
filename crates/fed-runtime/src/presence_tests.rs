@@ -294,6 +294,79 @@ fn vouch_app(f: &Fixture, app: PublicKey, confirmer: PublicKey, bytes: &[u8]) {
     ));
 }
 
+/// A computer that may add apps here, and nothing else, adds an app and a phone of its
+/// own. Then it introduces a computer. Its devices must not say yes to that: not at once,
+/// not with a later connection, and no alert may go to them.
+#[tokio::test]
+async fn an_introducers_own_devices_are_not_asked_about_its_introduction() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    g.vouch_p256();
+    let phone = PublicKey::from_hex(&"05".repeat(32)).unwrap();
+    g.f.pair(phone);
+    g.f.record_phone_release_proof(phone);
+    g.f.register_phone(phone, 3, &g.f.key);
+    let db = rusqlite::Connection::open(g.f.root.join("store.db")).unwrap();
+    for (device, counter) in [(g.app, 2), (phone, 3)] {
+        db.execute(
+            "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+             VALUES (?1, ?2, ?3, 0)",
+            rusqlite::params![device.to_hex(), counter, g.confirmer.to_hex()],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let watch_phone = async || {
+        let watch = g.f.registry.watch_opts(phone, Some(3), any_options(true));
+        watch.await.unwrap()
+    };
+    // It wants to be asked, so it would get an alert while it isn't connected.
+    drop(watch_phone().await);
+    let mut app = g.watch(g.app, true).await;
+    let mut own = g.watch(g.f.phone, true).await;
+    let question = g.daemon_request(1, ANY_NAME).summary;
+
+    let asked = g.f.registry.introduction_asked(&question, g.confirmer);
+    let cancel = CancellationToken::new();
+    let mut hold = g.start(1, cancel.clone());
+    any_notice(&mut hold, &mut *own).await;
+    no_presence_notice(&mut *app).await;
+    calls.no_more().await;
+    let mut late = watch_phone().await;
+    no_presence_notice(&mut *late).await;
+    cancel.cancel();
+    assert_eq!(any_reply(hold).await.reply, unavailable("withdrawn"));
+    // The same if the request names one of them.
+    let mut direct = g.f.req(2);
+    direct.device = g.app.fingerprint();
+    let direct = g.f.start(direct, CancellationToken::new());
+    assert_eq!(reply(direct).await, unavailable("not_connected"));
+    // With nobody else, there is no device to ask.
+    drop(own);
+    g.f.registry.remove_key(g.f.phone, 1).await.unwrap();
+    let nobody = g.start(3, CancellationToken::new());
+    assert_eq!(any_reply(nobody).await.reply, unavailable("not_connected"));
+
+    // Another question, and the same one once the introduction's has ended.
+    drop(asked);
+    let cancel = CancellationToken::new();
+    let mut hold = g.start(4, cancel.clone());
+    any_notice(&mut hold, &mut *app).await;
+    any_notice(&mut hold, &mut *late).await;
+    cancel.cancel();
+    any_reply(hold).await;
+    assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
+    let _other = g
+        .f
+        .registry
+        .introduction_asked("Pair another one?", g.confirmer);
+    let cancel = CancellationToken::new();
+    let mut hold = g.start(5, cancel.clone());
+    any_notice(&mut hold, &mut *app).await;
+    cancel.cancel();
+    any_reply(hold).await;
+}
+
 /// A confirmation for one device, for any device and with a review: each needs
 /// the first key, which asks the person. A signature by the device's second key
 /// is refused, and the request stays open for a proper answer.
