@@ -1563,12 +1563,14 @@ seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add
 a key typed on the phone (add only: never read, replace or delete), and, from
 the Sign-ins and keys page, list a computer's sign-ins and keys and change one
-there. With `push.secrets_read` a phone reads its own secrets for opening alerts
+there. An app does the same, except for the three operations below. With `push.secrets_read` a phone reads its own secrets for opening alerts
 (push-wire §7.3). It is refused with `fed_link_not_quantum_safe`, before the vault
 sees it, on a session whose hellos didn't carry the second key exchange (§3.11).
-The operations from `connect.describe` on are for phones only; apps
-never get them. The vault itself refuses each `manage.*` change unless the
-phone's route carries `build_class: production` (release-build proof, §3.6.1).
+`connect.describe`, `key.deposit` and `push.secrets_read` are for phones only; apps
+never get them. The vault itself refuses a phone's `manage.*` change unless the
+route carries `build_class: production` (release-build proof, §3.6.1). An app has no
+such proof. A vault that offers `manage-desktop/v1` instead has the person verify it's
+them on that desktop for each `manage.*` change; an older one refuses.
 Each operation must still appear in the peer's effective exposure, and each call
 checks the current roster through its `fed-phone:<fingerprint>` or
 `fed-app:<fingerprint>` identity. An app gets these operations from the live

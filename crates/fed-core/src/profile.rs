@@ -64,11 +64,12 @@ pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 /// person approves its card (`recovery.passkey_seal_phone`), and, from a
 /// package review, see which connections a computer already has
 /// (`connect.describe`) and add a key typed on the phone (`key.deposit`, which
-/// only adds and never reads, replaces or deletes). From the phone's Sign-ins
-/// and keys page they list a computer's sign-ins and keys (`connectors.list`)
-/// and change one there (the `manage.*` operations). The vault refuses each
-/// `manage.*` change unless the phone's route carries `build_class:
-/// production`, the release-build proof from App Attest (fed-wire §3.6.1).
+/// only adds and never reads, replaces or deletes). From the Sign-ins and keys
+/// page they list a computer's sign-ins and keys (`connectors.list`) and change
+/// one there (the `manage.*` operations). The vault refuses a phone's `manage.*`
+/// change unless its route carries `build_class: production`, the release-build
+/// proof (fed-wire §3.6.1). A desktop app has no such proof, so there the vault
+/// lets the person verify it's them for each change.
 /// `push.secrets_read` gives a phone its own secrets for opening alerts, and
 /// only a session with the second key exchange may carry it
 /// ([`QUANTUM_SAFE_VAULT_OPERATION`]).
@@ -101,24 +102,10 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
 ];
 
 /// The part of [`PHONE_VAULT_OPERATIONS`] that phones may call but desktop apps
-/// may not: the package review and the Sign-ins and keys page are phone flows,
-/// approved for phones. A desktop app manages its own computer's vault directly.
-pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &[
-    "connect.describe",
-    "key.deposit",
-    "connectors.list",
-    "manage.logout",
-    "manage.remove",
-    "manage.reactivate",
-    "manage.set_plan",
-    "manage.set_charge_basis",
-    "manage.clear_condition",
-    "manage.revoke_grant",
-    "manage.sync_resolve",
-    "manage.set_this_computer_only",
-    "manage.secret_set_this_computer_only",
-    "push.secrets_read",
-];
+/// may not: the package review happens on a phone, and the secrets are those that
+/// a phone opens its own alerts with.
+pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] =
+    &["connect.describe", "key.deposit", "push.secrets_read"];
 
 /// The vault operation whose reply must stay closed to somebody who records the
 /// session and breaks X25519 later. It is refused with

@@ -350,14 +350,17 @@ gaining a repository, approve a module's request for access to a vault item,
 seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add
 a key typed on the phone (add only: it never reads, replaces or deletes a key),
-and, from the phone's Sign-ins and keys page, list a computer's sign-ins and
-keys and change one there. The vault refuses each `manage.*` change unless
-the phone's route carries `build_class: production` (App Attest release-build
-proof). Each operation must be exposed explicitly. Each call checks the
-current roster class: only `phone` may invoke these operations, never
-`computer`, `sim`, `app` or an unknown class. Reclassifying a phone removes this
-access on its next call after the roster cache updates. Calls keep the caller
-identity `fed-phone:<fingerprint>`, not `callosum-self` (the identity of
+and, from the Sign-ins and keys page, list a computer's sign-ins and
+keys and change one there. The vault refuses a phone's `manage.*` change unless
+its route carries `build_class: production` (release-build proof); on a desktop
+app the person verifies it's them for each change. Each operation must be
+exposed explicitly for a phone; an app gets them through its Device Access
+switches. Each call checks the current roster class: only `phone` and `app` may
+invoke these operations, and `app` none of `connect.describe`, `key.deposit` and
+`push.secrets_read`; `computer`, `sim` and an unknown class get none. Changing a
+device's class removes this access on its next call after the roster cache
+updates. Calls keep the caller identity `fed-phone:<fingerprint>` or
+`fed-app:<fingerprint>`, not `callosum-self` (the identity of
 callosum's own vault calls). Other vault operations and all vault tools stay
 unexposable, and `share_operations` must not contain vault operations. The
 exception is usable only with a vault version that accepts these phone

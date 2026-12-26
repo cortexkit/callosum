@@ -362,9 +362,9 @@ run `ck setup --uninstall` on the old computer now.
   device, sign in once more with `ck account human-token --output <file>`, then add
   `--account-file <file>` and delete the file afterwards. The command shows that
   device's name and platform. Either way, it asks you to retype a 12-digit code.
-  If your account requires approval, another of your computers can approve it.
-  If nobody answers, it's removed after 48 hours. To stop a pending removal, run `ck callosum devices
-  removal-cancel <id>`.
+  If your account requires approval, another of your computers can approve it. If
+  nobody answers, it's removed after 48 hours. To stop a pending removal, run
+  `ck callosum devices removal-cancel <id>`.
 
 The removal stays on record; see "Security". To add a removed computer again, run
 `ck account login --pair` on it, then pair it again with one of your other computers
@@ -602,9 +602,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   tools and operations in its permission group, plus the operations of
   sharing switches that are on for it. Everything else is refused. Of
   Credential Vault's operations, only a fixed set can be given to paired phones
-  and desktop apps. Both can call the approval and sealed-secret operations.
-  Package review, Sign-ins and keys, and reading secrets for phone alerts are
-  for phones only.
+  and desktop apps: approvals, sealed secrets, and the Sign-ins and keys page.
+  Package review and reading the secrets for phone alerts are for phones only.
 - **Its own local operations.** Most of its local operations accept only you,
   through the `ck` command or the desktop app. A few accept only one specific
   module, such as Message Bus or Agent Coordination.

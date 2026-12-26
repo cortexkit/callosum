@@ -499,7 +499,7 @@ where
     let Ok(params) = serde_json::from_value::<RemovalParams>(request["params"].clone()) else {
         return error("fed_bad_request", "invalid removal parameters");
     };
-    let _writer = context.writer.lock().await;
+    let writer = context.writer.lock().await;
     if let Err(refusal) = device_approval::validate_daemon_removal(&context, &params, true) {
         return error("fed_bad_request", &refusal.to_string());
     }
@@ -524,6 +524,8 @@ where
             )
         }
     };
+    // The person can take minutes, and other commands shouldn't wait for that.
+    drop(writer);
     tokio::pin!(cancelled);
     let summary = crate::device_approvals::keep_removal_summary(&view);
     if let Err(refusal) =
@@ -536,6 +538,7 @@ where
         _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"),
         _ = std::future::ready(()) => {}
     }
+    let _writer = context.writer.lock().await;
     // Send only the stored card the person answered, not a freshly fetched target.
     let submit = crate::blocking::run_blocking("submit removal cancellation", {
         let context = Arc::clone(&context);

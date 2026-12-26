@@ -88,8 +88,8 @@ impl DeviceClass {
     }
 
     /// Whether this class may call `operation` from the fixed vault list.
-    /// Desktop apps approve like phones, but the package-review and
-    /// Sign-ins and keys operations were approved for phones only.
+    /// Desktop apps get what phones get, except for the package review and the
+    /// secrets for alerts.
     pub fn may_call_vault_operation(self, operation: &str) -> bool {
         self == Self::Phone
             || (self == Self::App

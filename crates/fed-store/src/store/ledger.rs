@@ -423,30 +423,28 @@ impl FedStore {
                 current = query_usage_row(&transaction, peer_fp)?
                     .ok_or_else(|| counter_error("missing usage after reactivating an incarnation"))?;
             }
-            {
-                let limits = LedgerLimits {
-                    rows: max_rows_per_peer,
-                    bytes: max_bytes_per_peer,
-                };
-                if limits.refusal(current, reservation_bytes)?.is_some() {
-                    // This call's own watermark can confirm the rows that make
-                    // room for it.
-                    if let Some(watermark) = confirmed_watermark {
-                        note_confirmed_watermark(&transaction, peer_fp, watermark)?;
-                    }
-                    let deleted = make_ledger_room(&transaction, peer_fp, current)?;
-                    current = query_usage_row(&transaction, peer_fp)?.unwrap_or_default();
-                    // A full batch says that there may be more to delete. Then
-                    // the change goes ahead although the ledger is still over a
-                    // limit, and the next changes delete the rest: the ledger
-                    // shrinks by far more rows than it gains.
-                    if deleted < SERVING_LEDGER_MAKE_ROOM_ROWS {
-                        if let Some(decision) = limits.refusal(current, reservation_bytes)? {
-                            return Ok(LedgerAdmitResult {
-                                decision,
-                                committed: false,
-                            });
-                        }
+            let limits = LedgerLimits {
+                rows: max_rows_per_peer,
+                bytes: max_bytes_per_peer,
+            };
+            if limits.refusal(current, reservation_bytes)?.is_some() {
+                // This call's own watermark can confirm the rows that make
+                // room for it.
+                if let Some(watermark) = confirmed_watermark {
+                    note_confirmed_watermark(&transaction, peer_fp, watermark)?;
+                }
+                let deleted = make_ledger_room(&transaction, peer_fp, current)?;
+                current = query_usage_row(&transaction, peer_fp)?.unwrap_or_default();
+                // A full batch says that there may be more to delete. Then
+                // the change goes ahead although the ledger is still over a
+                // limit, and the next changes delete the rest: the ledger
+                // shrinks by far more rows than it gains.
+                if deleted < SERVING_LEDGER_MAKE_ROOM_ROWS {
+                    if let Some(decision) = limits.refusal(current, reservation_bytes)? {
+                        return Ok(LedgerAdmitResult {
+                            decision,
+                            committed: false,
+                        });
                     }
                 }
             }
@@ -495,34 +493,32 @@ impl FedStore {
                 return Err(fault_error(FaultPoint::AfterLedgerAdmitRowBeforeCounter));
             }
 
-            {
-                let next_usage = LedgerUsageRow {
-                    row_count: checked_counter_add(current.row_count, 1, "row_count")?,
-                    reserved_bytes: checked_counter_add(
-                        current.reserved_bytes,
-                        reservation_bytes,
-                        "reserved_bytes",
-                    )?,
-                    settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
-                    superseded_through_generation: current.superseded_through_generation,
-                };
-                if usage_exists {
-                    update_usage_row(&transaction, peer_fp, next_usage)?;
-                } else {
-                    transaction.execute(
-                        "INSERT INTO ledger_peer_usage
-                         (peer_fp, row_count, reserved_bytes, settled_bytes,
-                           superseded_through_generation)
-                          VALUES (?1, ?2, ?3, ?4, ?5)",
-                        rusqlite::params![
-                            peer_fp,
-                            next_usage.row_count,
-                            next_usage.reserved_bytes,
-                            next_usage.settled_bytes,
-                            next_usage.superseded_through_generation.to_string(),
-                        ],
-                    )?;
-                }
+            let next_usage = LedgerUsageRow {
+                row_count: checked_counter_add(current.row_count, 1, "row_count")?,
+                reserved_bytes: checked_counter_add(
+                    current.reserved_bytes,
+                    reservation_bytes,
+                    "reserved_bytes",
+                )?,
+                settled_bytes: checked_nonnegative(current.settled_bytes, "settled_bytes")?,
+                superseded_through_generation: current.superseded_through_generation,
+            };
+            if usage_exists {
+                update_usage_row(&transaction, peer_fp, next_usage)?;
+            } else {
+                transaction.execute(
+                    "INSERT INTO ledger_peer_usage
+                     (peer_fp, row_count, reserved_bytes, settled_bytes,
+                       superseded_through_generation)
+                      VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        peer_fp,
+                        next_usage.row_count,
+                        next_usage.reserved_bytes,
+                        next_usage.settled_bytes,
+                        next_usage.superseded_through_generation.to_string(),
+                    ],
+                )?;
             }
             upsert_ledger_meta(&transaction, peer_fp, &effect.incarnation, &meta)?;
             if let Some(watermark) =
