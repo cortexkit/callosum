@@ -316,7 +316,7 @@ async fn approvals_watch_does_not_publish_a_fetch_for_the_previous_account() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
+async fn approvals_failure_retains_snapshot_and_retries_soon_only_after_a_signal() {
     let hub = Arc::new(ApprovalsHub::default());
     let cloud = Arc::new(CloudFixture::default());
     let signals = Signals::default();
@@ -329,9 +329,11 @@ async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
         device_approvals::snapshot(cloud.as_ref()).await.unwrap(),
         "first notice uses the read's production card builder"
     );
+    let reads = cloud.reads.load(Ordering::SeqCst);
     cloud.fail.store(true, Ordering::SeqCst);
-    signals.approvals_changed();
+    tokio::time::advance(BACKSTOP).await;
     settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), reads + 1);
     assert_eq!(
         subscription
             .snapshots
@@ -347,16 +349,22 @@ async fn approvals_failure_retains_snapshot_and_retries_only_on_trigger() {
     assert_eq!(
         cloud.reads.load(Ordering::SeqCst),
         reads,
-        "neither a new subscriber nor failure retries early"
+        "neither a new subscriber nor the failure of a regular read retries early"
     );
     assert!(
         rx.try_recv().is_err(),
         "failure and unchanged snapshots send no notice"
     );
+    // After a signal the shown list is known to be old.
+    signals.approvals_changed();
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), reads + 1);
+    tokio::time::advance(BLANK_RETRY_INITIAL).await;
+    settle().await;
+    assert_eq!(cloud.reads.load(Ordering::SeqCst), reads + 2);
     cloud.fail.store(false, Ordering::SeqCst);
     cloud.empty.store(true, Ordering::SeqCst);
     cloud.expired.store(true, Ordering::SeqCst);
-    signals.approvals_changed();
     assert_eq!(next(&mut rx).await, json!({"approvals":[]}));
     assert_eq!(
         cloud.renewals.load(Ordering::SeqCst),

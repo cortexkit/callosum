@@ -386,13 +386,15 @@ impl ApprovalsHub {
         let mut active_account = accounts.borrow_and_update().clone();
         let mut pending = std::mem::take(&mut self.state.lock().unwrap().needs_refresh);
         let mut next = Instant::now() + BACKSTOP;
-        let mut blank_retry = BLANK_RETRY_INITIAL;
+        let mut retry = BLANK_RETRY_INITIAL;
+        // Whether something has changed that no read has seen yet.
+        let mut outdated = false;
         loop {
             let current_account = accounts.borrow_and_update().clone();
             if active_account != current_account {
                 active_account = current_account;
                 discard_previous_account(&self.state.lock().unwrap().snapshots, &active_account);
-                blank_retry = BLANK_RETRY_INITIAL;
+                retry = BLANK_RETRY_INITIAL;
                 pending = true;
             }
             let wake = self.wake.notified();
@@ -457,7 +459,8 @@ impl ApprovalsHub {
                                     *current = Some(snapshot);
                                     true
                                 });
-                            blank_retry = BLANK_RETRY_INITIAL;
+                            retry = BLANK_RETRY_INITIAL;
+                            outdated = false;
                             BACKSTOP
                         }
                         Ok(_) => BACKSTOP,
@@ -470,13 +473,13 @@ impl ApprovalsHub {
                                 .borrow()
                                 .as_ref()
                                 .is_some_and(|snapshot| snapshot.account == current_account);
-                            if visible {
+                            if visible && !outdated {
                                 tracing::warn!(target: "management-watch", "device approvals watch refresh failed; retaining the last snapshot");
                                 BACKSTOP
                             } else {
-                                let delay = blank_retry;
-                                blank_retry = (blank_retry * 2).min(BLANK_RETRY_CAP);
-                                tracing::warn!(target: "management-watch", retry_seconds = delay.as_secs(), "device approvals watch has no snapshot; retrying the refresh");
+                                let delay = retry;
+                                retry = (retry * 2).min(BLANK_RETRY_CAP);
+                                tracing::warn!(target: "management-watch", retry_seconds = delay.as_secs(), "device approvals watch has no current snapshot; retrying the refresh");
                                 delay
                             }
                         }
@@ -494,6 +497,7 @@ impl ApprovalsHub {
                 }
                 result = changes.changed() => {
                     if result.is_err() { break; }
+                    outdated = true;
                     pending = true;
                 }
                 () = approval_account_changed(&mut accounts) => {},
