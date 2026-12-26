@@ -4095,8 +4095,8 @@ it.
 | `callosum.fleet_revoke_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_deny_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
 | `callosum.fleet_resync` | nonce-verified `fleet-guard/v1` module | Never federated |
-| `callosum.fleet_record_status` | reserved:cingulate or direct caller | Never federated |
-| `callosum.fleet_record_status_watch` | reserved:cingulate or direct caller | Never federated |
+| `callosum.fleet_record_status` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
+| `callosum.fleet_record_status_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_computers_read` | Direct caller (desktop app, `ck` terminal app) | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
@@ -5692,7 +5692,80 @@ Treat a `state` that you don't know as one without an answer.
 
 `callosum.fleet_record_status_watch` takes the same parameters and sends the
 same bare status object initially and on change. Both status operations are local
-and admit only `reserved:cingulate` or the direct caller.
+and never federated. They admit:
+
+- the direct caller and `reserved:cingulate` (Approvals), which see every record
+  as described above, with unchanged replies;
+- a nonce-verified `fleet-guard/v1` module, that is, a module whose route
+  principal proves its launch nonce and whose live catalog registration declares
+  the `fleet-guard/v1` role — the same modules that may call
+  `callosum.fleet_result_report` and read `callosum.fleet_keybook_read`. A guard
+  is admitted for records that **it issued** (`issuer` equal to its module id).
+
+Connected Devices announces this support with `fleet-record-status-guards/v1` in
+its own `capabilities.provides`. A reader that needs it, such as a vault that
+wants a guard's status without asking another computer's vault, checks for it
+there; without it the vault keeps asking the other vault. A guard does not
+have to declare that capability itself.
+
+**What a guard sees.** A guard gets the same reply shape and the same target rows
+as above for records it issued, and may pass up to **64** records in one call, as
+today (`id` 32 lowercase hex, `digest` 64 lowercase hex). For it, everything else
+in a reply or watch notice is `{id, digest, known: false}`, byte for byte the
+same row as a record nobody has seen:
+
+- a record of another issuer, even when this computer holds the record or signed
+  results about it, and
+- a record whose issuer can't be determined from record bytes held here — for
+  example when only a result is here and no container or record, because the
+  issuer comes only from the record itself, never from a result's `guard` field
+  or a store row alone.
+
+The watch sends the guard-shaped object initially and again **only when that
+object itself changes**. A change to another issuer's record — its state, reason,
+count, revision or arrival — leaves that object unchanged, so it sends no notice
+and changes nothing in a notice. No event, count, revision or timing of notices
+tells the guard about another issuer's records. If the guard's spawn is replaced
+or it stops being a live nonce-verified `fleet-guard/v1` module, its open watch
+ends with `fed_not_authorized` and later reads are refused with the same code.
+
+**How a reader reads another computer's answer.** A reader of these rows (such
+as a vault whose guard reads them) uses them for showing: no permission begins
+or ends on the reader's computer because of them, and the row's `state` and
+`reason` come from the signed answer of the computer named by `machine_id` — its
+hub can't invent one, because the computer signs it. For `removed`, `expired` or
+`superseded` from another computer, that computer has ended the permission there;
+`refused` also ends it there when its reason is for good (table below). For
+`unconfirmed` or `unverifiable`, that computer hasn't said anything that counts
+yet, so a reader shouldn't promise either outcome. A later answer from the same
+computer has a higher `revision`, and a reader follows the newest answer: a row
+that ended can come back if that computer changes its mind. It needs no switch,
+and the other computer need not be online at that moment — if it was off when a
+permission was taken away, it answers when it is back and the state changes then.
+Connected Devices keeps the highest revision it has seen of each answer in
+memory only, so a hub can hold an answer back or a restart of Connected Devices
+can show an older one the hub still holds; then the row is out of date and
+nothing else happens.
+
+**Which refusals another computer can still change.** For a target row of
+`state` `refused` (and for the `expired` state, which carries no `reason`), the
+`reason` decides whether another computer can still change its answer:
+
+| Category | Reasons | Can another computer still change it? | Why and what a reader does |
+| --- | --- | --- | --- |
+| For good | `expired` (also the `state` `expired`), `signature_invalid`, `window_too_long`, `record_invalid`, `record_not_canonical`, `payload_missing`, `payload_not_canonical`, `payload_digest_mismatch`, `signer_form_refused`, `fleet_scope_refused`, `signer_removed` | No — these follow from the record itself. | `signer_removed` is for good because a key registered again counts only from that moment, so an older record stays refused. |
+| Not for good | `signer_unknown`, `issued_in_future`, `fleet_mismatch`, `not_addressed`, `kind_unexpected` | Yes — these follow from that computer's moment. | `kind_unexpected` can mean an older version that doesn't know this kind yet. A later answer with a higher `revision` replaces this one. |
+| The guard's own reasons | `issuer_mismatch` and other reasons a guard itself names | They belong to the guard, which knows them. | Connected Devices doesn't rank them. A reader that doesn't know one treats it as not for good. |
+| An unknown reason | Any `reason` a reader doesn't find above | Counts as **not for good**. | The row stays and says it wasn't confirmed by that computer (for example "Not confirmed by Birch"). |
+
+| Error | When |
+| --- | --- |
+| `fed_not_authorized` | A caller that is not admitted; also a guard whose spawn was replaced or that stopped being a live guard while its watch was open. |
+| `fed_bad_request` | `params` isn't `{records: [...]}`, `records` has more than 64 entries, or an `id` or `digest` isn't lowercase hex of 32 or 64 characters. |
+| `fed_not_ready` | Connected Devices has no fleet carrier yet or the store can't be read now. |
+
+Samples: [`fleet-status-for-guards-v1`](../test-vectors/fleet-status-for-guards-v1/README.md)
+(guards) and [`fleet-record-status-v1.2`](../test-vectors/fleet-record-status-v1.2/README.md).
 
 ### Which computers can read a list of settings
 
@@ -5925,3 +5998,4 @@ the test-vector set that publishes them.
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
+| `fleet-status-for-guards-v1`, `fleet-record-status-guards/v1` | A nonce-verified `fleet-guard/v1` module may call `callosum.fleet_record_status` and `callosum.fleet_record_status_watch` for records it issued ([Status for clients](#status-for-clients), [samples](../test-vectors/fleet-status-for-guards-v1/README.md)). Another issuer's record, or one whose issuer can't be determined, is `{id, digest, known: false}` and causes no watch notice. Approvals and direct callers keep their replies byte for byte. Both operations stay never federated. |

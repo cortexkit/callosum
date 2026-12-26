@@ -1,0 +1,873 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:sample-guard",
+      "name": "own_applied_on_other",
+      "reply": {
+        "records": [
+          {
+            "digest": "9a1a985259442e5712cf4fe30fe37f522c2f827b85fe56b89fb42f2981e0c96c",
+            "id": "00000000000000000000000000000001",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "9a1a985259442e5712cf4fe30fe37f522c2f827b85fe56b89fb42f2981e0c96c",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "name": "own_removed_on_other",
+      "reply": {
+        "records": [
+          {
+            "digest": "1f64412e2eb0dea12a063ae59c495036bb3452a1638b414702985573008f9dad",
+            "id": "00000000000000000000000000000002",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "removed"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "1f64412e2eb0dea12a063ae59c495036bb3452a1638b414702985573008f9dad",
+              "id": "00000000000000000000000000000002"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "name": "own_refused_for_good",
+      "reply": {
+        "records": [
+          {
+            "digest": "36d64ecaa7e5235ed3e108cb6c6d54ce72d99f68baabd96bc3831301326b6f8f",
+            "id": "00000000000000000000000000000003",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "reason": "signature_invalid",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "refused"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "36d64ecaa7e5235ed3e108cb6c6d54ce72d99f68baabd96bc3831301326b6f8f",
+              "id": "00000000000000000000000000000003"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "name": "own_refused_not_for_good",
+      "reply": {
+        "records": [
+          {
+            "digest": "567bb4276461e5398f05008f443874f9d25792af8ace0bcb8b850200cbe43849",
+            "id": "00000000000000000000000000000004",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "reason": "signer_unknown",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "refused"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "567bb4276461e5398f05008f443874f9d25792af8ace0bcb8b850200cbe43849",
+              "id": "00000000000000000000000000000004"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "name": "own_refused_guard_reason",
+      "reply": {
+        "records": [
+          {
+            "digest": "83c7b6916ebcbe94b759da98d535d33ab954201eb6cf4054a7fd162a0d8218bf",
+            "id": "00000000000000000000000000000005",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "reason": "issuer_mismatch",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "refused"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "83c7b6916ebcbe94b759da98d535d33ab954201eb6cf4054a7fd162a0d8218bf",
+              "id": "00000000000000000000000000000005"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "name": "other_issuer_next_to_unknown",
+      "reply": {
+        "records": [
+          {
+            "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+            "id": "00000000000000000000000000000006",
+            "known": false
+          },
+          {
+            "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+            "id": "efefefefefefefefefefefefefefefef",
+            "known": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+              "id": "00000000000000000000000000000006"
+            },
+            {
+              "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "id": "efefefefefefefefefefefefefefefef"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "name": "results_without_containers",
+      "reply": {
+        "records": [
+          {
+            "digest": "a3905c855d55a1a0e863217ee22dcb91c7229ff0f1c58eb3f727d85426c7feb7",
+            "id": "00000000000000000000000000000007",
+            "known": false
+          },
+          {
+            "digest": "13475698752ebb47f71e72e141eb443b02a790eb7b1cf9b1f20b064935ed43c9",
+            "id": "00000000000000000000000000000008",
+            "known": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "a3905c855d55a1a0e863217ee22dcb91c7229ff0f1c58eb3f727d85426c7feb7",
+              "id": "00000000000000000000000000000007"
+            },
+            {
+              "digest": "13475698752ebb47f71e72e141eb443b02a790eb7b1cf9b1f20b064935ed43c9",
+              "id": "00000000000000000000000000000008"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "approvals_sees_other_issuer",
+      "reply": {
+        "records": [
+          {
+            "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+            "id": "00000000000000000000000000000006",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          },
+          {
+            "digest": "9a1a985259442e5712cf4fe30fe37f522c2f827b85fe56b89fb42f2981e0c96c",
+            "id": "00000000000000000000000000000001",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+              "id": "00000000000000000000000000000006"
+            },
+            {
+              "digest": "9a1a985259442e5712cf4fe30fe37f522c2f827b85fe56b89fb42f2981e0c96c",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "approvals_results_without_containers",
+      "reply": {
+        "records": [
+          {
+            "digest": "a3905c855d55a1a0e863217ee22dcb91c7229ff0f1c58eb3f727d85426c7feb7",
+            "id": "00000000000000000000000000000007",
+            "known": false
+          },
+          {
+            "digest": "13475698752ebb47f71e72e141eb443b02a790eb7b1cf9b1f20b064935ed43c9",
+            "id": "00000000000000000000000000000008",
+            "known": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "a3905c855d55a1a0e863217ee22dcb91c7229ff0f1c58eb3f727d85426c7feb7",
+              "id": "00000000000000000000000000000007"
+            },
+            {
+              "digest": "13475698752ebb47f71e72e141eb443b02a790eb7b1cf9b1f20b064935ed43c9",
+              "id": "00000000000000000000000000000008"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "direct_sees_other_issuer",
+      "reply": {
+        "records": [
+          {
+            "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+            "id": "00000000000000000000000000000006",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+              "id": "00000000000000000000000000000006"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:other-sample-guard",
+      "name": "other_guard_sees_only_its_own",
+      "reply": {
+        "records": [
+          {
+            "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+            "id": "00000000000000000000000000000006",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          },
+          {
+            "digest": "9a1a985259442e5712cf4fe30fe37f522c2f827b85fe56b89fb42f2981e0c96c",
+            "id": "00000000000000000000000000000001",
+            "known": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "eec0b6647d8f362679aa3d7e97c9c2f2e5d9bb89b8a088bfd8e21d8ddbc0985f",
+              "id": "00000000000000000000000000000006"
+            },
+            {
+              "digest": "9a1a985259442e5712cf4fe30fe37f522c2f827b85fe56b89fb42f2981e0c96c",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "caller": "reserved:sample-guard",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "expected up to 64 fleet record ids and digests"
+      },
+      "name": "over_64_records",
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000001"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000002"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000003"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000004"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000005"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000006"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000007"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000008"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000009"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000000a"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000000b"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000000c"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000000d"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000000e"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000000f"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000010"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000011"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000012"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000013"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000014"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000015"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000016"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000017"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000018"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000019"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000001a"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000001b"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000001c"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000001d"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000001e"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000001f"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000020"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000021"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000022"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000023"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000024"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000025"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000026"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000027"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000028"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000029"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000002a"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000002b"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000002c"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000002d"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000002e"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000002f"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000030"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000031"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000032"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000033"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000034"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000035"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000036"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000037"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000038"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000039"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000003a"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000003b"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000003c"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000003d"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000003e"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "0000000000000000000000000000003f"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000040"
+            },
+            {
+              "digest": "abababababababababababababababababababababababababababababababab",
+              "id": "00000000000000000000000000000041"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "version": "fleet-status-for-guards-v1",
+  "watch": {
+    "approvals_read_between": {
+      "caller": "reserved:cingulate",
+      "reply": {
+        "records": [
+          {
+            "digest": "882d88eb7ea5159bef10474ea9fcb59a6767d7ccd1d6c93368b2ed42f82d2abe",
+            "id": "00000000000000000000000000000009",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "state": "unconfirmed"
+              }
+            ],
+            "targets_complete": true
+          },
+          {
+            "digest": "2915ce13626ca09da10f6755ec2979e6f08a624af5bdd1d9f1eea49271e57f09",
+            "id": "0000000000000000000000000000000a",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          },
+          {
+            "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+            "id": "efefefefefefefefefefefefefefefef",
+            "known": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "882d88eb7ea5159bef10474ea9fcb59a6767d7ccd1d6c93368b2ed42f82d2abe",
+              "id": "00000000000000000000000000000009"
+            },
+            {
+              "digest": "2915ce13626ca09da10f6755ec2979e6f08a624af5bdd1d9f1eea49271e57f09",
+              "id": "0000000000000000000000000000000a"
+            },
+            {
+              "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+              "id": "efefefefefefefefefefefefefefefef"
+            }
+          ]
+        }
+      }
+    },
+    "caller": "reserved:sample-guard",
+    "notices": [
+      {
+        "records": [
+          {
+            "digest": "882d88eb7ea5159bef10474ea9fcb59a6767d7ccd1d6c93368b2ed42f82d2abe",
+            "id": "00000000000000000000000000000009",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "state": "unconfirmed"
+              }
+            ],
+            "targets_complete": true
+          },
+          {
+            "digest": "2915ce13626ca09da10f6755ec2979e6f08a624af5bdd1d9f1eea49271e57f09",
+            "id": "0000000000000000000000000000000a",
+            "known": false
+          },
+          {
+            "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+            "id": "efefefefefefefefefefefefefefefef",
+            "known": false
+          }
+        ]
+      },
+      {
+        "records": [
+          {
+            "digest": "882d88eb7ea5159bef10474ea9fcb59a6767d7ccd1d6c93368b2ed42f82d2abe",
+            "id": "00000000000000000000000000000009",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "pending"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "removed"
+              }
+            ],
+            "targets_complete": true
+          },
+          {
+            "digest": "2915ce13626ca09da10f6755ec2979e6f08a624af5bdd1d9f1eea49271e57f09",
+            "id": "0000000000000000000000000000000a",
+            "known": false
+          },
+          {
+            "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+            "id": "efefefefefefefefefefefefefefefef",
+            "known": false
+          }
+        ]
+      }
+    ],
+    "request": {
+      "method": "callosum.fleet_record_status_watch",
+      "params": {
+        "records": [
+          {
+            "digest": "882d88eb7ea5159bef10474ea9fcb59a6767d7ccd1d6c93368b2ed42f82d2abe",
+            "id": "00000000000000000000000000000009"
+          },
+          {
+            "digest": "2915ce13626ca09da10f6755ec2979e6f08a624af5bdd1d9f1eea49271e57f09",
+            "id": "0000000000000000000000000000000a"
+          },
+          {
+            "digest": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+            "id": "efefefefefefefefefefefefefefefef"
+          }
+        ]
+      }
+    }
+  }
+}
