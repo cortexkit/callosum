@@ -1891,6 +1891,12 @@ impl ModuleSettings {
             match answer {
                 None => {}
                 Some(Delivery::Unanswered(failure)) => {
+                    // The library drops a waiting request a moment before it
+                    // reports the end of the connection.
+                    let ended = tokio::time::timeout(Duration::from_secs(1), &mut *connection_end);
+                    if let Ok(end) = ended.await {
+                        return Ok(Err(end.unwrap_or(ConnectionEnd::Closed)));
+                    }
                     tracing::error!(target: "callosum", code = %failure.code, error = %failure.message,
                         "no usable answer about the settings from the CortexKit service; ending, so that it starts Connected Devices again");
                     return Err(format!(

@@ -333,6 +333,20 @@ async fn no_usable_answer_about_the_settings_ends_the_start_with_an_error() {
     }
 }
 
+/// A planned stop drops the open request first and is reported right after. It must
+/// not count as a failed start.
+#[tokio::test(start_paused = true)]
+async fn a_planned_stop_that_drops_the_settings_request_is_no_failure() {
+    let (handler, settings) = settings_handler(PathBuf::from("unused/callosum.jsonc"));
+    let (connected, mut ended) = tokio::sync::oneshot::channel();
+    let startup = settings.ready_at_start(&mut ended);
+    tokio::pin!(startup);
+    handler.on_config_error(ConfigError::ConnectionClosed).await;
+    assert!(futures_util::poll!(&mut startup).is_pending());
+    connected.send(ConnectionEnd::Goodbye).unwrap();
+    assert_eq!(startup.await.unwrap(), Err(ConnectionEnd::Goodbye));
+}
+
 /// The library confirms settings to the service after it has handed them over. A
 /// lost confirmation, which can arrive before the start has looked, takes
 /// nothing away from the settings.
