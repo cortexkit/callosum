@@ -236,17 +236,20 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
     });
     let (json, lines) = hub_show(&inventory);
     assert_eq!(json, serde_json::json!({"hub": null}));
-    assert_eq!(lines[0], "pair with Workshop to reach the hub");
+    assert_eq!(
+        lines[0],
+        "Pair with Workshop again, or run `ck hub move <this computer>`."
+    );
     assert!(lines[1].starts_with("Hub conflict: Other's computer chose"));
     assert!(lines[2].ends_with(&format!("ck hub join {}", "22".repeat(16))));
     assert!(lines[3].ends_with(&format!("ck hub join {}", "11".repeat(16))));
 
     let mut inventory = inventory;
     for (reason, advice) in [
-        ("never_paired", "pair with Workshop to reach the hub"),
+        ("never_paired", "Pair with Workshop again, or run `ck hub move <this computer>`."),
         ("unpaired", "Pair with Workshop again, or run `ck hub move <this computer>`."),
         ("removed", "Your main computer Workshop was removed from your account. Run `ck hub move <this computer>`."),
-        ("future_reason", "pair with Workshop to reach the hub"),
+        ("future_reason", "Pair with Workshop again, or run `ck hub move <this computer>`."),
     ] {
         inventory["unpaired_hub"]["reason"] = reason.into();
         let (body, shown) = hub_show(&inventory);
