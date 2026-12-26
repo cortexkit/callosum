@@ -357,7 +357,8 @@ async fn a_runtime_created_right_after_an_unpair_does_not_trust_the_device() {
 async fn deferred_device_policy_reports_health_until_the_store_update_applies() {
     let (root, shared) = catalog_test_shared("deferred-device-policy", Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
-    let worker = runtime.watch_device_configuration(0, Duration::from_secs(3600));
+    let backstop = Duration::from_millis(200);
+    let worker = runtime.watch_device_configuration(0, backstop);
     let key = DeviceKeypair::generate().unwrap().public();
     commit_test_policy(&shared.store, Some(key), false);
     timeout(Duration::from_secs(30), async {
@@ -391,11 +392,10 @@ async fn deferred_device_policy_reports_health_until_the_store_update_applies() 
         &[exposure_entry("remote", "read")]
     );
 
+    // Let the look for other processes' writes see the last commit first. From
+    // then on nothing but the time can bring the change back.
+    tokio::time::sleep(backstop * 5).await;
     drop(guard);
-    shared
-        .store
-        .management_signals
-        .notify_device_configuration();
     timeout(Duration::from_secs(30), async {
         while shared.health.expose_profiles() != Some(vec![("sim".into(), 2, 1)]) {
             tokio::task::yield_now().await;
@@ -408,6 +408,11 @@ async fn deferred_device_policy_reports_health_until_the_store_update_applies() 
         serde_json::json!({"status":"current"})
     );
     assert_eq!(admission.authority_snapshot().static_expose.len(), 2);
+    let reloads = || crate::lock_poison::lock(&shared.health.stored_policy).reloads;
+    tokio::time::sleep(backstop * 2).await;
+    let applied = reloads();
+    tokio::time::sleep(backstop * 5).await;
+    assert_eq!(reloads(), applied, "an applied policy isn't tried again");
     shared.shutdown.cancel();
     worker.await.unwrap();
     // Windows refuses to delete the store while any handle to it is open.

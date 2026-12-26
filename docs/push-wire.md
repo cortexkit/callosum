@@ -2531,9 +2531,11 @@ configuration in its store, and is `null` until that configuration loads:
 
 - `current`: the stored device policy matches what the module is serving.
 - `unreadable`: the device policy could not be read or validated.
-- `deferred`: the saved device policy could not yet be applied. Changes wake the
-  runtime after daemon commits; a 10-second backstop also notices separate CLI
-  commits and retries deferred work.
+- `deferred`: the saved device policy could not yet be applied in full. Changes
+  wake the runtime after daemon commits; a 10-second backstop also notices separate
+  CLI commits. A deferred or unreadable policy is tried again every 10 seconds, also
+  when nothing else changes. The permissions of the devices that stay paired are
+  applied first: a device that was unpaired and is still busy doesn't hold them up.
 
 `error` explains `unreadable` and `deferred`, and is absent otherwise.
 `restart_required` is true for `drifted`, and for every status once an apply
