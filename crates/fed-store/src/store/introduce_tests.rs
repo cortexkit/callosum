@@ -1122,7 +1122,87 @@ fn an_introduction_after_an_unpairing_counts_without_its_line_in_the_journal() {
     let lines = std::fs::read_to_string(&journal).unwrap();
     assert_eq!(lines.lines().count(), 2);
     std::fs::write(&journal, format!("{}\n", lines.lines().next().unwrap())).unwrap();
-    let ended = rig.store().end_retired_pairings().unwrap();
+    let ended = rig.store().end_retired_pairings(false).unwrap();
     assert!(ended.unpaired_again.is_empty());
     assert!(rig.paired(c));
+}
+
+/// The copy is from before the computer was paired, so it has no pairing to end. The person's
+/// unpairing still counts: another computer can't bring the computer back without a question.
+#[test]
+fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
+    let (rig, _, c, at) = receiver();
+    let saved = |store: &FedStore| {
+        let devices = store.device_configuration().unwrap().devices;
+        devices.iter().any(|device| device.public_key == c)
+    };
+    let save_by_hand = || {
+        rig.store()
+            .edit_device_configuration(|state| {
+                state.devices.push(PairedDevice {
+                    public_key: c,
+                    name: "By hand".into(),
+                    address: Some("computer.local:7841".into()),
+                    bind_session: "fed-peer-by-hand".into(),
+                    permission_group: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+    };
+    save_by_hand();
+    let copy = rig.copy("before-pairing");
+    rig.store()
+        .edit_device_configuration(|state| {
+            state.devices.retain(|device| device.public_key != c);
+            Ok(())
+        })
+        .unwrap();
+    rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+    rig.unpair(c);
+
+    let store = rig.start_with(&copy);
+    assert!(store.unpaired_again().is_empty(), "nothing was paired");
+    assert!(!saved(&store), "the person took it off the list");
+    let state = store
+        .introduction_open(rig.own(), at, c, &machine(0xc0), now_unix_ms())
+        .unwrap();
+    assert_eq!(state, PERSON);
+
+    // The store that saw the unpairing knows it, so what the person does afterwards stays.
+    save_by_hand();
+    rig.store().end_retired_pairings(false).unwrap();
+    assert!(saved(rig.store()));
+}
+
+/// A pairing that a person confirms while the journal can't be read must not end when somebody
+/// mends the journal, although its last line is an earlier unpairing then. A later one counts.
+#[test]
+fn a_pairing_made_with_an_unreadable_journal_outlives_an_earlier_unpairing() {
+    let peer = key(0x0a);
+    let rig = Rig::new(&[peer]);
+    rig.pair_by_code(peer, &machine(0xa0), ALL);
+    rig.unpair(peer);
+    let journal = rig.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+    let unpairing = std::fs::read(&journal).unwrap();
+    std::fs::write(&journal, [&unpairing[..], b"no entry\n"].concat()).unwrap();
+    assert!(matches!(
+        rig.code_outcome(&rig.code_window(peer), &machine(0xa0), ALL),
+        CpairGrantOutcome::GrantedJournalRepairFailed(_)
+    ));
+    std::fs::write(&journal, &unpairing).unwrap();
+    let ended = |store: &FedStore| {
+        let start = store.end_retired_pairings(false).unwrap();
+        start.unpaired_again.len()
+    };
+    assert_eq!(ended(rig.store()), 0);
+    assert!(rig.paired(peer));
+
+    let copy = rig.copy("before-second-unpairing");
+    // The two are compared by their time.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    rig.unpair(peer);
+    let store = rig.start_with(&copy);
+    assert_eq!(store.unpaired_again().len(), 1);
+    assert!(store.roster_entry(peer).unwrap().is_none());
 }

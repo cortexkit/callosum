@@ -965,6 +965,28 @@ async fn state_machine_both_acceptors_end_with_no_pairing() {
     }
 }
 
+/// The computer that waits to be called learns only from the window's timer that the time is
+/// over. If the store couldn't be written at that moment, its screen must not wait for good.
+#[tokio::test]
+async fn a_failed_write_at_the_end_of_a_window_is_tried_again() {
+    let (a, b) = pair().await;
+    let window = b.open(a.key());
+    b.hub
+        .test_hooks
+        .fail_window_expiry
+        .store(true, Ordering::SeqCst);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let ended = tokio::time::timeout(
+        Duration::from_secs(30),
+        b.hub.end_when_over(window.id, &cancel),
+    )
+    .await
+    .expect("the end must be tried again");
+    assert!(ended);
+    assert!(!b.hub.test_hooks.fail_window_expiry.load(Ordering::SeqCst));
+    assert_eq!(b.window(window.id).state, CpairState::Expired);
+}
+
 /// One failed read of the window says nothing about it. Only the dialer dials,
 /// so if it gave up, both computers would wait until the window ends.
 #[tokio::test]

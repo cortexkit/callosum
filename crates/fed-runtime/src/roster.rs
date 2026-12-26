@@ -271,10 +271,10 @@ pub struct RosterAuthority {
     entries_poison_logged: AtomicBool,
     reconnect: RwLock<ReconnectFreshness>,
     reconnect_poison_logged: AtomicBool,
-    /// Devices a trust import restored that no signed account registry
-    /// snapshot has listed since and that have not been paired again. They
-    /// are refused new sessions: a device the account removed after the
-    /// backup must not come back trusted. Mirrors the store's
+    /// Devices that a trust import or an older copy of the store brought back,
+    /// that no signed account registry snapshot has listed since and that have
+    /// not been paired again. They are refused new sessions: a device the
+    /// account removed after the backup must not come back trusted. Mirrors the store's
     /// `trust_restore_unconfirmed` table.
     restore_unconfirmed: Mutex<HashSet<PublicKey>>,
     restore_poison_logged: AtomicBool,

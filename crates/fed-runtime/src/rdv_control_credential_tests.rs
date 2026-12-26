@@ -1224,6 +1224,48 @@ fn a_sign_out_in_an_older_store_does_not_end_a_newer_sign_in() {
             assert_eq!(credential.account_signing_key, pin);
         } else {
             assert!(reopened.authentication_credential().is_err(), "{case}");
+            assert_eq!(reopened.credential_without_account(), Ok(true), "{case}");
+        }
+    }
+}
+
+/// The previous version didn't save which sign-in it had ended, only the account and the time.
+/// The usual way back is into the same account, so the time decides then.
+#[test]
+fn a_sign_out_without_its_sign_in_is_compared_by_time() {
+    use crate::secret_source::SecretSource;
+    // The first ten characters are the time: years before this sign-out, and years after it.
+    const LATER_SIGN_IN: &str = "01ZZZZZZZZTSV4RRFFQ69G5FAX";
+    for (token_id, stays) in [(SECOND_SIGN_IN, false), (LATER_SIGN_IN, true)] {
+        let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+        let pin = h.original.account_signing_key.clone();
+        let first = device_token(&h.keypair, REMOVED_ACCOUNT, FIRST_SIGN_IN);
+        h.secrets
+            .publish_sign_in(first.clone(), pin.clone())
+            .unwrap();
+        assert!(h.secrets.sign_out_removed_computer(&first));
+        let store = h.secrets.store_for_test();
+        let mut record = store
+            .enrollment_field("removed_from_account")
+            .unwrap()
+            .unwrap();
+        assert!(record.as_object_mut().unwrap().remove("sign_in").is_some());
+        store
+            .set_enrollment_field("removed_from_account", &record)
+            .unwrap();
+        let next = device_token(&h.keypair, REMOVED_ACCOUNT, token_id);
+        SecretSource::for_test(&h.path, h.keypair.clone())
+            .unwrap()
+            .publish_sign_in(next.clone(), pin)
+            .unwrap();
+
+        let reopened = SecretSource::from_keypair(h.keypair.clone(), store);
+        reopened.initialize_credential(&h.path).unwrap();
+        assert_eq!(h.path.exists(), stays, "{token_id}");
+        assert_eq!(reopened.signed_out().unwrap().is_none(), stays);
+        if stays {
+            let credential = reopened.authentication_credential().unwrap();
+            assert_eq!(credential.device_token, next);
         }
     }
 }

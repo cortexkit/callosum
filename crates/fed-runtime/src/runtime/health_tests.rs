@@ -91,6 +91,25 @@ async fn health_summary_names_connection_service_refusal_even_without_peers() {
     );
 }
 
+/// The service was never asked, so it refused nothing, and waiting doesn't help.
+#[tokio::test]
+async fn health_says_when_only_a_new_sign_in_helps() {
+    const SUMMARY: &str =
+        "This computer has to sign in to your CortexKit account again; run ck account login";
+    let health = Arc::new(HealthState::default());
+    health.set_sign_in_again(true);
+    health.set_rendezvous(RendezvousHealth::Refused);
+    assert_health_summary(health.report_async().await, HealthStatus::Failing, SUMMARY);
+    health.set("connected", "established");
+    for status in [RendezvousHealth::Refused, RendezvousHealth::Unreachable] {
+        health.set_rendezvous(status);
+        assert_health_summary(health.report_async().await, HealthStatus::Degraded, SUMMARY);
+    }
+    // The person has signed in, and another device has to approve it.
+    health.set_rendezvous(RendezvousHealth::WaitingForApproval);
+    assert_eq!(health.report_async().await.0, HealthStatus::Ok);
+}
+
 #[tokio::test]
 async fn health_summary_marks_account_signing_key_mismatch_as_failing() {
     let health = Arc::new(HealthState::default());
@@ -374,9 +393,9 @@ async fn health_names_the_devices_that_an_older_store_brought_back() {
         assert!(!line.contains(['{', '[', '`']), "{line}");
     }
     assert_eq!(unpaired_again_reason(&[]), None);
-    assert!(
-        RETIREMENTS_UNREADABLE.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
-    );
+    for line in [RETIREMENTS_UNREADABLE, DEVICES_WAIT_FOR_RETIREMENTS] {
+        assert!(line.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
+    }
 }
 
 #[tokio::test]

@@ -525,6 +525,8 @@ pub(crate) struct TestHooks {
     pub(crate) dial_passes: std::sync::atomic::AtomicUsize,
     /// Make the next read of a window's state fail as a store error would.
     pub(crate) fail_window_read: std::sync::atomic::AtomicBool,
+    /// Make the next end of a window by its timer fail as a store error would.
+    pub(crate) fail_window_expiry: std::sync::atomic::AtomicBool,
     /// Don't start the dial loop, so a test drives the dialer's attempts.
     pub(crate) no_dial: std::sync::atomic::AtomicBool,
     /// Sleep this long in the hold's blocking write, before it runs.
@@ -808,13 +810,7 @@ impl CpairHub {
                     () = cancel.cancelled() => {}
                     () = tokio::time::sleep(lifetime) => {
                         let Some(hub) = hub.upgrade() else { return };
-                        let store = Arc::clone(&hub.store);
-                        let ended = crate::blocking::run_blocking("pairing window expiry", move || {
-                            store.cpair_lifetime_over(id, now_ms()).unwrap_or(false)
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if ended {
+                        if hub.end_when_over(id, &cancel).await {
                             hub.publish_end(id).await;
                         }
                     }
@@ -832,6 +828,40 @@ impl CpairHub {
         if row.role == Role::Dialer && self.config.get().is_some() {
             let hub = Arc::clone(self);
             self.tasks.spawn(dial_loop(hub, live));
+        }
+    }
+
+    /// End the window whose five minutes are over, unless an attempt owns it. Returns whether
+    /// it has ended. The computer that waits to be called has nothing else that ends its
+    /// screen, so a store that couldn't be written is tried again until something else ends
+    /// the window.
+    async fn end_when_over(&self, id: i64, cancel: &CancellationToken) -> bool {
+        loop {
+            let store = Arc::clone(&self.store);
+            #[cfg(test)]
+            let fail = self
+                .test_hooks
+                .fail_window_expiry
+                .swap(false, Ordering::SeqCst);
+            let ended = crate::blocking::run_blocking("pairing window expiry", move || {
+                #[cfg(test)]
+                if fail {
+                    return Err(cortexkit_store::StoreError::Backend("injected".into()));
+                }
+                store.cpair_lifetime_over(id, now_ms())
+            })
+            .await;
+            let error = match ended {
+                Ok(Ok(over)) => return over,
+                Ok(Err(error)) => error.to_string(),
+                Err(error) => error.to_string(),
+            };
+            tracing::warn!(target: "runtime", window_id = id, %error,
+                "could not end a computer pairing window whose time is over");
+            tokio::select! {
+                () = cancel.cancelled() => return false,
+                () = tokio::time::sleep(DIAL_RETRY) => {}
+            }
         }
     }
 

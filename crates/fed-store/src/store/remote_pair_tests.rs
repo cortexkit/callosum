@@ -1242,7 +1242,10 @@ fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
         assert_eq!(lines.lines().count(), 2, "{way}");
         let unpairing = format!("{}\n", lines.lines().next().unwrap());
         std::fs::write(&journal, &unpairing).unwrap();
-        let ended = || rig.store.end_retired_pairings().unwrap().unpaired_again;
+        let ended = || {
+            let start = rig.store.end_retired_pairings(false).unwrap();
+            start.unpaired_again
+        };
         assert!(ended().is_empty(), "{way}");
         let entry = rig.store.roster_entry(device).unwrap().unwrap();
         assert!(entry.effective_verified(), "{way}");
@@ -1260,6 +1263,34 @@ fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
         assert_eq!(ended, [device], "{way}");
         assert!(rig.store.roster_entry(device).unwrap().is_none(), "{way}");
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), unpairing);
+    }
+}
+
+/// The account makes a waiting row without a kind for a device that it took in again and that
+/// was never paired here. If both devices are in another account now, the row names an old
+/// enrollment, and no kind of pairing may be refused for that.
+#[test]
+fn a_waiting_row_without_a_kind_does_not_refuse_a_pairing() {
+    for (index, (way, pair)) in PAIRING_WAYS.into_iter().enumerate() {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.other, "prompt", true);
+        let device = [rig.phone, rig.laptop, rig.apps[0]][index];
+        let mut waiting = RosterEntry::local(LocalTrust::Pending, 0);
+        waiting.reenrollment_enrollment_id = Some("in-the-former-account".into());
+        rig.store.roster_commit(device, waiting).unwrap();
+        rig.store
+            .rdv_record_supersession(device, 0, "enrollment", 10)
+            .unwrap();
+        let before = rig.store.roster_entry(device).unwrap().unwrap();
+        assert_eq!(before.device_class, None, "{way}");
+        assert_eq!(pair(&rig), device, "{way}");
+        let entry = rig.store.roster_entry(device).unwrap().unwrap();
+        assert!(entry.effective_verified(), "{way}");
+        assert_eq!(
+            entry.reenrollment_enrollment_id.as_deref(),
+            Some("enrollment"),
+            "{way}"
+        );
     }
 }
 

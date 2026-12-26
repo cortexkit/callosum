@@ -436,7 +436,8 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
         // stands outside the shared permissions, or is catching up after its
         // return, belongs to that removal, too. The device list isn't in the
         // document, so neither is whether it was whole. The known retirements
-        // are lines of the journal beside this store.
+        // are lines of the journal beside this store, and the store's id and
+        // what its held devices wait for belong to this file.
         rows.retain(|row| {
             !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
                 matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
@@ -444,7 +445,9 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::OUTSIDE_SHARED_PERMISSIONS
                     | super::CATCHING_UP_AFTER_RETURN
                     | super::DEVICE_LIST_IS_WHOLE
+                    | super::instance::STORE_INSTANCE
                     | super::pairing_cli::KNOWN_RETIREMENTS
+                    | HOLD_NEEDS_JOURNAL
                     | super::PAIRINGS_BEFORE_REJOIN))
         });
     }
@@ -759,7 +762,20 @@ pub(super) fn nonempty_trust_table(
         if spec.name == "fed_migration_markers" {
             continue;
         }
-        if table_exists(conn, spec.name)? && table_has_rows(conn, spec.name)? {
+        if !table_exists(conn, spec.name)? {
+            continue;
+        }
+        // The id that a start gives every store says nothing about trust.
+        let filled = if spec.name == "fed_enrollment_state" {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fed_enrollment_state WHERE name <> ?1)",
+                [super::instance::STORE_INSTANCE],
+                |row| row.get(0),
+            )?
+        } else {
+            table_has_rows(conn, spec.name)?
+        };
+        if filled {
             return Ok(Some(spec.name));
         }
     }
@@ -1948,6 +1964,7 @@ pub(super) fn import_trust_document_with_clock(
         #[cfg(test)]
         run_trust_import_after_empty_check_hook(store_directory);
         delete_ephemeral_tables(&transaction)?;
+        super::instance::forget_for_import_tx(&transaction, store_directory)?;
         insert_trust_tables(&transaction, &prepared)?;
         if document.schema_version >= PAIRED_DEVICE_SCHEMA {
             super::paired_devices::bump_revision(&transaction)?;
@@ -2023,12 +2040,7 @@ pub(super) fn import_trust_document_with_clock(
         // file that the daemon reads after the import. A daemon that finds
         // this computer is not signed in to any account releases the marks at
         // startup (`trust_restore_release_when_not_signed_in`).
-        transaction.execute(
-            "INSERT OR IGNORE INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms)
-             SELECT peer_pubkey_hex, ?1 FROM roster
-             UNION SELECT public_key_hex, ?1 FROM paired_devices",
-            [imported_at],
-        )?;
+        hold_paired_devices_tx(&transaction, imported_at)?;
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         // The identity is fresh, including its machine id: the document's id
         // named the exporting machine and is only compared, never copied, and
@@ -2132,6 +2144,39 @@ fn check_trust_tables_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Resul
     }
 }
 
+/// Kept in the enrollment state table while the held devices also wait for the
+/// journal of unpairings: an older copy of the store was put back while the
+/// journal couldn't be read. The account knows nothing of a person's unpairing
+/// here, so its list can't release such a device.
+pub(super) const HOLD_NEEDS_JOURNAL: &str = "hold_needs_retirement_journal";
+
+/// Refuse every paired device until the account's list names it or the person
+/// pairs it again. For a store that may not know the latest removals.
+pub(super) fn hold_paired_devices_tx(
+    conn: &rusqlite::Connection,
+    restored_at_ms: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms)
+         SELECT peer_pubkey_hex, ?1 FROM roster
+         UNION SELECT public_key_hex, ?1 FROM paired_devices",
+        [restored_at_ms],
+    )?;
+    Ok(())
+}
+
+pub(super) fn held_device_count(conn: &rusqlite::Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM trust_restore_unconfirmed",
+        [],
+        |row| sql_unsigned(row, 0),
+    )
+}
+
+pub(super) fn hold_needs_journal(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    Ok(super::enrollment::read_field(conn, HOLD_NEEDS_JOURNAL)?.is_some())
+}
+
 /// Release a restored device the person has just paired again, in the
 /// pairing's own transaction.
 pub(super) fn release_repaired_device_tx(
@@ -2172,9 +2217,10 @@ impl FedStore {
             .unwrap();
     }
 
-    /// Devices a trust import restored that no signed account registry
-    /// snapshot has listed since and that have not been paired again. A row
-    /// whose key does not parse names no device that could connect.
+    /// Devices that a trust import or an older copy of the store brought back,
+    /// that no signed account registry snapshot has listed since and that have
+    /// not been paired again. A row whose key does not parse names no device
+    /// that could connect.
     pub fn trust_restore_unconfirmed_keys(
         &self,
     ) -> Result<std::collections::HashSet<PublicKey>, StoreError> {
@@ -2192,7 +2238,8 @@ impl FedStore {
 
     /// At startup, release every restored device when this computer is
     /// definitely not signed in to an account, logging each one once, and
-    /// return the devices still held. An `Unknown` presence releases nothing.
+    /// return the devices still held. An `Unknown` presence releases nothing,
+    /// and neither does any while the journal of unpairings is needed.
     pub fn trust_restore_release_when_not_signed_in(
         &self,
         presence: AccountPresence,
@@ -2201,13 +2248,19 @@ impl FedStore {
             return self.trust_restore_unconfirmed_keys();
         }
         let released = with_write_transaction(self, |tx| {
+            if hold_needs_journal(tx)? {
+                return Ok(None);
+            }
             let mut rows =
                 tx.prepare("DELETE FROM trust_restore_unconfirmed RETURNING peer_pubkey_hex")?;
             let released = rows
                 .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>();
-            released
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(released))
         })?;
+        let Some(released) = released else {
+            return self.trust_restore_unconfirmed_keys();
+        };
         for key in released {
             tracing::warn!(target: "store", peer_id = %trust_row_fingerprint(&key),
                 "released a restored device: this computer is not signed in to an account, so no account can have removed it");
@@ -2221,7 +2274,8 @@ impl FedStore {
     /// `pairing::snapshot` makes before it stores the account's device list.
     /// Every listed key counts, including one whose row the client could not
     /// accept, and the release does not depend on the rest of the snapshot
-    /// being stored.
+    /// being stored. While the journal of unpairings is needed, no list
+    /// releases anything.
     pub fn trust_restore_release_listed(
         &self,
         binding: Option<&str>,
@@ -2239,7 +2293,7 @@ impl FedStore {
             return Ok(Vec::new());
         }
         with_write_transaction(self, |tx| {
-            if !super::pairing::binding_matches(tx, binding)? {
+            if !super::pairing::binding_matches(tx, binding)? || hold_needs_journal(tx)? {
                 return Ok(Vec::new());
             }
             let mut release = tx.prepare_cached(

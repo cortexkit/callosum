@@ -15,7 +15,8 @@
 //!    enrollment so the shipped status, collect and install code finishes it.
 //! 4. `status`: one status round of that enrollment, collecting and installing once it is
 //!    approved. `ck account` calls it each time it checks its own half.
-//! 5. `cancel`: stop the join and discard its staged key; after `adopt`, withdraw it.
+//! 5. `cancel`: stop the join and discard its staged key; after `adopt`, withdraw it. With an
+//!    `enrollment_id`, only the join that is saved under it.
 //! 6. `accept_new_key`: after the person verified it's them, forget the account signing key
 //!    that this computer kept when it was signed out, so that a join of an account that was
 //!    reset can finish.
@@ -175,6 +176,20 @@ struct AdoptParams {
 #[serde(deny_unknown_fields)]
 struct NoParams {}
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelParams {
+    /// Stop only the join that waits under this id.
+    #[serde(default, deserialize_with = "present")]
+    enrollment_id: Option<String>,
+}
+
+/// A member that is there has to be a string. `null` isn't the same as no id, because without
+/// one any join is stopped.
+fn present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
+}
+
 /// Why a join step was refused, for `detail.reason`. The list is closed: `ck account`
 /// shows its own sentence for each, so a new reason needs a change there first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -266,8 +281,8 @@ pub(crate) async fn handle(
             Ok(_) => status(context).await,
             Err(refusal) => Err(refusal),
         },
-        CANCEL => match decode::<NoParams>(params) {
-            Ok(_) => cancel(context).await,
+        CANCEL => match decode::<CancelParams>(params) {
+            Ok(params) => cancel(context, params.enrollment_id.as_deref()).await,
             Err(refusal) => Err(refusal),
         },
         _ => Err(refused(InvalidRequest, "unknown join operation")),
@@ -325,6 +340,18 @@ async fn saved_request(
         Err(EnrollmentError::SealingKeyLost) => Err(refused(Mismatch, LOST_SIGN_IN)),
         Err(error) => Err(unavailable(error)),
     }
+}
+
+/// The id of the saved request, if this version understands the request.
+async fn saved_request_id(context: &Arc<Context>) -> Result<Option<String>, JoinError> {
+    let secrets = Arc::clone(&context.secrets);
+    blocking("read saved request id", move || {
+        let saved = EnrollmentStore::read_pending(secrets.as_ref()).map_err(unavailable)?;
+        Ok(saved
+            .and_then(|bytes| PendingEnrollment::decode(&bytes, true).ok())
+            .map(|saved| saved.enrollment.enrollment_id))
+    })
+    .await
 }
 
 async fn request_is_unreadable(context: &Arc<Context>) -> Result<bool, JoinError> {
@@ -442,10 +469,12 @@ fn platform() -> String {
 }
 
 /// A sign-in already on this computer. A store that can't be read is reported as
-/// unavailable, not as a sign-in.
+/// unavailable, not as a sign-in. A credential whose account the store doesn't know doesn't
+/// count: nothing can use it, and the join replaces it.
 fn credential_present(context: &Context) -> Result<bool, JoinError> {
     match context.secrets.optional_authentication_credential() {
         Ok(credential) => Ok(credential.is_some()),
+        Err(_) if context.secrets.credential_without_account() == Ok(true) => Ok(false),
         Err(reason) => Err(unavailable(reason)),
     }
 }
@@ -493,9 +522,9 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
     Ok(())
 }
 
-/// Refuses while an enrollment of this computer waits. A join can have been cancelled on
-/// another device, and then its saved request would refuse every new one until somebody asked
-/// for its status. So the service is asked first, and a join that is over is dropped here.
+/// Refuses while an enrollment of this computer waits. It can have been cancelled on another
+/// device, and then its saved request would refuse every new join until somebody asked for its
+/// status. So the service is asked first, and one that is over is dropped here.
 async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
     let Some(saved) = saved_request(context, &client(context)).await? else {
         return Ok(());
@@ -513,10 +542,31 @@ async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
             }
             _ => {}
         }
+        return Err(refused_enrollment(
+            AlreadyWaiting,
+            "this computer is already waiting for a join to be approved",
+            &saved.enrollment.enrollment_id,
+        ));
+    }
+    // An ordinary enrollment, as `ck callosum enroll` starts it and asks about it.
+    match client(context).poll(None, 0).await {
+        Ok(Some(EnrollmentOutcome::Active { .. })) => return Err(already_joined(context)),
+        Ok(Some(EnrollmentOutcome::Pending { poll_errors, .. })) if poll_errors > 0 => {
+            return Err(unavailable(
+                "the cloud did not answer whether an earlier request of this computer still waits",
+            ))
+        }
+        Err(EnrollmentError::Terminal { .. })
+            if saved_request(context, &client(context)).await?.is_none() =>
+        {
+            return Ok(());
+        }
+        _ => {}
     }
     Err(refused_enrollment(
         AlreadyWaiting,
-        "this computer is already waiting for a join to be approved",
+        "an earlier request of this computer to join an account is waiting to be approved; to \
+         give it up, run ck callosum withdraw",
         &saved.enrollment.enrollment_id,
     ))
 }
@@ -922,11 +972,38 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
 /// Stops the join. Before `adopt`, it forgets the attempt and discards the key it staged.
 /// After `adopt`, it withdraws the saved enrollment from the service, which discards the key
 /// with the record. The reply has a `note` if the join ended only here.
-async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
+///
+/// With `only`, it stops nothing but the join that is saved under this id. The caller holds the
+/// writer lock, so what is compared here is what is stopped.
+async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, JoinError> {
+    if only.is_some_and(|id| fed_core::time::ulid_time_ms(id).is_none()) {
+        return Err(refused(
+            InvalidRequest,
+            "enrollment_id is not the id of an enrollment",
+        ));
+    }
     let client = client(context);
     let mut stopped = false;
     let mut note = None;
     let saved = saved_request(context, &client).await;
+    if let Some(only) = only {
+        let waiting = match &saved {
+            Ok(Some(saved)) => Some(saved.enrollment.enrollment_id.clone()),
+            // A join that isn't saved yet has no id, so its staged key stays.
+            Ok(None) => return Ok(json!({"cancelled": false})),
+            // It can't be read, or its sign-in can't be completed.
+            Err(JoinError::Refused(..)) => saved_request_id(context).await?,
+            Err(JoinError::Unavailable(message)) => return Err(unavailable(message)),
+        };
+        if waiting.as_deref() != Some(only) {
+            return Err(JoinError::Refused(
+                Mismatch,
+                "another request than this one waits on this computer; nothing was cancelled"
+                    .into(),
+                waiting.map(|id| json!({ "enrollment_id": id })),
+            ));
+        }
+    }
     let enrollment_id = match &saved {
         Ok(Some(saved)) => Some(saved.enrollment.enrollment_id.clone()),
         _ => None,

@@ -1,0 +1,94 @@
+{
+  "cases": [
+    {
+      "name": "this_join_waits",
+      "reply": {
+        "cancelled": true
+      },
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "reason": "mismatch"
+        },
+        "message": "another request than this one waits on this computer; nothing was cancelled"
+      },
+      "name": "another_join_waits",
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FB3"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "reason": "mismatch"
+        },
+        "message": "another request than this one waits on this computer; nothing was cancelled"
+      },
+      "name": "an_ordinary_enrollment_waits",
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FB3"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "mismatch"
+        },
+        "message": "another request than this one waits on this computer; nothing was cancelled"
+      },
+      "name": "the_saved_request_cannot_be_read",
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        }
+      }
+    },
+    {
+      "name": "none_waits",
+      "reply": {
+        "cancelled": false
+      },
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "invalid_request"
+        },
+        "message": "enrollment_id is not the id of an enrollment"
+      },
+      "name": "malformed_id",
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "the-join"
+        }
+      }
+    }
+  ]
+}

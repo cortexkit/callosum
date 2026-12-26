@@ -820,6 +820,8 @@ pub const ENGRAM_CATALOG: &str = "engram-catalog.json";
 /// written before the store commit that records each break, so copying it
 /// after the store means every break the copied store records has its file.
 /// Logs, lease files and staged deploy copies are rebuildable and left out.
+/// `store-instance.json` is left out on purpose: put back together with an old
+/// store, it would name that store and hide that it is an older copy.
 /// Device keys and tokens live under ~/.config, not in this folder.
 /// The bytes must stay identical between runs; engram validates the shape.
 pub const ENGRAM_CATALOG_BYTES: &str = r#"{
@@ -2442,6 +2444,7 @@ pub fn migrations_for_test() -> &'static [Migration] {
 mod migrated_copy;
 
 mod gone_device;
+mod instance;
 mod peer_account;
 mod waiting_card;
 pub use waiting_card::WaitingCard;

@@ -1498,3 +1498,277 @@ fn trust_export_and_import_keep_departed_computers_fleet_record_keys() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// A store that serves, is signed in to an account, and has these devices paired. The account's
+/// list names them.
+fn serving_store_with(
+    label: &str,
+    devices: &[PublicKey],
+) -> (std::path::PathBuf, FedStore, String) {
+    let dir = temp_dir(label);
+    let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+    enroll_for_restore_hold(&store);
+    store
+        .qr_select_vault_credential(true, fed_core::time::now_ms())
+        .unwrap();
+    let binding = store.qr_account_binding().unwrap().unwrap();
+    for device in devices {
+        store
+            .roster_commit(*device, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+    }
+    apply_list(&store, &binding, 1, devices);
+    (dir, store, binding)
+}
+
+fn apply_list(store: &FedStore, binding: &str, seq: u64, devices: &[PublicKey]) {
+    let rows: Vec<_> = devices
+        .iter()
+        .map(|key| (*key, &[][..], Some(1), Some("enrollment"), false))
+        .collect();
+    store
+        .rdv_apply_authoritative_registry_snapshot_bound(&rows, seq, &[], &[], Some(binding), &[])
+        .unwrap();
+}
+
+/// A copy of the store as it is now, while it is in use.
+fn copy_of_store(dir: &Path) -> std::path::PathBuf {
+    let copy = dir.join(format!("copy-{}.db", uuid::Uuid::new_v4()));
+    rusqlite::Connection::open(dir.join("store.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_string_lossy().into_owned()])
+        .unwrap();
+    copy
+}
+
+fn put_back(copy: &Path, dir: &Path) {
+    for left in ["store.db-wal", "store.db-shm"] {
+        let _ = std::fs::remove_file(dir.join(left));
+    }
+    std::fs::copy(copy, dir.join("store.db")).unwrap();
+}
+
+fn held(store: &FedStore) -> Vec<PublicKey> {
+    sorted(store.trust_restore_unconfirmed_keys().unwrap())
+}
+
+fn sorted(keys: impl IntoIterator<Item = PublicKey>) -> Vec<PublicKey> {
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort_by_key(|key| key.to_hex());
+    keys
+}
+
+/// The account tells a computer once that a device was removed. A copy of the store from before
+/// that still trusts the device, so all of its devices wait for the account's list. The copy may
+/// be from the same run as the removal.
+#[test]
+fn an_older_copy_of_the_store_holds_its_devices_until_the_account_lists_them() {
+    let [lost, kept] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for stored_removal in [true, false] {
+        let (dir, store, binding) = serving_store_with("older-copy", &[lost, kept]);
+        let copy = copy_of_store(&dir);
+        if stored_removal {
+            let removal = LocalTombstoneRecord {
+                x25519_pubkey_hex: lost.to_hex(),
+                enrollment_id: "enrollment".into(),
+                generation: DecimalString::from(1),
+                supersession_generation: Some(DecimalString::from(1)),
+                issued_at_ms: DecimalString::from(1),
+            };
+            assert!(matches!(
+                store.rdv_append_tombstone_bound(&removal, Some(&binding)),
+                Ok(TombstoneAppend::Stored)
+            ));
+        } else {
+            apply_list(&store, &binding, 2, &[kept]);
+            let entry = store.roster_entry(lost).unwrap().unwrap();
+            assert!(entry.gone_from_account);
+        }
+        // The same news again is no news, so nothing is written for it.
+        let file = dir.join(crate::store::instance::STORE_INSTANCE_FILE);
+        let named = std::fs::read(&file).unwrap();
+        apply_list(&store, &binding, 3, &[kept]);
+        if !stored_removal {
+            assert_eq!(std::fs::read(&file).unwrap(), named);
+        }
+        drop(store);
+
+        put_back(&copy, &dir);
+        let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+        let entry = store.roster_entry(lost).unwrap().unwrap();
+        assert!(entry.effective_verified(), "the copy knows no removal");
+        assert_eq!(held(&store), sorted([lost, kept]));
+        assert_eq!(
+            store
+                .trust_restore_release_listed(Some(&binding), &[kept])
+                .unwrap(),
+            [kept]
+        );
+        drop(store);
+        let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+        assert_eq!(held(&store), [lost], "only one start holds them");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Devices that no account lists would have to be paired again after a hold. So nothing but
+/// another copy may cause one: no crash, and no earlier version that served the store meanwhile.
+#[test]
+fn a_store_that_nobody_replaced_is_not_held() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (dir, store, binding) = serving_store_with("same-store", &[peer]);
+    drop(store);
+    let file = dir.join(crate::store::instance::STORE_INSTANCE_FILE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let sql = |sql: &str| {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        conn.execute(sql, []).unwrap();
+    };
+    let named =
+        || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let name = |instances: serde_json::Value| {
+        let names = serde_json::json!({ "instances": instances });
+        std::fs::write(&file, serde_json::to_vec(&names).unwrap()).unwrap();
+    };
+    let held_at_start = || {
+        let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+        held(&store)
+    };
+    assert!(held_at_start().is_empty());
+    assert_eq!(named()["instances"].as_array().unwrap().len(), 1);
+
+    let current = named()["instances"][0].clone();
+    name(serde_json::json!([current, "never-saved-in-the-store"]));
+    assert!(held_at_start().is_empty(), "a crash before the commit");
+    let current = named()["instances"][0].clone();
+    name(serde_json::json!(["the-former-one", current]));
+    assert!(held_at_start().is_empty(), "a crash after the commit");
+    sql("DELETE FROM fed_enrollment_state WHERE name = 'store_instance'");
+    name(serde_json::json!([null, "never-saved-in-the-store"]));
+    assert!(
+        held_at_start().is_empty(),
+        "a crash at the very first start"
+    );
+    sql("UPDATE fed_identity SET ledger_epoch = 'set-by-an-earlier-version'");
+    assert!(held_at_start().is_empty(), "an earlier version served it");
+    std::fs::remove_file(&file).unwrap();
+    assert!(held_at_start().is_empty(), "without the file, no verdict");
+
+    // The same store with a file that can't be understood is treated as a copy, once.
+    std::fs::write(&file, b"{").unwrap();
+    assert_eq!(held_at_start(), [peer]);
+    let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+    store
+        .trust_restore_release_listed(Some(&binding), &[peer])
+        .unwrap();
+    drop(store);
+    assert!(held_at_start().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An import holds the restored devices itself. The start after it must not hold again what a
+/// new pairing has released meanwhile, although the folder still names the store before it.
+#[test]
+fn the_start_after_a_trust_import_adds_no_second_hold() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (source, store, _) = serving_store_with("import-hold-source", &[peer]);
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+    assert!(!String::from_utf8_lossy(&backup.bytes).contains("store_instance"));
+    let target = temp_dir("import-hold-target");
+    let file = crate::store::instance::STORE_INSTANCE_FILE;
+    std::fs::copy(source.join(file), target.join(file)).unwrap();
+    // The id that a start gave the target is no reason to refuse the import.
+    let fresh = FedStore::open(&descriptor(&target)).unwrap();
+    fresh
+        .set_enrollment_field(
+            crate::store::instance::STORE_INSTANCE,
+            &serde_json::json!("before-the-import"),
+        )
+        .unwrap();
+    drop(fresh);
+    import_trust_document(&backup.bytes, &target, None).unwrap();
+
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(held(&restored), [peer]);
+    let current = restored.roster_entry(peer).unwrap().unwrap();
+    drop(restored);
+    assert!(roster_cli_compare_and_grant(
+        &target.join("store.db"),
+        &peer.to_hex(),
+        current.reenrollment_enrollment_id.as_deref(),
+        current.roster_version,
+    )
+    .unwrap());
+    let store = FedStore::open_for_serving(&descriptor(&target)).unwrap();
+    assert!(held(&store).is_empty());
+    drop(store);
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// The account knows nothing of an unpairing here. So if the journal can't be read, its list
+/// must not release the devices of an older copy, and neither may a computer without an account.
+#[test]
+fn an_older_copy_with_an_unreadable_journal_waits_for_the_journal() {
+    let [unpaired, listed, again] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let all = [unpaired, listed, again];
+    let (dir, store, binding) = serving_store_with("copy-without-journal", &all);
+    let copy = copy_of_store(&dir);
+    rdv_cli_unpair_device(&dir.join("store.db"), unpaired).unwrap();
+    drop(store);
+    let journal = dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    let lines = std::fs::read(&journal).unwrap();
+    std::fs::write(&journal, [&lines[..], b"no entry\n"].concat()).unwrap();
+
+    // The same store: nothing can have come back, and a hold of an import ends as always.
+    let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+    assert!(store.retirement_journal_unreadable());
+    assert!(!store.devices_wait_for_retirement_journal());
+    assert!(held(&store).is_empty());
+    store.hold_restored_device_for_test(listed);
+    let release = |store: &FedStore| {
+        store
+            .trust_restore_release_listed(Some(&binding), &all)
+            .unwrap()
+    };
+    assert_eq!(release(&store), [listed]);
+    drop(store);
+
+    put_back(&copy, &dir);
+    for start in 0..2 {
+        let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+        assert!(store.devices_wait_for_retirement_journal(), "{start}");
+        assert!(release(&store).is_empty(), "{start}");
+        let kept = store.trust_restore_release_when_not_signed_in(AccountPresence::NotSignedIn);
+        assert_eq!(sorted(kept.unwrap()), sorted(all), "{start}");
+    }
+    let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+    let current = store.roster_entry(again).unwrap().unwrap();
+    let lineage = store.rdv_supersession_for(again).unwrap().unwrap();
+    assert!(roster_cli_compare_and_grant(
+        &dir.join("store.db"),
+        &again.to_hex(),
+        Some(&lineage.reenrollment_enrollment_id),
+        current.roster_version,
+    )
+    .unwrap());
+    assert_eq!(held(&store), sorted([unpaired, listed]));
+    drop(store);
+
+    std::fs::write(&journal, &lines).unwrap();
+    let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+    assert!(!store.devices_wait_for_retirement_journal());
+    assert!(store.roster_entry(unpaired).unwrap().is_none());
+    assert_eq!(release(&store), [listed]);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

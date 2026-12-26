@@ -390,6 +390,19 @@ pub(super) fn saved_pairing(
     })
 }
 
+/// Whether a new pairing takes over the device's roster row, so that the row's old enrollment
+/// must not refuse it. A row that waits for a pairing counts whatever its kind: the account makes
+/// one without a kind for a device that it took in again and that was never paired here.
+pub(super) fn takes_over_row(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    saved: SavedPairing,
+) -> rusqlite::Result<bool> {
+    Ok(matches!(saved, SavedPairing::Replaceable { .. })
+        || super::roster::roster_entry_conn(conn, peer_hex)?
+            .is_some_and(|entry| entry.provenance == Provenance::Local(LocalTrust::Pending)))
+}
+
 /// The columns `window_row` maps, in its order.
 macro_rules! window_columns {
     () => {
@@ -1047,7 +1060,7 @@ fn grant_window(
         [row.id],
         |row| Ok((sql_unsigned(row, 0)?, row.get(1)?)),
     )?;
-    if matches!(saved, SavedPairing::Replaceable { .. })
+    if takes_over_row(tx, &hex, saved)?
         && !adopt_enrollment(tx, &hex, version, enrollment.as_deref())?
     {
         return Ok(Err(QrRefusal::DeviceChanged));

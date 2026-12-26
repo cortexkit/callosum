@@ -1164,12 +1164,13 @@ async fn run_module(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("pairing restart recovery: {e}"))?;
-    // Devices a trust import restored stay refused until a signed account
-    // registry snapshot lists them or they are paired again; load them before
-    // any peer can dial or be accepted. A computer that is definitely not
-    // signed in to an account gets no such snapshot and no account removals,
-    // so its restored devices are released here instead. A sign-in that
-    // cannot be read (the vault did not answer) keeps them held.
+    // Devices that a trust import or an older copy of the store brought back
+    // stay refused until a signed account registry snapshot lists them or they
+    // are paired again; load them before any peer can dial or be accepted. A
+    // computer that is definitely not signed in to an account gets no such
+    // snapshot and no account removals, so its restored devices are released
+    // here instead. A sign-in that cannot be read (the vault did not answer)
+    // keeps them held.
     let restore_store = store.clone();
     let presence = if profile.rendezvous.is_none() {
         fed_module::store::AccountPresence::NotSignedIn
@@ -1188,7 +1189,7 @@ async fn run_module(
     .map_err(|e| format!("read restored devices awaiting the account registry: {e}"))?;
     if !restore_unconfirmed.is_empty() {
         tracing::warn!(target: "callosum", count = restore_unconfirmed.len(),
-            "devices restored from a trust backup stay refused until the account's registry lists them or they are paired again");
+            "devices that came back with a trust backup or an older copy of the store stay refused until the account's registry lists them or they are paired again");
     }
     let roster = fed_module::roster::RosterAuthority::new();
     roster.set_restore_unconfirmed(restore_unconfirmed);

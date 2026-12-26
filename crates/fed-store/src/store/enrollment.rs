@@ -357,39 +357,52 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        let (conflicts, refusals, outbox, appended) = with_write_transaction(self, |tx| {
-            let mut conflicts = Vec::new();
-            for (name, value) in fields {
-                match read_field(tx, name)? {
-                    Some(existing) if existing != *value => conflicts.push(name.clone()),
-                    Some(_) => {}
-                    None => {
-                        tx.execute(
+        let (conflicts, refusals, outbox, appended, renamed) =
+            with_write_transaction(self, |tx| {
+                let mut conflicts = Vec::new();
+                for (name, value) in fields {
+                    match read_field(tx, name)? {
+                        Some(existing) if existing != *value => conflicts.push(name.clone()),
+                        Some(_) => {}
+                        None => {
+                            tx.execute(
                             "INSERT INTO fed_enrollment_state (name, value_json) VALUES (?1, ?2)",
                             rusqlite::params![name, value.to_string()],
                         )?;
+                        }
                     }
                 }
-            }
-            let mut outbox = false;
-            let mut appended = false;
-            let mut refusals = Vec::new();
-            for (record, json, supersession) in &prepared {
-                let ((outcome, added_outbox), inserted) =
-                    super::consent_key::deleting_android_proof(
-                        tx,
-                        &record.x25519_pubkey_hex,
-                        created_ms,
-                        || self.insert_tombstone_tx(tx, record, json, *supersession, created_ms),
-                    )?;
-                outbox |= added_outbox;
-                appended |= inserted;
-                if let TombstoneAppend::Refused(refusal) = outcome {
-                    refusals.push(refusal);
+                let mut outbox = false;
+                let mut appended = false;
+                let mut refusals = Vec::new();
+                for (record, json, supersession) in &prepared {
+                    let ((outcome, added_outbox), inserted) =
+                        super::consent_key::deleting_android_proof(
+                            tx,
+                            &record.x25519_pubkey_hex,
+                            created_ms,
+                            || {
+                                self.insert_tombstone_tx(
+                                    tx,
+                                    record,
+                                    json,
+                                    *supersession,
+                                    created_ms,
+                                )
+                            },
+                        )?;
+                    outbox |= added_outbox;
+                    appended |= inserted;
+                    if let TombstoneAppend::Refused(refusal) = outcome {
+                        refusals.push(refusal);
+                    }
                 }
-            }
-            Ok((conflicts, refusals, outbox, appended))
-        })?;
+                let renamed = appended && self.renew_instance_tx(tx, false)?;
+                Ok((conflicts, refusals, outbox, appended, renamed))
+            })?;
+        if renamed {
+            self.name_only_this_instance();
+        }
         for refusal in refusals {
             tracing::warn!(target: "store", ?refusal, "legacy tombstone replay refused; keeping the store's history");
         }
