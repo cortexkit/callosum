@@ -11,7 +11,7 @@ use super::*;
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The management operations this command drives. Production sends them to
 /// the daemon as its direct caller; tests answer them in memory.
@@ -796,17 +796,45 @@ pub(super) fn lookup_device<'a>(devices: &'a [Value], wanted: &str) -> DeviceLoo
 }
 
 pub(super) fn format_device_choices(matches: &[&Value]) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format_device_choices_at(matches, now)
+}
+
+fn format_device_choices_at(matches: &[&Value], now: Duration) -> String {
     matches
         .iter()
         .map(|device| {
+            let seen = match device.get("last_seen_unix_ms") {
+                Some(_) if device["tunnel"] == "established" => ", connected now".to_owned(),
+                Some(Value::Null) => ", not seen since Connected Devices started".to_owned(),
+                Some(seen) => seen
+                    .as_u64()
+                    .map(|ms| last_seen_ago(now.saturating_sub(Duration::from_millis(ms))))
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
             format!(
-                "{} ({})",
+                "{} ({}{seen})",
                 fed_core::pairing::display_safe(device["name"].as_str().unwrap_or_default()),
                 device["fingerprint"].as_str().unwrap_or_default()
             )
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn last_seen_ago(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    let (amount, unit) = match minutes {
+        0 => return ", last seen just now".to_owned(),
+        1..=59 => (minutes, "minute"),
+        60..=1439 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    let plural = if amount == 1 { "" } else { "s" };
+    format!(", last seen {amount} {unit}{plural} ago")
 }
 
 pub(super) fn resolve_device<'a>(

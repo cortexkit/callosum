@@ -184,14 +184,18 @@ async fn unpair_fingerprint_wins_over_a_device_named_like_it() {
 #[tokio::test]
 async fn unpair_ambiguous_name_lists_choices_and_never_unpairs() {
     let ops = FakeOps::new(serde_json::json!([
-        {"fingerprint": MAC_FP, "name": "Twin", "device_class": "computer"},
-        {"fingerprint": PHONE_FP, "name": "Twin", "device_class": "phone"},
+        {"fingerprint": MAC_FP, "name": "Twin", "device_class": "computer", "last_seen_unix_ms": null},
+        {"fingerprint": PHONE_FP, "name": "Twin", "device_class": "phone", "tunnel": "established", "last_seen_unix_ms": 1},
     ]));
     let (result, output, _) = run_case(&ops, "Twin", false, false, true, "yes\n").await;
     let error = result.unwrap_err();
-    assert!(error.message.contains("Twin"), "{}", error.message);
-    assert!(error.message.contains(MAC_FP), "{}", error.message);
-    assert!(error.message.contains(PHONE_FP), "{}", error.message);
+    assert_eq!(error.kind, CliErrorKind::Usage);
+    for choice in [
+        format!("Twin ({MAC_FP}, not seen since Connected Devices started)"),
+        format!("Twin ({PHONE_FP}, connected now)"),
+    ] {
+        assert!(error.message.contains(&choice), "{}", error.message);
+    }
     assert!(
         error.message.contains("pass the fingerprint"),
         "{}",
@@ -203,6 +207,9 @@ async fn unpair_ambiguous_name_lists_choices_and_never_unpairs() {
         vec![("callosum.devices_read".into(), serde_json::json!({}))],
         "an ambiguous name must stop before callosum.unpair"
     );
+    let (result, _, _) = run_case(&ops, PHONE_FP, false, false, true, "yes\n").await;
+    result.unwrap();
+    assert_eq!(ops.calls().last().unwrap().1["fingerprint"], PHONE_FP);
 }
 
 #[tokio::test]

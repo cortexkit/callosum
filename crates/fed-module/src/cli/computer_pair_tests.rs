@@ -1,6 +1,30 @@
 use super::*;
 use std::sync::Mutex;
 
+#[test]
+fn device_choices_show_whole_units_since_the_last_session() {
+    let now = Duration::from_secs(500_000);
+    for (seconds_ago, label) in [
+        (59, "last seen just now"),
+        (119, "last seen 1 minute ago"),
+        (359, "last seen 5 minutes ago"),
+        (7199, "last seen 1 hour ago"),
+        (10_800, "last seen 3 hours ago"),
+        (172_799, "last seen 1 day ago"),
+        (172_800, "last seen 2 days ago"),
+    ] {
+        let earlier = (now.as_secs() - seconds_ago) * 1000;
+        let choice =
+            serde_json::json!({"name":"Twin", "fingerprint":"1", "last_seen_unix_ms":earlier});
+        assert_eq!(
+            format_device_choices_at(&[&choice], now),
+            format!("Twin (1, {label})")
+        );
+    }
+    let account_only = serde_json::json!({"name":"Twin", "fingerprint":"2"});
+    assert_eq!(format_device_choices_at(&[&account_only], now), "Twin (2)");
+}
+
 /// Answers the three calls from memory and records each request.
 struct FakeOps {
     calls: Mutex<Vec<(String, Value)>>,
