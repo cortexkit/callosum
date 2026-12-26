@@ -517,12 +517,15 @@ async fn atomic_claim_precedes_message2_for_two_racing_dialers() {
     let race = |msg: Vec<u8>| async move {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         send_record(&mut stream, &msg).await;
-        tokio::time::timeout(Duration::from_secs(30), record(&mut stream))
+        let reply = tokio::time::timeout(Duration::from_secs(30), record(&mut stream))
             .await
             .unwrap()
-            .ok()
+            .ok();
+        (reply, stream)
     };
-    let (a, b) = tokio::join!(race(a), race(b));
+    // Both connections stay open until the window was read: a phone that hangs
+    // up ends it.
+    let ((a, _a), (b, _b)) = tokio::join!(race(a), race(b));
     assert_eq!(
         usize::from(a.is_some()) + usize::from(b.is_some()),
         1,
