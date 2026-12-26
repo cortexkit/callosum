@@ -37,12 +37,23 @@ const MAX_TITLE: usize = 120;
 /// `client_id` stays the same when this notice is posted again. Agent Coordination then
 /// knows the repeat: a notice that the person has dismissed meanwhile doesn't come back.
 pub(crate) fn attention(text: &str, key: String) -> Value {
+    attention_with_body(text, key, "")
+}
+
+/// Keep the notice's own instructions after the full title if the title had to be cut.
+pub(crate) fn attention_with_body(text: &str, key: String, body: &str) -> Value {
     let id = uuid::Uuid::new_v4().to_string();
     let mut params = json!({"title": text, "severity": "attention", "key": key, "client_id": id});
     if text.chars().count() > MAX_TITLE {
         let start: String = text.chars().take(MAX_TITLE - 1).collect();
         params["title"] = json!(format!("{}…", start.trim_end()));
-        params["body"] = json!(text);
+        params["body"] = if body.is_empty() {
+            json!(text)
+        } else {
+            json!(format!("{text}\n\n{body}"))
+        };
+    } else if !body.is_empty() {
+        params["body"] = json!(body);
     }
     params
 }
@@ -265,5 +276,10 @@ mod tests {
         assert_eq!(params["title"].as_str().unwrap().chars().count(), MAX_TITLE);
         assert!(params["title"].as_str().unwrap().ends_with('…'));
         assert_eq!(params["body"], json!(long));
+
+        let body = "Change it back under Computers.";
+        let with_body = attention_with_body(&long, "k".into(), body);
+        assert_eq!(with_body["title"], params["title"]);
+        assert_eq!(with_body["body"], json!(format!("{long}\n\n{body}")));
     }
 }

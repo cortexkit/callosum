@@ -1386,6 +1386,13 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
   computer announces (its choice, or its own pin when it is the hub) rotates its
   computer sessions, as a changed key record does. A pin learned for another
   computer's hub is never announced, so its change rotates nothing.
+
+  When an accepted announcement changes a recorded hub fingerprint, including
+  a change to or from `none`, the receiver posts a local notice for the person.
+  First learning a choice, changing only the generation, setter or pin, and
+  making the choice locally do not post this notice. The notice identifies the
+  authenticated sender, which may have forwarded the choice. `set_by` alone
+  does not authenticate the computer that made it.
 - A receiver accepts only the `key_record` and `key_record_seen` shapes defined above.
 - The device class is set by pairing and read from the live roster, never from `hello`. An `app` is a calling-only peer. It does not receive or announce `hub`, `key_record` or `key_record_seen`, and cannot use the phone-only session assertion (§3.6.1) to mark its routes as a production build.
 - Until both hellos are processed, only `hello` may be sent, or the initiator's `bye` in its place. Calls/catalog before negotiation completes are a protocol violation.

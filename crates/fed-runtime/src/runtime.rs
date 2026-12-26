@@ -2854,6 +2854,7 @@ mod health;
 use health::*;
 
 mod hub;
+mod hub_notice;
 pub use hub::spawn_hub_pin_refresh;
 mod leaf_bridge;
 #[cfg(test)]

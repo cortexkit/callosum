@@ -1,9 +1,9 @@
 use super::*;
+use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
+use serde_json::{json, Value};
 
 #[tokio::test]
 async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() {
-    use fed_core::frame::{HelloAnnouncement, HubAnnouncement, HubChoice, HubPin};
-
     let remote = DeviceKeypair::generate().unwrap().public();
     let node = node("held-hub-announcement", Some(ID_LOCAL), &[(remote, None)]);
     node.set_class(remote, DeviceClass::Computer);
@@ -52,8 +52,6 @@ async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() 
 
 #[tokio::test]
 async fn a_pin_only_change_on_a_non_hub_wakes_the_watch_without_rotating_sessions() {
-    use fed_core::frame::{HelloAnnouncement, HubAnnouncement, HubChoice, HubPin};
-
     let remote = DeviceKeypair::generate().unwrap().public();
     let node = node("pin-only-hub-change", Some(ID_LOCAL), &[(remote, None)]);
     node.set_class(remote, DeviceClass::Computer);
@@ -202,4 +200,308 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
         drop(manager);
         node.stop();
     }
+}
+
+fn name_hub_computers(node: &Node, computers: &[(PublicKey, &str)]) {
+    crate::store::device_configuration_cli_write(&store_path(&node.root), |config| {
+        for &(key, name) in computers {
+            if let Some(device) = config.devices.iter_mut().find(|row| row.public_key == key) {
+                device.name = name.into();
+            } else {
+                config.devices.push(crate::store::PairedDevice {
+                    public_key: key,
+                    name: name.into(),
+                    address: None,
+                    bind_session: "personal".into(),
+                    permission_group: None,
+                });
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    for &(key, _) in computers {
+        node.set_class(key, DeviceClass::Computer);
+    }
+}
+
+fn hub_choice(fingerprint: Option<&str>, generation: u64, set_by: &str) -> HubChoice {
+    HubChoice {
+        kind: if fingerprint.is_some() {
+            "computer"
+        } else {
+            "none"
+        }
+        .into(),
+        fingerprint: fingerprint.map(str::to_owned),
+        generation,
+        set_by: set_by.into(),
+    }
+}
+
+#[tokio::test]
+async fn hub_notice_names_the_computers_without_taking_the_senders_word_as_proof() {
+    let [studio, den, laptop, workshop, unknown] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let node = node(
+        "hub-notice-text",
+        Some(ID_LOCAL),
+        &[(studio, None), (den, None), (laptop, None)],
+    );
+    name_hub_computers(
+        &node,
+        &[(studio, "studio"), (den, "den"), (laptop, "laptop")],
+    );
+    let store = &node.shared.store;
+    for (key, name) in [(laptop, "account laptop name"), (workshop, "workshop")] {
+        store
+            .rdv_apply_authoritative_registry_row_with_name(
+                (key, &[], None, None, false),
+                1,
+                Some("linux"),
+                Some(name),
+            )
+            .unwrap();
+    }
+    let own = node.keypair.public().fingerprint();
+    let studio = studio.fingerprint();
+    let den = den.fingerprint();
+    let laptop = laptop.fingerprint();
+    let workshop = workshop.fingerprint();
+    let unknown = unknown.fingerprint();
+    let advice = "If that wasn't you, change it back under Computers in Alfonso or with `ck hub move`, and unpair";
+    let from_studio = format!("{advice} “studio”.");
+    let from_den = format!("“den” told this computer. {advice} “den”.");
+    let unknown_hub =
+        format!("“studio” made “{unknown}” the main computer for all your computers.");
+
+    for (story, hub, sender, setter, title, body) in [
+        (
+            "studio chooses laptop",
+            Some(laptop.as_str()),
+            &studio,
+            &studio,
+            "“studio” made “laptop” the main computer for all your computers.",
+            &from_studio,
+        ),
+        (
+            "den forwards studio's choice",
+            Some(laptop.as_str()),
+            &den,
+            &studio,
+            "“studio” made “laptop” the main computer for all your computers.",
+            &from_den,
+        ),
+        (
+            "den says this computer chose",
+            Some(laptop.as_str()),
+            &den,
+            &own,
+            "“laptop” is now the main computer for all your computers.",
+            &from_den,
+        ),
+        (
+            "den names an unknown setter",
+            Some(laptop.as_str()),
+            &den,
+            &unknown,
+            "“laptop” is now the main computer for all your computers.",
+            &from_den,
+        ),
+        (
+            "studio clears the choice",
+            None,
+            &studio,
+            &studio,
+            "“studio” chose that your computers have no main computer.",
+            &from_studio,
+        ),
+        (
+            "den forwards a clear without a known setter",
+            None,
+            &den,
+            &unknown,
+            "Your computers have no main computer any more.",
+            &from_den,
+        ),
+        (
+            "studio chooses this computer",
+            Some(own.as_str()),
+            &studio,
+            &studio,
+            "“studio” made this computer the main computer for all your computers.",
+            &from_studio,
+        ),
+        (
+            "den forwards a choice of this computer with no known setter",
+            Some(own.as_str()),
+            &den,
+            &unknown,
+            "This computer is now the main computer for all your computers.",
+            &from_den,
+        ),
+        (
+            "studio chooses a computer only named in the account",
+            Some(workshop.as_str()),
+            &studio,
+            &studio,
+            "“studio” made “workshop” the main computer for all your computers.",
+            &from_studio,
+        ),
+        (
+            "studio chooses a computer that has no name here",
+            Some(unknown.as_str()),
+            &studio,
+            &studio,
+            &unknown_hub,
+            &from_studio,
+        ),
+    ] {
+        let choice = hub_choice(hub, 2, setter);
+        let notice =
+            crate::runtime::hub_notice::parameters(store, &own, sender, "profile name", &choice);
+        assert_eq!(notice["title"], title, "{story}");
+        assert_eq!(notice["body"], body.as_str(), "{story}");
+        assert_eq!(notice["key"], "hub-chosen", "{story}");
+        assert_eq!(notice["severity"], "attention", "{story}");
+    }
+    node.stop();
+}
+
+struct HubNoticeRecipient(mpsc::UnboundedSender<Value>);
+
+#[async_trait::async_trait]
+impl crate::subc::LocalManagementCall for HubNoticeRecipient {
+    async fn call_management(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        _: Duration,
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!(module, "prefrontal");
+        self.0.send(serde_json::from_slice(&body).unwrap()).unwrap();
+        Ok(br#"{"result":{}}"#.to_vec())
+    }
+}
+
+async fn waiting_hub_notice(store: &FedStore, title: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting = store.waiting_notices().unwrap();
+            if let [notice] = &waiting[..] {
+                if notice["title"] == title {
+                    return notice.clone();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the hub-change notice did not reach the waiting queue")
+}
+
+#[tokio::test]
+async fn hub_notice_from_a_peer_hello_reaches_agent_coordination_after_it_starts() {
+    let remote = DeviceKeypair::generate().unwrap();
+    let studio = remote.public();
+    let laptop = DeviceKeypair::generate().unwrap().public();
+    let mut node = node(
+        "hub-notice-session",
+        Some(ID_LOCAL),
+        &[(studio, None), (laptop, None)],
+    );
+    name_hub_computers(&node, &[(studio, "studio"), (laptop, "laptop")]);
+    let manager = node.manager_for(studio);
+    let store = &node.shared.store;
+    let studio = studio.fingerprint();
+    let laptop = laptop.fingerprint();
+    let own = node.keypair.public().fingerprint();
+
+    for (fingerprint, generation) in [
+        (Some(studio.as_str()), 1),
+        (Some(laptop.as_str()), 3),
+        (None, 4),
+    ] {
+        let choice = hub_choice(fingerprint, generation, &studio);
+        let (prepared, remote_view) = session(
+            &manager,
+            &node.keypair,
+            &remote,
+            RemoteHello::Announce(HelloAnnouncement {
+                hub: Some(HubAnnouncement {
+                    choice: choice.clone(),
+                    pin: None,
+                }),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(prepared && remote_view.unwrap().is_ok());
+        assert_eq!(store.hub_read().unwrap().unwrap().choice, choice);
+        match generation {
+            1 => {
+                // First this computer learns the hub, then the person clears it here.
+                // Neither is a move made by a peer from a choice already stored here.
+                assert!(store.hub_set(None, &own, None).unwrap());
+                assert!(store
+                    .hub_read()
+                    .unwrap()
+                    .unwrap()
+                    .choice
+                    .fingerprint
+                    .is_none());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(store.waiting_notices().unwrap().is_empty());
+            }
+            3 => {
+                // Agent Coordination is down. The session prepared anyway and the
+                // notice that Studio chose a hub from "none" waits in the store.
+                let waiting = waiting_hub_notice(
+                    store,
+                    "“studio” made “laptop” the main computer for all your computers.",
+                )
+                .await;
+                assert_eq!(waiting["key"], "hub-chosen");
+            }
+            _ => {}
+        }
+    }
+
+    // Studio clears the hub before the first notice was taken. Only the newer
+    // notice is sent when Agent Coordination comes up.
+    let latest = waiting_hub_notice(
+        store,
+        "“studio” chose that your computers have no main computer.",
+    )
+    .await;
+    let (_modules, registration) = watch::channel(None);
+    let (posts, mut received) = mpsc::unbounded_channel();
+    let delivery = tokio::spawn(crate::notice::deliver_waiting(
+        store.clone(),
+        Arc::new(HubNoticeRecipient(posts)),
+        registration,
+        node.shared.shutdown.clone(),
+    ));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        json!({"method": "notice.post", "params": latest}),
+    );
+    assert_eq!(latest["severity"], "attention");
+    assert_eq!(latest["key"], "hub-chosen");
+    assert_eq!(latest["body"], "If that wasn't you, change it back under Computers in Alfonso or with `ck hub move`, and unpair “studio”.");
+    assert!(latest["client_id"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !store.waiting_notices().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the notice was taken but was not removed from the waiting queue");
+    node.stop();
+    delivery.await.unwrap();
 }

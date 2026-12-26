@@ -172,13 +172,14 @@ const RESTARTED_GENERATION: u64 = 1_000_000_000;
 const MAX_STEP_AFTER_RESTART: u64 = 1_000_000;
 
 /// What one peer's hub announcement did to the stored hub row.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default)]
 pub(super) struct HubMerge {
     /// The stored row changed, so the hub watch has something new to read.
     pub(super) stored: bool,
     /// The `hub` this computer announces in its own hellos changed, so its
     /// computer sessions must rotate to carry it.
     pub(super) announced: bool,
+    pub(super) remote_hub_change: Option<HubChoice>,
 }
 
 /// Called only inside the session-facts transaction, after its pairing checks.
@@ -276,6 +277,9 @@ pub(super) fn merge(
     Ok(HubMerge {
         stored: changed,
         announced: old.as_ref().map(|old| &old.choice) != Some(&next.choice),
+        remote_hub_change: old
+            .is_some_and(|old| old.choice.fingerprint != next.choice.fingerprint)
+            .then_some(next.choice),
     })
 }
 
