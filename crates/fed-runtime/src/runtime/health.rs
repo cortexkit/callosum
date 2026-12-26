@@ -1346,7 +1346,8 @@ impl HealthState {
         });
     }
 
-    /// Since when changes of shared permissions can't be read, once people should know it.
+    /// Set the time for the health note that changes of shared permissions can't be read.
+    /// `None` takes the note away.
     pub(crate) fn set_records_unread_since(&self, since_ms: Option<u64>) {
         *crate::lock_poison::lock(&self.records_unread_since) = since_ms;
     }
