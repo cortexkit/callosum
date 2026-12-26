@@ -1440,6 +1440,8 @@ pub struct RegistryRemovalCard {
     pub ed25519_pubkey_hex: String,
     pub name: String,
     pub platform: String,
+    /// Whether the device answers calls of other devices, as a computer does.
+    pub serves: bool,
 }
 
 #[cfg(test)]

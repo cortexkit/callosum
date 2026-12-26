@@ -337,6 +337,10 @@ device's name, its 32-character fingerprint or its full public key from that
 list, or write this-computer to remove the computer you're on. A name shared
 by two devices is refused with both fingerprints; pass a fingerprint instead.
 
+A computer also has an account key, which stays when you remove the computer here.
+Take that out, too: run 'ck account devices list', then
+'ck account devices remove <key ID>'. Phones and Alfonso don't have one.
+
   <device>               Name, fingerprint or full public key of a device in your account.
   --rotate-token         Replace the target device's sign-in token instead of removing it.
   --account-file <file>  A fresh sign-in, needed for another device than this computer. Save it

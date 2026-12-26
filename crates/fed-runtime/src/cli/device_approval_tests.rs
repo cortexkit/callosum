@@ -1916,6 +1916,7 @@ fn registry_card(device: &DeviceKeypair) -> crate::store::RegistryRemovalCard {
         ed25519_pubkey_hex: device.require_cloud_signing_key().unwrap().public_key_hex(),
         name: "Office computer".into(),
         platform: "linux".into(),
+        serves: true,
     }
 }
 
