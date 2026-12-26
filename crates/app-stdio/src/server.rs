@@ -105,7 +105,16 @@ impl Server {
                 Line::End => return Ok(()),
                 Line::Whole => match protocol::parse(&line) {
                     Ok((id, op)) => self.start(id, op).await,
-                    Err(BadLine { id, fault }) => self.replies(id).finish(Err(fault)).await,
+                    Err(BadLine { id, fault }) => {
+                        // A parse error must not look like the last line of a
+                        // request that the server already accepted.
+                        let id = if running(&self.running).contains_key(&id.to_string()) {
+                            Value::Null
+                        } else {
+                            id
+                        };
+                        self.replies(id).finish(Err(fault)).await;
+                    }
                 },
                 Line::TooLong => {
                     let fault = Fault::new(

@@ -172,6 +172,12 @@ async fn a_long_call_holds_up_no_other_request_and_ends_with_the_input() {
     let answer = app.ask(call("long")).await;
     assert_eq!(answer["id"], Value::Null, "the id already has its request");
     assert_eq!(answer["error"]["code"], "id_in_use");
+    let answer = app.ask(json!({"id": "long"})).await;
+    assert_eq!(answer["id"], Value::Null, "a bad line can't borrow the id");
+    assert_eq!(answer["error"]["code"], "bad_request");
+    let answer = app.ask(json!({"id": "unused"})).await;
+    assert_eq!(answer["id"], "unused");
+    assert_eq!(answer["error"]["code"], "bad_request");
     let mut call = call(1);
     call["timeout_ms"] = json!(50);
     let answer = app.ask(call).await;
