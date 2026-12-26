@@ -526,7 +526,8 @@ impl FedStore {
         peer: PublicKey,
         binding: Option<&str>,
     ) -> Result<Option<RosterEntry>, StoreError> {
-        with_registry_write_transaction(self, Some(peer), |tx| {
+        let mut renamed = false;
+        let gone = with_registry_write_transaction(self, Some(peer), |tx| {
             peer_account::refuse_former_list(tx, binding)?;
             let peer_hex = peer.to_hex();
             tx.execute(
@@ -552,8 +553,14 @@ impl FedStore {
                 "UPDATE rdv_registry_platform SET registry_name = NULL WHERE peer_pubkey_hex = ?1",
                 [&peer_hex],
             )?;
-            gone_device::judge_change_tx(tx, &peer_hex, binding, false)
-        })
+            let gone = gone_device::judge_change_tx(tx, &peer_hex, binding, false)?;
+            renamed = gone.is_some() && self.renew_instance_tx(tx, false)?;
+            Ok(gone)
+        })?;
+        if renamed {
+            self.name_only_this_instance();
+        }
+        Ok(gone)
     }
 
     /// Replace the latest rendezvous-discovered candidate set for a peer.
@@ -738,7 +745,8 @@ impl FedStore {
             )
             .collect::<Result<Vec<_>, _>>()?;
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
-        with_registry_write_transaction(self, None, |tx| {
+        let mut renamed_store = false;
+        let applied = with_registry_write_transaction(self, None, |tx| {
             peer_account::refuse_former_list(tx, binding)?;
             let mut reset = Vec::new();
             for (pubkey, _, generation, enrollment_id, reenrolled_after_tombstone) in &prepared {
@@ -835,13 +843,21 @@ impl FedStore {
                 .chain(&own)
                 .copied()
                 .collect();
+            let standing = gone_device::judge_list_tx(tx, binding, &named)?;
+            // Only devices that this list is the first to leave out. One new id does for all.
+            renamed_store = standing.iter().any(|(_, entry)| entry.gone_from_account)
+                && self.renew_instance_tx(tx, false)?;
             Ok(RegistrySnapshotApplied {
                 reconciliations,
                 renamed,
                 reset,
-                standing: gone_device::judge_list_tx(tx, binding, &named)?,
+                standing,
             })
-        })
+        })?;
+        if renamed_store {
+            self.name_only_this_instance();
+        }
+        Ok(applied)
     }
 
     /// [`Self::rdv_apply_authoritative_registry_row_bound`] with no platform
@@ -1865,20 +1881,25 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        let insert = || {
+        let mut renamed = false;
+        let mut insert = || {
             with_maybe_write_transaction(self, |tx| {
                 if peer_account::is_former(tx, peer_hex, binding)? {
                     return Ok(((TombstoneAppend::Stored, false), false));
                 }
                 super::consent_key::deleting_android_proof(tx, peer_hex, created_ms, || {
                     peer_account::claim_tx(tx, peer_hex, binding, None)?;
-                    self.insert_tombstone_tx(
+                    let stored = self.insert_tombstone_tx(
                         tx,
                         record,
                         &record_json,
                         supersession_generation,
                         created_ms,
-                    )
+                    )?;
+                    // A copy of the store from before this moment doesn't know the removal, and
+                    // the account doesn't send it again.
+                    renamed = stored.1 && self.renew_instance_tx(tx, false)?;
+                    Ok(stored)
                 })
             })
         };
@@ -1889,6 +1910,9 @@ impl FedStore {
                 .noticing_a_lost_key(self, peer, insert),
             Err(_) => insert(),
         }?;
+        if renamed {
+            self.name_only_this_instance();
+        }
         if outbox_inserted {
             self.management_signals.device_removed_changed();
         }

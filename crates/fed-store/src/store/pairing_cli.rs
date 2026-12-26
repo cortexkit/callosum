@@ -651,14 +651,7 @@ fn retire_roster_entry(
             // journaled like a roster retirement, before the commit; otherwise a
             // restore from an older backup brings the device back. A key with no
             // roster row has no roster version to record, so it records 0.
-            append_locked_roster_retirement_journal(
-                &mut journal,
-                &RosterJournalEntry::Retire {
-                    peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                    roster_version_retired: 0,
-                    retired_at_ms: now_unix_ms(),
-                },
-            )?;
+            append_retirement_tx(&transaction, &mut journal, peer_pubkey_hex, 0)?;
             RosterRetirementOutcome::Retired
         }
         None => RosterRetirementOutcome::NoSuchRow,
@@ -711,12 +704,16 @@ fn delete_saved_device_tx(
     Ok(removed)
 }
 
-/// Kept in the enrollment state table: for each key, the retirement that was its last line in
-/// the journal when its newest pairing was granted.
+/// Kept in the enrollment state table: for each key, the last retirement in the journal that
+/// this store has taken into account. It ended the pairing itself, or a pairing was granted
+/// after it.
 ///
 /// A new pairing writes its own line only after its commit, so a crash can lose that line. The
 /// pairing then still knows the retirement that came before it, while a store that was put back
 /// from before an unpairing can't know the line of that unpairing.
+///
+/// A pairing that was made while the journal couldn't be read keeps its time instead
+/// (`paired_at_ms`), and every retirement up to then counts as known.
 pub(super) const KNOWN_RETIREMENTS: &str = "known_retirements";
 
 /// All that a retirement line says about its key.
@@ -752,6 +749,64 @@ fn last_retirements(entries: &[RosterJournalEntry]) -> BTreeMap<&str, serde_json
     last
 }
 
+/// Whether this store has taken the retirement into account. `known` is what it kept for the key.
+fn knows_retirement(known: Option<&serde_json::Value>, line: &serde_json::Value) -> bool {
+    let Some(known) = known else {
+        return false;
+    };
+    match known["paired_at_ms"].as_u64() {
+        Some(paired) => line["retired_at_ms"]
+            .as_u64()
+            .is_some_and(|retired| retired <= paired),
+        None => known == line,
+    }
+}
+
+fn known_retirements(conn: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    Ok(super::enrollment::read_field(conn, KNOWN_RETIREMENTS)?
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({})))
+}
+
+fn know_retirement(
+    conn: &rusqlite::Connection,
+    peer_pubkey_hex: &str,
+    known: serde_json::Value,
+) -> rusqlite::Result<()> {
+    // `roster retire` also works on a store from before this table.
+    if !table_exists(conn, "fed_enrollment_state")? {
+        return Ok(());
+    }
+    let mut all = known_retirements(conn)?;
+    all[peer_pubkey_hex] = known;
+    super::enrollment::write_fields(conn, &[(KNOWN_RETIREMENTS, all)])
+}
+
+/// Write a retirement to the journal, which the caller has locked, and keep in the caller's
+/// transaction that this store knows it.
+fn append_retirement_tx(
+    transaction: &rusqlite::Transaction<'_>,
+    journal: &mut File,
+    peer_pubkey_hex: &str,
+    roster_version_retired: u64,
+) -> Result<(), StoreError> {
+    let retired_at_ms = now_unix_ms();
+    append_locked_roster_retirement_journal(
+        journal,
+        &RosterJournalEntry::Retire {
+            peer_pubkey_hex: peer_pubkey_hex.to_string(),
+            roster_version_retired,
+            retired_at_ms,
+        },
+    )?;
+    know_retirement(
+        transaction,
+        peer_pubkey_hex,
+        retirement_line(roster_version_retired, retired_at_ms),
+    )
+    .map_err(|error| StoreError::Backend(format!("keep the known retirement: {error}")))
+}
+
 /// Save with a pairing which retirement of its key came before it. Every grant calls this in its
 /// transaction, with the journal that it has locked. A journal that can't be read doesn't stop
 /// the pairing.
@@ -765,18 +820,15 @@ pub(super) fn note_known_retirement_tx(
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(target: "store", %error,
-                "could not read when this device was unpaired before; the new pairing doesn't depend on it");
-            return Ok(());
+                "could not read when this device was unpaired before; saved the time of its new pairing instead");
+            let paired = serde_json::json!({"paired_at_ms": now_unix_ms()});
+            return know_retirement(tx, peer_pubkey_hex, paired);
         }
     };
     let Some(line) = last_retirements(&entries).remove(peer_pubkey_hex) else {
         return Ok(());
     };
-    let mut known = super::enrollment::read_field(tx, KNOWN_RETIREMENTS)?
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
-    known[peer_pubkey_hex] = line;
-    super::enrollment::write_fields(tx, &[(KNOWN_RETIREMENTS, known)])
+    know_retirement(tx, peer_pubkey_hex, line)
 }
 
 /// What the retirement journal said when this store was opened for serving.
@@ -785,74 +837,116 @@ pub(super) struct StartRetirements {
     /// The devices whose pairing this start ended, each with the name it had here.
     pub(super) unpaired_again: Vec<(PublicKey, String)>,
     pub(super) journal_unreadable: bool,
+    /// Whether devices of an older copy of the store wait until the journal can be read again.
+    pub(super) held_without_journal: bool,
 }
 
 impl FedStore {
-    /// End the pairings that somebody ended here after this store was saved.
+    /// End the pairings that somebody ended here after this store was saved, and hold every
+    /// paired device if the store is another copy than the one used here last.
     ///
     /// The journal lies beside the store and isn't put back with it, so an older copy of the
-    /// store has the row of a device that was unpaired since. Only trust is taken away: a row
-    /// that waits for a pairing stays, because the account made it after the unpairing. The
-    /// journal has the line already, so none is written.
-    pub(super) fn end_retired_pairings(&self) -> Result<StartRetirements, StoreError> {
+    /// store has the row of a device that was unpaired since. Every retirement that the store
+    /// doesn't know takes the saved device away and leaves the mark that makes another computer's
+    /// introduction ask a person first. A row that waits for a pairing stays, because it carries
+    /// no trust. The journal has the line already, so none is written.
+    ///
+    /// A copy also doesn't know which devices the account removed, and the journal doesn't tell.
+    /// So its devices are held as after a trust import. If the journal can't be read either, they
+    /// stay held until it can.
+    pub(super) fn end_retired_pairings(
+        &self,
+        another_copy: bool,
+    ) -> Result<StartRetirements, StoreError> {
         let read = lock_roster_retirement_journal(self.data_dir()).and_then(|mut journal| {
             let entries = read_locked_roster_retirement_journal(&mut journal, self.data_dir())?;
             Ok((journal, entries))
         });
         // The lock is held until the commit, as by every other change of a pairing.
         let (_journal, entries) = match read {
-            Ok(read) => read,
+            Ok((journal, entries)) => (Some(journal), Some(entries)),
             Err(error) => {
                 tracing::warn!(target: "store", %error,
                     "could not read which devices were unpaired here; no pairing is ended for that");
-                return Ok(StartRetirements {
-                    journal_unreadable: true,
-                    ..StartRetirements::default()
-                });
+                (None, None)
             }
         };
-        let retired = last_retirements(&entries);
-        if retired.is_empty() {
-            return Ok(StartRetirements::default());
-        }
+        let journal_unreadable = entries.is_none();
+        let retired = entries.as_deref().map(last_retirements).unwrap_or_default();
         let sql = |error: StoreError| rusqlite::Error::InvalidParameterName(error.to_string());
-        let unpaired_again = with_maybe_write_transaction(self, |tx| {
-            // A row from before this record existed knows no line, so it goes: it is either such
-            // an older copy, or a pairing whose own line was lost, and nothing tells them apart.
-            let known = super::enrollment::read_field(tx, KNOWN_RETIREMENTS)?.unwrap_or_default();
-            let mut ended = Vec::new();
-            for (hex, line) in &retired {
-                let Some(entry) = super::roster::roster_entry_conn(tx, hex)?
-                    .filter(|entry| entry.provenance == Provenance::Local(LocalTrust::Verified))
-                else {
-                    continue;
-                };
-                if known.get(*hex) == Some(line) {
-                    continue;
+        let (unpaired_again, held, held_without_journal) =
+            with_maybe_write_transaction(self, |tx| {
+                // A store from before this record existed knows no line, so its row goes: it is
+                // either such an older copy, or a pairing whose own line was lost, and nothing
+                // tells them apart.
+                let mut known = known_retirements(tx)?;
+                let mut ended = Vec::new();
+                let mut changed = false;
+                for (hex, line) in &retired {
+                    if knows_retirement(known.get(*hex), line) {
+                        continue;
+                    }
+                    changed = true;
+                    known[*hex] = line.clone();
+                    let peer =
+                        PublicKey::from_hex(hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                    let name = super::paired_devices::paired_device_name_conn(tx, peer)?
+                        .map(|name| fed_core::pairing::display_safe(&name))
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or_else(|| peer.fingerprint());
+                    tx.execute(
+                        "INSERT OR IGNORE INTO introduction_marks (device_key, marked_ms)
+                         VALUES (?1, 0)",
+                        [hex],
+                    )?;
+                    delete_saved_device_tx(tx, hex)?;
+                    let Some(entry) = super::roster::roster_entry_conn(tx, hex)?.filter(|entry| {
+                        entry.provenance == Provenance::Local(LocalTrust::Verified)
+                    }) else {
+                        continue;
+                    };
+                    delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;
+                    forget_ledgers_tx(tx, hex).map_err(sql)?;
+                    // An earlier start may have held the device. Nothing is left to hold.
+                    tx.execute(
+                        "DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1",
+                        [hex],
+                    )?;
+                    ended.push((peer, name));
                 }
-                let peer = PublicKey::from_hex(hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let name = super::paired_devices::paired_device_name_conn(tx, peer)?
-                    .map(|name| fed_core::pairing::display_safe(&name))
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| peer.fingerprint());
-                delete_saved_device_tx(tx, hex)?;
-                if is_computer_row(tx, hex)? {
-                    super::introduce::mark_tx(tx, hex, now_unix_ms())?;
+                if changed {
+                    super::enrollment::write_fields(tx, &[(KNOWN_RETIREMENTS, known)])?;
                 }
-                delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;
-                forget_ledgers_tx(tx, hex).map_err(sql)?;
-                ended.push((peer, name));
-            }
-            let changed = !ended.is_empty();
-            Ok((ended, changed))
-        })?;
+                if !journal_unreadable {
+                    changed |= tx.execute(
+                        "DELETE FROM fed_enrollment_state WHERE name = ?1",
+                        [HOLD_NEEDS_JOURNAL],
+                    )? != 0;
+                }
+                let mut held = 0;
+                if another_copy {
+                    changed = true;
+                    hold_paired_devices_tx(tx, sql_integer(now_unix_ms())?)?;
+                    held = held_device_count(tx)?;
+                    if journal_unreadable && held > 0 {
+                        let waits = serde_json::Value::Bool(true);
+                        super::enrollment::write_fields(tx, &[(HOLD_NEEDS_JOURNAL, waits)])?;
+                    }
+                }
+                Ok(((ended, held, hold_needs_journal(tx)?), changed))
+            })?;
         for (peer, name) in &unpaired_again {
             tracing::warn!(target: "store", peer_id = %peer.fingerprint(), name,
                 "this device was unpaired here after the store was saved that is used now; unpaired it again");
         }
+        if held > 0 {
+            tracing::warn!(target: "store", devices = held, journal_unreadable,
+                "another copy of the store was put here, which may not know the latest removals; its paired devices stay refused until the account's registry lists them or they are paired again");
+        }
         Ok(StartRetirements {
             unpaired_again,
-            journal_unreadable: false,
+            journal_unreadable,
+            held_without_journal,
         })
     }
 
@@ -871,6 +965,15 @@ impl FedStore {
     /// Whether this start couldn't read which devices were unpaired here.
     pub fn retirement_journal_unreadable(&self) -> bool {
         self.start_retirements.journal_unreadable
+    }
+
+    /// Whether this start holds devices of an older copy of the store until that journal can be
+    /// read again.
+    pub fn devices_wait_for_retirement_journal(&self) -> bool {
+        self.start_retirements.held_without_journal
+            && self
+                .trust_restore_unconfirmed_keys()
+                .map_or(true, |held| !held.is_empty())
     }
 }
 
@@ -966,14 +1069,7 @@ pub(super) fn delete_roster_row_tx(
     super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(store_error)?;
 
     if let Some(journal) = journal {
-        append_locked_roster_retirement_journal(
-            journal,
-            &RosterJournalEntry::Retire {
-                peer_pubkey_hex: peer_pubkey_hex.to_string(),
-                roster_version_retired: version,
-                retired_at_ms: now_unix_ms(),
-            },
-        )?;
+        append_retirement_tx(transaction, journal, peer_pubkey_hex, version)?;
     }
 
     // Prove the journal append and fsync must occur before the

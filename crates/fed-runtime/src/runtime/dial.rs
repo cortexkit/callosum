@@ -936,7 +936,7 @@ impl ConnectionManager {
                     if !std::mem::replace(&mut self.restore_hold_logged, true) {
                         tracing::warn!(target: "runtime",
                             peer_id = %self.peer().public_key.fingerprint(),
-                            "a peer was restored from a trust backup and stays refused until the account's registry lists it or it is paired again");
+                            "a peer came back with a trust backup or an older copy of the store and stays refused until the account's registry lists it or it is paired again");
                     }
                     self.cancel_pending_connections().await;
                     self.close_active_for_roster(&mut active, &mut dormant)

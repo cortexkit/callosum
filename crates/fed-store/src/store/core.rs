@@ -248,21 +248,30 @@ impl FedStore {
     ///
     /// This is also where unused space goes back to the disk: nothing else has
     /// the store open yet, and no device is waiting for an answer.
+    ///
+    /// If an older copy was put in the store's place, its paired devices are held
+    /// here, before anybody can connect (see `instance`).
     pub fn open_for_serving(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let mut store = Self::open(descriptor)?;
-        store.start_retirements = store.end_retired_pairings()?;
+        // The hold is committed before the file beside the store names this copy.
+        // A crash in between only repeats it.
+        let another_copy = store.is_another_copy()?;
+        store.start_retirements = store.end_retired_pairings(another_copy)?;
         // Dropped answers leave unused space, so this comes before giving it back.
         store.forget_answers_of_removed_peers();
         store.compact();
         let effect_incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
-        with_write_transaction(&store, |conn| {
-            conn.execute(
+        let renamed = with_write_transaction(&store, |tx| {
+            tx.execute(
                 "UPDATE fed_identity SET effect_incarnation = ?1, ledger_epoch = ?2 WHERE id = 0",
                 rusqlite::params![effect_incarnation, ledger_epoch],
             )?;
-            Ok(())
+            store.renew_instance_tx(tx, true)
         })?;
+        if renamed {
+            store.name_only_this_instance();
+        }
         store.effect_incarnation = effect_incarnation;
         store.ledger_epoch = ledger_epoch;
         Ok(store)

@@ -1153,10 +1153,12 @@ and nothing saying it was removed, so without the journal a restore would give
 the retired key its trust back. Do not delete or edit the journal. A re-pair of
 the same key appends its own line, and the last line for each key wins. The
 serving module reads the journal at each start as well, before it lets anybody
-in: a device whose last line is a retirement that its pairing didn't know is
+in: a device whose last line is a retirement that the store doesn't know is
 unpaired again, for example after an older copy of `store.db` was put back. The
 log and health name the device. A journal that can't be read ends no pairing, and
-health says so. Limit:
+health says so. If an older copy of the store was put back as well, its devices
+stay refused until the journal can be read again (see "Restored devices wait for
+the account"). Limit:
 if the whole computer is lost, the journal is restored from the same backup as
 the store and has the same gap; only a store replacement on a surviving
 computer is covered.
@@ -1208,7 +1210,9 @@ opposite restore rules:
 
 Putting a backup copy of `store.db` in place is still unsupported: it brings
 back old audit and trust history even though Connected Devices starts with a
-fresh effect incarnation and ledger epoch.
+fresh effect incarnation and ledger epoch. If it happens all the same, the next
+start notices it and holds the paired devices (see "Restored devices wait for the
+account").
 The only supported restore path is `ck callosum trust export` from the backup,
 followed by `ck callosum trust import` into a fresh store.
 
@@ -1300,6 +1304,23 @@ definitely not signed in to an account (rendezvous is off in its settings, or
 no device sign-in is recorded), no account can have removed anything from it,
 so it releases every restored device and logs each one. A sign-in it cannot
 read, for example because the vault does not answer, keeps the devices held.
+
+The same hold applies if somebody put an older copy of `store.db` in the store's
+place. The store has an id that changes at each start and whenever the account
+removes a device, and `store-instance.json` beside it names the id. A start that
+finds a store with another id holds all of its paired devices and logs how many.
+Without the file, for example at the first start of a version that writes it, the
+start judges nothing. A file that can't be read counts as another copy. Do not
+copy, edit or delete the file. It is only as good as what lies beside the store:
+if the whole folder is put back from a backup, the file and the journal are as old
+as the store, and nothing shows that it's an older copy.
+
+If `roster-retirements.jsonl` can't be read at that start either, nobody knows
+which of these devices you unpaired since. Then the account's list doesn't release
+them, and neither does a start without an account. Mend the journal (`ck callosum
+doctor` names the damaged line) and restart Connected Devices, or pair a device
+again, which releases it at once.
+
 ## Local prefrontal integration
 
 The daemon catalog must register the prefrontal module as `prefrontal`.

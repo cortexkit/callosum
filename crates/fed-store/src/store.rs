@@ -2442,6 +2442,7 @@ pub fn migrations_for_test() -> &'static [Migration] {
 mod migrated_copy;
 
 mod gone_device;
+mod instance;
 mod peer_account;
 mod waiting_card;
 pub use waiting_card::WaitingCard;

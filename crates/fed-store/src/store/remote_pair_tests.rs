@@ -1242,7 +1242,10 @@ fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
         assert_eq!(lines.lines().count(), 2, "{way}");
         let unpairing = format!("{}\n", lines.lines().next().unwrap());
         std::fs::write(&journal, &unpairing).unwrap();
-        let ended = || rig.store.end_retired_pairings().unwrap().unpaired_again;
+        let ended = || {
+            let start = rig.store.end_retired_pairings(false).unwrap();
+            start.unpaired_again
+        };
         assert!(ended().is_empty(), "{way}");
         let entry = rig.store.roster_entry(device).unwrap().unwrap();
         assert!(entry.effective_verified(), "{way}");
