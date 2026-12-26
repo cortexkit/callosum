@@ -71,7 +71,8 @@ struct UnpairOptions {
 }
 
 /// The devices that `computer` added here and that are still paired, as
-/// `--json` lists them. Unpairing the computer doesn't unpair them.
+/// `--json` lists them. Unpairing the computer doesn't unpair them. One that is
+/// blocked just now is still paired, and can count again without anybody's doing.
 fn added_devices(computer: &Value, devices: &[Value]) -> Vec<Value> {
     let added = computer["remote_pairing"]["confirmed_devices"]
         .as_array()
@@ -87,7 +88,7 @@ fn added_devices(computer: &Value, devices: &[Value]) -> Vec<Value> {
             (added.contains(&device["fingerprint"]) || introduced(device))
                 && device["trust"]
                     .as_str()
-                    .is_none_or(|trust| trust == "verified")
+                    .is_none_or(|trust| trust != "tombstoned")
         })
         .map(|device| {
             let fingerprint = device["fingerprint"].as_str().unwrap_or_default();

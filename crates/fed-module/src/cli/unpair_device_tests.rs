@@ -450,9 +450,10 @@ async fn unpairing_a_computer_names_the_devices_that_it_added() {
         ops.calls()
     );
 
-    // One device reads as one.
+    // One device reads as one, also while it's blocked.
     let mut devices = devices_with_added_ones();
     devices[0]["remote_pairing"]["confirmed_devices"] = serde_json::json!([APP_FP]);
+    devices[1]["trust"] = serde_json::json!("suspended");
     let ops = FakeOps::new(devices);
     let (result, _, notices) = run_case(&ops, "Lost laptop", false, false, true, "yes\n").await;
     result.unwrap();
