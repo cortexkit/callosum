@@ -890,6 +890,15 @@ impl FedStore {
                 return Ok((Err(RefusalCode::ClassNotAllowed), false));
             }
             let ended = super::cpair::device_pairing_ended_by_rejoin(tx, device.key)?;
+            let kept = if !ended && super::rendezvous::is_paired_now(tx, &peer_hex)? {
+                Some(super::device_access::KeptAccess::read(
+                    tx,
+                    &peer_hex,
+                    self.incarnation(),
+                )?)
+            } else {
+                None
+            };
             // The device's old row can still name its enrollment in a former
             // account. The same rows are taken over as for a pairing by QR
             // code.
@@ -943,10 +952,10 @@ impl FedStore {
                         name: name.to_owned(),
                         address: None,
                         bind_session: String::new(),
-                        permission_group: window
-                            .profile
-                            .as_ref()
-                            .map(|profile| profile.name.clone()),
+                        permission_group: match kept.as_ref().and_then(|kept| kept.group.clone()) {
+                            Some(group) => group,
+                            None => window.profile.as_ref().map(|profile| profile.name.clone()),
+                        },
                     },
                 )?;
             }
@@ -960,6 +969,9 @@ impl FedStore {
                 VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex(), !without_hold])?;
             audit(tx, window, "granted", false, without_hold, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
+            if let Some(kept) = &kept {
+                kept.write_choices(tx, &peer_hex, &pairing)?;
+            }
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
             tx.execute(
                 "DELETE FROM remote_pair_windows WHERE generation = ?1",
