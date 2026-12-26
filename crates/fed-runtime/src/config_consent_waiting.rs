@@ -48,8 +48,8 @@ const MAX_TEXTS_LEN: usize = 32 * 1024;
 
 const MAX_EARLY_REQUESTS: usize = 16;
 
-/// How long the card of a request that came during the start waits for the daemon
-/// to ask again. The daemon does that within a few minutes.
+/// How long the card of a request that got an error, during the start or later, waits
+/// for the daemon to ask again. The daemon does that within a few minutes.
 const EARLY_KEPT: Duration = Duration::from_secs(600);
 
 /// The members with the display texts, in a request and in a filing.
@@ -224,6 +224,10 @@ struct WaitingState {
     /// The latest request for each plan since the start. The daemon still wants
     /// the cards of these plans.
     asked: HashMap<String, u64>,
+    /// The plans whose latest request got an error, with its time. Their cards can be
+    /// there all the same. The daemon forgets such a request, so it never sends a
+    /// CANCEL for it, and asks again for the plan only if the change still stands.
+    failed: HashMap<String, Instant>,
     /// The plans asked for since the last sweep, whatever became of the requests.
     asked_since_sweep: HashSet<String>,
     open: HashMap<String, OpenRequest>,
@@ -241,7 +245,8 @@ pub(super) struct WaitingCards {
     /// Held while a row and its card change together, so that no request goes
     /// on with a card that is just being withdrawn or replaced.
     changing: tokio::sync::Mutex<()>,
-    /// Approvals couldn't be asked to withdraw a card.
+    /// Approvals couldn't be asked to withdraw a card, or a request got an error and can
+    /// have left one.
     withdrawal_left: Notify,
 }
 
@@ -287,6 +292,7 @@ impl WaitingCards {
         let number = state.last_number;
         state.asked.insert(plan_digest.clone(), number);
         state.asked_since_sweep.insert(plan_digest.clone());
+        state.failed.remove(&plan_digest);
         drop(state);
         Turn {
             cards: Arc::clone(self),
@@ -294,6 +300,28 @@ impl WaitingCards {
             number,
             replaced: CancellationToken::new(),
         }
+    }
+
+    /// The daemon gets an error for this turn's request, so it doesn't count on a card
+    /// any more. Without a new request, the sweep withdraws it after [`EARLY_KEPT`].
+    fn failed(&self, turn: &Turn) {
+        let plan_digest = &turn.plan_digest;
+        let mut state = self.state();
+        if state.asked.get(plan_digest) != Some(&turn.number) {
+            // A newer request for the plan decides about the card.
+            return;
+        }
+        let earlier = state.open.get(plan_digest).map(|open| open.number);
+        if let Some(earlier) = earlier.filter(|number| *number != turn.number) {
+            // An earlier request still waits on this card, and its CANCEL has to
+            // find itself here.
+            state.asked.insert(plan_digest.clone(), earlier);
+            return;
+        }
+        state.asked.remove(plan_digest);
+        state.failed.insert(plan_digest.clone(), Instant::now());
+        drop(state);
+        self.withdrawal_left.notify_one();
     }
 
     /// Run one store operation off the async workers. A failure is logged here.
@@ -408,6 +436,12 @@ impl WaitingCards {
                 replaced: turn.replaced.clone(),
             };
             let mut ended = vec![state.open.insert(turn.plan_digest.clone(), open)];
+            // A later request for the plan can have failed while this one was filing.
+            state
+                .asked
+                .entry(turn.plan_digest.clone())
+                .or_insert(turn.number);
+            state.failed.remove(&turn.plan_digest);
             if let Some(replaces) = &replaces {
                 state.asked.remove(&replaces.plan_digest);
                 ended.push(state.open.remove(&replaces.plan_digest));
@@ -498,17 +532,26 @@ impl WaitingCards {
         early
             .digests()
             .retain(|digest, noted| !asked_again.contains(digest) && noted.elapsed() < EARLY_KEPT);
+        self.state()
+            .failed
+            .retain(|_, noted| noted.elapsed() < EARLY_KEPT);
         let Some(rows) = self.with_store(FedStore::waiting_cards).await else {
             return false;
         };
         let mut done = true;
         for row in rows {
             let _changing = self.changing.lock().await;
-            if self.state().asked.contains_key(&row.plan_digest) {
-                continue;
-            }
-            let came_early = early.digests().contains_key(&row.plan_digest);
-            done &= !came_early && self.let_go(&row).await;
+            let failed_lately = {
+                let state = self.state();
+                if state.asked.contains_key(&row.plan_digest)
+                    || state.open.contains_key(&row.plan_digest)
+                {
+                    continue;
+                }
+                state.failed.contains_key(&row.plan_digest)
+            };
+            let can_come_again = failed_lately || early.digests().contains_key(&row.plan_digest);
+            done &= !can_come_again && self.let_go(&row).await;
         }
         done
     }
@@ -546,8 +589,8 @@ impl ConsentHandler {
     }
 
     /// Withdraw the cards of an earlier process that the daemon doesn't ask for
-    /// within two minutes, and later those whose withdrawal failed or whose request
-    /// came during the start and never again. It runs until it's dropped.
+    /// within two minutes, and later those whose withdrawal failed or whose request got
+    /// an error and never came again. It runs until it's dropped.
     pub async fn withdraw_unclaimed_cards(&self, early: &EarlyRequests) {
         let Some(cards) = &self.waiting else {
             return;
@@ -586,6 +629,8 @@ impl ConsentHandler {
         let Ok(_open) = Arc::clone(&cards.open_requests).try_acquire_owned() else {
             tracing::warn!(target: "consent",
                 "too many waiting settings approval requests; this one cannot be raised");
+            // An earlier process can have filed a card for this plan.
+            cards.failed(&turn);
             return ConsentReply::unavailable("too many waiting settings approval requests");
         };
         let reply = self
@@ -593,6 +638,8 @@ impl ConsentHandler {
             .await;
         if cancel.is_cancelled() {
             cards.spawn_after_cancel(&turn);
+        } else if matches!(reply, ConsentReply::Error { .. }) {
+            cards.failed(&turn);
         }
         reply
     }
@@ -771,8 +818,9 @@ impl ConsentHandler {
         if matches!(filed, Err(FilingFailure::Unconfirmed)) {
             filed = self.file_card(&params).await;
         }
-        // The row stays after a failure: the card may be there all the same, and
-        // the next request for the plan repeats the same filing.
+        // The row stays after a failure: the card may be there all the same. The next
+        // request for the plan repeats the same filing, and without one the sweep
+        // finds the card through its row and withdraws it.
         let filed =
             filed.map_err(|_| ConsentReply::unavailable("the approval card could not be filed"))?;
         card.elicitation_id = Some(filed.elicitation_id);
