@@ -91,20 +91,31 @@ async fn health_summary_names_connection_service_refusal_even_without_peers() {
     );
 }
 
-/// The service was never asked, so it refused nothing, and waiting doesn't help.
+/// The service was never asked, so it refused nothing, and waiting doesn't help. It's a normal
+/// state, as after a sign-out: a lower status would make `ck upgrade` take back the update that
+/// noticed it.
 #[tokio::test]
 async fn health_says_when_only_a_new_sign_in_helps() {
     const SUMMARY: &str =
         "This computer has to sign in to your CortexKit account again; run ck account login --pair";
     let health = Arc::new(HealthState::default());
     health.set_sign_in_again(true);
-    health.set_rendezvous(RendezvousHealth::Refused);
-    assert_health_summary(health.report_async().await, HealthStatus::Failing, SUMMARY);
-    health.set("connected", "established");
-    for status in [RendezvousHealth::Refused, RendezvousHealth::Unreachable] {
-        health.set_rendezvous(status);
-        assert_health_summary(health.report_async().await, HealthStatus::Degraded, SUMMARY);
+    for connected in [false, true] {
+        if connected {
+            health.set("connected", "established");
+        }
+        for status in [RendezvousHealth::Refused, RendezvousHealth::Unreachable] {
+            health.set_rendezvous(status);
+            assert_health_summary(health.report_async().await, HealthStatus::Ok, SUMMARY);
+        }
     }
+    // Another fault still counts, and the sentence gives way to it.
+    health.set("held back", "closed:restore_unconfirmed");
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "1 of 2 paired devices is unavailable",
+    );
     // The person has signed in, and another device has to approve it.
     health.set_rendezvous(RendezvousHealth::WaitingForApproval);
     assert_eq!(health.report_async().await.0, HealthStatus::Ok);
@@ -405,7 +416,7 @@ async fn health_tells_of_the_devices_that_an_older_store_brought_back_without_th
     health.attach_audit_store(&store);
     assert_health_summary(
         health.report_async().await,
-        HealthStatus::Degraded,
+        HealthStatus::Ok,
         "A device that was unpaired here is unpaired again, after an older copy of the device list \
          was put back; the Connected Devices log names it, pair it again if you want it",
     );
@@ -417,14 +428,82 @@ async fn health_tells_of_the_devices_that_an_older_store_brought_back_without_th
         .unwrap();
     assert_ok(&health, "paired again").await;
 
-    assert_eq!(unpaired_again_reason(0), None);
+    assert_eq!(unpaired_again_note(0), None);
     for devices in [1, 2, 1_000] {
-        let line = unpaired_again_reason(devices).unwrap();
+        let line = unpaired_again_note(devices).unwrap();
         assert!(line.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
     }
     for line in [RETIREMENTS_UNREADABLE, DEVICES_WAIT_FOR_RETIREMENTS] {
         assert!(line.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
     }
+}
+
+/// An older copy of the store was put back and the record of unpaired devices is damaged. While
+/// devices are blocked because of that, it's a fault. Without any it's only a note.
+#[tokio::test]
+async fn a_damaged_record_of_unpaired_devices_lowers_the_status_only_if_devices_wait_for_it() {
+    use crate::store::introduce_test_support::{key, machine, Rig};
+    let computer = key(0x0a);
+    for (paired, status, summary) in [
+        (
+            false,
+            HealthStatus::Ok,
+            "The record of the devices you unpaired can't be read; run ck doctor",
+        ),
+        (
+            true,
+            HealthStatus::Degraded,
+            "An older device list was put back and the record of unpaired devices can't be read, so \
+             devices stay blocked; run ck doctor or pair again; another computer has to unpair \
+             this one first",
+        ),
+    ] {
+        let rig = Rig::new(&[computer]);
+        if paired {
+            rig.pair_by_code(computer, &machine(0xa0), false.into());
+        }
+        let copy = rig.copy("health-damaged-record");
+        let record = rig
+            .store()
+            .data_dir()
+            .join(crate::store::ROSTER_RETIREMENTS_JOURNAL);
+        std::fs::write(record, b"no entry\n").unwrap();
+        let store = Arc::new(rig.start_with(&copy));
+        let health = Arc::new(HealthState::default());
+        health.attach_audit_store(&store);
+        assert_health_summary(health.report_async().await, status, summary);
+    }
+}
+
+/// The notes come in their order, two at most, and only when nothing is wrong.
+#[tokio::test]
+async fn health_notes_leave_the_status_alone_and_give_way_to_a_reason() {
+    const PORT: &str =
+        "port 7841 is taken on this computer, so Connected Devices listens on port 7842";
+    let health = Arc::new(HealthState::default());
+    health.set_spare_port(7841, 7842);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Ok,
+        &PORT.replacen('p', "P", 1),
+    );
+    assert_eq!(health.status(), (false, false));
+    health.set_sign_in_again(true);
+    health.set_rendezvous(RendezvousHealth::Unreachable);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Ok,
+        &format!(
+            "This computer has to sign in to your CortexKit account again; \
+             run ck account login --pair; {PORT}"
+        ),
+    );
+    *health.audit_chain_broken.lock().unwrap() = Some(42);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Degraded,
+        "Device activity history could not be verified",
+    );
 }
 
 #[tokio::test]

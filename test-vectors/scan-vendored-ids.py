@@ -3316,6 +3316,26 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },
+    "test-vectors/devices-batch-left-out-v1/README.md": {
+        "sha256": "0b33c66d5c19093feb2ca962349d429c63ca2cd5bc4a408bb2ccb88ee45263df",
+        "source_repo": "callosum (devices-batch-left-out-v1 vectors)",
+        "source_path": "test-vectors/devices-batch-left-out-v1/README.md",
+    },
+    "test-vectors/devices-batch-left-out-v1/SHA256SUMS": {
+        "sha256": "9fec2780e669446c08cc2359abe5df33491d01c23904ea9627c452290a38d7e6",
+        "source_repo": "callosum (devices-batch-left-out-v1 vectors)",
+        "source_path": "test-vectors/devices-batch-left-out-v1/SHA256SUMS",
+    },
+    "test-vectors/devices-batch-left-out-v1/cases.json": {
+        "sha256": "3d0bbc1407d308b87f7ae6e17b440c6591925d5bda9feee1490e9ea59e99559a",
+        "source_repo": "callosum (production-generated devices-batch-left-out-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_batch_left_out_vectors_match_production",
+    },
+    "test-vectors/computer-pairing-ops-v14/cases.json": {
+        "sha256": "18b55d7bcd02015ad69dd2984d0f60895a38b033d1b1bf1c13998eb6c4a5bc28",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
+    },
 }
 
 # Paths that were vendored before the worker moved out. Kept so a re-added

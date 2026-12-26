@@ -94,6 +94,11 @@ impl Selection {
         self.targets.first().map(|t| (t.key, t.generation))
     }
 
+    #[cfg(test)]
+    pub(crate) fn target_keys(&self) -> Vec<PublicKey> {
+        self.targets.iter().map(|t| t.key).collect()
+    }
+
     /// What stays held back on the computers. A computer may have allowed its
     /// sign-ins and keys for the first app when it paired with this one. It
     /// doesn't say so here, so an app's text must be true in both cases.
@@ -472,7 +477,98 @@ pub fn system_name(platform: &str) -> &'static str {
     }
 }
 
+/// Why a connected computer isn't offered when a device is paired with all of
+/// them at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftOut {
+    /// Its version can't take a device from another computer.
+    OlderVersion,
+    /// One question names at most [`MAX_TARGETS`] computers.
+    TooMany,
+}
+
+impl LeftOut {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::OlderVersion => "older_version",
+            Self::TooMany => "too_many",
+        }
+    }
+}
+
 impl RemotePairHub {
+    /// A session with a computer began. `older` is the end of that session if the
+    /// computer's version can't take a device from another one. Such a session
+    /// can have no [`Control`], so nothing else here knows of it.
+    pub(crate) fn computer_connected(&self, computer: PublicKey, older: Option<CancellationToken>) {
+        let mut computers = crate::lock_poison::lock(&self.older_computers);
+        computers.retain(|key, ended| *key != computer && !ended.is_cancelled());
+        if let Some(ended) = older {
+            computers.insert(computer, ended);
+        }
+    }
+
+    /// The connected computers that a device can be paired with at once, and the
+    /// ones left out although they're connected. The batch and the list of
+    /// devices both ask here, so that a person reads beforehand what the batch
+    /// then does. Computers that aren't `wanted` are in neither.
+    fn batch_computers(
+        &self,
+        rows: &[crate::store::PairedDeviceState],
+        wanted: impl Fn(PublicKey) -> bool,
+    ) -> (Vec<Control>, HashMap<PublicKey, LeftOut>) {
+        let paired = |key: PublicKey| {
+            rows.iter().find(|row| {
+                row.key == key
+                    && approved(row)
+                    && row.entry.device_class == Some(DeviceClass::Computer)
+            })
+        };
+        let mut targets: Vec<_> = crate::lock_poison::lock(&self.controls)
+            .values()
+            .filter(|c| {
+                !c.ended.is_cancelled()
+                    && !c.handle.is_closed()
+                    && c.remote_pair
+                    && c.batch_device.is_none()
+                    && wanted(c.key)
+                    && paired(c.key).is_some_and(|row| row.ceremony_counter == c.generation)
+            })
+            .cloned()
+            .collect();
+        targets.sort_unstable_by_key(|c| *c.key.as_bytes());
+        let beyond = targets.split_off(targets.len().min(MAX_TARGETS));
+        let mut left_out: HashMap<_, _> = crate::lock_poison::lock(&self.older_computers)
+            .iter()
+            .filter(|(key, ended)| {
+                !ended.is_cancelled() && wanted(**key) && paired(**key).is_some()
+            })
+            .map(|(key, _)| (*key, LeftOut::OlderVersion))
+            .collect();
+        left_out.extend(beyond.iter().map(|c| (c.key, LeftOut::TooMany)));
+        (targets, left_out)
+    }
+
+    /// The connected computers that a batch would leave out now, and why.
+    pub(crate) fn batch_left_out(
+        &self,
+    ) -> Result<HashMap<PublicKey, LeftOut>, cortexkit_store::StoreError> {
+        // An open list of devices asks every second, and almost always no
+        // computer is left out. The store is read only if one could be.
+        let older = crate::lock_poison::lock(&self.older_computers)
+            .values()
+            .any(|ended| !ended.is_cancelled());
+        let connected = crate::lock_poison::lock(&self.controls)
+            .values()
+            .filter(|c| c.remote_pair)
+            .count();
+        if !older && connected <= MAX_TARGETS {
+            return Ok(HashMap::new());
+        }
+        let rows = self.store.paired_devices_snapshot()?;
+        Ok(self.batch_computers(&rows, |_| true).1)
+    }
+
     /// The device and the connected computers that may add it. With `only`, no
     /// other computer than that one is selected.
     pub(crate) async fn select_batch(
@@ -494,15 +590,6 @@ impl RemotePairHub {
         .ok()
         .and_then(Result::ok)
         .ok_or("fed_not_paired")?;
-        let mut controls: Vec<_> = self
-            .controls
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|c| !c.ended.is_cancelled() && !c.handle.is_closed())
-            .cloned()
-            .collect();
-        controls.sort_unstable_by_key(|c| *c.key.as_bytes());
         let (key, name, class, owner, app) = match params {
             BatchOpenParams::PairedDevice(params) => {
                 let row = rows
@@ -515,13 +602,15 @@ impl RemotePairHub {
                 if row.ceremony_counter == 0 {
                     return Err("fed_not_paired");
                 }
-                let control = controls
-                    .iter()
-                    .find(|c| {
-                        c.key == row.key
+                let control = crate::lock_poison::lock(&self.controls)
+                    .get(&row.key)
+                    .filter(|c| {
+                        !c.ended.is_cancelled()
+                            && !c.handle.is_closed()
                             && c.generation == row.ceremony_counter
                             && c.batch_device.is_some_and(|(actual, _)| actual == class)
                     })
+                    .cloned()
                     .ok_or("fed_device_unavailable")?;
                 if control.batch_device != Some((class, true)) {
                     return Err("fed_limits_unsupported");
@@ -530,7 +619,7 @@ impl RemotePairHub {
                     row.key,
                     safe_name(&control.name, row.key),
                     class,
-                    Owner::Paired(control.clone()),
+                    Owner::Paired(control),
                     None,
                 )
             }
@@ -552,22 +641,9 @@ impl RemotePairHub {
                 )
             }
         };
-        let targets = controls
-            .into_iter()
-            .filter(|c| {
-                c.key != key
-                    && only.is_none_or(|only| c.key == only)
-                    && c.remote_pair
-                    && c.batch_device.is_none()
-                    && rows.iter().any(|row| {
-                        row.key == c.key
-                            && row.ceremony_counter == c.generation
-                            && approved(row)
-                            && row.entry.device_class == Some(DeviceClass::Computer)
-                    })
-            })
-            .take(MAX_TARGETS)
-            .collect();
+        let (targets, _) = self.batch_computers(&rows, |computer| {
+            computer != key && only.is_none_or(|only| computer == only)
+        });
         let class_label = match class {
             wire::Class::Phone => b::Class::Phone,
             wire::Class::App => b::Class::App,

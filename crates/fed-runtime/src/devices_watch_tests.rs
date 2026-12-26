@@ -849,6 +849,56 @@ async fn devices_local_network_vectors_match_production() {
     }
 }
 
+/// The published sample of a computer's `batch_left_out`. A watch sends the row
+/// again when the member comes and when it goes.
+#[tokio::test]
+async fn devices_batch_left_out_vectors_match_production() {
+    let fixture = local_network_fixture();
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 2);
+    entry.device_class = Some(DeviceClass::Computer);
+    fixture.runtime.publish_roster_entry_startup(peer, entry);
+    pair_in_store(&fixture, peer, "computer");
+    fixture.shared.health.set_connected_for_tests(peer);
+    let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
+    let mut notice = async || {
+        let notice = tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .expect("each change sends a snapshot")
+            .unwrap();
+        let mut notice = local_network_sample(&notice);
+        notice["devices"][0]["name"] = json!("Studio computer");
+        notice
+    };
+    let offered = notice().await;
+    let hub = fixture.shared.remote_pairing.get().unwrap();
+    let session = CancellationToken::new();
+    hub.computer_connected(peer, Some(session.clone()));
+    let older = notice().await;
+    let mut expected = offered.clone();
+    expected["devices"][0]["batch_left_out"] = json!("older_version");
+    assert_eq!(older, expected, "only the member comes");
+    session.cancel();
+    assert_eq!(notice().await, offered, "only the member goes away");
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+
+    let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+    let cases = json!({"cases": [
+        {"name": "older_version", "request": request, "reply": older},
+    ]});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("DEVICES_BATCH_LEFT_OUT_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/devices-batch-left-out-v1/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
+
 /// Pair the fixture's device in the store too, where the inventory reads the facts of a pairing.
 fn pair_in_store(fixture: &InventoryFixture, peer: PublicKey, class: &str) -> i64 {
     let store = &fixture.shared.store;

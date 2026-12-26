@@ -952,20 +952,64 @@ async fn add_all_interrupt_cancels_its_batch_and_keeps_reported_grants() {
     }
 }
 
+/// What the batch leaves out is said before the question, and a computer that
+/// can't take a device at all isn't mentioned.
+#[test]
+fn add_all_names_the_computers_that_are_left_out_now() {
+    let row = |name: &str, tunnel: &str, left_out: Option<&str>| {
+        let mut row = json!({"fingerprint": TARGET, "name": name, "device_class": "computer",
+            "trust": "verified", "tunnel": tunnel});
+        if let Some(reason) = left_out {
+            row["batch_left_out"] = json!(reason);
+        }
+        row
+    };
+    let ready = row("studio", "established", None);
+    let laptop = row("laptop", "away", None);
+    let mini = row("mini", "established", Some("older_version"));
+    let server = row("server", "established", Some("too_many"));
+    let mut phone = row("Pocket", "away", None);
+    phone["device_class"] = json!("phone");
+    let mut suspended = row("old", "away", None);
+    suspended["trust"] = json!("suspended");
+    let restored = row("restored", "closed:restore_unconfirmed", None);
+    // A reason of a later version isn't guessed at.
+    let unknown = row("new", "established", Some("something_new"));
+    let nothing = [ready.clone(), phone, suspended, restored, unknown];
+    assert_eq!(not_now(&nothing), None);
+    for (left_out, line) in [
+        (
+            vec![laptop.clone(), mini.clone()],
+            "Not now: laptop (off), mini (needs an update). Run this again when they're on.",
+        ),
+        (
+            vec![laptop],
+            "Not now: laptop (off). Run this again when it's on.",
+        ),
+        (
+            vec![mini],
+            "Not now: mini (needs an update). Run this again when it's updated.",
+        ),
+        (
+            vec![server],
+            "Not now: server (too many at once). One question names at most 16 computers. Use `ck callosum remote-pair add <computer> <device>` for the others.",
+        ),
+    ] {
+        let devices: Vec<_> = nothing.iter().cloned().chain(left_out).collect();
+        assert_eq!(not_now(&devices).as_deref(), Some(line));
+    }
+}
+
 /// Ctrl-C while the batch is still being opened waits for the daemon's reply,
 /// then cancels the batch it names.
 #[tokio::test]
 async fn add_all_interrupt_during_open_cancels_the_opened_batch() {
     let (ops, mut daemon) = daemon("remote-cli-add-all-open-interrupt").await;
     let (mut input, _typed, signal) = channels(Duration::from_millis(500));
+    let mut inventory = paired_inventory();
+    inventory["devices"][0]["tunnel"] = json!("away");
     let script = async {
-        respond(
-            &mut daemon,
-            "callosum.devices_read",
-            json!({}),
-            paired_inventory(),
-        )
-        .await;
+        respond(&mut daemon, "callosum.devices_read", json!({}), inventory).await;
         let open = request(
             &mut daemon,
             "callosum.remote_pairing_batch_open",
@@ -1002,6 +1046,10 @@ async fn add_all_interrupt_during_open_cancels_the_opened_batch() {
     .unwrap();
     assert_eq!(result.unwrap_err().exit_code, EXIT_UNVERIFIED);
     let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.starts_with("Not now: Build box (off). Run this again when it's on.\n"),
+        "{output}"
+    );
     assert!(
         output.contains(&format!("Cancelling batch {BATCH}")),
         "{output}"

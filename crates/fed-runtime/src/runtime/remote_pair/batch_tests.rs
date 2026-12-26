@@ -983,6 +983,33 @@ async fn remote_pair_batch_caps_and_subscribe_negotiation() {
     for _ in 0..17 {
         targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), "Test computer").await);
     }
+
+    // The list of devices names exactly the connected computers that the batch
+    // leaves out.
+    use batch::LeftOut;
+    let mut keys: Vec<_> = targets.iter().map(|t| t.control.key).collect();
+    keys.sort_unstable_by_key(|key| *key.as_bytes());
+    let offered: Vec<_> = rig
+        .hub
+        .select_batch(&params(&d), None, None)
+        .await
+        .unwrap()
+        .target_keys();
+    assert_eq!(offered, keys[..16]);
+    let [older, unpaired] = [(); 2].map(|()| DeviceKeypair::generate().unwrap().public());
+    class(&rig, older, "computer");
+    let ended = CancellationToken::new();
+    for computer in [older, unpaired] {
+        rig.hub.computer_connected(computer, Some(ended.clone()));
+    }
+    let too_many = (keys[16], LeftOut::TooMany);
+    assert_eq!(
+        rig.hub.batch_left_out().unwrap(),
+        HashMap::from([too_many, (older, LeftOut::OlderVersion)])
+    );
+    ended.cancel();
+    assert_eq!(rig.hub.batch_left_out().unwrap(), HashMap::from([too_many]));
+
     for _ in 0..3 {
         let batch = start(&rig, &d, true).await;
         assert_eq!(open_reply(&batch).targets.len(), 16);

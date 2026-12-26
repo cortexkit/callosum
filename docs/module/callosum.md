@@ -165,10 +165,13 @@ Alfonso and your other computers to this computer:
 
 ```text
 Let "Ada's laptop" also add your phones, Alfonso and your other computers to this computer?
+This computer is then also paired with the other computers of "Ada's laptop", if it has any.
 You need this to use this computer from Alfonso there, and to confirm things for it. [y/n]:
 ```
 
-If you answer `n`, the computers still pair, but the other one can't add any
+The second line is there only if this computer has no other computers yet. If it has
+some, the command lists them instead, because the other computer is paired with them,
+too. If you answer `n`, the computers still pair, but the other one can't add any
 device here. To answer in advance, add `--allow` or `--no-allow` to the command.
 
 At the end, verify it's you when this computer asks. That question repeats what
@@ -730,6 +733,15 @@ module, phone, and result in the audit log, but not the prompt or signature.
   removed from your account since is trusted again while that version runs. The
   next update notices it at its first start. Until then, look at your list of
   paired devices after an undo.
+- **After an undo, a computer that you signed in since the update isn't connected to
+  your account.** Update again. Connected Devices then says what to do.
+- **After an undo on a signed-out computer that has paired devices, the CortexKit app
+  can take the next update back.** Sign in first with `ck account login --pair`, then
+  update.
+- **`ck account login --pair` can say that this computer is already enrolled**, if
+  `ck account` is an older version. Take the computer's account key out first: run
+  `ck account devices list`, then `ck account devices remove <key ID>`. Then run
+  `ck account login --pair` again.
 - **A backup of the whole folder isn't recognized as older.** The check compares
   the store with files beside it. If they are put back together with it, nothing
   shows what you unpaired or removed since.
@@ -768,7 +780,9 @@ numeric IP address and port, for example `192.168.1.20:7841` or `[::]:7841`.
 Leave it empty to dial out only: devices then reach this computer only through
 the relay. Connected Devices reserves the port when it starts, but accepts
 connections only once a device is paired or a QR code is open for pairing.
-Allow inbound TCP on the port if a firewall blocks it. If no port is free, or a
+Allow inbound TCP on the port if a firewall blocks it. If Connected Devices took
+another port than 7841, its [health](#health) names it, and the firewall rule has to
+name that port, too. If no port is free, or a
 port that you chose is busy or can't be opened, Connected Devices still starts
 and uses the relay only, and its health names the address. Applies after
 Connected Devices restarts.
@@ -964,6 +978,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   pairing of that class. Clearing it disables remote pairing for that class.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
+- `ck callosum remote-pair add-all <device>`: adds a phone or desktop app that's
+  paired with this computer to your other computers. First it names those that it
+  has to leave out, because they're off or need an update.
 - `ck callosum vault-hold clear <device>`: lets a phone or desktop app added
   through another computer use this computer's Credential Vault.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
@@ -1028,7 +1045,9 @@ You can also run each command as `ck-callosum <command>`, for example when
 
 Connected Devices reports its health to the CortexKit service as `ok`,
 `degraded` or `failing`, with a one-line summary. It gives the most important
-reasons, separated by `;`. The reasons are:
+reasons, separated by `;`. Some sentences are only news, or ask you for something
+while everything works. They are marked as normal (`ok`) here, and the summary shows
+them only if there is no other reason. The sentences are:
 
 - **Waiting for the vault to load this computer's identity.** The vault isn't
   reachable yet, so Connected Devices can't load its key. Only health is
@@ -1071,12 +1090,12 @@ reasons, separated by `;`. The reasons are:
   device list was put back** (or several devices). Connected Devices started with an
   older copy of its store, for example after `ck upgrade --undo`. The copy still had a
   device that you unpaired since, so it was unpaired again. The log names it. If you
-  want it back, pair it again. The reason clears then, or when Connected Devices next
-  starts.
+  want it back, pair it again. This is normal (`ok`). The sentence goes away then, or
+  when Connected Devices next starts.
 - **The record of the devices you unpaired can't be read.** Connected Devices
   couldn't read `roster-retirements.jsonl` beside its store. Your paired devices
-  work as before. Run `ck doctor`, because the record is needed if an
-  older copy of the store is ever put back.
+  work as before, so this is normal (`ok`). Run `ck doctor` all the same, because the
+  record is needed if an older copy of the store is ever put back.
 - **An older device list was put back and the record of unpaired devices can't be
   read, so devices stay blocked.** Nobody can tell which of these
   devices you had unpaired. Run `ck doctor`, mend the record and restart
@@ -1084,8 +1103,13 @@ reasons, separated by `;`. The reasons are:
   computer, unpair this one on it, then pair the two again.
 - **This computer has to sign in to your CortexKit account again.** Only half of its
   sign-in is left, for example because its paired devices were restored from a backup
-  on a new computer, or because an older copy of the store was put back. Run
-  `ck account login --pair`.
+  on a new computer, or because an older copy of the store was put back. This is a
+  normal signed-out state (`ok`). Run `ck account login --pair`.
+- **Port 7841 is taken on this computer, so Connected Devices listens on port 7842**
+  (or another one up to 7850). Another program had the default port when Connected
+  Devices started, for example the CortexKit of another person who uses this computer.
+  This is normal (`ok`): your devices learn the port by themselves. If you have a
+  firewall rule for Connected Devices, it has to name the port in the sentence.
 - **Another computer uses this computer's CortexKit identity, for example because its
   home folder was copied to a new computer.** Your account keeps one connection for
   each computer, and another one has taken this computer's place twice within an hour.

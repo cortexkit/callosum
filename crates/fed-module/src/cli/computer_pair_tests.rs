@@ -236,17 +236,20 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
     });
     let (json, lines) = hub_show(&inventory);
     assert_eq!(json, serde_json::json!({"hub": null}));
-    assert_eq!(lines[0], "pair with Workshop to reach the hub");
+    assert_eq!(
+        lines[0],
+        "Pair with Workshop again, or run `ck hub move <this computer>`."
+    );
     assert!(lines[1].starts_with("Hub conflict: Other's computer chose"));
     assert!(lines[2].ends_with(&format!("ck hub join {}", "22".repeat(16))));
     assert!(lines[3].ends_with(&format!("ck hub join {}", "11".repeat(16))));
 
     let mut inventory = inventory;
     for (reason, advice) in [
-        ("never_paired", "pair with Workshop to reach the hub"),
+        ("never_paired", "Pair with Workshop again, or run `ck hub move <this computer>`."),
         ("unpaired", "Pair with Workshop again, or run `ck hub move <this computer>`."),
         ("removed", "Your main computer Workshop was removed from your account. Run `ck hub move <this computer>`."),
-        ("future_reason", "pair with Workshop to reach the hub"),
+        ("future_reason", "Pair with Workshop again, or run `ck hub move <this computer>`."),
     ] {
         inventory["unpaired_hub"]["reason"] = reason.into();
         let (body, shown) = hub_show(&inventory);
@@ -1085,7 +1088,7 @@ async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
     assert_eq!(next.await, None, "the input was closed");
 }
 
-const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
+const ADD_DEVICES: &str = "Let \"Build box\" also add your phones, Alfonso and your other computers to this computer?\nThis computer is then also paired with the other computers of \"Build box\", if it has any.\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
 
 /// Run the ceremony with these typed lines, after which the input is closed.
 /// Returns the confirmations sent and the output.
@@ -1165,6 +1168,14 @@ async fn pair_computer_sends_both_answers_in_one_request() {
         assert_eq!(
             output.matches(ADD_DEVICES).count(),
             usize::from(asked),
+            "{case}: {output}"
+        );
+        // With the answer given in advance, it stands above the only question.
+        assert_eq!(
+            output.contains(
+                "same code.\nThis computer is then also paired with the other computers of \"Build box\", if it has any.\nDo they match?"
+            ),
+            allow == Some(true),
             "{case}: {output}"
         );
         assert_eq!(
@@ -1248,6 +1259,9 @@ fn a_finished_pairing_says_which_other_computers_follow() {
         "\n\"laptop\" is then also paired with your other computers: server, mini."
     );
     assert_eq!(also_pairs("laptop", &[]), "");
+    // A computer with others isn't the new one of the two.
+    assert_eq!(comes_with_it("laptop", &others, true), "");
+    assert_eq!(comes_with_it("laptop", &[], false), "");
 }
 
 #[test]

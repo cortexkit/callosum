@@ -247,7 +247,8 @@ pub(crate) async fn pair_computer(
                         question = Some(Question::AddDevices);
                         write!(
                             output,
-                            "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: "
+                            "Let \"{name}\" also add your phones, Alfonso and your other computers to this computer?{}\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ",
+                            comes_with_it(&name, &others, true),
                         )
                         .map_err(io)?;
                         output.flush().map_err(io)?;
@@ -293,9 +294,10 @@ pub(crate) async fn pair_computer(
                 asked = true;
                 writeln!(
                     output,
-                    "Code: {}\nCheck that the other computer shows the same code.{shares_after}{}",
+                    "Code: {}\nCheck that the other computer shows the same code.{shares_after}{}{}",
                     event["code"].as_str().unwrap_or_default(),
                     also_pairs(&name, &others),
+                    comes_with_it(&name, &others, allow == Some(true)),
                 )
                 .map_err(io)?;
                 write!(output, "Do they match? [y/n]: ").map_err(io)?;
@@ -307,9 +309,10 @@ pub(crate) async fn pair_computer(
                     asked = true;
                     write!(
                         output,
-                        "Code: {}{shares_after}{}\nDo they match? [y/n]: ",
+                        "Code: {}{shares_after}{}{}\nDo they match? [y/n]: ",
                         event["code"].as_str().unwrap_or_default(),
                         also_pairs(&name, &others),
+                        comes_with_it(&name, &others, allow == Some(true)),
                     )
                     .map_err(io)?;
                     output.flush().map_err(io)?;
@@ -464,6 +467,17 @@ fn also_pairs(name: &str, others: &[Value]) -> String {
         "\n\"{name}\" is then also paired with your other computers: {}.",
         names(others)
     )
+}
+
+/// What the permission to add computers means right after this pairing, if this
+/// computer has no other computers yet: `name` then introduces its own ones to it.
+/// Only `name` knows whether it has any.
+fn comes_with_it(name: &str, others: &[Value], may_add_computers: bool) -> String {
+    if may_add_computers && others.is_empty() {
+        format!("\nThis computer is then also paired with the other computers of \"{name}\", if it has any.")
+    } else {
+        String::new()
+    }
 }
 
 /// Which of this computer's other computers get the new one now, and which are
@@ -961,8 +975,10 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
         let name = fed_core::pairing::display_safe(name);
         lines.push(match unpaired["reason"].as_str() {
             Some("removed") => format!("Your main computer {name} was removed from your account. Run `ck hub move <this computer>`."),
-            Some("unpaired") => format!("Pair with {name} again, or run `ck hub move <this computer>`."),
-            _ => format!("pair with {name} to reach the hub"),
+            // Both ways out are right for a computer that was never paired, too. The record of
+            // unpairings began with a later version, so a main computer that was unpaired before
+            // that also counts as never paired.
+            _ => format!("Pair with {name} again, or run `ck hub move <this computer>`."),
         });
     }
     for device in hub_choices(inventory) {

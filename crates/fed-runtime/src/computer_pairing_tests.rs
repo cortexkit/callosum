@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v13";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v14";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1355,15 +1355,13 @@ impl crate::kept_yes::SafetyLevels for SameLevel {
     }
 }
 
-/// The confirmation that names Alfonso, and the refusals of the two steps that
-/// can run on its yes.
-async fn alfonso_cases() -> Vec<Case> {
-    use crate::remote_pair_runtime::{approval_key, RemotePairHub};
-    use base64::{engine::general_purpose::STANDARD, Engine};
+/// How the published samples name a caller on the route of the installed Alfonso.
+const STAMPED: &str = "operator_app:alfonso-desktop";
 
+/// An account that also has the app `app`.
+fn account_with_alfonso(app: PublicKey) -> Fixture {
     let f = Fixture::new();
     synced_registry(&f);
-    let app = key(0x99);
     let binding = f.store.qr_account_binding().unwrap().unwrap();
     let row = |key| (key, &[][..], None, None, false);
     f.store
@@ -1391,6 +1389,82 @@ async fn alfonso_cases() -> Vec<Case> {
             [app.to_hex(), f.phone.to_hex()],
         )
         .unwrap();
+    f
+}
+
+fn approval_key_text(seed: u8) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes())
+}
+
+/// One yes to Alfonso and to the other computer adding computers here.
+async fn alfonso_allows_introductions_case() -> Case {
+    let app = key(0x99);
+    let f = account_with_alfonso(app);
+    let hub = ceremony_hub(&f);
+    let id = hub.open(available()).unwrap().id;
+    let answer = hub.test_offer_answer(id);
+    hub.test_publish(
+        id,
+        WatchState::Code {
+            code: "082 917".into(),
+            confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+            also_pairs: vec![],
+        },
+    );
+    let mut request = confirm_request(id, true);
+    request["params"]["allow_introductions"] = json!(true);
+    request["params"]["app"] =
+        json!({"device_key": app.to_hex(), "approval_key": approval_key_text(5)});
+    let mut shown = String::new();
+    let outcome = confirm(
+        Some(&hub),
+        Some(&direct()),
+        &request,
+        Some(AppRoute::new(
+            (7, 3),
+            tokio_util::sync::CancellationToken::new(),
+        )),
+        |summary| {
+            shown = summary;
+            std::future::ready(Ok(()))
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        shown.contains("It may add other computers here that share like it."),
+        "{shown}"
+    );
+    assert_eq!(
+        answer.await.unwrap(),
+        OperatorAnswer::Match {
+            confirmed_with: "prompt",
+            allows: crate::store::PairingAllows {
+                remote_pairing: false,
+                introductions: true,
+            },
+        }
+    );
+    let mut case = outcome_case(
+        "computer_confirm_app_and_introductions",
+        &direct(),
+        request,
+        outcome,
+    );
+    case.caller = STAMPED;
+    case
+}
+
+/// The confirmation that names Alfonso, and the refusals of what can run on its
+/// yes: adding Alfonso to the other computer, and confirming its approval key there.
+async fn alfonso_cases() -> Vec<Case> {
+    use crate::remote_pair_runtime::{approval_key, RemotePairHub};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let app = key(0x99);
+    let f = account_with_alfonso(app);
     let hub = ceremony_hub(&f);
     let window = hub.open(available()).unwrap();
     let id = window.id;
@@ -1406,10 +1480,6 @@ async fn alfonso_cases() -> Vec<Case> {
 
     let ended = tokio_util::sync::CancellationToken::new();
     let route = || AppRoute::new((7, 3), ended.clone());
-    let approval_key = |seed: u8| {
-        let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
-        STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes())
-    };
     let named = |key: PublicKey, approval_key: String| json!({"device_key": key.to_hex(), "approval_key": approval_key});
     let with_app = |app: Value| {
         let mut request = confirm_request(id, true);
@@ -1422,9 +1492,7 @@ async fn alfonso_cases() -> Vec<Case> {
         case.caller = caller;
         cases.push(case);
     };
-    const STAMPED: &str = "operator_app:alfonso-desktop";
-
-    let good = with_app(named(app, approval_key(5)));
+    let good = with_app(named(app, approval_key_text(5)));
     let mut no_match = good.clone();
     no_match["params"]["match"] = json!(false);
     let mut too_long = good.clone();
@@ -1445,12 +1513,12 @@ async fn alfonso_cases() -> Vec<Case> {
         (
             "computer_confirm_app_not_in_account",
             STAMPED,
-            with_app(named(key(0x98), approval_key(5))),
+            with_app(named(key(0x98), approval_key_text(5))),
         ),
         (
             "computer_confirm_app_is_a_phone",
             STAMPED,
-            with_app(named(f.phone, approval_key(5))),
+            with_app(named(f.phone, approval_key_text(5))),
         ),
         ("computer_confirm_app_question_too_long", STAMPED, too_long),
         ("computer_confirm_app_success", STAMPED, good),
@@ -1512,7 +1580,7 @@ async fn alfonso_cases() -> Vec<Case> {
             outcome,
         );
         let params = json!({"computer": available().fingerprint(), "device_key": app.to_hex(),
-            "approval_key": approval_key(5), "window_id": window_id});
+            "approval_key": approval_key_text(5), "window_id": window_id});
         let outcome = approval_key::confirm(
             Some(&remote),
             Some(ended.clone()),
@@ -1861,11 +1929,12 @@ async fn generated_cases() -> String {
     cases.extend(machine_already_paired_cases().await);
     cases.extend(account_online_cases().await);
     cases.push(copy_of_this_computer_case().await);
+    cases.push(alfonso_allows_introductions_case().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v13",
+            version: "computer-pairing-ops-v14",
             cases,
         })
         .unwrap()
@@ -1947,11 +2016,12 @@ async fn vectors_match_production() {
         let document: Value = serde_json::from_slice(&bytes).unwrap();
         document["cases"].as_array().unwrap().clone()
     };
-    let (v9, v10, v11, v12) = (
+    let (v9, v10, v11, v12, v13) = (
         published("v9"),
         published("v10"),
         published("v11"),
         published("v12"),
+        published("v13"),
     );
     assert_eq!(v9.len(), v5.len() + 2);
     assert_eq!(v10.len(), v9.len() + 11);
@@ -1972,9 +2042,27 @@ async fn vectors_match_production() {
         v11[..],
         "v12 only adds cases to the end of v11"
     );
-    assert_eq!(cases.len(), v12.len() + 1);
+    assert_eq!(cases.len(), v13.len() + 1);
+    // Since version 14 of the samples, the reply of an opened window has one more member.
+    let mut like_v13 = cases[..v13.len()].to_vec();
+    let opened = like_v13
+        .iter_mut()
+        .find(|case| case["id"] == "computer_open_success")
+        .unwrap();
+    assert_eq!(
+        opened["reply"]
+            .as_object_mut()
+            .unwrap()
+            .remove("app_may_allow_introductions"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        like_v13, v13,
+        "v14 adds one member and one case to the end of v13"
+    );
+    assert_eq!(v13.len(), v12.len() + 1);
     // Since v13 the first yes gives the second person the whole time again.
-    let mut like_v12 = cases[..v12.len()].to_vec();
+    let mut like_v12 = v13[..v12.len()].to_vec();
     let watch = like_v12
         .iter_mut()
         .find(|case| case["id"] == "watch_live_to_paired")
@@ -2036,7 +2124,7 @@ async fn vectors_match_production() {
 
 #[test]
 fn vector_checksums() {
-    for version in ["v10", "v11", "v12", "v13"] {
+    for version in ["v10", "v11", "v12", "v13", "v14"] {
         check_vector_checksums(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../test-vectors/computer-pairing-ops-{version}")),
@@ -2387,11 +2475,74 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
     );
 }
 
+/// The computers that come along are named by their number, if there's room for
+/// it beside the rest and the whole name.
+#[test]
+fn the_question_says_how_many_other_computers_come_along_if_it_fits() {
+    let ask =
+        |name: &str, also, others| question(name, "0123456789abcdef", "482 913", also, others);
+    assert_eq!(
+        ask("studio", AlsoAllows::Nothing, 1),
+        "Pair this computer with \"studio\" (key 0123 4567)? It's then also paired with your other computer. Only if both computers show the code 482 913."
+    );
+    // The number gives way, and the name stays whole.
+    let long = "n".repeat(70);
+    let asked = ask(&long, AlsoAllows::Nothing, 2);
+    assert_eq!(asked, ask(&long, AlsoAllows::Nothing, 0));
+    assert!(asked.contains(&long) && asked.chars().count() <= 200);
+}
+
+/// The number comes from this computer's paired computers.
+#[tokio::test]
+async fn the_confirmation_counts_the_computers_that_come_along() {
+    use crate::store::introduce_test_support::{machine, Rig};
+    let (first, new) = (key(0x0a), key(0x0b));
+    for (paired, says) in [(false, false), (true, true)] {
+        let rig = Rig::new(&[first, new]);
+        if paired {
+            rig.pair_by_code(first, &machine(0xa0), false.into());
+        }
+        let hub = ceremony_hub(&rig.fixture);
+        let id = hub.open(new).unwrap().id;
+        let _answer = hub.test_offer_answer(id);
+        hub.test_publish(
+            id,
+            WatchState::Code {
+                code: "082 917".into(),
+                confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+                also_pairs: vec![],
+            },
+        );
+        let mut shown = String::new();
+        let outcome = confirm(
+            Some(&hub),
+            Some(&direct()),
+            &confirm_request(id, true),
+            None,
+            |summary| {
+                shown = summary;
+                std::future::ready(Ok(()))
+            },
+            std::future::pending(),
+        )
+        .await;
+        assert!(
+            matches!(outcome, HandlerOutcome::Response(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            shown.contains("It's then also paired with your other computer."),
+            says,
+            "{shown}"
+        );
+    }
+}
+
 /// A yes allows exactly what the question says, and the condition with the
 /// digits is the last thing that a person reads before answering.
 #[test]
 fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
-    let ask = |name: &str, also| question(name, "0123456789abcdef", "482 913", also);
+    let ask = |name: &str, also| question(name, "0123456789abcdef", "482 913", also, 0);
     for (also, text) in [
         (
             AlsoAllows::Nothing,
@@ -2402,18 +2553,26 @@ fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
             "Pair this computer with \"NAME\" (key 0123 4567)? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show 482 913.",
         ),
         (
-            AlsoAllows::Alfonso { answers_confirmations: false },
+            AlsoAllows::Alfonso { answers_confirmations: false, adds_computers: false },
             "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can then use it. Only if both computers show the code 482 913.",
         ),
         (
-            AlsoAllows::Alfonso { answers_confirmations: true },
+            AlsoAllows::Alfonso { answers_confirmations: true, adds_computers: false },
             "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can then use it and answer its confirmations. Only if both computers show the code 482 913.",
+        ),
+        (
+            AlsoAllows::Alfonso { answers_confirmations: false, adds_computers: true },
+            "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can use it. It may add other computers here that share like it. Only if both show 482 913.",
+        ),
+        (
+            AlsoAllows::Alfonso { answers_confirmations: true, adds_computers: true },
+            "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can use it and answer its confirmations. It may add other computers here that share like it. Only if both show 482 913.",
         ),
     ] {
         assert_eq!(ask("Ada", also), text.replace("NAME", "Ada"));
         // Every question keeps room for a name that a person recognises.
         let room = 200 - text.chars().count() + "NAME".len();
-        assert!(room >= 25, "{text}");
+        assert!(room >= 12, "{text}");
         let fits = "ä".repeat(room);
         assert_eq!(ask(&fits, also), text.replace("NAME", &fits));
         assert_eq!(ask(&fits, also).chars().count(), 200);

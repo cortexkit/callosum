@@ -228,8 +228,8 @@ fn peer_exposure_classes(
 }
 
 pub fn load_own_public_key(store: Option<PathBuf>) -> Result<PublicKey, CliError> {
-    let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not find Connected Devices' store; pass --store or set FED_STORE_PATH and start callosum once"))?;
-    crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start callosum once or select its store with --store/FED_STORE_PATH", store.display())))
+    let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not find Connected Devices' store; pass --store or set FED_STORE_PATH and start Connected Devices once"))?;
+    crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start Connected Devices once or select its store with --store/FED_STORE_PATH", store.display())))
 }
 
 /// Replace `path` with an owner-only file staged beside it. When `path` is a
