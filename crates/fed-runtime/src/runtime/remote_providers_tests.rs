@@ -636,7 +636,7 @@ async fn remote_providers_tells_an_unknown_module_list_from_an_empty_one() {
     restarted.teardown_providers().await;
     assert_eq!(row().await, unknown);
 
-    // A computer that is paired while the service runs doesn't take the answer away. It
+    // Pairing a computer while the service runs doesn't make the list "not ready" again. It
     // has never sent a list, and then one that this version doesn't accept.
     store.delete_peer_catalog(peer_key).unwrap();
     for stored in [None, Some(b"not a list")] {

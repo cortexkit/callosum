@@ -650,7 +650,8 @@ async fn deferred_device_policy_reports_health_until_the_store_update_applies() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// A person who hears "declined" pairs again, so only a look into the store may say it.
+/// A person who hears "declined" pairs again, so only a successful look into the store may
+/// say that the pairing was withdrawn.
 #[tokio::test]
 async fn a_pairing_counts_as_withdrawn_only_if_the_store_says_so() {
     let (root, shared) = catalog_test_shared("grant-publication-unreadable", Vec::new());
