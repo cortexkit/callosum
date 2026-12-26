@@ -167,10 +167,14 @@ const ANSWER_GRACE: Duration = Duration::from_secs(5);
 const PROVIDER_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 const PROVIDER_SESSION_LOSS_STOP_BUDGET: Duration = Duration::from_secs(2);
 const PROVIDER_FORCE_CANCEL_SETTLE_BUDGET: Duration = Duration::from_secs(1);
-/// Three retries at 250 ms, 500 ms, and 1 s cover ordinary loopback daemon
-/// readiness races while limiting a failed catalog to 1.75 s of extra work.
+/// A failed registration of a peer's modules is tried again after 250 ms, and
+/// the pause doubles up to a minute. The peer sends its list again only when it
+/// changes, so nobody else would try.
 const PROVIDER_RECONCILE_RETRY_INITIAL: Duration = Duration::from_millis(250);
-const PROVIDER_RECONCILE_RETRY_ATTEMPTS: usize = 3;
+const PROVIDER_RECONCILE_RETRY_CAP: Duration = Duration::from_secs(60);
+/// The first three retries cover ordinary loopback daemon readiness races. A
+/// failure after them is an error in the log, once for each list.
+const PROVIDER_RECONCILE_QUIET_RETRIES: usize = 3;
 const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = crate::backoff::EXPOSURE_RECOVERY.initial;
@@ -1889,8 +1893,14 @@ struct ProviderRetryOwner {
 }
 
 enum ProviderReconcileWorkerStep {
-    Wait(tokio::time::Instant),
-    Run { token: u64 },
+    Wait {
+        until: tokio::time::Instant,
+        token: u64,
+        session_generation: u64,
+    },
+    Run {
+        token: u64,
+    },
 }
 
 // Counts catalog translations per thread, so a test can tell whether one ran

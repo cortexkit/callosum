@@ -1053,6 +1053,18 @@ impl PeerLink {
         self.provider_reconcile_wake.notify_one();
     }
 
+    /// Forget the queued list unless a newer one has taken its place.
+    fn drop_pending_provider_reconcile(&self, token: u64) {
+        let mut state = crate::lock_poison::lock(&self.provider_reconcile_retry);
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.token == token)
+        {
+            state.pending = None;
+        }
+    }
+
     async fn run_provider_reconcile_worker(self: Arc<Self>, _owner: ProviderRetryOwner) {
         loop {
             let step = {
@@ -1073,7 +1085,11 @@ impl PeerLink {
                             self.provider_reconcile_retry_sleeps
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        ProviderReconcileWorkerStep::Wait(retry_at)
+                        ProviderReconcileWorkerStep::Wait {
+                            until: retry_at,
+                            token: pending.token,
+                            session_generation: pending.session_generation,
+                        }
                     } else {
                         ProviderReconcileWorkerStep::Run {
                             token: pending.token,
@@ -1087,10 +1103,18 @@ impl PeerLink {
             };
 
             match step {
-                ProviderReconcileWorkerStep::Wait(retry_at) => {
+                ProviderReconcileWorkerStep::Wait {
+                    until,
+                    token,
+                    session_generation,
+                } => {
                     tokio::select! {
-                        () = tokio::time::sleep_until(retry_at) => {}
+                        () = tokio::time::sleep_until(until) => {}
                         () = self.provider_reconcile_wake.notified() => {}
+                        () = self.admission.wait_catalog_session_over(session_generation) => {
+                            // The next session sends its own list.
+                            self.drop_pending_provider_reconcile(token);
+                        }
                     }
                     continue;
                 }
@@ -1153,20 +1177,18 @@ impl PeerLink {
                         continue;
                     }
                     if result.retry_registration() {
-                        if current.attempts >= PROVIDER_RECONCILE_RETRY_ATTEMPTS {
+                        if current.attempts == PROVIDER_RECONCILE_QUIET_RETRIES {
                             tracing::error!(target: "runtime", peer_id = %self.peer_fp,
-                                attempt_count = PROVIDER_RECONCILE_RETRY_ATTEMPTS,
-                                "re-export provider reconciliation exhausted its local retries");
-                            state.pending = None;
-                        } else {
-                            current.retry_at = Some(
-                                tokio::time::Instant::now()
-                                    + provider_reconcile_retry_delay(current.attempts),
-                            );
-                            #[cfg(test)]
-                            {
-                                current.retry_sleep_counted = false;
-                            }
+                                attempt_count = current.attempts,
+                                "modules of a computer still can't be registered; trying again with longer pauses");
+                        }
+                        current.retry_at = Some(
+                            tokio::time::Instant::now()
+                                + provider_reconcile_retry_delay(current.attempts),
+                        );
+                        #[cfg(test)]
+                        {
+                            current.retry_sleep_counted = false;
                         }
                     } else {
                         state.pending = None;

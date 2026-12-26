@@ -1950,7 +1950,7 @@
     }
     #[cfg(test)]
     #[tokio::test]
-    async fn provider_registration_retry_is_bounded_and_success_never_schedules() {
+    async fn provider_registration_retry_goes_on_and_success_never_schedules() {
         let mut failing_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (_session, _events, _dispatch, failing_link) = failing_harness.peer_session(None, None);
         let mut successful_harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
@@ -2001,36 +2001,71 @@
             .await
             .unwrap();
         failing_link.wait_for_provider_reconcile_attempts(1).await;
-        for attempt in 0..PROVIDER_RECONCILE_RETRY_ATTEMPTS {
+        // Far enough for the pauses to reach their longest value and stay there.
+        const ATTEMPTS: usize = 10;
+        assert_eq!(
+            provider_reconcile_retry_delay(ATTEMPTS - 1),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            provider_reconcile_retry_delay(usize::MAX),
+            Duration::from_secs(60)
+        );
+        for attempt in 0..ATTEMPTS {
             advance_provider_reconcile_retry(&failing_link, attempt).await;
         }
 
-        assert_eq!(
-            failing_link.provider_retry_attempts(),
-            PROVIDER_RECONCILE_RETRY_ATTEMPTS
-        );
-        assert_eq!(
-            failing_link.provider_registration_attempts(),
-            PROVIDER_RECONCILE_RETRY_ATTEMPTS + 1
-        );
-        assert!(!failing_link.has_pending_provider_retry());
+        assert_eq!(failing_link.provider_retry_attempts(), ATTEMPTS);
+        assert_eq!(failing_link.provider_registration_attempts(), ATTEMPTS + 1);
+        assert!(failing_link.has_pending_provider_retry());
         failing_link.with_provider_set(|providers| {
             assert_eq!(providers.last_applied_generation, None);
             assert!(providers.providers.is_empty());
         });
 
+        // A pause is never cut short.
         tokio::time::advance(Duration::from_secs(30)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            failing_link.provider_registration_attempts(),
-            PROVIDER_RECONCILE_RETRY_ATTEMPTS + 1,
-            "the exhausted retry worker must not schedule more registration attempts"
-        );
+        assert_eq!(failing_link.provider_registration_attempts(), ATTEMPTS + 1);
+        // The daemon takes registrations again.
+        failing_link.enable_fake_provider_spawn();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        failing_link.wait_for_provider_reconcile_quiescence().await;
+        failing_link.with_provider_set(|providers| {
+            assert_eq!(providers.last_applied_generation, Some(11));
+            assert!(providers.providers.contains_key("bounded"));
+        });
         assert_eq!(successful_link.provider_retry_attempts(), 0);
         failing_harness.cleanup();
         successful_harness.cleanup();
+    }
+    /// The retries end with the session, at once and not at the end of a pause.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn provider_registration_retry_ends_with_its_session() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+        let body = provider_catalog_body(vec![provider_catalog_module(
+            "session-ends".to_string(),
+            serde_json::json!({"type": "object"}),
+        )]);
+        tokio::time::pause();
+        link.process_catalog(link.admission.session_generation().unwrap(), 1, &body)
+            .await
+            .unwrap();
+        link.wait_for_provider_reconcile_attempts(1).await;
+        for attempt in 0..6 {
+            advance_provider_reconcile_retry(&link, attempt).await;
+        }
+        assert!(link.has_pending_provider_retry());
+        let before = tokio::time::Instant::now();
+        harness.admission.down("test session closed");
+        link.wait_for_provider_reconcile_quiescence().await;
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        assert_eq!(link.provider_registration_attempts(), 7);
+        harness.cleanup();
     }
     #[cfg(test)]
     #[tokio::test]

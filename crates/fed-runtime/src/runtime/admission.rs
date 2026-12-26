@@ -3351,6 +3351,18 @@ impl PeerAdmission {
         Self::catalog_session_current_locked(&state, generation)
     }
 
+    /// Return as soon as the lists of this session no longer count, because the
+    /// session ended, was replaced or sent a list that was refused.
+    pub(super) async fn wait_catalog_session_over(&self, generation: u64) {
+        loop {
+            let notified = self.changed.notified();
+            if !self.catalog_session_current(generation) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn session_generation(&self) -> Option<u64> {
         self.lock_state()
@@ -4513,7 +4525,10 @@ impl Drop for ProviderRetryOwner {
 }
 
 pub(super) fn provider_reconcile_retry_delay(attempt: usize) -> Duration {
-    PROVIDER_RECONCILE_RETRY_INITIAL.saturating_mul(1_u32 << attempt)
+    let doublings = u32::try_from(attempt).unwrap_or(u32::MAX);
+    PROVIDER_RECONCILE_RETRY_INITIAL
+        .saturating_mul(2_u32.saturating_pow(doublings))
+        .min(PROVIDER_RECONCILE_RETRY_CAP)
 }
 
 /// Translate a peer catalog body and apply the Class-A checks. CPU-bound on up
