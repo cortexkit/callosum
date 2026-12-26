@@ -1661,6 +1661,71 @@
         harness.cleanup();
     }
 
+    /// A change that waits behind another one has its whole time from the moment
+    /// it is sent. The peer is told the full limit, so giving up earlier here
+    /// would leave a change that still runs, and end the session with it.
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn a_mutation_that_waited_for_its_turn_has_its_full_time_to_run() {
+        // The store works on other threads. A task that is always ready keeps the
+        // paused clock from jumping while the test waits for them.
+        let _clock_guard = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        }));
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 60_000);
+        let start = || {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            })
+        };
+        let first = start();
+        let (first_effect, _, _) = take_call(harness.next_peer_non_keepalive().await);
+        let demand = Arc::clone(&harness.admission.state.lock().unwrap().demand_capacity);
+        let free = demand.available_permits();
+        let second = start();
+        while demand.available_permits() == free {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(50)).await;
+        harness
+            .send_terminal(&first_effect, "response", b"first-ok".to_vec())
+            .await;
+        assert_eq!(
+            first.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"first-ok".to_vec())
+        );
+
+        let call = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            call.header,
+            FedHeader::Call {
+                deadline_ms: 60_000,
+                ..
+            }
+        ));
+        let (second_effect, _, _) = take_call(call);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        harness
+            .send_terminal(&second_effect, "response", b"second-ok".to_vec())
+            .await;
+        assert_eq!(
+            second.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"second-ok".to_vec())
+        );
+        assert!(!harness.handle.is_closed(), "the session must stay open");
+        harness.cleanup();
+    }
+
     /// A mutation whose terminal leaves its outcome uncertain is settled on
     /// the session that carried it. The session stays up, so a read already
     /// in flight still gets its response, and the peer's mutating lane stays

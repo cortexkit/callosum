@@ -156,6 +156,10 @@ use crate::store::LedgerAnswer;
 /// Dial backoff (fed-wire §2.1): 1 s initial, 60 s cap, ±20 % jitter.
 const DIAL_BACKOFF_INITIAL: Duration = crate::backoff::PEER_DIAL.initial;
 const DIAL_BACKOFF_CAP: Duration = crate::backoff::PEER_DIAL.cap;
+/// How much longer than the peer this computer waits for the answer to a call.
+/// The peer counts the call's limit from when the call arrives and then says
+/// that it has passed, so its word needs time for the way there and back.
+const ANSWER_GRACE: Duration = Duration::from_secs(5);
 /// A provider generation gets five seconds to finish requests accepted before a
 /// catalog reclassification freezes it. Expiry requests cooperative force-cancel;
 /// activation still waits for observable quiescence rather than treating the
