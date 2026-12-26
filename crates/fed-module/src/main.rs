@@ -611,6 +611,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: pair_join::ENROLL.to_string(),
+                    description: Some("Enrolls only Connected Devices with a sign-in that ck account hands over; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: pair_join::STATUS.to_string(),
                     description: Some("Checks this computer's join and collects its credential once approved; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -2733,6 +2738,7 @@ impl ModuleHandler for FedModuleHandler {
             | pair_join::MATERIAL
             | pair_join::PROOFS
             | pair_join::ADOPT
+            | pair_join::ENROLL
             | pair_join::STATUS
             | pair_join::CANCEL => {
                 secret_ops::handle(

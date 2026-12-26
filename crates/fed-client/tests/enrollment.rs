@@ -682,6 +682,7 @@ async fn a_collected_reply_is_installed_only_with_a_proven_account_key() {
             enrollment_token_issued_at_ms: None,
             control_url: format!("http://{}", listener.local_addr().unwrap()),
             push_seal_pubkey_hex: None,
+            join: false,
         })
         .unwrap();
         store.write_pending(&saved).unwrap();
@@ -1548,6 +1549,7 @@ async fn terminal_poll_discards_the_staged_sealing_key() {
             enrollment_token_issued_at_ms: None,
             control_url: format!("http://{}", listener.local_addr().unwrap()),
             push_seal_pubkey_hex: Some(key.clone()),
+            join: false,
         };
         store
             .write_pending(&serde_json::to_vec(&pending).unwrap())
@@ -1583,6 +1585,7 @@ async fn adopt_acknowledges_only_the_same_enrollment_under_its_id() {
         enrollment_token_issued_at_ms: None,
         control_url: "http://127.0.0.1:9".into(),
         push_seal_pubkey_hex: None,
+        join: false,
     };
     assert!(!client.adopt(pending.clone()).await.unwrap());
     assert!(client.adopt(pending.clone()).await.unwrap());
@@ -1742,6 +1745,7 @@ fn members_added_by_a_newer_version_are_ignored_in_a_saved_request() {
         enrollment_token_issued_at_ms: Some(NOW),
         control_url: "http://127.0.0.1:9".into(),
         push_seal_pubkey_hex: None,
+        join: false,
     })
     .unwrap();
     for place in [
@@ -1829,6 +1833,7 @@ async fn withdraw_ends_a_sign_in_only_if_its_key_is_certainly_gone() {
             // Nothing listens there, so whatever asks the service fails.
             control_url: "http://127.0.0.1:9".into(),
             push_seal_pubkey_hex: Some(key.clone()),
+            join: false,
         };
         store
             .write_pending(&serde_json::to_vec(&pending).unwrap())
@@ -2077,6 +2082,7 @@ fn pending_poll_fixture(listener: &TcpListener) -> (EnrollmentClient, Arc<Memory
         enrollment_token_issued_at_ms: None,
         control_url: format!("http://{}", listener.local_addr().unwrap()),
         push_seal_pubkey_hex: None,
+        join: false,
     };
     let store = Arc::new(Memory::default());
     store.0.lock().unwrap().active = Some((token(&device, EXPIRY, "current"), pin()));
@@ -2149,6 +2155,7 @@ async fn assert_pending_preserved_on_transient_refusal(stale_challenges: bool) {
             enrollment_token_issued_at_ms: None,
             control_url: url,
             push_seal_pubkey_hex: None,
+            join: false,
         })
         .unwrap();
         let ready = view(&device, true);

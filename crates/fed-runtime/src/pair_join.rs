@@ -3,8 +3,8 @@
 //!
 //! `ck account` drives the cloud requests and signs with the account machine key, which the
 //! vault holds. Connected Devices' own keys never leave this process, so `ck account` calls
-//! these direct-only operations (`ck callosum join material|proofs|adopt|status|cancel`, and
-//! `accept-new-key`, which a person runs):
+//! these direct-only operations (`ck callosum join material|proofs|adopt|enroll|status|cancel`,
+//! and `accept-new-key`, which a person runs):
 //!
 //! 1. `material`: this computer's public keys, platform, push-seal key and capabilities, staged
 //!    before the browser sign-in so a missing Connected Devices fails before it.
@@ -21,6 +21,10 @@
 //!    that this computer kept when it was signed out or lost its sign-in, so that a join of an
 //!    account that was reset can finish.
 //!
+//! `enroll` takes the place of steps 1 to 3 on a computer whose account machine key works
+//! already: it enrolls only Connected Devices, with a sign-in that `ck account` hands over.
+//! `status` and `cancel` go on from there as for a pair.
+//!
 //! Who may call: any program the person runs, as for `ck callosum enroll`. The local user is
 //! the boundary: the vault signs with the account machine key for any program of that user,
 //! so nothing here can tell `ck account` from another local program. What these operations
@@ -35,7 +39,7 @@ use std::{sync::Arc, time::Duration};
 use cortexkit_fed_client::{
     enrollment::{
         EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState,
-        PendingEnrollment, PushSealProvider, TerminalReason,
+        PendingEnrollment, PushSealProvider, StartEnrollment, TerminalReason,
     },
     renewal::CredentialStanding,
 };
@@ -61,6 +65,7 @@ use crate::{
 pub const MATERIAL: &str = "callosum.join_material";
 pub const PROOFS: &str = "callosum.join_proofs";
 pub const ADOPT: &str = "callosum.join_adopt";
+pub const ENROLL: &str = "callosum.join_enroll";
 pub const STATUS: &str = "callosum.join_status";
 pub const CANCEL: &str = "callosum.join_cancel";
 pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
@@ -114,7 +119,10 @@ const KEY_CHANGED: &str =
 pub const REFUSED: &str = "fed_join_refused";
 
 pub fn is_operation(operation: &str) -> bool {
-    matches!(operation, MATERIAL | PROOFS | ADOPT | STATUS | CANCEL)
+    matches!(
+        operation,
+        MATERIAL | PROOFS | ADOPT | ENROLL | STATUS | CANCEL
+    )
 }
 
 // Saved, so a member that a newer version added is ignored.
@@ -176,6 +184,14 @@ struct AdoptParams {
     enrollment: EnrollmentView,
     device_enrollment_token: String,
     challenge_id: String,
+}
+
+/// Both are secrets of the person's sign-in, so no message may repeat a part of them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinEnrollParams {
+    account_token: String,
+    signin_context: String,
 }
 
 #[derive(Deserialize)]
@@ -283,6 +299,14 @@ pub(crate) async fn handle(
             Ok(params) => adopt(context, params).await,
             Err(refusal) => Err(refusal),
         },
+        // The decoder's own error can repeat what it was given.
+        ENROLL => match serde_json::from_value::<JoinEnrollParams>(params) {
+            Ok(params) => enroll(context, params).await,
+            Err(_) => Err(refused(
+                InvalidRequest,
+                "the input needs account_token and signin_context, both strings, and nothing else",
+            )),
+        },
         STATUS => match decode::<NoParams>(params) {
             Ok(_) => status(context).await,
             Err(refusal) => Err(refusal),
@@ -327,7 +351,7 @@ pub(crate) async fn in_flight(context: &Arc<Context>) -> Result<bool, String> {
         return Ok(true);
     }
     match saved_request(context, &client(context)).await {
-        Ok(saved) => Ok(saved.is_some_and(|saved| saved.enrollment.roster == "pair")),
+        Ok(saved) => Ok(saved.is_some_and(|saved| saved.is_join())),
         Err(JoinError::Refused(_, message, _) | JoinError::Unavailable(message)) => Err(message),
     }
 }
@@ -540,7 +564,7 @@ async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
     let Some(saved) = saved_request(context, &client(context)).await? else {
         return Ok(());
     };
-    if saved.enrollment.roster == "pair" {
+    if saved.is_join() {
         // The person starts a new join now, so the delay between two polls doesn't apply.
         *crate::lock_poison::lock(&context.join_poll_floor) = None;
         match status(context).await {
@@ -835,6 +859,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
             enrollment_token_issued_at_ms: Some(fed_core::time::now_ms()),
             control_url: context.control_url.clone(),
             push_seal_pubkey_hex: Some(push_key),
+            join: false,
         })
         .await;
     let already_saved = match adopted {
@@ -861,6 +886,121 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
     })
     .await?;
     Ok(json!({"enrollment_id": enrollment_id, "already_saved": already_saved}))
+}
+
+/// Enrolls only Connected Devices. The caller has made sure that the sign-in is of the account
+/// that this computer's machine key belongs to. Here the account's signing key is compared with
+/// the one that the store may still know, as at every other way in.
+async fn enroll(context: &Arc<Context>, params: JoinEnrollParams) -> Result<Value, JoinError> {
+    let account =
+        crate::cli::enrollment::sign_in_account(&params.account_token).ok_or_else(|| {
+            refused(
+                InvalidRequest,
+                "account_token isn't the token of a sign-in to an account",
+            )
+        })?;
+    if params.signin_context.is_empty() {
+        return Err(refused(InvalidRequest, "signin_context is empty"));
+    }
+    refuse_if_waiting(context).await?;
+    leave_former_account(context).await?;
+    let context_for_store = Arc::clone(context);
+    let begun = blocking("read join attempt", move || {
+        read_attempt(&context_for_store)
+    })
+    .await?;
+    if begun.is_some() {
+        return Err(refused(
+            AlreadyWaiting,
+            "a join of this whole computer has begun; finish it, or stop it with ck callosum \
+             join cancel",
+        ));
+    }
+    let device_name = crate::cli::enrollment::host_name()
+        .await
+        .map_err(|_| unavailable("the system doesn't say what this computer is called"))?;
+    // From here on, only this join is what `status` answers for.
+    let context_for_store = Arc::clone(context);
+    blocking("clear join result", move || {
+        write_field(&context_for_store, RESULT_FIELD, None::<&Value>)
+    })
+    .await?;
+    let started = client(context)
+        .start_join(StartEnrollment {
+            control_url: context.control_url.clone(),
+            account_id: account.clone(),
+            account_token: params.account_token,
+            device_name,
+            platform: platform(),
+            capabilities: capabilities(),
+            signin_context: Some(params.signin_context),
+            dev_operator_secret: None,
+        })
+        .await;
+    match started {
+        Ok(EnrollmentOutcome::Active { .. }) => status(context).await,
+        Ok(EnrollmentOutcome::Pending {
+            enrollment,
+            code,
+            retry_after_s,
+            ..
+        }) => {
+            remember_poll_delay(context, &enrollment.enrollment_id, retry_after_s);
+            Ok(json!({
+                "state": "pending",
+                "enrollment_id": enrollment.enrollment_id,
+                "code": code,
+                "activate_after_ms": enrollment.activate_after_ms,
+            }))
+        }
+        Err(error) => Err(start_refused(context, error, &account).await),
+    }
+}
+
+/// What the caller hears if the service or this computer refused the request. The client's errors
+/// name codes and never repeat what was sent.
+async fn start_refused(context: &Arc<Context>, error: EnrollmentError, account: &str) -> JoinError {
+    match error {
+        // The service asks to wait, or has a fault that passes.
+        EnrollmentError::StartRefusal {
+            status: 429 | 500..=599,
+            ..
+        } => unavailable(error),
+        EnrollmentError::StartRefusal {
+            status, ref code, ..
+        } => JoinError::Refused(
+            Ended,
+            error.to_string(),
+            Some(json!({"cloud_code": code, "http_status": status})),
+        ),
+        EnrollmentError::Terminal { message, .. } => refused(Ended, message),
+        EnrollmentError::ActiveCredentialMismatch => refused(Mismatch, error.to_string()),
+        EnrollmentError::AccountKeyMismatch { .. } => {
+            match acceptable_key(context, Some(account)).await {
+                Ok(Some(_)) => refused(AccountKeyMismatch, KEY_CHANGED),
+                Ok(None) => refused(
+                    AccountKeyMismatch,
+                    format!("{error}. {ONLY_REMOVAL_ENDS_IT}"),
+                ),
+                Err(error) => error,
+            }
+        }
+        EnrollmentError::AccountKeyUnproven(_) => {
+            refused(AccountKeyUnproven, crate::signing_keys::UNPROVEN_MESSAGE)
+        }
+        EnrollmentError::SealingKeyLost => refused(Mismatch, LOST_SIGN_IN),
+        error => unavailable(error),
+    }
+}
+
+/// Use an elapsed time so a clock correction or very large delay cannot shorten the cloud's
+/// retry floor.
+fn remember_poll_delay(context: &Context, enrollment_id: &str, retry_after_s: u64) {
+    *crate::lock_poison::lock(&context.join_poll_floor) = Some(PollFloor {
+        enrollment_id: enrollment_id.to_owned(),
+        since: tokio::time::Instant::now(),
+        delay: Duration::from_secs(retry_after_s),
+    });
 }
 
 async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
@@ -907,7 +1047,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
             None => Ok(json!({"state": "none"})),
         };
     };
-    if saved.enrollment.roster != "pair" {
+    if !saved.is_join() {
         return Err(refused(
             AlreadyWaiting,
             "an ordinary enrollment is waiting on this computer, not a computer join",
@@ -935,13 +1075,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
             "the cloud did not answer; check again in {retry_after_s} s"
         ))),
         Ok(Some(EnrollmentOutcome::Pending { retry_after_s, .. })) => {
-            // Use an elapsed time so a clock correction or very large delay
-            // cannot shorten the cloud's retry floor.
-            *crate::lock_poison::lock(&context.join_poll_floor) = Some(PollFloor {
-                enrollment_id: enrollment_id.clone(),
-                since: tokio::time::Instant::now(),
-                delay: Duration::from_secs(retry_after_s),
-            });
+            remember_poll_delay(context, &enrollment_id, retry_after_s);
             Ok(json!({"state": "pending", "enrollment_id": enrollment_id}))
         }
         // The writer lock is held since the record above was read, so it can't have
@@ -1018,7 +1152,7 @@ async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, Joi
         _ => None,
     };
     let waiting = match saved {
-        Ok(Some(saved)) if saved.enrollment.roster != "pair" => {
+        Ok(Some(saved)) if !saved.is_join() => {
             return Err(refused(
                 AlreadyWaiting,
                 "an ordinary enrollment is waiting on this computer, not a computer join",

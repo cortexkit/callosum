@@ -1,9 +1,9 @@
-//! `ck callosum join material|proofs|adopt|status|cancel`: the joining computer's half when
+//! `ck callosum join material|proofs|adopt|enroll|status|cancel`: the joining computer's half when
 //! `ck account` adds it to an account in one step (`crate::pair_join` holds the operations).
 //! `ck callosum join accept-new-key` is the one step that a person runs.
 //!
 //! `ck account` runs these as subprocesses, so the contract is the process interface: JSON
-//! in on stdin (`material`, `proofs`, `adopt`) and one JSON object out on stdout. Exit 0 is
+//! in on stdin (`material`, `proofs`, `adopt`, `enroll`) and one JSON object out on stdout. Exit 0 is
 //! success; [`EXIT_REFUSED`] means the join step is refused and the same input would be
 //! refused again; [`EXIT_UNAVAILABLE`] means the daemon, the vault or the cloud did not
 //! answer, so a retry may succeed. On both, stdout carries
@@ -16,7 +16,8 @@ use serde_json::json;
 
 use super::*;
 use crate::pair_join::{
-    refusal_detail, RefusalReason, ACCEPT_NEW_KEY, ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS,
+    refusal_detail, RefusalReason, ACCEPT_NEW_KEY, ADOPT, CANCEL, ENROLL, MATERIAL, PROOFS,
+    REFUSED, STATUS,
 };
 
 /// The largest request accepted on stdin; a join view is a few kilobytes.
@@ -34,6 +35,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "material" => (MATERIAL, true),
         "proofs" => (PROOFS, true),
         "adopt" => (ADOPT, true),
+        "enroll" => (ENROLL, true),
         "status" => (STATUS, false),
         "cancel" => {
             let reply = request_management(CANCEL, cancel_params(rest)?);

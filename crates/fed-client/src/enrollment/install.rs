@@ -131,7 +131,7 @@ impl EnrollmentClient {
         active: ActiveEnrollment,
         requested_account: &str,
         public: Option<String>,
-        pending: Option<&PendingEnrollment>,
+        pending: Option<PendingInstall>,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
         let claims = decode_token_claims::<ActiveClaims>(&active.device_token)
             .map_err(|error| invalid(format!("active enrollment token: {error}")))?;
@@ -153,7 +153,7 @@ impl EnrollmentClient {
         writer: &WriterReservation,
         response: EnrollmentResponse,
         public: Option<String>,
-        pending: Option<&PendingEnrollment>,
+        pending: Option<PendingInstall>,
     ) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
@@ -163,24 +163,42 @@ impl EnrollmentClient {
         // the saved record of this in-progress install that lets a crash
         // resume it; deleting that record is the install's last step.
         let writer = Arc::clone(writer);
-        let pending_install = pending.map(|pending| PendingInstall {
-            id: pending.enrollment.enrollment_id.clone(),
-            pair_result: pending
-                .enrollment
-                .is_computer_pair()
-                .then(|| PairJoinResult::for_pending(pending, None)),
-        });
         self.storage(move || {
             let _writer = writer;
-            install(store, credentials, push, response, public, pending_install)
+            install(store, credentials, push, response, public, pending)
         })
         .await
     }
 }
 
-struct PendingInstall {
+/// The request that an install finishes, and what is remembered of it.
+pub(super) struct PendingInstall {
     id: String,
     pair_result: Option<PairJoinResult>,
+}
+
+impl PendingInstall {
+    pub(super) fn of(pending: &PendingEnrollment) -> Self {
+        Self {
+            id: pending.enrollment.enrollment_id.clone(),
+            pair_result: pending
+                .is_join()
+                .then(|| PairJoinResult::for_pending(pending, None)),
+        }
+    }
+
+    /// A join that never waited, so there is no saved request for it.
+    pub(super) fn of_join(active: &ActiveEnrollment, account: &str) -> Self {
+        Self {
+            id: active.enrollment_id.clone(),
+            pair_result: Some(PairJoinResult {
+                enrollment_id: active.enrollment_id.clone(),
+                account: account.to_owned(),
+                state: PairJoinState::Active,
+                reason: None,
+            }),
+        }
+    }
 }
 
 fn install(
@@ -265,7 +283,7 @@ fn give_up_lost_install(
         });
     // The journal goes last, so that a crash before that leaves something to give up again.
     if let Some(pending) = pending {
-        if pending.enrollment.is_computer_pair() {
+        if pending.is_join() {
             let result = PairJoinResult::for_pending(&pending, Some(TerminalReason::Unconfirmed));
             store
                 .write_pair_join_result(&result)
@@ -362,7 +380,7 @@ fn recover(
     let pair_result = pair_result.or_else(|| {
         pending
             .as_ref()
-            .filter(|pending| pending.enrollment.is_computer_pair())
+            .filter(|pending| pending.is_join())
             .map(|pending| PairJoinResult::for_pending(pending, None))
     });
     let key_id = credential.account_signing_key.key_id.clone();

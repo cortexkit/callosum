@@ -2846,6 +2846,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
+    "test-vectors/join-enroll-v1/README.md": {
+        "sha256": "6d507fdf396b0a0edf3fd94ba66dc6c21088a319b7f06a5e290835a1a9f87a29",
+        "source_repo": "callosum (production-generated join-enroll-v1 vectors)",
+        "source_path": "test-vectors/join-enroll-v1/README.md",
+    },
+    "test-vectors/join-enroll-v1/SHA256SUMS": {
+        "sha256": "423cb4df4df435df139054c8991d29985431f2699768f686cf2ee216dab8126a",
+        "source_repo": "callosum (production-generated join-enroll-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
+    },
+    "test-vectors/join-enroll-v1/cases.json": {
+        "sha256": "d0ac2955cbe239c7c51dbb0af194d9ff3502d9b7ca667733324595a62b646119",
+        "source_repo": "callosum (production-generated join-enroll-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
+    },
     "test-vectors/join-cancel-v1/README.md": {
         "sha256": "4074aa8b4daf82a520751726cae7f8aca41d5dcc609ceb4f5bacbd765ed8a21f",
         "source_repo": "callosum (production-generated join-cancel-v1 vectors)",
