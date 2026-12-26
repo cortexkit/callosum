@@ -234,3 +234,7 @@ fn report<E: std::fmt::Display>(written: Result<std::io::Result<()>, E>) {
     tracing::warn!(target: "store", %error,
         "could not take the store's former id out of the file beside it; a copy from just before may not be noticed");
 }
+
+#[cfg(test)]
+#[path = "restore_orders_tests.rs"]
+mod restore_orders_tests;

@@ -20,6 +20,52 @@ pub fn machine(byte: u8) -> MachineId {
     MachineId::from_bytes([byte; 16])
 }
 
+/// A window for a pairing by code with `peer`, up to the moment before the
+/// person's yes is saved.
+pub fn code_window_in(store: &FedStore, own: PublicKey, peer: PublicKey) -> CpairWindow {
+    let now = now_unix_ms();
+    let window = store.cpair_open(own, peer, now).unwrap().unwrap();
+    let hold = (window.role == Role::Acceptor).then(|| {
+        store
+            .cpair_hold(own, peer, "hold", now, 10_000)
+            .unwrap()
+            .unwrap();
+        "hold"
+    });
+    assert!(store
+        .cpair_take_ownership(window.id, window.generation, "attempt", hold, now)
+        .unwrap());
+    assert!(store
+        .cpair_consume(window.id, window.generation, "attempt")
+        .unwrap());
+    window
+}
+
+/// What comes of such a window when both persons say yes.
+pub fn code_outcome_in(
+    store: &FedStore,
+    own: PublicKey,
+    window: &CpairWindow,
+    id: &MachineId,
+    allows: PairingAllows,
+) -> CpairGrantOutcome {
+    let name = format!("computer {}", &window.target.to_hex()[..2]);
+    store
+        .cpair_grant_with_device(
+            window.id,
+            window.generation,
+            "attempt",
+            window.target,
+            &machine(0x0f),
+            id,
+            "prompt",
+            allows,
+            now_unix_ms(),
+            Some((own, &name)),
+        )
+        .unwrap()
+}
+
 impl Rig {
     pub fn new(computers: &[PublicKey]) -> Self {
         let mut rig = Self {
@@ -72,49 +118,19 @@ impl Rig {
         );
     }
 
-    /// A window for a pairing by code with `peer`, up to the moment before the
-    /// person's yes is saved.
+    /// [`code_window_in`] on this computer.
     pub fn code_window(&self, peer: PublicKey) -> CpairWindow {
-        let store = self.store();
-        let now = now_unix_ms();
-        let window = store.cpair_open(self.own(), peer, now).unwrap().unwrap();
-        let hold = (window.role == Role::Acceptor).then(|| {
-            store
-                .cpair_hold(self.own(), peer, "hold", now, 10_000)
-                .unwrap()
-                .unwrap();
-            "hold"
-        });
-        assert!(store
-            .cpair_take_ownership(window.id, window.generation, "attempt", hold, now)
-            .unwrap());
-        assert!(store
-            .cpair_consume(window.id, window.generation, "attempt")
-            .unwrap());
-        window
+        code_window_in(self.store(), self.own(), peer)
     }
 
+    /// [`code_outcome_in`] on this computer.
     pub fn code_outcome(
         &self,
         window: &CpairWindow,
         id: &MachineId,
         allows: PairingAllows,
     ) -> CpairGrantOutcome {
-        let name = format!("computer {}", &window.target.to_hex()[..2]);
-        self.store()
-            .cpair_grant_with_device(
-                window.id,
-                window.generation,
-                "attempt",
-                window.target,
-                &machine(0x0f),
-                id,
-                "prompt",
-                allows,
-                now_unix_ms(),
-                Some((self.own(), &name)),
-            )
-            .unwrap()
+        code_outcome_in(self.store(), self.own(), window, id, allows)
     }
 
     pub fn code_grant(&self, window: &CpairWindow, id: &MachineId, allows: PairingAllows) {
