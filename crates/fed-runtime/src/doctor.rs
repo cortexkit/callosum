@@ -21,12 +21,12 @@ use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
 
-const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so it won't start. Restore Connected Devices from Backup & Restore in Alfonso.";
+const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, so it won't start. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
 const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
 const STORE_WAL_LARGE_SUMMARY: &str = "Connected Devices' store has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
 const RETIREMENTS_UNREADABLE_SUMMARY: &str = "Connected Devices' record of removed devices is damaged, so restoring paired devices from a backup will fail. Send a doctor report so it can be repaired.";
 const ENGRAM_CATALOG_STALE_SUMMARY: &str = "Connected Devices' backup description file is missing or out of date, so backups may leave out its paired devices. Run `ck module restart callosum` to write it again.";
-const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store failed its integrity check. Restore Connected Devices from Backup & Restore in Alfonso.";
+const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store failed its integrity check. The page about Connected Devices says what to do, under 'Repair a damaged store'.";
 const AUDIT_CHAIN_BROKEN_SUMMARY: &str =
     "Connected Devices' audit log has a break in its tamper-evident chain. Send a doctor report.";
 const ENGRAM_CATALOG_ID: &str = "engram_catalog.stale";
