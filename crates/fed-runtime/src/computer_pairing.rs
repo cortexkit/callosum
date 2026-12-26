@@ -399,8 +399,9 @@ pub async fn open(
         Ok(Ok(window)) => response(json!({
             "window_id": window.id,
             "expires_at_ms": window.expires_at_ms,
-            // An older version refuses the two members together, so Alfonso
-            // has to know before it sends its one confirmation.
+            // The confirmation may carry `app` and `allow_introductions` together.
+            // A version without this member refuses that, so Alfonso has to know
+            // before it sends its one confirmation.
             "app_may_allow_introductions": true,
         })),
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::OwnKey))) => {
@@ -719,9 +720,9 @@ where
         remote_pairing: params.allow_remote_pairing,
         introductions: params.allow_introductions,
     };
-    // A person has to hear what else follows from the yes. If the store can't say
-    // it now, the question comes without it: the terminal and Alfonso name the
-    // computers above it.
+    // This computer's other computers are paired with the new one, too, and the
+    // question says how many they are. If the store can't tell now, it's asked
+    // without the number, because the code's notice has listed their names already.
     let others = {
         let (store, target) = (Arc::clone(hub.store()), slot.window.target);
         crate::blocking::run_blocking("computers to introduce", move || {

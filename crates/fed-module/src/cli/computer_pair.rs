@@ -469,9 +469,9 @@ fn also_pairs(name: &str, others: &[Value]) -> String {
     )
 }
 
-/// What the permission to add computers means at once on a computer that has no
-/// others: it's the new one, and the other computer adds its own to it. Whether
-/// that one has any is known only there.
+/// What the permission to add computers means right after this pairing, if this
+/// computer has no other computers yet: `name` then introduces its own ones to it.
+/// Only `name` knows whether it has any.
 fn comes_with_it(name: &str, others: &[Value], may_add_computers: bool) -> String {
     if may_add_computers && others.is_empty() {
         format!("\nThis computer is then also paired with the other computers of \"{name}\", if it has any.")

@@ -288,7 +288,7 @@ const CHECK_FAILED: &str =
 
 /// The health note when only one half of the sign-in is left, the credential or
 /// the account in the store, or the two are of different accounts. That is so after
-/// an older copy of the store was put back, or after a trust import. For everything
+/// an older copy of the store was put back, or trust was imported from a backup. For everything
 /// else this computer is signed out then, which is a normal state.
 pub(super) const SIGN_IN_AGAIN: &str =
     "this computer has to sign in to your CortexKit account again; run ck account login --pair";

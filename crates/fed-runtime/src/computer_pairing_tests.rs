@@ -1355,7 +1355,7 @@ impl crate::kept_yes::SafetyLevels for SameLevel {
     }
 }
 
-/// The route of the installed Alfonso, as the samples name it.
+/// How the published samples name a caller on the route of the installed Alfonso.
 const STAMPED: &str = "operator_app:alfonso-desktop";
 
 /// An account that also has the app `app`.
@@ -1457,8 +1457,8 @@ async fn alfonso_allows_introductions_case() -> Case {
     case
 }
 
-/// The confirmation that names Alfonso, and the refusals of the two steps that
-/// can run on its yes.
+/// The confirmation that names Alfonso, and the refusals of what can run on its
+/// yes: adding Alfonso to the other computer, and confirming its approval key there.
 async fn alfonso_cases() -> Vec<Case> {
     use crate::remote_pair_runtime::{approval_key, RemotePairHub};
     use base64::{engine::general_purpose::STANDARD, Engine};
@@ -2043,7 +2043,7 @@ async fn vectors_match_production() {
         "v12 only adds cases to the end of v11"
     );
     assert_eq!(cases.len(), v13.len() + 1);
-    // Since v14 the reply of an opened window has one more member.
+    // Since version 14 of the samples, the reply of an opened window has one more member.
     let mut like_v13 = cases[..v13.len()].to_vec();
     let opened = like_v13
         .iter_mut()
