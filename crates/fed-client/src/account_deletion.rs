@@ -8,7 +8,7 @@ use std::{fmt, time::Duration};
 
 use reqwest::{header, Client, Method};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub use fed_core::rdv::{
     account_deletion::{DeletionHold, DeletionState, DeletionView},
@@ -108,6 +108,9 @@ pub enum DeletionError {
         orgs: Vec<String>,
     },
     DeletionNotFound,
+    /// The deletion that an Apple sign-in was to be added to has been cancelled or
+    /// replaced meanwhile. Nothing is deleted because of this call.
+    DeletionNotPending,
     Terminal(TerminalReason),
     ApprovalUnavailable {
         retry_after_s: u64,
@@ -138,6 +141,7 @@ impl fmt::Display for DeletionError {
                 f.write_str("deletion would leave an organization without its only admin")
             }
             Self::DeletionNotFound => f.write_str("there is no pending deletion"),
+            Self::DeletionNotPending => f.write_str("that deletion is no longer pending"),
             Self::Terminal(TerminalReason::AccountDeleted) => {
                 f.write_str("the account was deleted")
             }
@@ -181,28 +185,39 @@ impl AccountDeletionClient {
         &self,
         sign_in: &DeletionSignIn,
     ) -> Result<DeletionRequestReply, DeletionError> {
-        self.request_with_attestation(&sign_in.account_jwt, &sign_in.attestation)
+        self.request_with_attestation(&sign_in.account_jwt, &sign_in.attestation, None)
             .await
     }
 
     /// When Apple revocation was offered, explicitly repeat the request with
     /// the original account token and the attestation from a new Apple sign-in.
     /// The account token from the Apple sign-in is not used.
+    ///
+    /// `pending` is the deletion from the reply that offered it. This call only adds
+    /// to that one. If somebody has cancelled it while the person signed in, the
+    /// result is [`DeletionError::DeletionNotPending`] and no new deletion begins.
     pub async fn attach_apple_revocation(
         &self,
         original_sign_in: &DeletionSignIn,
+        pending: &DeletionView,
         apple_sign_in: &DeletionSignIn,
     ) -> Result<DeletionRequestReply, DeletionError> {
-        self.request_with_attestation(&original_sign_in.account_jwt, &apple_sign_in.attestation)
-            .await
+        self.request_with_attestation(
+            &original_sign_in.account_jwt,
+            &apple_sign_in.attestation,
+            Some(pending),
+        )
+        .await
     }
 
     async fn request_with_attestation(
         &self,
         bearer: &str,
         attestation: &str,
+        attach_to: Option<&DeletionView>,
     ) -> Result<DeletionRequestReply, DeletionError> {
-        let body = self.call(Route::Request, bearer, Some(attestation)).await?;
+        let step_up = Some((attestation, request_body(attach_to)));
+        let body = self.call(Route::Request, bearer, step_up).await?;
         parse_request(&body)
     }
 
@@ -233,20 +248,22 @@ impl AccountDeletionClient {
         &self,
         route: Route,
         bearer: &str,
-        step_up: Option<&str>,
+        step_up: Option<(&str, Value)>,
     ) -> Result<Vec<u8>, DeletionError> {
         let (method, url) = route.endpoint();
         let mut request = self.http.request(method.clone(), url).bearer_auth(bearer);
-        if method == Method::POST {
-            request = request
-                .header(header::CONTENT_TYPE, "application/json")
-                .body("{}");
-        }
-        if let Some(step_up) = step_up {
-            let mut value = header::HeaderValue::from_str(step_up)
+        let mut content = json!({});
+        if let Some((attestation, body)) = step_up {
+            let mut value = header::HeaderValue::from_str(attestation)
                 .map_err(|_| DeletionError::InvalidAttestation)?;
             value.set_sensitive(true);
             request = request.header("ck-step-up", value);
+            content = body;
+        }
+        if method == Method::POST {
+            request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(content.to_string());
         }
         let mut response = request.send().await.map_err(|_| DeletionError::Transport)?;
         let status = response.status().as_u16();
@@ -302,6 +319,13 @@ impl Route {
                 "https://rdv.cortexkit.io/v1/device/deletion/cancel",
             ),
         }
+    }
+}
+
+fn request_body(attach_to: Option<&DeletionView>) -> Value {
+    match attach_to {
+        Some(pending) => json!({ "attach_to": pending.deletion_id }),
+        None => json!({}),
     }
 }
 
@@ -416,6 +440,7 @@ fn check_status(
                 .map_err(|_| DeletionError::InvalidReply)?,
         },
         (404, Some("deletion_not_found")) => DeletionError::DeletionNotFound,
+        (409, Some("deletion_not_pending")) => DeletionError::DeletionNotPending,
         (503, Some("approval_unavailable")) => DeletionError::ApprovalUnavailable {
             retry_after_s: value["retry_after_s"]
                 .as_u64()

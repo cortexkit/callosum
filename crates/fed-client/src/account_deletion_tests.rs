@@ -73,6 +73,34 @@ fn account_deletion_view_validates_required_nullable_fields_and_decimal_strings(
 }
 
 #[test]
+fn an_apple_sign_in_is_added_only_to_the_deletion_that_offered_it() {
+    let vectors: Value = serde_json::from_str(ACCOUNT).unwrap();
+    let body = vectors["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "request-pending")
+        .unwrap()["reply"]["body"]
+        .as_str()
+        .unwrap();
+    let pending = parse_request(body.as_bytes()).unwrap().deletion;
+    assert_eq!(
+        request_body(Some(&pending)),
+        json!({ "attach_to": pending.deletion_id })
+    );
+    assert_eq!(request_body(None), json!({}));
+    assert_eq!(
+        check_status(
+            Route::Request,
+            409,
+            None,
+            br#"{"error":"deletion_not_pending"}"#
+        ),
+        Err(DeletionError::DeletionNotPending)
+    );
+}
+
+#[test]
 fn a_sign_in_with_another_way_names_the_ways_of_the_account() {
     let refused = parse_deletion_sign_in(
         br#"{"error":"address_has_account","methods":["github","passkey"]}"#,
