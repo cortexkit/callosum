@@ -1313,8 +1313,9 @@ computer from which an account has ever removed a device is the exception descri
 below.
 
 The same hold applies if somebody put an older copy of `store.db` in the store's
-place. The store has an id that changes at each start and whenever the account
-removes a device, and `store-instance.json` beside it names the id. A start that
+place. The store has an id that changes at each start, whenever the account removes
+a device and whenever a pairing is ended here, and `store-instance.json` beside it
+names the id. A start that
 finds a store with another id holds all of its paired devices and logs how many.
 Without the file, for example at the first start of a version that writes it, the
 start judges nothing. A file that can't be read counts as another copy. Do not

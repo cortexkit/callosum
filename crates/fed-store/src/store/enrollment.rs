@@ -397,7 +397,8 @@ impl FedStore {
                         refusals.push(refusal);
                     }
                 }
-                let renamed = appended && self.renew_instance_tx(tx, false)?;
+                let renamed = appended
+                    && self.renew_instance_tx(tx, super::instance::Renewal::RemovedByAccount)?;
                 Ok((conflicts, refusals, outbox, appended, renamed))
             })?;
         if renamed {

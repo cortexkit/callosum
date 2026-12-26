@@ -267,7 +267,7 @@ impl FedStore {
                 "UPDATE fed_identity SET effect_incarnation = ?1, ledger_epoch = ?2 WHERE id = 0",
                 rusqlite::params![effect_incarnation, ledger_epoch],
             )?;
-            store.renew_instance_tx(tx, true)
+            store.renew_instance_tx(tx, instance::Renewal::Start)
         })?;
         if renamed {
             store.name_only_this_instance();

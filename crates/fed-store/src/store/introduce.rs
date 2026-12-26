@@ -1236,6 +1236,7 @@ impl FedStore {
         now: u64,
     ) -> Result<Commit, StoreError> {
         let mut journal = lock_roster_retirement_journal(self.data_dir())?;
+        let mut renamed = false;
         let commit = with_write_transaction(self, |tx| {
             // The 30 days are judged after the locks were taken.
             let now = now.max(now_unix_ms());
@@ -1278,6 +1279,7 @@ impl FedStore {
                     }
                     delete_roster_row_tx(tx, Some(&mut journal), &old_hex, version).map_err(sql)?;
                     forget_ledgers_tx(tx, &old_hex).map_err(sql)?;
+                    renamed = self.renew_instance_tx(tx, instance::Renewal::Unpaired)?;
                     Some(old)
                 }
                 _ => None,
@@ -1384,6 +1386,9 @@ impl FedStore {
                 replaced,
             })
         })?;
+        if renamed {
+            self.name_only_this_instance();
+        }
         if let Some(device) = commit.granted {
             self.first_apps.paired(device, None);
             self.management_signals.diagnostics_changed();

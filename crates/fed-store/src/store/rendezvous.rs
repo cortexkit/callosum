@@ -554,7 +554,8 @@ impl FedStore {
                 [&peer_hex],
             )?;
             let gone = gone_device::judge_change_tx(tx, &peer_hex, binding, false)?;
-            renamed = gone.is_some() && self.renew_instance_tx(tx, false)?;
+            renamed = gone.is_some()
+                && self.renew_instance_tx(tx, instance::Renewal::RemovedByAccount)?;
             Ok(gone)
         })?;
         if renamed {
@@ -846,7 +847,7 @@ impl FedStore {
             let standing = gone_device::judge_list_tx(tx, binding, &named)?;
             // Only devices that this list is the first to leave out. One new id does for all.
             renamed_store = standing.iter().any(|(_, entry)| entry.gone_from_account)
-                && self.renew_instance_tx(tx, false)?;
+                && self.renew_instance_tx(tx, instance::Renewal::RemovedByAccount)?;
             Ok(RegistrySnapshotApplied {
                 reconciliations,
                 renamed,
@@ -1898,7 +1899,8 @@ impl FedStore {
                     )?;
                     // A copy of the store from before this moment doesn't know the removal, and
                     // the account doesn't send it again.
-                    renamed = stored.1 && self.renew_instance_tx(tx, false)?;
+                    renamed = stored.1
+                        && self.renew_instance_tx(tx, instance::Renewal::RemovedByAccount)?;
                     Ok(stored)
                 })
             })

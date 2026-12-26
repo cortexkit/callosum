@@ -680,12 +680,19 @@ fn retire_roster_entry(
     // A retired key's serving ledger and its answers to our own calls go in the
     // same transaction; see `retire_serving_ledger_conn` and
     // `forget_answers_conn`.
+    let mut renamed = false;
     if outcome == RosterRetirementOutcome::Retired {
         forget_ledgers_tx(&transaction, peer_pubkey_hex)?;
+        // A copy of the store from before this moment doesn't know the unpairing.
+        renamed = instance::renew_tx(&transaction, store_dir, instance::Renewal::Unpaired)
+            .map_err(store_error)?;
     }
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
+    if renamed {
+        instance::name_only_current(&mut conn, store_dir);
+    }
     Ok(outcome)
 }
 
