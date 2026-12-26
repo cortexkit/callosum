@@ -255,7 +255,11 @@ jobs:
         include:
           - target: windows-x64
             part: libraries
-            tests: --lib
+            # Without the cfg, Cargo first builds fed-module's library itself, which
+            # its unit tests don't use; see the end of fed-module's Cargo.toml.
+            tests: >-
+              --lib --features fault-hooks
+              --config 'target."cfg(all())".rustflags=["--cfg","library_tests_only"]'
             runner: windows-latest
             arch: X64
             rust_target: x86_64-pc-windows-msvc
@@ -267,7 +271,9 @@ jobs:
             rust_target: x86_64-pc-windows-msvc
           - target: windows-arm64
             part: libraries
-            tests: --lib
+            tests: >-
+              --lib --features fault-hooks
+              --config 'target."cfg(all())".rustflags=["--cfg","library_tests_only"]'
             runner: windows-11-arm
             arch: ARM64
             rust_target: aarch64-pc-windows-msvc

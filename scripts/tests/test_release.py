@@ -420,7 +420,10 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         self.assertEqual(len(rows), len(parts))
         self.assertEqual(parts, {
             (target, part): tests for target in ("windows-x64", "windows-arm64")
-            for part, tests in (("libraries", "--lib"), ("programs", "--bins --examples --test '*'"))})
+            for part, tests in (
+                ("libraries", "--lib --features fault-hooks "
+                 """--config 'target."cfg(all())".rustflags=["--cfg","library_tests_only"]'"""),
+                ("programs", "--bins --examples --test '*'"))})
         # Neither selection runs benchmarks, so there mustn't be any.
         for manifest in ROOT.glob("crates/*/Cargo.toml"):
             self.assertNotIn("[[bench]]", manifest.read_text())
