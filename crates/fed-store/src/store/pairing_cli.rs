@@ -920,6 +920,12 @@ impl FedStore {
                     let Some(entry) = entry else {
                         continue;
                     };
+                    // Its approval keys ended when the person unpaired it, not now. The row below
+                    // ends keys with the time of this start, so they go first. A shared "no"
+                    // that the device took back in between would count here and nowhere else.
+                    let now = now_unix_ms();
+                    let retired_ms = line["retired_at_ms"].as_u64().unwrap_or(now).min(now);
+                    super::consent_key::delete_peer_keys(tx, hex, None, sql_integer(retired_ms)?)?;
                     delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;
                     forget_ledgers_tx(tx, hex).map_err(sql)?;
                     // An earlier start may have held the device. Nothing is left to hold.
