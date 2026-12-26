@@ -523,6 +523,8 @@ pub(crate) struct TestHooks {
     pub(crate) now_ms: StdMutex<Option<u64>>,
     /// Dial passes the dialer made.
     pub(crate) dial_passes: std::sync::atomic::AtomicUsize,
+    /// Make the next read of a window's state fail as a store error would.
+    pub(crate) fail_window_read: std::sync::atomic::AtomicBool,
     /// Don't start the dial loop, so a test drives the dialer's attempts.
     pub(crate) no_dial: std::sync::atomic::AtomicBool,
     /// Sleep this long in the hold's blocking write, before it runs.
@@ -576,18 +578,30 @@ impl CpairHub {
     }
 
     /// Whether the store has the window open, so that no attempt holds or
-    /// owns it.
-    async fn window_is_open(&self, id: i64) -> bool {
+    /// owns it. `None` if the store couldn't be read, which says nothing about
+    /// the window.
+    async fn window_is_open(&self, id: i64) -> Option<bool> {
+        #[cfg(test)]
+        if self
+            .test_hooks
+            .fail_window_read
+            .swap(false, Ordering::SeqCst)
+        {
+            return None;
+        }
         let store = Arc::clone(&self.store);
-        crate::blocking::run_blocking("pairing window state", move || {
-            store
-                .cpair_window(id, now_ms())
-                .ok()
-                .flatten()
-                .is_some_and(|row| row.state == CpairState::Open)
+        let read = crate::blocking::run_blocking("pairing window state", move || {
+            store.cpair_window(id, now_ms())
         })
-        .await
-        .unwrap_or(false)
+        .await;
+        let error = match read {
+            Ok(Ok(row)) => return Some(row.is_some_and(|row| row.state == CpairState::Open)),
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!(target: "runtime", window_id = id, %error,
+            "could not read a computer pairing window");
+        None
     }
 
     fn shutting_down(&self) -> bool {
@@ -1086,7 +1100,7 @@ impl CpairHub {
                 Err(RelaySetupEnd::Failed(failure)) => {
                     // While another connection holds or owns the window, the
                     // dialer dropped this one on purpose.
-                    if hub.window_is_open(live.window.id).await {
+                    if hub.window_is_open(live.window.id).await == Some(true) {
                         live.log_relay_failure(&failure);
                     }
                 }
@@ -2251,9 +2265,20 @@ async fn dial_loop(hub: Arc<CpairHub>, live: Arc<LiveWindow>) {
         if live.cancel.is_cancelled() {
             return;
         }
-        if !hub.window_is_open(id).await {
-            hub.publish_end(id).await;
-            return;
+        match hub.window_is_open(id).await {
+            Some(true) => {}
+            Some(false) => {
+                hub.publish_end(id).await;
+                return;
+            }
+            // Both persons still see an open window, and only this loop dials.
+            // The window's own timer ends it if the store stays unreadable.
+            None => {
+                tokio::select! {
+                    () = live.cancel.cancelled() => return,
+                    () = tokio::time::sleep(DIAL_RETRY) => continue,
+                }
+            }
         }
         let store = Arc::clone(&hub.store);
         let candidates: Vec<String> =

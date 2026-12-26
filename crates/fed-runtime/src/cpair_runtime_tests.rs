@@ -965,6 +965,29 @@ async fn state_machine_both_acceptors_end_with_no_pairing() {
     }
 }
 
+/// One failed read of the window says nothing about it. Only the dialer dials,
+/// so if it gave up, both computers would wait until the window ends.
+#[tokio::test]
+async fn a_failed_read_of_the_window_does_not_stop_the_dialer() {
+    let (a, b) = pair().await;
+    a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+    *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(Vec::new());
+    a.hub
+        .test_hooks
+        .fail_window_read
+        .store(true, Ordering::SeqCst);
+    let window = a.open(b.key());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while a.hub.test_hooks.dial_passes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the dialer must go on after the failed read");
+    assert!(!a.hub.test_hooks.fail_window_read.load(Ordering::SeqCst));
+    assert_eq!(a.window(window.id).state, CpairState::Open);
+}
+
 /// Every case in state-machine.json has a test here, by name.
 #[test]
 fn every_state_machine_case_is_replayed() {
