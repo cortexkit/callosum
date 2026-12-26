@@ -739,6 +739,45 @@
         );
         harness.cleanup();
     }
+    /// A confirmation is taken in, and the next pass over the call ledger is
+    /// planned, while somebody else's write holds the store. The session answers
+    /// its next frame without waiting for that write.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_busy_store_writer_does_not_hold_up_the_next_frame() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        harness
+            .store
+            .ledger_meta_set(&harness.peer_fp, INC_B, &crate::store::LedgerMeta::default())
+            .unwrap();
+        let effect = |seq| EffectRef {
+            incarnation: INC_B.into(),
+            seq,
+        };
+        let (session, events, _dispatch, _link) = harness.peer_session(None, None);
+        let session_task = harness.spawn_production_session(session, events);
+        // The first answer shows that the session has started.
+        send_peer_effect_status(&mut harness, &effect(1)).await;
+        next_effect_status_frame(&mut harness, Duration::from_secs(30)).await;
+
+        let busy = harness.store.occupy_writer_for_test();
+        harness.send_confirmed_watermark(&effect(1)).await;
+        // Time for the session to begin planning, which waits for the writer.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_peer_effect_status(&mut harness, &effect(2)).await;
+        let answer = next_effect_status_frame(&mut harness, Duration::from_secs(30)).await;
+        assert!(
+            matches!(&answer.header, FedHeader::EffectStatusResult { effect: asked, .. } if *asked == effect(2)),
+            "{answer:?}"
+        );
+        drop(busy);
+        harness.send_peer_bye("test_done").await;
+        timeout(Duration::from_secs(30), session_task)
+            .await
+            .expect("the session did not close")
+            .unwrap();
+        harness.cleanup();
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn startup_ordinary_call_frames_remain_buffered_until_barrier_opens() {

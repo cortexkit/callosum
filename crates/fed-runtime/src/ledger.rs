@@ -244,8 +244,36 @@ impl LedgerRetention {
         self.reachability.maintenance.notify_one();
     }
 
-    pub(crate) async fn retention_input_changed(&self) {
-        self.reachability.maintenance.notified().await;
+    /// Prune when it's due, for as long as the session lasts. Never returns.
+    ///
+    /// Planning and pruning wait for the store's writer, behind the disk flushes
+    /// of everybody else. This runs beside the session's frame loop, so that no
+    /// frame waits for that.
+    pub(crate) async fn maintain(self: Arc<Self>) {
+        const RECOVERY_POLL: Duration = Duration::from_secs(300);
+        let mut settings = self.settings.clone();
+        let mut recovery =
+            tokio::time::interval_at(tokio::time::Instant::now() + RECOVERY_POLL, RECOVERY_POLL);
+        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut due = self.next_prune().await;
+        loop {
+            tokio::select! {
+                () = self.reachability.maintenance.notified() => {
+                    due = self.next_prune().await;
+                }
+                () = crate::settings::changed(&mut settings) => {
+                    due = self.next_prune().await;
+                }
+                _ = recovery.tick() => {
+                    due = self.next_prune().await;
+                }
+                () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                    self.prune_due_async().await;
+                    let earliest_retry = tokio::time::Instant::now() + Duration::from_secs(1);
+                    due = self.next_prune().await.map(|at| at.max(earliest_retry));
+                }
+            }
+        }
     }
 
     pub(crate) async fn next_prune(self: &Arc<Self>) -> Option<tokio::time::Instant> {
