@@ -442,10 +442,11 @@ pub(super) fn computers_ended_by_own_rejoin(
     };
     let mut statement = conn.prepare_cached(
         "SELECT r.peer_pubkey_hex, i.incarnation, r.ceremony_counter FROM roster r, fed_identity i
-         WHERE i.id = 0 AND r.provenance = 'local_verified' AND r.device_class = 'computer'",
+         WHERE i.id = 0 AND r.provenance = ?1 AND r.device_class = 'computer'",
     )?;
+    let verified = super::roster::encode_provenance(Provenance::Local(LocalTrust::Verified));
     let paired = statement
-        .query_map([], |row| {
+        .query_map([verified], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 super::consent_key::pairing_id(&row.get::<_, String>(1)?, sql_unsigned(row, 2)?),

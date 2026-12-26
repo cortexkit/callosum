@@ -9115,6 +9115,7 @@ fn exercise_candidate_refresh_with_tag(
         last_published: Some(published.clone()),
         pending: None,
         enumeration_failures: Default::default(),
+        after_wake: false,
     };
     let mut mdns = RecordingMdnsPublisher::default();
     let (updates, receiver) = watch::channel(CandidateSet::empty());
