@@ -12,7 +12,7 @@ use fed_core::{profile::RendezvousConfig, time::http_date_ms};
 use reqwest::{header, Client, Request, RequestBuilder, Url};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
-use tokio::time::{sleep, Instant};
+use tokio::time::sleep;
 
 use super::{ApprovalError, Refusal, RemovalChallenge, RemovalResult, RemovalView};
 use crate::{
@@ -20,10 +20,13 @@ use crate::{
 };
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
-/// How long a signed request waits for its first answer. The repeat has to fit into the rest of
-/// `REQUEST_LIMIT`, also when a dead connection never reports an error.
+/// How long a signed request waits for its first answer, how soon the repeat follows, and how
+/// long that one waits, also when a dead connection never reports an error. Together that is
+/// `REQUEST_LIMIT`. The repeat has a time of its own, because on Windows the clock goes on
+/// during sleep: what is left since the first request would be nothing after a sleep.
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 const REPEAT_AFTER: Duration = Duration::from_secs(1);
+const REPEAT_LIMIT: Duration = Duration::from_secs(14);
 // Fifty cards of about 1.3 KiB, each with a name of up to 256 bytes that JSON may escape.
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
@@ -367,18 +370,16 @@ impl Http {
         let same = request
             .try_clone()
             .ok_or(SignedFailure::NotCounted(ApprovalError::Transport))?;
-        let started = Instant::now();
         let first = match attempt(request, FIRST_ANSWER_LIMIT).await {
             Ok(confirmed) => return Ok(confirmed),
             Err(error) if is_no_usable_answer(&error) => error,
             Err(error) => return Err(SignedFailure::NotCounted(error)),
         };
         sleep(REPEAT_AFTER).await;
-        let left = REQUEST_LIMIT.saturating_sub(started.elapsed());
         // This refusal says that the removal is stored, so no later one can deny it.
         let stored =
             matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict");
-        attempt(same, left).await.map_err(|error| {
+        attempt(same, REPEAT_LIMIT).await.map_err(|error| {
             if settles_the_first(route, &error) && !stored {
                 SignedFailure::NotCounted(error)
             } else {

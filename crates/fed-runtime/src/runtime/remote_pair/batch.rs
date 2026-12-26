@@ -1,7 +1,10 @@
 //! In-memory state for the confirming computer. Each target still opens and
 //! consumes its own single-computer pairing window and commits its own grant.
 use super::*;
-use crate::roster::{DeviceClass, LocalTrust, Provenance};
+use crate::{
+    roster::{DeviceClass, LocalTrust, Provenance},
+    runtime::wake::Deadline,
+};
 use b::TargetState;
 use fed_core::remote_pair_batch::{self as b, *};
 use std::{collections::HashSet, sync::atomic::Ordering};
@@ -193,7 +196,7 @@ struct Child {
     state: TargetState,
     code: Option<TargetCode>,
     lease: Option<arbiter::TargetLease>,
-    deadline: Option<Instant>,
+    deadline: Option<Deadline>,
     cancel_pending: bool,
     window: Option<wire::Window>,
     proof: Option<wire::Attempt>,
@@ -250,7 +253,8 @@ impl Child {
             && !self.control.handle.is_closed()
             && self
                 .deadline
-                .is_some_and(|deadline| Instant::now() < deadline)
+                .as_ref()
+                .is_some_and(|deadline| !deadline.passed())
     }
 
     fn record_match(&mut self, window: wire::Window, digest: TranscriptHash) {
@@ -304,7 +308,8 @@ impl Child {
 struct Progress {
     children: Vec<Child>,
     phase: BatchState,
-    offered: Option<Instant>,
+    /// Until when the device can accept the offer, once it has been made.
+    offered: Option<Deadline>,
     accepted: bool,
     exiting: BatchOutcome,
     lease: Option<arbiter::DeviceLease>,
@@ -323,6 +328,8 @@ pub(crate) struct Batch {
     /// target's control queue is then not sent.
     stopping: CancellationToken,
     started: Instant,
+    /// Until when the person can say yes to it.
+    prompt: Deadline,
     local: watch::Sender<BatchWatchReply>,
     remote: watch::Sender<Option<OfferWatchReply>>,
     reply: BatchOpenReply,
@@ -656,6 +663,7 @@ impl RemotePairHub {
             owner,
             reply,
             started: Instant::now(),
+            prompt: Deadline::after(PROMPT_LIFETIME),
             prompt_ended: CancellationToken::new(),
             stopping: CancellationToken::new(),
             progress: AsyncMutex::new(Progress {
@@ -698,7 +706,7 @@ impl RemotePairHub {
         if state.phase != BatchState::Confirming {
             return;
         }
-        if !approved || !self.owner_live(batch).await {
+        if !approved || !self.owner_live(batch).await || batch.prompt.passed() {
             // A batch still confirming has opened no target, so nothing
             // needs a cancel.
             let cancels = batch.end_unconfirmed(&mut state, BatchOutcome::Declined);
@@ -706,7 +714,7 @@ impl RemotePairHub {
             send_cancels(cancels).await;
         } else {
             state.phase = BatchState::Offered;
-            state.offered = Some(Instant::now());
+            state.offered = Some(Deadline::after(OFFER_LIFETIME));
             batch.publish(&state);
             self.batches
                 .offers
@@ -840,7 +848,7 @@ pub(super) async fn check_batch_vectors(hub: &Arc<RemotePairHub>, mut control: C
     {
         let mut state = paired.progress.lock().await;
         state.phase = BatchState::Offered;
-        state.offered = Some(Instant::now());
+        state.offered = Some(Deadline::after(OFFER_LIFETIME));
         paired.publish(&state);
         compare(&paired, "relay-01-offered.json");
         state.phase = BatchState::Pairing;

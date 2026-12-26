@@ -71,7 +71,7 @@ use fed_core::{
         FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_MGMT_V1, RECIPIENT_TOMBSTONED_BYE,
         SENDER_MEMBERSHIP_FENCED_BYE, SUPPORTED_FEATURES,
     },
-    time::{LastHeard, SystemSleepClock},
+    time::LastHeard,
     transport::{respond, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use futures_util::{future::join_all, StreamExt};
@@ -873,6 +873,9 @@ enum PeerControl {
     /// it had before. Ends a pause between two failed dials and resets the
     /// backoff. A running dial goes on; if it fails, no pause follows it.
     CameOnline,
+    /// This computer woke up. Closes a session whose peer was silent for too
+    /// long, and otherwise acts like [`Self::CameOnline`].
+    Woke,
     /// An authoritative registry snapshot withdrew rendezvous state for this
     /// peer. Static profile configuration remains, but live sessions must close.
     SnapshotWithdrawn,
@@ -2814,6 +2817,8 @@ mod device_reads;
 pub(crate) mod device_removed;
 mod subscriptions;
 use subscriptions::*;
+pub(crate) mod wake;
+use wake::sleep_clock;
 
 #[cfg(test)]
 macro_rules! source_files {
@@ -2896,6 +2901,7 @@ source_files!(
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",
+        "runtime/wake.rs",
     ],
     tests: [
         "fleet_carrier/catch_up_lines_tests.rs",
@@ -3007,5 +3013,6 @@ source_files!(
         "runtime/sharing_offload_tests.rs",
         "runtime/tombstone_durability_tests.rs",
         "runtime/transmit_token_busy_tests.rs",
+        "runtime/wake_tests.rs",
     ],
 );

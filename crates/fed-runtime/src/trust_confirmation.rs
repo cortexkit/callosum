@@ -1,14 +1,17 @@
 use std::{
     collections::HashMap,
     sync::{LazyLock, Mutex},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use serde_json::json;
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use tokio_util::sync::CancellationToken;
 
-use crate::{cpair_runtime::presence_unavailable_is_platform_absence, sharing::error};
+use crate::{
+    cpair_runtime::presence_unavailable_is_platform_absence, runtime::wake::Deadline,
+    sharing::error,
+};
 
 pub const TYPED_REQUIRED: &str = "fed_operator_typed_confirmation_required";
 pub const STALE: &str = "fed_operator_confirmation_stale";
@@ -194,12 +197,12 @@ pub(crate) fn fit_prompt(names: &[&str], render: impl Fn(&[String]) -> String) -
 
 pub(crate) struct Ticket {
     binding: String,
-    expires: Instant,
+    expires: Deadline,
 }
 
 impl Ticket {
     pub(crate) fn matches(&self, binding: &str) -> bool {
-        Instant::now() < self.expires && self.binding == binding
+        !self.expires.passed() && self.binding == binding
     }
 }
 
@@ -218,7 +221,7 @@ pub(crate) fn claim(token: &str) -> Result<Ticket, HandlerOutcome> {
         .unwrap_or_else(|e| e.into_inner())
         .remove(token);
     match ticket {
-        Some(ticket) if Instant::now() < ticket.expires => Ok(ticket),
+        Some(ticket) if !ticket.expires.passed() => Ok(ticket),
         _ => Err(stale()),
     }
 }
@@ -239,8 +242,7 @@ pub(crate) fn authorize(
                 return Ok(());
             }
             let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
-            let now = Instant::now();
-            tickets.retain(|_, ticket| ticket.expires > now);
+            tickets.retain(|_, ticket| !ticket.expires.passed());
             if tickets.len() >= MAX_PENDING {
                 return Err(error(BACKOFF, "too many pending confirmations"));
             }
@@ -249,7 +251,7 @@ pub(crate) fn authorize(
                 token.clone(),
                 Ticket {
                     binding,
-                    expires: now + Duration::from_secs(120),
+                    expires: Deadline::after(Duration::from_secs(120)),
                 },
             );
             Err(HandlerOutcome::ErrorWithDetail {
@@ -444,7 +446,7 @@ mod tests {
             );
             let ticket = Ticket {
                 binding: "binding".into(),
-                expires: Instant::now() + Duration::from_secs(120),
+                expires: Deadline::after(Duration::from_secs(120)),
             };
             assert_eq!(
                 authorize(Err(refusal), "Authorize?", "binding".into(), Some(&ticket)).is_ok(),
@@ -478,27 +480,39 @@ mod tests {
         );
     }
 
+    /// The two minutes include the time that the computer sleeps, both before
+    /// the ticket comes back and until its yes is used.
     #[test]
     fn a_typed_confirmation_expires_after_two_minutes() {
-        let before = Instant::now();
-        let Err(HandlerOutcome::ErrorWithDetail { detail, .. }) = authorize(
-            Err(OperatorConfirmError::PresenceUnsupportedPlatform),
-            "Authorize?",
-            "binding".into(),
-            None,
-        ) else {
-            panic!("expected a typed confirmation")
+        use OperatorConfirmError::PresenceUnsupportedPlatform as NoPrompt;
+        let clock = crate::runtime::wake::TurnedClock::new();
+        let issue = || {
+            let offer = authorize(Err(NoPrompt), "Authorize?", "binding".into(), None);
+            let Err(HandlerOutcome::ErrorWithDetail { detail, .. }) = offer else {
+                panic!("expected a typed confirmation")
+            };
+            detail["confirm"].as_str().unwrap().to_owned()
         };
-        let token = detail["confirm"].as_str().unwrap();
-        {
-            let mut tickets = TICKETS.lock().unwrap();
-            let ticket = tickets.get_mut(token).unwrap();
-            assert!(ticket.expires >= before + Duration::from_secs(120));
-            assert!(ticket.expires <= Instant::now() + Duration::from_secs(120));
-            ticket.expires = before;
-        }
-        assert!(matches!(claim(token), Err(HandlerOutcome::Error { code, .. }) if code == STALE));
-        assert!(!TICKETS.lock().unwrap().contains_key(token));
+        let yes = |ticket: &Ticket| {
+            authorize(Err(NoPrompt), "Authorize?", "binding".into(), Some(ticket))
+        };
+
+        let token = issue();
+        let timer = TICKETS.lock().unwrap()[&token].expires.timer;
+        assert!(timer <= tokio::time::Instant::now() + Duration::from_secs(120));
+        clock.sleep(119);
+        let ticket = claim(&token).ok().unwrap();
+        assert!(yes(&ticket).is_ok());
+        clock.sleep(1);
+        assert_eq!(
+            test_support::refusal_code(&yes(&ticket).unwrap_err()),
+            STALE
+        );
+
+        let token = issue();
+        clock.sleep(120);
+        assert!(matches!(claim(&token), Err(HandlerOutcome::Error { code, .. }) if code == STALE));
+        assert!(!TICKETS.lock().unwrap().contains_key(&token));
     }
 
     /// At the Locked safety level the daemon refuses without prompting; the

@@ -1664,28 +1664,38 @@ async fn approvals_dropped_between_the_two_requests_sends_no_repeat() {
     service.assert_signed_requests(1, "dropped");
 }
 
-/// A dead connection reports no error, and the repeat still comes in time.
+/// A dead connection reports no error, and the repeat still comes in time. That holds also when
+/// the device slept meanwhile and its clock went on, as on Windows.
 #[tokio::test]
 async fn approvals_repeat_when_the_first_request_gets_no_answer_at_all() {
     let route = route("approve");
-    let (service, card, choice) = ready(&route).await;
-    let stored = ok(text(&route, "success_body"));
-    service.set(
-        text(&route["decision_request"], "path"),
-        [Reply::Silence, stored],
-    );
-    let person = Person::new();
-    let skip = async {
-        service.arrived(2).await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(15)).await;
-        tokio::time::resume();
-    };
-    let (outcome, ()) = tokio::join!(decide(&service, &card, choice, &person), skip);
-    let outcome = outcome.unwrap();
-    assert!(matches!(outcome, Outcome::DeviceDecided(_)), "{outcome:?}");
-    assert_eq!(person.asked(), 1);
-    service.assert_signed_requests(2, "silence");
+    for passed in [15, 3_600].map(Duration::from_secs) {
+        let (service, card, choice) = ready(&route).await;
+        let stored = ok(text(&route, "success_body"));
+        service.set(
+            text(&route["decision_request"], "path"),
+            [Reply::Silence, stored],
+        );
+        let person = Person::new();
+        let skip = async {
+            service.arrived(2).await;
+            tokio::time::pause();
+            tokio::time::advance(passed).await;
+            tokio::time::resume();
+        };
+        // Without the usual guard, whose own time the skipped hour would use up. Each request
+        // ends by itself.
+        let (client, token, key) = (service.client(), token_for(PHONE), registration());
+        let answer = client.decide(&token, &key, &card, choice, &person);
+        let (outcome, ()) = tokio::join!(answer, skip);
+        let outcome = outcome.unwrap();
+        assert!(
+            matches!(outcome, Outcome::DeviceDecided(_)),
+            "{passed:?}: {outcome:?}"
+        );
+        assert_eq!(person.asked(), 1);
+        service.assert_signed_requests(2, "silence");
+    }
 }
 
 #[tokio::test]

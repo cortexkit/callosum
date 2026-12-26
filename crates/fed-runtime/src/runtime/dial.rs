@@ -224,7 +224,7 @@ const REPLACED_GOODBYE_WAIT: Duration = Duration::from_secs(2);
 
 /// A new session's clock: the peer's hello has just arrived.
 pub(super) fn just_heard() -> Arc<LastHeard> {
-    Arc::new(LastHeard::new(Arc::new(SystemSleepClock)))
+    Arc::new(LastHeard::new(sleep_clock()))
 }
 
 /// How the wait for the recovery on a session ended.
@@ -1445,7 +1445,7 @@ impl ConnectionManager {
                                 self.start_relay_dial(*ticket).await;
                             }
                             None | Some(PeerControl::RegistryLifetimesRefreshed) => {},
-                            Some(PeerControl::CameOnline) => self.note_came_online(),
+                            Some(PeerControl::CameOnline | PeerControl::Woke) => self.note_came_online(),
                             Some(command) => break DialWait::Control(command),
                         }
                     }
@@ -2031,7 +2031,7 @@ impl ConnectionManager {
                     if matches!(command, PeerControl::RegistryLifetimesRefreshed) {
                         continue;
                     }
-                    if matches!(command, PeerControl::CameOnline) {
+                    if matches!(command, PeerControl::CameOnline | PeerControl::Woke) {
                         self.note_came_online();
                         continue;
                     }
@@ -3342,6 +3342,10 @@ impl ConnectionManager {
                     self.note_came_online();
                 }
             }
+            PeerControl::Woke => match active {
+                Some(session) => session.close_if_silent(),
+                None => self.note_came_online(),
+            },
             PeerControl::SnapshotWithdrawn => {
                 if self.runtime.origin == PeerOrigin::RendezvousDiscovered {
                     self.link.share_slot.close(SNAPSHOT_ABSENT_BYE);

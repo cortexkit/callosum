@@ -1373,6 +1373,119 @@ fn stale_challenge_is_refetched_only_once() {
     assert_eq!(server.finish(), 4);
 }
 
+/// The connection can die after the service took the decision. The person has said
+/// yes once, so the same signature goes out once more over a new connection.
+#[test]
+fn a_signed_answer_without_a_reply_is_sent_once_more() {
+    let actor = DeviceKeypair::generate().unwrap();
+    let target = DeviceKeypair::generate().unwrap();
+    let v = view(&target, "pending");
+    let c = a_challenge(&v, &actor, "approve");
+    let ask = || {
+        Step::post(&format!("/v1/device/approvals/{ID}/challenge"), &c)
+            .bearer(Some("device-secret"))
+    };
+    let approve = || {
+        Step::post(
+            &format!("/v1/device/approvals/{ID}/approve"),
+            json!({"enrollment":view(&target,"active")}),
+        )
+        .bearer(Some("device-secret"))
+        .check(signature_check(&actor, &c.transcript, "signature"))
+    };
+    let lost = || {
+        let mut step = approve();
+        step.disconnect = true;
+        step
+    };
+    let refused = |status, code| approve().refusal(status, code);
+    for (what, steps, expected) in [
+        (
+            "the repeat is answered",
+            vec![ask(), lost(), approve()],
+            Ok(()),
+        ),
+        (
+            "a refusal that doesn't come from the decision",
+            vec![ask(), refused(503, "approval_unavailable"), approve()],
+            Ok(()),
+        ),
+        (
+            "the first request never arrived, and the challenge is too old",
+            vec![
+                ask(),
+                lost(),
+                refused(409, "challenge_expired"),
+                ask(),
+                approve(),
+            ],
+            Ok(()),
+        ),
+        (
+            "nothing says whether the decision counted",
+            vec![ask(), lost(), refused(401, "revoked")],
+            Err("transport failed"),
+        ),
+        (
+            "there is no third time",
+            vec![ask(), lost(), lost()],
+            Err("transport failed"),
+        ),
+        (
+            "a full account is an answer",
+            vec![ask(), refused(503, "activation_pending")],
+            Err("activation_pending"),
+        ),
+    ] {
+        let requests = steps.len();
+        let server = Server::new(steps);
+        let result = submit_enrollment_action(
+            &Http::new(&server.url).unwrap(),
+            "device-secret",
+            &actor,
+            &v,
+            "approve",
+        );
+        match (&result, expected) {
+            (Ok(view), Ok(())) => assert_eq!(view.state, "active", "{what}"),
+            (Err(error), Err(text)) => {
+                assert!(error.to_string().contains(text), "{what}: {error}")
+            }
+            _ => panic!("{what}: {result:?}"),
+        }
+        assert_eq!(server.finish(), requests, "{what}");
+    }
+}
+
+/// The service forgets its answer to a computer's removal of itself when the
+/// challenge expires, so `challenge_expired` after a lost answer proves nothing.
+#[test]
+fn a_repeated_removal_of_this_computer_isnt_called_refused() {
+    let device = DeviceKeypair::generate().unwrap();
+    let v = removal(&device, "pending");
+    let c = d_challenge(&v, &device, "authorize");
+    let remove = || {
+        Step::post("/v1/device/removals/self", Value::Null)
+            .bearer(None)
+            .check(signature_check(&device, &c.transcript, "signature"))
+    };
+    let mut lost = remove();
+    lost.disconnect = true;
+    let server = Server::new(vec![
+        Step::post("/v1/device/removals/self/challenge", &c).bearer(None),
+        lost,
+        remove().refusal(409, "challenge_expired"),
+    ]);
+    let result = self_revoke(
+        &Http::new(&server.url).unwrap(),
+        &device,
+        ACCOUNT,
+        Cursor::new(v.validate().unwrap()),
+    );
+    assert!(matches!(result, Err(Failure::Transport)), "{result:?}");
+    assert_eq!(server.finish(), 3);
+}
+
 #[test]
 fn server_not_the_computer_clock_decides_challenge_expiry() {
     let actor = DeviceKeypair::generate().unwrap();

@@ -13,6 +13,10 @@ mod dialer_wake {
     include!("../rdv_control_dialer_wake_tests.rs");
 }
 
+mod computer_wake {
+    include!("../rdv_control_wake_tests.rs");
+}
+
 mod snapshot_retention {
     include!("../rdv_snapshot_retention_tests.rs");
 }

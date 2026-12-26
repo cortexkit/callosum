@@ -14,7 +14,7 @@ pub use fed_runtime::{
     management_watch, pair_join, paired_devices_read, pairing_qr, peer_keys, presence, rdv_control,
     rdv_pending, rdv_relay, rdv_renew, reachability, reexport, remote_pair_runtime, remote_pairing,
     remote_pairing_batch, remote_providers, roster, runtime, secret_ops, secret_source, settings,
-    sharing, signing_keys, subc, tap_key, trust_management, vault_approval_key,
+    sharing, signing_keys, subc, tap_key, trust_management, vault_approval_key, wake,
 };
 pub use fed_runtime::{
     admission_facts_depth, admission_facts_size, assert_admission_facts_budget,

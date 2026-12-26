@@ -1430,8 +1430,9 @@ async fn run_module(
     } else {
         None
     };
+    let wakes = fed_module::wake::watch_for_sleep();
     let (candidate_updates, advertiser_task) =
-        spawn_local_candidate_advertiser(Arc::clone(&shared), local_network).await;
+        spawn_local_candidate_advertiser(Arc::clone(&shared), local_network, wakes.clone()).await;
     let _ = handler_state
         .candidate_updates
         .set(candidate_updates.clone());
@@ -1453,6 +1454,7 @@ async fn run_module(
     let device_configuration =
         rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
+    let wake_checks = rendezvous_runtime.spawn_wake_checks(wakes);
 
     // Publish readiness for dial-out-only setups as well as for a bound listener.
     handle
@@ -1529,6 +1531,7 @@ async fn run_module(
             ("audit retention", audit_retention_task),
             ("hub pin refresh", hub_pin_refresh),
             ("device removal publisher", device_removed_publisher),
+            ("wake checks", wake_checks),
         ],
     };
     let mut share_upkeep_stopped = false;
@@ -3068,6 +3071,11 @@ impl PushDeviceReader {
         let client = cortexkit_fed_client::internet::http_client_builder()
             .timeout(PUSH_DEVICE_READ_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            // Each request gets a connection of its own. An idle one can die
+            // unnoticed, above all while this computer sleeps, and a push sent
+            // on it would fail only after the timeout. Nobody could send it
+            // again then without risking that it arrives twice.
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|error| format!("could not build push device HTTP client: {error}"))?;
         Ok(Self {
@@ -5893,7 +5901,9 @@ mod tests {
         (format!("ws://{address}/v1/ws"), task)
     }
 
-    async fn read_push_fixture_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    pub(super) async fn read_push_fixture_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> (String, Vec<u8>) {
         use tokio::io::AsyncReadExt;
         let mut request = Vec::new();
         let mut chunk = [0_u8; 1024];

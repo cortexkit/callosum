@@ -1056,6 +1056,8 @@ signature, and it never counts twice.
 - `GET /v1/device/removals` keeps decided removals. After an unconfirmed
   `authorize`, the phone finds the outcome there under the same `removal_id`, as
   `retiring` or `removed`.
+- A computer repeats its signed decisions, and its removal of itself, in the same
+  way and with the same limits.
 - A device's removal of itself (`/v1/device/removals/self`) is the exception.
   After the expiry its repeat answers `challenge_expired` although the removal
   may count, so a client MUST NOT take that answer as "not removed".

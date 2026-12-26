@@ -480,6 +480,10 @@
         include!("peer_dial_liveness_tests.rs");
     }
     #[cfg(test)]
+    mod wake {
+        include!("wake_tests.rs");
+    }
+    #[cfg(test)]
     mod tombstone_durability {
         include!("tombstone_durability_tests.rs");
     }

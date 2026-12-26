@@ -44,10 +44,7 @@ impl RemotePairHub {
         if state.accepted || state.phase != BatchState::Offered {
             return Ok(());
         }
-        if state
-            .offered
-            .is_some_and(|at| Instant::now() >= at + OFFER_LIFETIME)
-        {
+        if state.offered.as_ref().is_some_and(Deadline::passed) {
             let cancels = batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled);
             drop(state);
             send_cancels(cancels).await;
@@ -143,8 +140,8 @@ impl RemotePairHub {
                 Err(TargetCode::TargetUnavailable)
             } else if let Some(lease) = self.arbiter.target(&control, Some(batch.id)) {
                 child.lease = Some(lease);
-                let deadline = Instant::now() + WINDOW_LIFETIME;
-                child.deadline = Some(deadline);
+                let deadline = Deadline::after(WINDOW_LIFETIME);
+                child.deadline = Some(deadline.clone());
                 Ok(deadline)
             } else {
                 Err(TargetCode::Busy)
@@ -163,7 +160,7 @@ impl RemotePairHub {
         let sent = Self::send_under_owner(
             batch,
             &control,
-            deadline,
+            &deadline,
             Frame::Open {
                 device_key: *batch.device_key.as_bytes(),
                 class: batch.class,
@@ -203,7 +200,7 @@ impl RemotePairHub {
     async fn send_under_owner(
         batch: &Batch,
         control: &Control,
-        deadline: Instant,
+        deadline: &Deadline,
         frame: Frame,
         stop: Option<&CancellationToken>,
     ) -> bool {
@@ -214,9 +211,9 @@ impl RemotePairHub {
             () = ended.cancelled() => false,
             () = control.ended.cancelled() => false,
             () = async { match stop { Some(stop) => stop.cancelled().await, None => std::future::pending().await } } => false,
-            result = tokio::time::timeout_at(deadline.min(Instant::now() + Duration::from_secs(3)), control.handle.reserve_send()) => {
+            result = tokio::time::timeout_at(deadline.timer.min(Instant::now() + Duration::from_secs(3)), control.handle.reserve_send()) => {
                 let Ok(Ok(permit)) = result else { return false };
-                !ended.is_cancelled() && !control.ended.is_cancelled() && !stopped() && Instant::now() < deadline
+                !ended.is_cancelled() && !control.ended.is_cancelled() && !stopped() && !deadline.passed()
                     && permit.send(OutboundFrame { header_json: frame.header().into_bytes(), body: Vec::new() }).is_ok()
             }
         }
@@ -402,7 +399,7 @@ impl RemotePairHub {
             if child.confirming || !child.live() {
                 return;
             }
-            let Some(deadline) = child.deadline else {
+            let Some(deadline) = child.deadline.clone() else {
                 return;
             };
             child.confirming = proof.transcript_hash == report.0;
@@ -415,7 +412,7 @@ impl RemotePairHub {
             && Self::send_under_owner(
                 batch,
                 &control,
-                deadline,
+                &deadline,
                 Frame::Confirm {
                     attempt: proof,
                     decision: Decision::Confirm,
@@ -583,12 +580,17 @@ impl RemotePairHub {
                 let state = batch.progress.lock().await;
                 match state.phase {
                     BatchState::Ended => break,
-                    BatchState::Confirming => Some(batch.started + PROMPT_LIFETIME),
-                    BatchState::Offered => state.offered.map(|at| at + OFFER_LIFETIME),
+                    BatchState::Confirming => Some(batch.prompt.timer),
+                    BatchState::Offered => state.offered.as_ref().map(|offered| offered.timer),
                     BatchState::Pairing => state
                         .children
                         .iter()
-                        .flat_map(|child| [child.deadline, child.compare_retry])
+                        .flat_map(|child| {
+                            [
+                                child.deadline.as_ref().map(|deadline| deadline.timer),
+                                child.compare_retry,
+                            ]
+                        })
                         .flatten()
                         .min(),
                 }
@@ -611,14 +613,14 @@ impl RemotePairHub {
                     let now = Instant::now();
                     match state.phase {
                         BatchState::Confirming => batch.end_unconfirmed(&mut state, BatchOutcome::Declined),
-                        BatchState::Offered if state.offered.is_some_and(|at| now >= at + OFFER_LIFETIME) => {
+                        BatchState::Offered if state.offered.as_ref().is_some_and(Deadline::passed) => {
                             batch.end_unconfirmed(&mut state, BatchOutcome::Cancelled)
                         },
                         BatchState::Pairing => {
                             let cancels = state
                                 .children
                                 .iter_mut()
-                                .filter(|child| child.deadline.is_some_and(|deadline| now >= deadline))
+                                .filter(|child| child.deadline.as_ref().is_some_and(Deadline::passed))
                                 .filter_map(|child| child.lost(true))
                                 .collect();
                             for child in &mut state.children {

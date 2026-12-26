@@ -874,6 +874,101 @@ async fn remote_pair_batch_missing_report_expires_and_cancels() {
     assert_eq!(view.borrow().targets[0].code, Some(b::TargetCode::Expired));
 }
 
+/// The timers that would end the waiting stand still during sleep. What the
+/// person or the device says after it counts only within the limit.
+#[tokio::test]
+async fn remote_pair_batch_yes_after_a_sleep_opens_nothing() {
+    for (asleep, expected) in [(289, b::BatchState::Offered), (290, b::BatchState::Ended)] {
+        let clock = crate::runtime::wake::TurnedClock::new();
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let _t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+        let picked = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
+        let batch = rig.hub.begin_batch(picked, true).unwrap();
+        clock.sleep(asleep);
+        rig.hub.answer_batch(&batch, true).await;
+        let view = batch.subscribe();
+        assert_eq!(view.borrow().state, expected, "{asleep} s");
+        assert_eq!(
+            view.borrow().outcome,
+            (expected == b::BatchState::Ended).then_some(b::BatchOutcome::Declined)
+        );
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+fn accept_all(id: b::BatchId, target: &Link) -> b::OfferAcceptParams {
+    b::OfferAcceptParams {
+        batch_id: id,
+        targets: vec![key(target)],
+        excluded: vec![],
+        capability: None,
+    }
+}
+
+#[tokio::test]
+async fn remote_pair_batch_offer_accepted_after_a_sleep_opens_nothing() {
+    for (asleep, opens) in [(119, true), (120, false)] {
+        let clock = crate::runtime::wake::TurnedClock::new();
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+        let batch = start(&rig, &d, true).await;
+        let accept = accept_all(open_reply(&batch).batch_id, &t);
+        clock.sleep(asleep);
+        ok(peer(&rig, &d)
+            .serve(OFFER_ACCEPT, &request(OFFER_ACCEPT, accept))
+            .await);
+        if opens {
+            opened(&rig, &d, &mut t, attempt(9)).await;
+        } else {
+            no_frame(&mut t).await;
+            let view = batch.subscribe();
+            assert_eq!(view.borrow().outcome, Some(b::BatchOutcome::Cancelled));
+        }
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+#[tokio::test]
+async fn remote_pair_batch_window_from_before_a_sleep_gets_no_confirmation() {
+    for (asleep, confirms) in [(119, true), (120, false)] {
+        let clock = crate::runtime::wake::TurnedClock::new();
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+        let batch = start(&rig, &d, true).await;
+        let id = open_reply(&batch).batch_id;
+        let device = peer(&rig, &d);
+        ok(device
+            .serve(OFFER_ACCEPT, &request(OFFER_ACCEPT, accept_all(id, &t)))
+            .await);
+        let proof = attempt(9);
+        opened(&rig, &d, &mut t, proof).await;
+        // The code is there already. Only the device's report comes after the
+        // sleep, and the confirmation follows from the two.
+        code(&rig, &t, proof).await;
+        clock.sleep(asleep);
+        ok(device
+            .serve(
+                OFFER_REPORT,
+                &request(OFFER_REPORT, report(id, &t, proof, proof.transcript_hash)),
+            )
+            .await);
+        if confirms {
+            assert!(
+                matches!(t.next().await, FedHeader::RemotePairConfirm { attempt, decision: Decision::Confirm } if attempt == proof)
+            );
+        } else {
+            no_frame(&mut t).await;
+        }
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
 #[tokio::test]
 async fn remote_pair_batch_caps_and_subscribe_negotiation() {
     let rig = Rig::new();
