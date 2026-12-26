@@ -1573,6 +1573,12 @@ impl RendezvousRuntime {
         {
             tracing::error!(target: "runtime", %error, "sharing approvals could not be loaded");
         }
+        let offline = crate::lock_poison::lock(&self.registry_rows)
+            .get(&peer.public_key)
+            .is_some_and(|row| !row.online);
+        admission
+            .offline_at_service
+            .store(offline, Ordering::SeqCst);
         self.router.register(peer.public_key, accepted_tx);
         #[cfg(test)]
         self.run_before_peer_insert_hook();
@@ -2251,6 +2257,10 @@ impl RendezvousRuntime {
                 if scope_facts_changed {
                     entry.last_scope_registry_facts = Some(facts);
                 }
+                entry
+                    .admission
+                    .offline_at_service
+                    .store(!row.online, Ordering::SeqCst);
                 (
                     entry.control.clone(),
                     entry
@@ -2777,6 +2787,14 @@ impl RendezvousRuntime {
                         *previous = registry_rows;
                     }
                     let mut peers = runtime.peers.lock().unwrap_or_else(|p| p.into_inner());
+                    // The snapshot had rows of these peers that couldn't be used,
+                    // so nobody knows whether they are online.
+                    for entry in retained.iter().filter_map(|key| peers.get(key)) {
+                        entry
+                            .admission
+                            .offline_at_service
+                            .store(false, Ordering::SeqCst);
+                    }
                     peers
                         .iter_mut()
                         .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
@@ -2784,6 +2802,10 @@ impl RendezvousRuntime {
                             entry.hub_live_candidates.clear();
                             entry.last_notified_candidates = None;
                             entry.last_notified_online = None;
+                            entry
+                                .admission
+                                .offline_at_service
+                                .store(false, Ordering::SeqCst);
                             entry.last_scope_registry_facts = None;
                             if entry.origin == PeerOrigin::RendezvousDiscovered {
                                 entry.withdrawing = true;

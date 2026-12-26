@@ -1,4 +1,5 @@
 use super::*;
+use cortexkit_fed_client::control::RelayControlError;
 use cortexkit_fed_client::dial::{
     connect_direct_candidate, request_admitted_relay_grant, DialError,
 };
@@ -13,6 +14,8 @@ pub(super) const DIRECT_DIAL_HEAD_START: Duration = Duration::from_secs(2);
 struct DialSweep {
     winner: Option<RawConnection>,
     attempted: Vec<usize>,
+    /// The service refused the relay for now, and when it may be asked again.
+    relay_retry_after: Option<Duration>,
 }
 
 struct DialLegs {
@@ -73,11 +76,13 @@ impl DialLegs {
         (index, result)
     }
 
+    /// The second value is the time that the service names when this computer
+    /// has asked for relays too often.
     async fn relay(
         &self,
         control: &RelayControlHandle,
         source: CandidateSource,
-    ) -> Result<Option<RawConnection>, DialError> {
+    ) -> (Result<Option<RawConnection>, DialError>, Option<Duration>) {
         let attempt_id = mint_connection_attempt_id();
         let peer_name = &self.peer_name;
         let ticket = match request_admitted_relay_grant(control, self.peer_key, || {
@@ -86,12 +91,19 @@ impl DialLegs {
         .await
         {
             Ok(ticket) => ticket,
-            Err(DialError::NotAdmitted) => return Err(DialError::NotAdmitted),
+            Err(DialError::NotAdmitted) => return (Err(DialError::NotAdmitted), None),
+            Err(DialError::Grant(RelayControlError::Refused {
+                code,
+                retry_after_ms: Some(retry_after_ms),
+                ..
+            })) if code == "rate_limited" => {
+                return (Ok(None), Some(Duration::from_millis(retry_after_ms)));
+            }
             Err(error) => {
                 tracing::warn!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
                     name = %peer_name, %error,
                     "could not get a relay grant for a peer");
-                return Ok(None);
+                return (Ok(None), None);
             }
         };
         let pipe_id = ticket.grant().pipe_id.clone();
@@ -116,7 +128,7 @@ impl DialLegs {
                 name = %peer_name, %pipe_id,
                 "connected to a peer through the relay");
         }
-        Ok(raw)
+        (Ok(raw), None)
     }
 }
 
@@ -789,6 +801,8 @@ impl ConnectionManager {
             outbound_preparations: HashSet::new(),
             attempted_dial_endpoints: Vec::new(),
             came_online: false,
+            relay_retry_after: None,
+            relay_limit_logged: false,
             local_subnets: crate::rdv_control::own_private_subnets().subscribe(),
             #[cfg(test)]
             test_preparation_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1392,7 +1406,7 @@ impl ConnectionManager {
                 }
                 return DialSweep {
                     winner: result_rx.await.unwrap_or(None),
-                    attempted: Vec::new(),
+                    ..DialSweep::default()
                 };
             }
             Self::dial_sweep(
@@ -1807,9 +1821,18 @@ impl ConnectionManager {
         {
             return Vec::new();
         }
+        // Every request for a relay counts against what the service allows this
+        // computer for all devices together, also one for a device that it has
+        // named as offline. `CameOnline` wakes the dialer when that changes.
+        let offline = self
+            .runtime
+            .admission
+            .offline_at_service
+            .load(Ordering::SeqCst);
         let mut candidates = filter_dialable_candidates(
             set,
             self.may_initiate_relay(self.peer())
+                && !offline
                 && self.relay_pipes.len() < MAX_PENDING_RELAY_DIALS,
             self.winning_transport,
         );
@@ -2083,6 +2106,16 @@ impl ConnectionManager {
                 let candidate = &candidates[index];
                 (candidate.kind, candidate.addr.clone())
             }));
+        self.relay_retry_after = sweep.relay_retry_after;
+        let logged = std::mem::replace(
+            &mut self.relay_limit_logged,
+            sweep.relay_retry_after.is_some(),
+        );
+        if let Some(retry_after) = sweep.relay_retry_after.filter(|_| !logged) {
+            tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                name = %self.peer().name, retry_after_ms = retry_after.as_millis(),
+                "the rendezvous allows no more relays for now; the dialer waits as long as it says");
+        }
         sweep.winner
     }
 
@@ -2127,7 +2160,8 @@ impl ConnectionManager {
                 () = tokio::time::sleep_until(relay_at) => {}
                 () = no_direct_left.notified() => {}
             }
-            (index, legs.relay(control, source).await)
+            let (result, retry_after) = legs.relay(control, source).await;
+            (index, result, retry_after)
         };
         tokio::pin!(relay);
 
@@ -2152,9 +2186,10 @@ impl ConnectionManager {
             let (index, result) = tokio::select! {
                 biased;
                 Some(result) = direct.next(), if !direct.is_empty() => result,
-                result = &mut relay, if relay_pending => {
+                (index, result, retry_after) = &mut relay, if relay_pending => {
                     relay_pending = false;
-                    result
+                    sweep.relay_retry_after = retry_after;
+                    (index, result)
                 }
                 () = tokio::time::sleep_until(next_launch),
                     if have_more_direct && direct.len() < MAX_IN_FLIGHT_DIRECT_DIALS => {
@@ -3821,6 +3856,11 @@ impl ConnectionManager {
             .iter()
             .any(|(kind, _)| *kind == DirectCandidateKind::StaticProfile);
         self.attempted_dial_endpoints.clear();
+        if let Some(retry_after) = self.relay_retry_after.take() {
+            // The refusal says nothing about the peer, so its own pause doesn't
+            // grow.
+            return retry_after.clamp(DIAL_BACKOFF_INITIAL, RELAY_RETRY_AFTER_CAP);
+        }
         if static_endpoint {
             let cap = Duration::from_secs(300);
             cortexkit_fed_client::dial::next_dial_delay(&mut self.backoff, cap).min(cap)

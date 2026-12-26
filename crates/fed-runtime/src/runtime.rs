@@ -1656,6 +1656,10 @@ struct AccessProjection {
 /// The lock protects only in-memory state and is never held across I/O or await.
 pub(crate) struct PeerAdmission {
     machine_scopes: StdMutex<away::MachineScopes>,
+    /// The account service's last word about the device was that it is offline.
+    /// Only the dialer uses this, to save a request for a relay that nobody
+    /// would come to. It neither grants nor refuses anything.
+    offline_at_service: AtomicBool,
     state: StdMutex<PeerAdmissionState>,
     /// For hello failure logs: counts ordinary connections that completed
     /// their hello exchange but have not bound a session driver.
@@ -1998,6 +2002,12 @@ struct ConnectionManager {
     /// The peer came online after the present dial sweep began. If the sweep
     /// fails, the next one starts without a pause.
     came_online: bool,
+    /// The service refused the relay in the last dial sweep, because this
+    /// computer had asked too often, and named the time after which to ask
+    /// again. The pause after the sweep lasts that long.
+    relay_retry_after: Option<Duration>,
+    /// That has been logged since the last sweep in which it wasn't so.
+    relay_limit_logged: bool,
     local_subnets: watch::Receiver<Vec<fed_core::rdv::PrivateSubnet>>,
     #[cfg(test)]
     test_preparation_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -2046,6 +2056,8 @@ type PreparationResult = Result<(tokio::task::Id, Option<PreparedSession>), toki
 
 use cortexkit_fed_client::dial::DIRECT_CANDIDATE_BUDGET;
 const TOMBSTONED_BACKOFF: Duration = Duration::from_secs(30);
+/// The longest pause that a dialer takes from the account service.
+const RELAY_RETRY_AFTER_CAP: Duration = Duration::from_secs(300);
 const DUPLICATE_SESSION_BYE: &str = "fed_duplicate_session";
 /// Sent when the peer RUNTIME is going away, not when a session turns over.
 ///

@@ -182,10 +182,19 @@ impl Waiting {
     }
 
     fn refuse(request: RelayOpenRequest) {
+        Self::refuse_with(request, "target_offline", None);
+    }
+
+    /// This computer has asked for too many relays.
+    fn limit(request: RelayOpenRequest, retry_after_ms: u64) {
+        Self::refuse_with(request, "rate_limited", Some(retry_after_ms));
+    }
+
+    fn refuse_with(request: RelayOpenRequest, code: &str, retry_after_ms: Option<u64>) {
         let refusal = RelayControlError::Refused {
-            code: "target_offline".into(),
-            message: "the target is offline".into(),
-            retry_after_ms: None,
+            code: code.into(),
+            message: "refused".into(),
+            retry_after_ms,
         };
         assert!(request.response.send(Err(refusal)).is_ok());
     }
@@ -208,7 +217,7 @@ impl Waiting {
             tokio::time::timeout(time, self.requests.recv())
                 .await
                 .is_err(),
-            "the pause ended early"
+            "the dialer asked for a relay too early"
         );
     }
 
@@ -426,16 +435,19 @@ async fn a_peer_that_joined_again_is_dialed_once_it_is_paired_again() {
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_comes_online_is_dialed_without_waiting_out_the_pause() {
     let mut waiting = Waiting::new("came-online", false).await;
+    // Each request counts against what the service allows this computer for all
+    // its peers, so nobody asks for a relay to one that is off.
+    let two_minutes = Duration::from_secs(120);
     // The service may call it an update.
     for change in [RegistryChange::Online, RegistryChange::Updated] {
-        waiting.long_pause().await;
+        waiting.asks_nothing(two_minutes).await;
         waiting.change(change, true).await;
         waiting.starts_over(&format!("{change:?}")).await;
         waiting.change(RegistryChange::Offline, false).await;
     }
     // The other computer came back while this one had no connection to the
     // service, so its next device list says it.
-    waiting.long_pause().await;
+    waiting.asks_nothing(two_minutes).await;
     waiting.list(true).await;
     waiting.starts_over("device list").await;
     // The service restarted, and this computer was back first: the peer is
@@ -459,7 +471,7 @@ async fn a_peer_that_was_online_before_does_not_end_the_pause() {
 
 #[tokio::test(start_paused = true)]
 async fn a_peer_that_comes_online_during_a_dial_does_not_restart_it() {
-    let mut waiting = Waiting::new("came-online-during-dial", false).await;
+    let mut waiting = Waiting::new("came-online-during-dial", true).await;
     waiting.long_pause().await;
     let (request, _) = waiting.asks().await;
     waiting.change(RegistryChange::Online, true).await;
@@ -468,10 +480,36 @@ async fn a_peer_that_comes_online_during_a_dial_does_not_restart_it() {
         !request.response.is_closed(),
         "the running dial was dropped"
     );
-    // It asked before the peer was there. When it fails, the next one follows
-    // at once, and only one.
+    // The peer was away, although it was still listed as online, and the dialer
+    // asked for this relay before the peer was back. When that fails, the next
+    // request follows at once, and only one.
     Waiting::refuse(request);
     waiting.starts_over("after the dial").await;
+    waiting.end();
+}
+
+/// The service lets a computer ask for a relay ten times at once and then every
+/// six seconds, for all its peers together. It says when to ask again. That
+/// neither waits for the peer's own pause nor makes that one longer.
+#[tokio::test(start_paused = true)]
+async fn a_dialer_that_asked_too_often_waits_as_long_as_the_service_says() {
+    let mut waiting = Waiting::new("asked-too-often", true).await;
+    let named = Duration::from_millis(6_000)..Duration::from_millis(6_100);
+    let (request, _) = waiting.asks().await;
+    Waiting::limit(request, 6_000);
+    let (request, waited) = waiting.asks().await;
+    assert!(named.contains(&waited), "{waited:?}");
+    Waiting::refuse(request);
+    let (request, waited) = waiting.asks().await;
+    assert!(waited < Duration::from_millis(1_300), "{waited:?}");
+    Waiting::refuse(request);
+
+    waiting.long_pause().await;
+    let (request, waited) = waiting.asks().await;
+    assert!(waited > Duration::from_secs(6), "{waited:?}");
+    Waiting::limit(request, 6_000);
+    let (_request, waited) = waiting.asks().await;
+    assert!(named.contains(&waited), "after a long pause: {waited:?}");
     waiting.end();
 }
 
