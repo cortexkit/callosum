@@ -1856,8 +1856,9 @@ device's removal uses a fresh human sign-in token file (see
 `device-approval-ops-v1.4` adds the card `revision`, and `device-approval-ops-v1.5`
 adds the refusal reasons of `fed_bad_request`. `device-approval-ops-v1.6` adds
 those of a missing confirmation, `device-approval-ops-v1.7` a decision that
-the service didn't confirm, and `device-approval-ops-v1.8` requests that callosum
-can't read.
+the service didn't confirm, `device-approval-ops-v1.8` requests that callosum
+can't read, and `device-approval-ops-v1.9` the question before a removal is
+cancelled.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
 no network I/O. They carry no `self.pending_approvals` member: approval notices
@@ -5873,6 +5874,8 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `device-approval-ops-v1.9` | Cancelling a removal (`callosum.device_approval_answer` with `kind: "removal"` and `decision: "cancel"`, and `callosum.device_removal_cancel`) asks the person to verify it's them, because it keeps a device in the account. An app that gave up after a few seconds needs the same patience as for an approval. No member changed. |
+| Sign-ins and keys on a desktop | The vault's `connectors.list` and `manage.*` operations are no longer for phones only: a paired desktop app may call them, too ([fed-wire.md](fed-wire.md)). |
 | `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added. No request or reply changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
