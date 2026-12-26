@@ -291,6 +291,24 @@ the one in front of you. The two computers must already be paired.
   a removed computer it names the computers that came through it and are still
   paired.
 
+### Move to a new computer
+
+Let the new computer take over everything, and stop CortexKit on the old one before
+the new one starts:
+
+1. On the old computer, before you copy anything, run `ck setup --uninstall`. It
+   removes the programs and the start at login, and keeps your settings and data.
+2. Copy your files to the new computer. On macOS, use Apple's Migration Assistant:
+   only that brings the key along that opens Credential Vault. A home folder that you
+   copy by hand doesn't open the vault.
+3. On the new computer, run `ck setup`. It takes the old one's place in your account,
+   and your paired devices know it already.
+
+Don't use CortexKit on the old computer again. If it runs on both, the two are one
+computer for your account and your devices: they push each other off your account by
+turns, and your devices reach now one and now the other. If both have already run,
+run `ck setup --uninstall` on the old computer now.
+
 ### Remove a device
 
 - **Unpair a device here.** From the terminal, run `ck callosum unpair
@@ -1060,6 +1078,12 @@ reasons, separated by `;`. The reasons are:
   sign-in is left, for example because its paired devices were restored from a backup
   on a new computer, or because an older copy of the store was put back. Run
   `ck account login --pair`.
+- **Another computer uses this computer's CortexKit identity, for example because its
+  home folder was copied to a new computer.** Your account keeps one connection for
+  each computer, and another one has taken this computer's place twice within an hour.
+  Stop CortexKit on one of the two: run `ck setup --uninstall` on the one that you
+  don't want to keep. It keeps your settings and data. The reason clears an hour after
+  the last time. See "Move to a new computer".
 - **The account signing key does not match the saved key** (failing). Your account
   presents another key than the one this computer knows. If you didn't reset the
   account, stop and ask for help. If you did, run `ck callosum join accept-new-key`,

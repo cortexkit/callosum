@@ -15,7 +15,7 @@ use cortexkit_fed_client::{
 use fed_core::{
     frame::{encode_frame, HelloAnnouncement},
     rdv::PipeSide,
-    session::encode_hello,
+    session::{encode_hello, RECIPIENT_TOMBSTONED_BYE},
 };
 use futures_util::SinkExt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,6 +32,7 @@ type Link = ReconnectingSession<MemoryStore>;
 
 const RESTARTING: LinkStatus = LinkStatus::Away(AwayReason::Restarting);
 const NOT_ANSWERING: LinkStatus = LinkStatus::Away(AwayReason::NotAnswering);
+const REMOVED: LinkStatus = LinkStatus::Away(AwayReason::RemovedByComputer);
 
 /// The next status after `seen`. The limit is simulated time.
 async fn next(link: &Link, seen: &LinkStatus) -> LinkStatus {
@@ -380,6 +381,58 @@ async fn a_restart_during_the_setup_of_a_session_counts_too() {
     assert_eq!(link.status(), LinkStatus::Connecting);
     peer.handle.bye_restarting().await.unwrap();
     assert_eq!(next(&link, &LinkStatus::Connecting).await, RESTARTING);
+}
+
+/// An unpaired device goes on dialling, and the computer closes each attempt
+/// without a word. What the computer said once explains that better.
+#[tokio::test(start_paused = true)]
+async fn an_ended_pairing_stays_the_reason_until_there_is_a_connection() {
+    const NO_NETWORK: LinkStatus = LinkStatus::Away(AwayReason::NoNetwork);
+    let mut rig = Rig::new(&[("home", Site::Computer)]);
+    let (link, peer) = connected(&mut rig).await;
+    rig.net.set("home", Site::Closes);
+    peer.handle.bye(RECIPIENT_TOMBSTONED_BYE).await.unwrap();
+    assert_eq!(next(&link, &LinkStatus::Connected).await, REMOVED);
+    for site in [Site::Closes, Site::Refused] {
+        rig.net.set("home", site);
+        let rounds = rig.net.opened.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(rig.net.opened.lock().unwrap().len() > rounds + 1);
+        assert_eq!(link.status(), REMOVED, "{site:?}");
+    }
+
+    rig.net.set("home", Site::NoRoute);
+    assert_eq!(next(&link, &REMOVED).await, NO_NETWORK);
+    rig.net.set("home", Site::Refused);
+    assert_eq!(next(&link, &NO_NETWORK).await, REMOVED);
+
+    // Paired again: the next absence has nothing to do with the old removal.
+    rig.net.set("home", Site::Computer);
+    let peer = rig.accept().await;
+    assert_eq!(next(&link, &REMOVED).await, LinkStatus::Connected);
+    rig.net.set("home", Site::Refused);
+    peer.handle.fence();
+    assert_eq!(
+        next(&link, &LinkStatus::Connected).await,
+        LinkStatus::Connecting
+    );
+    assert_eq!(next(&link, &LinkStatus::Connecting).await, NOT_ANSWERING);
+}
+
+/// The person can unpair the device while it connects, here while it still asks
+/// about an earlier change.
+#[tokio::test(start_paused = true)]
+async fn a_pairing_that_ends_during_the_setup_of_a_session_counts_too() {
+    let mut rig = Rig::new(&[("home", Site::Computer)]);
+    seed_leaf_recovery(&rig.client, rig.computer.public()).await;
+    let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    let mut peer = rig.accept().await;
+    assert!(matches!(
+        peer.next_frame().await.header,
+        FedHeader::EffectStatus { .. }
+    ));
+    peer.handle.bye(RECIPIENT_TOMBSTONED_BYE).await.unwrap();
+    assert_eq!(next(&link, &LinkStatus::Connecting).await, REMOVED);
 }
 
 #[tokio::test(start_paused = true)]

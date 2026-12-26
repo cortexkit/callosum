@@ -194,6 +194,7 @@ fn every_status_without_a_connection_has_a_name() {
         (NoNetwork, "no_network"),
         (NotAnswering, "not_answering"),
         (ClosedWithoutAnswer, "closed_without_answer"),
+        (RemovedByComputer, "removed_by_computer"),
         (NotPaired, "not_paired"),
         (Failed, "failed"),
     ];

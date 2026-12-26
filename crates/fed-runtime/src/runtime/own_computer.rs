@@ -52,6 +52,9 @@ impl RendezvousRuntime {
                 own["local_network_name"] = serde_json::json!(name);
             }
         }
+        if self.shared.health.identity_in_use_elsewhere() {
+            own["identity_in_use_elsewhere"] = serde_json::json!(true);
+        }
         let expose_profiles = self
             .shared
             .health

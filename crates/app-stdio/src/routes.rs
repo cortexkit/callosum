@@ -258,6 +258,7 @@ fn reason_name(status: &LinkStatus) -> Option<&'static str> {
             AwayReason::NoNetwork => "no_network",
             AwayReason::NotAnswering => "not_answering",
             AwayReason::ClosedWithoutAnswer => "closed_without_answer",
+            AwayReason::RemovedByComputer => "removed_by_computer",
             AwayReason::NotPaired => "not_paired",
             AwayReason::NoCommonVersion(OlderSide::Us) => "app_too_old",
             AwayReason::NoCommonVersion(OlderSide::Them) => "computer_too_old",

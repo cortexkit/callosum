@@ -19,7 +19,8 @@ use tokio::{
 };
 
 use crate::{
-    dial::DialError, renewal::TerminalReason, LeafSessionError, OriginSession, RelayDialError,
+    dial::DialError, leaf_session::LeafExit, renewal::TerminalReason, LeafSessionError,
+    OriginSession, RelayDialError,
 };
 
 /// How long the announcement of a restart explains that a computer is away.
@@ -64,8 +65,20 @@ pub enum AwayReason {
     /// word. A computer does that to a device that it doesn't know, or doesn't
     /// know any more. After several in a row, the pairing was probably removed
     /// on the computer. But another device that got the computer's old address
-    /// does the same, so an app must not remove the pairing by itself.
+    /// does the same, so an app must not remove the pairing by itself. If the
+    /// computer could say it, the reason is [`Self::RemovedByComputer`].
     ClosedWithoutAnswer,
+    /// The computer said that it doesn't accept this device any more: somebody
+    /// ended the pairing there, or this device was removed from the account.
+    /// Pairing again helps in the first case. The computer proved its key
+    /// before it said so, so this is certain, unlike
+    /// [`Self::ClosedWithoutAnswer`].
+    ///
+    /// The library keeps trying. This reason stays until there is a connection
+    /// again, and only [`Self::NoNetwork`] shows in between. It isn't saved:
+    /// after a restart of the app, [`Self::ClosedWithoutAnswer`] is all that can
+    /// be known. The computer can say it only while it is connected.
+    RemovedByComputer,
     /// This device itself doesn't have the pairing, or not any more: the
     /// computer isn't saved here, or the account removed it.
     NotPaired,
@@ -85,6 +98,7 @@ fn away_reason_code(reason: AwayReason) -> &'static str {
         AwayReason::NoNetwork => "no_network",
         AwayReason::NotAnswering => "not_answering",
         AwayReason::ClosedWithoutAnswer => "closed_without_answer",
+        AwayReason::RemovedByComputer => "removed_by_computer",
         AwayReason::NotPaired => "not_paired",
         AwayReason::NoCommonVersion(OlderSide::Us) => "app_too_old",
         AwayReason::NoCommonVersion(OlderSide::Them) => "computer_too_old",
@@ -105,6 +119,8 @@ pub(crate) struct LinkState {
     /// Why the last round failed, if one has since the last connection.
     failure: Option<Failure>,
     restarting: Option<Restart>,
+    /// Whether the computer has ended the pairing since the last connection.
+    removed_by_computer: bool,
 }
 
 /// Why something failed. The text is for the log only.
@@ -126,10 +142,13 @@ impl LinkState {
             LinkPhase::Connected(_) => LinkStatus::Connected,
             LinkPhase::Terminal(reason) => LinkStatus::Ended(reason.clone()),
             LinkPhase::Disconnected => {
-                if self.restarting.is_some() {
+                let failed = self.failure.as_ref().map(|failure| failure.reason);
+                if self.removed_by_computer && failed != Some(AwayReason::NoNetwork) {
+                    LinkStatus::Away(AwayReason::RemovedByComputer)
+                } else if self.restarting.is_some() {
                     LinkStatus::Away(AwayReason::Restarting)
-                } else if let Some(failure) = &self.failure {
-                    LinkStatus::Away(failure.reason)
+                } else if let Some(reason) = failed {
+                    LinkStatus::Away(reason)
                 } else {
                     LinkStatus::Connecting
                 }
@@ -166,6 +185,7 @@ impl LinkReport {
             phase: LinkPhase::Disconnected,
             failure: None,
             restarting: None,
+            removed_by_computer: false,
         });
         let report = Self {
             state,
@@ -191,15 +211,18 @@ impl LinkReport {
             state.phase = LinkPhase::Connected(Box::new(session));
             state.failure = None;
             state.restarting = None;
+            state.removed_by_computer = false;
         });
     }
 
-    /// The installed session ended.
-    pub(crate) fn disconnected(&self, restarting: bool) {
+    /// The installed session ended, and `exit` says how, if that is known.
+    pub(crate) fn disconnected(&self, exit: Option<LeafExit>) {
         self.update(|state| {
             state.phase = LinkPhase::Disconnected;
-            if restarting {
-                self.announce_restart(state);
+            match exit {
+                Some(LeafExit::Restarting) => self.announce_restart(state),
+                Some(LeafExit::RemovedByComputer) => state.removed_by_computer = true,
+                _ => {}
             }
         });
     }
@@ -220,6 +243,7 @@ impl LinkReport {
     /// Every try of a round failed.
     pub(crate) fn round_failed(&self, failure: Failure) {
         self.update(|state| {
+            state.removed_by_computer |= failure.reason == AwayReason::RemovedByComputer;
             state.failure = Some(failure);
             if state
                 .restarting
@@ -379,6 +403,12 @@ impl<'a> Round<'a> {
         self.report.restarting();
     }
 
+    /// The computer said goodbye because it has ended the pairing, before its
+    /// session was installed. `error` is what the try failed with.
+    pub(crate) fn removed_by_computer(&self, error: &LeafSessionError) {
+        self.note(Finding::Because(AwayReason::RemovedByComputer), error);
+    }
+
     fn note(&self, finding: Finding, error: &LeafSessionError) {
         let Ok(mut tries) = self.tries.lock() else {
             return;
@@ -435,6 +465,7 @@ fn weight(reason: AwayReason) -> u8 {
         AwayReason::ClosedWithoutAnswer => 4,
         AwayReason::NoCommonVersion(_) => 5,
         AwayReason::NotPaired => 6,
+        AwayReason::RemovedByComputer => 7,
     }
 }
 

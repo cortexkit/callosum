@@ -1120,6 +1120,18 @@ original only moves the problem to it. Install CortexKit on a system that never
 had it. To make several servers from one image, make the image before CortexKit's
 first start.
 
+A copy can also have the key of the original, and then no pairing tells you, because
+the two are one computer for everybody else. That happens when the whole home folder
+moves to a new computer and the key of the vault comes along, as with Apple's Migration
+Assistant, and also with a cloned disk. If both run, the account service closes the
+connection of one whenever the other one signs in (close code `4002`). The log says
+`4002 superseded` each time. After the second time within an hour, health is degraded
+with "Another computer uses this computer's CortexKit identity", and
+`callosum.devices_read` has `"identity_in_use_elsewhere": true` in `self`. Stop
+CortexKit on the computer that shall not go on, with `ck setup --uninstall` there, and
+never start it there again. The page's section "Move to a new computer" has the right
+order.
+
 ### Retire the old key after re-keying
 
 Unpairing already retires the old key. For a device that is still paired here,

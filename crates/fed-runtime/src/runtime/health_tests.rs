@@ -110,6 +110,36 @@ async fn health_says_when_only_a_new_sign_in_helps() {
     assert_eq!(health.report_async().await.0, HealthStatus::Ok);
 }
 
+/// The two computers push each other off the account by turns, so this one is
+/// connected most of the time and health must say it all the same.
+#[tokio::test]
+async fn health_says_when_another_computer_uses_the_same_identity() {
+    const SUMMARY: &str =
+        "Another computer uses this computer's CortexKit identity, for example because its home \
+         folder was copied to a new computer; stop CortexKit on one of the two";
+    const MINUTE: u64 = 60;
+    let clock = wake::TurnedClock::new();
+    let health = Arc::new(HealthState::default());
+    health.set_rendezvous(RendezvousHealth::Connected);
+
+    // It can be this computer's own connection from before the network was lost.
+    health.connection_superseded();
+    assert_ok(&health, "once").await;
+    clock.sleep(60 * MINUTE);
+    health.connection_superseded();
+    assert_ok(&health, "twice, an hour apart").await;
+
+    clock.sleep(59 * MINUTE);
+    health.connection_superseded();
+    let report = health.report_async().await;
+    assert_eq!(report.2["rendezvous"], "connected");
+    assert_health_summary(report, HealthStatus::Degraded, SUMMARY);
+    clock.sleep(59 * MINUTE);
+    assert_health_summary(health.report_async().await, HealthStatus::Degraded, SUMMARY);
+    clock.sleep(MINUTE);
+    assert_ok(&health, "an hour after the last time").await;
+}
+
 #[tokio::test]
 async fn health_summary_marks_account_signing_key_mismatch_as_failing() {
     let health = Arc::new(HealthState::default());

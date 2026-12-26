@@ -1,0 +1,54 @@
+{
+  "cases": [
+    {
+      "name": "identity_in_use_elsewhere",
+      "reply": {
+        "devices": [
+          {
+            "away_since_ms": null,
+            "device_class": "phone",
+            "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+            "last_seen_unix_ms": null,
+            "name": "phone",
+            "release_build": false,
+            "shares": [],
+            "since_unix_ms": 1795876000000,
+            "subscriptions_live": 0,
+            "trust": "verified",
+            "tunnel": "awaiting_dial"
+          }
+        ],
+        "hub": null,
+        "self": {
+          "account_name": null,
+          "expose_profiles": [
+            {
+              "name": "mobile",
+              "operation_count": 2,
+              "peers_using": 1
+            },
+            {
+              "name": "zeta",
+              "operation_count": 0,
+              "peers_using": 0
+            }
+          ],
+          "fingerprint": "f05fcd1fe8d7be51f79bf91c6b7cf285",
+          "identity_in_use_elsewhere": true,
+          "lan_addrs": [
+            "192.168.1.2:7841"
+          ],
+          "listen_addr": "127.0.0.1:7841",
+          "rendezvous": "connected",
+          "wan_port_mapping": "unsupported",
+          "wan_reachability": null,
+          "watch_ops_offered": 1
+        }
+      },
+      "request": {
+        "method": "callosum.devices_read",
+        "params": {}
+      }
+    }
+  ]
+}

@@ -16,7 +16,7 @@ use fed_core::{
         catalog_header, keepalive_header_with_confirmations, send_standalone_frame_bounded,
         CloseReason, HelloError, HelloParams, NegotiatedSession, OutboundFrame, SessionDriver,
         SessionEvent, SessionHandle, FEATURE_ECHO_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
-        FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1, RECIPIENT_TOMBSTONED_BYE,
     },
     share::SessionKind,
     time::LastHeard,
@@ -24,6 +24,7 @@ use fed_core::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
     task::JoinHandle,
     time::{timeout, timeout_at, Instant},
 };
@@ -328,6 +329,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 round.restarting();
             }
         };
+        // Or it can end the pairing then. Its goodbye may still wait among the
+        // events when something else notices the end of the session first.
+        let note_removal = |events: &mut mpsc::Receiver<SessionEvent>, error: &LeafSessionError| {
+            while let Ok(event) = events.try_recv() {
+                if let Some(round) = round.filter(|_| ends_the_pairing(&event)) {
+                    round.removed_by_computer(error);
+                }
+            }
+        };
         self.start_driver(driver)?;
         timeout(
             QUEUE_TIMEOUT,
@@ -340,7 +350,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(|_| CoordinatorError::WriteTimedOut)?
         .map_err(|error| {
             note_restart();
-            CoordinatorError::Send(error)
+            let error = LeafSessionError::from(CoordinatorError::Send(error));
+            note_removal(&mut events, &error);
+            error
         })?;
 
         let install = self.install_session(
@@ -355,7 +367,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 biased;
                 result = &mut install => break result,
                 event = events.recv() => {
-                    router.route(event, &mut events).await.inspect_err(|_| note_restart())?;
+                    let removed = event.as_ref().is_some_and(ends_the_pairing);
+                    if let Err(error) = router.route(event, &mut events).await {
+                        note_restart();
+                        if let Some(round) = round.filter(|_| removed) {
+                            round.removed_by_computer(&error);
+                        }
+                        note_removal(&mut events, &error);
+                        return Err(error);
+                    }
                 }
             }
         };
@@ -387,7 +407,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 None => log_contradicting_record(&fingerprint, &epoch),
             }
         }
-        let mut session = result?;
+        let mut session = result
+            .map_err(LeafSessionError::from)
+            .inspect_err(|error| note_removal(&mut events, error))?;
         session.leaf_peer = Some(peer);
         session.liveness = Some(Liveness {
             last_heard,
@@ -466,6 +488,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             }
                             Some(SessionEvent::Closed(CloseReason::PeerBye { code }))
                                 if code == "fed_rekey_needed" || code == "fed_rekey" => return LeafExit::Rotation,
+                            Some(event) if ends_the_pairing(&event) => return LeafExit::RemovedByComputer,
                             Some(SessionEvent::Closed(CloseReason::TransportClosed { code: Some(code) }))
                                 if TerminalReason::from_close_code(code).is_some() => {
                                     let _ = draining.terminal.set(TerminalReason::AccountDeleted);
@@ -489,13 +512,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
             } else {
                 "fed_rekey_needed"
             };
-            let _ = timeout(QUEUE_TIMEOUT, async {
-                if router.handle.bye(code).await.is_ok() {
-                    router.route_until_closed(&mut events).await;
-                }
+            // If the computer has closed the session meanwhile, this goodbye
+            // can't be queued any more, but the computer's own one still
+            // waits to be read.
+            let removed = timeout(QUEUE_TIMEOUT, async {
+                let _ = router.handle.bye(code).await;
+                router.route_until_closed(&mut events).await
             })
-            .await;
-            LeafExit::Rotation
+            .await
+            .unwrap_or(false);
+            if removed {
+                LeafExit::RemovedByComputer
+            } else {
+                LeafExit::Rotation
+            }
         };
         let work = Arc::clone(&self.work);
         let store = Arc::clone(&self.store);
@@ -508,8 +538,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
             // next session can't ask about its changes before they are over.
             unanswered.lock().await.clear();
             let exit = match ended {
-                // The account is gone, whatever the computer said.
-                LeafExit::AccountDeleted => LeafExit::AccountDeleted,
+                // The account or the pairing is gone. A restart doesn't matter then.
+                LeafExit::AccountDeleted | LeafExit::RemovedByComputer => ended,
                 _ if peer_handle.peer_restarting() => LeafExit::Restarting,
                 exit => exit,
             };
@@ -546,13 +576,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LeafExit {
     Closed,
     Rotation,
     AccountDeleted,
     /// The computer said goodbye because it restarts.
     Restarting,
+    /// The computer said goodbye because it doesn't accept this device any more.
+    RemovedByComputer,
+}
+
+/// Whether this is the computer's goodbye to a device that it has unpaired, or
+/// that the account has removed (fed-wire §9).
+fn ends_the_pairing(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::Closed(CloseReason::PeerBye { code })
+        if code == RECIPIENT_TOMBSTONED_BYE)
 }
 
 struct LeafRouter {
@@ -564,20 +603,22 @@ struct LeafRouter {
 }
 
 impl LeafRouter {
-    /// Deliver received frames before turning the driver's close into session loss.
-    async fn route_until_closed(&mut self, events: &mut tokio::sync::mpsc::Receiver<SessionEvent>) {
+    /// Deliver received frames before turning the driver's close into session
+    /// loss. Says whether the computer closed because it ended the pairing.
+    async fn route_until_closed(&mut self, events: &mut mpsc::Receiver<SessionEvent>) -> bool {
         while let Some(event) = events.recv().await {
             if matches!(event, SessionEvent::Closed(_)) {
-                break;
+                return ends_the_pairing(&event);
             }
             let _ = self.route(Some(event), events).await;
         }
+        false
     }
 
     async fn route(
         &mut self,
         event: Option<SessionEvent>,
-        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+        events: &mut mpsc::Receiver<SessionEvent>,
     ) -> Result<(), LeafSessionError> {
         let (frame, _credit) = match event {
             Some(SessionEvent::Frame(frame)) => (frame, None),
@@ -672,11 +713,7 @@ impl LeafRouter {
         Ok(())
     }
 
-    async fn reject_protocol(
-        &self,
-        what: String,
-        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
-    ) {
+    async fn reject_protocol(&self, what: String, events: &mut mpsc::Receiver<SessionEvent>) {
         tracing::warn!(target: "fed_client", detail = %what, "leaf peer violated the session protocol");
         let _ = timeout(QUEUE_TIMEOUT, async {
             if self.handle.protocol_violation(what).await.is_ok() {

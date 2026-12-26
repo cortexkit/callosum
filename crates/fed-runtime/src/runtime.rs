@@ -425,6 +425,9 @@ pub struct HealthState {
     rendezvous_credential_error: AtomicBool,
     /// The credential and the store's account don't make a sign-in together.
     sign_in_again: AtomicBool,
+    /// Beside `rendezvous` and not one of its values, because this computer
+    /// goes on connecting: the two alternate, and each connection works.
+    shared_identity: shared_identity::SharedIdentity,
     /// Whether the saved request to join an account can't be read, which keeps this computer
     /// off its account until the person cancels it.
     saved_request_unreadable: AtomicBool,
@@ -2886,6 +2889,7 @@ use reexport::*;
 mod rendezvous;
 mod roster_upkeep;
 mod sent_offer;
+mod shared_identity;
 pub use rendezvous::build_runtimes_with_control;
 pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
