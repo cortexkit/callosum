@@ -1020,6 +1020,9 @@ reasons, separated by `;`. The reasons are:
   state (`ok`). Local pairings, access lists and other local data stay. To add the
   computer again, run `ck account login --pair`. Then pair it again with one of your
   other computers (see "Pair two computers").
+- **Connected Devices couldn't check its own health.** The check ended with an error,
+  so nothing is known about the other reasons in this list. The Connected Devices log
+  has the error. If the line stays, restart Connected Devices.
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.

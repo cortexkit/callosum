@@ -253,6 +253,10 @@ pub(super) struct HealthIssues {
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
 
+/// The health reason when the check itself failed, so nobody knows how things are.
+const CHECK_FAILED: &str =
+    "Connected Devices couldn't check its own health; see the Connected Devices log";
+
 /// The health reason when a credential is here, but the store doesn't know its
 /// account, for example because an older copy of the store was put back.
 pub(super) const SIGN_IN_AGAIN: &str =
@@ -1072,8 +1076,10 @@ impl HealthState {
         })
         .await
         .unwrap_or_else(|error| {
+            let mut issues = HealthIssues::default();
+            issues.degraded[0] = Some(CHECK_FAILED.into());
             (
-                HealthIssues::default(),
+                issues,
                 None,
                 serde_json::json!({"error": error.to_string()}),
             )
