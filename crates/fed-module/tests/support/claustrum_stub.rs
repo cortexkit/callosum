@@ -14,6 +14,8 @@ use subc_protocol::manifest::{
     Concurrency, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
 };
 
+const SIGNING_KEYS: &str = "claustrum-signing-keys.json";
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Item {
     value: String,
@@ -94,6 +96,9 @@ impl Store {
             let items: Vec<_> = self.secrets.items.iter().map(|(name, item)| json!({"name":name,"version":item.version,"protected":item.protected,"state":"active","updated_at_ms":0})).collect();
             return json!({"result":{"items":items}});
         }
+        if let Some(answer) = self.signing_key(method, params) {
+            return json!({ "result": answer });
+        }
         let Some(name) = params
             .get("name")
             .and_then(Value::as_str)
@@ -119,6 +124,21 @@ impl Store {
             _ => error("unknown_method", "permanent"),
         };
         json!({"result":result})
+    }
+    /// The public half of a signing key that the vault holds, such as this
+    /// computer's account machine key. This stand-in makes no keys itself: a rig
+    /// that needs one writes `{"<credential id>": "<public key in hex>"}` into
+    /// [`SIGNING_KEYS`] beside the snapshot, also while this process runs.
+    fn signing_key(&self, method: &str, params: &serde_json::Map<String, Value>) -> Option<Value> {
+        let id = params.get("credential_id")?.as_str()?;
+        let keys = std::fs::read(self.path.with_file_name(SIGNING_KEYS)).ok()?;
+        let keys: Value = serde_json::from_slice(&keys).ok()?;
+        let public = keys.get(id)?.as_str()?;
+        match method {
+            "credential.status" => Some(json!({"record_version": 1})),
+            "credential.public_key" => Some(json!({ "public_key_hex": public })),
+            _ => None,
+        }
     }
     fn mutate(
         &mut self,
@@ -316,6 +336,23 @@ mod tests {
             json!({"deleted":true})
         );
         assert_eq!(f.call("module_secret.list", json!({})), json!({"items":[]}));
+
+        let machine_key = json!({"credential_id":"signing:ck-account-machine:1"});
+        let unknown = f.call("credential.public_key", machine_key.clone());
+        assert_eq!(unknown["error"]["code"], "bad_request");
+        std::fs::write(
+            f.root.join(SIGNING_KEYS),
+            r#"{"signing:ck-account-machine:1":"public-half"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            f.call("credential.public_key", machine_key.clone()),
+            json!({"public_key_hex":"public-half"})
+        );
+        assert_eq!(
+            f.call("credential.status", machine_key),
+            json!({"record_version":1})
+        );
     }
 
     #[test]

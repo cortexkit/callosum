@@ -74,7 +74,8 @@ for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class federated_scopes \
     provider_route_binds identity_read_e2e fleet_share_relay rig_ports qr_pairing reference_leaf \
     desktop_approval fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
-    fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c share_coexistence remote_pairing introduce restart_catalog; do
+    fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c share_coexistence remote_pairing introduce restart_catalog \
+    first_day; do
     spawn "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::"
 done
 wait

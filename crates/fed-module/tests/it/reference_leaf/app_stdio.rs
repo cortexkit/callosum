@@ -34,7 +34,7 @@ use crate::{
 };
 
 #[path = "../../../../app-stdio/tests/support/app.rs"]
-mod support;
+pub(crate) mod support;
 
 use support::{by_id, App};
 

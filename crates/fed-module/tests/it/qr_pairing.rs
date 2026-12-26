@@ -541,7 +541,7 @@ async fn management_phone(
     (socket, hs.into_transport_mode().unwrap(), words)
 }
 
-struct OperatorEventsOnFailure(PathBuf);
+pub(super) struct OperatorEventsOnFailure(pub(super) PathBuf);
 
 impl Drop for OperatorEventsOnFailure {
     fn drop(&mut self) {

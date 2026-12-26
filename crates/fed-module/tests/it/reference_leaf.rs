@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod app_stdio;
+pub(crate) mod app_stdio;
 mod fixture;
 
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};

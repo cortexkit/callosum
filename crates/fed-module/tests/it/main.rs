@@ -21,6 +21,7 @@ mod fed_wire_conformance_refusals;
 mod fed_wire_conformance_smoke;
 mod fed_wire_conformance_surface;
 mod federated_scopes;
+mod first_day;
 mod fleet_share_relay;
 mod identity_read_e2e;
 mod internet_tls_guards;
