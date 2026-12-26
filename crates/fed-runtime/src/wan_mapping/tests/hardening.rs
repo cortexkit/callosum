@@ -391,7 +391,7 @@ async fn a_long_router_list_does_not_leave_our_port_open() {
             "turned off" => mapping.shutdown().await,
             "old entry" => {
                 mapping.retire_held(now);
-                mapping.retry_deletes().await;
+                mapping.retry_deletes(now).await;
             }
             _ => {
                 mapping.retire_held(now);

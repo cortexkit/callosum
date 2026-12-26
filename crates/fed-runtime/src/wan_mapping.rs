@@ -269,6 +269,17 @@ impl<G: PartialEq> MappingDelete<G> {
     }
 }
 
+/// Between two renewals, old entries that a router didn't let go are asked for
+/// again after a pause that grows. Reading the list costs a weak router one
+/// request for each row, and such a record can live for a day.
+struct DeletesPause<G> {
+    /// The router it was that kept an entry; another one has no pause yet.
+    router: G,
+    until: Instant,
+    /// The pause after the next pass that deletes nothing.
+    next: Duration,
+}
+
 /// What a release does when the router's list can't be read, so nobody knows
 /// whose entry is at the port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1557,6 +1568,8 @@ pub(crate) struct PortMappingController<C: IgdPortMapper, E, M> {
     /// request returns, so only the requested port can be recorded up front.
     pending_mapping: Option<MappingDelete<C::Gateway>>,
     pending_deletes: Vec<MappingDelete<C::Gateway>>,
+    /// `None` when the old entries can be tried again at once.
+    deletes_pause: Option<DeletesPause<C::Gateway>>,
     /// Kept in memory only: a wrong guess after a restart costs one renewal.
     refusing_router: Option<RefusingRouter<C::Gateway>>,
     /// Reads the wall clock in Unix milliseconds. Compared with the monotonic
@@ -1632,6 +1645,7 @@ where
             gateway_route_failing: false,
             pending_mapping: None,
             pending_deletes: Vec::new(),
+            deletes_pause: None,
             refusing_router: None,
             wall_clock,
             wall_origin_ms,
@@ -1668,6 +1682,7 @@ where
         // The echo throttle is measured on the monotonic clock too; the real
         // time since the last echo is at least the sleep.
         self.last_echo_at = None;
+        self.deletes_pause = None;
         if let Some(held) = self.held.as_mut() {
             tracing::info!(target: "wan-mapping", slept_ms = gap.as_millis(),
                 address = held.external_port,
@@ -1775,7 +1790,13 @@ where
             // Old entries can wait, so they get a pass in which the mapping in
             // use needs no renewal and no new probe. Reading a long list takes
             // seconds, and a refresh that runs out of time gives up the mapping.
-            self.retry_deletes().await;
+            let pausing = self
+                .deletes_pause
+                .as_ref()
+                .is_some_and(|pause| now < pause.until);
+            if !pausing {
+                self.retry_deletes(now).await;
+            }
             return MappingUpdate::UNCHANGED;
         }
 
@@ -1846,7 +1867,7 @@ where
             self.learn_refused_renewal(lease).await;
         }
         if port_changed {
-            self.retry_deletes().await;
+            self.retry_deletes(now).await;
         }
         self.remember_gateway_wan_ip().await;
         self.note_refusing_router_wan_ip();
@@ -2091,7 +2112,7 @@ where
         self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
         self.discovery_failing = false;
         self.failed_discovery_lan_ips = None;
-        self.retry_deletes().await;
+        self.retry_deletes(now).await;
         let internal_addr = match self.gateway_lan_ip(&network_ips).await {
             Ok(ip) => SocketAddr::new(ip, self.listen_port),
             Err(reason) => {
@@ -2516,7 +2537,7 @@ where
         freshly_probed: bool,
     ) -> MappingUpdate {
         if self.retire_held(now) {
-            self.retry_deletes().await;
+            self.retry_deletes(now).await;
         }
         self.echoed_ip = None;
         self.last_verdict = Some(WanReachabilityReport {
@@ -2553,7 +2574,7 @@ where
         if !self.retire_held(now) {
             return MappingUpdate::UNCHANGED;
         }
-        self.retry_deletes().await;
+        self.retry_deletes(now).await;
         self.withdraw(now, reason.to_string())
     }
 
@@ -2612,6 +2633,9 @@ where
             tracing::info!(target: "wan-mapping", address = given_up.external_port,
                 "too many old router mappings couldn't be deleted; leaving the oldest to the router");
         }
+        if self.client.current_gateway() == Some(&record.gateway) {
+            self.deletes_pause = None;
+        }
         self.pending_deletes.push(record);
     }
 
@@ -2642,11 +2666,13 @@ where
     }
 
     /// Tries to delete the old entries on the current router. Records survive
-    /// the timeout.
-    async fn retry_deletes(&mut self) {
+    /// the timeout. What is left there sets the pause until the next try
+    /// between two renewals.
+    async fn retry_deletes(&mut self, now: Instant) {
         let Some(current) = self.client.current_gateway().cloned() else {
             return;
         };
+        let before = self.pending_deletes.len();
         let _ = timeout(PENDING_DELETES_TIMEOUT, async {
             let mut index = 0;
             while let Some(record) = self.pending_deletes.get(index) {
@@ -2668,6 +2694,20 @@ where
             }
         })
         .await;
+        let deleted_any = self.pending_deletes.len() < before;
+        let left_any = self
+            .pending_deletes
+            .iter()
+            .any(|record| record.gateway == current);
+        let delay = match &self.deletes_pause {
+            Some(pause) if !deleted_any && pause.router == current => pause.next,
+            _ => LOST_RETRY_INITIAL,
+        };
+        self.deletes_pause = left_any.then(|| DeletesPause {
+            router: current,
+            until: now + delay,
+            next: (delay * 2).min(MAPPING_RETRY_AFTER),
+        });
     }
 
     pub(crate) fn resume(&mut self, now: Instant) {

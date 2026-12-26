@@ -334,6 +334,94 @@ async fn an_old_entry_on_the_router_in_use_goes_between_two_renewals() {
     assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
 }
 
+/// Refreshes every 30 seconds and returns when old entries were tried to be
+/// deleted, in half minutes since `start`.
+async fn delete_tries(
+    mapping: &mut Controller,
+    start: Instant,
+    half_minutes: std::ops::RangeInclusive<u64>,
+) -> Vec<u64> {
+    let mut tries = Vec::new();
+    for at in half_minutes {
+        let before = mapping.client.released.len();
+        refresh_at(mapping, start + Duration::from_secs(30 * at)).await;
+        if mapping.client.released.len() > before {
+            tries.push(at);
+        }
+    }
+    tries
+}
+
+/// A mapping in use on a router that deletes nothing and still holds two old
+/// entries of ours. A third one is on the router with the number 2.
+async fn mapping_beside_undeletable_entries(now: Instant) -> Controller {
+    let mut router = FakeRouter::listing([]);
+    router.remove_result = Err("refused".into());
+    for port in 2001..=2004 {
+        router.entry_at.lock().unwrap().insert(port, own_entry());
+    }
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    let in_use = mapping.client.gateway;
+    for (gateway, port) in [(in_use, 2001), (in_use, 2002), (2, 2003)] {
+        mapping.remember_delete(left_on(gateway, port, now + minutes(24 * 60)));
+    }
+    mapping
+}
+
+/// Asking for an entry can cost the router its whole list, so a router that
+/// doesn't let it go is asked less and less often, down to every 30 minutes.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_the_router_keeps_is_asked_for_less_and_less_often() {
+    let now = Instant::now();
+    let mut mapping = mapping_beside_undeletable_entries(now).await;
+    let tries = delete_tries(&mut mapping, now, 1..=190).await;
+    assert_eq!(tries, [1, 2, 4, 8, 16, 32, 64, 124, 184]);
+    assert_eq!(left_ports(&mapping), [2001, 2002, 2003]);
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+}
+
+/// After 20 minutes the pause has grown to 16. Whatever gives a new reason to
+/// try starts it over at 30 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_new_reason_to_delete_starts_the_growing_pause_over() {
+    for (reason, expected) in [
+        // The pause runs on, and the pass that ends it deletes one of the two.
+        ("one deleted", vec![64, 65, 67]),
+        ("new entry", vec![41, 42, 44, 48, 56]),
+        // The first pass after waking renews the mapping in use.
+        ("wake", vec![42, 43, 45, 49, 57]),
+        ("other router", vec![41, 42, 44, 48, 56]),
+    ] {
+        let now = Instant::now();
+        let mut mapping = mapping_beside_undeletable_entries(now).await;
+        let tries = delete_tries(&mut mapping, now, 1..=40).await;
+        assert_eq!(tries, [1, 2, 4, 8, 16, 32], "{reason}");
+        match reason {
+            "one deleted" => {
+                let router = scripted_router(&mapping);
+                router.entry_at.lock().unwrap().remove(&2002);
+            }
+            "new entry" => {
+                let in_use = mapping.client.gateway;
+                mapping.remember_delete(left_on(in_use, 2004, now + minutes(24 * 60)));
+            }
+            "wake" => {
+                let awake_and_asleep = minutes(20 + 10).as_millis() as u64;
+                let wall_ms = mapping.wall_origin_ms + awake_and_asleep;
+                mapping.wall_clock = Arc::new(move || wall_ms);
+            }
+            _ => {
+                // The mapping is lost, and the search finds the other router.
+                mapping.client.gateway = 2;
+                mapping.held = None;
+            }
+        }
+        let tries = delete_tries(&mut mapping, now, 41..=70).await;
+        assert_eq!(tries, expected, "{reason}");
+    }
+}
+
 /// Without room for another record, the oldest one of another router goes, and
 /// only then the oldest one of the router in use.
 #[tokio::test(start_paused = true)]
