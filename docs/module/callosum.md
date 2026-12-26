@@ -323,6 +323,16 @@ computer for your account and your devices: they push each other off your accoun
 turns, and your devices reach now one and now the other. If both have already run,
 run `ck setup --uninstall` on the old computer now.
 
+### You find an old computer that was replaced
+
+When another computer took this one's place in your account, this computer signs
+itself out of the account as soon as it hears it, and remembers that it was
+replaced. It stays replaced across restarts and even if you sign in to your
+account on it again. If you want to use it as a computer of its own again, run
+`ck callosum keep-as-new` on it and verify it's you: Connected Devices then marks
+it kept, and the Fonsos and sign-ins that the new computer took over stay on the
+new computer.
+
 ### Remove a device
 
 If one of your computers changes the main computer, your other computers show you a
@@ -1021,6 +1031,13 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum use-shared-permissions` lets a returned computer use the permissions
   for all your computers before it hears from the others (see "This computer was away
   from your account" below). The CortexKit service asks you to verify it's you.
+- `ck callosum keep-as-new`: keeps this computer as a new one after another
+  computer of your account replaced it (see "You find an old computer that was
+  replaced" above). It calls `callosum.replacement_keep` with the current
+  replacement's `id`, and the CortexKit service asks you to verify it's you
+  (on a server without a screen, your account password in this terminal).
+  If this computer wasn't replaced or is already kept, it says so and changes
+  nothing.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,
@@ -1120,6 +1137,10 @@ them only if there is no other reason. The sentences are:
   state (`ok`). Local pairings, access lists and other local data stay. To add the
   computer again, run `ck account login --pair`. Then pair it again with one of your
   other computers (see "Pair two computers").
+- **This computer was replaced by Studio on 26 December.** Health is `ok`, not a
+  fault, with `This computer was replaced by Studio on 26 December. Its Fonsos
+  work there now.` (or `another of your computers` without a name). After
+  `ck callosum keep-as-new`, this line goes away.
 - **This computer was away from your account.** It was removed and is back. What you
   allowed on all your computers is paused here until this computer has heard from one of
   the others what you took away meanwhile, so Fonsos ask you each time. This is normal

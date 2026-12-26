@@ -60,9 +60,10 @@ use fed_module::{
     PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION, PEER_KEYS_WATCH_OPERATION,
     PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
     REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION,
+    REPLACEMENT_KEEP_OPERATION, REPLACEMENT_READ_OPERATION, REPLACEMENT_WATCH_OPERATION,
     SHARED_PERMISSIONS_USE_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
-use fed_module::{device_approvals, devices_read, trust_management};
+use fed_module::{device_approvals, devices_read, replacement, trust_management};
 use fed_module::{
     REMOTE_PAIRING_CANCEL_OPERATION, REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
     REMOTE_PAIRING_CONFIRM_OPERATION, REMOTE_PAIRING_OPEN_OPERATION,
@@ -391,6 +392,9 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
+        // Whether this computer was replaced can be read and watched locally,
+        // and a direct caller can keep this computer as a new one.
+        "replacement/v1".into(),
     ];
     if fed_module::presence::REVIEWS_ADVERTISED {
         provided_capabilities.push(PRESENCE_REQUEST_REVIEW_CAPABILITY.into());
@@ -698,6 +702,21 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: REPLACEMENT_READ_OPERATION.to_string(),
+                    description: Some("Reads whether this computer was replaced by another computer of its account; any local caller, local only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: REPLACEMENT_WATCH_OPERATION.to_string(),
+                    description: Some("Watches whether this computer was replaced, with the state at once and then at each change; any local caller, local only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: REPLACEMENT_KEEP_OPERATION.to_string(),
+                    description: Some("Keeps this computer as a new one after a replacement, after operator confirmation; direct caller only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: SHARED_PERMISSIONS_USE_OPERATION.into(),
                     description: Some("Uses shared permissions on this computer without waiting for the others, after operator confirmation; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -791,6 +810,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     manifest.confirm_operations = Some(vec![
         fed_module::remote_pair_runtime::introduce::ASK_OPERATION.into(),
         SHARED_PERMISSIONS_USE_OPERATION.into(),
+        REPLACEMENT_KEEP_OPERATION.into(),
     ]);
     for watch in [
         HUB_WATCH_OPERATION,
@@ -807,6 +827,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         PAIRING_COMPUTER_WATCH_OPERATION,
         fed_module::remote_pairing_batch::BATCH_WATCH,
         fed_module::remote_pairing_batch::OFFER_WATCH,
+        REPLACEMENT_WATCH_OPERATION,
     ] {
         manifest.operation_delivery.insert(
             watch.into(),
@@ -2686,6 +2707,35 @@ impl ModuleHandler for FedModuleHandler {
                 )
                 .await
             }
+            REPLACEMENT_READ_OPERATION => {
+                replacement::handle_read(Some(store.clone()), caller.as_ref(), &request.value).await
+            }
+            REPLACEMENT_WATCH_OPERATION => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                replacement::handle_watch(
+                    Some(store.clone()),
+                    runtime,
+                    caller.as_ref(),
+                    &request.value,
+                    &ctx,
+                )
+                .await
+            }
+            REPLACEMENT_KEEP_OPERATION => {
+                replacement::handle_keep(
+                    Some(store.clone()),
+                    caller.as_ref(),
+                    &request.value,
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
             PAIRING_CANDIDATES_READ_OPERATION | UNPAIR_OPERATION => {
                 let outcome = computer_pairing::handle_value(
                     self.state.local_pairing.get(),
@@ -3731,6 +3781,10 @@ mod source_scan;
 mod serve_supervision;
 
 #[cfg(test)]
+#[path = "replacement_vectors_tests.rs"]
+mod replacement_vectors_tests;
+
+#[cfg(test)]
 mod tests {
     #[path = "local_management_policy_tests.rs"]
     mod local_management_policy_tests;
@@ -4169,6 +4223,7 @@ mod tests {
             "hub-set-after-pairing/v1",
             "presence-request/v1",
             "presence-request-any/v1",
+            "replacement/v1",
             "presence-request-review/v1",
         ];
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
@@ -4261,6 +4316,9 @@ mod tests {
             (PAIRING_CANDIDATES_READ_OPERATION, "query"),
             (PAIRING_CANDIDATES_WATCH_OPERATION, WATCH),
             (UNPAIR_OPERATION, "mutate"),
+            (REPLACEMENT_READ_OPERATION, "query"),
+            (REPLACEMENT_WATCH_OPERATION, WATCH),
+            (REPLACEMENT_KEEP_OPERATION, "mutate"),
             (PAIRING_COMPUTER_OPEN_OPERATION, "mutate"),
             (PAIRING_COMPUTER_WATCH_OPERATION, WATCH),
             (PAIRING_COMPUTER_CONFIRM_OPERATION, "mutate"),

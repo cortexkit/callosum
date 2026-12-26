@@ -311,6 +311,11 @@ Use the device's name or full fingerprint."),
 Use the permissions for all your computers on this computer without waiting for the others.
 What you took away on another computer meanwhile is allowed on this computer again until that computer is on.
 The CortexKit service asks you to verify it's you."),
+        ("keep-as-new", _) => ("keep-as-new", "
+
+Keep this computer as a new one when another computer of your account replaced it.
+The Fonsos and sign-ins that the new computer took over stay there.
+The CortexKit service asks you to verify it's you."),
         ("devices", "ack") => ("devices ack", " <fingerprint> [--store <store-path>]
 
 Acknowledge a device's join notice by fingerprint.
@@ -428,6 +433,7 @@ More commands:
   enroll        Add this computer to your account from saved sign-in files.
   fingerprint   Show this computer's fingerprint.
   join          Used by ck account when it adds this computer to your account.
+  keep-as-new   Keep this computer as a new one after another computer replaced it.
   login         Repair this computer's sign-in with a device token you already have.
   peer          Give a paired device another permission group.
   remote-pair   Add a phone or Alfonso to another of your computers from here.

@@ -89,6 +89,7 @@ fn help_at_every_command_level_without_a_store() {
                 "unpair",
                 "vault-hold",
                 "use-shared-permissions",
+                "keep-as-new",
                 "withdraw",
                 "links your computers, your phones and Alfonso",
                 "ck account login --pair",
@@ -100,6 +101,10 @@ fn help_at_every_command_level_without_a_store() {
         (
             "use-shared-permissions",
             &["without waiting", "What you took away", "verify it's you"],
+        ),
+        (
+            "keep-as-new",
+            &["Keep this computer as a new one", "verify it's you"],
         ),
         (
             "devices",
@@ -555,6 +560,7 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
         (&["share"], "<fingerprint>", " share"),
         (&["unpair"], "<device>", " unpair"),
         (&["unpair", "Box", "--bogus"], "--bogus", " unpair"),
+        (&["keep-as-new", "--bogus"], "--bogus", " keep-as-new"),
         (&["trust", "export", "--bogus"], "--bogus", " trust export"),
         (
             &["trust", "import", "trust.json"],

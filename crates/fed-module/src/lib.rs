@@ -13,8 +13,8 @@ pub use fed_runtime::{
     effect_status_list, fleet_carrier, forwarder, hub, leaf_bridge, ledger, local_approval_key,
     management_watch, notice, pair_join, paired_devices_read, pairing_qr, peer_keys, presence,
     rdv_control, rdv_pending, rdv_relay, rdv_renew, reachability, reexport, remote_pair_runtime,
-    remote_pairing, remote_pairing_batch, remote_providers, roster, runtime, secret_ops,
-    secret_source, settings, sharing, signing_keys, subc, tap_key, trust_management,
+    remote_pairing, remote_pairing_batch, remote_providers, replacement, roster, runtime,
+    secret_ops, secret_source, settings, sharing, signing_keys, subc, tap_key, trust_management,
     vault_approval_key, wake,
 };
 pub use fed_runtime::{
@@ -39,7 +39,8 @@ pub use fed_runtime::{
     REMOTE_PAIRING_CANDIDATES_READ_OPERATION, REMOTE_PAIRING_CONFIRM_OPERATION,
     REMOTE_PAIRING_OPEN_OPERATION, REMOTE_PAIRING_PERMISSION_SET_OPERATION,
     REMOTE_PAIRING_WATCH_OPERATION, REMOTE_PROVIDERS_READ_OPERATION,
-    REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION, SHARED_PERMISSIONS_USE_OPERATION,
+    REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION, REPLACEMENT_KEEP_OPERATION,
+    REPLACEMENT_READ_OPERATION, REPLACEMENT_WATCH_OPERATION, SHARED_PERMISSIONS_USE_OPERATION,
     SHARING_SET_OPERATION, UNPAIR_OPERATION, VAULT_HOLD_CLEAR_OPERATION,
 };
 pub use fed_store::{android_proof, kept_yes, store};

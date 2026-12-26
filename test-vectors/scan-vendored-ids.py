@@ -156,6 +156,38 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
+        f"test-vectors/replacement-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated replacement-v1 samples)",
+            "source_path": (
+                f"test-vectors/replacement-v1-pretag/{name}"
+                if name in ("README.md", "SHA256SUMS")
+                else "crates/fed-module/src/replacement_vectors_tests.rs"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "05e119d098ddb68261ad94af7de4e79f4d2f12bb437fc4459edcf2c6c395e4c8",
+            "SHA256SUMS": "4da0ec269a3963da9eeb52a6b00e739734fdcff77be03d89e2843c43f4c883d9",
+            "cases.json": "3b27f6bf00e35f53c47fab77e498a80133ed74ccf7b5a275f6c5bb49c544947f",
+        }.items()
+    },
+    **{
+        f"test-vectors/device-replaces-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": (
+                "callosum (provenance README for account service samples)"
+                if name == "README.md"
+                else "cortexkit-cloud (account service, device-replaces pre-tag; replaced_by live not before 28 December)"
+            ),
+            "source_path": f"test-vectors/device-replaces-pretag/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "af70b12b41d107540e073a445ecb561cda27624a932181c8204184da824c8fcc",
+            "SHA256SUMS": "a11509311850db347e52a5d9790d83b4184e3320f0a6497cc5f9278e5c86316f",
+            "device-replaces.json": "a5764fc9018ed31ae2f6b8732969e0d5728966915e5bc5f03f78e751834137cd",
+        }.items()
+    },
+    **{
         f"test-vectors/returned-computer-card-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated returned-computer-card-v1 vectors)",

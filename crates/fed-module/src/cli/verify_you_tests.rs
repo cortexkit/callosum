@@ -152,6 +152,7 @@ const CONFIRMING: &[(&str, &str)] = &[
         "use-shared-permissions",
         crate::SHARED_PERMISSIONS_USE_OPERATION,
     ),
+    ("keep-as-new", crate::REPLACEMENT_KEEP_OPERATION),
     ("share studio aft/tools on", crate::SHARING_SET_OPERATION),
     ("hub set studio", crate::HUB_SET_OPERATION),
     ("hub clear", crate::HUB_SET_OPERATION),

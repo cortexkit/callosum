@@ -2739,7 +2739,10 @@ had joined. Health stays `ok`, and the summary is one of these sentences:
 | `device_removed` | This computer was removed from your account. To add it again, run ck account login --pair. |
 
 The state survives a restart and ends with the next sign-in. A computer that never
-joined an account reports `not_enrolled`, without a summary.
+joined an account reports `not_enrolled`, without a summary. While this computer
+has a current replacement row in `replaced` state (see [Whether this computer was
+replaced](#whether-this-computer-was-replaced)), health is still `ok` and the
+summary is the replacement sentence there instead of the `device_removed` row.
 
 ### Identity health in `health.check`
 
@@ -3287,6 +3290,103 @@ storage failure receives
 already removed, and calling unpair again finishes the retirement. What the
 account says about the device stays, so an unpaired computer that is still in the
 account is at once `available` in `pairing_candidates_read`.
+
+## Whether this computer was replaced
+
+When another computer of the account takes this computer's place and this one
+is removed, Connected Devices learns it from `device_removed` (rdv-wire §3.3,
+"Removed device") and keeps a local replacement row. It announces
+`replacement/v1` in `capabilities.provides` for three operations. All three are
+local only and never federated.
+
+The body of `replacement_read` and every notice of `replacement_watch` is:
+
+```json
+{"replacement": null}
+```
+
+or:
+
+```json
+{"replacement": {"id": "9f8405f81a72fafbba4d45fb33404834", "by": "Studio", "at_ms": 1798286400000, "state": "replaced"}}
+```
+
+- `null` means: not replaced as far as this computer knows. `fed_not_ready`
+  means: ask again — when the store isn't open yet or can't be read, read and
+  watch refuse with `fed_not_ready`, never `null`. A watch that fails a later
+  store read also ends with `fed_not_ready` and sends no `null` for it.
+- `at_ms` is a JSON number, the account service's time. `state` is `"replaced"`
+  or `"kept"`. `by` is the display-filtered name of the other computer, omitted
+  when the account has no name for it.
+- `id` is 32 lowercase hex characters. Readers treat `id` as opaque (Connected
+  Devices derives it so the same replacement has the same `id` even after a
+  lost or restored store). For one `id`, `by` and `at_ms` never change; `state`
+  changes at most once, from `replaced` to `kept`.
+- A reader may compare two `at_ms` with each other, but never with a time of
+  its own clock.
+
+Row rules:
+
+- Written in the same store transaction as the removal sign-out: both commit or
+  neither does. `replaced` and `kept` survive restarts, a new sign-in, a pairing
+  and a change of account. It's in no trust backup, and a trust import leaves the
+  local row alone.
+- Only the newest row counts. Hearing the same `at_ms` again makes no second row
+  and never turns `kept` back into `replaced`; an older `at_ms` is ignored. A
+  newer `at_ms` is a new replacement with a new `id` and `state: "replaced"`, also
+  after `kept`.
+
+Operations:
+
+- `callosum.replacement_read {}` (query): any local caller. Takes empty object
+  params. Replies with the body above.
+- `callosum.replacement_watch {}` (`delivery: "watch"`): any local caller. Takes
+  empty object params. Sends the read body at once and then only when it changes.
+  Nobody has to wait for it at start; the watch says the state when it's known.
+- `callosum.replacement_keep {"id": "<32 lowercase hex>"}` (mutate): direct
+  caller only (`fed_not_authorized` for any other caller). Keeps this computer
+  as a new one by moving the present row from `replaced` to `kept`. Reply on
+  success is the body above with `state: "kept"`.
+
+`replacement_keep` runs behind the CortexKit service's "Verify it's you"
+(`operator.confirm` with `kind: "operation"` and `operation:
+"callosum.replacement_keep"`; listed in `confirm_operations` and not in
+`routine_operations`, so the service always asks the person and never answers
+by itself). On a server without a screen the question comes up in the terminal
+of the command that called, where the person types their account password. The
+question is one of two fixed forms (at most 200 characters; a very long `by`
+name is shortened before it):
+
+- With a name: `Keep this computer as a new one? The Fonsos and sign-ins that Studio took over stay there.`
+- Without a name: `Keep this computer as a new one? The Fonsos and sign-ins that your other computer took over stay there.`
+
+A caller should allow at least 300 seconds for `replacement_keep` because the
+question can stay open. If the person declines or the prompt can't be shown,
+nothing changes: the refusal is `fed_operator_confirmation_refused` or
+`fed_operator_confirmation_backoff` with `detail.reason` as in [Why a
+confirmation is missing](#why-a-confirmation-is-missing), and `message` ends
+with `No change was made.`. A second call for a row that is already `kept`
+answers with the success body and asks nobody. A well-formed `id` that is not
+the present row (including when there is no replacement row) is refused with
+`fed_bad_request` and `detail.reason: "not_current"`; an `id` that isn't 32
+lowercase hex characters gets `fed_bad_request` with `detail.reason:
+"invalid_id"`; other params get `fed_bad_request`.
+
+Health: while the current row has `state: "replaced"`, health is `ok` — being
+replaced is not a fault — with the summary `This computer was replaced by
+Studio on 26 December. Its Fonsos work there now.` (without `by`: `This
+computer was replaced by another of your computers on 26 December. Its Fonsos
+work there now.`), where `26 December` is the day and month of `at_ms` in UTC.
+When the row is `kept` or there is no row, that summary is gone and health is
+as it would otherwise be.
+
+Command: `ck callosum keep-as-new` does the same in the terminal with no `id`
+to pass. It reads `replacement_read` and calls `replacement_keep` with the
+present `id`, so the service's "Verify it's you" comes up in that terminal. If
+this computer isn't replaced it says nothing was replaced, and if it is
+already `kept` it says so; neither calls `replacement_keep`.
+
+Samples: [`replacement-v1-pretag`](../test-vectors/replacement-v1-pretag/README.md).
 
 ## Local computer pairing ceremony: `callosum.pairing_computer_open`, `pairing_computer_watch`, `pairing_computer_confirm`, `pairing_cancel`
 
@@ -4168,6 +4268,9 @@ it.
 | `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
 | `callosum.shared_permissions_use` | Direct caller, with the CortexKit service's confirmation | Never federated |
+| `callosum.replacement_read` | Any local caller | Never federated |
+| `callosum.replacement_watch` | Any local caller | Never federated |
+| `callosum.replacement_keep` | Direct caller, with the CortexKit service's confirmation | Never federated |
 | `callosum.pairing_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal` | Never federated |
 | `callosum.push_targets_read` | `reserved:prefrontal` | Never federated |
@@ -6041,3 +6144,4 @@ the test-vector set that publishes them.
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
 | `fleet-status-for-guards-v1`, `fleet-record-status-guards/v1` | A nonce-verified `fleet-guard/v1` module may call `callosum.fleet_record_status` and `callosum.fleet_record_status_watch` for records it issued ([Status for clients](#status-for-clients), [samples](../test-vectors/fleet-status-for-guards-v1/README.md)). Another issuer's record, or one whose issuer can't be determined, is `{id, digest, known: false}` and causes no watch notice. Approvals and direct callers keep their replies byte for byte. Both operations stay never federated. |
+| `replacement/v1` | Added `callosum.replacement_read`, `callosum.replacement_watch` and `callosum.replacement_keep` ([Whether this computer was replaced](#whether-this-computer-was-replaced), [samples](../test-vectors/replacement-v1-pretag/README.md)): a removed computer that learned it was replaced by another of its computers serves and keeps that state locally, never federated. |

@@ -199,6 +199,17 @@ fn replacement_rows_order_by_at_ms_and_survive_sign_in_and_restarts() {
         second.id,
         "a change of account leaves the replacement alone"
     );
+
+    // A new pairing leaves it alone too.
+    let peer = PublicKey::try_from_bytes([0x42; 32]).unwrap();
+    store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    assert_eq!(
+        store.replacement().unwrap().unwrap().id,
+        second.id,
+        "a new pairing leaves the replacement alone"
+    );
     assert!(store
         .record_sign_out_of_removed_computer(
             "account-two",
