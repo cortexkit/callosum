@@ -1,5 +1,6 @@
 //! Terminal controls for the daemon's remote pairing ceremony.
 use super::computer_pair::{call_error, resolve_device, DaemonOps};
+use super::unpair_device::shown_name;
 use super::*;
 use crate::{
     DEVICES_READ_OPERATION, REMOTE_PAIRING_CANCEL_OPERATION,

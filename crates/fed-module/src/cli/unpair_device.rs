@@ -122,7 +122,7 @@ fn added_devices_notice(added: &[Value]) -> Option<String> {
 }
 
 /// The device's name, safe to print, or its fingerprint if it has none.
-fn shown_name(device: &Value, fingerprint: &str) -> String {
+pub(super) fn shown_name(device: &Value, fingerprint: &str) -> String {
     let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or_default());
     if name.is_empty() {
         fingerprint.to_owned()

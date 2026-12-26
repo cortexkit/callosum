@@ -403,7 +403,7 @@ const SAMPLE_NOW_MS: u64 = 4_000_000_000_000;
 
 /// A hub on `f`'s store, configured with its key and a machine id, that
 /// never dials, so the samples see only what the test publishes.
-fn ceremony_hub(f: &Fixture) -> Arc<CpairHub> {
+fn ceremony_hub(f: &fed_store::fixture::Fixture) -> Arc<CpairHub> {
     std::fs::write(
         f.dir.join("profile.json"),
         serde_json::to_vec_pretty(&json!({
