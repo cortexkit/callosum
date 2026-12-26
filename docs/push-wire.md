@@ -803,7 +803,7 @@ send notification text.
 | `kind` | `delivery`, `thread_update`, `room_mention`, `notice`, `notice_summary`, `confirmation_waiting`, `retraction`, or `resolved`. |
 | `collapse_id` | 1..64 bytes of printable ASCII (space through tilde), sent as `apns-collapse-id`; producers use the ask id allocated for this specific request for a decision. Asking the same question again allocates a new ask id, so stale retractions cannot replace the new notification (see §4.3). |
 | `interruption_level` | `active` or `time-sensitive`; required even for silent kinds, which only accept `active`. |
-| `expires_at_ms` | A decimal string of Unix milliseconds, strictly in the future and at most five minutes ahead. Required for `confirmation_waiting`; an unknown key for every other kind. |
+| `expires_at_ms` | A decimal string of Unix milliseconds, strictly in the future and at most five minutes ahead, because the CortexKit service ends each of these confirmations after 285 seconds. Required for `confirmation_waiting`; an unknown key for every other kind. A card that waits longer is a `delivery`, which has no end of its own. |
 
 The hosted service builds all notification text. For alert kinds the title is
 the fixed string `Alfonso`, and the body is fixed per kind:
