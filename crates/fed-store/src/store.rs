@@ -1724,6 +1724,24 @@ struct LedgerKey {
     seq: u64,
 }
 
+/// One peer's confirmed positions that wait for the next write of its ledger,
+/// see [`FedStore::ledger_defer_confirmed_watermark`].
+struct PendingConfirmations {
+    /// When the oldest of them began to wait.
+    since: std::time::Instant,
+    /// By origin incarnation.
+    seqs: BTreeMap<String, u64>,
+}
+
+impl PendingConfirmations {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            seqs: BTreeMap::new(),
+        }
+    }
+}
+
 #[path = "store/read_summary.rs"]
 mod read_summary;
 pub use audit::AuditWriteHealth;
@@ -1758,6 +1776,8 @@ pub struct FedStore {
     generation: Mutex<CounterState>,
     poisoned_epochs: Mutex<BTreeMap<String, BTreeSet<String>>>,
     orphan_releases: Mutex<BTreeSet<LedgerKey>>,
+    /// By peer fingerprint. Losing an entry only makes ledger rows stay longer.
+    pending_confirmations: Mutex<BTreeMap<String, PendingConfirmations>>,
     /// Optional best-effort callback used to wake the process-global audit
     /// retention worker after a committed audit append or relay retention change.
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,

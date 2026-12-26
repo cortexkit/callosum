@@ -209,6 +209,7 @@ impl FedStore {
             }),
             poisoned_epochs: Mutex::new(poisoned_epochs),
             orphan_releases: Mutex::new(orphan_releases),
+            pending_confirmations: Default::default(),
             audit_prune_wake: Mutex::new(None),
             audit_append_wake_rows: std::sync::atomic::AtomicU64::new(0),
             audit_writes: Default::default(),

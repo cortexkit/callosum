@@ -101,6 +101,14 @@ fn ledger_writes_accept_the_largest_seq_and_refuse_one_past_it() {
         error.to_string().contains("exceeds SQLite INTEGER"),
         "{error}"
     );
+    // One that would wait for a later write is refused at once, or it would
+    // make that write fail.
+    assert!(store
+        .ledger_defer_confirmed_watermark(peer, &watermark(i64::MAX as u64 + 1))
+        .is_err());
+    store
+        .ledger_meta_set(peer, incarnation, &crate::store::LedgerMeta::default())
+        .unwrap();
     drop(store);
     std::fs::remove_dir_all(dir).ok();
 }

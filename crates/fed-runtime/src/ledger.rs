@@ -169,9 +169,8 @@ impl LedgerReachability {
 
 /// Serving-side retention helper for one authenticated peer.
 ///
-/// Watermark updates are cheap point writes. Pruning runs on the peer runtime's
-/// existing catalog tick so the serving ledger does not grow its own timer
-/// surface.
+/// A watermark waits in memory for the next write of the ledger. Pruning runs
+/// when [`LedgerRetention::maintain`] finds it due.
 pub struct LedgerRetention {
     store: Arc<FedStore>,
     peer_fp: String,
@@ -296,6 +295,8 @@ impl LedgerRetention {
     pub fn note_watermark(&self, watermark: &fed_core::frame::EffectRef) {
         // A refused read (tier 2, poisoned queue) is treated as "queued": the
         // write below is idempotent, and skipping it could lose a release.
+        // A release frees room for the peer's next change, so it isn't left to
+        // wait the way a watermark alone is.
         let has_queued_orphans = self
             .store
             .has_queued_orphan_releases(&self.peer_fp)
@@ -310,10 +311,14 @@ impl LedgerRetention {
             return;
         }
 
-        match self
-            .store
-            .ledger_note_confirmed_watermark(&self.peer_fp, watermark)
-        {
+        let noted = if has_queued_orphans {
+            self.store
+                .ledger_note_confirmed_watermark(&self.peer_fp, watermark)
+        } else {
+            self.store
+                .ledger_defer_confirmed_watermark(&self.peer_fp, watermark)
+        };
+        match noted {
             Ok(Some(confirmed_seq)) => {
                 self.confirmed_watermarks
                     .lock()
@@ -330,8 +335,8 @@ impl LedgerRetention {
         }
     }
 
-    /// Only a watermark previously confirmed by SQLite can skip the store
-    /// job. Pending orphan releases still need the ledger write path.
+    /// Only a watermark that the store has taken in can skip the store job.
+    /// Pending orphan releases still need the ledger write path.
     pub(crate) fn watermark_already_applied(&self, watermark: &fed_core::frame::EffectRef) -> bool {
         self.confirmed_watermarks.try_lock().is_ok_and(|cache| {
             cache
@@ -343,15 +348,14 @@ impl LedgerRetention {
         )
     }
 
-    /// Persist a call-carried watermark only when admission did not already fold
-    /// it into the admitted-row transaction. Refusals and replayed calls use the
-    /// standalone write as a fallback.
+    /// Take in a call-carried watermark only when admission did not already fold
+    /// it into the admitted-row transaction, as after a refusal or a replay.
     ///
     /// The confirmed-watermark cache answers first, so a watermark this helper
     /// already knows is confirmed costs no store access at all. Otherwise the
     /// stored metadata decides, and a confirmation it reports is cached for the
     /// next call. A failed metadata read is logged and treated as unconfirmed:
-    /// the write that follows is idempotent, so the only cost is one write.
+    /// noting a watermark twice changes nothing.
     pub fn note_watermark_if_unconfirmed(&self, watermark: &fed_core::frame::EffectRef) {
         if self
             .cached_confirmed_seq(&watermark.incarnation)
@@ -370,7 +374,7 @@ impl LedgerRetention {
             Err(error) => {
                 tracing::warn!(target: "ledger", peer_id = %self.peer_fp, seq = watermark.seq,
                     %error,
-                    "could not read the confirmed position in the call ledger; writing it instead");
+                    "could not read the confirmed position in the call ledger; noting it again");
                 None
             }
         };
@@ -1206,8 +1210,10 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A confirmation that comes alone waits in memory, costs no commit, and is
+    /// known at once. The pass that the retention plan asks for writes it.
     #[test]
-    fn repeated_equal_watermarks_commit_only_once_per_retention_lifetime() {
+    fn lone_watermarks_share_one_later_commit() {
         let (store, dir) = temp_store("watermark-repeat-cache");
         let peer_fp = "peer-watermark-repeat";
         let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
@@ -1215,49 +1221,128 @@ mod tests {
         hold_ledger_state(&store, peer_fp);
         let commits_before = store.durable_transaction_commit_count();
 
+        assert_eq!(
+            store.ledger_retention_delay_ms(peer_fp, 0, 1_000).unwrap(),
+            None
+        );
         for _ in 0..4 {
             retention.note_watermark(&watermark);
         }
+        retention.note_watermark(&effect(INCARNATION, 7));
 
-        assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
-        assert_eq!(
+        assert_eq!(store.durable_transaction_commit_count(), commits_before);
+        let confirmed = |store: &FedStore| {
             store
                 .ledger_meta_get(peer_fp, INCARNATION)
                 .unwrap()
                 .unwrap()
-                .confirmed_watermark_seq,
-            Some(5)
-        );
+                .confirmed_watermark_seq
+        };
+        assert_eq!(confirmed(&store), Some(7));
+        let due = store
+            .ledger_retention_delay_ms(peer_fp, 0, 1_000)
+            .unwrap()
+            .expect("a waiting confirmation plans its own write");
+        assert!(due <= 30_000, "the confirmation would wait {due} ms");
 
+        retention.prune_due();
+        assert_eq!(store.durable_transaction_commit_count(), commits_before + 1);
+        assert_eq!(
+            store.ledger_retention_delay_ms(peer_fp, 0, 1_000).unwrap(),
+            None
+        );
+        // Now it's in the file, not only in memory.
         drop(retention);
+        drop(store);
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        assert_eq!(confirmed(&store), Some(7));
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A crash that loses a waiting confirmation only makes the row stay longer,
+    /// and a prune uses the confirmation although nothing had written it.
     #[test]
-    fn advancing_watermark_still_persists_each_higher_sequence() {
-        let (store, dir) = temp_store("watermark-cache-advance");
-        let peer_fp = "peer-watermark-advance";
-        let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
-        hold_ledger_state(&store, peer_fp);
-        let commits_before = store.durable_transaction_commit_count();
+    fn a_waiting_watermark_reaches_the_prune_and_its_loss_deletes_nothing() {
+        for crashes in [true, false] {
+            let (store, dir) = temp_store(&format!("watermark-waits-{crashes}"));
+            let peer_fp = "peer-watermark-waits";
+            let effect = effect(INCARNATION, 1);
+            seed_recorded(&store, peer_fp, &effect);
+            LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 100)
+                .note_watermark(&effect);
+            let store = if crashes {
+                drop(store);
+                Arc::new(FedStore::open(&descriptor(&dir)).unwrap())
+            } else {
+                // Not old enough yet: the pass writes the confirmation and
+                // deletes nothing.
+                let young = frozen_reachability(Arc::clone(&store), peer_fp, 99);
+                make_retention(Arc::clone(&store), peer_fp, 100, young).prune_due();
+                assert!(matches!(
+                    store.ledger_lookup(peer_fp, &effect).unwrap(),
+                    LedgerAnswer::Recorded { .. }
+                ));
+                store
+            };
+            let old = frozen_reachability(Arc::clone(&store), peer_fp, 100);
+            make_retention(Arc::clone(&store), peer_fp, 100, old).prune_due();
+            let answer = store.ledger_lookup(peer_fp, &effect).unwrap();
+            if crashes {
+                assert!(
+                    matches!(answer, LedgerAnswer::Recorded { .. }),
+                    "{answer:?}"
+                );
+            } else {
+                assert_eq!(answer, LedgerAnswer::Expired);
+            }
+            drop(store);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
 
-        retention.note_watermark(&effect(INCARNATION, 5));
-        retention.note_watermark(&effect(INCARNATION, 7));
-
-        assert_eq!(store.durable_transaction_commit_count() - commits_before, 2);
-        assert_eq!(
-            store
-                .ledger_meta_get(peer_fp, INCARNATION)
-                .unwrap()
-                .unwrap()
-                .confirmed_watermark_seq,
-            Some(7)
-        );
-
-        drop(retention);
-        drop(store);
-        std::fs::remove_dir_all(dir).ok();
+    /// The next write of the peer's ledger carries a waiting confirmation along,
+    /// and so does the end of the session.
+    #[test]
+    fn a_waiting_watermark_goes_with_the_next_ledger_write_or_the_close() {
+        for closes in [true, false] {
+            let (store, dir) = temp_store(&format!("watermark-rides-{closes}"));
+            let peer_fp = "peer-watermark-rides";
+            hold_ledger_state(&store, peer_fp);
+            let retention = LedgerRetention::new(Arc::clone(&store), peer_fp.to_string(), 1_000);
+            retention.note_watermark(&effect(INCARNATION, 5));
+            let commits = store.durable_transaction_commit_count();
+            if closes {
+                retention.close_reachable_time();
+            } else {
+                store
+                    .ledger_admit_typed(
+                        peer_fp,
+                        &effect(INCARNATION, 6),
+                        9,
+                        fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                        fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                        0,
+                        None,
+                        &mut || true,
+                    )
+                    .unwrap();
+            }
+            assert_eq!(store.durable_transaction_commit_count(), commits + 1);
+            drop(retention);
+            drop(store);
+            let store = FedStore::open(&descriptor(&dir)).unwrap();
+            assert_eq!(
+                store
+                    .ledger_meta_get(peer_fp, INCARNATION)
+                    .unwrap()
+                    .unwrap()
+                    .confirmed_watermark_seq,
+                Some(5)
+            );
+            drop(store);
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 
     #[test]
@@ -1274,7 +1359,7 @@ mod tests {
         retention.note_watermark(&effect(INCARNATION, 5));
         retention.note_watermark(&effect(INCARNATION, 6));
 
-        assert_eq!(store.durable_transaction_commit_count() - commits_before, 1);
+        assert_eq!(store.durable_transaction_commit_count(), commits_before);
         assert_eq!(
             store
                 .ledger_meta_get(peer_fp, INCARNATION)

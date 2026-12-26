@@ -728,8 +728,8 @@ fn settled_audit_outcomes(root: &Path, seq: u64) -> Vec<String> {
 /// re-dispatched."
 ///
 /// C6: serving profile `ledger_retention_grace_ms` = 0; the floor is advanced
-/// by a peer KEEPALIVE carrying `confirmed_watermark` (C21), and the serving
-/// side prunes on its per-keepalive-interval retention tick. The floor
+/// by a peer KEEPALIVE carrying `confirmed_watermark` (C21), which the serving
+/// side writes with the next change of that peer, seq 3, and then prunes. The floor
 /// transition is shown first: ledgered seq 2, which answered its recorded
 /// terminal before the watermark, is re-sent until it answers
 /// `fed_outcome_expired` (never `fed_seq_fenced`). The stimulus is then seq 1
@@ -764,6 +764,10 @@ async fn serving_14c_6_pure_call_floor() {
 
     // Advance the floor: confirm settlement of everything up to seq 2.
     peer.keepalive(Some(&effect(2))).await;
+    // A confirmation alone may wait 30 s for the next write of the ledger.
+    send_modeflip(&mut peer, 3, CALL_DEADLINE_MS).await;
+    let carrier = terminal_for(&mut peer, &mut log, &effect(3)).await;
+    assert!(is_response(&carrier), "{carrier:?}");
     let deadline = Instant::now() + SETUP_TIMEOUT;
     loop {
         send_modeflip(&mut peer, 2, CALL_DEADLINE_MS).await;
@@ -778,7 +782,7 @@ async fn serving_14c_6_pure_call_floor() {
             log.push(*frame);
         }
     }
-    assert_eq!(journal.counts(), (2, 2), "2b: replays never dispatched");
+    assert_eq!(journal.counts(), (3, 3), "2b: replays never dispatched");
 
     let baseline = stub_event_count(&rig.stub_events, "tool_call");
     send_stub(&mut peer, 1).await;
