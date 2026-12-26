@@ -1049,8 +1049,8 @@ impl ConnectionManager {
                     &self.live_offers,
                 )
                 .await;
-                let attempt = if self.refused_for_now.swap(false, Ordering::Relaxed) {
-                    self.pause_after_refusal().await
+                let attempt = if self.takes_refusal_pause() {
+                    self.sleep_after_failed_dial().await
                 } else {
                     self.next_connection(&candidates).await
                 };
@@ -1355,6 +1355,9 @@ impl ConnectionManager {
         }
 
         drop(self.local_subnets.borrow_and_update());
+        if self.takes_refusal_pause() {
+            return self.sleep_dormant(dormant, false).await;
+        }
         let candidates =
             CandidateSet::refresh_async(&self.runtime.shared, self.peer(), &self.live_offers).await;
         let mut dialable = self.dialable_candidates(&candidates);
@@ -1546,6 +1549,18 @@ impl ConnectionManager {
         &mut self,
         dormant: DormantPeerState,
     ) -> DormantTransition {
+        self.sleep_dormant(dormant, true).await
+    }
+
+    /// Wait out the backoff of a dormant peer. `demand_ends_it` says whether a
+    /// waiting call ends the pause. Not after a session that came to nothing:
+    /// its end wakes every waiting call, and each asks for the peer again, so
+    /// there would be no pause at all.
+    async fn sleep_dormant(
+        &mut self,
+        dormant: DormantPeerState,
+        demand_ends_it: bool,
+    ) -> DormantTransition {
         if self.came_online_during_sweep() {
             return DormantTransition::Remain(dormant);
         }
@@ -1584,7 +1599,7 @@ impl ConnectionManager {
                         Some(command) => self.apply_control_to_dormant(command, dormant).await,
                     }
                 }
-                () = dormant.demand_gate.notified() => {
+                () = dormant.demand_gate.notified(), if demand_ends_it => {
                     self.backoff = DIAL_BACKOFF_INITIAL;
                     DormantTransition::Remain(dormant)
                 }
@@ -1669,7 +1684,7 @@ impl ConnectionManager {
                         self.finish_failed_activation(
                             active.task,
                             &active.handle,
-                            "fed_recovery_incomplete",
+                            RECOVERY_INCOMPLETE_BYE,
                             "dormant reconnect grace elapsed",
                         )
                         .await;
@@ -1709,7 +1724,7 @@ impl ConnectionManager {
                         self.finish_failed_activation(
                             active.task,
                             &active.handle,
-                            "fed_recovery_incomplete",
+                            RECOVERY_INCOMPLETE_BYE,
                             "dormant reconnect grace elapsed",
                         )
                         .await;
@@ -2679,6 +2694,7 @@ impl ConnectionManager {
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
         if !self.link.admission.transport_gate_ready() {
+            self.pause_before_next_dial();
             tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
                 name = %peer.name,
                 "refusing the transport session of an org member before session-driver creation");
@@ -2713,10 +2729,14 @@ impl ConnectionManager {
             &peer.name,
             poisoned.then(|| negotiated.peer_ledger_epoch.clone()),
         );
-        let (admission_generation, authority_generation, session_fence) = self
+        let Some((admission_generation, authority_generation, session_fence)) = self
             .link
             .admission
-            .bind_session(handle.clone(), &negotiated, poisoned)?;
+            .bind_session(handle.clone(), &negotiated, poisoned)
+        else {
+            self.pause_before_next_dial();
+            return None;
+        };
         drop(prepared.settled_hello_log);
         let class = self
             .link
@@ -2920,7 +2940,7 @@ impl ConnectionManager {
                         self.finish_failed_activation(
                             opened.task,
                             &handle,
-                            "fed_recovery_incomplete",
+                            RECOVERY_INCOMPLETE_BYE,
                             "session recovery deadline elapsed",
                         )
                         .await;
@@ -2952,7 +2972,7 @@ impl ConnectionManager {
             self.finish_failed_activation(
                 opened.task,
                 &handle,
-                "fed_recovery_incomplete",
+                RECOVERY_INCOMPLETE_BYE,
                 "session recovery incomplete",
             )
             .await;
@@ -3011,7 +3031,7 @@ impl ConnectionManager {
             self.finish_failed_activation(
                 opened.task,
                 &handle,
-                "fed_recovery_incomplete",
+                RECOVERY_INCOMPLETE_BYE,
                 "session activation deadline elapsed",
             )
             .await;
@@ -3050,6 +3070,7 @@ impl ConnectionManager {
         );
 
         self.backoff = DIAL_BACKOFF_INITIAL;
+        self.refused_for_now.store(false, Ordering::Relaxed);
         self.winning_transport = Some(source);
         self.has_connected_before = true;
         Some(opened)
@@ -3068,9 +3089,9 @@ impl ConnectionManager {
         // and buffered callers would see EOF without an explicit refusal.
         let _ = handle.bye(code).await;
         let ended = task.await;
+        self.pause_before_next_dial();
         let mut gate_reason = reason;
         if let Ok(ended) = &ended {
-            self.note_refusal(ended);
             self.runtime
                 .shared
                 .health
@@ -3676,17 +3697,26 @@ impl ConnectionManager {
     }
 
     fn note_refusal(&self, ended: &CloseReason) {
-        if matches!(ended, CloseReason::PeerBye { code } if code == MACHINE_UNPROVEN_BYE) {
-            self.refused_for_now.store(true, Ordering::Relaxed);
+        if matches!(ended, CloseReason::PeerBye { code }
+            if code == MACHINE_UNPROVEN_BYE || code == RECOVERY_INCOMPLETE_BYE)
+        {
+            self.pause_before_next_dial();
         }
     }
 
-    /// The pause of a failed dial, for a session that the peer refused after it
-    /// had opened here.
-    async fn pause_after_refusal(&mut self) -> DialAttempt {
+    pub(super) fn pause_before_next_dial(&self) {
+        self.refused_for_now.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the next dial has to wait, because the last session came to
+    /// nothing after its hello. Sets the wait, which is longer each time.
+    fn takes_refusal_pause(&mut self) -> bool {
+        if !self.refused_for_now.swap(false, Ordering::Relaxed) {
+            return false;
+        }
         self.backoff = self.refused_backoff;
         self.refused_backoff = (self.refused_backoff * 2).min(DIAL_BACKOFF_CAP);
-        self.sleep_after_failed_dial().await
+        true
     }
 
     /// Wait out the backoff after a failed dial. Ends early with a connection

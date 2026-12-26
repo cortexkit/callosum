@@ -893,11 +893,70 @@ async fn dormant_peer_that_comes_online_is_dialed_again_at_once() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// The pause after a session that came to nothing also holds while the link is
+/// kept for a reconnect, and a waiting call doesn't end it.
+#[tokio::test(start_paused = true)]
+async fn a_dormant_peer_is_not_dialed_at_once_after_a_failed_activation() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+        ..
+    } = dormant_relay_test_manager("dormant-activation-pause");
+    // The faked dial never touches this address.
+    manager.runtime.peer = Arc::new(Peer {
+        address: Some("127.0.0.1:1".to_string()),
+        ..(*manager.runtime.peer).clone()
+    });
+    let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+    manager.set_dormant_dial_attempts(attempts_tx);
+    let mut dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(600));
+    let demand = Arc::clone(&dormant.demand_gate);
+    manager.pause_before_next_dial();
+    let started = tokio::time::Instant::now();
+    let turns = tokio::spawn(async move {
+        while let DormantTransition::Remain(next) = manager.run_dormant_turn(dormant).await {
+            dormant = next;
+        }
+    });
+    demand.demand.notify_one();
+    let _dial = attempts.recv().await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(800),
+        "dialed again after {:?}",
+        started.elapsed()
+    );
+    shared.shutdown.cancel();
+    turns.await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// A computer that never learns its own machine id gets the same goodbye on
 /// every session. The session was open on this side each time, so the manager
 /// must still pause, and longer each time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_that_refuses_every_session_for_the_machine_id_is_dialled_with_growing_pauses() {
+    dials_with_growing_pauses("machine-unproven-pause", Some(MACHINE_UNPROVEN_BYE)).await;
+}
+
+/// The same when the peer can't settle its open changes on any session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_whose_recovery_never_completes_is_dialled_with_growing_pauses() {
+    dials_with_growing_pauses("peer-recovery-pause", Some(RECOVERY_INCOMPLETE_BYE)).await;
+}
+
+/// And when this side can't: every hello succeeds, and no session opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_never_opens_here_is_dialled_with_growing_pauses() {
+    dials_with_growing_pauses("own-recovery-pause", None).await;
+}
+
+/// Dial a peer whose sessions all come to nothing after the hello: it ends them
+/// with `goodbye`, or, without one, this side has an open change that it can't
+/// settle with a peer that keeps no record of changes.
+async fn dials_with_growing_pauses(label: &str, goodbye: Option<&str>) {
     let RelayManagerFixture {
         root,
         shared,
@@ -905,7 +964,7 @@ async fn a_peer_that_refuses_every_session_for_the_machine_id_is_dialled_with_gr
         peer_key,
         accepted_tx: _accepted_tx,
         control_tx: _control_tx,
-    } = dormant_relay_test_manager("machine-unproven-pause");
+    } = dormant_relay_test_manager(label);
     shared
         .store
         .roster_commit(
@@ -913,6 +972,22 @@ async fn a_peer_that_refuses_every_session_for_the_machine_id_is_dialled_with_gr
             RosterEntry::local(LocalTrust::Verified, 1),
         )
         .unwrap();
+    if goodbye.is_none() {
+        shared
+            .store
+            .send_log_intent(
+                &peer_key.public().fingerprint(),
+                "peer-incarnation",
+                "peer-ledger-epoch",
+                &EffectRef {
+                    incarnation: shared.store.effect_incarnation().to_string(),
+                    seq: 1,
+                },
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let mut peer = (*manager.runtime.peer).clone();
     peer.address = Some(listener.local_addr().unwrap().to_string());
@@ -947,9 +1022,11 @@ async fn a_peer_that_refuses_every_session_for_the_machine_id_is_dialled_with_gr
         fed_core::session::exchange_hello(&mut stream, &mut noise, &ours)
             .await
             .unwrap();
-        fed_core::session::send_bye_bounded(&mut stream, &mut noise, MACHINE_UNPROVEN_BYE, "")
-            .await
-            .unwrap();
+        if let Some(goodbye) = goodbye {
+            fed_core::session::send_bye_bounded(&mut stream, &mut noise, goodbye, "")
+                .await
+                .unwrap();
+        }
         // The other side closes once it has read the goodbye.
         let mut rest = Vec::new();
         let _ = timeout(Duration::from_secs(30), stream.read_to_end(&mut rest)).await;
