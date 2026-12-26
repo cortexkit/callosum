@@ -1287,14 +1287,25 @@ impl FedStore {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let granted = roster_cli_compare_and_grant_tx(
-                tx,
-                &hex,
-                pins.lineage.as_deref(),
-                pins.roster_version,
-                Some(&machine_id),
-            )
-            .map_err(sql)?;
+            // The decision above accepted only a computer without a row, or one
+            // whose pairing is over. Such a row can still name the computer's
+            // enrollment in a former account.
+            let replaceable = super::roster::roster_entry_conn(tx, &hex)?.is_none()
+                || pairing::adopt_enrollment(
+                    tx,
+                    &hex,
+                    pins.roster_version,
+                    pins.lineage.as_deref(),
+                )?;
+            let granted = replaceable
+                && roster_cli_compare_and_grant_tx(
+                    tx,
+                    &hex,
+                    pins.lineage.as_deref(),
+                    pins.roster_version,
+                    Some(&machine_id),
+                )
+                .map_err(sql)?;
             if !granted {
                 set_state_tx(tx, &mut row, State::Refused(Refused::Changed), now)?;
                 return Ok(Commit {

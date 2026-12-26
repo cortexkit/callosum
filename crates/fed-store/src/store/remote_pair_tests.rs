@@ -48,9 +48,12 @@ fn open(
 
 /// Remote pairing never refused a device that is still saved here, so a rejoined
 /// one gets through. Its new pairing must not keep the old device's settings.
+///
+/// The same holds if both devices are in another account now. The old row names
+/// the enrollment of the former one, which must not refuse the new pairing.
 #[test]
 fn remote_pairing_after_a_rejoin_keeps_nothing_of_the_old_device() {
-    for rejoined in [true, false] {
+    for (rejoined, other_account) in [(true, false), (true, true), (false, false)] {
         let (fixture, confirmer, generation) = setup();
         enable(&fixture, confirmer, generation);
         let raw = rusqlite::Connection::open(&fixture.path).unwrap();
@@ -104,7 +107,41 @@ fn remote_pairing_after_a_rejoin_keeps_nothing_of_the_old_device() {
             [],
         )
         .unwrap();
-        if rejoined {
+        if other_account {
+            fixture
+                .store
+                .record_removed_computer("account-a", now_unix_ms())
+                .unwrap();
+            fixture.change_account("account-b", "22");
+            let binding = fixture.store.qr_account_binding().unwrap();
+            let listed = |key, enrollment| (key, &[][..], Some(1), Some(enrollment), false);
+            fixture
+                .store
+                .rdv_apply_authoritative_registry_snapshot_bound(
+                    &[
+                        listed(confirmer, "confirmer-new"),
+                        listed(fixture.phone, "enrollment-new"),
+                    ],
+                    1,
+                    &[],
+                    &[(fixture.phone, "Test phone")],
+                    binding.as_deref(),
+                    &[],
+                )
+                .unwrap();
+            raw.execute(
+                "INSERT OR REPLACE INTO rdv_registry_platform (peer_pubkey_hex, platform,
+                     registry_name, updated_ms, enrollment_id, supersession_generation, capabilities)
+                 VALUES (?1, 'ios', 'Test phone', 0, 'enrollment-new', '1', '[]')",
+                [fixture.phone.to_hex()],
+            )
+            .unwrap();
+            let old = fixture.store.roster_entry(fixture.phone).unwrap().unwrap();
+            assert_ne!(
+                old.reenrollment_enrollment_id.as_deref(),
+                Some("enrollment-new")
+            );
+        } else if rejoined {
             let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
             pending.reenrollment_enrollment_id = Some("enrollment-new".into());
             fixture.store.roster_commit(fixture.phone, pending).unwrap();

@@ -955,3 +955,89 @@ fn a_pairing_by_code_still_ends_after_any_other_change_of_the_computer() {
         );
     }
 }
+
+/// What this computer has stored after it joined `account`, whose list names
+/// these computers with their enrollments there.
+fn join_account(rig: &Rig, account: &str, computers: &[(PublicKey, &str)]) {
+    rig.fixture.change_account(account, "33");
+    let binding = rig.store().qr_account_binding().unwrap();
+    let rows: Vec<_> = computers
+        .iter()
+        .map(|(key, enrollment)| (*key, &[][..], Some(1), Some(*enrollment), false))
+        .collect();
+    let names: Vec<_> = computers
+        .iter()
+        .map(|(key, _)| (*key, "Computer"))
+        .collect();
+    rig.store()
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &rows,
+            1,
+            &[],
+            &names,
+            binding.as_deref(),
+            &[],
+        )
+        .unwrap();
+    for (computer, enrollment) in computers {
+        rig.register(*computer, "macos", r#"["fed-serve"]"#, enrollment);
+    }
+}
+
+/// Every account gives a computer an enrollment of its own, and the rows of the
+/// old pairings still name the former one, or none. Neither way to pair
+/// computers may be refused for that.
+#[test]
+fn computers_that_all_moved_to_another_account_can_be_paired_again() {
+    for former in [Some("former-enrollment"), None] {
+        let (a, c) = (key(0x0a), key(0x0c));
+        let rig = Rig::new(&[a, c]);
+        if let Some(former) = former {
+            join_account(&rig, "account-former", &[(a, former), (c, former)]);
+        }
+        rig.pair_by_code(a, &machine(0xa0), ALL);
+        rig.pair_by_code(c, &machine(0xc0), ALL);
+        rig.store()
+            .record_removed_computer("account-former", now_unix_ms())
+            .unwrap();
+        join_account(&rig, "account-new", &[(a, "a-new"), (c, "c-new")]);
+        let enrollment = |peer| {
+            rig.store()
+                .roster_entry(peer)
+                .unwrap()
+                .unwrap()
+                .reenrollment_enrollment_id
+        };
+        for peer in [a, c] {
+            assert!(!rig.paired(peer), "this computer's return ended it");
+            assert_eq!(enrollment(peer).as_deref(), former);
+        }
+
+        // An enrollment that changes while the two compare codes still refuses.
+        let window = rig.code_window(a);
+        let rename = "UPDATE rdv_supersession SET reenrollment_enrollment_id = ?2
+             WHERE peer_pubkey_hex = ?1";
+        rig.sql(rename, &[&a.to_hex(), &"a-newer"]);
+        assert!(matches!(
+            rig.code_outcome(&window, &machine(0xa0), ALL),
+            CpairGrantOutcome::Refused(_)
+        ));
+        assert!(!rig.paired(a));
+        assert_eq!(enrollment(a).as_deref(), former, "nothing was written");
+        rig.sql(rename, &[&a.to_hex(), &"a-new"]);
+
+        // By code, and then through an introduction by the computer just paired.
+        let generation = rig.pair_by_code(a, &machine(0xa0), ALL);
+        assert!(rig.paired(a));
+        assert_eq!(enrollment(a).as_deref(), Some("a-new"));
+        let at = ReceivedId {
+            introducer: a,
+            generation,
+            id: [1; 16],
+        };
+        assert_eq!(rig.open(at, c, &machine(0xc0)), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c));
+        assert!(rig.paired(c));
+        assert_eq!(enrollment(c).as_deref(), Some("c-new"));
+    }
+}

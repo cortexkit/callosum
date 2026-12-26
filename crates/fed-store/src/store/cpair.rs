@@ -960,6 +960,27 @@ impl FedStore {
                 end_window(tx, &row, CpairState::Failed, MACHINE_ALREADY_PAIRED, now)?;
                 return Ok(Err("another paired device has the computer's machine id"));
             }
+            // The row of a pairing that is over can still name the computer's
+            // enrollment in a former account. The window opened for this very
+            // row, so the pairing takes it over with the pinned enrollment.
+            let replaces_ended = match super::roster::roster_entry_conn(tx, &hex)? {
+                Some(entry) if !introduced => {
+                    entry.provenance == Provenance::Local(LocalTrust::Pending)
+                        || computer_pairing_ended_by_rejoin(tx, &hex, Some(&entry))?
+                }
+                _ => false,
+            };
+            if replaces_ended
+                && !pairing::adopt_enrollment(
+                    tx,
+                    &hex,
+                    row.pinned_roster_version,
+                    row.pinned_enrollment_id.as_deref(),
+                )?
+            {
+                end_window(tx, &row, CpairState::Failed, "device_changed", now)?;
+                return Ok(Err("the roster row changed since the window opened"));
+            }
             let granted = roster_cli_compare_and_grant_tx(
                 tx,
                 &hex,
