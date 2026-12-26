@@ -1964,8 +1964,8 @@ struct ConnectionManager {
     /// own the two would connect in a tight loop.
     refused_for_now: AtomicBool,
     /// The pause before the next dial after such an end. It grows until a
-    /// session ends in another way.
-    refused_backoff: Duration,
+    /// session that was open ends in another way.
+    refused_backoff: StdMutex<Duration>,
     /// The restored-device hold has been logged for this peer, so each
     /// refused turn does not log it again.
     restore_hold_logged: bool,

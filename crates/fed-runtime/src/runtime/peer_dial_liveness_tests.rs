@@ -986,6 +986,39 @@ async fn a_dormant_peer_is_not_dialed_at_once_after_a_failed_activation() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// The pause after a refused session grows only until a session has worked, however
+/// that one ends: here because a second connection takes its place.
+#[tokio::test]
+async fn a_session_that_worked_shortens_the_pause_after_the_next_refusal() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        manager,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+        ..
+    } = dormant_relay_test_manager("refusal-pause-reset");
+    let pause = || *manager.refused_backoff.lock().unwrap();
+    *manager.refused_backoff.lock().unwrap() = DIAL_BACKOFF_CAP;
+    let refused = CloseReason::PeerBye {
+        code: MACHINE_UNPROVEN_BYE.into(),
+    };
+    manager
+        .after_session_close(&refused, CarrierKind::Tcp)
+        .await;
+    assert_eq!(pause(), DIAL_BACKOFF_CAP, "a refused session didn't work");
+    let replaced = CloseReason::LocalBye {
+        code: DUPLICATE_SESSION_BYE.into(),
+    };
+    manager
+        .after_session_close(&replaced, CarrierKind::Tcp)
+        .await;
+    assert_eq!(pause(), DIAL_BACKOFF_INITIAL);
+    shared.shutdown.cancel();
+    drop((manager, shared));
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// A computer that never learns its own machine id gets the same goodbye on
 /// every session. The session was open on this side each time, so the manager
 /// must still pause, and longer each time.

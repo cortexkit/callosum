@@ -778,7 +778,7 @@ impl ConnectionManager {
             has_connected_before: false,
             withdrawn: false,
             refused_for_now: AtomicBool::new(false),
-            refused_backoff: DIAL_BACKOFF_INITIAL,
+            refused_backoff: StdMutex::new(DIAL_BACKOFF_INITIAL),
             restore_hold_logged: false,
             relay_dials: tokio::task::JoinSet::new(),
             relay_pipes: HashMap::new(),
@@ -1141,9 +1141,6 @@ impl ConnectionManager {
                         "session with a peer closed");
                     self.take_active_session(&mut active);
                     let class = self.after_session_close(&reason, current_carrier).await;
-                    if !self.refused_for_now.load(Ordering::Relaxed) {
-                        self.refused_backoff = DIAL_BACKOFF_INITIAL;
-                    }
                     if matches!(
                         class,
                         SessionCloseClass::Dormant | SessionCloseClass::Rotation
@@ -3235,7 +3232,7 @@ impl ConnectionManager {
         carrier: CarrierKind,
         mode: ProviderStopMode,
     ) -> SessionCloseClass {
-        self.note_refusal(reason);
+        self.note_end_of_open_session(reason);
         self.runtime
             .shared
             .health
@@ -3704,11 +3701,15 @@ impl ConnectionManager {
         }
     }
 
-    fn note_refusal(&self, ended: &CloseReason) {
+    /// A session that was open here has ended. The peer may have refused it. If
+    /// not, it worked, and the next refusal starts with the shortest pause again.
+    fn note_end_of_open_session(&self, ended: &CloseReason) {
         if matches!(ended, CloseReason::PeerBye { code }
             if code == MACHINE_UNPROVEN_BYE || code == RECOVERY_INCOMPLETE_BYE)
         {
             self.pause_before_next_dial();
+        } else {
+            *crate::lock_poison::lock(&self.refused_backoff) = DIAL_BACKOFF_INITIAL;
         }
     }
 
@@ -3722,8 +3723,9 @@ impl ConnectionManager {
         if !self.refused_for_now.swap(false, Ordering::Relaxed) {
             return false;
         }
-        self.backoff = self.refused_backoff;
-        self.refused_backoff = (self.refused_backoff * 2).min(DIAL_BACKOFF_CAP);
+        let mut refused_backoff = crate::lock_poison::lock(&self.refused_backoff);
+        self.backoff = *refused_backoff;
+        *refused_backoff = (*refused_backoff * 2).min(DIAL_BACKOFF_CAP);
         true
     }
 
