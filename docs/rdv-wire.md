@@ -205,7 +205,8 @@ lockout:
 - it surfaces the condition loudly;
 - it leaves the lockout only through a fresh interactive login plus an
   explicit local reset of the pinned account key. Enrollment never resets the
-  pin by itself.
+  pin by itself. A device that is running connects again as soon as that login
+  is saved, and compares the key with the new pin then.
 
 A computer that was signed out because it was removed keeps the pin of that
 account (§3.3). If it joins the same account
