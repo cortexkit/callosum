@@ -17,7 +17,10 @@ pub(super) struct MachineScopes {
     pub(super) scopes: VecDeque<subc_protocol::scope::ScopeStamp>,
     routes: HashMap<(u64, subc_client_rs::RouteHandle), subc_protocol::scope::ScopeStamp>,
     post_lane: Arc<Mutex<()>>,
+    /// The last change of the computer.
     last_change: Option<&'static str>,
+    /// What each scope was told last. Only a post that was taken counts.
+    told: Vec<(subc_protocol::scope::ScopeStamp, &'static str)>,
     revision: u64,
     #[cfg(test)]
     pub(super) notice_client: Option<Arc<dyn crate::subc::LocalManagementCall>>,
@@ -180,18 +183,19 @@ impl PeerLink {
     }
 
     pub(super) fn machine_notice(&self, change: &'static str) {
-        let client = Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>;
-        self.admission.notice_machine(client, &self.peer_fp, change);
+        self.admission
+            .notice_machine(&self.shared, &self.peer_fp, change);
     }
 }
 
 impl PeerAdmission {
     pub(super) fn notice_machine(
         self: &Arc<Self>,
-        client: Arc<dyn crate::subc::LocalManagementCall>,
+        shared: &Shared,
         fingerprint: &str,
         change: &'static str,
     ) {
+        let client = Arc::clone(&shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>;
         #[cfg(test)]
         let client = self
             .machine_scopes
@@ -205,39 +209,46 @@ impl PeerAdmission {
             .as_ref()
             .map(|(health, peer, name)| health.peer_name(*peer).unwrap_or_else(|| name.clone()))
             .unwrap_or_else(|| fingerprint.to_owned());
-        self.spawn_machine_notice(client, fingerprint, machine, change);
+        let registration = shared.catalog.agent_coordination();
+        self.spawn_machine_notice(client, registration, fingerprint, machine, change);
+    }
+}
+
+/// One change that the agents are told of.
+struct MachineChange {
+    revision: u64,
+    change: &'static str,
+    replace_key: String,
+    text: String,
+    /// For each scope the key of its post. A repeated post has the same one, so that a post that
+    /// arrived although its answer was lost isn't shown twice.
+    keys: StdMutex<Vec<(subc_protocol::scope::ScopeStamp, String)>>,
+}
+
+impl MachineChange {
+    fn key_for(&self, scope: &subc_protocol::scope::ScopeStamp) -> String {
+        let mut keys = crate::lock_poison::lock(&self.keys);
+        if let Some((_, key)) = keys.iter().find(|(known, _)| known == scope) {
+            return key.clone();
+        }
+        let key = format!("callosum:{}", uuid::Uuid::new_v4());
+        keys.push((scope.clone(), key.clone()));
+        key
     }
 }
 
 impl PeerAdmission {
+    /// Tell the agents that use this computer's modules what happened to it. A post that isn't
+    /// taken is tried again as long as nothing newer happened: an agent that doesn't hear "back"
+    /// goes on avoiding the computer.
     pub(super) fn spawn_machine_notice(
         self: &Arc<Self>,
         client: Arc<dyn crate::subc::LocalManagementCall>,
+        mut registration: crate::notice::Registration,
         fingerprint: &str,
         machine: String,
         change: &'static str,
     ) {
-        let (scopes, lane, revision) = {
-            let mut tracked = self
-                .machine_scopes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if tracked.last_change == Some(change) {
-                return;
-            }
-            tracked.last_change = Some(change);
-            tracked.revision = tracked.revision.wrapping_add(1);
-            (
-                tracked.scopes.clone(),
-                Arc::clone(&tracked.post_lane),
-                tracked.revision,
-            )
-        };
-        if scopes.is_empty() {
-            return;
-        }
-        let admission = Arc::clone(self);
-        let replace_key = format!("callosum:machine:{fingerprint}");
         let text = match change {
             "away" => {
                 format!("“{machine}” is away. Calls to its modules fail until it reconnects.")
@@ -246,63 +257,118 @@ impl PeerAdmission {
             "unpaired" => format!("“{machine}” was unpaired from this computer."),
             _ => return,
         };
-        // The daemon credits acknowledged re-export binds to callosum itself
-        // (subconscious/docs/federation.md, scoped re-export service credit).
-        // Prefrontal validates the exact live epoch before insertion; its published
-        // test-vectors/agent-inbox-v1/posts.json supplies this scope/notice shape.
-        // Quiet delivery means `ride`, not wake, per Attention in
-        // commons/crates/cortexkit-role-agent-inbox/src/post.rs.
+        let revision = {
+            let mut tracked = crate::lock_poison::lock(&self.machine_scopes);
+            if tracked.last_change == Some(change) {
+                return;
+            }
+            tracked.last_change = Some(change);
+            tracked.revision = tracked.revision.wrapping_add(1);
+            if tracked.scopes.is_empty() {
+                return;
+            }
+            tracked.revision
+        };
+        let change = MachineChange {
+            revision,
+            change,
+            replace_key: format!("callosum:machine:{fingerprint}"),
+            text,
+            keys: StdMutex::default(),
+        };
+        // Waiting for the next try keeps nothing of a device alive that is gone.
+        let admission = Arc::downgrade(self);
         tokio::spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                let _serial = lane.lock().await;
-                if admission
-                    .machine_scopes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .revision
-                    != revision
-                {
+            loop {
+                registration.mark_unchanged();
+                let Some(admission) = admission.upgrade() else {
+                    return;
+                };
+                let told = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    admission.tell_agents(client.as_ref(), &change),
+                )
+                .await;
+                drop(admission);
+                if told == Ok(true) {
                     return;
                 }
-                join_all(scopes.into_iter().map(|scope| {
-                    let client = Arc::clone(&client);
-                    let admission = Arc::clone(&admission);
-                    let replace_key = replace_key.clone();
-                    let text = text.clone();
-                    async move {
-                    let body = serde_json::json!({"method":"inbox.post","params":{
-                        "scope":{"scope_ref":scope.scope_ref,"epoch":scope.scope_epoch},
-                        "notice":{"idempotency_key":format!("callosum:{}", uuid::Uuid::new_v4()),
-                            "replace_key":replace_key,"attention":"ride","content":{"text":text}}
-                    }});
-                    let result = client
-                        .call_management_with_error(
-                            "prefrontal",
-                            body.to_string().into_bytes(),
-                            Duration::from_secs(1),
-                        )
-                        .await;
-                    let ended = match result {
-                        Err(error) => error.code.as_deref() == Some("scope_ended"),
-                        Ok(body) => serde_json::from_slice::<serde_json::Value>(&body)
-                            .ok().is_some_and(|reply| reply["error"]["code"] == "scope_ended"),
-                    };
-                    if ended {
-                            admission
-                                .machine_scopes
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .scopes
-                                .retain(|old| {
-                                    old.scope_ref != scope.scope_ref
-                                        || old.scope_epoch != scope.scope_epoch
-                                });
-                    }
-                    }
-                })).await;
-            })
-            .await;
+                crate::notice::before_trying_again(&mut registration).await;
+            }
         });
+    }
+
+    /// Post a change to the scopes that there are now and that don't know it yet. Returns
+    /// whether nothing is left to do.
+    ///
+    /// The daemon credits acknowledged re-export binds to callosum itself
+    /// (subconscious/docs/federation.md, scoped re-export service credit).
+    /// Prefrontal validates the exact live epoch before insertion; its published
+    /// test-vectors/agent-inbox-v1/posts.json supplies this scope/notice shape.
+    /// Quiet delivery means `ride`, not wake, per Attention in
+    /// commons/crates/cortexkit-role-agent-inbox/src/post.rs.
+    async fn tell_agents(
+        &self,
+        client: &dyn crate::subc::LocalManagementCall,
+        change: &MachineChange,
+    ) -> bool {
+        let lane = Arc::clone(&crate::lock_poison::lock(&self.machine_scopes).post_lane);
+        let _serial = lane.lock().await;
+        let scopes: Vec<_> = {
+            let mut tracked = crate::lock_poison::lock(&self.machine_scopes);
+            if tracked.revision != change.revision {
+                return true;
+            }
+            let MachineScopes { scopes, told, .. } = &mut *tracked;
+            told.retain(|(scope, _)| scopes.contains(scope));
+            let to_tell: Vec<_> = scopes
+                .iter()
+                .filter(|scope| !told.contains(&((*scope).clone(), change.change)))
+                .cloned()
+                .collect();
+            // Until its post was taken, nobody knows what an agent believes.
+            told.retain(|(scope, _)| !to_tell.contains(scope));
+            to_tell
+        };
+        let posts = scopes.into_iter().map(|scope| async move {
+            let body = serde_json::json!({"method":"inbox.post","params":{
+                "scope":{"scope_ref":scope.scope_ref,"epoch":scope.scope_epoch},
+                "notice":{"idempotency_key":change.key_for(&scope),
+                    "replace_key":change.replace_key,"attention":"ride",
+                    "content":{"text":change.text}}
+            }});
+            let code = match client
+                .call_management_with_error(
+                    crate::notice::AGENT_COORDINATION,
+                    body.to_string().into_bytes(),
+                    Duration::from_secs(1),
+                )
+                .await
+            {
+                Ok(body) => match crate::config_consent::reply_result(&body) {
+                    Ok(_) => {
+                        crate::lock_poison::lock(&self.machine_scopes)
+                            .told
+                            .push((scope, change.change));
+                        return true;
+                    }
+                    Err(error) => error.code,
+                },
+                Err(error) => error.code,
+            };
+            if code.as_deref() == Some("scope_ended") {
+                crate::lock_poison::lock(&self.machine_scopes)
+                    .scopes
+                    .retain(|old| {
+                        old.scope_ref != scope.scope_ref || old.scope_epoch != scope.scope_epoch
+                    });
+                return true;
+            }
+            tracing::debug!(target: "runtime", code = code.as_deref().unwrap_or("none"),
+                "an agent couldn't be told that a computer went away or came back; it is tried again");
+            false
+        });
+        join_all(posts).await.into_iter().all(|told| told)
     }
 }
 
