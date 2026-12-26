@@ -1606,6 +1606,13 @@ fn verify_trust_import(
                 [TRUST_IMPORT_MARKER],
                 |row| row.get(0),
             )
+        } else if spec.name == "fed_enrollment_state" {
+            // The import itself adds what its held devices wait for.
+            connection.query_row(
+                "SELECT COUNT(*) FROM fed_enrollment_state WHERE name != ?1",
+                [HOLD_NEEDS_ACCOUNT],
+                |row| row.get(0),
+            )
         } else {
             connection.query_row(&format!("SELECT COUNT(*) FROM {}", spec.name), [], |row| {
                 row.get(0)
@@ -2040,8 +2047,14 @@ pub(super) fn import_trust_document_with_clock(
         // state: an older backup carries its account only in a credential
         // file that the daemon reads after the import. A daemon that finds
         // this computer is not signed in to any account releases the marks at
-        // startup (`trust_restore_release_when_not_signed_in`).
+        // startup (`trust_restore_release_when_not_signed_in`), unless the
+        // folder's file says that an account has removed a device here: the
+        // backup may be from before that account.
         hold_paired_devices_tx(&transaction, imported_at)?;
+        if super::instance::removed_devices_noted(store_directory) {
+            let waits = serde_json::Value::Bool(true);
+            super::enrollment::write_fields(&transaction, &[(HOLD_NEEDS_ACCOUNT, waits)])?;
+        }
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         // The identity is fresh, including its machine id: the document's id
         // named the exporting machine and is only compared, never copied, and
@@ -2152,8 +2165,9 @@ fn check_trust_tables_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Resul
 pub(super) const HOLD_NEEDS_JOURNAL: &str = "hold_needs_retirement_journal";
 
 /// Kept in the enrollment state table as long as devices of an older copy of
-/// the store are held, if an account has ever removed a device here. Being
-/// signed out is no proof then that none of the held ones was removed.
+/// the store or of a trust import are held, if an account has ever removed a
+/// device here. Being signed out is no proof then that none of the held ones
+/// was removed.
 pub(super) const HOLD_NEEDS_ACCOUNT: &str = "hold_needs_account";
 
 /// Refuse every paired device until the account's list names it or the person
@@ -2252,8 +2266,7 @@ impl FedStore {
     /// definitely not signed in to an account, logging each one once, and
     /// return the devices still held. An `Unknown` presence releases nothing,
     /// and neither does any while the journal of unpairings is needed, or if
-    /// the devices came with an older copy of the store and an account has ever
-    /// removed one here.
+    /// an account had ever removed a device here when these were restored.
     pub fn trust_restore_release_when_not_signed_in(
         &self,
         presence: AccountPresence,
@@ -2306,7 +2319,7 @@ impl FedStore {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        with_write_transaction(self, |tx| {
+        let released = with_write_transaction(self, |tx| {
             if !super::pairing::binding_matches(tx, binding)? || hold_needs_journal(tx)? {
                 return Ok(Vec::new());
             }
@@ -2320,6 +2333,11 @@ impl FedStore {
                 }
             }
             Ok(released)
-        })
+        })?;
+        if !released.is_empty() {
+            // A held computer is offered for a new pairing, and a released one isn't.
+            self.management_signals.pairing_changed();
+        }
+        Ok(released)
     }
 }

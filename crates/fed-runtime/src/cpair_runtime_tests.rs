@@ -1610,6 +1610,29 @@ async fn paired_computers_pair_again_after_one_of_them_rejoined_the_account() {
     }
 }
 
+/// After an older store was put back, one computer holds the other back, and that one knows
+/// nothing of it. The person unpairs the restored computer there. On the restored one nothing has
+/// to be unpaired, although the other computer is still saved there.
+#[tokio::test]
+async fn a_restored_computer_is_paired_again_after_the_other_one_unpaired_it() {
+    let (a, b) = pair().await;
+    pair_computers(&a, &b).await;
+    let before = a.ceremony(b.key());
+    a.store.hold_restored_device_for_test(b.key());
+    assert_eq!(a.offered(b.key()), "available");
+    assert_eq!(b.offered(a.key()), "paired");
+    assert!(b.hub.open(a.key()).is_err());
+
+    crate::store::rdv_cli_unpair_device(&b.store_path, a.key()).unwrap();
+    pair_computers(&a, &b).await;
+    assert!(a.ceremony(b.key()) > before);
+    for (computer, peer) in [(&a, b.key()), (&b, a.key())] {
+        assert_eq!(computer.offered(peer), "paired");
+        assert_eq!(computer.paired_devices().len(), 1);
+    }
+    assert!(a.store.trust_restore_unconfirmed_keys().unwrap().is_empty());
+}
+
 /// Only a removal ends the pairings here. Another sign-in, also one after the
 /// account was deleted, leaves them as they are, and a computer that is still
 /// paired can't be paired over.

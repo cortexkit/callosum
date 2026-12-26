@@ -1269,3 +1269,71 @@ fn a_computer_that_may_have_been_unpaired_comes_back_only_by_a_person() {
         assert!(rig.paired(c), "{case}");
     }
 }
+
+/// A computer that is held back after a restore counts for nothing until somebody says so, and a
+/// person can say it by a code without unpairing it first. The account's list can say it at the
+/// same moment. That neither breaks the pairing nor lets another enrollment through.
+#[test]
+fn a_held_computer_is_paired_again_by_code_whatever_the_list_says_meanwhile() {
+    let c = key(0x0c);
+    let list = |rig: &Rig, generation: u64, enrollment: &str| {
+        let binding = rig.store().qr_account_binding().unwrap();
+        rig.store()
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &[(c, &[][..], Some(generation), Some(enrollment), false)],
+                1 + generation,
+                &[],
+                &[(c, "computer 0c")],
+                binding.as_deref(),
+                &[],
+            )
+            .unwrap();
+        rig.register(c, "macos", r#"["fed-serve"]"#, enrollment);
+        rig.store()
+            .trust_restore_release_listed(binding.as_deref(), &[c])
+            .unwrap()
+    };
+    type Meanwhile<'a> = &'a dyn Fn(&Rig);
+    let nothing: Meanwhile = &|_| {};
+    let released: Meanwhile = &|rig| assert_eq!(list(rig, 2, "enrollment"), [c]);
+    let rejoined: Meanwhile = &|rig| assert_eq!(list(rig, 2, "another-enrollment"), [c]);
+    for (what, meanwhile, granted) in [
+        ("nothing", nothing, true),
+        ("the list released it", released, true),
+        ("it joined the account again", rejoined, false),
+    ] {
+        let rig = Rig::new(&[c]);
+        list(&rig, 1, "enrollment");
+        let before = rig.pair_by_code(c, &machine(0xc0), ALL);
+        let open = || rig.store().cpair_open(rig.own(), c, now_unix_ms()).unwrap();
+        assert_eq!(
+            open().unwrap_err(),
+            crate::store::CpairOpenRefusal::NotAvailable,
+            "a pairing that works stays"
+        );
+        rig.store().hold_restored_device_for_test(c);
+        let window = rig.code_window(c);
+        meanwhile(&rig);
+        let outcome = rig.code_outcome(&window, &machine(0xc0), ALL);
+        let held = rig.store().trust_restore_unconfirmed_keys().unwrap();
+        assert!(held.is_empty(), "{what}");
+        if granted {
+            assert_eq!(outcome, CpairGrantOutcome::Granted, "{what}");
+            assert!(rig.paired(c), "{what}");
+            assert!(rig.generation(c) > before, "{what}");
+        } else {
+            assert!(matches!(outcome, CpairGrantOutcome::Refused(_)), "{what}");
+            let ended = rig.store().cpair_window(window.id, now_unix_ms()).unwrap();
+            assert_eq!(
+                ended.unwrap().end_detail.as_deref(),
+                Some("device_changed"),
+                "{what}"
+            );
+            assert_eq!(
+                rig.store().roster_ceremony_counter(c).unwrap(),
+                Some(before as i64),
+                "{what}"
+            );
+        }
+    }
+}

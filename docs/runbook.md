@@ -1295,7 +1295,10 @@ and gets no pushes until either:
 - the computer connects to the account and receives its signed list of the
   account's devices, bound to this computer's account, and that list includes
   the device, or
-- you pair the device again.
+- you pair the device again. A phone or desktop app needs nothing else. Another
+  computer still lists this one as paired and refuses to pair with it, so unpair
+  this computer on the other one, then pair the two again. You don't have to unpair
+  the other computer here.
 
 A device missing from the account's list stays refused, across restarts. In
 health its tunnel shows `closed:restore_unconfirmed`, and the log names it once
@@ -1305,13 +1308,14 @@ paired again after a restore. When the daemon starts on a computer that is
 definitely not signed in to an account (rendezvous is off in its settings, or
 no device sign-in is recorded), no account can have removed anything from it,
 so it releases every restored device and logs each one. A sign-in it cannot
-read, for example because the vault does not answer, keeps the devices held. An
-older copy of the store on a computer that was in an account before is the
-exception described below.
+read, for example because the vault does not answer, keeps the devices held. A
+computer from which an account has ever removed a device is the exception described
+below.
 
 The same hold applies if somebody put an older copy of `store.db` in the store's
-place. The store has an id that changes at each start and whenever the account
-removes a device, and `store-instance.json` beside it names the id. A start that
+place. The store has an id that changes at each start, whenever the account removes
+a device and whenever a pairing is ended here, and `store-instance.json` beside it
+names the id. A start that
 finds a store with another id holds all of its paired devices and logs how many.
 Without the file, for example at the first start of a version that writes it, the
 start judges nothing. A file that can't be read counts as another copy. Do not
@@ -1320,10 +1324,13 @@ if the whole folder is put back from a backup, the file and the journal are as o
 as the store, and nothing shows that it's an older copy.
 
 The file also remembers whether an account has ever removed a device from this
-computer. If it has, an older copy stays held on a computer that is signed out as
-well, at this start and every later one, because the copy may be from before the
-computer joined that account. Sign in, so that the account's list releases the
-devices, or pair them again. A computer from which no account ever removed a
+computer. If it has, the devices of an older copy stay held on a computer that is
+signed out as well, at this start and every later one, because the copy may be from
+before the computer joined that account. The same goes for a trust import into a
+folder that has the file. An import into a folder without it, for example on a new
+computer, knows of no removal and releases as described above. Sign in, so that the account's list releases the
+devices, or pair them again as described above. Pairing with another computer needs
+the sign-in, too. A computer from which no account ever removed a
 device releases them as described above. If the file can't be read, it counts as if
 an account had removed one. If it couldn't be written at the time of the removal
 (the log says so), the next start adds the note from the store, unless an older
@@ -1333,7 +1340,7 @@ If `roster-retirements.jsonl` can't be read at that start either, nobody knows
 which of these devices you unpaired since. Then the account's list doesn't release
 them, and neither does a start without an account. Mend the journal (`ck callosum
 doctor` names the damaged line) and restart Connected Devices, or pair a device
-again, which releases it at once.
+again as described above, which releases it at once.
 
 ## Local prefrontal integration
 

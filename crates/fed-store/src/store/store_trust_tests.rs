@@ -1839,6 +1839,44 @@ fn a_signed_out_computer_keeps_an_older_copy_held_if_an_account_removed_a_device
     }
 }
 
+/// A backup can be from before this computer joined the account that removed a device. The file in
+/// the folder knows of that, so being signed out releases nothing. On a new computer nothing says
+/// so, and its devices are released.
+#[test]
+fn a_signed_out_computer_keeps_imported_devices_held_if_an_account_removed_a_device() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (source, store, _) = serving_store_with("signed-out-import-source", &[peer]);
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+    for (file, stays) in [
+        (None, false),
+        (Some(&br#"{"instances":["a"]}"#[..]), false),
+        (
+            Some(&br#"{"instances":["a"],"account_removed_devices":true}"#[..]),
+            true,
+        ),
+        // It may have said so.
+        (Some(&b"{"[..]), true),
+    ] {
+        let target = temp_dir("signed-out-import");
+        if let Some(contents) = file {
+            let path = target.join(crate::store::instance::STORE_INSTANCE_FILE);
+            std::fs::write(path, contents).unwrap();
+        }
+        import_trust_document(&backup.bytes, &target, None).unwrap();
+        let expected = if stays { vec![peer] } else { Vec::new() };
+        for start in 0..2 {
+            let store = FedStore::open_for_serving(&descriptor(&target)).unwrap();
+            let left = store
+                .trust_restore_release_when_not_signed_in(AccountPresence::NotSignedIn)
+                .unwrap();
+            assert_eq!(sorted(left), expected, "{file:?}, start {start}");
+        }
+        std::fs::remove_dir_all(target).unwrap();
+    }
+    std::fs::remove_dir_all(source).unwrap();
+}
+
 /// The note outlives a trust import, and an earlier version's store brings it along.
 #[test]
 fn the_file_remembers_that_an_account_removed_a_device() {

@@ -1975,7 +1975,11 @@ didn't, because the other side doesn't know it or one side has it switched off
 (`/devices/quantum_safe_link`). It is absent without an active session, too, and
 never says anything about an earlier or later one. A roster-only peer without a runtime reports
 `closed:not_running`, transition time `0` (no recorded transition), no carrier,
-and zero subscriptions. `since_unix_ms` is the live tunnel transition time, not a
+and zero subscriptions. `closed:restore_unconfirmed` means that this computer's
+store was restored and may not know that the device was removed or unpaired since. Its
+`trust` stays `verified`, but it is refused until the account's list names it or it is
+paired again. For another computer, that means to unpair this computer on it and then
+to pair the two again. `since_unix_ms` is the live tunnel transition time, not a
 pairing date; the roster does not persist a per-peer pairing timestamp, so
 `paired_at_unix_ms` is not included. A ceremony counter is not a wall-clock
 time, and QR-only audit history is not a durable date for every pairing.
@@ -3071,12 +3075,17 @@ The rows are the account registry names the `ck callosum pair` picker lists,
 limited to computer platforms (`macos`, `windows`, `linux`), without this
 computer's own key, ordered by name. `name` passes through
 `fed_core::pairing::display_safe`. `state` is `available` (no roster row, a
-pending one, or a pairing that ended because this computer was removed from the
-account and joined it again), `paired` (effectively verified on the roster) or `unavailable`
+pending one, a pairing that ended because this computer was removed from the
+account and joined it again, or one that is held back since this computer's store
+was restored), `paired` (effectively verified on the roster) or `unavailable`
 (tombstoned, or revoked, dissolved or suspended on the roster). When this computer
 joins again after a removal, it remembers which computers were paired with it. The
 other computers drop their half when they see the re-enrollment, so each of these
 is `available` until it is paired again; its roster row stays as it is until then.
+A computer that is held back (`tunnel` is `closed:restore_unconfirmed` in
+`devices_read`) is `available` until the account's list releases it or it is paired
+again. The other computer knows nothing of the restore and lists this one as `paired`,
+so a person has to unpair this computer there before the two can be paired.
 `registry` is
 `waiting`, with no devices, until this computer holds a signed account device
 list for its selected credential. Other params receive `fed_bad_request`; a
@@ -3153,7 +3162,8 @@ hex>}` and replies `{"window_id": <integer>, "expires_at_ms": <integer>}`. The
 fingerprint must name a computer that `pairing_candidates_read` reports as
 `available` and that the profile doesn't already name; otherwise the reply is
 `fed_bad_request`. A computer that is still named from a pairing that ended when
-one of the two computers was removed and joined the account again is accepted. Opening ends any older computer pairing window, and its
+one of the two computers was removed and joined the account again is accepted, and
+so is one that is held back since this computer's store was restored. Opening ends any older computer pairing window, and its
 sessions get `bye {code:"fed_pairing_expired"}`. The window lives five minutes.
 Its role (dialer or acceptor) is frozen from the two keys, and the target's
 registry coordinates are pinned for the grant. A computer with no machine id
