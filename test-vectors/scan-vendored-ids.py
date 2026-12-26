@@ -166,15 +166,15 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ),
         }
         for name, sha256 in {
-            "README.md": "e9c7b36120983ee38415af70db8bf9f51ee0410ad623ce62cd7eb7a1fc16de03",
+            "README.md": "ee134dae9b61dcde882c5bf7f5aa15a6caaeb9c26d148e052c0fdef03b4510b5",
             "SHA256SUMS": "1fe89bfc10772f4ae719dce57e41278ad36ac6f89c0ba171defa22631bc0328f",
             "cases.json": "ada62b1533368c3c29a2740aea30de02967a5b0c94cc9e717120c4385965c7ba",
         }.items()
     },
     **{
-        f"test-vectors/consent-requester-callosum-v1-pretag/{name}": {
+        f"test-vectors/consent-requester-callosum-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "cingulate (Approvals requester samples recorded before the tag)",
+            "source_repo": "cingulate (Approvals, tag consent-requester-callosum-v1)",
             "source_path": f"test-vectors/consent-requester-callosum-v1/{name}",
         }
         for name, sha256 in {

@@ -15,4 +15,4 @@ CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test --locked -p fed-runtime --li
 ```
 
 See [the wire contract](../../docs/push-wire.md#use-the-permissions-without-waiting-for-the-others)
-and [the answers recorded by Approvals](../consent-requester-callosum-v1-pretag/README.md).
+and [the answers recorded by Approvals](../consent-requester-callosum-v1/README.md).

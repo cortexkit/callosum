@@ -50,7 +50,7 @@ fn returned_computer_card_ten_minutes_and_two_continuous_minutes() {
 fn returned_computer_card_replays_the_approvals_recording() {
     let fixture = |name| {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/consent-requester-callosum-v1-pretag");
+            .join("../../test-vectors/consent-requester-callosum-v1");
         serde_json::from_slice::<Value>(&std::fs::read(directory.join(name)).unwrap()).unwrap()
     };
     assert_eq!(
