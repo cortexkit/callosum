@@ -5,8 +5,8 @@ use crate::{
     runtime::{build_runtimes_with_control, Shared},
     store::{
         rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
-        rdv_cli_retire_roster_entry, roster_cli_set_class, FedStore, RdvPairingConfirmationOutcome,
-        RosterRetirementOutcome,
+        rdv_cli_retire_roster_entry, roster_cli_set_class, FaultPoint, FedStore,
+        RdvPairingConfirmationOutcome, RosterRetirementOutcome,
     },
     PEER_KEYS_WATCH_OPERATION, UNPAIR_OPERATION,
 };
@@ -207,7 +207,7 @@ async fn pair_notice_sees_new_admission_after_roster_publication() {
     f.pair("computer");
     // The separate ceremony connection has committed but the peer is not yet
     // admitted by the runtime. The publication wake must come after admission.
-    assert!(f.runtime.peer_keys_read().is_empty());
+    assert!(f.runtime.peer_keys_read().unwrap().is_empty());
     let ((), notice) = tokio::join!(f.runtime.refresh_roster_from_store(), watch.next());
     assert_eq!(
         notice,
@@ -427,6 +427,39 @@ async fn open_matches_read_bytes_and_never_shares_another_callers_keys() {
         assert_eq!(peer.get("pairing_id").is_some(), sees_vault);
         watch.close().await;
     }
+}
+
+/// A reader takes an empty list for the news that nobody is paired any more, so
+/// a store that can't be read is a refusal, for the read and for an open watch.
+#[tokio::test]
+async fn an_unreadable_store_is_never_answered_as_an_empty_list() {
+    let refusal = |outcome| match outcome {
+        HandlerOutcome::Error { code, message } => (code, message),
+        other => panic!("expected a refusal: {other:?}"),
+    };
+    let unreadable = (
+        "fed_target_unavailable".to_owned(),
+        "could not read peer keys".to_owned(),
+    );
+    let f = Fixture::new(Some("computer"));
+    let mut watch = f.watch(None, SIGNAL_ONLY);
+    let listed = watch.next_bytes().await;
+
+    f.store.fault_hooks().arm(FaultPoint::RosterRead);
+    let read = local_peer_keys_read(Some(Arc::clone(&f.runtime)), None).await;
+    assert_eq!(refusal(read), unreadable);
+    let read = local_peer_keys_read(Some(Arc::clone(&f.runtime)), None).await;
+    assert!(matches!(read, HandlerOutcome::Response(body) if body == listed));
+
+    f.store.fault_hooks().arm(FaultPoint::RosterRead);
+    f.runtime.management_signals().pairing_changed();
+    let ended = timeout(HANG_GUARD, watch.task).await.unwrap().unwrap();
+    assert_eq!(refusal(ended), unreadable);
+    assert!(watch.notices.recv().await.is_none());
+
+    let mut again = f.watch(None, SIGNAL_ONLY);
+    assert_eq!(again.next_bytes().await, listed);
+    again.close().await;
 }
 
 #[tokio::test]

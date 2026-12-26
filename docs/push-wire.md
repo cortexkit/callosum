@@ -4563,6 +4563,10 @@ epoch-wrap public key comes from the vault's `kem:fleet-epoch-wrap:1`; the
 fleet-record verification key comes from `signing:fleet-record:1`. Each uses
 its own vault generation as its decimal-string `version` in hello. A key not
 yet minted is omitted; omission never clears a key already stored for a peer.
+While callosum still starts, the answer is `fed_not_ready`, and when its store can't
+be read, it is `fed_target_unavailable`, as for `callosum.paired_devices_read`. Both
+are temporary. A list that couldn't be read is never answered as an empty one. A
+missing row never means that a computer was removed.
 If filtering leaves no kinds, `key_record` is omitted rather than sent empty.
 Generated responses and the not-ready refusal live in
 `test-vectors/peer-keys-v3/cases.json`; the `peer-keys/` and `peer-keys-v2/`
@@ -4574,7 +4578,8 @@ committed key-record and roster changes, with a slow fallback, and emits only
 when the filtered bytes differ from the last body sent. Updating a key the
 opener cannot read does not emit if the opener's snapshot is unchanged. If
 peer runtimes are not ready, the watch returns the same `fed_not_ready` refusal
-as the read. Generated watch samples live in
+as the read. When a later read of the store fails, the watch ends with
+`fed_target_unavailable`, and the reader subscribes again. Generated watch samples live in
 `test-vectors/peer-keys-watch-v1/cases.json`.
 
 ## Local hub discovery and choice

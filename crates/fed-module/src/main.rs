@@ -1317,10 +1317,6 @@ async fn run_module(
     if let Some(registry) = shared.dispatch.presence() {
         let _ = handler_state.presence.set(Arc::clone(registry));
     }
-    *handler_state
-        .peer_keys
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
     if let Some(machine_id) = handle.machine_id() {
         let carrier = fleet_carrier::FleetCarrier::connected(
             store.clone(),
@@ -1350,6 +1346,13 @@ async fn run_module(
         &shared.health,
     )
     .await?;
+    // Only now, with every pairing loaded: until then the local lists of devices
+    // answer that this module isn't ready. Earlier they would be empty, and a
+    // reader would take that for the news that nobody is paired any more.
+    *handler_state
+        .peer_keys
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
     rendezvous_runtime
         .initialize_federated_scopes(handle.clone())
         .await?;

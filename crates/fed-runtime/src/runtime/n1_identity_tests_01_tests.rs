@@ -329,7 +329,7 @@
             .rdv_upsert_registry_platform(peer, "ios")
             .unwrap();
         assert_eq!(
-            node.runtime.peer_keys_read(),
+            node.runtime.peer_keys_read().unwrap(),
             vec![PeerKeys {
                 public_key: peer,
                 device_class: None,
@@ -340,10 +340,10 @@
             }]
         );
         transition(&node, peer, RosterEntry::local(LocalTrust::Pending, 0));
-        assert!(node.runtime.peer_keys_read().is_empty());
+        assert!(node.runtime.peer_keys_read().unwrap().is_empty());
         transition(&node, peer, RosterEntry::local(LocalTrust::Verified, 0));
         node.admission(peer).publish_tombstone();
-        assert!(node.runtime.peer_keys_read().is_empty());
+        assert!(node.runtime.peer_keys_read().unwrap().is_empty());
         node.stop();
     }
     #[cfg(test)]
@@ -1051,7 +1051,7 @@
         );
         let served: Vec<PublicKey> = node
             .runtime
-            .peer_keys_read()
+            .peer_keys_read().unwrap()
             .into_iter()
             .map(|keys| keys.public_key)
             .collect();
@@ -1737,7 +1737,7 @@
             let tag = name.replace(' ', "-");
             let (node, peer) = node_with_served_facts(&tag);
             apply(&node, peer);
-            if node.runtime.peer_keys(peer).is_some() || !node.runtime.peer_keys_read().is_empty() {
+            if node.runtime.peer_keys(peer).is_some() || !node.runtime.peer_keys_read().unwrap().is_empty() {
                 served.push(name);
             }
             assert!(
@@ -1816,17 +1816,17 @@
             key_record: Some(record_a),
             registry_platform: None,
         };
-        assert_eq!(node_a.runtime.peer_keys_read(), vec![expect_b.clone()]);
-        assert_eq!(node_b.runtime.peer_keys_read(), vec![expect_a.clone()]);
+        assert_eq!(node_a.runtime.peer_keys_read().unwrap(), vec![expect_b.clone()]);
+        assert_eq!(node_b.runtime.peer_keys_read().unwrap(), vec![expect_a.clone()]);
 
         // Restart each process in turn, with the other one never contacted.
         node_a.stop();
         node_b.stop();
         let (public_a, public_b) = (key_a.public(), key_b.public());
         let node_a = Node::start(&root_a, key_a, &[public_b]);
-        assert_eq!(node_a.runtime.peer_keys_read(), vec![expect_b]);
+        assert_eq!(node_a.runtime.peer_keys_read().unwrap(), vec![expect_b]);
         let node_b = Node::start(&root_b, key_b, &[public_a]);
-        assert_eq!(node_b.runtime.peer_keys_read(), vec![expect_a]);
+        assert_eq!(node_b.runtime.peer_keys_read().unwrap(), vec![expect_a]);
         node_a.stop();
         node_b.stop();
         std::fs::remove_dir_all(root_a).ok();

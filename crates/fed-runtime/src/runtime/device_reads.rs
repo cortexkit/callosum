@@ -4,8 +4,10 @@
 use super::{rendezvous::project_peer_keys, *};
 
 impl RendezvousRuntime {
-    /// Every peer the one accessor serves right now, in fingerprint order.
-    pub fn peer_keys_read(&self) -> Vec<PeerKeys> {
+    /// Every peer the one accessor serves right now, in fingerprint order. A store
+    /// that can't be read is an error, never an empty list: a reader would take
+    /// that for the news that nobody is paired any more.
+    pub fn peer_keys_read(&self) -> Result<Vec<PeerKeys>, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();
         let mut admissions: Vec<(PublicKey, Arc<PeerAdmission>)> = self
@@ -16,19 +18,15 @@ impl RendezvousRuntime {
             .map(|(pubkey, entry)| (*pubkey, Arc::clone(&entry.admission)))
             .collect();
         admissions.sort_by_key(|(pubkey, _)| pubkey.fingerprint());
-        let mut facts = match self
+        let mut facts = self
             .shared
             .store
             .learned_facts_many(admissions.iter().map(|(key, _)| *key))
-        {
-            Ok(facts) => facts,
-            Err(error) => {
+            .inspect_err(|error| {
                 tracing::warn!(target: "runtime", %error,
-                    "reading the peer key inventory failed; serving none");
-                return Vec::new();
-            }
-        };
-        admissions
+                    "reading the peer key inventory failed");
+            })?;
+        Ok(admissions
             .into_iter()
             .filter_map(|(pubkey, admission)| {
                 let (facts, platform) = facts.remove(&pubkey)?;
@@ -37,7 +35,7 @@ impl RendezvousRuntime {
                 }
                 project_peer_keys(pubkey, facts, platform)
             })
-            .collect()
+            .collect())
     }
 
     /// Read durable operator changes on every discovery request, not the poller's snapshot.

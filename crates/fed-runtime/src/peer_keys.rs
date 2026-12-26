@@ -19,7 +19,27 @@ pub const PEER_KEYS_LOOKUP: &str = "peer keys lookup";
 
 struct Snapshot {
     pairing_revision: u64,
-    peers: Result<Arc<[PeerKeys]>, ()>,
+    peers: Result<Arc<[PeerKeys]>, ReadFailure>,
+}
+
+/// Why there is no list. A reader hears it as a refusal, because it would take
+/// an empty list for the news that nobody is paired any more.
+#[derive(Clone, Copy)]
+enum ReadFailure {
+    Store,
+    Task,
+}
+
+impl ReadFailure {
+    fn refusal(self) -> HandlerOutcome {
+        match self {
+            Self::Store => HandlerOutcome::Error {
+                code: "fed_target_unavailable".into(),
+                message: "could not read peer keys".into(),
+            },
+            Self::Task => lookup_failed(),
+        }
+    }
 }
 
 /// One caller-neutral reader for all open key watches. It stops on the last
@@ -77,10 +97,15 @@ async fn refresh_feed(
             let result =
                 crate::blocking::run_blocking(PEER_KEYS_LOOKUP, move || reader.peer_keys_read())
                     .await;
-            let failed = result.is_err();
+            let peers: Result<Arc<[PeerKeys]>, _> = match result {
+                Ok(Ok(peers)) => Ok(Arc::from(peers)),
+                Ok(Err(_)) => Err(ReadFailure::Store),
+                Err(_) => Err(ReadFailure::Task),
+            };
+            let failed = peers.is_err();
             publish.send_replace(Some(Arc::new(Snapshot {
                 pairing_revision,
-                peers: result.map(Arc::from).map_err(|_| ()),
+                peers,
             })));
             if failed {
                 return;
@@ -150,7 +175,10 @@ where
         // pairing commit it already knows about. The shared reader will
         // pick up that commit even if it is still folding a burst of signals.
         match snapshot.as_deref() {
-            Some(Snapshot { peers: Err(()), .. }) => return lookup_failed(),
+            Some(Snapshot {
+                peers: Err(failure),
+                ..
+            }) => return failure.refusal(),
             Some(Snapshot {
                 pairing_revision,
                 peers: Ok(peers),
@@ -197,7 +225,10 @@ pub fn handle_local_peer_keys_read(
             message: "peer runtimes are not ready yet".to_string(),
         };
     };
-    HandlerOutcome::Response(response_body(&runtime.peer_keys_read(), caller))
+    match runtime.peer_keys_read() {
+        Ok(peers) => HandlerOutcome::Response(response_body(&peers, caller)),
+        Err(_) => ReadFailure::Store.refusal(),
+    }
 }
 
 fn response_body(peers: &[PeerKeys], caller: Option<&Principal>) -> Vec<u8> {
