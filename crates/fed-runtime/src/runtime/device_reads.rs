@@ -225,15 +225,20 @@ impl RendezvousRuntime {
                     entry.provenance,
                     Provenance::OrgGrant(OrgMembership::Tombstoned)
                 );
+            let live = self.shared.health.peer_snapshot(key);
+            let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
+            // A session that is up shows that the other computer still takes the pairing.
+            let needs_pairing_again = tunnel != "established"
+                && metadata
+                    .get(&key)
+                    .is_some_and(|row| row.needs_pairing_again);
             let trust = if tombstoned {
                 "tombstoned"
-            } else if entry.effective_verified() {
+            } else if entry.effective_verified() && !needs_pairing_again {
                 "verified"
             } else {
                 "suspended"
             };
-            let live = self.shared.health.peer_snapshot(key);
-            let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
             // Health also uses membership refusal labels. The inventory's
             // tunnel vocabulary represents those as closed reasons.
             let tunnel = match tunnel {
@@ -266,9 +271,7 @@ impl RendezvousRuntime {
                 device["quantum_safe"] = serde_json::json!(quantum_safe);
             }
             if let Some(fingerprint) = hub.conflicts.get(&key.to_hex()).filter(|_| {
-                !tombstoned
-                    && entry.effective_verified()
-                    && entry.device_class == Some(DeviceClass::Computer)
+                trust == "verified" && entry.device_class == Some(DeviceClass::Computer)
             }) {
                 device["hub_conflict"] = serde_json::json!({"their_hub_fingerprint": fingerprint});
             }

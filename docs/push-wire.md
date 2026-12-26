@@ -1843,6 +1843,11 @@ or learned platform. `trust` is `tombstoned` when the durable/transient tombston
 gate or roster tombstone applies, or when the account that named the device last
 doesn't list it any more, otherwise `verified` for local Verified or org
 Member, otherwise `suspended` (including Pending, Revoked, Suspended and Dissolved).
+It is also `suspended` for a computer whose pairing ended because this computer was
+removed from the account and joined it again, while that computer is in the
+account's list and no session with it is up. The two have to be paired again
+([`devices-computer-returned-v1`](../test-vectors/devices-computer-returned-v1/README.md)
+has such a row).
 Names use the runtime/profile name, falling back to the fingerprint.
 
 A verified paired computer has `hub_conflict: {"their_hub_fingerprint":"<32 lowercase hex>"}`
@@ -5637,6 +5642,7 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |

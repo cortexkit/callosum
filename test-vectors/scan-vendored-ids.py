@@ -855,6 +855,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated devices-local-network-v1.1 vectors)",
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_local_network_name_vectors_match_production",
     },
+    "test-vectors/devices-computer-returned-v1/README.md": {
+        "sha256": "f36b7999ab2de2e3553c520bf2043cd32819a4342ff9bb84c4aba962f7a1a0ea",
+        "source_repo": "callosum (devices-computer-returned-v1 vectors)",
+        "source_path": "test-vectors/devices-computer-returned-v1/README.md",
+    },
+    "test-vectors/devices-computer-returned-v1/SHA256SUMS": {
+        "sha256": "74021beff2bab324270d5f25789e483e0a3146981b5bfa0fc5e6d7f45f346765",
+        "source_repo": "callosum (devices-computer-returned-v1 vectors)",
+        "source_path": "test-vectors/devices-computer-returned-v1/SHA256SUMS",
+    },
+    "test-vectors/devices-computer-returned-v1/cases.json": {
+        "sha256": "ce98d1ce1397c3d2e1cf33675af7c4758c8bbf9d1472a12dd7a2e7ddb2243a5b",
+        "source_repo": "callosum (production-generated devices-computer-returned-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:a_computer_that_returned_names_the_ones_to_be_paired_again",
+    },
     "test-vectors/app-version-v1/README.md": {
         "sha256": "e72839753d2ecc5c8de9d82768445a7bc3c3da0007053dcd53570d6023237b0a",
         "source_repo": "callosum (app-version-v1 vectors)",

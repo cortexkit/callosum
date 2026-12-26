@@ -430,6 +430,35 @@ pub(super) fn computer_pairing_ended_by_rejoin(
         && pairing_ended_by_rejoin(conn, hex, entry)?)
 }
 
+/// The verified computers whose pairing ended when this computer joined the account again, for
+/// readers of the whole inventory. A row without a class is left out: it may be a phone's, and
+/// phones don't end a pairing for that.
+pub(super) fn computers_ended_by_own_rejoin(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let Some(remembered) = super::enrollment::read_field(conn, super::PAIRINGS_BEFORE_REJOIN)?
+    else {
+        return Ok(Default::default());
+    };
+    let mut statement = conn.prepare_cached(
+        "SELECT r.peer_pubkey_hex, i.incarnation, r.ceremony_counter FROM roster r, fed_identity i
+         WHERE i.id = 0 AND r.provenance = 'local_verified' AND r.device_class = 'computer'",
+    )?;
+    let paired = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                super::consent_key::pairing_id(&row.get::<_, String>(1)?, sql_unsigned(row, 2)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(paired
+        .into_iter()
+        .filter(|(hex, id)| remembered[hex.as_str()].as_str() == Some(id.as_str()))
+        .map(|(hex, _)| hex)
+        .collect())
+}
+
 /// [`pairing_ended_by_rejoin`] for a phone, a simulator or a desktop app. A row
 /// without a class may be a computer's, so it doesn't count.
 pub(super) fn device_pairing_ended_by_rejoin(
