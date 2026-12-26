@@ -28,6 +28,7 @@ impl Help {
                 | "join material"
                 | "join proofs"
                 | "join adopt"
+                | "join enroll"
                 | "join status"
                 | "join cancel"
                 | "join accept-new-key"
@@ -136,6 +137,7 @@ website.
         ("join", "material") => ("join material", "\n\nRead {\"machine_key_id\"} as JSON on standard input, then stage and print this computer's\npublic keys, platform, sealing key and capabilities for ck account, before it opens the\nsign-in page. Prints one JSON object."),
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
+        ("join", "enroll") => ("join enroll", "\n\nRead {\"account_token\", \"signin_context\"} as JSON on standard input and enroll only\nConnected Devices, on a computer whose account key works already. Both values are secret\nand appear nowhere else. Prints {\"state\": \"active\"}, or {\"state\": \"pending\"} with the\n12-digit code to compare. join status goes on from there, and join cancel stops it."),
         ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3."),
         ("join", "cancel") => ("join cancel", " [--enrollment <id>]
 
@@ -146,16 +148,17 @@ the join ended only here because nothing could tell how it stands in the cloud.
   --enrollment <id>       Stop only the join saved under this id. If another request waits,
                           nothing changes and the command exits 3."),
         ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept the new signing key of your account after you reset the account. Asks you to\nverify it's you, then finishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
-        ("join", _) => ("join", " <material|proofs|adopt|status|cancel|accept-new-key>
+        ("join", _) => ("join", " <material|proofs|adopt|enroll|status|cancel|accept-new-key>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
-JSON in on standard input (material, proofs, adopt) and out on standard output. Exit
+JSON in on standard input (material, proofs, adopt, enroll) and out on standard output. Exit
 status 3 means refused; 4 means unavailable, so try again.
 
 Commands:
   material      Stage and print this computer's join material.
   proofs        Prove this computer's keys for a join challenge.
   adopt         Save this computer's half of a registered join.
+  enroll        Join only Connected Devices, if the account key works already.
   status        Check the join and collect its credential once approved.
   cancel        Stop the join and discard its staged key.
   accept-new-key

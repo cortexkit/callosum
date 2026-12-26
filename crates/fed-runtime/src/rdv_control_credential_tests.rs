@@ -113,6 +113,7 @@ fn approval_pending(device: &DeviceKeypair) -> crate::rdv_pending::PendingEnroll
         enrollment_token_issued_at_ms: None,
         control_url: "https://rdv.example/".into(),
         push_seal_pubkey_hex: Some(x),
+        join: false,
     }
 }
 

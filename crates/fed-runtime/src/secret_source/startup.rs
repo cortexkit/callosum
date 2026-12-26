@@ -3,19 +3,32 @@
 use super::vault::{Backend, Vault, VaultError, DEVICE_TOKEN, IDENTITY, PENDING, TRANSITION};
 use super::*;
 
+/// How long a start waits before it looks again whether this computer's identity is back.
+const IDENTITY_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug)]
 pub enum StartupError {
     Unavailable,
     TooOld,
+    /// Other devices know this computer by an identity that the vault doesn't have. A new one
+    /// would be a stranger to them, so none is created.
+    IdentityMissing,
+    /// The vault has an identity, but not the one that other devices know this computer by.
+    OtherIdentity,
     Invalid(String),
 }
-impl StartupError {
-    fn from_message(message: String) -> Self {
+impl From<String> for StartupError {
+    fn from(message: String) -> Self {
         if message == VaultError::Unavailable.to_string() {
             Self::Unavailable
         } else {
             Self::Invalid(message)
         }
+    }
+}
+impl From<&str> for StartupError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
     }
 }
 impl SecretSource {
@@ -26,10 +39,10 @@ impl SecretSource {
             VaultError::TooOld => StartupError::TooOld,
             _ => StartupError::Unavailable,
         })?;
-        Self::load_backend(store, Arc::new(Backend::new(vault))).map_err(StartupError::from_message)
+        Self::load_backend(store, Arc::new(Backend::new(vault)))
     }
 
-    fn load_backend(store: Arc<FedStore>, backend: Arc<Backend>) -> Result<Self, String> {
+    fn load_backend(store: Arc<FedStore>, backend: Arc<Backend>) -> Result<Self, StartupError> {
         let recorded_identity = store
             .recorded_public_identity()
             .map_err(|e| e.to_string())?;
@@ -45,7 +58,7 @@ impl SecretSource {
         let keypair = match stored {
             Some(stored) => stored,
             None if recorded_identity.is_some() || recorded_companion.is_some() => {
-                return Err("this computer's identity is missing from the vault, and other devices know this computer by it; restore the Credential Vault data that holds it before starting callosum".into());
+                return Err(StartupError::IdentityMissing);
             }
             None => create_identity(&backend)?,
         };
@@ -53,13 +66,10 @@ impl SecretSource {
             .as_ref()
             .is_some_and(|recorded| Some(recorded) != keypair.cloud_signing_public_hex().as_ref())
         {
-            return Err("identity Ed25519 companion key differs from the recorded companion; restore the original companion before starting callosum".into());
+            return Err(StartupError::OtherIdentity);
         }
         if recorded_identity.is_some_and(|recorded| recorded != keypair.public().to_hex()) {
-            return Err(
-                "identity differs from recorded public identity; restore the original identity"
-                    .into(),
-            );
+            return Err(StartupError::OtherIdentity);
         }
 
         let mut source = Self::from_keypair(Arc::new(keypair), store);
@@ -120,8 +130,10 @@ fn create_identity(backend: &Backend) -> Result<DeviceKeypair, String> {
 }
 
 /// Registration and health are live, but no federation runtime is constructed
-/// until this returns. Only transport outages retry; a missing or different
-/// identity stops the start.
+/// until this returns. While the vault doesn't answer, or doesn't have this
+/// computer's own identity, it creates nothing and looks again: somebody can have
+/// put another vault in the place of the right one, and the start goes on once that
+/// is back. Anything else that is wrong ends the start.
 pub async fn wait_for_identity(
     key: PathBuf,
     store: Arc<FedStore>,
@@ -129,6 +141,8 @@ pub async fn wait_for_identity(
     health: Arc<crate::runtime::HealthState>,
 ) -> Result<Arc<SecretSource>, String> {
     health.set_identity_waiting();
+    // Which of the two the log has already said, because the check repeats for as long as it takes.
+    let mut told_missing = None;
     loop {
         let (attempt_store, attempt_vault) = (store.clone(), vault.clone());
         let result = crate::blocking::run_blocking("vault identity startup", move || {
@@ -149,8 +163,29 @@ pub async fn wait_for_identity(
                 // The module connection keeps serving health until restart.
                 return std::future::pending().await;
             }
+            Err(error @ (StartupError::IdentityMissing | StartupError::OtherIdentity)) => {
+                let missing = matches!(error, StartupError::IdentityMissing);
+                if missing {
+                    health.set_identity_missing();
+                } else {
+                    health.set_identity_of_another_computer();
+                }
+                if told_missing != Some(missing) {
+                    told_missing = Some(missing);
+                    if missing {
+                        tracing::error!(target: "secret-source", "this computer's identity isn't in the Credential Vault, and other devices know this computer by it; waiting until the vault's data is back");
+                    } else {
+                        tracing::error!(target: "secret-source", "the Credential Vault holds another identity than the one that other devices know this computer by; waiting until this computer's own vault data is back");
+                    }
+                }
+                tokio::time::sleep(IDENTITY_RETRY).await;
+                continue;
+            }
             Err(StartupError::Invalid(error)) => return Err(error),
         };
+        if told_missing.is_some() {
+            tracing::info!(target: "secret-source", "this computer's identity is in the Credential Vault again; going on with the start");
+        }
         let source = Arc::new(source);
         if source.boot_transition_present {
             recover_boot_install(&source, &key, &health).await?;

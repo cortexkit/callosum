@@ -664,7 +664,7 @@ pub(crate) async fn daemon_withdraw(
 ) -> Result<Value, CliError> {
     let client = context.enrollment_client();
     let is_pair = match client.saved_pending().await {
-        Ok(pending) => pending.is_some_and(|pending| pending.enrollment.is_computer_pair()),
+        Ok(pending) => pending.is_some_and(|pending| pending.is_join()),
         // Nobody can tell what it is. `withdraw` ends it all the same.
         Err(EnrollmentError::Invalid(_)) if saved_request_is_unreadable(context).await? => false,
         // It can never be completed, and `withdraw` ends it.

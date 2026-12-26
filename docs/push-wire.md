@@ -1510,14 +1510,14 @@ the account's signing key comes from CortexKit (rdv-wire §3.3), it has
 answer was saved, and the same call can be made again. A local failure to complete the
 operation returns `fed_target_unavailable`.
 
-## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`, `join_cancel`, `join_accept_new_key`
+## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_enroll`, `join_status`, `join_cancel`, `join_accept_new_key`
 
 These give `ck account` this computer's half when it adds the whole computer to an
 account with one sign-in and one approval (a "computer pair" in CortexKit Account
 device approval). `ck account` holds the account machine key and drives the cloud
 requests; this computer's keys stay in callosum. The terminal form is `ck callosum
-join material|proofs|adopt|status|cancel`, with JSON in on standard input
-(material, proofs, adopt) and one JSON object out. Its exit status is 0 on
+join material|proofs|adopt|enroll|status|cancel`, with JSON in on standard input
+(material, proofs, adopt, enroll) and one JSON object out. Its exit status is 0 on
 success, 3 when the step is refused, and 4 when the daemon, vault or cloud did not
 answer, so the same call may pass later; on 3 and 4 it prints
 `{"error":{"code","message","detail"?}}`, also when the input is refused.
@@ -1530,7 +1530,7 @@ this closed list. `detail` keeps its other members, such as `enrollment_id`.
 
 | `detail.reason` | Meaning |
 | --- | --- |
-| `already_joined` | This computer is signed in to an account. `join_material` and `join_adopt` name it in `detail.account_id`, so `ck account` can add only the account key if the person signs in to that same account. Older versions leave `account_id` out. |
+| `already_joined` | This computer is signed in to an account. `join_material`, `join_adopt` and `join_enroll` name it in `detail.account_id`, so `ck account` can add only the account key if the person signs in to that same account. Older versions leave `account_id` out. |
 | `already_waiting` | An enrollment is already saved here and waits for approval. |
 | `no_machine_key` | The vault has no account machine key under that id, or doesn't let callosum read it. |
 | `no_material` | No join material or proofs are kept here for this step. |
@@ -1545,7 +1545,7 @@ The boundary is the local user: any program the person
 runs can call them, and the vault signs with the account machine key for any such
 program.
 
-From `join_material` until the join ends (installed, ended, or cancelled), an
+From `join_material` or `join_enroll` until the join ends (installed, ended, or cancelled), an
 ordinary `callosum.enroll` or `callosum.login` is refused with
 `fed_operation_failed`, so the join cannot install over another sign-in, nor
 another sign-in over the join.
@@ -1601,6 +1601,28 @@ another sign-in over the join.
   before saving the view durably as this computer's pending enrollment and
   replies `{"enrollment_id","already_saved"}`. Adopting the same enrollment again
   replies `already_saved: true`; a different enrollment under that id is refused.
+- `callosum.join_enroll` takes exactly `{"account_token","signin_context"}`, the token of
+  a person's fresh sign-in and the context that the account service issued with it. It
+  enrolls only Connected Devices, for a computer whose account machine key works
+  already, so nothing of the steps before is needed. Both values are secrets: callosum
+  saves neither, and no reply or log line repeats a part of them. The caller makes sure
+  that the sign-in is of the account that the machine key belongs to; callosum
+  compares the account's signing key if it still knows that account. It replies
+  `{"state":"active","enrollment_id","account"}`, or `{"state":"pending","enrollment_id",
+  "code","activate_after_ms"}` if another device has to approve it. `code` is
+  the 12-digit code to compare, in three groups. At `activate_after_ms` (decimal string,
+  unix milliseconds) the computer joins by itself. `join_status` and `join_cancel` go on
+  from there as for a pair, and `join_accept_new_key` works, too.
+  Beside a join or an enrollment that waits already it is refused with
+  `already_waiting` and its `enrollment_id`, after callosum has asked the cloud about it
+  as `join_material` does. There is no id if `join_material` was called and no join is
+  saved yet. An enrollment that a person started with `callosum.enroll` stays that
+  person's: `join_status` and `join_cancel` refuse it with `already_waiting`. If the cloud
+  refuses the sign-in, the call is refused with `ended`, and `detail` also has
+  `cloud_code` (or `null`) and `http_status`. A cloud that is busy or doesn't answer is
+  `fed_target_unavailable`. If the answer got lost, the same call goes on with the same
+  request. Versions without this operation answer the command with a usage error (exit
+  status 2). Samples are in `test-vectors/join-enroll-v1/`.
 - `callosum.join_status` takes `{}` and runs one status round of the saved join,
   collecting and installing the credential once its view is `active`. A pair's
   view reports `access_ready` only once both halves are in, so this half does not
@@ -1608,7 +1630,7 @@ another sign-in over the join.
   `{"state":"active","enrollment_id","account"}`, and with no join saved, how the
   last join ended: `active` again, or `fed_join_refused` with
   `detail.enrollment_id` for a join that ended (cancelled, refused or expired);
-  `{"state":"none"}` when no join has run since the last `join_material`. A cloud
+  `{"state":"none"}` when no join has run since the last `join_material` or `join_enroll`. A cloud
   that does not answer is `fed_target_unavailable`, with the join kept. If this
   computer still knows the account from an earlier sign-in and the account's signing
   key has changed since, the call is refused with `account_key_mismatch`. The join
@@ -2645,7 +2667,7 @@ joined an account reports `not_enrolled`, without a summary.
 
 ### Identity health in `health.check`
 
-The nullable `identity_error` metric carries only two fixed safe strings:
+The nullable `identity_error` metric carries only four fixed safe strings:
 
 - `identity_unavailable`: startup is waiting for the vault. Registration and
   health are available, but callosum serves no federation or local management
@@ -2654,13 +2676,22 @@ The nullable `identity_error` metric carries only two fixed safe strings:
   `unknown_method`, meaning that vault version doesn't support module secrets.
   Health is Failing and no federation or management operations are available.
   Update Credential Vault and restart Connected Devices.
+- `identity_missing`: other devices know this computer by an identity that the vault
+  doesn't have any more, for example because the vault was emptied. Health is Failing.
+- `identity_of_another_computer`: the vault has an identity, but not this computer's.
+  Either of its two keys can differ. Health is Failing.
+
+In the last two states callosum stays registered, creates nothing and serves only
+health. It looks again every five seconds and goes on by itself once the vault has this
+computer's identity again. A reader that doesn't know the two strings can treat them as
+any other value that isn't `null`.
 
 The metric is `null` after vault-backed identity startup succeeds. It never
 contains a path, key, token, vault error text or version taken from a response.
 Consumers must not use it for authorization; older builds omit it. Missing items
 are not evidence that the vault is old: a successful module-secret list is
 required before any put, and a recorded public identity with no vault identity
-refuses startup rather than silently replacing it.
+is never replaced.
 
 ## Local access change setting
 
@@ -3973,6 +4004,7 @@ it.
 | `callosum.join_material` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_proofs` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_adopt` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_enroll` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_status` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_cancel` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_accept_new_key` | Direct caller (`ck` commands) | Never federated |
@@ -5728,6 +5760,7 @@ the test-vector set that publishes them.
 | `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |
 | `devices-local-network-v1.1` | Added the optional `self.local_network_name` beside `self.local_network`: the name of the macOS app that Callosum runs in, under which the person finds it in the system's settings. Absent for a plain program. |
+| `join-enroll-v1` | Added `callosum.join_enroll`: it enrolls only Connected Devices, for a computer whose account machine key works already. `callosum.join_status` and `callosum.join_cancel` cover such a request with their usual replies. |
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |

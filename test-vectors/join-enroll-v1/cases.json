@@ -1,0 +1,300 @@
+{
+  "cases": [
+    {
+      "name": "it_waits_for_approval",
+      "reply": {
+        "activate_after_ms": "172801000",
+        "code": "4862-0469-1599",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "name": "status_while_it_waits",
+      "reply": {
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "pending"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {}
+      }
+    },
+    {
+      "name": "status_after_the_approval",
+      "reply": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "active"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {}
+      }
+    },
+    {
+      "name": "status_once_it_has_joined",
+      "reply": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "active"
+      },
+      "request": {
+        "method": "callosum.join_status",
+        "params": {}
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+          "reason": "already_joined"
+        },
+        "message": "this computer has already joined an account"
+      },
+      "name": "this_computer_is_signed_in",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "name": "it_joins_at_once",
+      "reply": {
+        "account": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        "state": "active"
+      },
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "reason": "already_waiting"
+        },
+        "message": "this computer is already waiting for a join to be approved"
+      },
+      "name": "it_waits_already",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "reason": "already_waiting"
+        },
+        "message": "an earlier request of this computer to join an account is waiting to be approved; to give it up, run ck callosum withdraw"
+      },
+      "name": "a_persons_own_request_waits",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "already_waiting"
+        },
+        "message": "a join of this whole computer has begun; finish it, or stop it with ck callosum join cancel"
+      },
+      "name": "a_join_of_the_whole_computer_has_begun",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "name": "cancel",
+      "reply": {
+        "cancelled": true
+      },
+      "request": {
+        "method": "callosum.join_cancel",
+        "params": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "reason": "ended"
+        },
+        "message": "the join ended: cancelled"
+      },
+      "name": "status_after_the_cancel",
+      "request": {
+        "method": "callosum.join_status",
+        "params": {}
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "enrollment_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+          "reason": "ended"
+        },
+        "message": "enrollment cancelled; this computer was not enrolled"
+      },
+      "name": "status_after_another_device_refused_it",
+      "request": {
+        "method": "callosum.join_status",
+        "params": {}
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "cloud_code": "enroll_limit",
+          "http_status": 409,
+          "reason": "ended"
+        },
+        "message": "your account has no room for another device. Remove one you don't use, then sign in again (enroll_limit)"
+      },
+      "name": "the_account_is_full",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "enroll challenge failed (HTTP 503): approval_unavailable"
+      },
+      "name": "the_service_is_busy",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "account_key_mismatch"
+        },
+        "message": "The signing key of this account isn't the one that this computer knows. If you reset the account, run ck callosum join accept-new-key. If you didn't, stop and ask for help."
+      },
+      "name": "the_account_has_another_key",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "mismatch"
+        },
+        "message": "active enrollment credential does not match the requested account and device"
+      },
+      "name": "the_sign_in_is_of_another_account",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "account_key_unproven"
+        },
+        "message": "This device couldn't check that the answer really came from CortexKit. Nothing was saved. If you're in a company network, try again from another one."
+      },
+      "name": "the_accounts_key_is_not_proven",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "<token of the sign-in>",
+          "signin_context": "<context of the sign-in>"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "invalid_request"
+        },
+        "message": "account_token isn't the token of a sign-in to an account"
+      },
+      "name": "not_a_sign_in",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "not a token",
+          "signin_context": "context"
+        }
+      }
+    },
+    {
+      "error": {
+        "code": "fed_join_refused",
+        "detail": {
+          "reason": "invalid_request"
+        },
+        "message": "the input needs account_token and signin_context, both strings, and nothing else"
+      },
+      "name": "malformed",
+      "request": {
+        "method": "callosum.join_enroll",
+        "params": {
+          "account_token": "not a token"
+        }
+      }
+    }
+  ]
+}

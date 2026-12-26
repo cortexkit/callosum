@@ -364,6 +364,7 @@ fn pending(server: &Server, device: &DeviceKeypair) -> PendingEnrollment {
         enrollment_token: "enrollment-secret".into(),
         control_url: server.url.clone(),
         push_seal_pubkey_hex: Some("11".repeat(32)),
+        join: false,
     }
 }
 
@@ -682,6 +683,7 @@ fn enrollment_recovery_releases_only_the_pending_install_it_completed() {
             enrollment_token_issued_at_ms: None,
             control_url: "wss://rdv.example.invalid".into(),
             push_seal_pubkey_hex: Some(public.clone()),
+            join: false,
         };
         rdv_pending::save(&dir.credential(), &pending).unwrap();
         let reply = active();
@@ -2836,7 +2838,7 @@ fn an_answer_about_another_enrollment_is_not_success() {
 /// account` drives it: material, proofs, adopt, then status until the credential is in.
 mod join_flow {
     use super::*;
-    use crate::pair_join::{ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS};
+    use crate::pair_join::{ADOPT, CANCEL, ENROLL, MATERIAL, PROOFS, REFUSED, STATUS};
     use ed25519_dalek::SigningKey;
     use fed_core::rdv::{
         approval_wire::PairMachine,
@@ -3399,6 +3401,7 @@ mod join_flow {
             enrollment_token_issued_at_ms: None,
             control_url: h.context.control_url.clone(),
             push_seal_pubkey_hex: Some(push(h).stage().unwrap().to_hex()),
+            join: false,
         };
         h.context
             .secrets
@@ -4954,6 +4957,339 @@ mod join_flow {
                 Some(crate::secret_source::SignedOut::DeviceRemoved),
                 "only the key is given up"
             );
+        }
+
+        const SIGNIN_CONTEXT: &str = "context-of-the-sign-in";
+
+        /// The token of a person's sign-in, as `ck account` hands it over.
+        fn human(account: &str) -> &'static str {
+            let claims = URL_SAFE_NO_PAD.encode(json!({ "account_id": account }).to_string());
+            Box::leak(format!("head.{claims}.signature").into_boxed_str())
+        }
+
+        /// The same keys in every run, because the code to compare follows from them.
+        fn fixed_device() -> Arc<DeviceKeypair> {
+            let secret = [vec![1], vec![0xa5; 32], vec![0x5a; 32]].concat();
+            Arc::new(DeviceKeypair::from_secret_bytes(&secret).unwrap())
+        }
+
+        fn enroll_params() -> Value {
+            json!({"account_token": human(ACCOUNT), "signin_context": SIGNIN_CONTEXT})
+        }
+
+        fn enroll_challenge() -> Step {
+            let eph = DeviceKeypair::generate().unwrap().public().to_hex();
+            Step::post(
+                "/v1/device/enroll/challenge",
+                json!({"challenge_id": CHALLENGE, "nonce": NONCE,
+                    "server_eph_x25519_pubkey": eph, "expires_at_ms": "2000000000000"}),
+            )
+            .bearer(Some(human(ACCOUNT)))
+            .check(|request| {
+                assert_eq!(request.body["signin_context"], SIGNIN_CONTEXT);
+                assert_eq!(request.body["capabilities"], json!(["fed-serve"]));
+                assert_eq!(request.body["platform"], std::env::consts::OS);
+            })
+        }
+
+        fn enroll_answer(answer: impl serde::Serialize) -> Vec<Step> {
+            vec![
+                enroll_challenge(),
+                Step::post("/v1/device/enroll", answer).bearer(Some(human(ACCOUNT))),
+            ]
+        }
+
+        fn enroll_waits(device: &DeviceKeypair) -> Vec<Step> {
+            enroll_answer(
+                json!({"status": "pending", "enrollment": view(device, "pending"),
+                "enrollment_token": "enrollment-secret", "retry_after_s": 60}),
+            )
+        }
+
+        fn credential(token: &str, key: &AccountSigningKeyPair) -> EnrollmentSuccess {
+            EnrollmentSuccess::Active(ActiveEnrollment {
+                enrollment_id: ID.into(),
+                device_token: token.into(),
+                token_expires_at_ms: DecimalString::from(2000000000000),
+                account_signing_key: key.pin(),
+                registry_snapshot: enrollment_snapshot(key),
+            })
+        }
+
+        /// The service lets the next status go out at once.
+        fn time_passes(h: &Harness) {
+            *crate::lock_poison::lock(&h.context.join_poll_floor) = None;
+        }
+
+        /// `ck account` enrolls only Connected Devices when the computer's account key works
+        /// already. The cases are published as samples, so none of them holds a secret.
+        #[tokio::test]
+        async fn join_enroll_joins_only_connected_devices_and_status_and_cancel_go_on_from_it() {
+            use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+            const NOWHERE: &str = "http://127.0.0.1:9";
+            let machine = ed25519_hex(6);
+            let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+            let device = fixed_device();
+            let new = token(&device, ACCOUNT, "01ARZ3NDEKTSV4RRFFQ69G5FB5");
+            let computer =
+                |url: &str| harness_with_device(url, Some(machine.clone()), device.clone());
+            let shown = json!({"account_token": "<token of the sign-in>",
+                "signin_context": "<context of the sign-in>"});
+            let mut cases = Vec::new();
+            let mut record =
+                |name: &str, method: &str, params: Value, reply: Result<Value, (String, Value)>| {
+                    let mut case =
+                        json!({"name": name, "request": {"method": method, "params": params}});
+                    match reply {
+                        Ok(reply) => case["reply"] = reply,
+                        Err((code, refusal)) => {
+                            case["error"] = json!({"code": code, "message": refusal["message"]});
+                            if !refusal["detail"].is_null() {
+                                case["error"]["detail"] = refusal["detail"].clone();
+                            }
+                        }
+                    }
+                    let text = case.to_string();
+                    for secret in [human(ACCOUNT), SIGNIN_CONTEXT, "enrollment-secret", new] {
+                        assert!(!text.contains(secret), "{name} shows a secret");
+                    }
+                    cases.push(case);
+                };
+
+            // It waits, another device approves it, and the next status installs it.
+            let ready = view(&device, "active");
+            let mut steps = enroll_waits(&device);
+            steps.extend([
+                Step::get(&path(""), status(&ready)),
+                Step::post(&path("/proof/challenge"), p_challenge(&ready, "collect")),
+                Step::post(&path("/collect"), credential(new, &key)),
+                renewal_challenge(new),
+            ]);
+            let server = Server::new(steps);
+            let h = computer(&server.url);
+            let reply = call(&h, ENROLL, enroll_params()).await;
+            record("it_waits_for_approval", ENROLL, shown.clone(), reply);
+            let saved = h.context.secrets.read_pending().unwrap().unwrap();
+            let saved = String::from_utf8(saved).unwrap();
+            assert!(!saved.contains(human(ACCOUNT)) && !saved.contains(SIGNIN_CONTEXT));
+            let (code, _) = call(&h, crate::secret_ops::ENROLL, json!({"resume": true}))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                code, "fed_operation_failed",
+                "it's a join, not the person's enrollment"
+            );
+            let reply = call(&h, STATUS, json!({})).await;
+            record("status_while_it_waits", STATUS, json!({}), reply);
+            time_passes(&h);
+            let reply = call(&h, STATUS, json!({})).await;
+            record("status_after_the_approval", STATUS, json!({}), reply);
+            assert_eq!(h.context.secrets.token().unwrap(), new);
+            let reply = call(&h, STATUS, json!({})).await;
+            record("status_once_it_has_joined", STATUS, json!({}), reply);
+            let reply = call(&h, ENROLL, enroll_params()).await;
+            record("this_computer_is_signed_in", ENROLL, shown.clone(), reply);
+            assert_eq!(server.finish(), 6);
+
+            // The first device of an account needs no approval.
+            let server = Server::new(enroll_answer(credential(new, &key)));
+            let h = computer(&server.url);
+            let reply = call(&h, ENROLL, enroll_params()).await;
+            record("it_joins_at_once", ENROLL, shown.clone(), reply);
+            assert_eq!(h.context.secrets.token().unwrap(), new);
+            assert_eq!(
+                call(&h, STATUS, json!({})).await.unwrap()["state"],
+                "active"
+            );
+            assert_eq!(server.finish(), 2);
+
+            // Another request waits already: one of its own, or one that a person started.
+            let waiting = view(&device, "pending");
+            let mut steps = enroll_waits(&device);
+            steps.push(Step::get(&path(""), status(&waiting)));
+            let server = Server::new(steps);
+            let h = computer(&server.url);
+            call(&h, ENROLL, enroll_params()).await.unwrap();
+            let reply = call(&h, ENROLL, enroll_params()).await;
+            record("it_waits_already", ENROLL, shown.clone(), reply);
+            assert_eq!(server.finish(), 3);
+            let server = Server::new(vec![Step::get(&path(""), status(&waiting))]);
+            let h = computer(&server.url);
+            seed_ordinary(&h);
+            let reply = call(&h, ENROLL, enroll_params()).await;
+            record("a_persons_own_request_waits", ENROLL, shown.clone(), reply);
+            assert_eq!(server.finish(), 1);
+            let h = computer(NOWHERE);
+            call(&h, MATERIAL, material_params()).await.unwrap();
+            let reply = call(&h, ENROLL, enroll_params()).await;
+            record(
+                "a_join_of_the_whole_computer_has_begun",
+                ENROLL,
+                shown.clone(),
+                reply,
+            );
+
+            // It ends without a sign-in.
+            let mut steps = enroll_waits(&device);
+            steps.extend([
+                Step::get(&path(""), status(&waiting)),
+                Step::post(&path("/proof/challenge"), p_challenge(&waiting, "withdraw")),
+                Step::post(
+                    &path("/cancel"),
+                    json!({"enrollment": view(&device, "cancelled")}),
+                ),
+            ]);
+            let server = Server::new(steps);
+            let h = computer(&server.url);
+            call(&h, ENROLL, enroll_params()).await.unwrap();
+            let only = json!({"enrollment_id": ID});
+            let reply = call(&h, CANCEL, only.clone()).await;
+            record("cancel", CANCEL, only, reply);
+            assert!(h.context.secrets.read_pending().unwrap().is_none());
+            let reply = call(&h, STATUS, json!({})).await;
+            record("status_after_the_cancel", STATUS, json!({}), reply);
+            assert_eq!(server.finish(), 5);
+            let mut steps = enroll_waits(&device);
+            steps.push(Step::get(&path(""), status(&view(&device, "cancelled"))));
+            let server = Server::new(steps);
+            let h = computer(&server.url);
+            call(&h, ENROLL, enroll_params()).await.unwrap();
+            time_passes(&h);
+            let reply = call(&h, STATUS, json!({})).await;
+            record(
+                "status_after_another_device_refused_it",
+                STATUS,
+                json!({}),
+                reply,
+            );
+            assert_eq!(server.finish(), 3);
+
+            // The service refuses the sign-in, or asks to wait.
+            for (name, status_code, refusal) in [
+                ("the_account_is_full", 409, "enroll_limit"),
+                ("the_service_is_busy", 503, "approval_unavailable"),
+            ] {
+                let server = Server::new(vec![enroll_challenge().refusal(status_code, refusal)]);
+                let h = computer(&server.url);
+                let reply = call(&h, ENROLL, enroll_params()).await;
+                record(name, ENROLL, shown.clone(), reply);
+                assert_eq!(server.finish(), 1);
+            }
+
+            // This computer refuses what the service hands out, and nothing is installed.
+            let reset = AccountSigningKeyPair::from_seed("reset-key", [8; 32]);
+            let other = token(&device, "01ARZ3NDEKTSV4RRFFQ69G5FB1", TOKEN_ID);
+            for (name, answer) in [
+                ("the_account_has_another_key", credential(new, &reset)),
+                ("the_sign_in_is_of_another_account", credential(other, &key)),
+                ("the_accounts_key_is_not_proven", credential(new, &key)),
+            ] {
+                let server = Server::new(enroll_answer(answer));
+                let mut h = computer(&server.url);
+                match name {
+                    "the_account_has_another_key" => half_a_sign_in(&h, Left::Account),
+                    "the_accounts_key_is_not_proven" => {
+                        Arc::get_mut(&mut h.context).unwrap().signing_keys =
+                            Some(Arc::new(crate::signing_keys::tests::SampleKeys));
+                    }
+                    _ => {}
+                }
+                let reply = call(&h, ENROLL, enroll_params()).await;
+                record(name, ENROLL, shown.clone(), reply);
+                assert!(h.context.secrets.token().is_err());
+                assert_eq!(server.finish(), 2);
+            }
+
+            // Malformed input. The reply never repeats what it was given.
+            let h = computer(NOWHERE);
+            let given = human(ACCOUNT);
+            for bad in [
+                json!({"account_token": given}),
+                json!({"account_token": given, "signin_context": 7}),
+                json!({"account_token": given, "signin_context": SIGNIN_CONTEXT, given: 1}),
+                json!({"account_token": SIGNIN_CONTEXT, "signin_context": given}),
+                json!({"account_token": given, "signin_context": ""}),
+            ] {
+                let (code, refusal) = call(&h, ENROLL, bad).await.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(refusal["detail"], json!({"reason": "invalid_request"}));
+                let text = refusal.to_string();
+                assert!(
+                    !text.contains(given) && !text.contains(SIGNIN_CONTEXT),
+                    "{text}"
+                );
+            }
+            let bad = json!({"account_token": "not a token", "signin_context": "context"});
+            let reply = call(&h, ENROLL, bad.clone()).await;
+            record("not_a_sign_in", ENROLL, bad, reply);
+            let bad = json!({"account_token": "not a token"});
+            let reply = call(&h, ENROLL, bad.clone()).await;
+            record("malformed", ENROLL, bad, reply);
+
+            let bytes = format!(
+                "{}\n",
+                serde_json::to_string_pretty(&json!({ "cases": cases })).unwrap()
+            );
+            if let Some(output) = std::env::var_os("JOIN_ENROLL_VECTOR_OUTPUT") {
+                let output = PathBuf::from(output);
+                fs::create_dir_all(&output).unwrap();
+                fs::write(output.join("cases.json"), bytes).unwrap();
+            } else {
+                let published = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-vectors/join-enroll-v1/cases.json");
+                assert_eq!(fs::read_to_string(published).unwrap(), bytes);
+            }
+        }
+
+        /// A version from before `join enroll` ignores the mark and saves the request without it.
+        /// Then it's the person's own enrollment, and nothing of the join is left behind.
+        #[tokio::test]
+        async fn a_join_whose_mark_an_older_version_dropped_is_finished_as_a_plain_enrollment() {
+            use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+            let new = token(&device, ACCOUNT, "01ARZ3NDEKTSV4RRFFQ69G5FB5");
+            let ready = view(&device, "active");
+            let mut steps = enroll_waits(&device);
+            steps.extend([
+                Step::get(&path(""), status(&ready)),
+                Step::post(&path("/proof/challenge"), p_challenge(&ready, "collect")),
+                Step::post(&path("/collect"), credential(new, &key)),
+            ]);
+            let server = Server::new(steps);
+            let h = harness_with_device(&server.url, Some(machine), device);
+            call(&h, ENROLL, enroll_params()).await.unwrap();
+            let secrets = &h.context.secrets;
+            let bytes = secrets.read_pending().unwrap().unwrap();
+            let mut saved: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                saved.as_object_mut().unwrap().remove("join"),
+                Some(json!(true))
+            );
+            secrets
+                .write_pending(&serde_json::to_vec(&saved).unwrap())
+                .unwrap();
+
+            for operation in [STATUS, CANCEL] {
+                let (code, refusal) = call(&h, operation, json!({})).await.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(
+                    refusal["detail"]["reason"], "already_waiting",
+                    "{operation}"
+                );
+            }
+            let finished = call(&h, crate::secret_ops::ENROLL, json!({"resume": true})).await;
+            assert_eq!(finished.unwrap(), json!({"state": "active"}));
+            assert_eq!(secrets.token().unwrap(), new);
+            assert_eq!(
+                call(&h, STATUS, json!({})).await.unwrap(),
+                json!({"state": "none"})
+            );
+            assert!(secrets.uncertain_enrollment_keys().unwrap().is_empty());
+            assert_eq!(server.finish(), 5);
         }
 
         #[test]

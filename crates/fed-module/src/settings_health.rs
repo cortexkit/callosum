@@ -28,7 +28,10 @@ pub(super) fn compose(
     }
 
     // Connected Devices cannot use even its defaults until it has an identity.
-    let settings = if metrics["identity_error"] == "vault_upgrade_required" {
+    let settings = if matches!(
+        metrics["identity_error"].as_str(),
+        Some("vault_upgrade_required" | "identity_missing" | "identity_of_another_computer")
+    ) {
         None
     } else if failure.is_some() {
         failure

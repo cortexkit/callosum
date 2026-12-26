@@ -23,6 +23,21 @@ pub fn client(secrets: Arc<SecretSource>, key_path: &Path) -> EnrollmentClient {
     )
 }
 
+/// The account of a sign-in that another program hands over. `None` if the token isn't one: the
+/// reason could repeat a part of it.
+pub(crate) fn sign_in_account(token: &str) -> Option<String> {
+    enrollment_auth(token, false)
+        .ok()
+        .map(|auth| auth.account_id)
+}
+
+/// What the system calls this computer.
+pub(crate) async fn host_name() -> Result<String, CliError> {
+    crate::blocking::run_blocking("enrollment hostname", default_enroll_device_name)
+        .await
+        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?
+}
+
 pub(crate) async fn start_or_poll(
     context: &crate::secret_ops::Context,
     params: crate::secret_ops::EnrollParams,
@@ -47,11 +62,7 @@ pub(crate) async fn start_or_poll(
                 .ok_or_else(|| CliError::usage("missing required --account-file"))?;
             let device_name = match params.device_name {
                 Some(name) => name,
-                None => {
-                    crate::blocking::run_blocking("enrollment hostname", default_enroll_device_name)
-                        .await
-                        .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))??
-                }
+                None => host_name().await?,
             };
             let auth = enrollment_auth(&account, params.fake_verifier)?;
             context.secrets.clear_boot_recovery();

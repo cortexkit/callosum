@@ -28,6 +28,7 @@ use http::{control_base, Http};
 
 pub use account_key::{SigningKeyList, UnprovenReason};
 pub use install::enrollment_account;
+use install::PendingInstall;
 
 /// Synchronous custody of secret-bearing enrollment records. These bytes must
 /// be protected like the active credential. The client accesses the store on
@@ -209,6 +210,10 @@ pub struct PendingEnrollment {
         deserialize_with = "present_key"
     )]
     pub push_seal_pubkey_hex: Option<String>,
+    /// Whether [`EnrollmentClient::start_join`] made this request. A version that doesn't know
+    /// this member ignores it and finishes the request as a plain enrollment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join: bool,
 }
 
 fn present_key<'de, D: serde::Deserializer<'de>>(
@@ -236,6 +241,13 @@ impl PendingEnrollment {
             "pending enrollment",
         )?;
         Ok(pending)
+    }
+
+    /// Whether another program asked for this request and asks how it goes: this device's half
+    /// of a computer pair, or a request of [`EnrollmentClient::start_join`]. How such a request
+    /// ends is remembered ([`PairJoinResult`]).
+    pub fn is_join(&self) -> bool {
+        self.join || self.enrollment.is_computer_pair()
     }
 
     /// Whether the record names both currently configured public keys. This
@@ -490,7 +502,26 @@ impl EnrollmentClient {
     /// attempt instead of replacing it with a new one.
     pub async fn start(
         &self,
+        params: StartEnrollment,
+    ) -> Result<EnrollmentOutcome, EnrollmentError> {
+        self.start_as(params, false).await
+    }
+
+    /// [`Self::start`] for another program that asks how the request goes, as it does for this
+    /// device's half of a computer pair. Its end is remembered in the same place
+    /// ([`EnrollmentStore::read_pair_join_result`]), also if the device is in the account at
+    /// once. [`Self::withdraw_pair`] stops it.
+    pub async fn start_join(
+        &self,
+        params: StartEnrollment,
+    ) -> Result<EnrollmentOutcome, EnrollmentError> {
+        self.start_as(params, true).await
+    }
+
+    async fn start_as(
+        &self,
         mut params: StartEnrollment,
+        join: bool,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
         params.device_name = fed_core::rdv::to_nfc(&params.device_name);
         let writer = self.reserve_writer().await;
@@ -666,7 +697,8 @@ impl EnrollmentClient {
         // as after a lost reply: the service repeats its answer to the next try.
         match self.proven(response, &params.account_id).await? {
             EnrollmentSuccess::Active(active) => {
-                self.install_active(&writer, active, &params.account_id, push_key, None)
+                let install = join.then(|| PendingInstall::of_join(&active, &params.account_id));
+                self.install_active(&writer, active, &params.account_id, push_key, install)
                     .await
             }
             EnrollmentSuccess::Pending {
@@ -691,6 +723,7 @@ impl EnrollmentClient {
                     enrollment_token_issued_at_ms: Some((self.clock)()),
                     control_url: params.control_url,
                     push_seal_pubkey_hex: push_key,
+                    join,
                 };
                 let outcome = pending_card(&pending, retry, 0)?;
                 self.save_pending(&pending).await?;
@@ -732,7 +765,7 @@ impl EnrollmentClient {
                         *active,
                         &pending.enrollment.account,
                         pending.push_seal_pubkey_hex.clone(),
-                        Some(&pending),
+                        Some(PendingInstall::of(&pending)),
                     )
                     .await?;
                 Ok(Some(outcome))
@@ -751,7 +784,7 @@ impl EnrollmentClient {
         self.withdraw_inner(false).await
     }
 
-    /// Withdraw this computer's half of a join and record the pair's terminal result.
+    /// Withdraw a join ([`PendingEnrollment::is_join`]) and record how it ended.
     pub async fn withdraw_pair(&self) -> Result<(), EnrollmentError> {
         self.withdraw_inner(true).await
     }
@@ -1015,7 +1048,7 @@ impl EnrollmentClient {
                 return Ok(None);
             };
             let pending = PendingEnrollment::decode(&bytes, push.is_some())?;
-            if pending.enrollment.is_computer_pair()
+            if pending.is_join()
                 && store
                     .read_pair_join_result()
                     .map_err(EnrollmentError::Store)?
@@ -1062,7 +1095,7 @@ impl EnrollmentClient {
         let push = self.push.clone();
         let pending = pending.clone();
         self.storage(move || {
-            if reason.is_some() && pending.enrollment.is_computer_pair() {
+            if reason.is_some() && pending.is_join() {
                 store
                     .write_pair_join_result(&PairJoinResult::for_pending(&pending, reason))
                     .map_err(EnrollmentError::Store)?;

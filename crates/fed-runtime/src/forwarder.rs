@@ -146,6 +146,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::pair_join::MATERIAL,
     crate::pair_join::PROOFS,
     crate::pair_join::ADOPT,
+    crate::pair_join::ENROLL,
     crate::pair_join::STATUS,
     crate::pair_join::CANCEL,
     crate::pair_join::ACCEPT_NEW_KEY,

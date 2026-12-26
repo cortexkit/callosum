@@ -10,6 +10,8 @@ pub(super) enum IdentityBoot {
     Waiting,
     Unavailable,
     UpgradeRequired,
+    Missing,
+    OfAnotherComputer,
 }
 
 impl IdentityBoot {
@@ -17,6 +19,25 @@ impl IdentityBoot {
         match self {
             Self::Waiting | Self::Unavailable => "identity_unavailable",
             Self::UpgradeRequired => "vault_upgrade_required",
+            Self::Missing => "identity_missing",
+            Self::OfAnotherComputer => "identity_of_another_computer",
+        }
+    }
+
+    /// What the person has to do before Connected Devices can start. `None` while waiting may
+    /// be enough. Nothing else that health could say matters until then.
+    fn needs_the_person(self) -> Option<&'static str> {
+        match self {
+            Self::Waiting | Self::Unavailable => None,
+            Self::UpgradeRequired => Some(
+                "Update the Credential Vault: Connected Devices needs a newer version to start",
+            ),
+            Self::Missing => Some(
+                "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back.",
+            ),
+            Self::OfAnotherComputer => Some(
+                "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back.",
+            ),
         }
     }
 }
@@ -1085,15 +1106,9 @@ impl HealthState {
                 serde_json::json!({"error": error.to_string()}),
             )
         });
-        if metrics["identity_error"] == "vault_upgrade_required" {
-            return (
-                HealthStatus::Failing,
-                Some(
-                    "Update the Credential Vault: Connected Devices needs a newer version to start"
-                        .into(),
-                ),
-                metrics,
-            );
+        let identity = *crate::lock_poison::lock(&self.identity_error);
+        if let Some(sentence) = identity.and_then(IdentityBoot::needs_the_person) {
+            return (HealthStatus::Failing, Some(sentence.into()), metrics);
         }
         let identity_ready = self.identity_ready();
         let status = if issues.failing.is_some() {
@@ -1176,6 +1191,12 @@ impl HealthState {
     }
     pub fn set_vault_upgrade_required(&self) {
         *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::UpgradeRequired);
+    }
+    pub fn set_identity_missing(&self) {
+        *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::Missing);
+    }
+    pub fn set_identity_of_another_computer(&self) {
+        *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::OfAnotherComputer);
     }
     pub fn clear_identity_error(&self) {
         *crate::lock_poison::lock(&self.identity_error) = None;
