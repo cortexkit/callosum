@@ -147,13 +147,14 @@ use candidates::{
     enumerate_local_candidates_with, group_by_interface, interface_records, interface_table,
     ipv4_netmask, ipv6_prefix_len, is_carrier_grade_nat, is_lan_advertisable,
     local_candidate_advertisement, local_candidate_advertisement_from_table, network_interfaces,
-    parse_ipv6_address_flags_by_interface, prioritize_mapped_public_candidate,
-    private_subnets_from_interface_table, publish_candidates_around_mapping_refresh,
-    publish_changed_local_candidates, publish_private_subnets, refresh_local_candidates_with,
-    retain_listener_families, run_local_candidate_advertiser, without_alias_label,
-    CandidateEnumerationError, CandidatePublicationMode, Ipv4Subnet, Ipv6AddressFlagsByInterface,
-    Ipv6Network, ListedAddress, ListedNetwork, LocalMdnsPublisher, MdnsAdvertisement,
-    MdnsPublicationOutcome, MdnsPublisher, NetworkInterface, CANDIDATE_ENUMERATION_FAILURE_BOUND,
+    only_lacks_addresses, parse_ipv6_address_flags_by_interface,
+    prioritize_mapped_public_candidate, private_subnets_from_interface_table,
+    publish_candidates_around_mapping_refresh, publish_changed_local_candidates,
+    publish_private_subnets, refresh_local_candidates_with, retain_listener_families,
+    run_local_candidate_advertiser, without_alias_label, CandidateEnumerationError,
+    CandidatePublicationMode, Ipv4Subnet, Ipv6AddressFlagsByInterface, Ipv6Network, ListedAddress,
+    ListedNetwork, LocalMdnsPublisher, MdnsAdvertisement, MdnsPublicationOutcome, MdnsPublisher,
+    NetworkInterface, CANDIDATE_ENUMERATION_FAILURE_BOUND,
 };
 #[cfg(test)]
 use local_network::{

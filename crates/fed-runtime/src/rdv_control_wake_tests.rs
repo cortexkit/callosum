@@ -98,25 +98,50 @@ async fn each_wake_asks_the_account_service_once() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// Wi-Fi and a VPN, whose interface keeps its address while the Wi-Fi has none.
+fn wifi_and_vpn(wifi: &[&str]) -> CandidateSet {
+    set_for_table(fake_interface_table(
+        "en0",
+        &[("en0", wifi), ("en1", &["10.8.0.2"])],
+    ))
+}
+
 /// A computer often wakes up in another network, and before that network is up.
 #[tokio::test]
-async fn after_a_wake_a_changed_address_is_published_at_once_and_a_missing_one_never() {
+async fn after_a_wake_a_new_address_is_published_at_once_and_a_missing_one_only_by_the_polls() {
     let (root, shared, _runtime) = test_runtime("wake-addresses");
-    let set =
-        |addresses: &[&str]| set_for_table(fake_interface_table("en0", &[("en0", addresses)]));
-    let (old, none, new) = (set(&["192.168.1.44"]), set(&[]), set(&["10.0.0.7"]));
+    let none = set_for_table(fake_interface_table("en0", &[("en0", &[])]));
+    let both = wifi_and_vpn(&["192.168.1.44"]);
+    let vpn = wifi_and_vpn(&[]);
+    let elsewhere = wifi_and_vpn(&["10.0.0.7"]);
     let mut publication = CandidatePublicationState {
-        last_published: Some(old.clone()),
-        after_wake: true,
+        last_published: Some(both.clone()),
         ..CandidatePublicationState::default()
     };
-    let (updates, mut receiver) = watch::channel(old.clone());
+    let (updates, mut receiver) = watch::channel(both.clone());
     receiver.borrow_and_update();
     let mut mdns = RecordingMdnsPublisher::default();
-    // Three looks without a network: nothing is published, however often it
-    // shows. Then the network is up, and one look is enough.
-    for (looks, seen, published) in [(3, &none, None), (1, &new, Some(&new)), (2, &new, None)] {
-        for _ in 0..looks {
+    const LOOK: bool = true;
+    const POLL: bool = false;
+    // What is published, and what waits for the next poll to confirm it.
+    for (what, after_wake, times, seen, published, waits) in [
+        ("no network yet", LOOK, 3, &none, None, None),
+        ("only the VPN yet", LOOK, 3, &vpn, None, None),
+        ("still only the VPN", POLL, 1, &vpn, None, Some(&vpn)),
+        ("and it stays so", POLL, 1, &vpn, Some(&vpn), None),
+        ("one is new", LOOK, 1, &both, Some(&both), None),
+        (
+            "one is new, one missing",
+            LOOK,
+            1,
+            &elsewhere,
+            Some(&elsewhere),
+            None,
+        ),
+        ("nothing new", LOOK, 2, &elsewhere, None, None),
+    ] {
+        publication.after_wake = after_wake;
+        for _ in 0..times {
             publish_candidates_around_mapping_refresh(
                 &shared,
                 &mut publication,
@@ -138,12 +163,66 @@ async fn after_a_wake_a_changed_address_is_published_at_once_and_a_missing_one_n
             )
             .await;
         }
-        assert_eq!(receiver.has_changed().unwrap(), published.is_some());
+        assert_eq!(
+            receiver.has_changed().unwrap(),
+            published.is_some(),
+            "{what}"
+        );
         if let Some(published) = published {
-            assert_eq!(&*receiver.borrow_and_update(), published);
+            assert_eq!(&*receiver.borrow_and_update(), published, "{what}");
         }
-        assert_eq!(publication.pending, None, "nothing waits to be published");
+        assert_eq!(publication.pending.as_ref(), waits, "{what}");
     }
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
+}
+
+/// Refreshed with an address set that lacks the router's network, the mapping
+/// would be given up. The router here never answers, so a refresh takes time.
+#[tokio::test(start_paused = true)]
+async fn after_a_wake_the_router_mapping_waits_for_the_missing_address() {
+    let (root, shared, _runtime) = test_runtime("wake-mapping");
+    let both = wifi_and_vpn(&["192.168.1.44"]);
+    let mut publication = CandidatePublicationState {
+        last_published: Some(both.clone()),
+        after_wake: true,
+        ..CandidatePublicationState::default()
+    };
+    let (updates, _receiver) = watch::channel(both.clone());
+    let mut mapping = startup_cost::silent_mapping();
+    for (seen, refreshes) in [(wifi_and_vpn(&[]), false), (both, true)] {
+        let started = Instant::now();
+        publish_candidates_around_mapping_refresh(
+            &shared,
+            &mut publication,
+            false,
+            shared.keypair.public(),
+            &mut RecordingMdnsPublisher::default(),
+            &updates,
+            &mut 0,
+            Some(&mut mapping),
+            || true,
+            Ok(seen),
+            None,
+        )
+        .await;
+        assert_eq!(started.elapsed() >= Duration::from_secs(10), refreshes);
+    }
+    shared.shutdown.cancel();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// The address at the router is published, but no interface has it. That alone
+/// must not look like a loss, or the mapping would never be refreshed at a wake.
+#[test]
+fn the_address_at_the_router_isnt_missed_on_the_interfaces() {
+    let both = wifi_and_vpn(&["192.168.1.44"]);
+    let mapped = PublicCandidate {
+        addr: "203.0.113.9:40000".into(),
+    };
+    let mut published = both.clone();
+    prioritize_mapped_public_candidate(&mut published, Some(mapped.clone()));
+    for (seen, lacks) in [(&both, false), (&wifi_and_vpn(&[]), true)] {
+        assert_eq!(only_lacks_addresses(seen, &published, Some(&mapped)), lacks);
+    }
 }
