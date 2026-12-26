@@ -1019,9 +1019,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum vault-hold clear <device>`: lets a phone or desktop app added
   through another computer use this computer's Credential Vault.
 - `ck callosum use-shared-permissions` lets a returned computer use the permissions
-  for all your computers before it hears from the others. What you took away on another
-  computer meanwhile is allowed here again until that computer is on. The CortexKit
-  service asks you to verify it's you.
+  for all your computers before it hears from the others (see "This computer was away
+  from your account" below). The CortexKit service asks you to verify it's you.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,
@@ -1121,6 +1120,13 @@ them only if there is no other reason. The sentences are:
   state (`ok`). Local pairings, access lists and other local data stay. To add the
   computer again, run `ck account login --pair`. Then pair it again with one of your
   other computers (see "Pair two computers").
+- **This computer was away from your account.** It was removed and is back. What you
+  allowed on all your computers is paused here until this computer has heard from one of
+  the others what you took away meanwhile, so Fonsos ask you each time. This is normal
+  (`ok`). Turn another of your computers on. After ten minutes, Alfonso and your paired
+  phones also ask whether to use those permissions anyway. On a computer without a
+  screen, run `ck callosum use-shared-permissions`. What you took away meanwhile is then
+  allowed here again until that other computer is on.
 - **Connected Devices couldn't check its own health.** The check ended with an error,
   so nothing is known about the other reasons in this list. The Connected Devices log
   has the error. If the line stays, restart Connected Devices.

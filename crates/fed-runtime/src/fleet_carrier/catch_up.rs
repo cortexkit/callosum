@@ -47,7 +47,7 @@ const LINES_RETRY: Duration = Duration::from_secs(30);
 /// How long a returned computer waits before people are told what it waits for.
 pub(super) const TELL_PEOPLE_AFTER_MS: u64 = 10 * 60 * 1000;
 
-const WAITS_FOR_OTHERS: &str = "This computer was away from your account. Permissions for all your computers count here again once it has heard from the others. Turn them on, and update CortexKit on them.";
+const WAITS_FOR_OTHERS: &str = "This computer was away from your account. Permissions for all your computers count here again once it has heard from the others. Turn them on, or run ck callosum use-shared-permissions.";
 
 /// What a cut stands on, taken before it begins and again before each step that relies on it.
 #[derive(Clone, Debug, PartialEq)]

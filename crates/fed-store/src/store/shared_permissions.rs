@@ -91,6 +91,16 @@ pub enum ReturnDecision<'a> {
     Decline,
 }
 
+/// What the card for a returned computer names.
+pub struct ReturnedCardDetails {
+    /// This computer's name in the account. `None` if the account's service hasn't sent it.
+    pub own_name: Option<String>,
+    /// Day and month of the return, by this computer's clock and time zone.
+    pub returned_on: (u8, u8),
+    /// The signed names of the computers that it waits for.
+    pub others: Vec<String>,
+}
+
 /// Whose hub the bus client is connected to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectedHub {
@@ -546,14 +556,17 @@ impl FedStore {
         self.store.with_read(returned_computer_cards)
     }
 
-    /// The local date of the return and the signed names for the computers it is waiting for.
     pub fn returned_computer_card_details(
         &self,
         since_ms: u64,
         computers: &[PublicKey],
-    ) -> Result<((u8, u8), Vec<String>), StoreError> {
+    ) -> Result<ReturnedCardDetails, StoreError> {
+        let own_name = match self.store.with_read(own_key)? {
+            Some(own) => self.rdv_own_account_display_name(own)?,
+            None => None,
+        };
         self.store.with_read(|conn| {
-            let date = conn.query_row(
+            let returned_on = conn.query_row(
                 "SELECT CAST(strftime('%d', ?1, 'unixepoch', 'localtime') AS INTEGER),
                         CAST(strftime('%m', ?1, 'unixepoch', 'localtime') AS INTEGER)",
                 [sql_integer(since_ms / 1000)?],
@@ -576,17 +589,21 @@ impl FedStore {
             };
             let mut query = conn
                 .prepare_cached("SELECT name FROM qr_account_devices WHERE peer_pubkey_hex = ?1")?;
-            let mut names = Vec::new();
+            let mut others = Vec::new();
             for computer in computers.iter().chain(&fallback) {
                 if let Some(name) = query
                     .query_row([computer.to_hex()], |row| row.get::<_, Option<String>>(0))
                     .optional()?
                     .flatten()
                 {
-                    names.push(name);
+                    others.push(name);
                 }
             }
-            Ok((date, names))
+            Ok(ReturnedCardDetails {
+                own_name,
+                returned_on,
+                others,
+            })
         })
     }
 

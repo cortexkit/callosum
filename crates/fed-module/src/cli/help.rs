@@ -433,8 +433,9 @@ More commands:
   remote-pair   Add a phone or Alfonso to another of your computers from here.
   roster        Show or repair the list of trusted device keys.
   trust         Save or restore the records of your paired devices.
-   vault-hold    Let a device added through another computer use sign-ins and keys here.
-   use-shared-permissions  Use shared permissions on a returned computer without waiting.
+  use-shared-permissions
+                Use the permissions for all your computers here again without waiting.
+  vault-hold    Let a device added through another computer use sign-ins and keys here.
   withdraw      Give up adding this computer to your account.
 
   --version, -V           Print the version and build commit.

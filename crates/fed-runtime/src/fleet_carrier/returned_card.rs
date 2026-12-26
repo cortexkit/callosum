@@ -25,8 +25,14 @@ use crate::{
 
 pub(super) const WAITS_WITH_CARD: &str = "This computer hasn't heard from your other computers. There's a question in Alfonso about using the permissions for all your computers again. You can also run ck callosum use-shared-permissions.";
 pub const COMMAND_WARNING: &str = "What you took away on another computer meanwhile is allowed on this computer again until that computer is on.";
+/// What "Verify it's you" asks before the command. The service shows at most 200 characters.
+const COMMAND_QUESTION: &str = "Use the permissions for all your computers here again? What you took away on another computer meanwhile is allowed here again until that computer is on.";
 const STARTUP_WAIT: Duration = Duration::from_secs(120);
+/// How often to look while this computer waits for the others or a card may be open.
 const POLL: Duration = Duration::from_secs(5);
+/// The same on every other computer. A return comes with a signal, except when a command
+/// wrote it into the store.
+const POLL_IDLE: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 type CutGrants = (u64, Vec<Vec<u8>>);
@@ -202,17 +208,17 @@ impl FleetCarrier {
         let mut standing = self.store.management_signals.subscribe_shared_permissions();
         loop {
             standing.borrow_and_update();
-            if self
-                .check_returned_card(service.as_ref(), &mut wait)
-                .await
-                .is_err()
-            {
-                self.returned_card.show_open(None);
-            }
+            let again = match self.check_returned_card(service.as_ref(), &mut wait).await {
+                Ok(again) => again,
+                Err(_) => {
+                    self.returned_card.show_open(None);
+                    POLL
+                }
+            };
             tokio::select! {
                 _ = standing.changed() => {},
                 () = self.returned_card.changed.notified() => {},
-                () = tokio::time::sleep(POLL) => {},
+                () = tokio::time::sleep(again) => {},
             }
         }
     }
@@ -221,7 +227,7 @@ impl FleetCarrier {
         self: &Arc<Self>,
         service: &dyn ModuleService,
         wait: &mut ContinuousWait,
-    ) -> Result<(), String> {
+    ) -> Result<Duration, String> {
         let footing = self.current_footing().await;
         let open_for = footing.as_ref().ok().and_then(waiting);
         let waited = wait.update(open_for, Instant::now());
@@ -233,6 +239,10 @@ impl FleetCarrier {
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
+        if footing.nonce().is_none() && kept.is_empty() {
+            self.returned_card.show_open(None);
+            return Ok(POLL_IDLE);
+        }
         let nonce = waiting(&footing).filter(|_| {
             footing
                 .standing
@@ -260,17 +270,17 @@ impl FleetCarrier {
         }
         let Some(nonce) = nonce else {
             self.returned_card.show_open(None);
-            return Ok(());
+            return Ok(POLL);
         };
         let Some(state) = footing.standing.catching_up.as_ref() else {
-            return Ok(());
+            return Ok(POLL);
         };
         let time_to_file = may_file(waited, state.since_ms, fed_core::time::now_ms());
         if !kept.contains(nonce) && (!time_to_file || !self.may_have_return_grant(&footing).await) {
-            return Ok(());
+            return Ok(POLL);
         }
         if !service.returned_computer_cards().await {
-            return Ok(());
+            return Ok(POLL);
         }
         match service
             .call("consent.get", json!({"dedup_key":nonce}), CALL_TIMEOUT)
@@ -279,7 +289,7 @@ impl FleetCarrier {
             Ok(card) => {
                 let current = self.current_footing().await?;
                 if waiting(&current) != Some(nonce) {
-                    return Ok(());
+                    return Ok(POLL);
                 }
                 let pending = card["state"] == "pending" && bound_to(&card, &self.machine, nonce);
                 self.returned_card.show_open(pending.then_some(nonce));
@@ -307,7 +317,7 @@ impl FleetCarrier {
             }
             Err(_) => (),
         }
-        Ok(())
+        Ok(POLL)
     }
 
     async fn file_returned_card(
@@ -330,10 +340,14 @@ impl FleetCarrier {
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
+        let name = details
+            .own_name
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(crate::pairing_qr::computer_name);
         let Some(params) = filing(
-            &crate::pairing_qr::computer_name(),
-            details.0,
-            &details.1,
+            &name,
+            details.returned_on,
+            &details.others,
             &self.machine,
             nonce,
         ) else {
@@ -490,7 +504,7 @@ pub async fn handle_shared_permissions_use(
             let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
             handle
                 .confirm_operation(
-                    COMMAND_WARNING,
+                    COMMAND_QUESTION,
                     &route,
                     crate::SHARED_PERMISSIONS_USE_OPERATION,
                 )

@@ -5541,7 +5541,7 @@ computer never had that group's records, so there is nothing old to mistake for 
 
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
-once it has heard from the others. Turn them on, and update CortexKit on them."
+once it has heard from the others. Turn them on, or run ck callosum use-shared-permissions."
 
 #### Use the permissions without waiting for the others
 
