@@ -95,7 +95,7 @@ fn without_the_permission_a_person_decides() {
     }
 }
 
-/// A computer that came on the word of another one stays among the new devices, so
+/// A computer that another one introduced here stays among the new devices, so
 /// that the person hears of it. If they said yes to it here, or paired it by code,
 /// they know it already.
 #[test]

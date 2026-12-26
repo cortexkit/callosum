@@ -901,7 +901,7 @@ reapproving a sharing switch. Set it to `false` to turn on a switch without
 that check. Turning a switch off never asks. If a module adds operations to a
 switch that is already on, those operations still wait for you to reapprove
 the switch. Only Credential Vault's switch is different: its new operations
-count at once.
+are on at once.
 
 ### `/devices/confirm_hub_change`
 

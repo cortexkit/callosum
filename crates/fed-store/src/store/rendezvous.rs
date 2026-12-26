@@ -137,8 +137,8 @@ fn approved_here(
 
 /// Whether the device is paired with this computer now, and a person here
 /// confirmed this very device. Membership of an organization or a removed
-/// device's old pairing doesn't count, and neither does a pairing on the word of
-/// another computer that may add devices here.
+/// device's old pairing doesn't count, and neither does a pairing that another
+/// computer made, because it may add devices here.
 fn confirmed_here(conn: &rusqlite::Connection, peer_hex: &str) -> rusqlite::Result<bool> {
     let paired = super::roster::roster_entry_conn(conn, peer_hex)?.is_some_and(|entry| {
         entry.provenance == Provenance::Local(LocalTrust::Verified) && entry.effective_verified()
