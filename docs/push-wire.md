@@ -3073,7 +3073,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v12/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v13/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state","online"?,"last_seen_ms"?}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -3190,7 +3190,7 @@ each change, and ends after a terminal state. An unknown id receives
 | `paired` (terminal) | `name`, `confirmed_with` (`"prompt"` or `"typed"`) | The local grant committed |
 | `declined` (terminal) | `by` (`"here"` or `"peer"`) | An operator said the codes don't match |
 | `expired` (terminal) | `by` (`"here"` or `"peer"`) | The deadline passed, or the window was cancelled or replaced, here or on the other computer |
-| `failed` (terminal) | `reason`, `old_device` (only with `machine_already_paired`) | See below |
+| `failed` (terminal) | `reason`, `old_device` or `this_computer` (only with `machine_already_paired`) | See below |
 
 `also_pairs: [{"fingerprint","name"}]` names this computer's other paired
 computers. After the pairing it introduces the new computer to each of them
@@ -3222,10 +3222,16 @@ CortexKit has to be installed on a system that never had it, so make a server
 image before CortexKit's first start. Nothing here can tell the two cases apart,
 so callosum never removes the old device itself. Name both to the person: in the
 first case they unpair the old device and start again, in the second they must
-not, because the old device is another computer that works. The other
-computer is sent `fed_pairing_failed`. It has usually saved its own half by then
-and shows `paired`; otherwise it shows `peer_failed`. In both cases its half has
-to be unpaired too before the next attempt.
+not, because the old device is another computer that works.
+
+If the other computer has this computer's own machine id, one of the two is a copy of
+the other. The state then has `this_computer: true` and no `old_device`: there is
+nothing to unpair, and only a new installation of the copy helps. A reader that
+doesn't know the member shows `machine_already_paired` without a device.
+
+In every case the other computer is sent `fed_pairing_failed`. It has usually saved
+its own half by then and shows `paired`; otherwise it shows `peer_failed`. In both
+cases its half has to be unpaired too before the next attempt.
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
 "match": <boolean>, "allow_remote_pairing": <optional boolean>, "allow_introductions": <optional boolean>, "app": <optional object>}` and replies
@@ -5679,6 +5685,7 @@ the test-vector set that publishes them.
 | Signatures over several records | A guard needs `cortexkit-fleet-records` 0.2.2 to read a grant that a device signed together with others. Connected Devices passes it on unchanged. |
 | `computer-pairing-ops-v11` | `callosum.pairing_computer_watch` has a new `reason` for `failed`, `machine_already_paired`, with the member `old_device`. Before, this ended as `interrupted`. An app that doesn't know the reason shows it as any other failure. |
 | `computer-pairing-ops-v12` | Added the optional `online` and `last_seen_ms` to the rows of `callosum.pairing_candidates_read` and `callosum.pairing_candidates_watch`: whether a computer of the account is connected to the account service now, and when it last was. Absent means "not known". Readers ignore members that they don't know, so nothing else changes. |
+| `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |

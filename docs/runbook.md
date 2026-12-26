@@ -1111,7 +1111,7 @@ store and migrate again.
 
 `machine_already_paired` between two computers that both run means that one is a
 copy of the other: a cloned disk or virtual machine, or a server made from an
-image. If the copy was made after CortexKit's first start, it has the machine ID
+image. A computer refuses its own copy as well. If the copy was made after CortexKit's first start, it has the machine ID
 of the original, and its vault, its message bus account and its place for backups
 as well. No step makes such a copy a computer of its own, and unpairing the
 original only moves the problem to it. Install CortexKit on a system that never

@@ -882,6 +882,10 @@ async fn pair_computer_names_the_old_device_and_the_other_computer_points_here()
             "Not paired: Build box had the same computer ID as a device that was paired here. If Build box reports that it paired, unpair this computer there too. Then start again on both computers.\n".to_owned(),
         ),
         (
+            serde_json::json!({"state": "failed", "reason": "machine_already_paired", "this_computer": true}),
+            "Not paired: Build box has this computer's ID, so one of the two is a copy of the other. CortexKit can't use the copy as a computer of its own: install it on a system that never had CortexKit. If Build box reports that it paired, unpair this computer there.\n".to_owned(),
+        ),
+        (
             serde_json::json!({"state": "failed", "reason": "peer_failed"}),
             "Not paired: Build box couldn't finish the pairing, or the connection to it was lost. See there for the reason. If Build box reports that it paired, unpair this computer there first. Then start again on both computers.\n".to_owned(),
         ),

@@ -444,6 +444,7 @@ fn failed(reason: &str) -> WatchState {
     WatchState::Failed {
         reason: reason.into(),
         old_device: None,
+        this_computer: false,
     }
 }
 
@@ -2938,6 +2939,7 @@ async fn a_computer_with_a_new_key_names_its_old_device_and_pairs_once_that_is_g
             name: "Computer A".into(),
             fingerprint: a.key().fingerprint(),
         }),
+        this_computer: false,
     };
     assert_eq!(ended, expected);
     assert_eq!(
@@ -2966,6 +2968,44 @@ async fn a_computer_with_a_new_key_names_its_old_device_and_pairs_once_that_is_g
     );
     crate::cli::unpair::unpair(&a2.store_path, &b.key().fingerprint()).unwrap();
     pair_computers(&a2, &b).await;
+}
+
+/// A copy of this computer has its machine id. Neither of the two may save the other, because it
+/// would be missing wherever computers are listed by that id.
+#[tokio::test]
+async fn a_computer_is_not_paired_with_its_own_copy() {
+    let (_, b) = pair().await;
+    let key = loop {
+        let key = DeviceKeypair::generate().unwrap();
+        if key.public().as_bytes() < b.key().as_bytes() {
+            break key;
+        }
+    };
+    let copy = Computer::new(key, &[(b.key(), "Computer B")], 0xbb).await;
+    b.observe_account(&[(copy.key(), "Copy of B", "linux")])
+        .await;
+    assert_eq!(copy.mid, b.mid);
+
+    let (id_copy, id_b) = confirm_on_both(&copy, &b).await;
+    let ended = [
+        copy.wait_status(id_copy, WatchState::is_terminal).await,
+        b.wait_status(id_b, WatchState::is_terminal).await,
+    ];
+    // The first one to refuse tells the other, which may not get to its own check then.
+    let refused = WatchState::Failed {
+        reason: crate::store::MACHINE_ALREADY_PAIRED.into(),
+        old_device: None,
+        this_computer: true,
+    };
+    assert!(ended.contains(&refused), "{ended:?}");
+    assert!(
+        ended
+            .iter()
+            .all(|state| *state == refused || *state == failed("peer_failed")),
+        "{ended:?}"
+    );
+    assert_eq!(copy.roster(b.key()), None);
+    assert_eq!(b.roster(copy.key()), None);
 }
 
 /// The window ends after its five minutes also if the clock was set back, so

@@ -126,11 +126,14 @@ pub enum WatchState {
     /// One of `commit_mismatch`, `protocol`, `device_changed`,
     /// `confirm_failed`, `peer_failed`, `interrupted`, `grant_withdrawn`,
     /// `machine_already_paired`. Only the last has an `old_device`: the one that
-    /// must be unpaired first, unless it's gone by now.
+    /// must be unpaired first, unless it's gone by now. Or it has `this_computer`:
+    /// the id is this computer's own.
     Failed {
         reason: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         old_device: Option<OldDevice>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        this_computer: bool,
     },
 }
 
@@ -147,6 +150,7 @@ impl WatchState {
         Self::Failed {
             reason: reason.into(),
             old_device: None,
+            this_computer: false,
         }
     }
 
@@ -198,6 +202,7 @@ impl WatchState {
                     .clone()
                     .unwrap_or_else(|| "interrupted".into()),
                 old_device: row.old_device.clone(),
+                this_computer: row.is_with_a_copy(),
             },
         }
     }
