@@ -302,6 +302,63 @@ async fn a_relay_dropped_without_closing_its_session_gives_back_the_health_count
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// Opening an app opens all of its lists at once. While the store is busy with
+// the first row the others arrive, and they share the next commit instead of
+// waiting for one disk flush each. Every `open` still goes out only after its
+// own row is written.
+#[tokio::test]
+async fn lists_opened_at_once_share_the_commits_of_their_rows() {
+    const LISTS: u64 = 9;
+    let mut fixture = Fixture::new(16);
+    let commits = fixture.store.count_writer_commits();
+    let busy = fixture.store.occupy_writer_for_test();
+    for id in 1..=LISTS {
+        fixture.subscribe(id).await;
+    }
+    eventually(|| {
+        let entries = fixture.relay.entries();
+        entries.len() == LISTS as usize
+            && entries
+                .values()
+                .all(|entry| matches!(entry, Entry::Opening { .. }))
+    })
+    .await;
+    fixture.nothing_sent();
+    drop(busy);
+
+    let mut opened = std::collections::BTreeSet::new();
+    for _ in 0..LISTS {
+        let sent = fixture.next().await;
+        let FedHeader::Open { id } = sent.header else {
+            panic!("unexpected frame {sent:?}");
+        };
+        assert_eq!(
+            sent.audit,
+            vec![(DECISION_OPENED.to_string(), None)],
+            "the opened row must exist before open is sent"
+        );
+        opened.insert(id);
+    }
+    assert_eq!(opened, (1..=LISTS).collect());
+    let commits = commits.load(Ordering::SeqCst);
+    assert!(commits <= 3, "{LISTS} lists took {commits} commits");
+    fixture.cleanup();
+}
+
+// The task that writes audit rows works for every session. If it breaks, the
+// lists that wait for it still open, and the next rows are written again.
+#[tokio::test]
+async fn a_broken_audit_task_holds_up_no_list() {
+    let mut fixture = Fixture::new(16);
+    crate::blocking::fault::arm_panic("audit group append");
+    fixture.subscribe(1).await;
+    assert_eq!(fixture.next().await.header, FedHeader::Open { id: 1 });
+    assert!(audit_rows(&fixture.dir, 1).is_empty());
+    fixture.subscribe(2).await;
+    fixture.expect_open(2).await;
+    fixture.cleanup();
+}
+
 // Ending every subscription of a session together (rotation, the daemon's
 // drain, the session closing) writes all of their ended rows in a single
 // transaction, and still sends each `end` after its row, in id order.
@@ -313,13 +370,13 @@ async fn ending_every_subscription_writes_their_rows_in_one_transaction() {
     for id in 1..=OPEN {
         probes.push(fixture.open(id).await);
     }
-    let commits = fixture.store.durable_transaction_commit_count();
+    let commits = fixture.store.count_writer_commits();
     fixture.relay.end_all(END_DRAINING).await;
     for id in 1..=OPEN {
         fixture.expect_end(id, END_DRAINING).await;
     }
     assert_eq!(
-        fixture.store.durable_transaction_commit_count() - commits,
+        commits.load(Ordering::SeqCst),
         1,
         "the {OPEN} ended rows are one commit"
     );

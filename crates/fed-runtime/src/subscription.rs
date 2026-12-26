@@ -2799,25 +2799,11 @@ impl SubscriptionRelay {
         self.append_audits(vec![event]).await;
     }
 
-    /// Append rows in order. More than one goes in a single transaction.
+    /// Append rows in order. They share a transaction with the rows of other
+    /// subscriptions that are ready at the same time, so opening a screen full
+    /// of lists doesn't wait for a disk flush for each of them.
     async fn append_audits(&self, events: Vec<AuditEvent>) {
-        let store = Arc::clone(&self.store);
-        let appended = crate::blocking::run_blocking("subscription audit append", move || {
-            match events.as_slice() {
-                [event] => store.append_audit(event),
-                events => store.append_audit_batch(events),
-            }
-        })
-        .await;
-        match appended {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::error!(target: "subscription", %error, "subscription audit append failed")
-            }
-            Err(error) => {
-                tracing::error!(target: "subscription", %error, "subscription audit task failed")
-            }
-        }
+        self.store.append_audit_grouped(events).await;
     }
 }
 
