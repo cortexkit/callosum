@@ -327,8 +327,9 @@ fn params<T: serde::de::DeserializeOwned>(value: &Value, usage: &str) -> Result<
 /// `callosum.pairing_computer_open {fingerprint}` → `{window_id,
 /// expires_at_ms}`. The fingerprint must name an `available` computer of
 /// the account (`callosum.pairing_candidates_read`) that the profile doesn't
-/// already name, unless that pairing ended when a computer rejoined the
-/// account. Opening ends any older computer pairing window.
+/// already name, unless a new pairing may replace that one: it ended when a
+/// computer rejoined the account, or the computer is held back since this
+/// store was restored. Opening ends any older computer pairing window.
 pub async fn open(
     pairing: Option<&Arc<LocalPairing>>,
     hub: Option<&Arc<CpairHub>>,
@@ -372,7 +373,7 @@ pub async fn open(
                 .devices
                 .iter()
                 .any(|entry| entry.public_key == device.public_key);
-            Ok((!configured || device.pairing_ended).then_some(device.public_key))
+            Ok((!configured || device.may_pair_again).then_some(device.public_key))
         },
     )
     .await;

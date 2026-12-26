@@ -1295,7 +1295,10 @@ and gets no pushes until either:
 - the computer connects to the account and receives its signed list of the
   account's devices, bound to this computer's account, and that list includes
   the device, or
-- you pair the device again.
+- you pair the device again. A phone or desktop app needs nothing else. Another
+  computer still lists this one as paired and refuses to pair with it, so unpair
+  this computer on the other one, then pair the two again. You don't have to unpair
+  the other computer here.
 
 A device missing from the account's list stays refused, across restarts. In
 health its tunnel shows `closed:restore_unconfirmed`, and the log names it once
@@ -1323,7 +1326,8 @@ The file also remembers whether an account has ever removed a device from this
 computer. If it has, an older copy stays held on a computer that is signed out as
 well, at this start and every later one, because the copy may be from before the
 computer joined that account. Sign in, so that the account's list releases the
-devices, or pair them again. A computer from which no account ever removed a
+devices, or pair them again as described above. Pairing with another computer needs
+the sign-in, too. A computer from which no account ever removed a
 device releases them as described above. If the file can't be read, it counts as if
 an account had removed one. If it couldn't be written at the time of the removal
 (the log says so), the next start adds the note from the store, unless an older
@@ -1333,7 +1337,7 @@ If `roster-retirements.jsonl` can't be read at that start either, nobody knows
 which of these devices you unpaired since. Then the account's list doesn't release
 them, and neither does a start without an account. Mend the journal (`ck callosum
 doctor` names the damaged line) and restart Connected Devices, or pair a device
-again, which releases it at once.
+again as described above, which releases it at once.
 
 ## Local prefrontal integration
 

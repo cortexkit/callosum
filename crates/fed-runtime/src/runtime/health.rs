@@ -264,10 +264,12 @@ pub(super) const RETIREMENTS_UNREADABLE: &str =
     "the record of the devices you unpaired can't be read; run ck callosum doctor";
 
 /// The same when an older copy of the store was put back, too. Its devices could
-/// have been unpaired since, so they are refused.
+/// have been unpaired since, so they are refused. Another computer still lists
+/// this one as paired and opens no window for it until it's unpaired there.
 pub(super) const DEVICES_WAIT_FOR_RETIREMENTS: &str =
-    "an older copy of the device list was put back and the record of unpaired devices can't be \
-     read, so devices stay blocked; run ck callosum doctor or pair them again";
+    "an older device list was put back and the record of unpaired devices can't be read, so \
+     devices stay blocked; run ck callosum doctor or pair again; another computer has to unpair \
+     this one first";
 
 /// The health reason when the start unpaired devices again, because the store
 /// that was put back is from before their unpairing. `None` without such a device.

@@ -2306,7 +2306,7 @@ impl FedStore {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        with_write_transaction(self, |tx| {
+        let released = with_write_transaction(self, |tx| {
             if !super::pairing::binding_matches(tx, binding)? || hold_needs_journal(tx)? {
                 return Ok(Vec::new());
             }
@@ -2320,6 +2320,11 @@ impl FedStore {
                 }
             }
             Ok(released)
-        })
+        })?;
+        if !released.is_empty() {
+            // A held computer is offered for a new pairing, and a released one isn't.
+            self.management_signals.pairing_changed();
+        }
+        Ok(released)
     }
 }

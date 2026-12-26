@@ -183,7 +183,9 @@ pub(super) fn working_computer(
     }))
 }
 
-fn held_after_restore(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Result<bool> {
+/// Whether the device is refused since this store was restored, until the account's list names it
+/// or a person pairs it again.
+pub(super) fn held_after_restore(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1)",
         [hex],
