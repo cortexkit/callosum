@@ -206,6 +206,76 @@ async fn a_connected_device_cannot_postpone_the_delete_past_the_limit() {
     assert!(is_listed(&mapping, 7841));
 }
 
+/// The router fails to answer one renewal. The lease has half an hour left, so
+/// the port stays, and with it every device connected through it. While one is
+/// connected, no other port is asked for either, because a move cuts it as well.
+#[tokio::test(start_paused = true)]
+async fn one_failed_renewal_keeps_the_mapping_and_is_repeated() {
+    for connected in [false, true] {
+        let now = Instant::now();
+        let mut router = FakeRouter::listing([]);
+        *router.add_results.lock().unwrap() = VecDeque::from([Ok(()), no_answer()]);
+        if !connected {
+            router.any_port_result = Err("timed out".into());
+        }
+        let mut mapping = mapping_on(router, now);
+        refresh_at(&mut mapping, now).await;
+        let _phone = connected.then(|| connect(&mapping, "8.8.8.8:50000").unwrap());
+        // Half a minute after the failure the renewal is tried again.
+        let retry = minutes(30) + Duration::from_secs(30);
+        for (at, adds) in [
+            (minutes(30), 2),
+            (retry - Duration::from_secs(1), 2),
+            (retry, 3),
+            (minutes(59), 3),
+        ] {
+            let update = refresh_at(&mut mapping, now + at).await;
+            assert_eq!(update, MappingUpdate::UNCHANGED, "{connected} {at:?}");
+            assert_eq!(leases(&mapping), vec![HOUR; adds], "{connected} {at:?}");
+            assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+        }
+        assert_eq!(
+            *scripted_router(&mapping).any_port_calls.lock().unwrap(),
+            u32::from(!connected)
+        );
+        assert!(mapping.client.released.is_empty(), "{connected}");
+        assert_eq!(deletes(&mapping), 0, "{connected}");
+    }
+}
+
+/// A router that never renews again: the tries grow apart, the last one comes
+/// ten minutes before the lease ends, and only then is the mapping given up.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_keeps_failing_gives_the_mapping_up_shortly_before_its_end() {
+    let now = Instant::now();
+    let mut router = FakeRouter::listing([]);
+    *router.add_results.lock().unwrap() = std::iter::once(Ok(()))
+        .chain(std::iter::repeat_with(no_answer).take(20))
+        .collect();
+    router.any_port_result = Err("timed out".into());
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    let mut tried = Vec::new();
+    for half_minute in 60..100 {
+        let before = leases(&mapping).len();
+        let update = refresh_at(&mut mapping, now + Duration::from_secs(30 * half_minute)).await;
+        assert!(!update.withdraw_immediately, "{half_minute}");
+        assert!(mapping.candidate().is_some(), "{half_minute}");
+        if leases(&mapping).len() > before {
+            tried.push(half_minute);
+        }
+    }
+    assert_eq!(tried, [60, 61, 63, 67, 75, 91], "in half minutes");
+    let update = refresh_at(&mut mapping, now + LAST_RENEWAL_AFTER).await;
+    assert!(update.withdraw_immediately);
+    assert!(mapping.candidate().is_none());
+    assert!(matches!(mapping.state(), MappingState::Lost { .. }));
+}
+
+fn no_answer() -> Result<(), PreferredPortRefusal> {
+    Err(PreferredPortRefusal::Other("timed out".into()))
+}
+
 /// Reading the router's entry can take seconds; a device that connects in that
 /// time is not cut off either.
 #[tokio::test(start_paused = true)]

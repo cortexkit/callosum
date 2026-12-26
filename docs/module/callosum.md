@@ -465,7 +465,9 @@ really is reachable before it shares the public address with your devices. If
 your router doesn't support UPnP, your devices still connect on the local
 network or through the relay.
 
-The mapping lasts one hour and is renewed every 30 minutes. Some routers don't
+The mapping lasts one hour and is renewed every 30 minutes. If the router
+doesn't answer a renewal, or refuses it, the mapping stays in use and Connected
+Devices tries again until 10 minutes before the mapping ends. Some routers don't
 renew a mapping: it has to be removed and added again, which can drop every
 device that is connected through it. On such a router Connected Devices:
 

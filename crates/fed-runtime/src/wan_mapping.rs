@@ -35,7 +35,8 @@ pub(crate) const MAPPING_RENEW_AFTER: Duration = Duration::from_secs(30 * 60);
 const LONG_MAPPING_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
 const LONG_MAPPING_RENEW_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
 /// A renewal that waits for a connected device goes ahead this long before the
-/// lease ends, because an expired mapping cuts the device off as well.
+/// lease ends, because an expired mapping cuts the device off as well. Until
+/// then a failed renewal keeps the mapping and is tried again.
 const MAPPING_RENEW_MARGIN: Duration = Duration::from_secs(10 * 60);
 const LONG_MAPPING_RENEW_MARGIN: Duration = Duration::from_secs(30 * 60);
 const MAPPING_CHECK_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -117,8 +118,11 @@ struct HeldMapping {
     internal_ip: IpAddr,
     external_port: u16,
     renew_at: Instant,
-    /// When a renewal that waits for a connected device goes ahead anyway.
+    /// When a renewal that waits for a connected device goes ahead anyway, and
+    /// a failed one gives the mapping up.
     renew_by: Instant,
+    /// How long the next failed renewal waits before it is tried again.
+    renew_retry_delay: Duration,
     /// The router refused to renew this mapping in place, and the renewal now
     /// waits for the connected devices to leave.
     waiting: bool,
@@ -144,6 +148,7 @@ impl HeldMapping {
             external_port,
             renew_at: now + renew_after,
             renew_by: now + renew_by,
+            renew_retry_delay: LOST_RETRY_INITIAL,
             waiting: false,
             check_at: now + MAPPING_CHECK_AFTER,
             verify_at: now + MAPPING_RENEW_AFTER,
@@ -1156,6 +1161,12 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         }
         None => format!("preferred port {requested_external_port} refused ({refusal})"),
     };
+    // A move to another port releases this one, which cuts the device that is
+    // connected through it. One failed answer isn't worth that while the lease
+    // still runs: the caller keeps the mapping and asks again.
+    if policy.must_wait() {
+        return Err(not_kept);
+    }
     match router
         .add_any_port(internal_addr, lease_seconds(lease))
         .await
@@ -1164,7 +1175,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         // usable, and publishing it would only fail the probe.
         Ok(0) => {
             tracing::info!(target: "wan-mapping", error = %not_kept,
-                "lost the router mapping; asked for any port, and the router answered port 0");
+                "the router refused the port; asked for any port, and it answered port 0");
             Err(format!(
                 "{not_kept}; router-assigned fallback returned port 0"
             ))
@@ -1179,7 +1190,7 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         }
         Err(assigned_error) => {
             tracing::info!(target: "wan-mapping", error = %not_kept, detail = %assigned_error,
-                "lost the router mapping; the router also refused to assign any other port");
+                "the router refused the port and also refused to assign any other");
             Err(format!(
                 "{not_kept}; router-assigned fallback failed: {assigned_error}"
             ))
@@ -1693,7 +1704,9 @@ where
     }
 
     /// Renew the held mapping. `None` means the renewal waits for a connected
-    /// device and the mapping stays as it is.
+    /// device and the mapping stays as it is. It also stays, with its address,
+    /// when the router doesn't renew it before `renew_by`: the lease still runs,
+    /// and dropping it would cut every device connected through it.
     async fn renew(
         &mut self,
         now: Instant,
@@ -1734,6 +1747,10 @@ where
                 self.note_waiting();
                 return None;
             }
+            Err(error) if now < held.renew_by => {
+                self.retry_renewal_later(now, &error);
+                return Some(MappingUpdate::UNCHANGED);
+            }
             Err(error) => return Some(self.withdraw(now, format!("renewal failed: {error}"))),
         };
         let port_changed = external_port != requested_port;
@@ -1766,6 +1783,26 @@ where
             candidate_changed: port_changed || echo_update.candidate_changed,
             withdraw_immediately: port_changed || echo_update.withdraw_immediately,
         })
+    }
+
+    /// Plans the next try after a failed renewal, at the latest when the renewal
+    /// can't wait any longer. Only the first failure in a row logs at info.
+    fn retry_renewal_later(&mut self, now: Instant, error: &str) {
+        let Some(held) = self.held.as_mut() else {
+            return;
+        };
+        let delay = held.renew_retry_delay;
+        if delay == LOST_RETRY_INITIAL {
+            tracing::info!(target: "wan-mapping", address = held.external_port, %error,
+                retry_ms = delay.as_millis(),
+                "renewing the router mapping failed; its lease still runs, so it stays in use; will retry");
+        } else {
+            tracing::debug!(target: "wan-mapping", address = held.external_port, %error,
+                retry_ms = delay.as_millis(),
+                "renewing the router mapping failed again; will retry");
+        }
+        held.renew_at = (now + delay).min(held.renew_by);
+        held.renew_retry_delay = (delay * 2).min(MAPPING_RETRY_AFTER);
     }
 
     /// Records that the held mapping's renewal waits, and logs it once per wait.
@@ -2576,6 +2613,9 @@ mod tests {
 
     use super::*;
     use crate::reachability::{PROBE_MAGIC, PROBE_PREFACE_BYTES};
+
+    /// How long after a one-hour lease began a failed renewal gives it up.
+    const LAST_RENEWAL_AFTER: Duration = Duration::from_secs(50 * 60);
 
     fn interface() -> BoundInterface {
         BoundInterface {
@@ -3415,7 +3455,10 @@ mod tests {
         assert!(changed.candidate_changed);
         assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:25845");
         let withdrawn = mapping
-            .refresh(now + MAPPING_RENEW_AFTER * 2, &[ip([192, 168, 3, 4])])
+            .refresh(
+                now + MAPPING_RENEW_AFTER + LAST_RENEWAL_AFTER,
+                &[ip([192, 168, 3, 4])],
+            )
             .await;
         assert!(withdrawn.withdraw_immediately);
         assert_eq!(mapping.candidate(), None);
@@ -3446,7 +3489,7 @@ mod tests {
         let lan = [ip([192, 168, 3, 4])];
         mapping.refresh(now, &lan).await;
         assert!(mapping.candidate().is_some());
-        let update = mapping.refresh(now + MAPPING_RENEW_AFTER, &lan).await;
+        let update = mapping.refresh(now + LAST_RENEWAL_AFTER, &lan).await;
         assert!(update.withdraw_immediately);
         assert!(mapping.candidate().is_none());
 
@@ -4736,7 +4779,7 @@ mod tests {
         let mut reachable = controller(reachable_fake, [Ok(ip([8, 8, 8, 8]))], now);
         reachable.refresh(now, &[ip([192, 168, 3, 4])]).await;
         reachable
-            .refresh(now + MAPPING_RENEW_AFTER, &[ip([192, 168, 3, 4])])
+            .refresh(now + LAST_RENEWAL_AFTER, &[ip([192, 168, 3, 4])])
             .await;
         assert!(matches!(
             reachable.state(),
