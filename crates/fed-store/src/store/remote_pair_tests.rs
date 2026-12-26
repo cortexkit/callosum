@@ -992,8 +992,8 @@ fn a_new_pairing_ends_what_the_older_one_allowed() {
     assert!(!rig.held_after_adding(rig.laptop, rig.apps[1]));
 }
 
-/// The person limits an app here. The app forgets its pairing, and the computer beside
-/// it adds it again, which asks nobody here.
+/// The person limits an app on this computer. The app forgets its pairing, and another
+/// computer that may add apps to this one pairs it again without a question.
 #[test]
 fn a_device_that_another_computer_pairs_again_keeps_its_limits() {
     let rig = FirstAppRig::new();

@@ -91,10 +91,11 @@ pub(super) fn clear_on_repair_conn(
     Ok(())
 }
 
-/// What a person here set for a device that is paired now. A computer that may add
-/// devices can pair it again without a question to anybody here, so the new pairing
-/// takes this over. Otherwise a device and the computer beside it could lift
-/// together what the person had switched off.
+/// What a person set on this computer for a device that is paired with it now.
+/// Another computer that may add devices to this one can pair the device again
+/// without a question to anybody, so the new pairing takes the settings over.
+/// Otherwise the device and that other computer could together lift what the
+/// person had switched off.
 pub(super) struct KeptAccess {
     choices: Vec<(i64, String)>,
     /// The device's permission group, if the device is in the list of paired devices.
