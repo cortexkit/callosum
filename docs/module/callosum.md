@@ -199,8 +199,9 @@ the laptop is paired with those two as well:
   asking you. You're asked about that when you pair two computers. To allow it
   later, run `ck callosum remote-pair allow studio --class computer` on server.
 - **Otherwise server asks you once**, on its own screen and on every phone and
-  Alfonso that is paired with it, except those that studio added there. If you say no, or unpair the laptop on server
-  later, studio can't bring it back without asking you.
+  Alfonso that is paired with it, except those that studio added there. If you say
+  no, or unpair the laptop on server later, studio can't bring it back without
+  asking you.
 - **A computer that is switched off** is paired when it's on again, within 30 days.
 
 The laptop can then use the same things on server as after a pairing by hand, and you

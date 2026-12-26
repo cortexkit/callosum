@@ -3444,6 +3444,7 @@ SCOPED_SCENARIO_IDS = {
     # The v1.2 access fixture pairs the live prefrontal module with the
     # synthetic `remote` module the default mobile profile exposes.
     "test-vectors/device-access-v1.2/access.json": {"remote"},
+    "test-vectors/device-access-v1.6/confirmation.json": {"remote"},
     "test-vectors/device-access-v1.3/access.json": {"remote"},
 }
 
