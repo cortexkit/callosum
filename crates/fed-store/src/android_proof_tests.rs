@@ -78,6 +78,9 @@ fn every_state_keeps_its_words_through_the_store() {
         );
     }
     assert_eq!(ProofState::parse("waiting", None), None);
+    assert!(wording::sentence(&ProofState::Withdrawn.to_json())
+        .unwrap()
+        .contains("It can't approve or use actions that modules offer to phones here."));
     assert_eq!(ProofState::parse("accepted", Some("revoked")), None);
     assert_eq!(wording::sentence(&serde_json::json!(null)), None);
     assert_eq!(

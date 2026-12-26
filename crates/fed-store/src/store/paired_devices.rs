@@ -527,37 +527,6 @@ pub fn add_unpaired_device(
     })
 }
 
-/// Select the group for future remote pairings, without changing any device's
-/// current group or any group's operations.
-pub fn set_future_remote_pair_group(
-    path: &Path,
-    own: PublicKey,
-    class: &str,
-    profile: Option<String>,
-) -> Result<(), StoreError> {
-    device_configuration_cli_write_with_roster(path, |tx, state| {
-        let rows = super::roster::roster_entries_conn(tx).map_err(|error| error.to_string())?;
-        let exposure_class = |key| {
-            rows.iter()
-                .find(|(peer, _)| *peer == key)
-                .and_then(|(_, row)| row.device_class)
-                .map(DeviceClass::exposure_class)
-                .unwrap_or_default()
-        };
-        state.policy(own, exposure_class)?;
-        if let Some(profile) = profile {
-            if !state.groups.contains_key(&profile) {
-                return Err(format!("unknown permission group '{profile}'"));
-            }
-            state.remote_pair_groups.insert(class.to_owned(), profile);
-        } else {
-            state.remote_pair_groups.remove(class);
-        }
-        state.policy(own, exposure_class)?;
-        Ok(())
-    })
-}
-
 fn edit_transaction<T>(
     tx: &rusqlite::Connection,
     edit: impl FnOnce(&mut DeviceConfiguration) -> Result<T, String>,

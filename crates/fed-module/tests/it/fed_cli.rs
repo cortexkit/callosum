@@ -340,6 +340,7 @@ fn daemon_trust_commands_refuse_old_store_override() {
     for args in [
         &["pair", "--qr", "--store", "offline.db"][..],
         &["peer", "set-profile", "--store", "offline.db"][..],
+        &["remote-pair", "set-profile", "--store", "offline.db"][..],
         &["peer", "access", "phone", "--store", "offline.db"][..],
         &["expose", "add", "--store", "offline.db"][..],
         &["expose", "remove", "--store", "offline.db"][..],

@@ -36,6 +36,7 @@ const ASKING: &[&str] = &[
     crate::trust_management::EXPOSE_EDIT,
     crate::trust_management::SET_CLASS,
     crate::trust_management::SET_PROFILE,
+    crate::trust_management::SET_FUTURE_PROFILE,
 ];
 
 /// Whether this command line can end in "Verify it's you". Commands that only
@@ -53,6 +54,7 @@ fn may_ask(args: &[OsString]) -> bool {
         | ("devices", "approve")
         | ("join", "accept-new-key") => true,
         ("remote-pair", "allow") => word(3) != "--off",
+        ("remote-pair", "set-profile") => args.iter().any(|arg| arg == "--profile"),
         ("devices", "remove") => args.iter().any(|arg| arg == "--removal"),
         ("share", _) => word(3) == "on",
         _ => false,

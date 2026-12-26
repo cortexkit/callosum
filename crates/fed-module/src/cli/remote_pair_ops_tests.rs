@@ -1065,78 +1065,56 @@ async fn add_all_interrupt_during_open_cancels_the_opened_batch() {
 
 #[test]
 fn set_profile_reports_changed_and_nothing_changed_lines() {
-    let root = std::env::temp_dir().join(format!("remote-set-profile-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&root).unwrap();
-    let store = root.join("store.db");
-    let identity = fed_core::identity::DeviceKeypair::generate().unwrap();
-    let fed = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
-        module_id: "cli-remote-profile-tests".into(),
-        storage_namespace: "default".into(),
-        isolation: cortexkit_store::Isolation::Module,
-        backend: cortexkit_store::StorageBackend::Sqlite {
-            path: store.to_string_lossy().into_owned(),
-        },
-    })
-    .unwrap();
-    fed.record_public_key(identity.public(), identity.cloud_signing_public_hex())
+    let set = ["--class", "phone", "--profile", "mobile"].map(OsString::from);
+    let clear = ["--class", "phone", "--clear"].map(OsString::from);
+    for (args, group, changed, line) in [
+        (
+            set.as_slice(),
+            Some("mobile"),
+            true,
+            "phone permission group is now mobile.",
+        ),
+        (
+            set.as_slice(),
+            Some("mobile"),
+            false,
+            "Nothing changed: phone permission group is already mobile.",
+        ),
+        (
+            clear.as_slice(),
+            None,
+            true,
+            "phone permission group is now not set.",
+        ),
+        (
+            clear.as_slice(),
+            None,
+            false,
+            "Nothing changed: phone permission group is already not set.",
+        ),
+    ] {
+        let mut output = Vec::new();
+        set_profile_with(
+            args,
+            |method, params| {
+                assert_eq!(method, crate::trust_management::SET_FUTURE_PROFILE);
+                assert_eq!(params, json!({"class":"phone", "group":group}));
+                Ok(json!({"class":"phone", "group":group, "changed":changed}))
+            },
+            &mut output,
+        )
         .unwrap();
-    crate::store::device_configuration_cli_write(&store, |state| {
-        state
-            .groups
-            .insert("mobile".into(), crate::store::PermissionGroup::default());
-        Ok(())
-    })
-    .unwrap();
-    let set_args = vec![
-        std::ffi::OsString::from("--class"),
-        std::ffi::OsString::from("phone"),
-        std::ffi::OsString::from("--profile"),
-        std::ffi::OsString::from("mobile"),
-        std::ffi::OsString::from("--store"),
-        std::ffi::OsString::from(store.clone()),
-    ];
+        assert_eq!(String::from_utf8(output).unwrap(), format!("{line}\n"));
+    }
     let mut output = Vec::new();
-    set_profile(&set_args, &mut output).unwrap();
-    assert!(
-        String::from_utf8(output)
-            .unwrap()
-            .contains("phone permission group is now mobile."),
-        "set"
-    );
-    let mut output = Vec::new();
-    set_profile(&set_args, &mut output).unwrap();
-    assert!(
-        String::from_utf8(output)
-            .unwrap()
-            .contains("Nothing changed: phone permission group is already mobile."),
-        "set again"
-    );
-    let clear_args = vec![
-        std::ffi::OsString::from("--class"),
-        std::ffi::OsString::from("phone"),
-        std::ffi::OsString::from("--clear"),
-        std::ffi::OsString::from("--store"),
-        std::ffi::OsString::from(store.clone()),
-    ];
-    let mut output = Vec::new();
-    set_profile(&clear_args, &mut output).unwrap();
-    assert!(
-        String::from_utf8(output)
-            .unwrap()
-            .contains("phone permission group is now not set."),
-        "clear"
-    );
-    let mut output = Vec::new();
-    set_profile(&clear_args, &mut output).unwrap();
-    assert!(
-        String::from_utf8(output)
-            .unwrap()
-            .contains("Nothing changed: phone permission group is already not set."),
-        "clear again"
-    );
-    // Windows refuses to delete a store file that is still open.
-    drop(fed);
-    std::fs::remove_dir_all(root).unwrap();
+    let error = set_profile_with(
+        &set,
+        |_, _| Err(CliError::new(EXIT_UNAVAILABLE, "service unavailable")),
+        &mut output,
+    )
+    .unwrap_err();
+    assert_eq!(error.exit_code, EXIT_UNAVAILABLE);
+    assert!(output.is_empty());
 }
 
 /// At the Locked safety level the daemon names the app-only refusal; the

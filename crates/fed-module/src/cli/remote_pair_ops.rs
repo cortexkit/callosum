@@ -220,9 +220,17 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn set_profile(args: &[OsString], output: &mut impl std::io::Write) -> Result<(), CliError> {
+    set_profile_with(args, trust_ops, output)
+}
+
+fn set_profile_with(
+    args: &[OsString],
+    edit: impl FnOnce(&str, Value) -> Result<Value, CliError>,
+    output: &mut impl std::io::Write,
+) -> Result<(), CliError> {
+    reject_edit_store(args)?;
     let mut class = None;
     let mut profile = None;
-    let mut store = None;
     let mut clear = false;
     let mut i = 0;
     while i < args.len() {
@@ -237,7 +245,6 @@ fn set_profile(args: &[OsString], output: &mut impl std::io::Write) -> Result<()
                 clear = true;
                 i += 1;
             }
-            "--store" if store.is_none() => store = Some(parse_path_flag(args, &mut i, "--store")?),
             other => return Err(unexpected_argument(other)),
         }
     }
@@ -247,49 +254,27 @@ fn set_profile(args: &[OsString], output: &mut impl std::io::Write) -> Result<()
             "specify exactly one of --profile and --clear",
         ));
     }
-    let path = require_device_store(store)?;
-    let own = load_own_public_key(Some(path.clone()))?;
-    let before = crate::store::device_configuration_cli_read(&path)
-        .map_err(device_store_error)?
-        .remote_pair_groups
-        .get(class.as_str())
-        .cloned();
-    if before == profile {
-        if let Some(group) = profile {
-            writeln!(
-                output,
-                "Nothing changed: {} permission group is already {group}.",
-                class.as_str()
-            )
-            .map_err(output_error)?;
-        } else {
-            writeln!(
-                output,
-                "Nothing changed: {} permission group is already not set.",
-                class.as_str()
-            )
-            .map_err(output_error)?;
-        }
-        return Ok(());
-    }
-    crate::store::set_future_remote_pair_group(&path, own, class.as_str(), profile.clone())
-        .map_err(device_store_error)?;
-    if let Some(group) = profile {
-        writeln!(
-            output,
-            "{} permission group is now {group}.",
-            class.as_str()
+    let class = class.as_str();
+    let reply = edit(
+        crate::trust_management::SET_FUTURE_PROFILE,
+        json!({"class": class, "group": profile}),
+    )?;
+    let changed = reply["changed"].as_bool().ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            "invalid remote pairing profile reply from Connected Devices",
         )
-        .map_err(output_error)?;
+    })?;
+    let group = display_safe(profile.as_deref().unwrap_or("not set"));
+    if changed {
+        writeln!(output, "{class} permission group is now {group}.")
     } else {
         writeln!(
             output,
-            "{} permission group is now not set.",
-            class.as_str()
+            "Nothing changed: {class} permission group is already {group}."
         )
-        .map_err(output_error)?;
     }
-    Ok(())
+    .map_err(output_error)
 }
 
 pub(super) fn run_vault_hold(args: &[OsString]) -> Result<(), CliError> {

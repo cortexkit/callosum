@@ -137,6 +137,22 @@ fn load_choices(
     }))
 }
 
+fn load_replay(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    pairing_id: &str,
+    request_id: &str,
+    expires_at: i64,
+) -> rusqlite::Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT body FROM device_access_replays
+         WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 AND request_id = ?3 AND saved_ms >= ?4",
+        rusqlite::params![peer_hex, pairing_id, request_id, expires_at],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 impl FedStore {
     /// Save the same choices with longer lists of what was switched off with a group.
     /// `false` if the stored choices aren't `before` any more. The revision stays,
@@ -180,6 +196,22 @@ impl FedStore {
             .with_conn(|conn| load_choices(conn, &peer.to_hex(), self.incarnation()))
     }
 
+    pub fn device_access_replay(
+        &self,
+        peer: PublicKey,
+        pairing_id: &str,
+        request_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.with_conn(|conn| {
+            let expires_at = sql_seq(
+                now_ms.saturating_sub(REPLAY_TTL_MS),
+                "device access expiration",
+            )?;
+            load_replay(conn, &peer.to_hex(), pairing_id, request_id, expires_at)
+        })
+    }
+
     pub fn device_access_edit(
         &self,
         peer: PublicKey,
@@ -200,13 +232,7 @@ impl FedStore {
             if loaded.pairing_id != pairing_id {
                 return Ok(DeviceAccessWrite::Conflict);
             }
-            let replay = tx.query_row(
-                "SELECT body FROM device_access_replays
-                 WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 AND request_id = ?3 AND saved_ms >= ?4",
-                rusqlite::params![peer_hex, pairing_id, request_id, expires_at],
-                |row| row.get(0),
-            ).optional()?;
-            if let Some(body) = replay {
+            if let Some(body) = load_replay(&tx, &peer_hex, pairing_id, request_id, expires_at)? {
                 return Ok(DeviceAccessWrite::Replay(body));
             }
             if loaded.revision != revision {

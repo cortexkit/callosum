@@ -18,6 +18,7 @@ use crate::{
 
 pub const SET_CLASS: &str = "callosum.roster_set_class";
 pub const SET_PROFILE: &str = "callosum.peer_set_profile";
+pub const SET_FUTURE_PROFILE: &str = "callosum.remote_pair_set_profile";
 pub const EXPOSE_EDIT: &str = "callosum.expose_edit";
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +28,8 @@ enum Request {
     Class(ClassParams),
     #[serde(rename = "callosum.peer_set_profile")]
     Profile(ProfileParams),
+    #[serde(rename = "callosum.remote_pair_set_profile")]
+    FutureProfile(FutureProfileParams),
     #[serde(rename = "callosum.expose_edit")]
     Expose(ExposeParams),
 }
@@ -49,6 +52,14 @@ struct ProfileParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FutureProfileParams {
+    class: String,
+    group: Option<String>,
+    confirm: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExposeParams {
     add: bool,
     group: String,
@@ -65,6 +76,7 @@ impl Request {
         match self {
             Self::Class(p) => p.confirm.take(),
             Self::Profile(p) => p.confirm.take(),
+            Self::FutureProfile(p) => p.confirm.take(),
             Self::Expose(p) => p.confirm.take(),
         }
     }
@@ -101,6 +113,24 @@ fn added_entries(before: &[ExposeEntry], after: &[ExposeEntry]) -> usize {
         }
     }
     added.len()
+}
+
+fn added_profile_entries(
+    policy: &fed_core::profile::Profile,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> usize {
+    let entries = |groups: &std::collections::BTreeMap<String, Vec<ExposeEntry>>,
+                   group: Option<&str>| {
+        group
+            .and_then(|group| groups.get(group))
+            .cloned()
+            .unwrap_or_default()
+    };
+    [&policy.expose_profiles, &policy.share_operations]
+        .into_iter()
+        .map(|groups| added_entries(&entries(groups, before), &entries(groups, after)))
+        .sum()
 }
 
 fn prepare(
@@ -176,13 +206,6 @@ fn prepare(
                 .iter_mut()
                 .find(|d| d.name == p.peer)
                 .ok_or_else(|| bad_request(format!("unknown peer '{}'", p.peer)))?;
-            let entries = |groups: &std::collections::BTreeMap<String, Vec<ExposeEntry>>,
-                           group: Option<&str>| {
-                group
-                    .and_then(|group| groups.get(group))
-                    .cloned()
-                    .unwrap_or_default()
-            };
             let before = device.permission_group.as_deref();
             let after = Some(p.group.as_str());
             let changed = before != after;
@@ -194,10 +217,7 @@ fn prepare(
             });
             // Sharing and exposure are separate grants even if both name the
             // same operation. Count configured grants even while a module is down.
-            let count = [&current.expose_profiles, &current.share_operations]
-                .into_iter()
-                .map(|groups| added_entries(&entries(groups, before), &entries(groups, after)))
-                .sum::<usize>();
+            let count = added_profile_entries(&current, before, after);
             if count > 0 && verified(device.public_key) {
                 edit.summary = Some(confirmation::fit_prompt(&[&name(device)], |names| {
                     format!("Give \"{}\" access to {count} more operations?", names[0])
@@ -205,6 +225,39 @@ fn prepare(
             }
             edit.subjects.push(subject(device.public_key));
             device.permission_group = Some(p.group.clone());
+        }
+        Request::FutureProfile(p) => {
+            let devices = match p.class.as_str() {
+                "phone" => "phones",
+                "app" => "desktop apps",
+                _ => return Err(bad_request("class must be phone or app")),
+            };
+            let before = state.remote_pair_groups.get(&p.class).map(String::as_str);
+            let after = p.group.as_deref();
+            edit.reply = json!({"changed": before != after, "class": p.class, "group": p.group});
+            if let Some(group) = after {
+                if !state.groups.contains_key(group) {
+                    return Err(bad_request(format!("unknown permission group '{group}'")));
+                }
+                let current = state.policy(own, class).map_err(bad_request)?;
+                let count = added_profile_entries(&current, before, after);
+                if count > 0 {
+                    let label = display_safe(group);
+                    let operation = if count == 1 {
+                        "operation"
+                    } else {
+                        "operations"
+                    };
+                    edit.summary = Some(confirmation::fit_prompt(&[&label], |names| {
+                        format!("Give {devices} that another computer adds {count} more {operation} with the \"{}\" group?", names[0])
+                    }));
+                }
+                state
+                    .remote_pair_groups
+                    .insert(p.class.clone(), group.to_owned());
+            } else {
+                state.remote_pair_groups.remove(&p.class);
+            }
         }
         Request::Expose(p) => {
             if p.share && (p.tool.is_some() || p.operation.is_none()) {
@@ -290,16 +343,28 @@ fn prepare(
                 }));
             }
             edit.reply = json!({"changed": changed, "created": created, "devices": devices});
-            if p.add && changed && !affected.is_empty() {
+            let future_devices = state
+                .remote_pair_groups
+                .values()
+                .any(|group| group == &p.group);
+            if p.add && future_devices {
+                edit.reply["used_for_future_devices"] = json!(true);
+            }
+            if p.add && changed && (!affected.is_empty() || future_devices) {
                 let group = display_safe(&p.group);
                 let grant = if p.share {
                     "1 more share-sheet operation"
                 } else {
-                    "1 more operations"
+                    "1 more operation"
+                };
+                let uses = |listed: &str| match (listed.is_empty(), future_devices) {
+                    (true, _) => "devices that another computer adds".to_owned(),
+                    (false, true) => format!("{listed} and devices that another computer adds"),
+                    (false, false) => listed.to_owned(),
                 };
                 let full = format!(
                     "Give the \"{group}\" group {grant} (used by {})?",
-                    affected.join(", ")
+                    uses(&affected.join(", "))
                 );
                 edit.summary = Some(if full.chars().count() <= confirmation::MAX_PROMPT_CHARS {
                     full
@@ -314,8 +379,9 @@ fn prepare(
                         } else {
                             format!(" and {remaining} more")
                         };
+                        let used_by = uses(&format!("{listed}{others}"));
                         format!(
-                            "Give the \"{}\" group {grant} (used by {listed}{others})?",
+                            "Give the \"{}\" group {grant} (used by {used_by})?",
                             names[0]
                         )
                     })

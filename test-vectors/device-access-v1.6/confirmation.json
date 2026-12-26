@@ -1,0 +1,144 @@
+{
+  "cases": [
+    {
+      "case": "reenable_preview",
+      "reply": {
+        "body": {
+          "also_off": [],
+          "also_on": [],
+          "asks": true,
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_preview",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "revision": 2
+        }
+      }
+    },
+    {
+      "case": "disable_preview",
+      "reply": {
+        "body": {
+          "also_off": [],
+          "also_on": [],
+          "asks": false,
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_preview",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "revision": 2
+        }
+      }
+    },
+    {
+      "case": "declined",
+      "reply": {
+        "error": {
+          "code": "fed_operator_confirmation_refused",
+          "detail": {
+            "reason": "declined"
+          },
+          "message": "You declined. No change was made."
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            },
+            {
+              "enabled": false,
+              "module": "remote",
+              "name": "future",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "declined",
+          "revision": 2
+        }
+      }
+    },
+    {
+      "case": "no_surface",
+      "reply": {
+        "error": {
+          "code": "fed_operator_confirmation_refused",
+          "detail": {
+            "reason": "unavailable"
+          },
+          "message": "This computer couldn't ask whether it's you. No change was made."
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": true,
+              "module": "remote",
+              "name": "publish",
+              "surface": "tool"
+            },
+            {
+              "enabled": false,
+              "module": "remote",
+              "name": "future",
+              "surface": "tool"
+            }
+          ],
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "no_surface",
+          "revision": 2
+        }
+      }
+    },
+    {
+      "case": "timed_out",
+      "reply": {
+        "error": {
+          "code": "fed_operator_confirmation_refused",
+          "detail": {
+            "reason": "timed_out"
+          },
+          "message": "Nobody answered the question on this computer in time. No change was made."
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_reset",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "request_id": "timed_out",
+          "revision": 3
+        }
+      }
+    }
+  ]
+}

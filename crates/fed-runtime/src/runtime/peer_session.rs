@@ -3408,10 +3408,13 @@ impl PeerSession {
         .unwrap_or_else(|_| {
             AndroidSignatureOutcome::NotVerified("verification task failed".into())
         });
-        let level = match outcome {
-            AndroidSignatureOutcome::Verified(ProofState::Accepted) => ProofLevel::Full,
-            AndroidSignatureOutcome::Verified(ProofState::Withdrawn) => ProofLevel::OffersOnly,
-            // The roster has no key in the other states.
+        match outcome {
+            AndroidSignatureOutcome::Verified(ProofState::Accepted) => {}
+            // The key stays recorded so the phone can learn why it no longer counts.
+            AndroidSignatureOutcome::Verified(ProofState::Withdrawn) => {
+                self.log_release_build("release build not verified: its proof was withdrawn");
+                return;
+            }
             AndroidSignatureOutcome::NoAttestedKey
             | AndroidSignatureOutcome::Verified(
                 ProofState::Waiting | ProofState::Refused(_) | ProofState::WaitedTooLong,
@@ -3420,18 +3423,14 @@ impl PeerSession {
                 self.log_release_build(&format!("release build not verified: {reason}"));
                 return;
             }
-        };
-        if !self.release_build.raise(level) {
+        }
+        if !self.release_build.raise(ProofLevel::Full) {
             // The stored proof changed after the check read it, and the
             // session is already closing for that.
             self.log_release_build("release build not verified: the recorded proof changed");
             return;
         }
-        self.log_release_build(if level.carries_mark() {
-            "release build verified"
-        } else {
-            "release build verified, but its proof was withdrawn: no approvals"
-        });
+        self.log_release_build("release build verified");
         self.link
             .admission
             .catalog_authority_changed

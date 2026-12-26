@@ -168,6 +168,29 @@ pub struct ModuleChange {
 }
 
 impl Change {
+    /// The label shown for the selector in the device's access page, if the
+    /// catalog still knows it.
+    pub fn selector_title<'a>(&self, catalog: &'a Catalog) -> Option<&'a str> {
+        match self {
+            Self::Operation(change) => catalog
+                .get(&change.module)?
+                .operations
+                .get(&(change.surface, change.name.clone()))?
+                .title
+                .as_deref(),
+            Self::Group(change) => Some(
+                catalog
+                    .get(&change.module)?
+                    .groups
+                    .get(&change.group)?
+                    .title
+                    .as_str(),
+            ),
+            Self::Module(change) => Some(&catalog.get(&change.module)?.display_name),
+            Self::ViewOnly(change) => Some(&catalog.get(&change.module)?.display_name),
+        }
+    }
+
     fn same_selector(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Operation(left), Self::Operation(right)) => {
@@ -740,6 +763,18 @@ pub fn evaluate<'a>(universe: &'a Universe, choices: &[Choice]) -> Access<'a> {
         unavailable: graph.unavailable,
         universe,
     }
+}
+
+pub fn newly_enabled(
+    universe: &Universe,
+    before: &[Choice],
+    after: &[Choice],
+) -> BTreeSet<Operation> {
+    let graph = Graph::new(&universe.members);
+    let before = graph.close(&graph.replay(before).on);
+    let mut after = graph.close(&graph.replay(after).on);
+    after.retain(|operation| !before.contains(operation));
+    after
 }
 
 impl Access<'_> {

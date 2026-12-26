@@ -2841,6 +2841,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device access vectors v1.5)",
         "source_path": "crates/fed-runtime/src/runtime/own_declared_operations_tests.rs",
     },
+    "test-vectors/device-access-v1.6/README.md": {
+        "sha256": "9349b5b9308f99cb28e28967c5928f47d874ac142ded67e4e9c07821f4e0bac5",
+        "source_repo": "callosum (device access vectors v1.6)",
+        "source_path": "test-vectors/device-access-v1.6/README.md",
+    },
+    "test-vectors/device-access-v1.6/SHA256SUMS": {
+        "sha256": "063e717dd38e738aded9db9fb92d70b8140cdf457aa656dc84da1e4170365612",
+        "source_repo": "callosum (device access vectors v1.6)",
+        "source_path": "test-vectors/device-access-v1.6/SHA256SUMS",
+    },
+    "test-vectors/device-access-v1.6/confirmation.json": {
+        "sha256": "0a890784d5893cd8a6adf30abf742cadb663ddfe080aaaac6174faa2202d6614",
+        "source_repo": "callosum (device access vectors v1.6)",
+        "source_path": "crates/fed-runtime/src/runtime/device_access_tests.rs:device_access_confirmation_vectors",
+    },
     "test-vectors/introduce-v1/README.md": {
         "sha256": "50aac5ae7cb8b31a17c30b780a2b533ff307d59df84b1c9ea6d0c33b19d51013",
         "source_repo": "callosum (production-generated introduce-v1 vectors)",

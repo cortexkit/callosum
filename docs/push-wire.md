@@ -2459,7 +2459,8 @@ continue to use named sharing switches.
 - `callosum.device_access_watch {fingerprint}` sends the read body as its first
   notice, then a full body whenever it changes.
 - `callosum.device_access_preview {fingerprint, revision, changes}` returns
-  `{also_on, also_off, refused}` without writing anything.
+  `{also_on, also_off, refused, asks}` without writing anything. `asks` is true
+  if this change would ask you to verify it's you.
 - `callosum.device_access_save {fingerprint, revision, request_id, changes}`
   returns `{access: <read body>, refused}`.
 - `callosum.device_access_reset {fingerprint, revision, request_id}` returns
@@ -2484,11 +2485,10 @@ A phone doesn't have to be connected for this. It counts as proven if its live
 session proved a release build, or if the proof that came with its current
 pairing is stored and accepted. So `release_build_required` means that this
 pairing never proved the genuine app, or that the proof was withdrawn. A live
-session on a withdrawn Android proof still lists the declared operations that
-it is offered. If the stored proof can't be read, the answer is
-`fed_target_unavailable`. This rule is only for these five operations: what a
-phone may call follows its session's own proof. The watch sends a new body when
-a proof is recorded or withdrawn.
+session on a withdrawn Android proof offers no declared operations. If the
+stored proof can't be read, the answer is `fed_target_unavailable`. This rule is
+only for these five operations: what a phone may call follows its session's
+own proof. The watch sends a new body when a proof is recorded or withdrawn.
 
 Each change specifies `{module}`, `{module, group}`, `{module, view_only: true}`
 or `{module, surface, name}`, plus `enabled`. Off withdraws profile grants as
@@ -2520,14 +2520,24 @@ catalog after the update.
 `{module, surface, name}`. An unresolved requirement has `surface: null`.
 `refused` entries also have a `reason`. Save applies accepted changes and
 returns the refused ones; an entirely refused save does not advance revision.
-Save and reset do not prompt. The [local access change setting](#local-access-change-setting)
-applies to saves that enable access and resets that can restore access by
-removing a saved restriction. After a successful write, reusing a request ID
-returns the first response unchanged, even if the request revision is now
-stale. Replay records are kept for 24 hours, at most 64 per device. A stale
-revision on preview or a non-replayed write returns `fed_conflict` with the
-message `this device's access changed; read it again`. Use a watched revision
-or read again; the error has no revision field.
+Save and reset ask you to verify it's you before widening access, including
+when a saved change can restore access to actions that aren't available now.
+A change that only takes access away doesn't ask. A mixed change asks once
+and names the actions it turns on, including their requirements. A reset asks
+whether to restore everything that was switched off. The
+[local access change setting](#local-access-change-setting) is checked first for
+a widening request. After a successful write, reusing a request ID returns the
+first response unchanged without another question, even with a stale revision.
+Replay records are kept for 24 hours, at most 64 per device.
+
+A stale revision on preview or a non-replayed write returns `fed_conflict`
+with the message `this device's access changed; read it again`. The write also
+returns that error without making changes if a new catalog would turn on an
+action the question didn't cover. Use a watched revision or read again; the
+error has no revision field. A decline, missing confirmation surface, or
+expired question uses [the same refusal as other trust edits](#why-a-confirmation-is-missing),
+without a typed-confirmation token. See the
+[confirmation examples](../test-vectors/device-access-v1.6/README.md).
 
 Catalog, profile, pairing and choice changes wake the watch; intermediate
 updates can coalesce. Unpair and re-pair clear choices and replay, but an old
@@ -2591,7 +2601,7 @@ the member; then the phone doesn't know.
 | `refused` | `other_app` | The key belongs to an app that isn't ours. |
 | `refused` | `invalid` | Another check failed. |
 | `refused` | `list_too_old` | The proof waited 30 days for the list. |
-| `withdrawn` | `revoked` | Accepted once, and on the list later. The phone keeps the actions that modules declare, and can't approve. |
+| `withdrawn` | `revoked` | Accepted once, and on the list later. The phone can't approve or use the actions that modules declare for phones. |
 | `none` | absent | This computer has no proof of the phone. |
 
 The way back from `refused` and `withdrawn` is an attest-only window
@@ -2769,16 +2779,21 @@ federated, even if a permission group lists them.
 - `callosum.peer_set_profile`: pass `peer` (stored name) and `group` (existing
   group name). Returns `{changed, name, fingerprint, group}`. `changed` is
   false when the daemon's device already has that group; no write is made.
+- `callosum.remote_pair_set_profile`: pass `class` (`phone` or `app`) and `group`
+  (existing group name, or `null` to clear it). Returns `{changed, class, group}`.
 - `callosum.expose_edit`: pass `add` (boolean), `group`, `module`, and one of
-  `tool` or `operation`. Returns `devices: [{name, verified}]`.
+  `tool` or `operation`. Returns `devices: [{name, verified}]`. When adding to
+  a group used for future remote pairings, it also returns `used_for_future_devices: true`.
 
 Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
 verified device to a group that adds operations asks `Give "<name>" access to
-<n> more operations?`. Exposure and sharing are counted separately. Adding an
-entry to a group used by verified devices asks `Give the "<group>" group <n>
-more operations (used by <devices>)?`. Removing operations, changing groups
-without adding access, and configuring a group for an unpaired device do not
-ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
+<n> more operations?`. Assigning a group for future remote pairings asks when
+it adds operations compared with the previous group. Exposure and sharing are
+counted separately. Adding an entry to a group used by verified devices or
+selected for future remote pairings asks `Give the "<group>" group 1 more
+operation (used by <devices>)?`. Removing operations, clearing a group,
+changing groups without adding access, and configuring a group for an unpaired
+device do not ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
 the store unchanged. A missing confirmation is refused as in [Why a confirmation
 is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses without
@@ -4084,12 +4099,13 @@ it.
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.roster_set_class` | Direct caller (`ck` commands) | Never federated |
 | `callosum.peer_set_profile` | Direct caller (`ck` commands) | Never federated |
+| `callosum.remote_pair_set_profile` | Direct caller (`ck` commands) | Never federated |
 | `callosum.expose_edit` | Direct caller (`ck` commands) | Never federated |
 | `callosum.device_access_read` | Direct caller | Never federated |
 | `callosum.device_access_watch` | Direct caller | Never federated |
 | `callosum.device_access_preview` | Direct caller | Never federated |
-| `callosum.device_access_save` | Direct caller, no prompt | Never federated |
-| `callosum.device_access_reset` | Direct caller, no prompt | Never federated |
+| `callosum.device_access_save` | Direct caller; operator confirmation when widening access | Never federated |
+| `callosum.device_access_reset` | Direct caller; operator confirmation when widening access | Never federated |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
@@ -4199,7 +4215,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
 | `callosum.presence_request_status` | None | Peers only: offered alongside `callosum.presence_answer`; a query served on that device's own session, never forwarded or re-exported |
-| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone, also one whose Android proof was withdrawn |
+| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_proof_read` | None | Peers only: every roster phone, without an exposure entry; answers about the calling phone only |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 

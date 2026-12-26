@@ -392,6 +392,8 @@ Turning a switch on asks for your approval. Turning it off doesn't.
 - A phone that proves it runs a release build also gets the app operations that
   your local modules declare. Only the computer (through the desktop app or
   `ck`), never the device the switch limits, can turn optional ones off or back on.
+  Turning actions back on or restoring defaults that give more access asks you
+  to verify it's you. Turning them off doesn't ask.
 - That phone's share sheet works by itself, too: sending a photo or a link into a
   chat needs no permission group. What counts is that the phone proved the
   genuine app when you paired it.
@@ -400,8 +402,10 @@ To change a permission group, edit it with
 `ck callosum expose add|remove --profile <group> --module <module> --tool <tool>`
 (or `--operation <operation>`), and assign a group to a device with
 `ck callosum peer set-profile --peer <name> --profile <group>`.
-The CortexKit service asks you before either command adds access for a paired device.
-Only a phone that didn't prove the genuine app when you paired it needs a
+The CortexKit service asks you before either command adds access for a paired
+device. It also asks before adding access to a group used for devices that
+another computer adds.
+A phone whose proof of the genuine app doesn't count needs a
 share-sheet list. To edit the group's list, use `--share` with
 `ck callosum expose add|remove ... --operation <operation>` (`expose show` lists
 it by group); add the operation to regular exposure first.
@@ -618,12 +622,9 @@ for everyone: it says nothing about you, your phone or this computer beyond what
 any connection shows, such as your network address. If the list can't be loaded, the
 phone is paired all the same and can approve as soon as the list is there.
 
-If a certificate of an Android phone is withdrawn later, Connected Devices
-removes the phone's approval key, and the phone can't approve anything here until
-it has proved itself again.
-
-If one of the phone's certificates is put on the list later, the phone can't
-approve any more. It can still read and write. To give it a new proof, run
+If Google withdraws one of the phone's certificates later, Connected Devices
+removes the phone's approval key. The phone can't approve or use actions that
+modules offer to phones, but it stays paired. To give it a new proof, run
 `ck callosum pair --qr --attest <fingerprint>` and scan the code with the phone.
 
 ### What it stores and where
@@ -655,7 +656,10 @@ effect:
   `pair --computer`, and confirming a remote pairing;
 - recording a verified phone release build with `pair --qr --attest`;
 - setting a missing device class with `roster set-class`;
-- adding access for a verified device with `expose add` or `peer set-profile`;
+- adding access for a verified device with `expose add` or `peer set-profile`,
+  or turning actions back on for a phone or app;
+- adding access for devices that another computer will add with `expose add`
+  or `remote-pair set-profile`;
 - turning a sharing switch on;
 - approving a new device joining your account;
 - letting another computer add phones or desktop apps to this one
@@ -964,7 +968,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>)`:
   adds an entry to a permission group, or removes one. `add` creates a group
   if it doesn't exist. The CortexKit service asks before adding access for verified
-  devices. Removing the last entry leaves the group empty.
+  devices or devices that another computer will add. Removing the last entry
+  leaves the group empty.
 - `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --add-classes <class,…> | --off]`:
   lets a paired computer add phones, desktop apps and your other computers to this
   one, or only the classes you name. `--add-classes` keeps what you allowed before.
@@ -975,7 +980,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   add to another computer and the groups used for remote pairings to this one.
 - `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear)`:
   chooses the permission group used when this computer receives a remote
-  pairing of that class. Clearing it disables remote pairing for that class.
+  pairing of that class. To choose a group that gives more access, verify it's
+  you. Clearing it disables remote pairing for that class and doesn't ask.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
 - `ck callosum remote-pair add-all <device>`: adds a phone or desktop app that's

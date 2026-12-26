@@ -6,10 +6,12 @@ use crate::device_access::{
 use crate::sharing::error;
 use crate::store::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite, StoredPairingProof};
 use crate::subc::{PhoneAudience, PhoneOperationSurface};
+use crate::trust_confirmation as confirmation;
 use fed_core::catalog::{WireExecutionMode, WireOpKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use subc_client_rs::{HandlerOutcome, RequestCtx};
+use std::future::Future;
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
 use subc_protocol::Principal;
 
 #[cfg(test)]
@@ -416,6 +418,192 @@ impl Target {
     }
 }
 
+#[derive(Default)]
+struct Widening {
+    enabled: BTreeMap<Operation, String>,
+    future: Vec<(model::Change, Option<String>)>,
+    resets_restrictions: bool,
+}
+
+impl Widening {
+    fn asks(&self) -> bool {
+        !self.enabled.is_empty() || !self.future.is_empty() || self.resets_restrictions
+    }
+
+    fn covers(&self, actual: &Self) -> bool {
+        actual
+            .enabled
+            .iter()
+            .all(|(op, title)| self.enabled.get(op) == Some(title))
+            && actual
+                .future
+                .iter()
+                .all(|change| self.future.contains(change))
+            && (!actual.resets_restrictions || self.resets_restrictions)
+    }
+
+    fn summary(&self, name: &str, fingerprint: &str, reset: bool) -> Option<String> {
+        if !self.asks() {
+            return None;
+        }
+        let name = fed_core::pairing::display_safe(name);
+        let name = if name.is_empty() { fingerprint } else { &name };
+        if reset {
+            let count = self.enabled.len();
+            return Some(confirmation::fit_prompt(&[name], |names| {
+                let question = format!(
+                    "Give \"{}\" back everything that was switched off here",
+                    names[0]
+                );
+                let count = match count {
+                    0 => String::new(),
+                    1 => " (1 action)".to_owned(),
+                    _ => format!(" ({count} actions)"),
+                };
+                if question.chars().count() + count.len() < confirmation::MAX_PROMPT_CHARS {
+                    format!("{question}{count}?")
+                } else {
+                    format!("{question}?")
+                }
+            }));
+        }
+        let future_only = self.enabled.is_empty();
+        let titles: Vec<&str> = if future_only {
+            self.future
+                .iter()
+                .filter_map(|(_, title)| title.as_deref())
+                .collect()
+        } else {
+            self.enabled.values().map(String::as_str).collect()
+        };
+        let mut names = vec![name];
+        names.extend(titles.iter().take(2).copied());
+        let more = match titles.len().saturating_sub(2) {
+            0 => String::new(),
+            count => format!(" and {count} more"),
+        };
+        Some(confirmation::fit_prompt(&names, |names| {
+            let name = &names[0];
+            let listed = names[1..].join(", ");
+            if future_only && listed.is_empty() {
+                format!("Let \"{name}\" use these actions here when they become available?")
+            } else if future_only {
+                format!("Let \"{name}\" use these actions here when they become available: {listed}{more}?")
+            } else {
+                format!("Let \"{name}\" do this again here: {listed}{more}?")
+            }
+        }))
+    }
+}
+
+struct EditPlan {
+    edit: DeviceAccessEdit,
+    choices: Vec<model::Choice>,
+    refused: Vec<model::Refusal>,
+    widening: Widening,
+}
+
+impl EditPlan {
+    fn new(
+        universe: &model::Universe,
+        previous: &[model::Choice],
+        changes: Option<&[model::Change]>,
+    ) -> Self {
+        if let Some(changes) = changes {
+            return Self::save(
+                universe,
+                previous,
+                model::preview(universe, previous, changes),
+            );
+        }
+        Self {
+            edit: DeviceAccessEdit::Reset,
+            choices: Vec::new(),
+            refused: Vec::new(),
+            widening: Widening {
+                enabled: Self::enabled(universe, previous, &[]),
+                // Reset can restore access even for a module that is absent today.
+                resets_restrictions: previous
+                    .iter()
+                    .any(|choice| !choice.change.enables_operations()),
+                ..Widening::default()
+            },
+        }
+    }
+
+    fn save(
+        universe: &model::Universe,
+        previous: &[model::Choice],
+        preview: model::Preview,
+    ) -> Self {
+        let next = model::merge_choices(previous, preview.choices);
+        let keep = previous
+            .iter()
+            .zip(&next)
+            .take_while(|(old, new)| old == new)
+            .count();
+        let edit = if next == previous {
+            DeviceAccessEdit::Unchanged
+        } else {
+            DeviceAccessEdit::ReplaceTail {
+                keep,
+                choices: next[keep..].to_vec(),
+            }
+        };
+        let future = next[keep..]
+            .iter()
+            .map(|choice| &choice.change)
+            .filter(|change| change.enables_operations())
+            .map(|change| {
+                let title = change
+                    .selector_title(&universe.catalog)
+                    .map(fed_core::pairing::display_safe)
+                    .filter(|title| !title.is_empty());
+                (change.clone(), title)
+            })
+            .collect();
+        Self {
+            edit,
+            refused: preview.refused,
+            widening: Widening {
+                enabled: Self::enabled(universe, previous, &next),
+                future,
+                ..Widening::default()
+            },
+            choices: next,
+        }
+    }
+
+    fn enabled(
+        universe: &model::Universe,
+        previous: &[model::Choice],
+        next: &[model::Choice],
+    ) -> BTreeMap<Operation, String> {
+        model::newly_enabled(universe, previous, next)
+            .into_iter()
+            .map(|operation| {
+                let title = universe.members[&operation]
+                    .facts
+                    .title
+                    .as_deref()
+                    .map(fed_core::pairing::display_safe)
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| fed_core::pairing::display_safe(&operation.name));
+                (operation, title)
+            })
+            .collect()
+    }
+}
+
+enum Prepared {
+    Replay(Vec<u8>),
+    Change {
+        pairing_id: String,
+        widening: Widening,
+        summary: Option<String>,
+    },
+}
+
 impl RendezvousRuntime {
     fn device_access_key(&self, fingerprint: &str) -> Option<PublicKey> {
         self.shared
@@ -488,9 +676,9 @@ impl RendezvousRuntime {
             // proof that came with its pairing says what it will be offered.
             match self.shared.health.proof_level(key) {
                 ProofLevel::Full => ProofLevel::Full,
-                live => match store.pairing_proof(key).map_err(|_| unavailable())? {
+                _ => match store.pairing_proof(key).map_err(|_| unavailable())? {
                     StoredPairingProof::Accepted(_) => ProofLevel::Full,
-                    StoredPairingProof::Waiting | StoredPairingProof::Absent => live,
+                    StoredPairingProof::Waiting | StoredPairingProof::Absent => ProofLevel::None,
                 },
             }
         } else {
@@ -527,23 +715,65 @@ impl RendezvousRuntime {
             return Err(conflict());
         }
         let universe = target.universe(&self.shared.sharing.access_catalog());
-        Ok(json!(model::preview(
-            &universe,
-            &target.saved.choices,
-            &params.changes
-        )))
+        let preview = model::preview(&universe, &target.saved.choices, &params.changes);
+        let mut reply = json!(preview);
+        reply["asks"] = EditPlan::save(&universe, &target.saved.choices, preview)
+            .widening
+            .asks()
+            .into();
+        Ok(reply)
+    }
+
+    fn prepare_device_access(
+        &self,
+        key: PublicKey,
+        params: &WriteParams,
+        allow_widening: bool,
+    ) -> Result<Prepared, HandlerOutcome> {
+        let target = self.device_access_target(key)?;
+        let universe = target.universe(&self.shared.sharing.access_catalog());
+        let plan = EditPlan::new(&universe, &target.saved.choices, params.changes.as_deref());
+        if !allow_widening && plan.widening.asks() {
+            return Err(crate::settings::app_only_refusal());
+        }
+        let replay = self
+            .shared
+            .store
+            .device_access_replay(
+                key,
+                &target.saved.pairing_id,
+                &params.request_id,
+                unix_now_ms(),
+            )
+            .map_err(|_| unavailable())?;
+        if let Some(body) = replay {
+            return Ok(Prepared::Replay(body));
+        }
+        if target.saved.revision != params.revision {
+            return Err(conflict());
+        }
+        let summary =
+            plan.widening
+                .summary(&target.name, &target.fingerprint, params.changes.is_none());
+        Ok(Prepared::Change {
+            pairing_id: target.saved.pairing_id,
+            widening: plan.widening,
+            summary,
+        })
     }
 
     fn write_device_access(
         &self,
         key: PublicKey,
-        revision: u64,
-        request_id: &str,
-        changes: Option<&[model::Change]>,
-        allow_widening: bool,
+        params: &WriteParams,
+        pairing_id: &str,
+        approved: &Widening,
     ) -> Result<Vec<u8>, HandlerOutcome> {
         let mut target = self.device_access_target(key)?;
-        target.saved.revision = revision;
+        if target.saved.pairing_id != pairing_id {
+            return Err(conflict());
+        }
+        target.saved.revision = params.revision;
         let result = self
             .shared
             .sharing
@@ -551,60 +781,28 @@ impl RendezvousRuntime {
                 &self.shared.store,
                 key,
                 &target.saved,
-                request_id,
+                &params.request_id,
                 |catalog, previous| {
                     let universe = target.universe(catalog);
-                    let (edit, access, refused) = if let Some(changes) = changes {
-                        let preview = model::preview(&universe, previous, changes);
-                        // A saved enable can affect operations declared later, too.
-                        let enables = preview
-                            .choices
-                            .iter()
-                            .any(|choice| choice.change.enables_operations());
-                        let next = model::merge_choices(previous, preview.choices);
-                        let changed = next != previous;
-                        if changed && enables && !allow_widening {
-                            return None;
-                        }
-                        let access = target.access(&universe, revision + u64::from(changed), &next);
-                        let edit = if changed {
-                            let keep = previous
-                                .iter()
-                                .zip(&next)
-                                .take_while(|(old, new)| old == new)
-                                .count();
-                            DeviceAccessEdit::ReplaceTail {
-                                keep,
-                                choices: next[keep..].to_vec(),
-                            }
-                        } else {
-                            DeviceAccessEdit::Unchanged
-                        };
-                        (edit, access, preview.refused)
-                    } else {
-                        // The declared defaults are on. Reset can remove a
-                        // restriction even when its module is currently absent.
-                        if !allow_widening
-                            && previous
-                                .iter()
-                                .any(|choice| !choice.change.enables_operations())
-                        {
-                            return None;
-                        }
-                        (
-                            DeviceAccessEdit::Reset,
-                            target.access(&universe, revision + 1, &[]),
-                            Vec::new(),
-                        )
-                    };
-                    Some((edit, bytes(&json!({"access": access, "refused": refused}))))
+                    let plan = EditPlan::new(&universe, previous, params.changes.as_deref());
+                    // Catalogs can change without advancing this device's revision.
+                    // Compare while the catalog and writer are both locked.
+                    if !approved.covers(&plan.widening) {
+                        return None;
+                    }
+                    let revision = params.revision
+                        + u64::from(!matches!(plan.edit, DeviceAccessEdit::Unchanged));
+                    let access = target.access(&universe, revision, &plan.choices);
+                    Some((
+                        plan.edit,
+                        bytes(&json!({"access": access, "refused": plan.refused})),
+                    ))
                 },
             )
             .map_err(|_| unavailable())?;
         match result {
             DeviceAccessWrite::NoPairing => Err(not_paired()),
-            DeviceAccessWrite::Conflict => Err(conflict()),
-            DeviceAccessWrite::Refused => Err(crate::settings::app_only_refusal()),
+            DeviceAccessWrite::Conflict | DeviceAccessWrite::Refused => Err(conflict()),
             DeviceAccessWrite::Replay(body) | DeviceAccessWrite::Saved { body, .. } => Ok(body),
         }
     }
@@ -639,6 +837,12 @@ struct ResetParams {
     fingerprint: String,
     revision: u64,
     request_id: String,
+}
+
+struct WriteParams {
+    revision: u64,
+    request_id: String,
+    changes: Option<Vec<model::Change>>,
 }
 
 fn validate_caller(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
@@ -686,19 +890,65 @@ pub async fn handle_value(
     caller: Option<&Principal>,
     value: &Value,
     allow_widening: bool,
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
 ) -> HandlerOutcome {
-    match unary(runtime, caller, value, allow_widening).await {
+    let route = ctx.route_handle();
+    handle_with(
+        runtime,
+        caller,
+        value,
+        allow_widening,
+        |summary| async move {
+            let handle = handle.ok_or(OperatorConfirmError::PresenceUnavailable)?;
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+                answer = handle.confirm_enrollment(&summary, &route) => answer,
+            }
+        },
+    )
+    .await
+}
+
+async fn handle_with<F, Fut>(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    allow_widening: bool,
+    operator: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    match unary(runtime, caller, value, allow_widening, operator).await {
         Ok(body) => HandlerOutcome::Response(body),
         Err(error) => error,
     }
 }
 
-async fn unary(
+#[cfg(test)]
+pub(super) async fn handle_with_test_approval(
     runtime: Option<&Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
     value: &Value,
     allow_widening: bool,
-) -> Result<Vec<u8>, HandlerOutcome> {
+) -> HandlerOutcome {
+    handle_with(runtime, caller, value, allow_widening, |_| async { Ok(()) }).await
+}
+
+async fn unary<F, Fut>(
+    runtime: Option<&Arc<RendezvousRuntime>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    allow_widening: bool,
+    operator: F,
+) -> Result<Vec<u8>, HandlerOutcome>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
     validate_caller(caller)?;
     let runtime = runtime.cloned().ok_or_else(not_ready)?;
     let (fingerprint, revision, request_id, changes) = match value["method"].as_str() {
@@ -743,18 +993,35 @@ async fn unary(
     let key = runtime
         .device_access_key(&fingerprint)
         .ok_or_else(not_paired)?;
+    let params = Arc::new(WriteParams {
+        revision,
+        request_id,
+        changes,
+    });
+    let prepared = run_blocking("device access confirmation preview", {
+        let runtime = Arc::clone(&runtime);
+        let params = Arc::clone(&params);
+        move || runtime.prepare_device_access(key, &params, allow_widening)
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    let (pairing_id, widening, summary) = match prepared {
+        Prepared::Replay(body) => return Ok(body),
+        Prepared::Change {
+            pairing_id,
+            widening,
+            summary,
+        } => (pairing_id, widening, summary),
+    };
+    if let Some(summary) = summary {
+        operator(summary)
+            .await
+            .map_err(|refusal| confirmation::refused(&refusal, confirmation::NO_CHANGE))?;
+    }
     runtime
         .run_peer_publication(key, "device access edit", {
             let runtime = Arc::clone(&runtime);
-            move || {
-                runtime.write_device_access(
-                    key,
-                    revision,
-                    &request_id,
-                    changes.as_deref(),
-                    allow_widening,
-                )
-            }
+            move || runtime.write_device_access(key, &params, &pairing_id, &widening)
         })
         .await
         .map_err(|_| unavailable())?

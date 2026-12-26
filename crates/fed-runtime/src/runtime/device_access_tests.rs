@@ -178,11 +178,12 @@ impl Fixture {
 
     async fn call(&mut self, label: &str, method: &str, params: Value) -> Value {
         let request = self.request(method, params);
-        let output = handle_value(
+        let output = handle_with(
             Some(&self.inventory.runtime),
             Some(&Principal::Direct),
             &request,
             true,
+            |_| async { Ok(()) },
         )
         .await;
         let reply = match output {
@@ -194,8 +195,15 @@ impl Fixture {
             }
             other => panic!("unexpected outcome: {other:?}"),
         };
+        let mut published = reply.clone();
+        // The published examples predate the preview's new confirmation hint.
+        if method == PREVIEW {
+            if let Some(body) = published.get_mut("body").and_then(Value::as_object_mut) {
+                body.remove("asks");
+            }
+        }
         self.cases
-            .push(json!({"case":label,"request":request,"reply":reply}));
+            .push(json!({"case":label,"request":request,"reply":published}));
         reply
     }
 
@@ -248,6 +256,199 @@ fn operation(name: &str, enabled: bool) -> Value {
     json!({"module":"remote","surface":"tool","name":name,"enabled":enabled})
 }
 
+fn access_outcome(outcome: HandlerOutcome) -> Value {
+    match outcome {
+        HandlerOutcome::Response(body) => {
+            json!({"body": serde_json::from_slice::<Value>(&body).unwrap()})
+        }
+        HandlerOutcome::Error { code, message } => json!({"error":{"code":code,"message":message}}),
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => json!({"error":{"code":code,"message":message,"detail":detail}}),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+fn unexpected_prompt(summary: String) -> std::future::Ready<Result<(), OperatorConfirmError>> {
+    panic!("unexpected question: {summary}")
+}
+
+#[tokio::test]
+async fn device_access_confirmation_vectors() {
+    let f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    f.install(false);
+    let runtime = &f.inventory.runtime;
+    let direct = Some(&Principal::Direct);
+    let off = f.request(
+        SAVE,
+        json!({"revision":f.revision(),"request_id":"off","changes":[operation("publish",false)]}),
+    );
+    assert!(matches!(
+        handle_with(Some(runtime), direct, &off, true, unexpected_prompt).await,
+        HandlerOutcome::Response(_)
+    ));
+    let revision = f.revision();
+    let mut cases = Vec::new();
+    for (enabled, label) in [(true, "reenable_preview"), (false, "disable_preview")] {
+        let request = f.request(
+            PREVIEW,
+            json!({"revision":revision,"changes":[operation("publish",enabled)]}),
+        );
+        let reply = access_outcome(
+            handle_with(Some(runtime), direct, &request, true, unexpected_prompt).await,
+        );
+        assert_eq!(reply["body"]["asks"], enabled);
+        cases.push(json!({"case":label,"request":request,"reply":reply}));
+    }
+    let changes = [operation("publish", true), operation("future", false)];
+    let enable = |request_id| {
+        f.request(
+            SAVE,
+            json!({"revision":revision,"request_id":request_id,"changes":changes}),
+        )
+    };
+    for (label, refusal, reason) in [
+        ("declined", OperatorConfirmError::Declined, "declined"),
+        (
+            "no_surface",
+            OperatorConfirmError::PresenceUnavailable,
+            "unavailable",
+        ),
+    ] {
+        let request = enable(label);
+        let reply = access_outcome(
+            handle_with(Some(runtime), direct, &request, true, |summary| {
+                assert_eq!(summary, "Let \"phone\" do this again here: Publish notes?");
+                std::future::ready(Err(refusal))
+            })
+            .await,
+        );
+        assert_eq!(reply["error"]["code"], confirmation::REFUSED);
+        assert_eq!(reply["error"]["detail"]["reason"], reason);
+        assert_eq!(f.revision(), revision);
+        cases.push(json!({"case":label,"request":request,"reply":reply}));
+    }
+    let request = enable("declined");
+    let approved = access_outcome(
+        handle_with(Some(runtime), direct, &request, true, |summary| {
+            assert_eq!(summary, "Let \"phone\" do this again here: Publish notes?");
+            std::future::ready(Ok(()))
+        })
+        .await,
+    );
+    assert_eq!(row(&approved["body"]["access"], "publish")["state"], "on");
+    assert_eq!(row(&approved["body"]["access"], "future")["state"], "off");
+    let replay =
+        access_outcome(handle_with(Some(runtime), direct, &request, true, unexpected_prompt).await);
+    assert_eq!(replay, approved);
+    assert_eq!(f.revision(), revision + 1);
+
+    let reset = f.request(
+        RESET,
+        json!({"revision": f.revision(), "request_id":"timed_out"}),
+    );
+    let timed_out = access_outcome(
+        handle_with(Some(runtime), direct, &reset, true, |summary| {
+            assert_eq!(
+                summary,
+                "Give \"phone\" back everything that was switched off here (1 action)?"
+            );
+            std::future::ready(Err(OperatorConfirmError::PresenceTimedOut))
+        })
+        .await,
+    );
+    assert_eq!(timed_out["error"]["code"], confirmation::REFUSED);
+    assert_eq!(timed_out["error"]["detail"]["reason"], "timed_out");
+    assert_eq!(f.revision(), revision + 1);
+    cases.push(json!({"case":"timed_out","request":reset,"reply":timed_out}));
+    let approved = access_outcome(
+        handle_with(Some(runtime), direct, &reset, true, |summary| {
+            assert_eq!(
+                summary,
+                "Give \"phone\" back everything that was switched off here (1 action)?"
+            );
+            std::future::ready(Ok(()))
+        })
+        .await,
+    );
+    assert_eq!(row(&approved["body"]["access"], "future")["state"], "on");
+
+    let future = f.request(SAVE, json!({"revision":f.revision(),"request_id":"future-module","changes":[{"module":"later","enabled":true}]}));
+    let refused = access_outcome(
+        handle_with(Some(runtime), direct, &future, true, |summary| {
+            assert_eq!(
+                summary,
+                "Let \"phone\" use these actions here when they become available?"
+            );
+            std::future::ready(Err(OperatorConfirmError::Declined))
+        })
+        .await,
+    );
+    assert_eq!(refused["error"]["code"], confirmation::REFUSED);
+    assert_eq!(f.revision(), revision + 2);
+    let approved = handle_with(Some(runtime), direct, &future, true, |_| async { Ok(()) }).await;
+    assert!(
+        matches!(approved, HandlerOutcome::Response(_)),
+        "{approved:?}"
+    );
+    vector_file("1.6", "confirmation", cases);
+}
+
+#[tokio::test]
+async fn device_access_confirmation_cannot_widen_against_a_changed_catalog_or_revision() {
+    let mut f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    f.install(false);
+    f.save(
+        "off",
+        vec![operation("publish", false), operation("future", false)],
+    )
+    .await;
+    let revision = f.revision();
+    let request = f.request(
+        SAVE,
+        json!({"revision":revision,"request_id":"on","changes":[operation("publish",true)]}),
+    );
+    let runtime = &f.inventory.runtime;
+    let direct = Some(&Principal::Direct);
+    let reply = access_outcome(
+        handle_with(Some(runtime), direct, &request, true, |summary| {
+            assert_eq!(summary, "Let \"phone\" do this again here: Publish notes?");
+            // Write notes has a new requirement. Enabling Publish notes now also
+            // enables Read drafts, which this question never named.
+            f.install(true);
+            std::future::ready(Ok(()))
+        })
+        .await,
+    );
+    assert_eq!(reply["error"]["code"], "fed_conflict");
+    assert_eq!(f.revision(), revision);
+    f.install(false);
+
+    let other = f.request(
+        SAVE,
+        json!({"revision":revision,"request_id":"other","changes":[operation("read",false)]}),
+    );
+    let reply = access_outcome(
+        handle_with(Some(runtime), direct, &request, true, |_| async {
+            assert!(matches!(
+                handle_with(Some(runtime), direct, &other, true, unexpected_prompt).await,
+                HandlerOutcome::Response(_)
+            ));
+            Ok(())
+        })
+        .await,
+    );
+    assert_eq!(reply["error"]["code"], "fed_conflict");
+    assert_eq!(f.revision(), revision + 1);
+    let reply =
+        access_outcome(handle_with(Some(runtime), direct, &request, true, unexpected_prompt).await);
+    assert_eq!(reply["error"]["code"], "fed_conflict");
+}
+
 #[tokio::test]
 async fn device_access_app_only_gates_enables_and_reset_without_changing_revision_on_refusal() {
     let f = Fixture::new();
@@ -264,7 +465,22 @@ async fn device_access_app_only_gates_enables_and_reset_without_changing_revisio
             .access()
             .access_changes_from
             .allows_widening(from_app);
-        async move { handle_value(Some(runtime), Some(&Principal::Direct), &value, allowed).await }
+        async move {
+            handle_with(
+                Some(runtime),
+                Some(&Principal::Direct),
+                &value,
+                allowed,
+                |_| async {
+                    assert!(
+                        from_app,
+                        "the app-only setting must refuse before prompting"
+                    );
+                    Ok(())
+                },
+            )
+            .await
+        }
     };
     let reply = call(SAVE, json!({"revision": f.revision(), "request_id":"off", "changes":[operation("publish", false)]}), false).await;
     let HandlerOutcome::Response(body) = reply else {
@@ -303,6 +519,14 @@ async fn device_access_app_only_gates_enables_and_reset_without_changing_revisio
     assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
     let reply = call(SAVE, json!({"revision":f.revision(),"request_id":"enable","changes":[operation("publish", true)]}), true).await;
     assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
+    let enabled = access_outcome(reply);
+    let used_revision = f.revision() - 1;
+    let reply = call(SAVE, json!({"revision":f.revision(),"request_id":"off-once-more","changes":[operation("publish",false)]}), false).await;
+    assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
+    let request = json!({"revision":used_revision,"request_id":"enable","changes":[operation("publish",true)]});
+    let refused = call(SAVE, request.clone(), false).await;
+    assert_eq!(access_outcome(refused)["error"]["code"], "fed_app_only");
+    assert_eq!(access_outcome(call(SAVE, request, true).await), enabled);
 }
 
 fn operation_ref(name: &str) -> Value {
@@ -1028,15 +1252,15 @@ async fn device_access_of_a_phone_that_is_away_follows_its_pairings_proof() {
     }
 }
 
-/// What a session proved with a key that is withdrawn now stays as it is.
+/// An offers-only level is used on share routes, not as ordinary phone proof.
 #[tokio::test]
-async fn device_access_keeps_the_offers_of_a_live_session_with_a_withdrawn_proof() {
+async fn device_access_does_not_count_an_offers_only_level_as_phone_proof() {
     let mut f = Fixture::new();
     f.install(false);
     f.record_android();
     f.withdraw_android();
     assert!(f.proof.raise(ProofLevel::OffersOnly));
-    assert_offered(&f.read("live").await, true, "live session");
+    assert_offered(&f.read("live").await, false, "live session");
     f.proof = Arc::default();
     assert_offered(&f.read("away").await, false, "away");
 }
@@ -1196,11 +1420,12 @@ impl FolderBrowseFixture {
 
     async fn call(&mut self, label: &str, method: &str, params: Value) -> Value {
         let request = self.request(method, params);
-        let output = handle_value(
+        let output = handle_with(
             Some(&self.inventory.runtime),
             Some(&Principal::Direct),
             &request,
             true,
+            |_| async { Ok(()) },
         )
         .await;
         let reply = match output {
@@ -1212,8 +1437,14 @@ impl FolderBrowseFixture {
             }
             other => panic!("unexpected outcome: {other:?}"),
         };
+        let mut published = reply.clone();
+        if method == PREVIEW {
+            if let Some(body) = published.get_mut("body").and_then(Value::as_object_mut) {
+                body.remove("asks");
+            }
+        }
         self.cases
-            .push(json!({"case":label,"request":request,"reply":reply}));
+            .push(json!({"case":label,"request":request,"reply":published}));
         reply
     }
 
