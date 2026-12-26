@@ -41,10 +41,13 @@ rusqlite = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 
 [dev-dependencies]
-# Turns the fault points and test helpers on for this crate's own tests.
-fed-store = { path = ".", features = ["fault-hooks"] }
 cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
 cortexkit-fleet-records = { version = "=0.2.6", features = ["test-vectors"] }
 base64 = { workspace = true }
 p256 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+# Turns the fault points and test helpers on for this crate's own tests. The cfg is
+# explained at the end of fed-module's Cargo.toml.
+[target.'cfg(not(library_tests_only))'.dev-dependencies]
+fed-store = { path = ".", features = ["fault-hooks"] }

@@ -40,6 +40,7 @@ aws-lc-rs = { version = "1.19", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
 
-[dev-dependencies]
-# Turns the test helpers on for this crate's own tests.
+# Turns the test helpers on for this crate's own tests. The cfg is
+# explained at the end of fed-module's Cargo.toml.
+[target.'cfg(not(library_tests_only))'.dev-dependencies]
 fed-base = { path = ".", features = ["fault-hooks"] }

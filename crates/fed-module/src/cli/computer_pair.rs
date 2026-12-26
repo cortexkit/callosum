@@ -41,18 +41,40 @@ pub(super) fn ops_error((code, message): (String, String)) -> CliError {
     CliError::new(EXIT_FAILURE, refusal_text(&code, &message))
 }
 
-/// Pick the computer the operator named: an exact fingerprint, or a
-/// registry name naming exactly one available computer. Returns its
-/// fingerprint and the name to show.
-fn choose(devices: &Value, wanted: &str) -> Result<(String, String), CliError> {
-    let devices = devices["devices"].as_array().cloned().unwrap_or_default();
-    let matches: Vec<&Value> = devices
-        .iter()
+/// The devices of the list that `wanted` names, by fingerprint or by name.
+fn named<'a>(devices: &'a Value, wanted: &str) -> Vec<&'a Value> {
+    devices["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
         .filter(|device| {
             device["fingerprint"].as_str() == Some(wanted)
                 || device["name"].as_str() == Some(wanted)
         })
-        .collect();
+        .collect()
+}
+
+/// The fingerprint of the device that this computer keeps under the name
+/// `wanted`, if the account's list has it, too. That name can differ from the
+/// one in the account: of several computers with the same name, all but the
+/// first get a number behind it here, and other commands show it like that.
+async fn named_here(ops: &impl PairOps, candidates: &Value, wanted: &str) -> Option<String> {
+    let devices = ops
+        .call("callosum.devices_read", serde_json::json!({}))
+        .await
+        .ok()?;
+    let [device] = named(&devices, wanted)[..] else {
+        return None;
+    };
+    let fingerprint = device["fingerprint"].as_str()?;
+    (!named(candidates, fingerprint).is_empty()).then(|| fingerprint.to_owned())
+}
+
+/// Pick the computer the operator named: an exact fingerprint, or a
+/// registry name naming exactly one available computer. Returns its
+/// fingerprint and the name to show.
+fn choose(devices: &Value, wanted: &str) -> Result<(String, String), CliError> {
+    let matches = named(devices, wanted);
     match matches.as_slice() {
         [] => Err(CliError::usage(format!(
             "no computer named {wanted:?} is in the account's device list"
@@ -143,7 +165,12 @@ pub(crate) async fn pair_computer(
             "waiting for your account's device list; enroll and let Connected Devices read the list first",
         ));
     }
-    let (fingerprint, name) = choose(&candidates, wanted)?;
+    let here = if named(&candidates, wanted).is_empty() {
+        named_here(ops, &candidates, wanted).await
+    } else {
+        None
+    };
+    let (fingerprint, name) = choose(&candidates, here.as_deref().unwrap_or(wanted))?;
     // What pairing turns on by itself, by label; the same for every candidate.
     let automatic_shares = candidates["automatic_shares"]
         .as_array()

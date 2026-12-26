@@ -498,7 +498,12 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
 
     let pure_route = route_open(&mut consumer, &fed_id, 30_000, READ_TIMEOUT).await;
     let pure = tool_call(&mut consumer, pure_route, 30_001, "write", READ_TIMEOUT).await;
-    assert_eq!(pure.header.ty, FrameType::Response);
+    assert_eq!(
+        pure.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&pure.body)
+    );
     assert_eq!(
         count_origin_send_log_rows(&rig.origin.rig, "modeflip"),
         0,

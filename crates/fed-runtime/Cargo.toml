@@ -84,8 +84,6 @@ netlink-packet-route = "0.17.1"
 winnet = { path = "../winnet" }
 
 [dev-dependencies]
-# Turns the fault points and test helpers on for this crate's own tests.
-fed-runtime = { path = ".", features = ["fault-hooks"] }
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-fleet-records = { version = "=0.2.6", features = ["test-vectors"] }
 subc-config = "0.2"
@@ -97,3 +95,8 @@ rusqlite = { workspace = true, features = ["hooks"] }
 tokio = { workspace = true, features = ["process", "test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 subc-client-rs = { workspace = true, features = ["test-support"] }
+
+# Turns the fault points and test helpers on for this crate's own tests. The cfg is
+# explained at the end of fed-module's Cargo.toml.
+[target.'cfg(not(library_tests_only))'.dev-dependencies]
+fed-runtime = { path = ".", features = ["fault-hooks"] }

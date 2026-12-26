@@ -475,7 +475,8 @@ fn removal_needs_sign_in(fingerprint: &str, rotate_token: bool) -> String {
   ck callosum devices remove {fingerprint}{rotate} --account-file sign-in.txt
 
 The first command signs in with GitHub. For another way, add --method google, apple, passkey
-or email. Without a browser on this computer, add --paste. Delete the file afterwards."
+or email. On a computer without a browser, add --no-browser and open the printed link on
+another device. Delete the file afterwards."
     )
 }
 

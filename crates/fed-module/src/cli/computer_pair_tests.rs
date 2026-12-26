@@ -773,6 +773,56 @@ async fn pair_computer_leaves_out_the_recovery_once_the_other_computer_connects(
     }
 }
 
+/// Other commands show a computer by the name that it has here. Typed into this
+/// one, it finds the same computer, unless the account doesn't have it any more.
+#[tokio::test(start_paused = true)]
+async fn pair_computer_accepts_the_name_that_a_computer_has_here() {
+    let first = "9f72ea0cf49536e3c66c787f705186df";
+    let second = "02d449a31fbb267c8f352e9968a79e3e";
+    let in_account = |fingerprint: &str| {
+        serde_json::json!({"fingerprint": fingerprint, "name": "server", "platform": "linux",
+            "state": "available"})
+    };
+    for (account, found) in [
+        (vec![in_account(first), in_account(second)], true),
+        (vec![in_account(first)], false),
+    ] {
+        let ops = Inventories {
+            ops: FakeOps::new(vec![
+                serde_json::json!({"state": "code", "code": "082 917"}),
+                serde_json::json!({"state": "paired", "name": "server"}),
+            ])
+            .with_devices(Value::Array(account)),
+            replies: Mutex::new(vec![Ok(serde_json::json!({"devices": [
+                {"fingerprint": first, "name": "server"},
+                {"fingerprint": second, "name": "server-2", "tunnel": "established"},
+            ]}))]),
+        };
+        let (sender, answers) = tokio::sync::mpsc::channel(1);
+        sender.send("y\n".to_string()).await.unwrap();
+        let result = pair_computer(
+            &ops,
+            "server-2",
+            Some(true),
+            &mut TypedLines::Channel(answers),
+            &mut Vec::new(),
+        )
+        .await;
+        let calls = ops.ops.calls.lock().unwrap().clone();
+        let opened = calls
+            .iter()
+            .find(|(method, _)| method == "callosum.pairing_computer_open");
+        if found {
+            assert!(result.unwrap());
+            assert_eq!(opened.unwrap().1["fingerprint"], second);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no computer named \"server-2\""), "{error}");
+            assert!(opened.is_none());
+        }
+    }
+}
+
 /// Each computer picks itself as the hub while it's alone, so the first pairing
 /// is where a person meets the question which one to keep.
 #[tokio::test(start_paused = true)]
