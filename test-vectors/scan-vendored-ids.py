@@ -741,12 +741,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-runtime/src/remote_providers_tests.rs",
     },
     "test-vectors/remote-providers-v1.4/README.md": {
-        "sha256": "cadb0b1d146caf87864543334dd1b23f9baaebbeee3213e1c2db11de8d31fefb",
+        "sha256": "99a46725f4aac570c4d93800e12a56f45b570f236d6847c9314d89bf7dae802c",
         "source_repo": "callosum (production-generated remote-providers v1.4 vectors)",
         "source_path": "test-vectors/remote-providers-v1.4/README.md",
     },
     "test-vectors/remote-providers-v1.4/SHA256SUMS": {
-        "sha256": "7303cbacaf4532fecbc7dc70e86682c3902fe493b2a178ba01f4833bd60cb8be",
+        "sha256": "06cb86559d3ef4d13be61d5875411f55d9ed0142836f503413d7db02ed89bd0d",
         "source_repo": "callosum (production-generated remote-providers v1.4 vectors)",
         "source_path": "test-vectors/remote-providers-v1.4/SHA256SUMS",
     },

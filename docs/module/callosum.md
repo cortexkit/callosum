@@ -753,6 +753,9 @@ module, phone, and result in the audit log, but not the prompt or signature.
   removed from your account since is trusted again while that version runs. The
   next update notices it at its first start. Until then, look at your list of
   paired devices after an undo.
+- **The previous version needs its own store.** `ck upgrade --undo` puts back a store
+  that fits. If only the older program is put in place, it doesn't open the newer store, and no paired
+  device can connect. Then update again; nothing in the store is lost.
 - **After an undo, a computer that you signed in since the update isn't connected to
   your account.** Update again. Connected Devices then says what to do.
 - **After an undo on a signed-out computer that has paired devices, the CortexKit app
@@ -998,8 +1001,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum remote-pair set-profile --class phone|app (--profile <group> | --clear)`:
   chooses the permission group used when this computer receives a remote
   pairing of that class. To choose a group that gives more access, verify it's
-  you. Clearing it doesn't ask. Such a device then gets only what your modules
-  offer to phones and apps. To stop another computer from adding devices, use
+  you. Clearing it doesn't ask. Both need Connected Devices to run on this computer.
+  A device added without a group gets only what your modules offer to phones and apps. To stop another computer from adding devices, use
   `ck callosum remote-pair allow <computer> --off`.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.

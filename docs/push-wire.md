@@ -4206,8 +4206,8 @@ it has never sent its list, the stored list wasn't accepted by this version, or 
 modules couldn't be registered. `modules` can then be empty or incomplete, so don't
 store or decide anything from it. Without the member, `modules` is the whole answer, also
 if it's empty. After a start, both operations answer `fed_not_ready` until the stored
-list of each paired computer was looked for. Ask again soon. A computer that is paired
-later has `modules_known: false` for a moment instead.
+list of each paired computer was looked for, or for 30 seconds at most. Ask again soon.
+Later, a computer whose list wasn't looked for yet has `modules_known: false` instead.
 
 `reachable` reports whether a session is up when the snapshot is taken. When
 callosum marks a computer away, the entry includes `away_since_ms`: the same
@@ -5536,7 +5536,7 @@ computer never had that group's records, so there is nothing old to mistake for 
 
 After ten minutes of waiting the module's health has the status `ok` with this summary:
 "This computer was away from your account. Permissions for all your computers count here again
-when this computer has heard from another one of yours that has the newest version."
+once it has heard from the others. Turn them on, and update CortexKit on them."
 
 #### How a returned computer asks the others
 

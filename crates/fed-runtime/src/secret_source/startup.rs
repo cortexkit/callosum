@@ -9,7 +9,6 @@ const IDENTITY_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Debug)]
 pub enum StartupError {
     Unavailable,
-    CredentialRead(String),
     TooOld,
     /// Other devices know this computer by an identity that the vault doesn't have. A new one
     /// would be a stranger to them, so none is created.
@@ -94,14 +93,18 @@ impl SecretSource {
                         record.device_token
                     })
                 });
-                if state.token.is_ok() {
-                    if let Err(error) = source.checked_token(&state) {
-                        if error != CREDENTIAL_BINDING_ERROR {
-                            return Err(StartupError::CredentialRead(error));
-                        }
+                match source.checked_token(&state).map(|_| ()) {
+                    Err(error) if error == CREDENTIAL_BINDING_ERROR => {
                         state.refused_account = token_account(&state);
                         state.token = Err(error);
                     }
+                    // Each use of the sign-in looks at the store again. Paired devices don't
+                    // need the account, so the start doesn't wait for a record that may stay
+                    // unreadable.
+                    Err(error) if state.token.is_ok() => {
+                        tracing::warn!(target: "secret-source", %error, "could not check which account the saved sign-in belongs to; the account connection waits until that can be read");
+                    }
+                    _ => {}
                 }
             }
         }
@@ -159,12 +162,6 @@ pub async fn wait_for_identity(
         let source = match result {
             Ok(source) => source,
             Err(StartupError::Unavailable) => {
-                health.set_identity_unavailable();
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
-            Err(StartupError::CredentialRead(error)) => {
-                tracing::debug!(target: "secret-source", %error, "could not read the saved sign-in; retrying");
                 health.set_identity_unavailable();
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;

@@ -171,8 +171,8 @@ fn vault_start_loads_and_updates_a_bound_token() {
     assert_eq!(source.credential_path(), None);
 }
 
-#[tokio::test]
-async fn startup_retries_an_unreadable_pin_or_account_without_signing_out() {
+#[test]
+fn the_start_goes_on_with_an_unreadable_pin_or_account_and_does_not_sign_out() {
     let h = Harness::new();
     let source = h.start().unwrap();
     let db = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
@@ -203,30 +203,15 @@ async fn startup_retries_an_unreadable_pin_or_account_without_signing_out() {
             pairing_uses_vault(),
             "an unreadable sign-in must not clear the selector"
         );
-        assert!(matches!(h.start(), Err(StartupError::CredentialRead(actual)) if actual == error));
-        let health = Arc::new(crate::runtime::HealthState::default());
-        let task = tokio::spawn(wait_for_identity(
-            h.key.clone(),
-            h.store.clone(),
-            h.vault.clone(),
-            health.clone(),
-        ));
-        let guard = std::time::Duration::from_secs(30);
-        tokio::time::timeout(guard, async {
-            while health.snapshot()["identity_error"] != "identity_unavailable" {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(!task.is_finished());
+        // Paired devices need only the identity, so the start doesn't wait.
+        let started = h.start().unwrap();
+        assert_eq!(started.keypair().public(), source.keypair().public());
+        assert_eq!(started.token().unwrap_err(), error);
+        started.select_startup_pairing_credential().unwrap();
+        assert!(pairing_uses_vault());
+        // The sign-in works again without a restart.
         h.store.set_enrollment_field(field, &before).unwrap();
-        let resumed = tokio::time::timeout(guard, task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(resumed.token().unwrap(), token);
+        assert_eq!(started.token().unwrap(), token);
     }
 }
 

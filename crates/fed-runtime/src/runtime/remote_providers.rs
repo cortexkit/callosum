@@ -1,12 +1,27 @@
 use super::*;
 
-#[derive(Default)]
+/// How long after the start the inventory waits for the stored module lists. After that a
+/// computer whose list wasn't looked for yet has no known modules, and the others are told.
+const FIRST_LOOKS: Duration = Duration::from_secs(30);
+
 pub(crate) struct Registrations {
     endpoints: StdMutex<HashMap<(String, String), std::sync::Weak<Registration>>>,
     revision: StdMutex<crate::remote_providers::Revision>,
     /// The stored module list of every computer that was paired at the start has been
     /// looked for.
     all_tried: std::sync::atomic::AtomicBool,
+    created: tokio::time::Instant,
+}
+
+impl Default for Registrations {
+    fn default() -> Self {
+        Self {
+            endpoints: StdMutex::default(),
+            revision: StdMutex::default(),
+            all_tried: false.into(),
+            created: tokio::time::Instant::now(),
+        }
+    }
 }
 
 struct Registration(Arc<ReexportHandler>);
@@ -82,8 +97,9 @@ impl RendezvousRuntime {
     /// would seem to offer nothing. A computer that is paired later only has no known
     /// modules for a moment, and the watches that are open go on.
     pub(crate) fn remote_providers_ready(&self) -> bool {
-        let all_tried = &self.shared.dispatch.remote_provider_registrations.all_tried;
-        if all_tried.load(Ordering::Acquire) {
+        let registrations = &self.shared.dispatch.remote_provider_registrations;
+        let all_tried = &registrations.all_tried;
+        if all_tried.load(Ordering::Acquire) || registrations.created.elapsed() >= FIRST_LOOKS {
             return true;
         }
         let admissions: Vec<_> = self
