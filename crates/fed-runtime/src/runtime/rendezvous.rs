@@ -1731,28 +1731,6 @@ impl RendezvousRuntime {
             .map(|entry| entry.admission.is_tombstoned())
     }
 
-    /// Arm the final-install gate with the result of the pure transport
-    /// predicate. The caller must invoke this after Noise exposes the live
-    /// static and before the matching session generation is installed.
-    pub fn hold_org_transport_admission(
-        &self,
-        pubkey: PublicKey,
-        generation: u64,
-        result: Result<OrgTransportAdmission, OrgBindingRefusal>,
-    ) -> bool {
-        let admission = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&pubkey)
-            .map(|entry| Arc::clone(&entry.admission));
-        let Some(admission) = admission else {
-            return false;
-        };
-        admission.hold_org_transport_result(generation, result);
-        true
-    }
-
     /// Publish the in-memory half of a supersession decision computed in the
     /// authoritative registry transaction. The durable Pending trust reset has
     /// already completed before that transaction can return a clearable result.

@@ -188,8 +188,7 @@ pub fn resolve_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
 /// The store the daemon on this machine uses: an explicit `--store`, then
 /// `FED_STORE_PATH`, then `<data home>/cortexkit/callosum/store.db`. The
 /// interactive, QR pairing, audit and roster (`list`, `retire`, `set-class`)
-/// flows and public identity reads fall back to that last default. Typed
-/// `pair <profile>` still requires --store or FED_STORE_PATH for its ceremony.
+/// flows and public identity reads fall back to that last default.
 pub fn daemon_store_path(explicit: Option<PathBuf>) -> Option<PathBuf> {
     resolve_store_path(explicit).or_else(|| {
         data_home().map(|path| path.join("cortexkit").join("callosum").join("store.db"))

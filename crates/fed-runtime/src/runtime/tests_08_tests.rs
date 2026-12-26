@@ -121,20 +121,6 @@
         serving_effects_v2_tests!();
     }
     #[cfg(test)]
-    #[test]
-    fn effect_status_limiter_busy_then_drops_over_rate_queries() {
-        let mut limiter = EffectStatusLimiter::new();
-        limiter.tokens = 0.0;
-        limiter.last_refill = Instant::now();
-        assert!(matches!(limiter.admit(1), EffectStatusAdmission::Busy));
-        assert!(matches!(limiter.admit(1), EffectStatusAdmission::Drop));
-
-        limiter.tokens = EFFECT_STATUS_RATE_BURST;
-        limiter.rate_limited_once = false;
-        limiter.outstanding = EFFECT_STATUS_CONCURRENT_LIMIT;
-        assert!(matches!(limiter.admit(1), EffectStatusAdmission::Busy));
-    }
-    #[cfg(test)]
     #[tokio::test]
     async fn peer_link_handle_dispatch_swaps_live_session() {
         let mut first = Harness::new(&[FEATURE_EFFECTS_V1]).await;

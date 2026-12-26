@@ -123,40 +123,6 @@ pub fn rdv_cli_unanswered_join_notices(
     Ok(rows)
 }
 
-/// A withdrawal removes display hints but must not erase the reason pairing
-/// was refused. Consult durable bans before reporting an unknown fingerprint.
-pub fn rdv_cli_pairing_fingerprint_unavailable(
-    path: &Path,
-    fingerprint: &str,
-) -> Result<bool, StoreError> {
-    let conn = open_daemon_migrated_store_read_only(path)?;
-    let mut statement = conn.prepare(
-        "SELECT peer_pubkey_hex FROM roster WHERE provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved')
-         UNION SELECT x25519_pubkey_hex FROM rdv_tombstones",
-    ).map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?;
-    let keys = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|error| StoreError::Backend(format!("read pairing bans: {error}")))?;
-    for hex in keys {
-        let key = PublicKey::from_hex(&hex)
-            .map_err(|error| StoreError::Backend(format!("invalid banned key: {error}")))?;
-        if key.fingerprint() != fingerprint {
-            continue;
-        }
-        let revoked: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND provenance IN ('local_revoked', 'org_tombstoned', 'org_dissolved'))",
-            [&hex], |row| row.get(0),
-        ).map_err(|error| StoreError::Backend(format!("read pairing ban: {error}")))?;
-        return Ok(revoked
-            || rdv_is_tombstoned_conn(&conn, &hex).map_err(|error| {
-                StoreError::Backend(format!("read pairing tombstone: {error}"))
-            })?);
-    }
-    Ok(false)
-}
-
 /// Registry labels select a key to compare, not a key to trust. Only names
 /// present in the latest verified registry snapshot or delta are listed.
 #[cfg(any(test, feature = "fault-hooks"))]

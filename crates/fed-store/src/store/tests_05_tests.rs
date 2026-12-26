@@ -217,14 +217,17 @@
                 "production trust mints after test modules must remain visible"
             );
         }
-        let mut source = store_trust_source(crate::store::SOURCE);
         // A mint outside of the store would be one more way, so the rest of the
         // program is scanned as well.
-        let program = crate::source_scan_context::program_production_files();
-        assert!(program.iter().any(|(path, _)| path == "fed-base/src/roster.rs"));
-        for (_, text) in &program {
+        use crate::source_scan_context::{program_sources, Role};
+        let program = program_sources();
+        assert!(program.iter().any(|file| file.package == "fed-base"
+            && file.path == std::path::Path::new("roster.rs")
+            && file.role == Role::Production));
+        let mut source = String::new();
+        for file in program.iter().filter(|file| file.role == Role::Production) {
             source.push('\n');
-            source.push_str(&store_trust_source(text));
+            source.push_str(&store_trust_source(&file.text));
         }
         let sites = verified_trust_mint_sites(&source);
 
@@ -700,7 +703,7 @@
         assert_eq!(aggregate_scans_in_typed_admission(deceptive), vec!["SUM("]);
 
         assert_eq!(
-            aggregate_scans_in_typed_admission(crate::store::SOURCE),
+            aggregate_scans_in_typed_admission(crate::source_scan_context::store_source()),
             Vec::<&str>::new()
         );
     }

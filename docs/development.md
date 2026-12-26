@@ -105,12 +105,14 @@ show a new one.
 - A change is sent once and never repeated. Its error also has `ran`: `yes`, `no`
   or `unknown`. An error from before the catalog arrived has `"ran":"no"` as well.
 - `order` says which earlier changes of this program a change waits for: those with
-  the same `order`, a string. Without `order` it is the module's name, so changes to
-  one module go out one after the other, and those to different modules don't wait
+  the same `order`, a string, in the order of the input lines. Without `order` it
+  is the module's name, so changes to one module go out one after the other, and
+  those to different modules don't wait
   for each other. `"order":{"now":true}` waits for none, not even if slow changes
   have taken all places they may take. At most 4 changes are out at once, fewer if
   the computer allows fewer. The wait counts against `timeout_ms`. `order` changes
-  nothing for a read.
+  nothing for a read. If the catalog first calls a request a read and later
+  calls it a change, the request takes its place in line at that point.
 - A module's own error keeps its `code`, `message` and `detail`.
 - `call` waits for the connection and the first catalog inside its time limit.
   `catalog` and `watch` wait up to 30 seconds.

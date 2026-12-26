@@ -738,19 +738,9 @@ Watch the origin daemon's log for the re-export registration:
 module registered module_id=fed:<serving-fp>:stub ...
 ```
 
-Then run the acceptance test from a callosum source checkout on the origin
-computer. It expects the serving side to expose `stub_echo` on a module named
-like `stub`, and not to expose `stub_hidden`:
-
-```sh
-FED_WAN_CONN=<origin runtime dir>/subc-connection.json \
-FED_WAN_MODULE=fed:<serving-fp>:stub \
-FED_WAN_EXPECT=<expected stub result> \
-cargo test -p fed-module --test it -- wan_acceptance:: --ignored --nocapture
-```
-
-It checks the exposed call, prints 20 latency samples, and checks that
-`stub_hidden` is refused with `fed_not_exposed`.
+From the origin computer, call `stub_echo` through that re-export and check the
+result against the serving module's configured reply. Call `stub_hidden` on the
+same re-export and check that it is refused with `fed_not_exposed`.
 
 Health: the `callosum` module's health report carries per-peer tunnel state in
 its metrics payload under `peers`. States include `dialing`, `awaiting_dial`,

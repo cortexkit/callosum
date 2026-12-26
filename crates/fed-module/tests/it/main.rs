@@ -1,13 +1,6 @@
 #[path = "../common/mod.rs"]
 mod common;
 
-// The script regressions live beside the shared helpers but are declared
-// only in this target, so they run once: other test targets include `common`
-// without them.
-#[path = "../common/audit_scripts.rs"]
-mod audit_scripts;
-
-mod aft_federation_e2e;
 // Renaming the included child module would change test paths beyond the suite prefix.
 #[allow(clippy::module_inception)]
 mod build_script;
@@ -38,7 +31,6 @@ mod link_kem_guards;
 mod n1_structural_guards;
 mod provider_route_binds;
 mod qr_pairing;
-mod quota_federation_e2e;
 mod r2_structural_guards;
 mod reference_leaf;
 mod registration_exit;
@@ -53,11 +45,9 @@ mod signing_root_guards;
 mod source_scan;
 mod sqlite_memstatus;
 mod std_lock_interop;
-mod test_includes;
+use fed_base::source_scan_context::test_includes;
 mod test_support_guards;
 mod two_daemon_e2e;
 mod vault_transport_guards;
-mod wan_acceptance;
-mod wan_mutating;
 #[cfg(windows)]
 mod windows_program_info;

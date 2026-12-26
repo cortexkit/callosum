@@ -384,6 +384,39 @@ mod inline { fn local() {} }
             .map(PathBuf::from)
             .collect()
     );
+
+    // Keep the filenames fixed, but swap which module has the test gate.
+    // The test-looking name must be scanned if the module is compiled normally.
+    for (root, test_path) in [
+        (
+            "#[cfg(test)]\nmod fixture;\nmod real_tests;",
+            "src/fixture.rs",
+        ),
+        (
+            "mod fixture;\n#[cfg(test)]\nmod real_tests;",
+            "src/real_tests.rs",
+        ),
+    ] {
+        let sources = [
+            Source::new("src/lib.rs", root),
+            Source::new("src/fixture.rs", "fn a() {}"),
+            Source::new("src/real_tests.rs", "fn b() {}"),
+        ];
+        assert_eq!(
+            test_files(sources.iter().map(Source::as_input), not_compiled_cover),
+            [PathBuf::from(test_path)].into_iter().collect()
+        );
+    }
+
+    let shared = [
+        Source::new(
+            "src/lib.rs",
+            "mod shared;\n#[cfg(test)]\n#[path = \"shared.rs\"]\nmod fixture;",
+        ),
+        Source::new("src/shared.rs", "mod helper;"),
+        Source::new("src/shared/helper.rs", "fn shipped() {}"),
+    ];
+    assert!(test_files(shared.iter().map(Source::as_input), not_compiled_cover).is_empty());
 }
 
 /// The owner-ruling exemption accepts only the exact reasoned marker on a

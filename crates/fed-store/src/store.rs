@@ -2521,7 +2521,6 @@ mod rdv_cli;
 pub use rdv_cli::rdv_cli_delete_pairing_window;
 pub use rdv_cli::rdv_cli_pairing_candidate;
 pub use rdv_cli::rdv_cli_pairing_candidates;
-pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
 pub use rdv_cli::rdv_cli_registry_account_devices;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use rdv_cli::rdv_cli_registry_pairing_devices;
@@ -2568,100 +2567,3 @@ pub use trust::is_trust_export;
 pub use trust::AccountPresence;
 use trust::*;
 pub use trust::{current_schema_version, parse_roster_retirement_journal};
-
-#[cfg(any(test, feature = "fault-hooks"))]
-macro_rules! source_files {
-    (production: [$($production:literal),* $(,)?], tests: [$($test:literal),* $(,)?] $(,)?) => {
-        pub const SOURCE_FILES: &[&str] = &[$($production,)* $($test,)*];
-        pub const SOURCE: &str = concat!(
-            $(include_str!($production), "\n",)*
-            include_str!("store.rs"),
-            // Included test files inherit the enclosing module's test gate.
-            // Preserve that gate when the source scanners read their text.
-            "\n#[cfg(test)]\nmod extracted_test_sources {\n",
-            $(include_str!($test), "\n",)*
-            "}\n",
-        );
-    };
-}
-
-#[cfg(any(test, feature = "fault-hooks"))]
-source_files!(
-    production: [
-        "store/android_proof.rs",
-        "store/app_version.rs",
-        "store/audit.rs",
-        "store/authority.rs",
-        "store/consent_key.rs",
-        "store/fleet_carrier.rs",
-        "store/compaction.rs",
-        "store/core.rs",
-        "store/cpair.rs",
-        "store/ledger.rs",
-        "store/hub.rs",
-        "store/introduce.rs",
-        "store/migrations.rs",
-        "store/paired_devices.rs",
-        "store/pairing.rs",
-        "store/enrollment.rs",
-        "store/pairing_cli.rs",
-        "store/gone_device.rs",
-        "store/peer_account.rs",
-        "store/rdv_cli.rs",
-        "store/read_summary.rs",
-        "store/remote_pair.rs",
-        "store/rendezvous.rs",
-        "store/roster.rs",
-        "store/send_log.rs",
-        "store/share.rs",
-        "store/shared_permissions.rs",
-        "store/sharing.rs",
-        "store/tap_key.rs",
-        "store/trust.rs",
-        "store/waiting_card.rs",
-    ],
-    tests: [
-        "store/audit_read_summary_tests.rs",
-        "store/introduce_fixture.rs",
-        "store/remote_pair_fixture.rs",
-        "../../fed-runtime/src/store_runtime_tests.rs",
-        "store/migrated_copy_tests.rs",
-        "store/device_approval_tests.rs",
-        "store/engram_catalog_tests_01_tests.rs",
-        "store/store_cli_tests.rs",
-        "store/store_device_class_tests.rs",
-        "store/store_app_attest_tests.rs",
-        "store/store_android_proof_tests.rs",
-        "store/store_consent_key_tests.rs",
-        "store/gone_device_tests.rs",
-        "store/app_version_tests.rs",
-        "store/join_notice_tests.rs",
-        "store/forget_answers_tests.rs",
-        "store/device_access.rs",
-        "store/store_import_gate_tests.rs",
-        "store/store_ledger_read_tests.rs",
-        "store/store_ledger_room_tests.rs",
-        "store/store_registry_cleanup_tests.rs",
-        "store/store_retention_tests.rs",
-        "store/store_schema_index_tests.rs",
-        "store/remote_pair_tests.rs",
-        "store/introduce_tests.rs",
-        "store/n1_ceremony_binding_tests.rs",
-        "store/n1_session_facts_tests.rs",
-        "store/store_tombstone_tests.rs",
-        "store/store_tombstoned_many_tests.rs",
-        "store/store_trust_tests.rs",
-        "store/store_typed_error_tests.rs",
-        "store/tests_01_tests.rs",
-        "store/tests_02_tests.rs",
-        "store/tests_03_tests.rs",
-        "store/tests_04_tests.rs",
-        "store/tests_05_tests.rs",
-        "store/tests_06_tests.rs",
-        "store/tests_07_tests.rs",
-        "store/tests_08_tests.rs",
-        "store/enrollment_tests.rs",
-        "store/peer_account_tests.rs",
-        "store/shared_permissions_tests.rs",
-    ],
-);

@@ -4,7 +4,7 @@ use rusqlite::{types::Value, Connection, StatementStatus};
 // Read the SQL literals from the implementation, not copies of its queries.
 // Excluding the migration chain avoids treating shipped DDL as live statements.
 fn implementation_sql() -> Vec<String> {
-    implementation_sql_from(crate::store::SOURCE)
+    implementation_sql_from(crate::source_scan_context::store_source())
 }
 
 fn implementation_sql_from(source: &str) -> Vec<String> {
@@ -43,6 +43,13 @@ fn sql_containing(fragment: &str) -> String {
         .collect::<Vec<_>>();
     assert_eq!(matches.len(), 1, "ambiguous SQL fragment: {fragment}");
     matches.into_iter().next().unwrap()
+}
+
+#[test]
+fn device_access_choice_query_is_in_the_sql_inventory() {
+    assert!(
+        sql_containing("SELECT choice FROM device_access_choices").contains("ORDER BY position")
+    );
 }
 
 fn rows_and_steps(conn: &Connection, sql: &str) -> (Vec<Vec<Value>>, i32) {

@@ -1077,7 +1077,7 @@
             );
         }
         assert!(
-            !matcher(crate::store::SOURCE),
+            !matcher(crate::source_scan_context::store_source()),
             "compatibility admission must not be available in the production API"
         );
     }

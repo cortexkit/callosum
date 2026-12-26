@@ -92,7 +92,7 @@ pub struct DeviceJoinedNotice {
     pub issued_at_ms: DecimalString,
 }
 #[cfg(any(test, feature = "fault-hooks"))]
-pub use crate::secret_source::files::{load_credential, update_credential, write_credential};
+pub use crate::secret_source::files::{load_credential, write_credential};
 
 #[cfg(test)]
 use crate::secret_source::files::{credential_load_threads, write_credential_locked_with};

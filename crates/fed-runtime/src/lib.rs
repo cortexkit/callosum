@@ -291,8 +291,6 @@ mod logger_name_tests {
             "recovery",
         ),
         ("reexport.rs", include_str!("reexport.rs"), "reexport"),
-        ("runtime.rs", crate::runtime::SOURCE, "runtime"),
-        ("store.rs", crate::store::SOURCE, "store"),
         (
             "audit_read_summary.rs",
             include_str!("../../fed-store/src/store/read_summary.rs"),
@@ -315,6 +313,14 @@ mod logger_name_tests {
             "wan-mapping",
         ),
     ];
+
+    fn logging_files() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+        use crate::source_scan_context::{runtime_source, store_source};
+        LOGGING_FILES.iter().copied().chain([
+            ("runtime.rs", runtime_source(), "runtime"),
+            ("store.rs", store_source(), "store"),
+        ])
+    }
 
     /// The fleet logger's segment rule: a lowercase ASCII letter, then only
     /// lowercase letters, digits and `-`. This mirrors `is_segment` in
@@ -400,7 +406,7 @@ mod logger_name_tests {
         )
         .is_empty());
 
-        for (file, source, _) in LOGGING_FILES {
+        for (file, source, _) in logging_files() {
             let missing = untargeted_calls(source);
             assert!(
                 missing.is_empty(),
@@ -431,7 +437,7 @@ mod logger_name_tests {
             vec!["Rdv_Control"]
         );
 
-        for (file, source, component) in LOGGING_FILES {
+        for (file, source, component) in logging_files() {
             let targets = targets_in(source);
             assert!(
                 !targets.is_empty(),
@@ -444,7 +450,7 @@ mod logger_name_tests {
                      collapse to the bare `callosum` logger"
                 );
                 assert_eq!(
-                    target, *component,
+                    target, component,
                     "{file}: log target {target:?} differs from the file's component"
                 );
             }

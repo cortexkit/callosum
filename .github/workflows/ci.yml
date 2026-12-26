@@ -126,6 +126,15 @@ jobs:
       - name: No path dependencies outside the repo
         run: python3 scripts/check-path-deps.py
 
+      - name: Script regressions
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 scripts/tests/test_verify_audit_chain.py
+          python3 scripts/tests/test_check_windows_imports.py
+          bash scripts/tests/deploy-local.test.sh
+          bash scripts/tests/local-gates.test.sh
+
       # Internal notes live under .cortexkit/, which git ignores apart from a
       # short allowlist. The script fails if an ignored file there was force-added,
       # and refuses to pass if the ignore block itself is missing.

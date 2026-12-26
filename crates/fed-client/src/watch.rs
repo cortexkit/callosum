@@ -137,6 +137,8 @@ struct Unread {
 
 #[derive(Default)]
 struct Queue {
+    /// The peer's acknowledgement survives dropping unread notices.
+    pending_open: bool,
     frames: VecDeque<FedFrame>,
     bytes: usize,
     /// This side gave the watch up and takes no more frames for it. Its entry in
@@ -163,6 +165,11 @@ impl Unread {
         let Some(queue) = self.queues.get_mut(&id).filter(|queue| !queue.gave_up) else {
             return done;
         };
+        if matches!(frame.header, FedHeader::Open { .. }) {
+            queue.pending_open = true;
+            done.wake.extend(queue.reader.take());
+            return done;
+        }
         if queue.frames.len() >= WAITING_NOTICES || size > WAITING_BYTES {
             // No other watch is to blame. The app can still read what waits.
             queue.gave_up = true;
@@ -202,6 +209,12 @@ impl Unread {
         let Some(queue) = self.queues.get_mut(&id) else {
             return Poll::Pending;
         };
+        if std::mem::take(&mut queue.pending_open) {
+            return Poll::Ready(Some(FedFrame {
+                header: FedHeader::Open { id },
+                body: Vec::new(),
+            }));
+        }
         if let Some(frame) = queue.frames.pop_front() {
             queue.bytes -= frame.body.len();
             self.bytes -= frame.body.len();
@@ -487,7 +500,8 @@ impl Watch {
     /// If the computer refuses the watch, or the session closes first, this
     /// returns the error that the stream would have given; the stream is then
     /// finished. It can be called again and gives the same answer, also after
-    /// the watch has ended.
+    /// the watch has ended. If the watch opened but then lagged, the opening
+    /// still succeeds and the stream reports `lagged`.
     pub async fn opened(&mut self) -> Result<(), WatchError> {
         match &self.opening {
             Opening::Waiting => {}
@@ -896,7 +910,7 @@ mod tests {
         // With too many notices, those that wait can still be read. Those that
         // take too many bytes are dropped.
         for (body, fit, kept) in [
-            (Vec::new(), WAITING_NOTICES - 1, WAITING_NOTICES - 1),
+            (Vec::new(), WAITING_NOTICES, WAITING_NOTICES),
             (vec![0; LARGE], WAITING_BYTES / LARGE, 0),
         ] {
             let (session, _transport) = watch_session().await;
@@ -907,6 +921,9 @@ mod tests {
             // One that was on its way is dropped and breaks nothing.
             notice(&session, &unread, b"late");
 
+            for _ in 0..2 {
+                unread.opened().now_or_never().unwrap().unwrap();
+            }
             for _ in 0..kept {
                 assert_eq!(next(&mut unread).unwrap().unwrap(), body);
             }

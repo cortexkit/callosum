@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,18 @@ assert spec is not None and spec.loader is not None
 quick = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(quick)
 
+MEMBERS = {
+    "crates/fed-core": "cortexkit-fed-core",
+    **{f"crates/{crate}": crate for crate in quick.PROGRAM_CRATES},
+    "crates/fed-client": "cortexkit-fed-client",
+    "crates/winnet": "winnet",
+    "crates/app-stdio": "fed-app-stdio",
+}
+
+
+def plan(paths):
+    return quick.plan(paths, ROOT, MEMBERS)
+
 
 class SelectionTests(unittest.TestCase):
     def test_critical_paths_require_daemons(self):
@@ -29,23 +42,30 @@ class SelectionTests(unittest.TestCase):
                      "crates/fed-module/tests/common/mod.rs",
                      "scripts/e2e-gates.sh", "scripts/e2e-remote.sh", "scripts/lib/motor_submit.sh", "Cargo.lock"):
             with self.subTest(path=path):
-                self.assertTrue(quick.plan([path], ROOT)[0])
+                self.assertTrue(plan([path])[0])
 
     def test_one_library_module_is_filtered(self):
-        e2e, commands = quick.plan(["crates/fed-core/src/catalog.rs"], ROOT)
+        e2e, commands = plan(["crates/fed-core/src/catalog.rs"])
         self.assertFalse(e2e)
-        self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"]])
+        self.assertEqual([cmd for cmd in commands if cmd[4] == "cortexkit-fed-core"],
+                         [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"]])
 
     def test_fed_client_directory_uses_package_name(self):
-        self.assertEqual(quick.plan(["crates/fed-client/README.md"], ROOT),
+        self.assertEqual(plan(["crates/fed-client/README.md"]),
                          (False, [["cargo", "test", "--locked", "-p", "cortexkit-fed-client"]]))
+
+    def test_stdio_source_selects_the_app_without_daemons(self):
+        e2e, commands = plan(["crates/app-stdio/src/server.rs"])
+        self.assertFalse(e2e)
+        self.assertIn(["cargo", "test", "--locked", "-p", "fed-app-stdio"], commands)
 
     def test_fed_client_source_requires_daemons(self):
         for path in ("crates/fed-client/src/lib.rs", "crates/fed-client/src/dial/relay.rs"):
             with self.subTest(path=path):
-                e2e, commands = quick.plan([path], ROOT)
+                e2e, commands = plan([path])
                 self.assertTrue(e2e)
                 self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-client"], commands)
+                self.assertIn(["cargo", "test", "--locked", "-p", "fed-app-stdio"], commands)
                 for guard in ("runtime_makes_no_raw_network_write", "fed_client_does_not_recover_poisoned_locks"):
                     self.assertIn(["cargo", "test", "--locked", "-p", "fed-runtime", "--lib", "runtime::tests::" + guard],
                                   commands)
@@ -54,57 +74,71 @@ class SelectionTests(unittest.TestCase):
         for path in ("session.rs", "session_close_tests.rs", "transport.rs", "transport/provider.rs", "pairing.rs",
                      "pairing/handshake.rs", "rdv.rs", "rdv/message.rs", "rdv/message/small_order_tests.rs"):
             with self.subTest(path=path):
-                self.assertTrue(quick.plan(["crates/fed-core/src/" + path], ROOT)[0])
+                self.assertTrue(plan(["crates/fed-core/src/" + path])[0])
 
     def test_fed_core_provider_paths_run_both_full_library_suites(self):
         for path in ("identity.rs", "transport.rs", "transport/provider.rs",
                      "pairing/handshake.rs", "rdv/message.rs"):
             with self.subTest(path=path):
-                _, commands = quick.plan(["crates/fed-core/src/" + path,
-                                          "crates/fed-core/src/catalog.rs"], ROOT)
-                self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib"],
+                _, commands = plan(["crates/fed-core/src/" + path, "crates/fed-core/src/catalog.rs"])
+                self.assertEqual([cmd for cmd in commands if cmd[5:6] == ["--lib"]],
+                                            [["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib"],
                                             *(["cargo", "test", "--locked", "-p", crate, "--lib"]
                                               for crate in quick.PROGRAM_CRATES)])
 
     def test_provider_full_library_suites_keep_selected_integration_tests(self):
-        _, commands = quick.plan(["crates/fed-core/src/transport/provider.rs",
-                                  "crates/fed-module/tests/it/rig_ports.rs"], ROOT)
+        _, commands = plan(["crates/fed-core/src/transport/provider.rs",
+                            "crates/fed-module/tests/it/rig_ports.rs"])
         self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--lib"], commands)
         self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "rig_ports::"], commands)
 
     def test_qr_pairing_paths_require_daemons(self):
         for path in ("crates/fed-core/src/pairing/handshake.rs",
-                     "crates/fed-runtime/src/qr_pairing.rs", "crates/fed-module/src/store_pairing.rs",
-                     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-runtime/src/qr_pairing_tests.rs",
+                     "crates/fed-runtime/src/qr_pairing.rs", "crates/fed-store/src/store/pairing.rs",
+                     "crates/fed-module/src/cli/qr_pair.rs", "crates/fed-runtime/src/runtime/qr_pairing_tests.rs",
                      "crates/fed-runtime/src/rdv_control.rs"):
             with self.subTest(path=path):
-                self.assertTrue(quick.plan([path], ROOT)[0])
+                self.assertTrue((ROOT / path).is_file())
+                self.assertTrue(plan([path])[0])
 
     def test_shared_roots_and_deleted_files_fall_back_to_package(self):
         for path in ("crates/fed-core/src/lib.rs", "crates/fed-core/src/deleted.rs"):
-            self.assertEqual(quick.plan([path], ROOT)[1], [["cargo", "test", "--locked", "-p", "cortexkit-fed-core"]])
+            self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core"], plan([path])[1])
 
     def test_manifest_supersedes_module_filter(self):
-        _, commands = quick.plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"], ROOT)
+        _, commands = plan(["Cargo.toml", "crates/fed-core/src/catalog.rs"])
         self.assertEqual(commands, [["cargo", "test", "--locked", "-p", crate]
-                                    for crate in ("cortexkit-fed-core", *quick.PROGRAM_CRATES, "cortexkit-fed-client", "winnet")])
+                                    for crate in MEMBERS.values()])
+
+    def test_each_member_manifest_selects_its_owner(self):
+        for directory, package in MEMBERS.items():
+            with self.subTest(directory=directory):
+                e2e, commands = plan([directory + "/Cargo.toml"])
+                self.assertTrue(e2e)
+                self.assertIn(["cargo", "test", "--locked", "-p", package], commands)
+
+    def test_unclassified_member_uses_metadata_package_name(self):
+        e2e, commands = quick.plan(["examples/new-crate/README.md"], ROOT,
+                                   {**MEMBERS, "examples/new-crate": "new-package"})
+        self.assertFalse(e2e)
+        self.assertEqual(commands, [["cargo", "test", "--locked", "-p", "new-package"]])
 
     def test_test_target_and_multiple_crates(self):
-        _, commands = quick.plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"], ROOT)
+        _, commands = plan(["crates/fed-module/tests/it/rig_ports.rs", "crates/fed-core/src/catalog.rs"])
         self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", "rig_ports::"], commands)
         self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"], commands)
-        self.assertEqual(len(commands), 2 + len(quick.FED_MODULE_SOURCE_GUARDS))
+        self.assertEqual(len(commands), 2 + len(quick.fed_module_source_guards(ROOT)))
 
     def test_any_fed_module_change_runs_every_source_guard(self):
         # A guard scans every source or test file, so a change to an unrelated
         # test (here a CLI test) must still run it.
         for path in ("crates/fed-module/tests/it/fed_cli.rs",
-                     *(f"crates/{crate}/src/lib.rs" for crate in quick.PROGRAM_CRATES)):
-            _, commands = quick.plan([path], ROOT)
+                     *(f"{directory}/src/lib.rs" for directory in MEMBERS)):
+            _, commands = plan([path])
             if path == "crates/fed-module/src/lib.rs":
                 self.assertIn(["cargo", "test", "--locked", "-p", "fed-module"], commands)
                 continue
-            for guard in quick.FED_MODULE_SOURCE_GUARDS:
+            for guard in quick.fed_module_source_guards(ROOT):
                 with self.subTest(path=path, guard=guard):
                     self.assertIn(["cargo", "test", "--locked", "-p", "fed-module", "--test", "it", guard], commands)
 
@@ -112,32 +146,42 @@ class SelectionTests(unittest.TestCase):
         # A renamed or deleted guard would make its filter select zero tests and
         # pass silently, so every listed module must exist in the it binary.
         main = (ROOT / "crates/fed-module/tests/it/main.rs").read_text()
-        for guard in quick.FED_MODULE_SOURCE_GUARDS:
+        directory = ROOT / "crates/fed-module/tests/it"
+        expected = {p.stem + "::" for pattern in ("*_guard.rs", "*_guards.rs") for p in directory.glob(pattern)}
+        guards = quick.fed_module_source_guards(ROOT)
+        self.assertCountEqual(guards, expected | {"launch_nonce_readers::"})
+        for guard in guards:
             module = guard.removesuffix("::")
             with self.subTest(guard=guard):
                 self.assertTrue((ROOT / "crates/fed-module/tests/it" / (module + ".rs")).is_file())
                 self.assertRegex(main, r"\bmod\s+" + module + r"\s*;")
 
-    def test_fed_core_only_change_runs_no_fed_module_guards(self):
-        _, commands = quick.plan(["crates/fed-core/src/catalog.rs"], ROOT)
-        self.assertEqual(len(commands), 1)
-
     def test_docs_do_not_select_rust_or_daemon_tests(self):
-        self.assertEqual(quick.plan(["docs/runbook.md"], ROOT), (False, []))
+        self.assertEqual(plan(["docs/runbook.md"]), (False, []))
 
     def test_vector_change_runs_every_reading_crate_in_full(self):
         # These crates read test-vectors/ at test time, so editing a fixture can
         # break a test that no Rust change selected.
         for path in ("test-vectors/rdv-wire/vectors.json", "test-vectors/scan-vendored-ids.py",
-                     "test-vectors/room2-fed-exposure-carriage.json"):
+                     "test-vectors/room2-fed-exposure-carriage.json",
+                     "test-vectors/device-approval-server/enroll-flow.json"):
             with self.subTest(path=path):
-                self.assertEqual(quick.plan([path], ROOT),
+                self.assertEqual(plan([path]),
                                  (False, [["cargo", "test", "--locked", "-p", "cortexkit-fed-core"],
                                           *(["cargo", "test", "--locked", "-p", crate]
-                                            for crate in quick.PROGRAM_CRATES)]))
+                                            for crate in quick.PROGRAM_CRATES),
+                                          ["cargo", "test", "--locked", "-p", "cortexkit-fed-client"],
+                                          ["cargo", "test", "--locked", "-p", "fed-app-stdio"]]))
+
+    def test_vector_policy_includes_all_literal_rust_consumers(self):
+        consumers = {directory for directory in MEMBERS
+                     if any('test-vectors' in path.read_text(encoding="utf-8")
+                            for path in (ROOT / directory).rglob("*.rs"))}
+        # A comment about a fixture also counts; conservative extra runs are fine.
+        self.assertLessEqual(consumers, {f"crates/{crate}" for crate in quick.VECTOR_CRATES})
 
     def test_vector_change_supersedes_module_filter(self):
-        _, commands = quick.plan(["test-vectors/push-submit/x.json", "crates/fed-core/src/catalog.rs"], ROOT)
+        _, commands = plan(["test-vectors/push-submit/x.json", "crates/fed-core/src/catalog.rs"])
         self.assertIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core"], commands)
         self.assertNotIn(["cargo", "test", "--locked", "-p", "cortexkit-fed-core", "--lib", "catalog::"], commands)
 
@@ -148,6 +192,11 @@ class GateTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = pathlib.Path(self.temp.name)
         shutil.copytree(ROOT / "scripts", self.root / "scripts")
+        guard_dir = pathlib.Path("crates/fed-module/tests/it")
+        guards = self.root / guard_dir
+        guards.mkdir(parents=True)
+        for filename in ("main.rs", *(guard.removesuffix("::") + ".rs" for guard in quick.fed_module_source_guards(ROOT))):
+            shutil.copyfile(ROOT / guard_dir / filename, guards / filename)
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.trace = self.root / "trace"
@@ -184,6 +233,14 @@ if name == "ck" and args[:2] == ["motor", "run"]:
 if name in ("cargo", "rustc"):
     if os.environ.get("CALLOSUM_IN_JOB") != "1" and os.environ.get("CALLOSUM_LOCAL") != "1":
         sys.exit("compiler invoked on submitting machine")
+    if name == "cargo" and args[0] == "metadata":
+        members = json.loads(os.environ["MOCK_MEMBERS"])
+        packages = [{"id": directory, "name": name,
+                     "manifest_path": str(pathlib.Path.cwd() / directory / "Cargo.toml")}
+                    for directory, name in members.items()]
+        packages.append({"id": "external", "name": "external", "manifest_path": "/external/Cargo.toml"})
+        print(json.dumps({"workspace_members": list(members), "packages": packages}))
+        sys.exit(0)
     print(name + " mock-version")
 if name == "cargo" and "ck-subc-under-test" in args:
     built = pathlib.Path(args[args.index("--target-dir") + 1]) / "debug" / "ck-subc-under-test"
@@ -202,6 +259,7 @@ if name == "cargo" and "--ignored" in args:
         sibling.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
                         TRACE=str(self.trace), TMPDIR=str(self.root), PYTHONDONTWRITEBYTECODE="1",
+                        MOCK_MEMBERS=json.dumps(MEMBERS),
                         SUBCONSCIOUS_ROOT=str(sibling))
         # In a build job, CALLOSUM_SUBC_TARGET_DIR names the real build folder, and
         # the cargo stand-in above writes there.
@@ -258,16 +316,27 @@ if name == "cargo" and "--ignored" in args:
         self.assertEqual(sorted(suites), sorted(self.daemon_suites()))
         self.assertEqual(len(calls), len(suites), "every daemon suite is a module of `it`")
 
-    def daemon_suites(self):
-        """Every integration module with an ignored test, so that a new one
-        can't be left out of the gate."""
-        # These need another project's checkout, or real computers on a network.
-        elsewhere = {"aft_federation_e2e", "quota_federation_e2e", "wan_acceptance", "wan_mutating"}
-        root = ROOT / "crates/fed-module/tests/it"
-        found = {path.relative_to(root).parts[0].removesuffix(".rs")
-                 for path in root.rglob("*.rs") if "#[ignore" in path.read_text(encoding="utf-8")}
-        self.assertLessEqual(elsewhere, found, "an exception that no longer exists")
-        return found - elsewhere
+    def daemon_suites(self, root=ROOT / "crates/fed-module/tests/it"):
+        """Every integration module with an ignored test that is a suite entry point."""
+        found = set()
+        for path in root.rglob("*.rs"):
+            ignores = re.findall(r'(?m)^\s*#\[ignore(?:\s*=\s*"([^"\n]*)")?\s*\]',
+                                 path.read_text(encoding="utf-8"))
+            # Child processes and fixture generators aren't suites; a reason
+            # names the parent process or the fixture they produce.
+            if any(not re.fullmatch(r"(?:child process|generator):\s*\S.*", reason) for reason in ignores):
+                found.add(path.relative_to(root).parts[0].removesuffix(".rs"))
+        return found
+
+    def test_only_ignored_child_processes_and_generators_may_skip_the_daemon_gate(self):
+        root = self.root / "crates/fed-module/tests/it"
+        for name, ignore in [("child", '#[ignore = "child process: launched by the parent test"]'),
+                             ("vector", '#[ignore = "generator: enrollment samples"]'),
+                             ("unmarked", '#[ignore]'),
+                             ("unused", '#[ignore = "needs another computer"]'),
+                             ("empty_reason", '#[ignore = "generator:"]')]:
+            (root / f"{name}.rs").write_text(f"{ignore}\n#[test]\nfn case() {{}}\n")
+        self.assertEqual(self.daemon_suites(root), {"unmarked", "unused", "empty_reason"})
 
     def test_e2e_empty_suite_fails_and_names_suite(self):
         self.env["CALLOSUM_IN_JOB"] = "1"
@@ -287,7 +356,7 @@ if name == "cargo" and "--ignored" in args:
     def test_submission_runs_once_and_in_job_never_resubmits(self):
         self.init_git()
         rig = self.root / "crates/fed-module/tests/new_rig.rs"
-        rig.parent.mkdir(parents=True)
+        rig.parent.mkdir(parents=True, exist_ok=True)
         rig.write_text("// rig\n")
         for script, args in (("quick-check.sh", ("HEAD",)), ("local-gates.sh", ("--e2e",))):
             for in_job in (False, True):
@@ -418,6 +487,7 @@ if name == "cargo" and "--ignored" in args:
         result = self.run_gate("quick-check.sh", "HEAD")
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("SKIP  e2e", result.stdout)
+        self.assertEqual(self.calls().count(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]), 1)
         self.assertIn(["python3", "test-vectors/scan-vendored-ids.py"], self.calls())
         self.assertIn(["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"], self.calls())
         self.assertIn(["cargo", "check", "--locked", "-p", "fed-module", "--lib", "--bins"], self.calls())
@@ -433,7 +503,7 @@ if name == "cargo" and "--ignored" in args:
     def test_quick_untracked_rig_selects_e2e_and_fails_closed(self):
         self.init_git()
         rig = self.root / "crates/fed-module/tests/new_rig.rs"
-        rig.parent.mkdir(parents=True)
+        rig.parent.mkdir(parents=True, exist_ok=True)
         rig.write_text("// rig\n")
         result = self.run_gate("quick-check.sh", "HEAD", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)

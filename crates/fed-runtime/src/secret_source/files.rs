@@ -128,21 +128,7 @@ pub fn write_credential(path: &Path, credential: &RendezvousCredential) -> Resul
     write_credential_locked(path, credential)
 }
 
-/// Mutate the latest credential rather than publishing a session's stale copy.
-/// A lock file kept separate from the credential serializes writes across
-/// processes: a lock on the credential file itself would not survive its atomic
-/// replacement by rename.
-#[cfg(any(test, feature = "fault-hooks"))]
-pub fn update_credential<F>(path: &Path, update: F) -> Result<(), String>
-where
-    F: FnOnce(&mut RendezvousCredential) -> Result<(), String>,
-{
-    let _writer = credential_writer(path)?;
-    let mut current = load_credential(path)?;
-    update(&mut current)?;
-    write_credential_locked(path, &current)
-}
-
+/// A separate lock file serializes writes even when a rename replaces the credential.
 fn credential_writer(path: &Path) -> Result<fs::File, String> {
     if let Some(parent) = path
         .parent()

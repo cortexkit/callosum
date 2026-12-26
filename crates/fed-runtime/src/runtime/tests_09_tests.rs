@@ -1641,7 +1641,7 @@
                 "production raw writes after test modules must remain visible"
             );
         }
-        let sites = runtime_raw_write_sites(crate::runtime::SOURCE);
+        let sites = runtime_raw_write_sites(crate::source_scan_context::runtime_source());
         let expected: Vec<String> = Vec::new();
         assert_eq!(
             sites, expected,
@@ -1767,7 +1767,7 @@
         assert!(!refusal_permit_released_before_enqueue(&planted));
 
         assert!(
-            refusal_permit_released_before_enqueue(crate::runtime::SOURCE),
+            refusal_permit_released_before_enqueue(crate::source_scan_context::runtime_source()),
             "execution admission must be released before a refusal enters the bounded enqueue"
         );
     }

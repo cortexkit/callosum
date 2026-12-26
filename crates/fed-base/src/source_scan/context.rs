@@ -1,6 +1,13 @@
 #[path = "test_items.rs"]
 mod test_items;
 pub use test_items::{production_text, without_test_modules};
+#[path = "inventory.rs"]
+mod inventory;
+#[path = "test_includes.rs"]
+pub mod test_includes;
+pub use inventory::{
+    program_sources, runtime_source, runtime_sources, store_source, store_sources, Role,
+};
 
 /// Sources with ordinary indentation and with unindented included test items.
 /// Each pair puts the forbidden item inside tests, then also after the module.
@@ -41,32 +48,4 @@ pub fn program_source_dirs() -> Vec<std::path::PathBuf> {
             sources
         })
         .collect()
-}
-
-/// Every source file of the program with its path below `crates/`, without the
-/// test modules that have a file of their own. Those are left out by name; their
-/// parents declare them under `cfg(test)`.
-pub fn program_production_files() -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let mut pending = program_source_dirs();
-    while let Some(path) = pending.pop() {
-        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
-        if stem == "tests" || stem.ends_with("_tests") {
-            continue;
-        }
-        if path.is_dir() {
-            pending.extend(
-                std::fs::read_dir(&path)
-                    .expect("source folder is readable")
-                    .map(|entry| entry.expect("source entry is readable").path()),
-            );
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            let name = path.to_string_lossy().replace('\\', "/");
-            let name = name[name.rfind("/crates/").unwrap() + "/crates/".len()..].to_owned();
-            let text = std::fs::read_to_string(&path).expect("source file is readable");
-            found.push((name, text));
-        }
-    }
-    found.sort();
-    found
 }
