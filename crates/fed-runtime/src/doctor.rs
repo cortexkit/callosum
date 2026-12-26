@@ -318,7 +318,22 @@ fn journal_error_line(raw: &[u8], message: &str) -> Option<u64> {
     })
 }
 
+/// Some damage makes SQLite end the check with an error instead of naming it in a row.
 fn integrity_failed(connection: &Connection) -> rusqlite::Result<bool> {
+    match integrity_rows_failed(connection) {
+        Err(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+            ) =>
+        {
+            Ok(true)
+        }
+        result => result,
+    }
+}
+
+fn integrity_rows_failed(connection: &Connection) -> rusqlite::Result<bool> {
     let rows: Vec<String> = {
         let mut statement = connection.prepare("PRAGMA integrity_check")?;
         let rows = statement

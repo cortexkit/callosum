@@ -521,7 +521,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .map_err(|err| match err {
                 DialError::NotAdmitted => unreadable
                     .into_inner()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .ok()
+                    .flatten()
                     .map_or(LeafSessionError::NotAdmitted, LeafSessionError::Coordinator),
                 other => LeafSessionError::Dial(other),
             })?;

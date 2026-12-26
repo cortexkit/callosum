@@ -136,8 +136,8 @@ impl ModuleService for Notices {
             .push((method.to_string(), params));
         if self.fail {
             Err(ServiceError {
-                code: Some("notice.module_principal_refused".into()),
-                message: "refused".into(),
+                code: Some("store_error".into()),
+                message: "not saved".into(),
             })
         } else {
             Ok(json!({"id": 1, "outcome": "created"}))

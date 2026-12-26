@@ -1369,7 +1369,7 @@ async fn a_request_without_waits_ignores_replaces_and_writes_no_row() {
     );
     assert!(fixture.row(&request()).is_none());
     fixture.approvals.set(0, json!({"state": "withdrawn"}));
-    assert_eq!(outcome(asked).await, "declined");
+    assert_eq!(outcome(asked).await, "expired");
 }
 
 #[test]

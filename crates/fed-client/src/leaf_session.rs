@@ -205,7 +205,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         match self.leaf_peer_admission(peer).await {
             Ok(admitted) => admitted,
             Err(error) => {
-                *unreadable.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                if let Ok(mut unreadable) = unreadable.lock() {
+                    *unreadable = Some(error);
+                }
                 false
             }
         }
@@ -296,7 +298,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(|error| match error {
             AdmittedHelloError::NotAdmitted => unreadable
                 .into_inner()
-                .unwrap_or_else(|e| e.into_inner())
+                .ok()
+                .flatten()
                 .map_or(LeafSessionError::NotAdmitted, LeafSessionError::Coordinator),
             AdmittedHelloError::Hello(error) => LeafSessionError::Hello(error),
         })?;
