@@ -5282,7 +5282,7 @@ mod tests {
             let response: ConsentResponse = serde_json::from_value(reply).unwrap();
             assert_eq!(
                 response,
-                ConsentResponse::new(&request, ConsentDecision::from("expired".to_owned())),
+                ConsentResponse::new(&request, ConsentDecision::Expired),
                 "nobody said no"
             );
             let calls = cingulate.calls.lock().unwrap();

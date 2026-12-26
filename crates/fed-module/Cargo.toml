@@ -100,8 +100,8 @@ signal-hook = "0.3"
 winnet = { path = "../winnet" }
 
 [dev-dependencies]
-cortexkit-doctor-conformance = "=0.7.2"
-subc-jsonc = "=0.1.5"
+cortexkit-doctor-conformance = "=0.7.5"
+subc-jsonc = "=0.1.7"
 subc-os = "0.1.69"
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 tokio-tungstenite = { workspace = true, features = ["connect", "rustls-tls-webpki-roots"] }

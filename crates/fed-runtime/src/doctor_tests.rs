@@ -457,9 +457,9 @@ fn newer_fed_schema_reports_store_and_build_versions() {
 
 #[test]
 fn large_wal_uses_metadata_and_small_wal_does_not_trigger() {
-    // Neither store has a `-shm` file, so a non-empty `-wal` can't be read
-    // without SQLite creating `-shm`: the store is `store.not_checked`, while
-    // the size warning still comes from file metadata alone.
+    // Neither store has a `-shm` file, so a `-wal` with more than its header can't
+    // be read without SQLite creating `-shm`: the store is `store.not_checked`,
+    // while the size warning still comes from file metadata alone.
     let large = Fixture::migrated("large-wal");
     let wal = File::create(&large.paths.wal).unwrap();
     wal.set_len(WAL_LARGE_THRESHOLD_BYTES).unwrap();
@@ -476,7 +476,7 @@ fn large_wal_uses_metadata_and_small_wal_does_not_trigger() {
     );
 
     let small = Fixture::migrated("small-wal");
-    fs::write(&small.paths.wal, b"small").unwrap();
+    fs::write(&small.paths.wal, [0; 33]).unwrap();
     let findings = small.check(Mode::Quick);
     assert_eq!(ids(&findings), vec!["store.not_checked"]);
     assert_eq!(

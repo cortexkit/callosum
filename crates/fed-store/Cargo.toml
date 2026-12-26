@@ -26,7 +26,7 @@ cortexkit-store = { workspace = true }
 cortexkit-lease = { workspace = true }
 # Reads a volume's free space before the store file is rewritten.
 subc-os = "0.1.69"
-cortexkit-fleet-records = "=0.2.6"
+cortexkit-fleet-records = "=0.2.7"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true }
@@ -42,7 +42,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 
 [dev-dependencies]
 cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
-cortexkit-fleet-records = { version = "=0.2.6", features = ["test-vectors"] }
+cortexkit-fleet-records = { version = "=0.2.7", features = ["test-vectors"] }
 base64 = { workspace = true }
 p256 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

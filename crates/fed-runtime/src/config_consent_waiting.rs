@@ -25,13 +25,6 @@ use super::*;
 use crate::runtime::HealthState;
 use crate::store::WaitingCard;
 
-/// Tells the daemon that a `consent/v1` request may carry `waits`.
-pub const WAITS_V1: &str = "consent.waits/v1";
-
-/// The error code for a waiting request whose plan doesn't fit on the card. Asking
-/// again won't help.
-pub const PLAN_TOO_LARGE: &str = "approval_plan_too_large";
-
 /// One waiting request and the one that replaces it.
 pub const MAX_WAITING_REQUESTS: usize = 2;
 
@@ -55,9 +48,13 @@ const EARLY_KEPT: Duration = Duration::from_secs(600);
 /// The members with the display texts, in a request and in a filing.
 const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
 
-/// The members of a `consent/v1` request that the pinned `subc-protocol` doesn't
-/// know yet. Its `ConsentRequest` skips unknown members. Once it has these, only
-/// this type, [`RequestExtras::read`] and [`ConsentReply::expired`] change.
+/// Everything that [`RequestExtras`] takes out of a request.
+const EXTRA_MEMBERS: [&str; 4] = ["waits", "replaces", TEXT_MEMBERS[0], TEXT_MEMBERS[1]];
+
+/// The members of a `consent/v1` request that stand beside the plan. They are read
+/// here and not by `ConsentRequest`, which can't read the request at all if one of them
+/// has an unknown form. A display text in a form from a newer daemon would then mean
+/// that nobody is asked.
 #[derive(Default)]
 pub(super) struct RequestExtras {
     pub waits: bool,
@@ -71,7 +68,15 @@ impl RequestExtras {
     /// `None` when `waits` or `replaces` can't be read. `replaces` counts only
     /// with `waits`. A display text that isn't a list or is too long is left out:
     /// no card is refused because of it.
-    pub(super) fn read(body: &Value) -> Option<Self> {
+    pub(super) fn take(body: &mut Value) -> Option<Self> {
+        let extras = Self::read(body);
+        if let Some(members) = body.as_object_mut() {
+            members.retain(|member, _| !EXTRA_MEMBERS.contains(&member.as_str()));
+        }
+        extras
+    }
+
+    fn read(body: &Value) -> Option<Self> {
         let waits = body.get("waits").map_or(Some(false), Value::as_bool)?;
         let replaces = match body.get("replaces") {
             Some(digest) if waits && !digest.is_null() => {
@@ -802,7 +807,7 @@ impl ConsentHandler {
                 tracing::warn!(target: "consent",
                     "the plan of a waiting settings approval doesn't fit on the card");
                 ConsentReply::Error {
-                    code: PLAN_TOO_LARGE,
+                    code: error_codes::APPROVAL_PLAN_TOO_LARGE,
                     message: "the plan exceeds or does not fit the approval card".to_string(),
                 }
             })?;

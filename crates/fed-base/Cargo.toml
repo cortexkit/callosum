@@ -19,8 +19,8 @@ fault-hooks = ["dep:cortexkit-doctor", "dep:tracing-subscriber"]
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 subc-protocol = { workspace = true }
 subc-control = { workspace = true }
-cortexkit-doctor = { version = "=0.7.2", optional = true }
-cortexkit-fleet-records = "=0.2.6"
+cortexkit-doctor = { version = "=0.7.5", optional = true }
+cortexkit-fleet-records = "=0.2.7"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_jcs = "0.2"

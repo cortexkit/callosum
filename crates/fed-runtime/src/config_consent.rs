@@ -38,7 +38,9 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Map, Value};
-use subc_protocol::consent::{ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1};
+use subc_protocol::consent::{
+    ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1, CONSENT_WAITS_V1,
+};
 use subc_protocol::error_codes;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -55,9 +57,7 @@ use crate::subc::{CatalogClient, LocalManagementCall};
 #[path = "config_consent_waiting.rs"]
 mod waiting;
 use waiting::{remove_texts, RequestExtras, WaitingCards};
-pub use waiting::{
-    EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_REQUESTS, PLAN_TOO_LARGE, WAITS_V1,
-};
+pub use waiting::{EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_REQUESTS};
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
 /// what makes the daemon send it settings approvals. A card this handler files
@@ -124,11 +124,11 @@ const FINAL_CARD_CODES: [&str; 4] = [
 
 /// The HELLO `control_ops` callosum adds beyond the SDK's own, given whether
 /// `consent/v1` is served. The SDK adapter passes [`CONSENT_V1_SERVED`].
-/// [`WAITS_V1`] only tells the daemon that a `consent/v1` request may carry
+/// [`CONSENT_WAITS_V1`] only tells the daemon that a `consent/v1` request may carry
 /// `waits`; no request comes under that name.
 pub fn extra_control_ops(consent_served: bool) -> Vec<&'static str> {
     if consent_served {
-        vec![CONSENT_V1, WAITS_V1]
+        vec![CONSENT_V1, CONSENT_WAITS_V1]
     } else {
         Vec::new()
     }
@@ -148,11 +148,9 @@ impl ConsentReply {
         Self::Response(ConsentResponse::new(request, ConsentDecision::Declined))
     }
 
-    /// The card ended without a person's answer. The pinned `subc-protocol` has no name for
-    /// this decision yet.
+    /// The approval card for the request ended before a person answered it.
     fn expired(request: &ConsentRequest) -> Self {
-        let decision = ConsentDecision::from("expired".to_owned());
-        Self::Response(ConsentResponse::new(request, decision))
+        Self::Response(ConsentResponse::new(request, ConsentDecision::Expired))
     }
 
     fn unavailable(message: &str) -> Self {
@@ -405,10 +403,10 @@ impl ConsentHandler {
     /// body, or the ERROR code and message.
     pub async fn serve_control_request(
         &self,
-        body: Value,
+        mut body: Value,
         cancel: CancellationToken,
     ) -> Result<Value, (&'static str, String)> {
-        let extras = RequestExtras::read(&body);
+        let extras = RequestExtras::take(&mut body);
         let request: Option<ConsentRequest> = serde_json::from_value(body).ok();
         let (Some(request), Some(extras)) = (request, extras) else {
             tracing::warn!(target: "consent", "a consent/v1 request could not be decoded");

@@ -25,15 +25,15 @@ subc-transport = { workspace = true }
 # `key-list` adds the request for the service's list of CortexKit's signing keys.
 subc-client-rs = { workspace = true, features = ["key-list"] }
 subc-control = { workspace = true }
-subc-jsonc = "=0.1.5"
+subc-jsonc = "=0.1.7"
 rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
-cortexkit-doctor = "=0.7.2"
+cortexkit-doctor = "=0.7.5"
 cortexkit-lease = { workspace = true }
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
-cortexkit-fleet-records = "=0.2.6"
+cortexkit-fleet-records = "=0.2.7"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["process"] }
@@ -85,7 +85,7 @@ winnet = { path = "../winnet" }
 
 [dev-dependencies]
 cortexkit-log-manifest = "=0.3.5"
-cortexkit-fleet-records = { version = "=0.2.6", features = ["test-vectors"] }
+cortexkit-fleet-records = { version = "=0.2.7", features = ["test-vectors"] }
 subc-config = "0.2"
 cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
 # The paired app's in-memory device storage.
