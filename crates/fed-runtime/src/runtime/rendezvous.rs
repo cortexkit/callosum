@@ -925,13 +925,11 @@ impl RendezvousRuntime {
     /// doesn't end the pass. The error names it, and the caller applies the
     /// policy again later.
     pub(super) fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
-        let (mut blocked, fatal) = match self.apply_permissions(profile) {
-            Ok(()) => {
-                self.shared.sharing.publish_access_profiles(profile);
-                (Vec::new(), false)
-            }
-            Err(blocked) => blocked,
-        };
+        let (held_up, fatal) = self.apply_permissions(profile);
+        self.shared
+            .sharing
+            .publish_access_profiles(profile, &self.shared.profile, &held_up);
+        let mut blocked: Vec<String> = held_up.iter().map(|peer| peer.name.clone()).collect();
         if self.profile_peers_changed(profile) {
             // The store watcher calls this on the blocking pool. Wait for old
             // session teardown before a replacement admits the same key.
@@ -988,10 +986,16 @@ impl RendezvousRuntime {
         }
     }
 
-    /// Set the permissions of the devices that this policy keeps, all of them or
-    /// none. A device that gets a new runtime anyway is left out: it starts with
-    /// the permissions of this policy.
-    fn apply_permissions(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+    /// Give each device that this policy keeps its permissions, each by itself. A
+    /// device that can't take them now keeps the ones it has and is returned, so
+    /// that a later pass tries it again. The others get theirs in this pass: one
+    /// device mustn't keep a permission in force that the person has taken away
+    /// from another one. The flag says that a returned device can't take them
+    /// before a restart.
+    ///
+    /// A device that gets a new runtime anyway is left out: it starts with the
+    /// permissions of this policy.
+    fn apply_permissions<'a>(&self, profile: &'a Profile) -> (Vec<&'a Peer>, bool) {
         // Copy admission handles before locking any admission; concurrent peer-map
         // updates must never wait for admission's authority locks.
         let peers = {
@@ -1003,102 +1007,79 @@ impl RendezvousRuntime {
                     let entry = map
                         .get(&peer.public_key)
                         .filter(|entry| entry.origin == PeerOrigin::StaticProfile)?;
-                    Some((
-                        peer.name.clone(),
-                        peer.expose.clone(),
-                        peer.share_operations.clone(),
-                        Arc::clone(&entry.admission),
-                    ))
+                    Some((peer, Arc::clone(&entry.admission)))
                 })
                 .collect::<Vec<_>>()
         };
-        let mut blocked = Vec::new();
-        let mut locks = Vec::new();
-        for (name, target, share, admission) in &peers {
-            let state = admission.lock_state();
-            let unchanged = exposure_entries_equal(&state.static_expose, target)
-                && exposure_entries_equal(&state.share_operations, share);
-            drop(state);
-            if unchanged {
-                continue;
-            }
-            match admission.reconcile_lock.try_lock() {
-                Ok(guard) => locks.push(guard),
-                Err(_) => blocked.push(name.clone()),
-            }
-        }
-        if !blocked.is_empty() {
-            return Err((blocked, false));
-        }
-        let mut states = peers
-            .iter()
-            .map(|(_, _, _, admission)| admission.lock_state())
-            .collect::<Vec<_>>();
+        let mut held_up = Vec::new();
         let mut fatal = false;
-        let mut exhausted = Vec::new();
-        for ((name, target, share, _), state) in peers.iter().zip(states.iter_mut()) {
-            if !exposure_entries_equal(&state.share_operations, share)
-                && state.share_generation == u64::MAX
-            {
-                blocked.push(name.clone());
-                fatal = true;
-            }
-            if !exposure_entries_equal(&state.static_expose, target)
-                && state.pending_exposure_retry.is_some()
-            {
-                blocked.push(name.clone());
-            } else if !exposure_entries_equal(&state.static_expose, target)
-                && state.org_grant_exposure.is_none()
-                && (state.capability_generation == u64::MAX
-                    || state.offer_capability_generation == u64::MAX)
-            {
-                blocked.push(name.clone());
-                exhausted.push(name.clone());
-                fatal = true;
-                PeerAdmission::close_locked(state, "capability generation exhausted");
+        for (peer, admission) in peers {
+            if let Err(exhausted) = apply_peer_permissions(peer, &admission) {
+                held_up.push(peer);
+                fatal |= exhausted;
             }
         }
-        if !blocked.is_empty() {
-            drop(states);
-            for (name, _, _, admission) in &peers {
-                if exhausted.contains(name) {
-                    let gate = admission.lock_state().gate.clone();
-                    admission.mirror_gate(&gate);
-                    admission.changed.notify_waiters();
-                }
-            }
-            return Err((blocked, fatal));
-        }
-        let mut notify = Vec::new();
-        for ((name, target, share, admission), state) in peers.iter().zip(states.iter_mut()) {
-            if !exposure_entries_equal(&state.share_operations, share) {
-                state.share_operations = share.clone().into();
-                state.share_generation += 1;
-                notify.push(Arc::clone(admission));
-            }
-            if exposure_entries_equal(&state.static_expose, target) {
-                continue;
-            }
-            let old_count = state.static_expose.len();
-            let bumped = state.org_grant_exposure.is_none();
-            let before = PeerAdmission::grants_before_change_locked(state);
-            state.static_expose = target.clone().into();
-            if bumped {
-                state.capability_generation += 1; // Exhaustion was checked for every peer above.
-                state.offer_capability_generation += 1;
-                PeerAdmission::record_grant_change_locked(state, before);
-            }
-            notify.push(Arc::clone(admission));
-            tracing::info!(target: "runtime", %name, old_count, new_count = target.len(), bumped,
-                "applied peer exposure");
-        }
-        drop(states);
-        for admission in notify {
-            admission.publish_authority_change();
-        }
-        drop(locks);
-        Ok(())
+        (held_up, fatal)
     }
+}
+
+/// Set the permissions of one device, all of them or none. The error says that the
+/// device has to wait: another change of its permissions is being written, or an
+/// earlier one waits for its retry, or (`true`) one of its counters is at its end.
+fn apply_peer_permissions(peer: &Peer, admission: &PeerAdmission) -> Result<(), bool> {
+    // Whether the permissions differ, and whether the shared operations do.
+    fn changes(state: &PeerAdmissionState, peer: &Peer) -> (bool, bool) {
+        (
+            !exposure_entries_equal(&state.static_expose, &peer.expose),
+            !exposure_entries_equal(&state.share_operations, &peer.share_operations),
+        )
+    }
+    let unchanged = changes(&admission.lock_state(), peer) == (false, false);
+    if unchanged {
+        return Ok(());
+    }
+    let Ok(_writing) = admission.reconcile_lock.try_lock() else {
+        return Err(false);
+    };
+    let mut state = admission.lock_state();
+    let (expose_changed, share_changed) = changes(&state, peer);
+    if share_changed && state.share_generation == u64::MAX {
+        return Err(true);
+    }
+    if expose_changed && state.pending_exposure_retry.is_some() {
+        return Err(false);
+    }
+    let bumped = expose_changed && state.org_grant_exposure.is_none();
+    if bumped
+        && (state.capability_generation == u64::MAX
+            || state.offer_capability_generation == u64::MAX)
+    {
+        PeerAdmission::close_locked(&mut state, "capability generation exhausted");
+        let gate = state.gate.clone();
+        drop(state);
+        admission.mirror_gate(&gate);
+        admission.changed.notify_waiters();
+        return Err(true);
+    }
+    if share_changed {
+        state.share_operations = peer.share_operations.clone().into();
+        state.share_generation += 1;
+    }
+    if expose_changed {
+        let old_count = state.static_expose.len();
+        let before = PeerAdmission::grants_before_change_locked(&mut state);
+        state.static_expose = peer.expose.clone().into();
+        if bumped {
+            state.capability_generation += 1;
+            state.offer_capability_generation += 1;
+            PeerAdmission::record_grant_change_locked(&mut state, before);
+        }
+        tracing::info!(target: "runtime", name = %peer.name, old_count,
+            new_count = peer.expose.len(), bumped, "applied peer exposure");
+    }
+    drop(state);
+    admission.publish_authority_change();
+    Ok(())
 }
 
 fn pairing_names(profile: &Profile) -> HashMap<PublicKey, String> {
