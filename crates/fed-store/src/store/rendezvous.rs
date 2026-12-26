@@ -79,9 +79,10 @@ pub struct DeviceMetadata {
     /// Unix milliseconds of this device's current enrollment in the account,
     /// read from its enrollment ULID; `None` when unknown or not in the list.
     pub account_joined_ms: Option<u64>,
-    /// A computer that the account lists, whose pairing ended because this computer was removed
-    /// from the account and joined again. Its row still says verified, because only the other
-    /// computer saw the removal, but that one refuses until the two are paired again.
+    /// Another computer that the account lists, whose pairing ended because the computer with
+    /// this store was removed from the account and joined it again. The row still says verified,
+    /// because only the other computer saw the removal, but that one refuses until the two are
+    /// paired again.
     pub needs_pairing_again: bool,
 }
 

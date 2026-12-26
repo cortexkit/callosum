@@ -1247,7 +1247,8 @@ fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
         let entry = rig.store.roster_entry(device).unwrap().unwrap();
         assert!(entry.effective_verified(), "{way}");
 
-        // A pairing from before the store kept this can't be told from an older copy.
+        // A pairing from before the store kept the last retirement with each pairing can't be told
+        // from one that an older copy of the store brought back.
         rusqlite::Connection::open(&rig.path)
             .unwrap()
             .execute(

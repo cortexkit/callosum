@@ -779,7 +779,7 @@ pub(super) fn note_known_retirement_tx(
     super::enrollment::write_fields(tx, &[(KNOWN_RETIREMENTS, known)])
 }
 
-/// What the retirement journal told the serving module at its start.
+/// What the retirement journal said when this store was opened for serving.
 #[derive(Debug, Default)]
 pub(super) struct StartRetirements {
     /// The devices whose pairing this start ended, each with the name it had here.

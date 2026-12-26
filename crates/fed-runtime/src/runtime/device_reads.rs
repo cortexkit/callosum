@@ -227,7 +227,8 @@ impl RendezvousRuntime {
                 );
             let live = self.shared.health.peer_snapshot(key);
             let tunnel = live["tunnel"].as_str().unwrap_or("closed:not_running");
-            // A session that is up shows that the other computer still takes the pairing.
+            // The other computer refuses a session once the pairing has ended for it, so a session
+            // that is up shows that the pairing still holds.
             let needs_pairing_again = tunnel != "established"
                 && metadata
                     .get(&key)
