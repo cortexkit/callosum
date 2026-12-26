@@ -1108,6 +1108,9 @@ async fn run_module(
             &config.control_url,
         ))
     });
+    if let Some(renewal) = &renewal {
+        health.attach_renewal_health(renewal);
+    }
     if let (Some(config), Some(renewal)) = (profile.rendezvous.as_ref(), renewal.as_ref()) {
         let _ = handler_state
             .device_approvals
@@ -1141,7 +1144,9 @@ async fn run_module(
     let push_device_reader = profile
         .rendezvous
         .as_ref()
-        .map(|config| PushDeviceReader::from_rendezvous(config, Arc::clone(&secrets)))
+        .map(|config| {
+            PushDeviceReader::from_rendezvous(config, Arc::clone(&secrets), renewal.clone())
+        })
         .transpose()?;
     *handler_state
         .account_source
@@ -1157,10 +1162,9 @@ async fn run_module(
         None => Vec::new(),
     };
     let shutdown = CancellationToken::new();
-    let qr_store = store.clone();
-    let has_token = secrets.account_id().ok().flatten().is_some();
+    let startup_secrets = secrets.clone();
     run_blocking("QR credential selection", move || {
-        qr_store.qr_select_vault_credential(has_token, fed_core::time::now_ms())
+        startup_secrets.select_startup_pairing_credential()
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3093,6 +3097,7 @@ struct PushDeviceReader {
     client: Client,
     base_url: Url,
     secrets: Arc<fed_module::secret_source::SecretSource>,
+    renewal: Option<Arc<fed_module::rdv_renew::Renewal>>,
     #[cfg(test)]
     credential_loads: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -3122,8 +3127,11 @@ impl PushDeviceReader {
     fn from_rendezvous(
         config: &fed_core::profile::RendezvousConfig,
         secrets: Arc<fed_module::secret_source::SecretSource>,
+        renewal: Option<Arc<fed_module::rdv_renew::Renewal>>,
     ) -> Result<Self, String> {
-        Self::from_control_url(&config.control_url, secrets)
+        let mut reader = Self::from_control_url(&config.control_url, secrets)?;
+        reader.renewal = renewal;
+        Ok(reader)
     }
 
     fn from_control_url(
@@ -3161,6 +3169,7 @@ impl PushDeviceReader {
             client,
             base_url,
             secrets,
+            renewal: None,
             #[cfg(test)]
             credential_loads: Default::default(),
         })
@@ -3173,30 +3182,13 @@ impl PushDeviceReader {
         load_push_credential(self.secrets.clone()).await
     }
 
-    async fn send_with_renewal_check(
-        &self,
-        bearer: &str,
-        request: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, reqwest::Error> {
-        let response = request().bearer_auth(bearer).send().await?;
-        // A 401 is a pre-platform refusal. Unlike a timeout or server fault,
-        // it cannot duplicate a push if renewal replaced the rejected bearer.
-        if response.status() == StatusCode::UNAUTHORIZED {
-            if let Ok(current) = self.credential().await {
-                if current.device_token != bearer {
-                    drop(response);
-                    return request().bearer_auth(current.device_token).send().await;
-                }
-            }
-        }
-        Ok(response)
-    }
-
     async fn read(&self, target_x25519_pubkey_hex: &str) -> Result<Vec<u8>, String> {
         let url = self.device_url(target_x25519_pubkey_hex)?;
         let credential = self.credential().await?;
         let response = self
-            .send_with_renewal_check(&credential.device_token, || self.client.get(url.clone()))
+            .send_with_renewal_check(&credential.device_token, false, || {
+                self.client.get(url.clone())
+            })
             .await;
         Self::read_reply(response).await
     }
@@ -5078,16 +5070,23 @@ mod tests {
         struct Directory(bool);
 
         impl PhoneDirectory for Directory {
-            fn current_phone(&self, _: &str) -> Option<CurrentPhone> {
+            fn current_phone(
+                &self,
+                _: &str,
+            ) -> Result<Option<CurrentPhone>, fed_module::store::StoreError> {
                 panic!("a declined answer does not need phone verification")
             }
 
-            fn approval_key(&self, _: fed_core::identity::PublicKey, _: &str) -> Option<Key> {
+            fn approval_key(
+                &self,
+                _: fed_core::identity::PublicKey,
+                _: &str,
+            ) -> Result<Option<Key>, fed_module::store::StoreError> {
                 panic!("a declined answer does not need a signature key")
             }
 
-            fn any_current_key(&self, _: bool) -> bool {
-                self.0
+            fn any_current_key(&self, _: bool) -> Result<bool, fed_module::store::StoreError> {
+                Ok(self.0)
             }
         }
 

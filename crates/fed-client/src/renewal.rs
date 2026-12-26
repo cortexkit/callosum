@@ -676,6 +676,7 @@ pub struct Renewal {
     terminal: watch::Sender<Option<TerminalReason>>,
     deleted_account: watch::Sender<Option<String>>,
     withdrawal: watch::Sender<Option<Withdrawal>>,
+    failed_expiry_ms: std::sync::atomic::AtomicU64,
     work: Arc<Work>,
     warned: Arc<StdMutex<HashSet<RetryReason>>>,
 }
@@ -715,6 +716,7 @@ impl Renewal {
             terminal: watch::channel(None).0,
             deleted_account: watch::channel(None).0,
             withdrawal: watch::channel(None).0,
+            failed_expiry_ms: Default::default(),
             work: Arc::new(Work::default()),
             warned: WARNED
                 .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
@@ -869,6 +871,15 @@ impl Renewal {
     /// coalesce if it falls behind.
     pub fn terminal_changes(&self) -> watch::Receiver<Option<TerminalReason>> {
         self.terminal.subscribe()
+    }
+
+    /// Expiry of the credential whose latest renewal failed, without reading
+    /// the secret or waiting for the renewal task. Cleared on replacement.
+    pub fn failed_renewal_expiry_ms(&self) -> Option<u64> {
+        let expiry = self
+            .failed_expiry_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        (expiry != 0).then_some(expiry)
     }
 
     pub(crate) fn deleted_account_changes(&self) -> watch::Receiver<Option<String>> {
@@ -1105,6 +1116,8 @@ impl Renewal {
             self.record_success(state, token.clone(), None);
         }
         if state.observed_token.as_ref() != Some(&token) {
+            self.failed_expiry_ms
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             *state = State {
                 observed_token: Some(token.clone()),
                 failed_attempts: state.failed_attempts,
@@ -1160,7 +1173,12 @@ impl Renewal {
         {
             return CheckOutcome::Usable;
         }
-        match self.exchange(&token, &old).await {
+        let exchange = self.exchange(&token, &old).await;
+        if exchange.is_err() {
+            self.failed_expiry_ms
+                .store(expiry, std::sync::atomic::Ordering::Relaxed);
+        }
+        match exchange {
             Ok((new_token, expiry)) => {
                 let store = Arc::clone(&self.store);
                 let replacement = new_token.clone();
@@ -1169,6 +1187,10 @@ impl Renewal {
                     .work
                     .blocking_tracked_by(runner_work, move || store.renew(&token, replacement))
                     .await;
+                if !matches!(write, Ok(Ok(true)) | Err(crate::CoordinatorError::Stopped)) {
+                    self.failed_expiry_ms
+                        .store(expiry, std::sync::atomic::Ordering::Relaxed);
+                }
                 match write {
                     Ok(Ok(true)) => self.record_success(state, new_token, Some(expiry)),
                     Ok(Ok(false)) => {
@@ -1234,6 +1256,8 @@ impl Renewal {
     }
 
     fn record_success(&self, state: &mut State, token: String, expiry: Option<u64>) {
+        self.failed_expiry_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
         let expiry = expiry.or_else(|| claims(&token).ok()?.expires_at_ms.parse_u64().ok());
         let failed_attempts = state.failed_attempts;
         *state = State {

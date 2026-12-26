@@ -338,6 +338,37 @@ fn target_fingerprint(value: &Value) -> String {
     }
 }
 
+impl PushDeviceReader {
+    pub(super) async fn send_with_renewal_check(
+        &self,
+        bearer: &str,
+        renew_on_rejection: bool,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let response = request().bearer_auth(bearer).send().await?;
+        // A 401 is sent before the worker delivers the push. Unlike a timeout
+        // or server error, it is safe to follow with one send using a new bearer.
+        if response.status() == StatusCode::UNAUTHORIZED {
+            let renewal = self.renewal.as_ref().filter(|_| renew_on_rejection);
+            if let Some(renewal) = renewal {
+                let _ = renewal.check_for_approval_after_rejection(bearer).await;
+            }
+            if let Ok(current) = self.credential().await {
+                let same_account = cortexkit_fed_client::enrollment::enrollment_account(bearer)
+                    .is_ok_and(|account| {
+                        cortexkit_fed_client::enrollment::enrollment_account(&current.device_token)
+                            .is_ok_and(|current| current == account)
+                    });
+                if current.device_token != bearer && (renewal.is_none() || same_account) {
+                    drop(response);
+                    return request().bearer_auth(current.device_token).send().await;
+                }
+            }
+        }
+        Ok(response)
+    }
+}
+
 /// Send a validated request to the rendezvous worker.
 async fn submit(reader: Option<&PushDeviceReader>, request: &Value) -> HandlerOutcome {
     let Some(reader) = reader else {
@@ -348,7 +379,7 @@ async fn submit(reader: Option<&PushDeviceReader>, request: &Value) -> HandlerOu
         Ok(credential) => {
             let url = reader.base_url.join("/v1/push/submit").unwrap();
             let bytes = match reader
-                .send_with_renewal_check(&credential.device_token, || {
+                .send_with_renewal_check(&credential.device_token, true, || {
                     reader.client.post(url.clone()).json(request)
                 })
                 .await
@@ -395,6 +426,103 @@ mod tests {
         Principal::Reserved {
             module_id: "prefrontal".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_push_rejected_before_delivery_renews_and_sends_the_same_request_once() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        let root = temp_dir("push-renew-401");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
+        let mut reader = test_push_device_reader(&url, &root);
+        let key = reader.secrets.keypair().public().to_hex();
+        let token = |expiry: &str| {
+            let claims = json!({
+                "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "x25519_pubkey_hex": key,
+                "token_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW", "token_version": "1", "expires_at_ms": expiry,
+            });
+            format!(
+                "{}.test-signature",
+                URL_SAFE_NO_PAD.encode(claims.to_string())
+            )
+        };
+        let before = token("1900000000000");
+        let after = token("2000000000000");
+        let mut credential = reader.credential().await.unwrap();
+        credential.device_token.clone_from(&before);
+        reader.secrets.replace_for_test(credential).unwrap();
+        reader.renewal = Some(Arc::new(fed_module::rdv_renew::production(
+            reader.secrets.clone(),
+            &url,
+        )));
+        let cloud = tokio::spawn(async move {
+            let mut first_body = None;
+            for (endpoint, bearer, status, reply) in [
+                ("/v1/push/submit", &before, "401 Unauthorized", Value::Null),
+                (
+                    "/v1/device/token/renew/challenge",
+                    &before,
+                    "200 OK",
+                    json!({"challenge_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX", "nonce": URL_SAFE_NO_PAD.encode([0; 32]), "expires_at_ms": "1900000300000"}),
+                ),
+                (
+                    "/v1/device/token/renew",
+                    &before,
+                    "200 OK",
+                    json!({"device_token": &after, "token_expires_at_ms": "2000000000000"}),
+                ),
+                ("/v1/push/submit", &after, "200 OK", json!({"ok": true})),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (headers, body) = read_push_fixture_request(&mut stream).await;
+                assert!(
+                    headers.starts_with(&format!("POST {endpoint} ")),
+                    "wrong request path"
+                );
+                assert!(
+                    headers
+                        .lines()
+                        .any(|line| line.split_once(": ").is_some_and(|(name, value)| {
+                            name.eq_ignore_ascii_case("authorization")
+                                && value.strip_prefix("Bearer ") == Some(bearer.as_str())
+                        })),
+                    "wrong bearer"
+                );
+                if endpoint == "/v1/push/submit" {
+                    if let Some(first) = &first_body {
+                        assert_eq!(first, &body);
+                    } else {
+                        first_body = Some(body);
+                    }
+                }
+                let reply = reply.to_string();
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let request = json!({"method":PUSH_SUBMIT_OPERATION,"params":{
+            "target_x25519_pubkey_hex":"ab".repeat(32),"environment":"sandbox",
+            "sealed_payload_base64":"AgICAgICAgICAg==","kind":"delivery",
+            "collapse_id":"renewal-test","interruption_level":"active"
+        }});
+        let caller = subc_protocol::Principal::Reserved {
+            module_id: "prefrontal".into(),
+        };
+        let guard = Duration::from_secs(30);
+        let reply =
+            tokio::time::timeout(guard, handle_value(Some(&reader), Some(&caller), &request))
+                .await
+                .unwrap();
+        assert_eq!(response_value(reply), json!({"ok": true}));
+        tokio::time::timeout(guard, cloud).await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     const CONFIRMATION_NOW_MS: u64 = 1_800_000_000_456;

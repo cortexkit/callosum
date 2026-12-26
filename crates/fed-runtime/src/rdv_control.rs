@@ -192,9 +192,16 @@ pub fn spawn_control_client(
             &host,
             &shared.shutdown,
         );
-        client
-            .run(&renewal, &mut relay_requests, Some(&mut candidate_updates))
-            .await;
+        let run = client.run(&renewal, &mut relay_requests, Some(&mut candidate_updates));
+        tokio::pin!(run);
+        let mut looks = tokio::time::interval(Duration::from_secs(60));
+        looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = &mut run => break,
+                _ = looks.tick() => shared.health.note_account_outage_time(),
+            }
+        }
         host.account_online().clear();
     }))
 }
