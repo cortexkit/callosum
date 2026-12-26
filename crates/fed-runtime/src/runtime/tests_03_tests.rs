@@ -98,6 +98,7 @@
                     control: PeerControlHandle { tx: control_tx },
                     origin: PeerOrigin::StaticProfile,
                     withdrawing: false,
+                    withdrawal_answer: None,
                     retired: CancellationToken::new(),
                 },
             );

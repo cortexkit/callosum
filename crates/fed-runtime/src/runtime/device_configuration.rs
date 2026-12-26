@@ -127,7 +127,8 @@ impl RendezvousRuntime {
             // What held up a change, such as another device's running call, ends
             // without a write to the store. So a change that isn't applied yet
             // is tried again by time, or it could wait for ever on a quiet
-            // computer. Without one, the watcher sleeps until the next signal.
+            // computer, and at once when a device that left has ended. Without
+            // one, the watcher sleeps until the next signal.
             let mut retry_at: Option<tokio::time::Instant> = None;
             loop {
                 let due = retry_at.unwrap_or_else(tokio::time::Instant::now);
@@ -137,6 +138,7 @@ impl RendezvousRuntime {
                     changed = signal.changed() => if changed.is_err() { return; },
                     changed = external.changed() => if changed.is_err() { return; },
                     () = tokio::time::sleep_until(due), if retry_at.is_some() => {},
+                    () = runtime.withdrawn_peer_ended.notified(), if retry_at.is_some() => {},
                 }
                 let worker = Arc::clone(&runtime);
                 let result = run_blocking("paired device configuration", move || {
@@ -178,6 +180,12 @@ impl RendezvousRuntime {
         last: u64,
     ) -> Result<Option<(u64, Vec<GroupSummary>)>, StoredPolicyReport> {
         let unreadable = |error: StoreError| StoredPolicyReport::unreadable(error.to_string());
+        // Before the policy is read, so that no later change is missed.
+        let policy_changes = self
+            .shared
+            .store
+            .management_signals
+            .device_configuration_changes();
         if self
             .shared
             .store
@@ -204,12 +212,31 @@ impl RendezvousRuntime {
                     .unwrap_or_default()
             })
             .map_err(StoredPolicyReport::unreadable)?;
-        self.apply(&profile).map_err(|(blocked, _)| {
-            StoredPolicyReport::deferred(format!(
-                "device sharing changes not yet applied: {}",
-                blocked.join(", ")
-            ))
-        })?;
+        self.apply_policy(&profile, &policy_changes)
+            .map_err(|(blocked, _)| {
+                StoredPolicyReport::deferred(format!(
+                    "device sharing changes not yet applied: {}",
+                    blocked.join(", ")
+                ))
+            })?;
         Ok(Some((policy.revision, expose_profile_summaries(&profile))))
+    }
+}
+
+/// A pass over a policy that a test made up, which nothing changes meanwhile.
+#[cfg(test)]
+impl RendezvousRuntime {
+    pub(super) fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+        let signals = &self.shared.store.management_signals;
+        self.apply_policy(profile, &signals.device_configuration_changes())
+    }
+
+    pub(super) async fn reconcile_profile_peers(
+        &self,
+        profile: &Profile,
+    ) -> Result<(), (Vec<String>, bool)> {
+        let signals = &self.shared.store.management_signals;
+        self.reconcile_policy_peers(profile, &signals.device_configuration_changes())
+            .await
     }
 }

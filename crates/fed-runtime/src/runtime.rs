@@ -910,6 +910,9 @@ pub struct RendezvousRuntime {
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     peer_lifecycle: Arc<Mutex<()>>,
     peer_tasks: Arc<StdMutex<Option<tokio::task::JoinSet<()>>>>,
+    /// Wakes the policy watcher when a runtime that a reload didn't wait for any
+    /// longer has ended, so that its replacement starts at once.
+    withdrawn_peer_ended: Arc<Notify>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
@@ -963,11 +966,17 @@ enum PeerMembershipStatus {
 /// close before it gives up; the next reload retries.
 const PROFILE_WITHDRAW_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The same for a peer that was already told to end before this reload began.
+const PROFILE_WITHDRAW_AGAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct RendezvousPeerEntry {
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
     origin: PeerOrigin,
     withdrawing: bool,
+    /// Answered when the task has carried out the command to end that a policy
+    /// reload gave it. Kept here between two reloads, so that a task is told once.
+    withdrawal_answer: Option<oneshot::Receiver<()>>,
     retired: CancellationToken,
     /// Advisory live addresses also served to local hub consumers. Dialing
     /// remains owned by the peer's connection manager.

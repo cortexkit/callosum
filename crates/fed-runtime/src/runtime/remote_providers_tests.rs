@@ -18,6 +18,7 @@ fn remote_providers_register_test_peer(
             control: PeerControlHandle { tx },
             origin: PeerOrigin::StaticProfile,
             withdrawing: false,
+            withdrawal_answer: None,
             retired: CancellationToken::new(),
             hub_live_candidates: vec![],
             last_notified_candidates: None,

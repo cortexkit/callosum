@@ -924,7 +924,15 @@ impl RendezvousRuntime {
     /// waiting for. For the same reason a device that can't be finished now
     /// doesn't end the pass. The error names it, and the caller applies the
     /// policy again later.
-    pub(super) fn apply(&self, profile: &Profile) -> Result<(), (Vec<String>, bool)> {
+    ///
+    /// `policy_changes` was subscribed before `profile` was read. A newer change
+    /// ends the wait for the devices that leave, so that the next pass can apply
+    /// its permissions.
+    pub(super) fn apply_policy(
+        &self,
+        profile: &Profile,
+        policy_changes: &watch::Receiver<u64>,
+    ) -> Result<(), (Vec<String>, bool)> {
         let (held_up, fatal) = self.apply_permissions(profile);
         self.shared
             .sharing
@@ -936,7 +944,7 @@ impl RendezvousRuntime {
             match &self.executor {
                 Some(executor) => {
                     if let Err((unfinished, _)) =
-                        executor.block_on(self.reconcile_profile_peers(profile))
+                        executor.block_on(self.reconcile_policy_peers(profile, policy_changes))
                     {
                         blocked.extend(unfinished);
                     }
@@ -1117,6 +1125,19 @@ impl RegistryScopeFacts {
     }
 }
 
+/// A runtime that a pass over the device policy ends.
+struct PeerWithdrawal {
+    key: PublicKey,
+    admission: Arc<PeerAdmission>,
+    control: PeerControlHandle,
+    /// The device is unpaired, and doesn't only get a new runtime.
+    removed: bool,
+    /// It was told to end before this pass began.
+    begun_earlier: bool,
+    /// The answer to the command of an earlier pass, if it is still to come.
+    answer: Option<oneshot::Receiver<()>>,
+}
+
 impl RendezvousRuntime {
     /// What the stored device policy says about a device now. `Shared::profile`
     /// holds the policy that this process started with.
@@ -1163,6 +1184,7 @@ impl RendezvousRuntime {
             peers: Arc::default(),
             peer_lifecycle: Arc::new(Mutex::new(())),
             peer_tasks: Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new()))),
+            withdrawn_peer_ended: Arc::default(),
             executor: tokio::runtime::Handle::try_current().ok(),
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             devices_feed: Arc::default(),
@@ -1207,18 +1229,19 @@ impl RendezvousRuntime {
 
     /// End the runtimes that this policy doesn't keep and start the missing ones.
     /// The error names every device whose runtime hasn't ended; the others are
-    /// finished all the same.
-    pub(super) async fn reconcile_profile_peers(
+    /// finished all the same. See [`Self::apply_policy`] for `policy_changes`.
+    pub(super) async fn reconcile_policy_peers(
         &self,
         profile: &Profile,
+        policy_changes: &watch::Receiver<u64>,
     ) -> Result<(), (Vec<String>, bool)> {
         // Serialize topology changes with discovery and snapshot withdrawal, but
         // release the peer-map and admission locks before waiting for teardown.
         let _lifecycle = self.peer_lifecycle.lock().await;
         let retire = {
-            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             peers
-                .iter()
+                .iter_mut()
                 .filter_map(|(key, entry)| {
                     let configured = profile.peers.iter().any(|p| p.public_key == *key);
                     // A runtime that an earlier pass told to end can't be kept,
@@ -1229,22 +1252,24 @@ impl RendezvousRuntime {
                     if !replace && !remove {
                         return None;
                     }
-                    Some((
-                        *key,
-                        Arc::clone(&entry.admission),
-                        entry.control.clone(),
-                        remove,
-                    ))
+                    Some(PeerWithdrawal {
+                        key: *key,
+                        admission: Arc::clone(&entry.admission),
+                        control: entry.control.clone(),
+                        removed: remove,
+                        begun_earlier: entry.withdrawing,
+                        answer: entry.withdrawal_answer.take(),
+                    })
                 })
                 .collect::<Vec<_>>()
         };
         // The wait for an acknowledgement holds the lifecycle lock, so all
         // devices share one wait instead of adding theirs up.
-        let unfinished: Vec<String> = join_all(retire.into_iter().map(
-            |(key, admission, control, removed)| {
-                self.withdraw_profile_peer(key, admission, control, removed)
-            },
-        ))
+        let unfinished: Vec<String> = join_all(
+            retire
+                .into_iter()
+                .map(|peer| self.withdraw_profile_peer(peer, policy_changes.clone())),
+        )
         .await
         .into_iter()
         .flatten()
@@ -1273,14 +1298,21 @@ impl RendezvousRuntime {
         }
     }
 
-    /// End one runtime. Returns its key if its task hasn't confirmed that in time.
+    /// End one runtime. Returns its key if its task hasn't confirmed that in time,
+    /// or not before the device policy changed again.
     async fn withdraw_profile_peer(
         &self,
-        key: PublicKey,
-        admission: Arc<PeerAdmission>,
-        control: PeerControlHandle,
-        removed: bool,
+        withdrawal: PeerWithdrawal,
+        mut policy_changes: watch::Receiver<u64>,
     ) -> Option<PublicKey> {
+        let PeerWithdrawal {
+            key,
+            admission,
+            control,
+            removed,
+            begun_earlier,
+            mut answer,
+        } = withdrawal;
         if removed {
             admission.notice_machine(
                 Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>,
@@ -1309,29 +1341,55 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&key);
-        let (done, finished) = oneshot::channel();
         // This runs under the peer-lifecycle lock, which registry snapshots
         // also take, so a peer task that never acknowledges must not stall
-        // discovery. On timeout the reload fails and the next one retries.
-        let acknowledged = tokio::time::timeout(PROFILE_WITHDRAW_ACK_TIMEOUT, async {
-            control
-                .tx
-                .send(PeerControl::ProfileWithdrawn(done))
-                .await
-                .is_ok()
-                && finished.await.is_ok()
-        })
-        .await
-        .unwrap_or(false);
+        // discovery. On timeout the reload fails and the next one retries. A task
+        // that has had its time in an earlier pass gets only a moment, or it would
+        // hold the lock again and again for as long as it doesn't end.
+        let limit = if begun_earlier {
+            PROFILE_WITHDRAW_AGAIN_TIMEOUT
+        } else {
+            PROFILE_WITHDRAW_ACK_TIMEOUT
+        };
+        let ended = async {
+            if let Some(told_earlier) = answer.as_mut() {
+                if told_earlier.await.is_ok() {
+                    return true;
+                }
+                // The command is gone without an answer, so it is sent again.
+                answer = None;
+            }
+            let (done, finished) = oneshot::channel();
+            let command = PeerControl::ProfileWithdrawn(done);
+            if control.tx.send(command).await.is_err() {
+                return false;
+            }
+            let answered = answer.insert(finished).await.is_ok();
+            if !answered {
+                answer = None;
+            }
+            answered
+        };
+        // The end of the task comes first, so that the command is sent even if
+        // the policy has changed already.
+        let acknowledged = tokio::select! {
+            biased;
+            ended = tokio::time::timeout(limit, ended) => ended.unwrap_or(false),
+            Ok(()) = policy_changes.changed() => false,
+        };
         if !acknowledged {
             // A queued withdrawal may still finish after a timeout, so keep
             // the peer marked as withdrawing. Restore its accept channel for
             // a retry only if the manager has not already retired the peer.
-            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-            if peers
-                .get(&key)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.admission, &admission))
+            let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(entry) = peers
+                .get_mut(&key)
+                .filter(|entry| Arc::ptr_eq(&entry.admission, &admission))
             {
+                // The next pass waits for this answer. A second command would
+                // take one more of the few places in the queue of a silent task,
+                // until none is left for anything else.
+                entry.withdrawal_answer = answer;
                 if let Some(accepted) = accepted {
                     self.router.register(key, accepted);
                 }
@@ -1526,6 +1584,7 @@ impl RendezvousRuntime {
                 control: PeerControlHandle { tx: control_tx },
                 origin,
                 withdrawing: false,
+                withdrawal_answer: None,
                 retired: CancellationToken::new(),
             },
         );
@@ -2354,7 +2413,9 @@ impl RendezvousRuntime {
                     let _ = wait.release.await;
                 }
             }
-            registry.retire_peer_runtime(pubkey, &admission);
+            if registry.retire_peer_runtime(pubkey, &admission) {
+                registry.withdrawn_peer_ended.notify_one();
+            }
         });
     }
 
@@ -2387,13 +2448,19 @@ impl RendezvousRuntime {
         }
     }
 
-    pub(super) fn retire_peer_runtime(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
+    /// Forget a runtime that was told to end. False if it wasn't, or if somebody
+    /// else has forgotten it already.
+    pub(super) fn retire_peer_runtime(
+        &self,
+        pubkey: PublicKey,
+        owner: &Arc<PeerAdmission>,
+    ) -> bool {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let retiring = peers
             .get(&pubkey)
             .is_some_and(|entry| entry.withdrawing && Arc::ptr_eq(&entry.admission, owner));
         if !retiring {
-            return;
+            return false;
         }
         owner.exposure_retry_shutdown.cancel();
         let entry = peers.remove(&pubkey).unwrap();
@@ -2414,6 +2481,7 @@ impl RendezvousRuntime {
         entry.retired.cancel();
         drop(peers);
         self.shared.store.management_signals.pairing_changed();
+        true
     }
 
     pub fn accept_drop_log_overflow(&self) -> u64 {
