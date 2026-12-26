@@ -9,6 +9,7 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     conn.execute_batch(
         "DROP TRIGGER unpaired_computers_roster_delete;
          DROP TABLE unpaired_computers;
+         DROP TABLE replacements;
          DROP TRIGGER app_version_roster_delete;
          DROP TRIGGER app_version_roster_change;
          DROP TRIGGER app_version_tombstone;
