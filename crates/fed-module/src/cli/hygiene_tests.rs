@@ -25,6 +25,69 @@ fn open_store(path: &Path) -> FedStore {
     .unwrap()
 }
 
+/// The words of each `ck …` command in the texts of a source file.
+fn printed_commands(source: &str) -> Vec<Vec<String>> {
+    let lines: Vec<_> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect();
+    // A text can go on in the next line after a backslash.
+    let joined = lines.join("\n");
+    let mut parts = joined.split("\\\n");
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        text.push_str(part.trim_start());
+    }
+    let is_letter = |letter: char| letter.is_ascii_lowercase() || letter == '-';
+    text.match_indices("ck ")
+        .filter(|(start, _)| !text[..*start].ends_with(|before: char| before.is_alphanumeric()))
+        .map(|(start, found)| {
+            let mut words = Vec::new();
+            for word in text[start + found.len()..].split(' ') {
+                let end = word.find(|letter: char| !is_letter(letter));
+                let name = &word[..end.unwrap_or(word.len())];
+                if !name.is_empty() {
+                    words.push(name.to_owned());
+                }
+                if end.is_some() || name.is_empty() {
+                    break;
+                }
+            }
+            words
+        })
+        .collect()
+}
+
+#[test]
+fn every_command_that_health_names_exists() {
+    /// Commands of `ck` itself, which this program's help doesn't list.
+    const OF_CK: [&str; 2] = ["account", "doctor"];
+
+    let health = printed_commands(include_str!("../../../fed-runtime/src/runtime/health.rs"));
+    let count = |command: &str| health.iter().filter(|words| words[0] == command).count();
+    assert!(count("account") > 0 && count("doctor") == 2, "{health:?}");
+
+    let phones = printed_commands(include_str!(
+        "../../../fed-store/src/android_proof/wording.rs"
+    ));
+    assert!(phones
+        .iter()
+        .any(|words| words[..2] == ["callosum", "pair"]));
+    let settings = printed_commands(include_str!("../settings_health.rs"));
+    for words in [health, phones, settings].concat() {
+        let printed = format!("ck {} ", words.join(" "));
+        if words[0] != "callosum" {
+            assert!(OF_CK.contains(&words[0].as_str()), "{printed}");
+            continue;
+        }
+        let rest: Vec<_> = words[1..].iter().map(String::as_str).collect();
+        // The help of an unknown command is that of the whole program.
+        let known = help::for_args(&args(&rest)).command();
+        assert_ne!(known, "ck callosum", "{printed}");
+        assert!(printed.starts_with(&format!("{known} ")), "{printed}");
+    }
+}
+
 /// A profile kept behind a symbolic link (a dotfiles checkout, say) stays a
 /// link after an edit, and the edit lands in the file the link points to.
 #[cfg(unix)]

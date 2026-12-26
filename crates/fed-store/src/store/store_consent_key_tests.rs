@@ -958,6 +958,48 @@ fn removals(store: &FedStore) -> std::collections::BTreeMap<String, (i64, bool)>
         .unwrap()
 }
 
+/// A copy of the store from before an unpairing is put back, and the next start unpairs the
+/// phone again. Its key ended at the time that the journal has.
+#[test]
+fn a_repeated_unpairing_ends_the_keys_at_the_time_of_the_first() {
+    let dir = temp_dir("consent-key-unpaired-again");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), || 1)
+        .unwrap();
+    let version = store.roster_entry(phone).unwrap().unwrap().roster_version;
+    drop(store);
+    let copy = dir.join("copy.db");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_string_lossy().into_owned()])
+        .unwrap();
+    rdv_cli_retire_roster_entry(&path, &phone.to_hex(), version, false).unwrap();
+
+    // The person unpaired it long before this start.
+    let journal = dir.join(ROSTER_RETIREMENTS_JOURNAL);
+    let lines = std::fs::read_to_string(&journal).unwrap();
+    let mut line: serde_json::Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+    assert!(line["retired_at_ms"].as_u64().unwrap() > 5_000);
+    line["retired_at_ms"] = serde_json::json!(5_000);
+    std::fs::write(&journal, format!("{line}\n")).unwrap();
+    for left in ["store.db-wal", "store.db-shm"] {
+        let _ = std::fs::remove_file(dir.join(left));
+    }
+    std::fs::copy(&copy, &path).unwrap();
+
+    let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+    assert!(store.roster_entry(phone).unwrap().is_none());
+    let (removed_ms, _) = removals(&store)[&key_fingerprint(1)];
+    assert_eq!(removed_ms, 5_000);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Write a registration as it stands in the store, past every check.
 fn seed_key(
     store: &FedStore,

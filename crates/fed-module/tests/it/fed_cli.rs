@@ -196,7 +196,10 @@ fn help_at_every_command_level_without_a_store() {
             "remote-pair",
             &["allow", "add", "add-all", "devices", "set-profile"],
         ),
-        ("remote-pair allow", &["--classes", "--off"]),
+        (
+            "remote-pair allow",
+            &["--classes", "--add-classes", "--off"],
+        ),
         ("remote-pair add", &["--class"]),
         (
             "remote-pair add-all",

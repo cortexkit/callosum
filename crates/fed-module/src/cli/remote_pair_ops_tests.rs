@@ -26,7 +26,8 @@ fn class_options_parse_as_requested() {
                     phone,
                     app,
                     computer
-                }
+                },
+                adds: false,
             }
         );
     }
@@ -265,18 +266,39 @@ async fn allow_off_clear_and_devices_send_daemon_requests() {
 
 #[tokio::test]
 async fn allow_reports_changed_and_nothing_changed_lines() {
-    for (before, command, changed) in [
+    for (before, option, saves_phone, changed) in [
         (
             inventory_with_confirm(false, false),
-            parse_remote(&["allow", "Build box", "--classes", "app"]).unwrap(),
-            "Build box (11111111) may now confirm new desktops for this computer.",
+            "--classes",
+            false,
+            "Build box (11111111) may now confirm new desktops for this computer.\n",
         ),
         (
             inventory_with_confirm(false, true),
-            parse_remote(&["allow", "Build box", "--classes", "app"]).unwrap(),
-            "Nothing changed: Build box (11111111) may already confirm new desktops for this computer.",
+            "--classes",
+            false,
+            "Nothing changed: Build box (11111111) may already confirm new desktops for this computer.\n",
+        ),
+        (
+            inventory_with_confirm(true, false),
+            "--classes",
+            false,
+            "Build box (11111111) may now confirm new desktops for this computer. It may no longer confirm new phones for this computer.\n",
+        ),
+        (
+            inventory_with_confirm(true, false),
+            "--add-classes",
+            true,
+            "Build box (11111111) may now confirm new phones and desktops for this computer.\n",
+        ),
+        (
+            inventory_with_confirm(true, true),
+            "--add-classes",
+            true,
+            "Nothing changed: Build box (11111111) may already confirm new phones and desktops for this computer.\n",
         ),
     ] {
+        let command = parse_remote(&["allow", "Build box", option, "app"]).unwrap();
         let (ops, mut daemon) = daemon("remote-cli-allow-lines").await;
         let mut output = Vec::new();
         let client = execute(&ops, command, &mut output);
@@ -286,7 +308,7 @@ async fn allow_reports_changed_and_nothing_changed_lines() {
                 respond(
                     &mut daemon,
                     "callosum.remote_pairing_permission_set",
-                    json!({"fingerprint":TARGET,"phone":false,"app":true,"computer":false}),
+                    json!({"fingerprint":TARGET,"phone":saves_phone,"app":true,"computer":false}),
                     json!({}),
                 )
                 .await;
@@ -294,8 +316,7 @@ async fn allow_reports_changed_and_nothing_changed_lines() {
         };
         let (result, ()) = tokio::join!(client, script);
         result.unwrap();
-        let text = String::from_utf8(output).unwrap();
-        assert!(text.contains(changed), "{text}");
+        assert_eq!(String::from_utf8(output).unwrap(), changed);
     }
 }
 
@@ -399,6 +420,7 @@ async fn ambiguous_and_unknown_names_refuse_before_mutating() {
                     phone: true,
                     ..Allowed::default()
                 },
+                adds: false,
             },
             &mut Vec::new(),
         )
@@ -601,7 +623,7 @@ async fn add_gives_the_allow_command_or_retry_seconds_for_daemon_refusals() {
         (
             "fed_not_allowed",
             json!({}),
-            format!("ck callosum remote-pair allow {CONFIRMER} --classes phone"),
+            format!("ck callosum remote-pair allow {CONFIRMER} --add-classes phone"),
         ),
         (
             "fed_pairing_busy",

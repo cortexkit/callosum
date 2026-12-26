@@ -6,13 +6,13 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_records::{self as records, fingerprint, Record, Signer};
+use cortexkit_fleet_records::{self as records, fingerprint, Context, Record, Signer};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
     inventory::judge_removal,
-    protocol::{decode_any, decode_held, held_by_guards, Meta},
+    protocol::{decode_any, decode_held, held_by_guards, Meta, PERMISSIONS},
     status::verify_slot,
     Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
     Guard, SignError, CALL_TIMEOUT,
@@ -82,6 +82,10 @@ pub(super) fn ends_deny(code: &str) -> bool {
     matches!(code, "deny_not_requested" | "deny_not_addressed")
 }
 
+/// The vault asked for a revoke and doesn't know it any more. That is so after it was
+/// put back from a backup, and also once it has seen the signed revoke on a hub.
+const REVOKE_UNKNOWN: &str = "revoke_not_requested";
+
 fn decode_sign_reply(reply: &[u8]) -> Result<FleetSignature, SignError> {
     let reply: Value =
         serde_json::from_slice(reply).map_err(|error| SignError::Transient(error.to_string()))?;
@@ -108,6 +112,8 @@ fn decode_sign_reply(reply: &[u8]) -> Result<FleetSignature, SignError> {
 pub(super) enum PublishError {
     Retry(String),
     Sign(SignError),
+    /// The vault refuses with this code, and no later try can change that.
+    NeverSigned(String),
     DifferentBytes,
 }
 
@@ -138,14 +144,13 @@ impl PublishError {
                 backoff
             }
             Self::Sign(SignError::Refused(reason)) => {
-                if !(kind == "revoke" && reason == "revoke_not_requested")
-                    && warned.insert(reason.clone())
+                if !(kind == "revoke" && reason == REVOKE_UNKNOWN) && warned.insert(reason.clone())
                 {
                     tracing::warn!(target: "runtime", %reason, "vault refused fleet record signing; retaining outbox entry");
                 }
                 HOURLY
             }
-            Self::DifferentBytes => HOURLY,
+            Self::NeverSigned(_) | Self::DifferentBytes => HOURLY,
             Self::Retry(error) | Self::Sign(SignError::Transient(error)) => {
                 tracing::debug!(target: "runtime", %error, "fleet publication awaits retry");
                 backoff
@@ -238,7 +243,7 @@ impl FleetCarrier {
                         .publish_one(lease, bucket.as_ref(), signer.as_ref(), &row)
                         .await
                     {
-                        if self.end_refused_deny(lease, &row, &error).await {
+                        if self.end_never_signed(lease, &row, &error).await {
                             continue;
                         }
                         if matches!(error, PublishError::DifferentBytes) {
@@ -261,37 +266,77 @@ impl FleetCarrier {
         }
     }
 
-    /// Stop trying to publish a deny that the vault will never sign. Returns
-    /// whether that is noted; if not, the deny is tried again.
-    async fn end_refused_deny(
+    /// Stop trying to publish a revoke or deny that the vault will never sign. Returns
+    /// whether that is noted; if not, the record is tried again.
+    pub(super) async fn end_never_signed(
         self: &Arc<Self>,
         lease: &FleetLease,
         row: &FleetPublication,
         error: &PublishError,
     ) -> bool {
-        let PublishError::Sign(SignError::Refused(code)) = error else {
+        let PublishError::NeverSigned(code) = error else {
             return false;
         };
-        if row.kind != "deny" || !ends_deny(code) {
+        let key = Record::decode(&row.value).map(|record| records::bucket_key(&record));
+        let Ok(Ok(key)) = key else {
             return false;
-        }
+        };
         let carrier = self.clone();
-        let (lease, id, digest) = (lease.clone(), row.id.clone(), row.digest.clone());
-        let reason = code.clone();
-        let ended = run_blocking("end refused fleet deny", move || {
+        let (lease, pending, reason) = (lease.clone(), row.clone(), code.clone());
+        let ended = run_blocking("end refused fleet record", move || {
             carrier.while_current(&lease, || {
                 carrier
                     .store
-                    .fleet_deny_refused(&lease.id, &id, &digest, &reason)
+                    .fleet_removal_refused(&lease.id, &pending, &key, &reason)
             })
         })
         .await;
-        let ended = matches!(ended, Ok(Some(Ok(()))));
+        let ended = matches!(ended, Ok(Some(Ok(true))));
         if ended {
-            tracing::warn!(target: "runtime", record_id = %row.id, issuer = %row.issuer, reason = %code, "the vault never signs this shared denial, so no other computer gets it");
+            if row.kind == "deny" {
+                tracing::warn!(target: "runtime", record_id = %row.id, issuer = %row.issuer, reason = %code, "the vault never signs this shared denial, so no other computer gets it");
+            } else {
+                tracing::warn!(target: "runtime", record_id = %row.id, issuer = %row.issuer, reason = %code, "the vault doesn't know this removal of a shared permission any more and never signs it, so no other computer gets it");
+            }
             self.signal();
         }
         ended
+    }
+
+    /// Whether this container on the hub is the pending record itself, with a valid
+    /// signature of this computer. Then an earlier try has published it, and only the
+    /// note of that got lost.
+    async fn is_published(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        pending: &FleetPublication,
+        container: &[u8],
+    ) -> Result<bool, PublishError> {
+        let carrier = self.clone();
+        let (fleet, canonical) = (lease.id.clone(), pending.value.clone());
+        let container = container.to_vec();
+        run_blocking("check a published fleet record", move || {
+            let book = carrier.book()?;
+            let keys = book.current_records();
+            let context = Context {
+                expected_kinds: PERMISSIONS,
+                fleet_id: &fleet,
+                machine_id: &carrier.machine,
+                now_ms: fed_core::time::now_ms(),
+                keys: &keys,
+                first_apply: false,
+            };
+            let Ok(verified) = records::verify(&container, &context) else {
+                return Ok::<_, String>(false);
+            };
+            let is_ours = matches!(&verified.signer,
+                Signer::Computer { box_id } if *box_id == carrier.machine);
+            let record = verified.record.canonical_bytes();
+            Ok(is_ours && record.is_ok_and(|record| record == canonical))
+        })
+        .await
+        .map_err(|error| PublishError::Retry(error.to_string()))?
+        .map_err(PublishError::Retry)
     }
 
     pub(super) async fn publish_one(
@@ -315,26 +360,22 @@ impl FleetCarrier {
                     let key = records::bucket_key(&record)
                         .map_err(|error| PublishError::Retry(error.to_string()))?;
                     // A successful slot read distinguishes an absent key from a missing bucket.
-                    bucket
+                    let slot = bucket
                         .get(&lease.id, Bucket::Records, &key)
                         .await
-                        .map_err(PublishError::Retry)?;
-                    let signed = self.sign_for(signer, &pending.value).await?;
-                    let bytes = records::encode_container(
-                        &record,
-                        &signed.signer,
-                        &signed.signature,
-                        pending.payload.as_deref(),
-                    )
-                    .map_err(|error| PublishError::Retry(error.to_string()))?;
-                    bucket
-                        .create_or_same(&lease.id, Bucket::Records, &key, bytes.clone())
-                        .await?;
-                    if !read_back(bucket, &lease.id, Bucket::Records, &key, &bytes).await? {
-                        return Err(PublishError::Retry(
-                            "record changed before hub read-back".into(),
-                        ));
-                    }
+                        .map_err(PublishError::Retry)?
+                        .and_then(|entry| entry.bytes);
+                    let is_published = match &slot {
+                        Some(bytes) => self.is_published(lease, pending, bytes).await?,
+                        None => false,
+                    };
+                    let bytes = match slot {
+                        Some(bytes) if is_published => bytes,
+                        slot => self
+                            .publish_removal(lease, bucket, signer, pending, &record, &key)
+                            .await
+                            .map_err(|error| never_signed(error, pending, slot.is_none()))?,
+                    };
                     (None, bytes, key)
                 }
                 _ => {
@@ -384,6 +425,35 @@ impl FleetCarrier {
             } => Err(PublishError::Retry("hub connection changed".into())),
             result = attempt => result,
         }
+    }
+
+    /// Have a revoke or deny signed and put it on the hub. Returns its container.
+    async fn publish_removal(
+        &self,
+        lease: &FleetLease,
+        bucket: &dyn FleetBucket,
+        signer: &dyn FleetSigner,
+        pending: &FleetPublication,
+        record: &Record,
+        key: &str,
+    ) -> Result<Vec<u8>, PublishError> {
+        let signed = self.sign_for(signer, &pending.value).await?;
+        let bytes = records::encode_container(
+            record,
+            &signed.signer,
+            &signed.signature,
+            pending.payload.as_deref(),
+        )
+        .map_err(|error| PublishError::Retry(error.to_string()))?;
+        bucket
+            .create_or_same(&lease.id, Bucket::Records, key, bytes.clone())
+            .await?;
+        if !read_back(bucket, &lease.id, Bucket::Records, key, &bytes).await? {
+            return Err(PublishError::Retry(
+                "record changed before hub read-back".into(),
+            ));
+        }
+        Ok(bytes)
     }
 
     async fn publish_answer(
@@ -668,6 +738,20 @@ impl FleetCarrier {
             }
             params = json!({"cursor":cursor});
         }
+    }
+}
+
+/// Mark the refusals that no later try can change. A revoke that the vault doesn't know
+/// any more is lost only if the hub has nothing under its key either.
+fn never_signed(error: PublishError, pending: &FleetPublication, hub_lacks: bool) -> PublishError {
+    match error {
+        PublishError::Sign(SignError::Refused(code))
+            if (pending.kind == "deny" && ends_deny(&code))
+                || (pending.kind == "revoke" && code == REVOKE_UNKNOWN && hub_lacks) =>
+        {
+            PublishError::NeverSigned(code)
+        }
+        error => error,
     }
 }
 

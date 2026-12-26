@@ -1,5 +1,7 @@
 use std::{convert::Infallible, sync::atomic::Ordering};
 
+use cortexkit_fleet_records::Computers;
+
 use super::*;
 use crate::store::{FleetPublication, FleetReportWrite};
 
@@ -262,6 +264,129 @@ async fn fleet_carrier_revoke_creates_accepts_identical_bytes_and_never_replaces
             .len(),
         1
     );
+}
+
+fn hub_slot(record: &Record) -> (String, Bucket, String) {
+    let key = records::bucket_key(record).unwrap();
+    (FLEET.to_owned(), Bucket::Records, key)
+}
+
+fn refusal_of(fixture: &Fixture, record: &Record) -> Option<String> {
+    let digest = record.canonical_digest().unwrap();
+    let id = Meta::from_record(record).unwrap().id;
+    let store = &fixture.carrier.store;
+    let row = store.fleet_local_record(FLEET, id, &digest).unwrap();
+    row.unwrap().refused
+}
+
+/// The connection broke after the hub took a revoke and before that was noted. Then the
+/// vault got the revoke back from the hub, so for it the matter is done.
+#[tokio::test]
+async fn a_revoke_that_is_on_the_hub_already_is_done_without_a_new_signature() {
+    use super::{deny_tests::ScriptedVault, status_vectors_tests::revoke};
+
+    let own = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    let vault = ScriptedVault::new(Some("revoke_not_requested"));
+    let record = revoke(1, Computers::Fleet, &"9".repeat(32));
+    let later = {
+        let mut later = record.clone();
+        let Record::Revoke(revoke) = &mut later else {
+            panic!("expected a revoke");
+        };
+        revoke.issued_at_ms += 1;
+        later
+    };
+    for (what, on_hub, signer, is_done) in [
+        ("the very same", &record, &own, true),
+        (
+            "a forged signature",
+            &record,
+            &MemorySigner(SigningKey::from_bytes(&[77; 32])),
+            false,
+        ),
+        ("another record with this id", &later, &own, false),
+    ] {
+        let fixture = Fixture::new();
+        install_self_key(&fixture.carrier, &own.0);
+        let signed = signer
+            .sign(&on_hub.canonical_bytes().unwrap())
+            .await
+            .unwrap();
+        let container =
+            records::encode_container(on_hub, &signed.signer, &signed.signature, None).unwrap();
+        let slot = hub_slot(on_hub);
+        fixture
+            .bucket
+            .create(FLEET, Bucket::Records, &slot.2, container.clone())
+            .await
+            .unwrap();
+        let pending = queue_revoke(&fixture, &record);
+        let published = publish(&fixture, &pending, vault.as_ref()).await;
+        let waits = fixture.carrier.store.fleet_publications(FLEET).unwrap();
+        if is_done {
+            published.expect(what);
+            assert!(waits.is_empty(), "{what}");
+        } else {
+            let error = published.expect_err(what);
+            assert!(
+                matches!(&error, publish::PublishError::Sign(SignError::Refused(_))),
+                "{what}: {error:?}"
+            );
+            let lease = fixture.carrier.active().unwrap();
+            let ended = fixture.carrier.end_never_signed(&lease, &pending, &error);
+            assert!(!ended.await, "{what}");
+            assert_eq!(waits.len(), 1, "{what}");
+        }
+        let entries = fixture.bucket.entries.lock().unwrap();
+        assert_eq!(entries[&slot].bytes.as_ref(), Some(&container), "{what}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_revoke_that_the_vault_never_signs_says_so_until_it_is_asked_for_again() {
+    use super::{deny_tests::ScriptedVault, lanes_tests::until, status_vectors_tests::revoke};
+
+    let mut fixture = Fixture::new();
+    let vault = ScriptedVault::new(Some("revoke_not_requested"));
+    Arc::get_mut(&mut fixture.carrier).unwrap().signer = Some(vault);
+    let record = revoke(1, Computers::Fleet, &"9".repeat(32));
+    queue_revoke(&fixture, &record);
+    let stop = CancellationToken::new();
+    let run = tokio::spawn(fixture.carrier.clone().run(stop.clone()));
+    until("the refusal is noted", || {
+        refusal_of(&fixture, &record).is_some()
+    })
+    .await;
+    stop.cancel();
+    run.await.unwrap();
+    let carrier = &fixture.carrier;
+    assert!(carrier.store.fleet_publications(FLEET).unwrap().is_empty());
+    let row = carrier
+        .status_row(
+            &carrier.active().unwrap(),
+            &Lookup {
+                id: Meta::from_record(&record).unwrap().id.into(),
+                digest: record.canonical_digest().unwrap(),
+            },
+            &carrier.book().unwrap(),
+            &Results::default(),
+            &carrier.guards.borrow(),
+        )
+        .unwrap();
+    assert_eq!(
+        row["targets"][0],
+        json!({"machine_id":SELF,"state":"refused","reason":"revoke_not_requested"})
+    );
+
+    let pending = queue_revoke(&fixture, &record);
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    publish(&fixture, &pending, &signer).await.unwrap();
+    assert!(fixture
+        .bucket
+        .entries
+        .lock()
+        .unwrap()
+        .contains_key(&hub_slot(&record)));
 }
 
 struct MustNotSign;

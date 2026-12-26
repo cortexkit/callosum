@@ -138,6 +138,40 @@ fn load_choices(
 }
 
 impl FedStore {
+    /// Save the same choices with longer lists of what was switched off with a group.
+    /// `false` if the stored choices aren't `before` any more. The revision stays,
+    /// because the lists change nothing that a person has seen or that a device may do.
+    pub fn device_access_record_members(
+        &self,
+        peer: PublicKey,
+        before: &[Choice],
+        after: &[Choice],
+    ) -> Result<bool, StoreError> {
+        let peer_hex = peer.to_hex();
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let Some(loaded) = load_choices(&tx, &peer_hex, self.incarnation())? else {
+                return Ok(false);
+            };
+            if loaded.choices != before {
+                return Ok(false);
+            }
+            tx.execute(
+                "DELETE FROM device_access_choices WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+                rusqlite::params![peer_hex, loaded.pairing_id],
+            )?;
+            append_choices(
+                &tx,
+                &peer_hex,
+                &loaded.pairing_id,
+                &mut Vec::new(),
+                after.to_vec(),
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     pub fn device_access_choices(
         &self,
         peer: PublicKey,

@@ -466,6 +466,59 @@ async fn fleet_carrier_settings_reject_entire_batch_for_unexpected_or_duplicate_
     assert_eq!(daemon.calls.lock().unwrap().len(), 2);
 }
 
+/// One answer that can't be used costs neither the others of its reply nor the next batch.
+/// The attempt still counts as unknown, so it's repeated.
+#[tokio::test]
+async fn fleet_carrier_settings_one_unusable_answer_costs_only_itself() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    let (entries, lookups): (Vec<_>, Vec<_>) = (1..=65).map(|id| setting(&device, id, id)).unzip();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let deliver = |entries: &[BucketEntry]| {
+        let cut = carrier.scan(&lease, &Guards::default(), entries, &[]);
+        carrier.deliver_settings(&lease, cut.unwrap().settings)
+    };
+    let is_answered = |lookup: &Lookup| {
+        let store = &carrier.store;
+        let answer = store.fleet_answer(FLEET, &lookup.id, &lookup.digest);
+        answer.unwrap().is_some()
+    };
+
+    let applied =
+        |lookup: &Lookup| FleetDeliverResult::new(&lookup.id, FleetRecordState::Applied, None);
+    let unusable = FleetDeliverResult::new(
+        &lookups[1].id,
+        FleetRecordState::Superseded,
+        Some("value_invalid".into()),
+    );
+    daemon.reply_once(FleetDeliverResponse::new(vec![
+        applied(&lookups[0]),
+        unusable,
+        applied(&lookups[2]),
+    ]));
+    let unknown = |detail: &str| Err(DeliveryError::UnknownOutcome(detail.into()));
+    let invalid = records::Refusal::RecordInvalid.to_string();
+    assert_eq!(deliver(&entries[..3]).await, unknown(&invalid));
+    assert_eq!(
+        lookups[..3].iter().map(is_answered).collect::<Vec<_>>(),
+        [true, false, true]
+    );
+
+    // The protocol crate can't read the reply to the first batch at all.
+    *daemon.error.lock().unwrap() = Some(ConfigFleetDeliverError::Protocol(
+        "unknown variant `future_state`".into(),
+    ));
+    daemon.take_requests();
+    assert_eq!(
+        deliver(&entries).await,
+        unknown("invalid fleet settings reply")
+    );
+    assert_eq!(daemon.take_requests().len(), 2);
+    assert!(!is_answered(&lookups[3]), "its reply was unreadable");
+    assert!(is_answered(&lookups[64]), "it was in the next batch");
+}
+
 #[tokio::test]
 async fn fleet_carrier_settings_superseded_rejects_reasons_other_than_generation_conflict() {
     let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));

@@ -253,8 +253,9 @@ the one in front of you. The two computers must already be paired.
 
 1. On the target, allow the computer in front of you to add devices:
    `ck callosum remote-pair allow <computer> --classes phone,app`. Use just
-   `phone` or `app` to allow one type. Without `--classes` it may add phones,
-   Alfonso and your other computers. `--off` takes the permission away.
+   `phone` or `app` to allow one type. This replaces what you allowed before; to
+   add a type and keep the others, use `--add-classes`. Without an option it may
+   add phones, Alfonso and your other computers. `--off` takes the permission away.
 2. On the computer in front of you, run `ck callosum remote-pair devices` to
    list devices you can add. Then run
    `ck callosum remote-pair add <target computer> <device>`.
@@ -924,9 +925,10 @@ You can also run each command as `ck-callosum <command>`, for example when
   adds an entry to a permission group, or removes one. `add` creates a group
   if it doesn't exist. The CortexKit service asks before adding access for verified
   devices. Removing the last entry leaves the group empty.
-- `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --off]`:
+- `ck callosum remote-pair allow <computer> [--class phone|app|computer | --classes <class,…> | --add-classes <class,…> | --off]`:
   lets a paired computer add phones, desktop apps and your other computers to this
-  one, or only the classes you name. `--off` stops it.
+  one, or only the classes you name. `--add-classes` keeps what you allowed before.
+  `--off` stops it.
 - `ck callosum introduce <computer> <computer>`: pairs two computers with each
   other that are both paired with this one, without codes.
 - `ck callosum remote-pair devices`: lists the phones and desktop apps you can
@@ -1025,6 +1027,9 @@ reasons, separated by `;`. The reasons are:
   state (`ok`). Local pairings, access lists and other local data stay. To add the
   computer again, run `ck account login --pair`. Then pair it again with one of your
   other computers (see "Pair two computers").
+- **Connected Devices couldn't check its own health.** The check ended with an error,
+  so nothing is known about the other reasons in this list. The Connected Devices log
+  has the error. If the line stays, restart Connected Devices.
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.
@@ -1036,11 +1041,11 @@ reasons, separated by `;`. The reasons are:
   starts.
 - **The record of the devices you unpaired can't be read.** Connected Devices
   couldn't read `roster-retirements.jsonl` beside its store. Your paired devices
-  work as before. Run `ck callosum doctor`, because the record is needed if an
+  work as before. Run `ck doctor`, because the record is needed if an
   older copy of the store is ever put back.
 - **An older device list was put back and the record of unpaired devices can't be
   read, so devices stay blocked.** Nobody can tell which of these
-  devices you had unpaired. Run `ck callosum doctor`, mend the record and restart
+  devices you had unpaired. Run `ck doctor`, mend the record and restart
   Connected Devices, or pair the devices again that you want. For another
   computer, unpair this one on it, then pair the two again.
 - **This computer has to sign in to your CortexKit account again.** Only half of its

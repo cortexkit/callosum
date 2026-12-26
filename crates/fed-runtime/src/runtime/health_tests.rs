@@ -398,6 +398,21 @@ async fn health_tells_of_the_devices_that_an_older_store_brought_back_without_th
 }
 
 #[tokio::test]
+async fn a_health_check_that_fails_itself_is_not_ok() {
+    let health = Arc::new(HealthState::default());
+    assert_ok(&health, "before").await;
+    *health.before_policy_snapshot.lock().unwrap() = Some(Box::new(|| panic!("scripted")));
+    let report = health.report_async().await;
+    let error = report.2["error"].as_str().unwrap();
+    assert!(error.contains("scripted"), "{error}");
+    assert_health_summary(
+        report,
+        HealthStatus::Degraded,
+        "Connected Devices couldn't check its own health; see the Connected Devices log",
+    );
+}
+
+#[tokio::test]
 async fn health_summary_names_newer_keys_seen_by_a_peer() {
     let health = Arc::new(HealthState::default());
     health.identity_alerts().key_record_echoes.insert(

@@ -165,6 +165,7 @@ const HUB_AFTER_PAIRING_SCHEMA: u32 = 111;
 const APP_VERSIONS_SCHEMA: u32 = 112;
 const OUTSIDE_SHARED_PERMISSIONS_SCHEMA: u32 = 113;
 const FLEET_REMOVALS_SCHEMA: u32 = 114;
+const FLEET_REVOKE_REFUSED_SCHEMA: u32 = 115;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 

@@ -61,6 +61,8 @@ struct Approvals {
     failing: Mutex<Option<(&'static str, Option<&'static str>)>>,
     /// Refuses every filing that has display texts.
     refuses_texts: AtomicBool,
+    /// Takes every filing, but its reply never arrives.
+    loses_replies: AtomicBool,
     changed: Notify,
 }
 
@@ -76,6 +78,7 @@ impl Approvals {
             crash: Mutex::default(),
             failing: Mutex::default(),
             refuses_texts: AtomicBool::default(),
+            loses_replies: AtomicBool::default(),
             changed: Notify::new(),
         })
     }
@@ -282,6 +285,9 @@ impl ModuleService for Approvals {
                 self.changed.notify_waiters();
                 if crash == Some(Crash::BeforeReply) {
                     std::future::pending::<()>().await;
+                }
+                if self.loses_replies.load(Ordering::SeqCst) {
+                    return Err(failure(None));
                 }
                 Ok(reply)
             }
@@ -1085,6 +1091,72 @@ async fn a_request_during_the_start_doesnt_keep_a_card_that_was_cancelled_later(
     two_minutes_later().await;
     eventually(|| fixture.row(&request()).is_none()).await;
     assert_eq!(fixture.approvals.states(), ["withdrawn"]);
+}
+
+/// Both replies to a filing got lost, so the daemon heard an error and forgot the
+/// request. The card stays for its next request, and goes if none comes.
+#[tokio::test(start_paused = true)]
+async fn a_card_whose_filing_failed_is_withdrawn_unless_the_daemon_asks_again() {
+    for asks_again in [false, true] {
+        let fixture = Fixture::new();
+        fixture.approvals.support.lock().unwrap().get_by_key = true;
+        let process = fixture.start();
+        let _sweep = process.sweep();
+        // The first sweep has found nothing, and nothing but the failure wakes it.
+        two_minutes_later().await;
+        fixture
+            .approvals
+            .loses_replies
+            .store(true, Ordering::SeqCst);
+        let unavailable = "approval_surface_unavailable";
+        assert_eq!(outcome(process.ask(&request())).await, unavailable);
+        assert_eq!(fixture.approvals.calls("consent.request").len(), 2);
+        assert_eq!(fixture.approvals.states(), ["pending"]);
+        fixture
+            .approvals
+            .loses_replies
+            .store(false, Ordering::SeqCst);
+
+        tokio::time::sleep(EARLY_KEPT / 2).await;
+        assert_eq!(fixture.approvals.states(), ["pending"]);
+        let asked = asks_again.then(|| process.ask(&request()));
+        tokio::time::sleep(EARLY_KEPT).await;
+        two_minutes_later().await;
+        if let Some(asked) = asked {
+            assert_eq!(fixture.approvals.states(), ["pending"]);
+            assert_eq!(fixture.approvals.calls("consent.request").len(), 2);
+            fixture.approvals.approve(0, NOW_MS);
+            assert_eq!(outcome(asked).await, "approved");
+        } else {
+            eventually(|| fixture.row(&request()).is_none()).await;
+            assert_eq!(fixture.approvals.states(), ["withdrawn"]);
+        }
+    }
+}
+
+/// A second request for the same plan fails while the first one still waits.
+#[tokio::test(start_paused = true)]
+async fn a_failed_request_leaves_the_card_to_an_earlier_one_that_still_waits() {
+    let fixture = Fixture::new();
+    let process = fixture.start();
+    let _sweep = process.sweep();
+    let cancel = CancellationToken::new();
+    let first = process.serve(waiting(&plan(1)), &cancel);
+    fixture.approvals.called("consent.await", 1).await;
+    let other = process.ask(&plan(2));
+    fixture.approvals.called("consent.await", 2).await;
+    let unavailable = "approval_surface_unavailable";
+    assert_eq!(outcome(process.ask(&plan(1))).await, unavailable);
+    tokio::time::sleep(EARLY_KEPT).await;
+    two_minutes_later().await;
+    assert_eq!(fixture.approvals.states(), ["pending", "pending"]);
+
+    // The first request can still be cancelled.
+    cancel.cancel();
+    assert_eq!(outcome(first).await, "expired");
+    eventually(|| fixture.row(&plan(1)).is_none()).await;
+    assert_eq!(fixture.approvals.states(), ["withdrawn", "pending"]);
+    other.abort();
 }
 
 #[tokio::test(start_paused = true)]

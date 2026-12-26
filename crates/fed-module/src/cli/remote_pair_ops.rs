@@ -23,6 +23,8 @@ enum Command<'a> {
     Allow {
         computer: &'a str,
         allowed: Allowed,
+        /// Whether what the computer may do already stays.
+        adds: bool,
     },
     Add {
         target: &'a str,
@@ -52,6 +54,22 @@ impl Allowed {
         app: true,
         computer: true,
     };
+
+    fn and(self, other: Self) -> Self {
+        Self {
+            phone: self.phone || other.phone,
+            app: self.app || other.app,
+            computer: self.computer || other.computer,
+        }
+    }
+
+    fn without(self, other: Self) -> Self {
+        Self {
+            phone: self.phone && !other.phone,
+            app: self.app && !other.app,
+            computer: self.computer && !other.computer,
+        }
+    }
 
     /// What it may do, as the end of a sentence. `or` joins it for a sentence
     /// that says what it may not do. `None` if there is nothing.
@@ -91,9 +109,10 @@ fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
                     return Ok(Command::Allow {
                         computer,
                         allowed: Allowed::default(),
+                        adds: false,
                     });
                 }
-                Some(flag @ ("--class" | "--classes")) => {
+                Some(flag @ ("--class" | "--classes" | "--add-classes")) => {
                     let classes = required_argument(word(3), "class")?;
                     no_extra_arguments(word(4))?;
                     (flag, classes)
@@ -103,6 +122,7 @@ fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
                     return Ok(Command::Allow {
                         computer,
                         allowed: Allowed::ALL,
+                        adds: false,
                     })
                 }
             };
@@ -126,7 +146,11 @@ fn parse_remote<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
                 }
                 *flag = true;
             }
-            Ok(Command::Allow { computer, allowed })
+            Ok(Command::Allow {
+                computer,
+                allowed,
+                adds: option == "--add-classes",
+            })
         }
         "add" => {
             let target = required_argument(word(1), "target-computer")?;
@@ -425,13 +449,18 @@ async fn execute(
                 .map_err(output_error)?;
             }
         }
-        Command::Allow { computer, allowed } => {
+        Command::Allow {
+            computer,
+            allowed,
+            adds,
+        } => {
             let inventory = ops
                 .call_management(DEVICES_READ_OPERATION, json!({}))
                 .await
                 .map_err(ops_error)?;
             let computer = paired(&inventory, computer, "computer")?;
             let before = confirm_classes(computer);
+            let allowed = if adds { before.and(allowed) } else { allowed };
             let name = label(computer);
             let full = fingerprint(computer)?.to_owned();
             let short = full[..8].to_owned();
@@ -455,7 +484,10 @@ async fn execute(
             .await
             .map_err(ops_error)?;
             let state = match allowed.describe(false) {
-                Some(things) => format!("may now {things}"),
+                Some(things) => match before.without(allowed).describe(true) {
+                    Some(lost) => format!("may now {things}. It may no longer {lost}"),
+                    None => format!("may now {things}"),
+                },
                 None => format!(
                     "may no longer {}",
                     before.describe(true).expect("something was allowed")
@@ -742,7 +774,7 @@ impl Selection {
     fn explain(&self, code: &str, retry_after: Option<u64>, fallback: &str) -> String {
         let text = match code {
             "fed_not_allowed" => format!(
-                "The target computer must allow this computer to confirm new devices of this class. Run on the target computer:\n  ck callosum remote-pair allow {} --classes {}",
+                "The target computer must allow this computer to confirm new devices of this class. Run on the target computer:\n  ck callosum remote-pair allow {} --add-classes {}",
                 self.confirmer, self.class.as_str(),
             ),
             "fed_pairing_busy" => match retry_after {

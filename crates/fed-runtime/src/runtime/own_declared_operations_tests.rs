@@ -568,6 +568,110 @@ async fn device_access_app_choices_also_withdraw_profile_and_declared_access() {
 }
 
 #[tokio::test]
+async fn what_went_off_with_its_group_stays_off_when_the_module_moves_it() {
+    let p = SwitchPeer::new(DeviceClass::Phone, true).await;
+    let sharing = &p.runtime.shared.sharing;
+    let (admission, store) = (&p.harness.admission, &p.harness.store);
+    let key = p.harness.peer_public;
+    let published = Arc::clone(
+        p.runtime
+            .shared
+            .catalog_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap(),
+    );
+    // Without a group, the module isn't there.
+    let install = |group: Option<&str>| {
+        let mut local = LocalCatalog::clone(&published);
+        if let Some(group) = group {
+            let group = (
+                group.to_owned(),
+                subc_protocol::manifest::OperationGroup::new(
+                    "Write notes",
+                    None,
+                    vec!["write".into()],
+                ),
+            );
+            local.operation_metadata.insert(
+                "remote".into(),
+                crate::subc::CatalogOperationMetadata {
+                    titles: BTreeMap::new(),
+                    groups: BTreeMap::from([group]),
+                    requires: BTreeMap::new(),
+                },
+            );
+        } else {
+            local.modules.clear();
+            local.phone_declarations = Arc::default();
+        }
+        sharing.install_catalog(store, &local, false);
+    };
+    let is_on = || {
+        admission
+            .authority_snapshot()
+            .device_selects(CallSurfaceKind::Tool, "remote", "write")
+    };
+    let members = || serde_json::to_value(&p.choices().choices).unwrap()[0]["members"].clone();
+    let save = |id: &str, revision: u64, group: &str, enabled: bool| {
+        let request = json!({"method":SAVE, "params":{"fingerprint":key.fingerprint(),
+            "revision":revision, "request_id":id,
+            "changes":[{"module":"remote", "group":group, "enabled":enabled}]}});
+        let runtime = &p.runtime;
+        async move {
+            let direct = subc_protocol::Principal::Direct;
+            let reply =
+                device_access::handle_value(Some(runtime), Some(&direct), &request, true).await;
+            let HandlerOutcome::Response(body) = reply else {
+                panic!("{reply:?}");
+            };
+            body
+        }
+    };
+    let write = json!([{"module":"remote", "surface":"tool", "name":"write"}]);
+
+    install(Some("writing"));
+    assert!(is_on());
+    let revision = p.choices().revision;
+    let first = save("off", revision, "writing", false).await;
+    assert!(!is_on());
+    assert_eq!(members(), write);
+    assert_eq!(save("off", revision, "writing", false).await, first);
+
+    // An earlier version saved the same choice without the list, and the first catalog
+    // after the update doesn't have the module yet.
+    let db = rusqlite::Connection::open(p.harness.root.join("store.db")).unwrap();
+    let choice = r#"{"change":{"module":"remote","group":"writing","enabled":false}}"#;
+    db.execute("UPDATE device_access_choices SET choice = ?1", [choice])
+        .unwrap();
+    let revision = p.choices().revision;
+    install(None);
+    sharing.register(store, key, admission).unwrap();
+    assert_eq!(members(), Value::Null);
+    install(Some("writing"));
+    assert_eq!(members(), write);
+    assert_eq!(p.choices().revision, revision);
+    // The session has the longer list, too. Otherwise its next catalog would look like a
+    // change of the person's choices and end calls that go on.
+    let held = admission
+        .lock_state()
+        .device_access
+        .as_ref()
+        .map(|input| input.choices.clone());
+    assert_eq!(held, Some(p.choices().choices));
+
+    install(Some("editing"));
+    assert!(!is_on());
+    save("on", revision, "editing", true).await;
+    assert!(is_on());
+    install(Some("writing"));
+    assert!(is_on(), "it went on by name");
+    p.close().await;
+}
+
+#[tokio::test]
 async fn unrelated_catalog_change_does_not_fence_an_admitted_call_or_watch() {
     let p = SwitchPeer::new(DeviceClass::Phone, true).await;
     let shared = &p.runtime.shared;

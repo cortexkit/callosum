@@ -2433,6 +2433,19 @@ in the module, not reads; turning view-only off enables changes under the same
 dependency rules. `view_only` is true in a read body when at least one read is
 on and every available change is off.
 
+What a person has switched off, by itself or with its group, is never switched on
+by a change of a module's groups. An update of a module can move an operation to
+another group, take it out of all groups, or give the group another id. The
+operation then stays off, also in a group that is on, until somebody switches it
+on, or a group while it is in it. In the same way an operation that was switched on
+with its group stays on. A new operation follows the group that it arrives in. Two
+choices aren't about single operations and follow what a module has at the
+moment: `{module}` and view-only. So an operation that is off only because its
+whole module was switched off comes on when it is moved to a group that was
+switched on after that. For a group that an earlier version of Connected Devices
+switched off, all this counts from the first time that the module is in the
+catalog after the update.
+
 `requires`, `also_on`, `also_off` and `refused[].target` reference operations as
 `{module, surface, name}`. An unresolved requirement has `surface: null`.
 `refused` entries also have a `reason`. Save applies accepted changes and
@@ -3903,8 +3916,9 @@ Callosum calls `GET /v1/push/device/{target}` (§3.1b) with this computer's
 device credential and the profile's rendezvous URL, and returns the validated
 reply body unchanged, including any unrecognized fields. A `ready` body must
 have a usable 32-byte X25519 sealing key in hex and at least one route, each
-with a `sandbox` or `production` environment and a non-empty `platform_token`.
-The other states carry neither a sealing key nor routes, and only the optional
+with an `environment` and a non-empty `platform_token`. The environment is
+the name of an issuer (§3.1): 1–32 of `a-z 0-9 _ -`, also one that this version
+doesn't know. The other states carry neither a sealing key nor routes, and only the optional
 reasons listed in §3.1b are allowed. The body is read with a 64 KiB maximum
 and refused above it. Without a configured rendezvous reader the reply is
 `fed_target_unavailable` with the message
@@ -5244,7 +5258,11 @@ wrapper.
   `{"queued": true, "record_id": "<record id>"}` means the record is durable,
   not signed or published.
   Persist the person's confirmed intent with the local removal and retry the
-  exact same record after a lost reply. If fleet identity is unavailable, the
+  exact same record after a lost reply. If the vault refuses to sign it with
+  `revoke_not_requested` and the hub doesn't have it either, Connected Devices stops
+  trying: `callosum.fleet_record_status` then says `refused`, and no other computer
+  gets the removal. That can happen after the vault was put back from an older backup.
+  The same request again starts over. If fleet identity is unavailable, the
   call refuses with retryable `fed_not_ready`. "The current fleet" is the group that
   the vault names, also on a computer that was removed from its account. There the
   key book says `null`, and the record waits in the queue until the computer is back.
@@ -5494,6 +5512,7 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 | `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
 | `unverifiable` | No authenticated fleet-record key is available: `reason: "not_paired"` for an unpaired computer, or `"key_unknown"` for a paired computer that has not announced a key. |
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
+| `refused` with `reason` `revoke_not_requested`, without `result_at_ms` and `revision` | The vault doesn't know this removal any more and will never sign it, so no other computer gets it. Only this computer's row can say so. Tell the person to remove the permission again. |
 | `refused` with `reason` `deny_not_requested` or `deny_not_addressed`, without `result_at_ms` and `revision` | The vault will never sign this deny, so no other computer gets it. Only this computer's row can say so, and only for a deny of its own that isn't signed. It replaces the guard's answer. |
 
 `refused` can carry any `reason`, so show one that you don't know as a plain refusal.

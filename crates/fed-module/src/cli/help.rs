@@ -365,7 +365,7 @@ With no command, show device join notices.
   removal-cancel   Cancel a pending device removal.
 
   --store <store-path>   Use this store instead of the default for join notices."),
-        ("remote-pair", "allow") => ("remote-pair allow", " <computer> [--class phone|app|computer | --off]
+        ("remote-pair", "allow") => ("remote-pair allow", " <computer> [--class phone|app|computer | --classes <class,…> | --add-classes <class,…> | --off]
 
 Let another computer of yours add devices to this one. Run it here, and name the other
 computer by its name or full fingerprint. Without an option it may add your phones,
@@ -373,6 +373,7 @@ Alfonso and your other computers. Computers that it adds share like one you pair
 
   --class <class>         Allow only this class: phone, app or computer.
   --classes <class,…>     Allow only these classes, separated by commas.
+  --add-classes <class,…> Allow these classes as well, and keep what it may do already.
   --off                   Take the permission away. What was added stays paired."),
         ("remote-pair", "add") => ("remote-pair add", " <target-computer> <device> [--class phone|app]
 
