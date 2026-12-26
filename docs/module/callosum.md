@@ -1018,11 +1018,12 @@ reasons, separated by `;`. The reasons are:
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.
-- **NAME was unpaired on this computer and is unpaired again after an older copy
-  of the list was put back.** Connected Devices started with an older copy of its
-  store, for example after `ck upgrade --undo`. The copy still had a device that
-  you unpaired since, so it was unpaired again. If you want it back, pair it again.
-  The reason clears then, or when Connected Devices next starts.
+- **A device that was unpaired here is unpaired again, after an older copy of the
+  device list was put back** (or several devices). Connected Devices started with an
+  older copy of its store, for example after `ck upgrade --undo`. The copy still had a
+  device that you unpaired since, so it was unpaired again. The log names it. If you
+  want it back, pair it again. The reason clears then, or when Connected Devices next
+  starts.
 - **The record of the devices you unpaired can't be read.** Connected Devices
   couldn't read `roster-retirements.jsonl` beside its store. Your paired devices
   work as before. Run `ck callosum doctor`, because the record is needed if an

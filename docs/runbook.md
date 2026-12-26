@@ -1157,7 +1157,7 @@ the same key appends its own line, and the last line for each key wins. The
 serving module reads the journal at each start as well, before it lets anybody
 in: a device whose last line is a retirement that the store doesn't know is
 unpaired again, for example after an older copy of `store.db` was put back. The
-log and health name the device. A journal that can't be read ends no pairing, and
+log names the device, and health says that it happened. A journal that can't be read ends no pairing, and
 health says so. If an older copy of the store was put back as well, its devices
 stay refused until the journal can be read again (see "Restored devices wait for
 the account"). Limit:

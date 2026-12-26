@@ -269,30 +269,22 @@ pub(super) const DEVICES_WAIT_FOR_RETIREMENTS: &str =
     "an older copy of the device list was put back and the record of unpaired devices can't be \
      read, so devices stay blocked; run ck callosum doctor or pair them again";
 
-/// The longest device name in [`unpaired_again_reason`]. The whole line has to
-/// stay within the daemon's summary limit.
-const UNPAIRED_AGAIN_NAME_CHARS: usize = 40;
-
 /// The health reason when the start unpaired devices again, because the store
-/// that was put back is from before their unpairing. `None` without a name.
-pub(super) fn unpaired_again_reason(names: &[String]) -> Option<String> {
-    let (first, others) = names.split_first()?;
-    // The daemon drops a summary with brackets or backticks.
-    let first: String = first
-        .chars()
-        .filter(|ch| !matches!(ch, '{' | '[' | '`'))
-        .take(UNPAIRED_AGAIN_NAME_CHARS)
-        .collect();
-    Some(match others.len() {
-        0 => format!(
-            "{first} was unpaired on this computer and is unpaired again after an older copy \
-             of the list was put back. Pair it again if you want it back"
+/// that was put back is from before their unpairing. `None` without such a device.
+/// The person can copy this line into a public report, so only the log names them.
+pub(super) fn unpaired_again_reason(devices: usize) -> Option<String> {
+    match devices {
+        0 => None,
+        1 => Some(
+            "a device that was unpaired here is unpaired again, after an older copy of the device \
+             list was put back; the Connected Devices log names it, pair it again if you want it"
+                .into(),
         ),
-        count => format!(
-            "{first} and {count} more were unpaired on this computer and are unpaired again after \
-             an older copy of the list was put back. Pair them again if you want them back"
-        ),
-    })
+        count => Some(format!(
+            "{count} devices that were unpaired here are unpaired again, after an older copy of \
+             the device list was put back; the Connected Devices log names them"
+        )),
+    }
 }
 
 /// The listen address that could not be opened, kept for health.
@@ -1744,7 +1736,7 @@ impl HealthState {
         let store = self.audit_store();
         let unpaired_again = store
             .as_ref()
-            .and_then(|store| unpaired_again_reason(&store.unpaired_again()));
+            .and_then(|store| unpaired_again_reason(store.unpaired_again().len()));
         let retirements_unreadable = store.and_then(|store| {
             if store.devices_wait_for_retirement_journal() {
                 Some(DEVICES_WAIT_FOR_RETIREMENTS)
