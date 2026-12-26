@@ -115,6 +115,39 @@ async fn hub_set_says_when_this_computer_is_not_set_up_to_ask() {
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
 }
 
+#[tokio::test]
+async fn hub_set_distinguishes_an_unreadable_removal_from_an_unpaired_target() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let before = f.shared.store.hub_read().unwrap();
+    let params = json!({"params": {"fingerprint": peer.fingerprint()}});
+    f.shared.store.corrupt_rdv_supersession_for_test(peer);
+    let refused = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &params,
+        |_| async { panic!("a list that could not be read must not open a confirmation") },
+    )
+    .await;
+    assert!(
+        matches!(refused, HandlerOutcome::Error { code, message } if code == "fed_target_unavailable" && message == "Couldn't check the list of removed devices. Try again.")
+    );
+    assert_eq!(f.shared.store.hub_read().unwrap(), before);
+
+    rusqlite::Connection::open(f.shared.store.data_dir().join("store.db")).unwrap()
+        .execute("UPDATE rdv_supersession SET superseded_through_generation = '9' WHERE peer_pubkey_hex = ?1", [peer.to_hex()]).unwrap();
+    assert!(!f.shared.store.rdv_is_tombstoned(peer).unwrap());
+    assert_hub_set_succeeded(
+        set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &params,
+            |_| async { Ok(()) },
+        )
+        .await,
+    );
+}
+
 fn joined(f: &InventoryFixture, peer: PublicKey) -> bool {
     rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
         .unwrap()
