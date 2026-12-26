@@ -256,7 +256,7 @@ fn forget_tx(tx: &rusqlite::Transaction<'_>, peer_hex: &str) -> rusqlite::Result
 /// The vault keeps a removal by its group and doesn't know that this computer changed its
 /// account. Only being told that the removal is over ends it there, so the removal has to be
 /// nameable after its numbers have lost their meaning here. It bans nobody.
-const ENDED_REMOVALS: &str = "ended_removals";
+pub(super) const ENDED_REMOVALS: &str = "ended_removals";
 
 /// Remember the removal that stands for all of the device's numbered ones, before they are
 /// deleted. If it is a permanent one, the device never comes back, so there is nothing to end.

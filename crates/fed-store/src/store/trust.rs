@@ -448,6 +448,7 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
                     | super::instance::STORE_INSTANCE
                     | super::pairing_cli::KNOWN_RETIREMENTS
                     | HOLD_NEEDS_JOURNAL
+                    | HOLD_NEEDS_ACCOUNT
                     | super::PAIRINGS_BEFORE_REJOIN))
         });
     }
@@ -2150,6 +2151,11 @@ fn check_trust_tables_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Resul
 /// here, so its list can't release such a device.
 pub(super) const HOLD_NEEDS_JOURNAL: &str = "hold_needs_retirement_journal";
 
+/// Kept in the enrollment state table as long as devices of an older copy of
+/// the store are held, if an account has ever removed a device here. Being
+/// signed out is no proof then that none of the held ones was removed.
+pub(super) const HOLD_NEEDS_ACCOUNT: &str = "hold_needs_account";
+
 /// Refuse every paired device until the account's list names it or the person
 /// pairs it again. For a store that may not know the latest removals.
 pub(super) fn hold_paired_devices_tx(
@@ -2173,6 +2179,10 @@ pub(super) fn held_device_count(conn: &rusqlite::Connection) -> rusqlite::Result
     )
 }
 
+fn hold_needs_account(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    Ok(super::enrollment::read_field(conn, HOLD_NEEDS_ACCOUNT)?.is_some())
+}
+
 pub(super) fn hold_needs_journal(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     Ok(super::enrollment::read_field(conn, HOLD_NEEDS_JOURNAL)?.is_some())
 }
@@ -2192,7 +2202,9 @@ pub(super) fn release_repaired_device_tx(
 
 /// Whether this computer is signed in to an account, as far as startup can
 /// tell. Only `NotSignedIn` releases restored devices: no account can remove
-/// a device from a computer that is not signed in to one.
+/// a device from a computer that is not signed in to one. It may have been
+/// signed in after an older copy of the store was made, which the start checks
+/// apart from this.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountPresence {
     SignedIn,
@@ -2239,7 +2251,9 @@ impl FedStore {
     /// At startup, release every restored device when this computer is
     /// definitely not signed in to an account, logging each one once, and
     /// return the devices still held. An `Unknown` presence releases nothing,
-    /// and neither does any while the journal of unpairings is needed.
+    /// and neither does any while the journal of unpairings is needed, or if
+    /// the devices came with an older copy of the store and an account has ever
+    /// removed one here.
     pub fn trust_restore_release_when_not_signed_in(
         &self,
         presence: AccountPresence,
@@ -2248,7 +2262,7 @@ impl FedStore {
             return self.trust_restore_unconfirmed_keys();
         }
         let released = with_write_transaction(self, |tx| {
-            if hold_needs_journal(tx)? {
+            if hold_needs_journal(tx)? || hold_needs_account(tx)? {
                 return Ok(None);
             }
             let mut rows =

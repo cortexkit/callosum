@@ -12,6 +12,10 @@
 //! The id is none of the store's older ones. Earlier versions of this program renew the ledger
 //! epoch at each start without knowing the file, and an epoch can't change while sessions are open.
 //! They leave this id alone, so a store that one of them served meanwhile is still the same.
+//!
+//! The file also remembers whether an account has ever removed a device here. A computer that is
+//! signed out gets no list that could release the devices of a copy, and only if no account ever
+//! removed one is it safe to trust them without a list.
 use super::*;
 
 /// Kept in the enrollment state table. A copy from before this version has no id.
@@ -23,6 +27,19 @@ pub(super) const STORE_INSTANCE_FILE: &str = "store-instance.json";
 struct NamedInstances {
     /// `null` stands for a store that has no id yet.
     instances: Vec<Option<String>>,
+    /// An account has removed a device from this computer at some time. Never taken back.
+    #[serde(default)]
+    account_removed_devices: bool,
+}
+
+/// What the file beside the store says about the store that was opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Opened {
+    /// The store that was used here last, or nothing is known.
+    Same,
+    AnotherCopy {
+        account_removed_devices: bool,
+    },
 }
 
 fn current(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
@@ -30,14 +47,52 @@ fn current(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
         .and_then(|id| id.as_str().map(str::to_owned)))
 }
 
-fn write_names(store_dir: &Path, instances: Vec<Option<String>>) -> std::io::Result<()> {
+/// The file's contents, or `None` if there is no file.
+fn read_file(store_dir: &Path) -> std::io::Result<Option<NamedInstances>> {
+    match fs::read(store_dir.join(STORE_INSTANCE_FILE)) {
+        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the file says that an account removed a device here. One that can't be understood may
+/// have said so, and then no device may come back without a list.
+fn removed_devices_noted(store_dir: &Path) -> bool {
+    match read_file(store_dir) {
+        Ok(named) => named.is_some_and(|named| named.account_removed_devices),
+        Err(_) => true,
+    }
+}
+
+/// Replace the ids in the file. The note about removed devices stays, and `removed` sets it.
+fn write_names(
+    store_dir: &Path,
+    instances: Vec<Option<String>>,
+    removed: bool,
+) -> std::io::Result<()> {
     use fed_core::atomic_file::{AtomicFile, FileMode};
 
-    let mut contents = serde_json::to_vec(&NamedInstances { instances })?;
+    let mut contents = serde_json::to_vec(&NamedInstances {
+        instances,
+        account_removed_devices: removed || removed_devices_noted(store_dir),
+    })?;
     contents.push(b'\n');
     let mut staged = AtomicFile::new(&store_dir.join(STORE_INSTANCE_FILE), FileMode::OwnerOnly)?;
     staged.write_all(&contents)?;
     staged.publish(false)
+}
+
+/// Whether the store itself knows of a removal by an account. An earlier version could store one
+/// without the file.
+fn knows_removed_devices(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rdv_tombstones)
+             OR EXISTS(SELECT 1 FROM roster WHERE gone_from_account = 1)
+             OR EXISTS(SELECT 1 FROM fed_enrollment_state WHERE name = ?1)",
+        [super::peer_account::ENDED_REMOVALS],
+        |row| row.get(0),
+    )
 }
 
 /// Let the store that a trust import fills pass as the same one at its next start: it has no id
@@ -57,7 +112,7 @@ pub(super) fn forget_for_import_tx(
     }
     let mut names = vec![None];
     names.extend(old.map(Some));
-    if let Err(error) = write_names(store_dir, names) {
+    if let Err(error) = write_names(store_dir, names, false) {
         tracing::warn!(target: "store", %error,
             "could not save that a trust import filled this store; the next start holds its devices again");
     }
@@ -68,28 +123,33 @@ impl FedStore {
     /// Whether the opened store is another copy than the one that was used here last. Without the
     /// file nothing is known, and that is no reason to distrust the store. A file that can't be
     /// understood counts as another copy.
-    pub(super) fn is_another_copy(&self) -> Result<bool, StoreError> {
-        let named = match fs::read(self.data_dir().join(STORE_INSTANCE_FILE)) {
-            Ok(raw) => serde_json::from_slice::<NamedInstances>(&raw).map_err(std::io::Error::from),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => Err(error),
-        };
-        match named {
-            Ok(named) => {
+    pub(super) fn compare_with_last_used(&self) -> Result<Opened, StoreError> {
+        match read_file(self.data_dir()) {
+            Ok(None) => Ok(Opened::Same),
+            Ok(Some(named)) => {
                 let current = self.store.with_conn(current)?;
-                Ok(!named.instances.contains(&current))
+                Ok(if named.instances.contains(&current) {
+                    Opened::Same
+                } else {
+                    Opened::AnotherCopy {
+                        account_removed_devices: named.account_removed_devices,
+                    }
+                })
             }
             Err(error) => {
                 tracing::warn!(target: "store", %error,
                     "could not read which store was used here last; treating this one as an older copy");
-                Ok(true)
+                Ok(Opened::AnotherCopy {
+                    account_removed_devices: true,
+                })
             }
         }
     }
 
     /// Give the store a new id in the caller's transaction. If this returns true, the caller calls
     /// [`Self::name_only_this_instance`] after the commit. Only a start for serving gives a store
-    /// its first id (`starting`).
+    /// its first id (`starting`). Every other caller stores a removal by the account, which the
+    /// file remembers.
     ///
     /// If the file can't be written, the store keeps its id: a copy made before this moment isn't
     /// recognized then, but the caller's change matters more.
@@ -103,7 +163,8 @@ impl FedStore {
             return Ok(false);
         }
         let new = uuid::Uuid::new_v4().to_string();
-        if let Err(error) = write_names(self.data_dir(), vec![old, Some(new.clone())]) {
+        let removed = !starting || knows_removed_devices(tx)?;
+        if let Err(error) = write_names(self.data_dir(), vec![old, Some(new.clone())], removed) {
             tracing::warn!(target: "store", %error,
                 "could not save beside the store which one is used now; an older copy that is put back may not be noticed");
             return Ok(false);
@@ -118,7 +179,7 @@ impl FedStore {
     pub(super) fn name_only_this_instance(&self) {
         let written = with_maybe_write_transaction(self, |tx| {
             let current = current(tx)?;
-            Ok((write_names(self.data_dir(), vec![current]), false))
+            Ok((write_names(self.data_dir(), vec![current], false), false))
         });
         let error = match written {
             Ok(Ok(())) => return,

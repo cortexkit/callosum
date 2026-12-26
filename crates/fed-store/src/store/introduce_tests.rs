@@ -1,5 +1,5 @@
 use super::{fixture::*, *};
-use crate::store::cpair::PairingAllows;
+use crate::store::{cpair::PairingAllows, instance::Opened};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -1122,7 +1122,7 @@ fn an_introduction_after_an_unpairing_counts_without_its_line_in_the_journal() {
     let lines = std::fs::read_to_string(&journal).unwrap();
     assert_eq!(lines.lines().count(), 2);
     std::fs::write(&journal, format!("{}\n", lines.lines().next().unwrap())).unwrap();
-    let ended = rig.store().end_retired_pairings(false).unwrap();
+    let ended = rig.store().end_retired_pairings(Opened::Same).unwrap();
     assert!(ended.unpaired_again.is_empty());
     assert!(rig.paired(c));
 }
@@ -1171,7 +1171,7 @@ fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
 
     // The store that saw the unpairing knows it, so what the person does afterwards stays.
     save_by_hand();
-    rig.store().end_retired_pairings(false).unwrap();
+    rig.store().end_retired_pairings(Opened::Same).unwrap();
     assert!(saved(rig.store()));
 }
 
@@ -1192,7 +1192,7 @@ fn a_pairing_made_with_an_unreadable_journal_outlives_an_earlier_unpairing() {
     ));
     std::fs::write(&journal, &unpairing).unwrap();
     let ended = |store: &FedStore| {
-        let start = store.end_retired_pairings(false).unwrap();
+        let start = store.end_retired_pairings(Opened::Same).unwrap();
         start.unpaired_again.len()
     };
     assert_eq!(ended(rig.store()), 0);

@@ -853,10 +853,11 @@ impl FedStore {
     ///
     /// A copy also doesn't know which devices the account removed, and the journal doesn't tell.
     /// So its devices are held as after a trust import. If the journal can't be read either, they
-    /// stay held until it can.
+    /// stay held until it can. If an account has ever removed a device here, a computer that is
+    /// signed out keeps them held, too.
     pub(super) fn end_retired_pairings(
         &self,
-        another_copy: bool,
+        opened: super::instance::Opened,
     ) -> Result<StartRetirements, StoreError> {
         let read = lock_roster_retirement_journal(self.data_dir()).and_then(|mut journal| {
             let entries = read_locked_roster_retirement_journal(&mut journal, self.data_dir())?;
@@ -924,14 +925,29 @@ impl FedStore {
                     )? != 0;
                 }
                 let mut held = 0;
-                if another_copy {
+                if let super::instance::Opened::AnotherCopy {
+                    account_removed_devices,
+                } = opened
+                {
                     changed = true;
                     hold_paired_devices_tx(tx, sql_integer(now_unix_ms())?)?;
                     held = held_device_count(tx)?;
+                    let waits = serde_json::Value::Bool(true);
                     if journal_unreadable && held > 0 {
-                        let waits = serde_json::Value::Bool(true);
-                        super::enrollment::write_fields(tx, &[(HOLD_NEEDS_JOURNAL, waits)])?;
+                        super::enrollment::write_fields(
+                            tx,
+                            &[(HOLD_NEEDS_JOURNAL, waits.clone())],
+                        )?;
                     }
+                    if account_removed_devices {
+                        super::enrollment::write_fields(tx, &[(HOLD_NEEDS_ACCOUNT, waits)])?;
+                    }
+                }
+                if held_device_count(tx)? == 0 {
+                    changed |= tx.execute(
+                        "DELETE FROM fed_enrollment_state WHERE name = ?1",
+                        [HOLD_NEEDS_ACCOUNT],
+                    )? != 0;
                 }
                 Ok(((ended, held, hold_needs_journal(tx)?), changed))
             })?;

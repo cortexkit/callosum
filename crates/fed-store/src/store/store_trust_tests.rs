@@ -1772,3 +1772,105 @@ fn an_older_copy_with_an_unreadable_journal_waits_for_the_journal() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Whether a signed-out computer keeps the devices of an older copy depends on whether an account
+/// has ever removed one here. The copy can't say: it's from before the computer joined.
+#[test]
+fn a_signed_out_computer_keeps_an_older_copy_held_if_an_account_removed_a_device() {
+    let [lost, kept] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for removed in [true, false] {
+        let dir = temp_dir("signed-out-copy");
+        let start = || FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+        let store = start();
+        for device in [lost, kept] {
+            store
+                .roster_commit(device, RosterEntry::local(LocalTrust::Verified, 0))
+                .unwrap();
+        }
+        let copy = copy_of_store(&dir);
+        enroll_for_restore_hold(&store);
+        store
+            .qr_select_vault_credential(true, fed_core::time::now_ms())
+            .unwrap();
+        let binding = store.qr_account_binding().unwrap().unwrap();
+        apply_list(&store, &binding, 1, &[lost, kept]);
+        if removed {
+            apply_list(&store, &binding, 2, &[kept]);
+        }
+        store.record_removed_computer("account-restore", 1).unwrap();
+        drop(store);
+        // Later writes of the file keep the note, also after several starts.
+        drop(start());
+
+        put_back(&copy, &dir);
+        for _ in 0..2 {
+            let store = start();
+            let left = store
+                .trust_restore_release_when_not_signed_in(AccountPresence::NotSignedIn)
+                .unwrap();
+            let expected = if removed {
+                sorted([lost, kept])
+            } else {
+                Vec::new()
+            };
+            assert_eq!(sorted(left), expected, "removed: {removed}");
+        }
+
+        // After a sign-in the account's list decides as always, and then the reason is gone.
+        let store = start();
+        enroll_for_restore_hold(&store);
+        store
+            .qr_select_vault_credential(true, fed_core::time::now_ms())
+            .unwrap();
+        store
+            .trust_restore_release_listed(Some(&binding), &[lost, kept])
+            .unwrap();
+        assert!(held(&store).is_empty());
+        drop(store);
+        let store = start();
+        assert_eq!(
+            store
+                .enrollment_field(crate::store::trust::HOLD_NEEDS_ACCOUNT)
+                .unwrap(),
+            None
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The note outlives a trust import, and an earlier version's store brings it along.
+#[test]
+fn the_file_remembers_that_an_account_removed_a_device() {
+    let [lost, kept] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let (dir, store, binding) = serving_store_with("removal-note", &[lost, kept]);
+    let noted = |dir: &Path| {
+        let file = dir.join(crate::store::instance::STORE_INSTANCE_FILE);
+        let named: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        named["account_removed_devices"].as_bool().unwrap()
+    };
+    assert!(!noted(&dir));
+    apply_list(&store, &binding, 2, &[kept]);
+    assert!(noted(&dir));
+    drop(store);
+
+    let file = crate::store::instance::STORE_INSTANCE_FILE;
+    let source = temp_dir("removal-note-source");
+    drop(FedStore::open(&descriptor(&source)).unwrap());
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+    let target = temp_dir("removal-note-target");
+    std::fs::copy(dir.join(file), target.join(file)).unwrap();
+    import_trust_document(&backup.bytes, &target, None).unwrap();
+    assert!(noted(&target));
+    drop(FedStore::open_for_serving(&descriptor(&target)).unwrap());
+    assert!(noted(&target));
+
+    // An update from a version without the file: the store itself knows the removal.
+    std::fs::remove_file(dir.join(file)).unwrap();
+    drop(FedStore::open_for_serving(&descriptor(&dir)).unwrap());
+    assert!(noted(&dir));
+    for path in [dir, source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
