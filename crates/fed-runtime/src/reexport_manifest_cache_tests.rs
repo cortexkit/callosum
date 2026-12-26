@@ -10,6 +10,7 @@ const FINGERPRINT: &str = "abc123";
 
 fn module(id: &str, tools: usize) -> RemoteModule {
     RemoteModule {
+        provides: Vec::new(),
         operation_delivery: Default::default(),
         module_id: id.to_string(),
         module_version: "1.0.0".to_string(),

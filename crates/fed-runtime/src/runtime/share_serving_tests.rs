@@ -2425,6 +2425,7 @@ fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit
             drain_offers: None,
             generation: 2,
             modules: vec![fed_core::catalog::LocalModule {
+                provides: Vec::new(),
                 module_id: module.into(),
                 module_version: "1.0.0".into(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,

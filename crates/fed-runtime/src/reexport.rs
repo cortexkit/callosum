@@ -449,6 +449,7 @@ mod tests {
 
     fn tool_module() -> RemoteModule {
         RemoteModule {
+            provides: Vec::new(),
             operation_delivery: Default::default(),
             module_id: "aft".to_string(),
             module_version: "1.2.3".to_string(),
@@ -465,6 +466,7 @@ mod tests {
 
     fn management_only_module() -> RemoteModule {
         RemoteModule {
+            provides: Vec::new(),
             operation_delivery: Default::default(),
             module_id: "quota".to_string(),
             module_version: "9.9.9".to_string(),
@@ -483,10 +485,17 @@ mod tests {
 
     #[test]
     fn tools_only_module_reexports_as_tool_provider_only() {
-        let module = tool_module();
+        let mut module = tool_module();
         assert!(reexportable(true, &module));
 
         let manifest = reexport_manifest("peer-fp", &module);
+        module.provides.push("person-wrote/v1".into());
+        let with_provides = reexport_manifest("peer-fp", &module);
+        assert_eq!(
+            serde_json::to_value(with_provides).unwrap(),
+            serde_json::to_value(&manifest).unwrap(),
+            "remote capability words must not become local capability declarations"
+        );
         assert_eq!(manifest.module_id, "fed:peer-fp:aft");
         assert_eq!(manifest.module_version, "1.2.3");
         assert_eq!(manifest.provides.len(), 1);

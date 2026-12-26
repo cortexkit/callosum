@@ -53,11 +53,15 @@ pub struct AppliedCatalog {
     pub modules: Vec<AppliedModule>,
 }
 
-/// The tool and management surfaces advertised for a remote module.
+/// A remote module's advertised capabilities and callable surfaces.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppliedModule {
     /// The module ID to pass when making a call.
     pub module_id: String,
+    /// Capability words advertised by the module. Treat a missing word as not
+    /// provided, including when an older peer sends no words. These words do
+    /// not grant access to any tool or operation.
+    pub provides: Vec<String>,
     /// The usable tool entries, ordered by name.
     pub tools: Vec<AppliedTool>,
     /// The usable management operations, ordered by name.
@@ -410,6 +414,7 @@ impl From<CoordinatorError> for OriginCallError {
 
 #[derive(Default)]
 struct ModuleCalls {
+    provides: Vec<String>,
     tool_modes: HashMap<String, WireExecutionMode>,
     operation_kinds: HashMap<String, WireOpKind>,
     operation_delivery: BTreeMap<String, String>,
@@ -419,6 +424,7 @@ struct ModuleCalls {
 impl From<RemoteModule> for ModuleCalls {
     fn from(module: RemoteModule) -> Self {
         let mut operations = Self {
+            provides: module.provides,
             operation_delivery: module.operation_delivery,
             ..Self::default()
         };
@@ -503,6 +509,7 @@ impl Snapshot {
             operations.sort_unstable_by(|a, b| a.name.cmp(&b.name));
             modules.push(AppliedModule {
                 module_id: module_id.clone(),
+                provides: module.provides.clone(),
                 tools,
                 operations,
             });

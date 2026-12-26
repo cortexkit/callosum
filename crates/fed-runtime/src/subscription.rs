@@ -3552,6 +3552,7 @@ mod tests {
 
     fn module(id: &str, ops: &[(&str, Option<&str>)], concurrency: WireConcurrency) -> LocalModule {
         LocalModule {
+            provides: Vec::new(),
             module_id: id.to_string(),
             module_version: "1.0.0".to_string(),
             concurrency: None,

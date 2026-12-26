@@ -1803,6 +1803,10 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
     Some(LocalModule {
         module_id,
         module_version,
+        provides: entry
+            .capabilities
+            .map(|caps| caps.provides)
+            .unwrap_or_default(),
         concurrency,
         tools,
         management,
@@ -8118,6 +8122,7 @@ pub(crate) mod tests {
             true,
             true,
             true,
+            false,
             false,
         );
         assert_eq!(

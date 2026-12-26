@@ -5,6 +5,7 @@ use crate::rdv_control::test_log::CapturedLog;
 use crate::subc::tests::{phone_catalog_entry, phone_catalog_script_modules};
 use serde_json::json;
 use subc_control::{CatalogEntry, CatalogState};
+use subc_protocol::manifest::CapabilityDeclarations;
 
 const MODULE: &str = "quota";
 const PROFILE_OPERATION: &str = "usage.get";
@@ -144,6 +145,55 @@ fn published(shared: &Shared) -> Arc<LocalCatalog> {
         Some(Ok(catalog)) => Arc::clone(catalog),
         _ => panic!("no catalog is published"),
     }
+}
+
+#[tokio::test]
+async fn catalog_provides_word_change_reaches_connected_phone() {
+    let mut before = running(7);
+    before.effective_declarations_digest = None;
+    before.capabilities = Some(CapabilityDeclarations {
+        provides: vec!["person-wrote/v1".into()],
+        requires: vec![],
+        must_never_reach: vec![],
+    });
+    let mut after = before.clone();
+    after.capabilities.as_mut().unwrap().provides = vec!["person-wrote/v2".into()];
+    let (catalog, server, _, _) =
+        phone_catalog_script_modules(vec![plain(1, before), plain(2, after)]).await;
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Phone);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster));
+    let exposure = [ExposeEntry::Operation {
+        module: MODULE.into(),
+        operation: PROFILE_OPERATION.into(),
+    }];
+    let (session, events, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+    let shared = Arc::clone(&session.shared);
+    seed_catalog_hub(&shared).await.unwrap();
+    harness.register_access_catalog(&session, &published(&shared));
+    let task = harness.spawn_production_session(session, events);
+    let (first, mut body) = catalog_frame(harness.next_peer_catalog_frame().await);
+    let module = body["modules"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|module| module["module_id"] == MODULE)
+        .unwrap();
+    assert_eq!(module["provides"], json!(["person-wrote/v1"]));
+    module["provides"] = json!(["person-wrote/v2"]);
+
+    seed_catalog_hub(&shared).await.unwrap();
+    let (second, changed) = catalog_frame(harness.next_peer_catalog_frame().await);
+    assert!(second > first);
+    assert_eq!(changed, body, "only the capability word changed");
+
+    shared.shutdown.cancel();
+    let _ = task.await.unwrap();
+    server.await.unwrap();
+    harness.cleanup();
 }
 
 /// The hub installs what a device may use before it publishes the catalog, and

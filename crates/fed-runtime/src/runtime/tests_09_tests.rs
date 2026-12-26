@@ -1052,6 +1052,7 @@
             sharing: Default::default(),
             generation: 1,
             modules: vec![fed_core::catalog::LocalModule {
+                provides: Vec::new(),
                 module_id: "remote".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),

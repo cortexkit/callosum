@@ -49,6 +49,7 @@
     fn mixed_module_hash_covers_both_surfaces() {
         fn mixed_module(kind: WireOpKind) -> RemoteModule {
             RemoteModule {
+                provides: Vec::new(),
                 operation_delivery: Default::default(),
                 module_id: "mixed".to_string(),
                 module_version: "1".to_string(),

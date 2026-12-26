@@ -1090,6 +1090,7 @@ pub(crate) mod fixture {
                 drain_offers: None,
                 generation: 1,
                 modules: vec![LocalModule {
+                    provides: Vec::new(),
                     module_id: "inventory".into(),
                     module_version: "1".into(),
                     concurrency: None,

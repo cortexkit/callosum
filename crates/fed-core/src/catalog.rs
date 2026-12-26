@@ -121,6 +121,7 @@ pub struct ManagementOp {
 pub struct RemoteModule {
     pub module_id: String,
     pub module_version: String,
+    pub provides: Vec<String>,
     pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<RemoteTool>,
     pub management: Option<ManagementSurface>,
@@ -143,6 +144,7 @@ pub struct RemoteTool {
 pub struct LocalModule {
     pub module_id: String,
     pub module_version: String,
+    pub provides: Vec<String>,
     pub concurrency: Option<WireConcurrency>,
     pub tools: Vec<LocalTool>,
     pub management: Option<ManagementSurface>,
@@ -215,9 +217,10 @@ pub struct LocalTool {
 /// without negotiated `subscribe-v1`. An operation's `payload` declaration is
 /// shown only with negotiated `framed-calls-v1`, so every other session gets
 /// the same bytes as before payload declarations existed.
-/// `peer_is_computer` comes from the current local roster, not the peer's name
-/// or hello; only that class receives `management.config_schema` for re-export.
-// Feature and roster flags stay separate so call sites name each policy input.
+/// Both class flags come from the current local roster, not the peer's name or
+/// hello. Computers receive `management.config_schema` for re-export; phones,
+/// simulators and apps receive module capability words for discovery.
+// Negotiated features and roster flags stay separate policy inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn build_snapshot_with_exposure(
     local: &[LocalModule],
@@ -229,6 +232,7 @@ pub fn build_snapshot_with_exposure(
     peer_subscribe_v1: bool,
     peer_framed_calls_v1: bool,
     peer_is_computer: bool,
+    peer_receives_provides: bool,
 ) -> Value {
     let exposed_modules = peer.exposed_modules(verified, static_expose, org_grant_exposure);
     let mut modules = Vec::new();
@@ -344,9 +348,29 @@ pub fn build_snapshot_with_exposure(
         if let Some(management) = management {
             obj.insert("management".into(), management);
         }
+        if peer_receives_provides {
+            let mut words: Vec<_> = module
+                .provides
+                .iter()
+                .map(String::as_str)
+                .filter(|word| valid_provides_word(word))
+                .collect();
+            words.sort_unstable();
+            words.dedup();
+            words.truncate(MAX_PROVIDES_WORDS);
+            if !words.is_empty() {
+                obj.insert("provides".into(), json!(words));
+            }
+        }
         modules.push(Value::Object(obj));
     }
     json!({ "modules": modules })
+}
+
+const MAX_PROVIDES_WORDS: usize = 256;
+
+fn valid_provides_word(word: &str) -> bool {
+    (1..=128).contains(&word.len()) && word.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// Negotiated receive-side features that may be retained in a peer catalog.
@@ -593,9 +617,21 @@ pub fn translate_snapshot(
             continue;
         }
 
+        let provides = match obj.remove("provides") {
+            Some(Value::Array(words)) => words
+                .into_iter()
+                .take(MAX_PROVIDES_WORDS)
+                .filter_map(|word| match word {
+                    Value::String(word) if valid_provides_word(&word) => Some(word),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         modules.push(RemoteModule {
             module_id,
             module_version,
+            provides,
             concurrency,
             tools,
             management,
@@ -762,12 +798,14 @@ mod tests {
             peer_subscribe_v1,
             false,
             true,
+            false,
         )
     }
 
     fn local_catalog() -> Vec<LocalModule> {
         vec![
             LocalModule {
+                provides: Vec::new(),
                 module_id: "stub".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -805,6 +843,7 @@ mod tests {
                 }),
             },
             LocalModule {
+                provides: Vec::new(),
                 module_id: "aft".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -820,6 +859,7 @@ mod tests {
                 management: None,
             },
             LocalModule {
+                provides: Vec::new(),
                 module_id: "quota".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
@@ -856,6 +896,141 @@ mod tests {
         assert!(!snapshot.to_string().contains("stub_hidden"));
     }
 
+    fn app_snapshot(local: &[LocalModule], peer: &Peer, verified: bool) -> Value {
+        build_snapshot_with_exposure(
+            local,
+            peer,
+            verified,
+            &peer.expose,
+            None,
+            true,
+            false,
+            false,
+            false,
+            true,
+        )
+    }
+
+    #[test]
+    fn catalog_provides_sender_sorts_deduplicates_and_bounds_words() {
+        let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
+        let mut local = local_catalog();
+        let baseline = serde_json::to_vec(&app_snapshot(&local, &peer, true)).unwrap();
+        let longest = "z".repeat(128);
+        local[0].provides = vec![
+            "".into(),
+            "a b".into(),
+            "a\tb".into(),
+            "non-ascii-é".into(),
+            "\x7f".into(),
+            "z".repeat(129),
+        ];
+        assert_eq!(
+            serde_json::to_vec(&app_snapshot(&local, &peer, true)).unwrap(),
+            baseline
+        );
+
+        local[0].provides.extend([
+            longest.clone(),
+            "person-wrote/v1".into(),
+            "!".into(),
+            "person-wrote/v1".into(),
+        ]);
+        assert_eq!(
+            app_snapshot(&local, &peer, true)["modules"][0]["provides"],
+            json!(["!", "person-wrote/v1", longest])
+        );
+        assert_eq!(app_snapshot(&local, &peer, false), json!({"modules": []}));
+        let blocked = peer_with_expose(&[r#"{ "module": "stub", "tool": "not-present" }"#]);
+        assert_eq!(app_snapshot(&local, &blocked, true), json!({"modules": []}));
+
+        local[0]
+            .provides
+            .extend((0..270).rev().map(|n| format!("word-{n:03}")));
+        let sent = app_snapshot(&local, &peer, true);
+        let words = sent["modules"][0]["provides"].as_array().unwrap();
+        assert_eq!(words.len(), 256);
+        assert_eq!(words[0], "!");
+        assert_eq!(words[1], "person-wrote/v1");
+        assert_eq!(words[2], "word-000");
+        assert_eq!(words[255], "word-253");
+    }
+
+    #[test]
+    fn catalog_provides_receiver_ignores_invalid_members_entries_and_excess_entries() {
+        let peer = peer_with_expose(&[r#"{ "module": "stub", "tool": "stub_echo" }"#]);
+        let baseline = app_snapshot(&local_catalog(), &peer, true);
+        let translate = |body: &Value| {
+            let modules = translate_snapshot(
+                &serde_json::to_vec(body).unwrap(),
+                CatalogNegotiation::default(),
+            )
+            .unwrap();
+            assert_eq!(modules.len(), 1);
+            assert_eq!(modules[0].module_id, "stub");
+            assert_eq!(modules[0].tools[0].name, "stub_echo");
+            modules.into_iter().next().unwrap().provides
+        };
+        assert!(translate(&baseline).is_empty());
+
+        let mut with_words = baseline;
+        with_words["modules"][0]["provides"] = json!("person-wrote/v1");
+        assert!(translate(&with_words).is_empty());
+        with_words["modules"][0]["provides"] = json!([
+            null,
+            {},
+            1,
+            "",
+            "bad word",
+            "ü",
+            "x".repeat(129),
+            "person-wrote/v1"
+        ]);
+        assert_eq!(translate(&with_words), ["person-wrote/v1"]);
+
+        let mut entries = vec![Value::Null; 255];
+        entries.extend([json!("person-wrote/v1"), json!("too-late/v1")]);
+        with_words["modules"][0]["provides"] = Value::Array(entries);
+        assert_eq!(translate(&with_words), ["person-wrote/v1"]);
+    }
+
+    #[test]
+    fn catalog_provides_vectors_match_production() {
+        let peer = peer_with_expose(&[r#"{ "module": "fixture-module", "tool": "stub_echo" }"#]);
+        let mut no_words = local_catalog();
+        no_words[0].module_id = "fixture-module".into();
+        let mut has_words = no_words.clone();
+        has_words[0].provides = ["wake-agent/v1", "person-wrote/v1", "wake-agent/v1"]
+            .map(str::to_owned)
+            .into();
+        let phone = app_snapshot(&has_words, &peer, true);
+        let app = app_snapshot(&has_words, &peer, true);
+        let computer = build_snapshot(&has_words, &peer, true, true, false);
+        let empty = app_snapshot(&no_words, &peer, true);
+        assert_eq!(
+            serde_json::to_vec(&computer).unwrap(),
+            serde_json::to_vec(&empty).unwrap()
+        );
+        let cases = json!({"cases": [
+            {"name": "phone", "peer_class": "phone", "body": phone},
+            {"name": "desktop_app", "peer_class": "app", "body": app},
+            {"name": "computer", "peer_class": "computer", "body": computer},
+            {"name": "module_without_words", "peer_class": "phone", "body": empty}
+        ]});
+        let mut bytes = serde_json::to_vec_pretty(&cases).unwrap();
+        bytes.push(b'\n');
+        if let Some(output) = std::env::var_os("CATALOG_PROVIDES_VECTOR_OUTPUT") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join("cases.json"), &bytes).unwrap();
+        } else {
+            assert_eq!(
+                bytes,
+                include_bytes!("../../../test-vectors/catalog-provides-v1/cases.json").as_slice()
+            );
+        }
+    }
+
     #[test]
     fn computer_class_gates_only_management_config_schema() {
         let peer = peer_with_expose(&[
@@ -877,6 +1052,7 @@ mod tests {
                 true,
                 false,
                 computer,
+                !computer,
             )
         };
         let computer = snapshot(true);
@@ -933,6 +1109,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         let modules = snapshot["modules"].as_array().unwrap();
 
@@ -964,6 +1141,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert!(empty["modules"].as_array().unwrap().is_empty());
         let peer = peer_with_expose(&[]);
@@ -981,6 +1159,7 @@ mod tests {
             false,
             false,
             true,
+            false,
         );
         assert_eq!(snapshot["modules"][0]["tools"][0]["name"], "stub_echo");
     }
@@ -1249,6 +1428,7 @@ mod tests {
                 false,
                 framed,
                 true,
+                false,
             ))
             .unwrap()
         };
@@ -1277,6 +1457,7 @@ mod tests {
             false,
             true,
             true,
+            false,
         );
         assert_eq!(without_mgmt, json!({"modules": []}));
     }

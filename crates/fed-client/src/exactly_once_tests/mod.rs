@@ -2722,6 +2722,7 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
         serde_json::json!({"type": "catalog", "generation": 1}),
         br#"{"modules":[{
             "module_id":"remote", "module_version":"1", "concurrency":"serial",
+            "provides":["person-wrote/v1", "bad word"],
             "tools":[{"name":"invoke", "execution_mode":"unfenceable"}],
             "management":{"operations":[
                 {"name":"watch", "kind":"query", "delivery":"watch", "payload":{"max_bytes":10}},
@@ -2738,6 +2739,7 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
             generation: 1,
             modules: vec![AppliedModule {
                 module_id: "remote".into(),
+                provides: vec!["person-wrote/v1".into()],
                 tools: vec![AppliedTool {
                     name: "invoke".into(),
                     execution_mode: ToolExecutionMode::Unfenceable,

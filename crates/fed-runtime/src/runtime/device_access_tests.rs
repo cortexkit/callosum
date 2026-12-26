@@ -58,6 +58,7 @@ impl Fixture {
             operation_metadata: Default::default(),
             drain_offers: None,
             modules: vec![LocalModule {
+                provides: Vec::new(),
                 module_id: "remote".into(),
                 module_version: "1".into(),
                 concurrency: Some(WireConcurrency::Serial),

@@ -1410,6 +1410,7 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
     {
       "module_id": "aft",              // bare local id; MUST NOT contain ':'
       "module_version": "0.39.2",
+      "provides": ["person-wrote/v1"],   // optional; only toward phone, sim and app peers
       "concurrency": "module_managed", // serial | module_managed | stateless_parallel
       "tools": [
         {
@@ -1445,6 +1446,10 @@ The responder reads it, logs the reason and closes. If the initiator doesn't lik
 - **Sender.** The serving side reads each local module's declarations from its subc catalog entry (`operation_payload`, a map from management operation name to `{ "max_bytes": N }` that the daemon copies from the module's manifest), and joins them to the operations by name exactly as `operation_delivery` is joined into `delivery`. A declaration is shown only when it names a management operation the module declares, that operation is not a watch (§7.1 `delivery`), and `N` is an integer from 1 to 8 388 608 (8 MiB, §10); any other declaration is treated as absent. The daemon already refuses such a manifest at HELLO, so this is defense in depth. `payload` goes only to a peer with negotiated `framed-calls-v1` (§6); a peer without it sees the operation without `payload`. Exposure applies to the operation as usual; `payload` never makes an unexposed operation visible.
 - **Receiver (callosum).** Callosum doesn't originate framed calls. It ignores a received `payload` member (unknown-field rule), and its re-exported operations take JSON calls only.
 - **Calls.** An operation with a declaration still accepts an ordinary unframed JSON call. The serving side judges a framed call against its current local catalog, never against what the peer's snapshot said (§8.3).
+
+**Module `provides`.** A module entry MAY carry `"provides": ["person-wrote/v1", …]`: the capability words that the module declares in its local manifest (`capabilities.provides`). It says what the module can do, never what this peer may call; that's the exposure's matter. Rules:
+- **Sender.** Sends it only to peers whose locally recorded device class is `phone`, `sim` or `app`. The words are those of the module's present entry in the daemon's catalog, sorted, each once. A word that isn't 1 to 128 bytes of printable ASCII without whitespace is left out, and of more than 256 words only the first 256 are sent. Without a word the member is left out, and the snapshot's bytes are those of a catalog without it. `provides` never makes a module visible that has no exposed surface. A change of the words is a change of the catalog like any other.
+- **Receiver.** A missing member means that nobody said anything: treat it like a module that doesn't provide the word. A member that isn't an array is ignored; so is each entry that breaks the rule above, and everything after 256 entries. None of that drops the module. Callosum doesn't put a received `provides` into the manifests that it re-exports.
 
 **Operation `confirm`.** Reserved. A sender MUST NOT set it: the mark has no source until a module can declare which of its operations need its user's check. Rules:
 - **Sender.** Omits the member. The daemon's `confirm_operations` list names the operations a trusted local app may confirm without a prompt (routine operations), which is not what this mark says, so it is never copied into a snapshot.
@@ -3013,3 +3018,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | Time for the second yes | The first yes starts the clock of a computer pairing's confirmation anew (§3.8). No frame changes, and a side without this ends the attempt 120 s after the claim as before. |
 | Silent bridges | Corrected how a dead side of a leaf bridge is found (§3.9): a bridge that receives nothing ends with the silent ordinary session beside it, because the write-progress bound doesn't see small writes fail. No frame changes. |
 | `app-version-v1` | Added the optional hello member `app_version` (§6), with which a phone or an app names its own version for display. A malformed one is ignored and never closes the session. Receivers without this change ignore the member. |
+| `catalog-provides-v1` | Added the optional catalog module member `provides` (§7.1) for phone, sim and app peers ([samples](../test-vectors/catalog-provides-v1/README.md)). A computer's catalog bytes are unchanged. |

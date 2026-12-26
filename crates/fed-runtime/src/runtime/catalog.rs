@@ -20,6 +20,13 @@ pub(super) fn forwarder_output_channel() -> (
     mpsc::channel(FORWARDER_OUTPUT_CHANNEL_CAPACITY)
 }
 
+pub(super) fn peer_receives_provides(class: Option<DeviceClass>) -> bool {
+    matches!(
+        class,
+        Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App)
+    )
+}
+
 /// Build the per-daemon catalog-parse concurrency limiter shared across peers.
 pub fn new_catalog_parse_permits() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(CATALOG_PARSE_CONCURRENCY))
