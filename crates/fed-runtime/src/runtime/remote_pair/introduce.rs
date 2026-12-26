@@ -964,17 +964,11 @@ impl RemotePairHub {
         let Some(notices) = self.notices.get().cloned() else {
             return;
         };
-        let params = crate::notice::attention(
+        let notice = crate::notice::attention(
             &format!("{name} is now paired with this computer, through {through}."),
             format!("introduced:{}", device.fingerprint()),
         );
-        if let Err(error) = notices
-            .call("notice.post", params, Duration::from_secs(5))
-            .await
-        {
-            tracing::warn!(target: "runtime", code = error.code.as_deref().unwrap_or("none"),
-                "could not post the notice about an introduced computer");
-        }
+        crate::notice::post(&self.store, notices.as_ref(), notice).await;
     }
 
     /// Take back the open question if its introduction no longer needs one.

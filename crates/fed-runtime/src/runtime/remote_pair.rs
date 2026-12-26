@@ -479,7 +479,7 @@ impl RemotePairHub {
             .notices
             .set(Arc::new(crate::config_consent::ManagementService::new(
                 client,
-                "prefrontal",
+                crate::notice::AGENT_COORDINATION,
             )));
     }
 

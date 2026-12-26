@@ -1643,8 +1643,8 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
   already registered for this pairing answers `already_registered` and changes
   nothing. A different key replaces the registered one (after a reinstall or a
   Keychain wipe) and answers `replaced`; the computer then tells the person with a
-  user notice, "<phone name> registered a new approval key". A failed notice is
-  logged and never undoes the replacement.
+  user notice, "<phone name> registered a new approval key". A failed notice never
+  undoes the replacement. It is kept and posted again until Agent Coordination takes it.
 
   **Android.** A phone with an Android proof (§3.6) sends exactly
   `{"public_key": "<base64url>", "chain": ["<base64url>", ...]}`. `chain` holds

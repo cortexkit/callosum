@@ -44,7 +44,8 @@ These modules use Connected Devices:
   the `ckbus/hub` switch;
 - Agents and Projects: hub moves use the `entorhinal/hub-move` switch;
 - Agent Coordination: it sends push notifications and agent notices, and sees
-  which paired computers offer which modules;
+  which paired computers offer which modules. A notice for you, for example that a
+  phone has a new approval key, waits here until Agent Coordination can show it;
 - Approvals: cards that need your answer, such as settings changes and vault
   access, can be answered on a paired phone.
 - Chat Views: the desktop app calls its operations through the app's

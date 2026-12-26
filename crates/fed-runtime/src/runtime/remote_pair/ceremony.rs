@@ -519,16 +519,13 @@ impl RemotePairHub {
                 );
                 if let Some(notices) = self.notices.get().cloned() {
                     let key = format!("remote-pair:{}", window.row.device.key.fingerprint());
+                    let notice = crate::notice::attention(&title, key);
+                    let (store, posted) = (Arc::clone(&self.store), notice.clone());
                     if !self.spawn_tracked(async move {
-                        let params = crate::notice::attention(&title, key);
-                        if let Err(error) = notices
-                            .call("notice.post", params, Duration::from_secs(5))
-                            .await
-                        {
-                            tracing::warn!(target: "runtime", code = error.code.as_deref().unwrap_or("none"), "could not post remote pairing notice");
-                        }
+                        crate::notice::post(&store, notices.as_ref(), posted).await;
                     }) {
-                        tracing::info!(target: "runtime", "remote pairing notice skipped during shutdown");
+                        // This program stops. The next start posts it.
+                        crate::notice::keep(&self.store, &notice).await;
                     }
                 }
                 session

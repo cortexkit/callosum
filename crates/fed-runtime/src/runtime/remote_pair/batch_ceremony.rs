@@ -490,19 +490,13 @@ impl RemotePairHub {
         let Some(notices) = self.notices.get().cloned() else {
             return;
         };
-        let params = crate::notice::attention(
+        let notice = crate::notice::attention(
             &format!("Pairing with {} was stopped: {reason}.", child.name),
             format!("remote-pairing:{}:{computer}", hex::encode(id.0)),
         );
+        let store = Arc::clone(&self.store);
         self.spawn_tracked(async move {
-            if notices
-                .call("notice.post", params, Duration::from_secs(3))
-                .await
-                .is_err()
-            {
-                tracing::warn!(target: "runtime", peer_id = %computer,
-                    "could not post the remote pairing alert");
-            }
+            crate::notice::post(&store, notices.as_ref(), notice).await;
         });
     }
 }

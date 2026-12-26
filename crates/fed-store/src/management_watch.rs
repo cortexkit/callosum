@@ -22,6 +22,8 @@ pub struct Signals {
     remote_pairing: watch::Sender<u64>,
     /// An introduction between two computers changed in this process.
     introductions: watch::Sender<u64>,
+    /// A notice to the person couldn't be posted and waits in the store.
+    notices_waiting: watch::Sender<u64>,
     exposure_recovery: tokio::sync::Notify,
     assertion_grace: tokio::sync::Notify,
     durable_roster: watch::Sender<u64>,
@@ -182,6 +184,15 @@ impl Signals {
 
     pub fn subscribe_introductions(&self) -> watch::Receiver<u64> {
         self.introductions.subscribe()
+    }
+
+    pub fn notice_waits(&self) {
+        self.notices_waiting
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub fn subscribe_waiting_notices(&self) -> watch::Receiver<u64> {
+        self.notices_waiting.subscribe()
     }
 
     pub fn request_exposure_recovery(&self) {
