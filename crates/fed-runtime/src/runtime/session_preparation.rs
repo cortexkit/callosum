@@ -258,10 +258,14 @@ impl SessionPreparation {
                 name_conflict,
                 keys,
                 hub_announcement_changed,
+                remote_hub_change,
                 ..
             }) => {
                 if hub_announcement_changed {
                     shared.health.own_record_sessions().record_changed();
+                }
+                if let Some(choice) = remote_hub_change {
+                    super::hub_notice::spawn(shared, peer, choice);
                 }
                 if let Some(conflict) = &name_conflict {
                     tracing::warn!(target: "runtime", peer_id = %fingerprint, name = %peer.name,

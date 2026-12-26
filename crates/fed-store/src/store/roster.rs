@@ -977,6 +977,7 @@ impl FedStore {
                     keys: outcomes,
                     hub_changed: hub.stored,
                     hub_announcement_changed: hub.announced,
+                    remote_hub_change: hub.remote_hub_change,
                 },
                 facts_changed || fleet_key_learned,
             ))

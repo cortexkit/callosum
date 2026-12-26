@@ -38,7 +38,9 @@ use fed_core::{
         digest_authority_payload, digest_authority_payload_from_exposure_hash, digest_exposure_set,
         AuthorityPayload, Digest, ExposureSetDigest,
     },
-    frame::{EffectRef, HelloAnnouncement, KeyRecord, VersionedKey, KEY_RECORD_MAX_KINDS},
+    frame::{
+        EffectRef, HelloAnnouncement, HubChoice, KeyRecord, VersionedKey, KEY_RECORD_MAX_KINDS,
+    },
     identity::PublicKey,
     profile::{parse_federation_exposure, ExposeEntry, DEFAULT_MAX_BODY_BYTES},
     rdv::{Candidate, DecimalString, LocalTombstoneRecord, A4_TTL_MS, ASSERTION_TTL_MS},
@@ -2034,6 +2036,9 @@ pub enum SessionFactsOutcome {
         /// rotates its computer sessions. A pin change on a computer that is
         /// not the hub changes the stored row but not the announcement.
         hub_announcement_changed: bool,
+        /// The choice a peer moved this computer to, including a choice of
+        /// no hub. Learning the first choice does not count as a move.
+        remote_hub_change: Option<HubChoice>,
     },
 }
 

@@ -182,10 +182,23 @@ fn hub_join_only_after_an_unjoined_peer_names_a_hub_we_can_adopt_or_already_shar
 
     let mut theirs = announcement(&peer.fingerprint(), 1, B);
     theirs.pin = Some(pin());
-    receive(&f, peer, theirs.clone());
+    assert!(matches!(
+        receive(&f, peer, theirs.clone()),
+        crate::store::SessionFactsOutcome::Applied {
+            hub_changed: true,
+            remote_hub_change: None,
+            ..
+        }
+    ));
     assert_eq!(store.hub_read().unwrap(), Some(theirs));
     assert!(joined(&f, peer));
-    receive(&f, peer, cleared.clone());
+    assert!(matches!(
+        receive(&f, peer, cleared.clone()),
+        crate::store::SessionFactsOutcome::Applied {
+            remote_hub_change: Some(choice),
+            ..
+        } if choice == cleared.choice
+    ));
     assert_eq!(store.hub_read().unwrap(), Some(cleared.clone()));
 
     let f = crate::sharing::tests::setup(peer);
@@ -532,7 +545,15 @@ fn hub_pin_requires_the_winning_hub_computers_session() {
     let mut right = announcement(&peer.fingerprint(), 2, B);
     receive(&f, peer, right.clone());
     right.pin = Some(pin());
-    receive(&f, peer, right.clone());
+    assert!(matches!(
+        receive(&f, peer, right.clone()),
+        crate::store::SessionFactsOutcome::Applied {
+            hub_changed: true,
+            hub_announcement_changed: false,
+            remote_hub_change: None,
+            ..
+        }
+    ));
     assert_eq!(f.shared.store.hub_read().unwrap().unwrap(), right);
     let forwarder = PublicKey::from_hex(&"43".repeat(32)).unwrap();
     let mut forwarded = right.clone();
@@ -601,7 +622,14 @@ fn hub_same_hub_at_a_higher_generation_keeps_the_hubs_pin() {
     // Another computer re-confirmed the same hub. Its hello carries no pin,
     // because only the hub vouches for its own TLS identity.
     let reconfirmed = announcement(&hub_fp, 2, &forwarder.fingerprint());
-    receive(&f, forwarder, reconfirmed.clone());
+    assert!(matches!(
+        receive(&f, forwarder, reconfirmed.clone()),
+        crate::store::SessionFactsOutcome::Applied {
+            hub_announcement_changed: true,
+            remote_hub_change: None,
+            ..
+        }
+    ));
     let mut expected = reconfirmed;
     expected.pin = Some(pin());
     assert_eq!(store.hub_read().unwrap(), Some(expected));
@@ -612,7 +640,13 @@ fn hub_same_hub_at_a_higher_generation_keeps_the_hubs_pin() {
     );
 
     let moved = announcement(A, 3, &forwarder.fingerprint());
-    receive(&f, forwarder, moved.clone());
+    assert!(matches!(
+        receive(&f, forwarder, moved.clone()),
+        crate::store::SessionFactsOutcome::Applied {
+            remote_hub_change: Some(choice),
+            ..
+        } if choice == moved.choice
+    ));
     assert_eq!(
         store.hub_read().unwrap(),
         Some(moved),

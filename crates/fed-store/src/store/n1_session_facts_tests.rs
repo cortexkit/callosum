@@ -167,6 +167,7 @@ mod tests {
             name_conflict: None,
             hub_changed: false,
             hub_announcement_changed: false,
+            remote_hub_change: None,
             keys: outcomes
                 .iter()
                 .map(|(kind, outcome)| (kind.to_string(), *outcome))
@@ -453,6 +454,7 @@ mod tests {
                 }),
                 hub_changed: false,
                 hub_announcement_changed: false,
+                remote_hub_change: None,
                 keys: [(SEAL.to_string(), KeyOutcome::Stored)]
                     .into_iter()
                     .collect(),
