@@ -253,6 +253,28 @@ pub(crate) async fn start_daemon_with_config_store(
     .await
 }
 
+/// Start in `rig` the way an installation's service starts: with the store for
+/// approved settings, and with whatever lies in the rig's folders already. A
+/// Callosum without a `test_fixture` gets nothing from here, not even an identity.
+pub(crate) async fn start_installed_daemon(
+    subc_core: &Path,
+    rig: PathBuf,
+    subc_jsonc: Value,
+    setup_timeout: Duration,
+    environment: &[(&str, std::ffi::OsString)],
+) -> DaemonRig {
+    start_daemon_inner(
+        subc_core,
+        rig,
+        None,
+        subc_jsonc,
+        setup_timeout,
+        environment,
+        true,
+    )
+    .await
+}
+
 /// Seed the managed store before dialing: legacy `verified` profile entries
 /// alone do not authorize catalog re-exports.
 pub(crate) fn seed_computer_roster(rig: &Path, peer: fed_core::identity::PublicKey) -> PathBuf {
