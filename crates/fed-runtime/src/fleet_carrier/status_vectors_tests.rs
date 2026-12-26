@@ -13,6 +13,7 @@ use subc_client_rs::{
 use subc_protocol::{BindIdentity, FrameType, MachineId, Principal, RouteTarget};
 use tokio::time::timeout;
 
+use super::super::{guard_registry, CatalogEntry, CatalogState, GRANT, REVOKE, ROLE};
 use super::*;
 use crate::{
     approval_public_key::ApprovalKey,
@@ -440,6 +441,7 @@ async fn fleet_record_status_samples(with_publications: bool) -> Value {
     let mut cingulate = Client::new(&fixture, "reserved:cingulate").await;
     let mut direct = Client::new(&fixture, "direct").await;
     let mut guard = Client::new(&fixture, "reserved:test-guard").await;
+    let mut outsider = Client::new(&fixture, "reserved:unknown-module").await;
     let mut changes = carrier.changed.subscribe();
     let guard_token = fixture.guards.borrow()[ISSUER].token();
     let delivered_lookup = lookup(&delivered);
@@ -711,7 +713,7 @@ async fn fleet_record_status_samples(with_publications: bool) -> Value {
             .await,
     );
     cases.push(
-        guard
+        outsider
             .refusal(
                 "unauthorized_caller",
                 request(STATUS, vec![unknown_lookup]),
@@ -723,6 +725,7 @@ async fn fleet_record_status_samples(with_publications: bool) -> Value {
     cingulate.module.shutdown().await;
     direct.module.shutdown().await;
     guard.module.shutdown().await;
+    outsider.module.shutdown().await;
     stop.cancel();
     timeout(HANG_GUARD, task).await.unwrap().unwrap();
     let version = if with_publications {
@@ -748,6 +751,7 @@ async fn fleet_carrier_status_vectors_v1_1_match_production() {
 #[tokio::test]
 async fn fleet_carrier_status_vectors_v1_2_match_production() {
     let mut samples = fleet_record_status_samples(true).await;
+    before_guards_read_status(&mut samples);
     samples["version"] = json!("fleet-record-status-v1.2");
     samples["cases"]
         .as_array_mut()
@@ -826,8 +830,23 @@ async fn daemon_setting_status_samples() -> Vec<Value> {
 }
 
 async fn check_samples(with_publications: bool, output_env: &str) {
-    let samples = fleet_record_status_samples(with_publications).await;
+    let mut samples = fleet_record_status_samples(with_publications).await;
+    before_guards_read_status(&mut samples);
     check_status_vector_bytes(samples, output_env);
+}
+
+/// Before guards could read record status, the published refusal for a caller
+/// that is not Approvals or direct used the fixture's guard label. The refusal
+/// now runs from a non-guard module; only the label is restored to compare
+/// with the published files, which never change.
+fn before_guards_read_status(samples: &mut Value) {
+    for case in samples["cases"].as_array_mut().unwrap() {
+        if case["name"] == "unauthorized_caller" {
+            assert_eq!(case["caller"], "reserved:unknown-module");
+            assert_eq!(case["error"]["code"], "fed_not_authorized");
+            case["caller"] = json!("reserved:test-guard");
+        }
+    }
 }
 
 fn check_status_vector_bytes(samples: Value, output_env: &str) {
@@ -1371,4 +1390,655 @@ async fn fleet_carrier_claustrum_fleet_revoke_v1_caught_up() {
             assert_eq!(actual, expected, "{name} request");
         }
     }
+}
+
+const SAMPLE_GUARD: &str = "sample-guard";
+const SECOND_GUARD: &str = "other-sample-guard";
+
+fn expected_grant_row(lookup: &Value, other_target: Value) -> Value {
+    json!({
+        "id": lookup["id"],
+        "digest": lookup["digest"],
+        "known": true,
+        "kind": "fleet-grant/v1",
+        "targets_complete": true,
+        "targets": [{"machine_id": SELF, "state": "pending"}, other_target],
+    })
+}
+
+fn other_result_row(state: &str, reason: Option<&str>) -> Value {
+    let mut row = json!({
+        "machine_id": OTHER,
+        "state": state,
+        "result_at_ms": RESULT_TIME,
+        "revision": 7,
+    });
+    if let Some(reason) = reason {
+        row["reason"] = json!(reason);
+    }
+    row
+}
+
+/// Every row is `{id, digest, known: false}` and serializes to the exact bytes of
+/// an unseen record carrying that row's id and digest.
+fn assert_unknown_bytes(rows: &Value, lookups: &[&Value]) {
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), lookups.len());
+    for (row, lookup) in rows.iter().zip(lookups) {
+        let expected = json!({"id": lookup["id"], "digest": lookup["digest"], "known": false});
+        assert_eq!(row, &expected);
+        assert_eq!(
+            serde_json::to_vec(row).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+    }
+}
+
+async fn checked_status_case(
+    client: &mut Client,
+    name: &str,
+    lookups: Vec<Value>,
+    expected_reply: Value,
+) -> Value {
+    let request = request(STATUS, lookups);
+    let reply = client.reply(&request, FrameType::Response).await;
+    assert_eq!(reply, expected_reply, "{name}");
+    json!({"name": name, "caller": client.caller, "request": request, "reply": reply})
+}
+
+/// Runs each sample case through the production management handler over a route,
+/// asserting its full reply or refusal before recording it.
+async fn fleet_status_for_guards_samples() -> Value {
+    let mut fixture = Fixture::with_ids(FLEET, SELF, SAMPLE_GUARD);
+    let peer = SigningKey::from_bytes(&[33; 32]);
+    configure_carrier(
+        &mut fixture,
+        OTHER,
+        peer.verifying_key().to_bytes(),
+        Arc::new(Members::default()),
+    );
+    Arc::get_mut(&mut fixture.carrier).unwrap().report_time = || RESULT_TIME;
+    let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    fixture
+        .carrier
+        .store
+        .local_approval_key_register(
+            None,
+            ApprovalKey::parse(device.verifying_key().to_encoded_point(false).as_bytes()).unwrap(),
+            || TIME - 1,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    fixture.guards.send_modify(|guards| {
+        guards.insert(
+            SECOND_GUARD.into(),
+            Guard {
+                module: SECOND_GUARD.into(),
+                pin: subc_control::RouteTargetPin {
+                    incarnation: "second".into(),
+                    spawn: 2,
+                },
+                kinds: PERMISSIONS.to_vec(),
+                ready: true,
+                takes_taps: false,
+                takes_others: false,
+            },
+        );
+    });
+
+    let own_applied = grant(1, &[SELF, OTHER], SAMPLE_GUARD);
+    let own_removed = grant(2, &[SELF, OTHER], SAMPLE_GUARD);
+    let own_refused_good = grant(3, &[SELF, OTHER], SAMPLE_GUARD);
+    let own_refused_moment = grant(4, &[SELF, OTHER], SAMPLE_GUARD);
+    let own_refused_guard = grant(5, &[SELF, OTHER], SAMPLE_GUARD);
+    let other_known = grant(6, &[SELF, OTHER], SECOND_GUARD);
+    // Only results, no containers on the hub or in the store.
+    let result_only_own = grant(7, &[OTHER], SAMPLE_GUARD);
+    let result_only_other = grant(8, &[OTHER], SECOND_GUARD);
+    let watch_own = grant(9, &[SELF, OTHER], SAMPLE_GUARD);
+    let watch_other = grant(10, &[SELF, OTHER], SECOND_GUARD);
+
+    for record in [
+        &own_applied,
+        &own_removed,
+        &own_refused_good,
+        &own_refused_moment,
+        &own_refused_guard,
+        &other_known,
+        &watch_own,
+        &watch_other,
+    ] {
+        stage_record(&fixture, record, &device);
+    }
+    for record in [
+        &own_applied,
+        &own_removed,
+        &own_refused_good,
+        &own_refused_moment,
+        &own_refused_guard,
+        &other_known,
+        &result_only_own,
+        &result_only_other,
+    ] {
+        let (state, reason) = if record == &own_removed {
+            (State::Removed, None)
+        } else if record == &own_refused_good {
+            (State::Refused, Some("signature_invalid"))
+        } else if record == &own_refused_moment {
+            (State::Refused, Some("signer_unknown"))
+        } else if record == &own_refused_guard {
+            (State::Refused, Some("issuer_mismatch"))
+        } else {
+            (State::Applied, None)
+        };
+        stage_result(&fixture, &peer, record, state, reason);
+    }
+
+    let carrier = &fixture.carrier;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+    let mut guard = Client::new(&fixture, "reserved:sample-guard").await;
+    let mut second_guard = Client::new(&fixture, "reserved:other-sample-guard").await;
+    let mut approvals = Client::new(&fixture, "reserved:cingulate").await;
+    let mut direct = Client::new(&fixture, "direct").await;
+
+    let container_lookups = [
+        &own_applied,
+        &own_removed,
+        &own_refused_good,
+        &own_refused_moment,
+        &own_refused_guard,
+        &other_known,
+        &watch_own,
+        &watch_other,
+    ]
+    .iter()
+    .map(|record| lookup(record))
+    .collect::<Vec<_>>();
+    let expected_other: Vec<Value> = [
+        other_result_row("applied", None),
+        other_result_row("removed", None),
+        other_result_row("refused", Some("signature_invalid")),
+        other_result_row("refused", Some("signer_unknown")),
+        other_result_row("refused", Some("issuer_mismatch")),
+        other_result_row("applied", None),
+        json!({"machine_id": OTHER, "state": "unconfirmed"}),
+        json!({"machine_id": OTHER, "state": "unconfirmed"}),
+    ]
+    .to_vec();
+    let expected_container_rows: Vec<Value> = container_lookups
+        .iter()
+        .zip(expected_other)
+        .map(|(l, target)| expected_grant_row(l, target))
+        .collect();
+    let result_only_ids = [
+        Meta::from_record(&result_only_own).unwrap().id.to_owned(),
+        Meta::from_record(&result_only_other).unwrap().id.to_owned(),
+    ];
+    timeout(HANG_GUARD, async {
+        loop {
+            let results_ready = {
+                let results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
+                results.fleet == FLEET && result_only_ids.iter().all(|id| results.has_for(id))
+            };
+            if results_ready {
+                let reply = approvals
+                    .reply(
+                        &request(STATUS, container_lookups.clone()),
+                        FrameType::Response,
+                    )
+                    .await;
+                if reply["records"].as_array() == Some(&expected_container_rows) {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("containers and results were not all read and verified");
+
+    let unknown_l = json!({"id":"ef".repeat(16),"digest":"ef".repeat(32)});
+    let mut cases = Vec::new();
+
+    cases.push(
+        checked_status_case(
+            &mut guard,
+            "own_applied_on_other",
+            vec![lookup(&own_applied)],
+            json!({"records": [expected_grant_row(&lookup(&own_applied), other_result_row("applied", None))]}),
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut guard,
+            "own_removed_on_other",
+            vec![lookup(&own_removed)],
+            json!({"records": [expected_grant_row(&lookup(&own_removed), other_result_row("removed", None))]}),
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut guard,
+            "own_refused_for_good",
+            vec![lookup(&own_refused_good)],
+            json!({"records": [expected_grant_row(&lookup(&own_refused_good), other_result_row("refused", Some("signature_invalid")))]}),
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut guard,
+            "own_refused_not_for_good",
+            vec![lookup(&own_refused_moment)],
+            json!({"records": [expected_grant_row(&lookup(&own_refused_moment), other_result_row("refused", Some("signer_unknown")))]}),
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut guard,
+            "own_refused_guard_reason",
+            vec![lookup(&own_refused_guard)],
+            json!({"records": [expected_grant_row(&lookup(&own_refused_guard), other_result_row("refused", Some("issuer_mismatch")))]}),
+        )
+        .await,
+    );
+
+    let other_l = lookup(&other_known);
+    let pair_case = checked_status_case(
+        &mut guard,
+        "other_issuer_next_to_unknown",
+        vec![other_l.clone(), unknown_l.clone()],
+        json!({"records": [
+            {"id": other_l["id"], "digest": other_l["digest"], "known": false},
+            {"id": unknown_l["id"], "digest": unknown_l["digest"], "known": false},
+        ]}),
+    )
+    .await;
+    assert_unknown_bytes(&pair_case["reply"]["records"], &[&other_l, &unknown_l]);
+    cases.push(pair_case);
+
+    let only_own_l = lookup(&result_only_own);
+    let only_other_l = lookup(&result_only_other);
+    {
+        let results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(results.has_for(only_own_l["id"].as_str().unwrap()));
+        assert!(results.has_for(only_other_l["id"].as_str().unwrap()));
+    }
+    let result_only_case = checked_status_case(
+        &mut guard,
+        "results_without_containers",
+        vec![only_own_l.clone(), only_other_l.clone()],
+        json!({"records": [
+            {"id": only_own_l["id"], "digest": only_own_l["digest"], "known": false},
+            {"id": only_other_l["id"], "digest": only_other_l["digest"], "known": false},
+        ]}),
+    )
+    .await;
+    assert_unknown_bytes(
+        &result_only_case["reply"]["records"],
+        &[&only_own_l, &only_other_l],
+    );
+    let result_only_reply = result_only_case["reply"].clone();
+    cases.push(result_only_case);
+
+    cases.push(
+        checked_status_case(
+            &mut approvals,
+            "approvals_sees_other_issuer",
+            vec![other_l.clone(), lookup(&own_applied)],
+            json!({"records": [
+                expected_grant_row(&other_l, other_result_row("applied", None)),
+                expected_grant_row(&lookup(&own_applied), other_result_row("applied", None)),
+            ]}),
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut approvals,
+            "approvals_results_without_containers",
+            vec![only_own_l.clone(), only_other_l.clone()],
+            result_only_reply,
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut direct,
+            "direct_sees_other_issuer",
+            vec![other_l.clone()],
+            json!({"records": [expected_grant_row(&other_l, other_result_row("applied", None))]}),
+        )
+        .await,
+    );
+    cases.push(
+        checked_status_case(
+            &mut second_guard,
+            "other_guard_sees_only_its_own",
+            vec![other_l.clone(), lookup(&own_applied)],
+            json!({"records": [
+                expected_grant_row(&other_l, other_result_row("applied", None)),
+                {"id": lookup(&own_applied)["id"], "digest": lookup(&own_applied)["digest"], "known": false},
+            ]}),
+        )
+        .await,
+    );
+
+    // 64 records are accepted for a guard; 65 are refused as for everyone.
+    let sixty_four: Vec<Value> = (1..=64u32)
+        .map(|n| json!({"id": format!("{n:032x}"), "digest": "ab".repeat(32)}))
+        .collect();
+    let accepted = guard
+        .reply(&request(STATUS, sixty_four), FrameType::Response)
+        .await;
+    assert_eq!(accepted["records"].as_array().unwrap().len(), 64);
+    let sixty_five: Vec<Value> = (1..=65u32)
+        .map(|n| json!({"id": format!("{n:032x}"), "digest": "ab".repeat(32)}))
+        .collect();
+    cases.push(
+        guard
+            .refusal(
+                "over_64_records",
+                request(STATUS, sixty_five),
+                "fed_bad_request",
+            )
+            .await,
+    );
+
+    // Watch the same three lookups from both the guard and Approvals, on
+    // separate clients so each client reads only its own watch frames.
+    let watched_lookups = vec![lookup(&watch_own), lookup(&watch_other), unknown_l.clone()];
+    let watch_request = request(STATUS_WATCH, watched_lookups.clone());
+    let mut guard_watch = Client::new(&fixture, "reserved:sample-guard").await;
+    let mut approvals_watch = Client::new(&fixture, "reserved:cingulate").await;
+    let guard_corr = guard_watch.send(&watch_request).await;
+    let approvals_corr = approvals_watch.send(&watch_request).await;
+    let guard_initial = guard_watch.notice(guard_corr).await;
+    let approvals_initial = approvals_watch.notice(approvals_corr).await;
+
+    let watch_own_initial = expected_grant_row(
+        &watched_lookups[0],
+        json!({"machine_id": OTHER, "state": "unconfirmed"}),
+    );
+    let watch_other_initial = expected_grant_row(
+        &watched_lookups[1],
+        json!({"machine_id": OTHER, "state": "unconfirmed"}),
+    );
+    let unknown_row_other = json!({
+        "id": watched_lookups[1]["id"],
+        "digest": watched_lookups[1]["digest"],
+        "known": false,
+    });
+    let unknown_row_never = json!({
+        "id": watched_lookups[2]["id"],
+        "digest": watched_lookups[2]["digest"],
+        "known": false,
+    });
+    assert_eq!(
+        guard_initial,
+        json!({"records": [watch_own_initial.clone(), unknown_row_other.clone(), unknown_row_never.clone()]}),
+    );
+    assert_eq!(
+        approvals_initial,
+        json!({"records": [watch_own_initial.clone(), watch_other_initial, unknown_row_never.clone()]}),
+    );
+
+    // Another issuer's record changes on the paired computer. Approvals' watch
+    // on the same lookups sends a notice; the guard's watch sends none.
+    stage_result(&fixture, &peer, &watch_other, State::Applied, None);
+    let other_applied_row =
+        expected_grant_row(&watched_lookups[1], other_result_row("applied", None));
+    assert_eq!(
+        approvals_watch.notice(approvals_corr).await,
+        json!({"records": [watch_own_initial.clone(), other_applied_row.clone(), unknown_row_never.clone()]}),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), guard_watch.notice(guard_corr))
+            .await
+            .is_err(),
+        "a change to another issuer's record sent a notice to the guard",
+    );
+    assert_eq!(
+        serde_json::to_vec(
+            &guard
+                .reply(
+                    &request(STATUS, watched_lookups.clone()),
+                    FrameType::Response
+                )
+                .await
+        )
+        .unwrap(),
+        serde_json::to_vec(&guard_initial).unwrap(),
+        "the guard's unary view changed after another issuer's record changed",
+    );
+    let approvals_between = approvals
+        .reply(
+            &request(STATUS, watched_lookups.clone()),
+            FrameType::Response,
+        )
+        .await;
+    assert_eq!(
+        approvals_between,
+        json!({"records": [watch_own_initial, other_applied_row, unknown_row_never.clone()]}),
+    );
+    approvals_watch
+        .module
+        .cancel_request(approvals_watch.route, approvals_corr)
+        .await;
+
+    // One change of the guard's own record: `removed` on the other computer.
+    stage_result(&fixture, &peer, &watch_own, State::Removed, None);
+    let guard_changed = guard_watch.notice(guard_corr).await;
+    assert_eq!(
+        guard_changed,
+        json!({"records": [
+            expected_grant_row(&watched_lookups[0], other_result_row("removed", None)),
+            unknown_row_other,
+            unknown_row_never,
+        ]}),
+    );
+    guard_watch
+        .module
+        .cancel_request(guard_watch.route, guard_corr)
+        .await;
+
+    guard.module.shutdown().await;
+    second_guard.module.shutdown().await;
+    approvals.module.shutdown().await;
+    direct.module.shutdown().await;
+    guard_watch.module.shutdown().await;
+    approvals_watch.module.shutdown().await;
+    stop.cancel();
+    timeout(HANG_GUARD, task).await.unwrap().unwrap();
+
+    json!({
+        "version": "fleet-status-for-guards-v1",
+        "cases": cases,
+        "watch": {
+            "caller": "reserved:sample-guard",
+            "request": watch_request,
+            "approvals_read_between": {
+                "caller": "reserved:cingulate",
+                "request": request(STATUS, watched_lookups),
+                "reply": approvals_between,
+            },
+            "notices": [guard_initial, guard_changed],
+        },
+    })
+}
+
+#[tokio::test]
+async fn fleet_status_for_guards_vectors_match_production() {
+    let samples = fleet_status_for_guards_samples().await;
+    check_status_vector_bytes(samples, "FLEET_STATUS_FOR_GUARDS_VECTOR_OUTPUT");
+}
+
+#[tokio::test]
+async fn fleet_status_for_guards_callers_follow_live_guard_registry() {
+    let fixture = Fixture::with_ids(FLEET, SELF, SAMPLE_GUARD);
+    let mut own_revoke = revoke(41, list(&[SELF]), "00000000000000000000000000000001");
+    if let Record::Revoke(row) = &mut own_revoke {
+        row.issuer = SAMPLE_GUARD.into();
+    }
+    let canonical = own_revoke.canonical_bytes().unwrap();
+    let digest = fingerprint(&canonical);
+    let id = Meta::from_record(&own_revoke).unwrap().id.to_owned();
+    fixture
+        .carrier
+        .store
+        .fleet_queue_revoke(FLEET, &id, &digest, SAMPLE_GUARD, &canonical)
+        .unwrap();
+    let lookup_value = json!({"id": id, "digest": digest});
+    let expected_known = json!({"records": [{
+        "id": lookup_value["id"],
+        "digest": lookup_value["digest"],
+        "known": true,
+        "kind": "fleet-revoke/v1",
+        "targets_complete": true,
+        "targets": [{"machine_id": SELF, "state": "queued"}],
+    }]});
+    let read_req = request(STATUS, vec![lookup_value.clone()]);
+    let watch_req = request(STATUS_WATCH, vec![lookup_value]);
+
+    let catalog_entry = |module: &str, verified: bool, role: bool, spawn: u64| {
+        let mut entry = CatalogEntry::new(module, vec![], vec![]).with_nonce_verified(verified);
+        entry.state = Some(CatalogState::Running);
+        entry.incarnation = Some(format!("inc-{spawn}"));
+        entry.spawn = Some(spawn);
+        if role {
+            entry = entry.with_role_declarations(BTreeMap::from([(
+                ROLE.into(),
+                json!({"kinds": [GRANT, REVOKE]})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )]));
+        }
+        entry
+    };
+    let verified_guard = catalog_entry(SAMPLE_GUARD, true, true, 1);
+    // Each refusal differs from `verified_guard` in exactly one catalog field.
+    let unverified_guard = catalog_entry(SAMPLE_GUARD, false, true, 1);
+    let no_role_guard = catalog_entry(SAMPLE_GUARD, true, false, 1);
+    let unrelated = catalog_entry("unrelated-module", true, false, 1);
+
+    fixture
+        .guards
+        .send_replace(guard_registry(std::slice::from_ref(&verified_guard)));
+    let mut guard = Client::new(&fixture, "reserved:sample-guard").await;
+    let mut approvals = Client::new(&fixture, "reserved:cingulate").await;
+    let mut direct = Client::new(&fixture, "direct").await;
+
+    // Admitted for its own record, and Approvals and direct get the same reply.
+    assert_eq!(
+        guard.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+    assert_eq!(
+        approvals.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+    assert_eq!(
+        direct.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+    let open_watch = guard.send(&watch_req).await;
+    assert_eq!(guard.notice(open_watch).await, expected_known);
+
+    // Identity isn't nonce-verified: same module id and role, refused as today.
+    fixture
+        .guards
+        .send_replace(guard_registry(std::slice::from_ref(&unverified_guard)));
+    assert!(fixture.guards.borrow().is_empty());
+    let ended = timeout(HANG_GUARD, guard.module.read_reply(guard.route, open_watch))
+        .await
+        .unwrap();
+    assert_eq!(ended.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ended.body).unwrap()["code"],
+        "fed_not_authorized"
+    );
+    for name in ["unverified_read", "unverified_watch"] {
+        let req = if name == "unverified_read" {
+            read_req.clone()
+        } else {
+            watch_req.clone()
+        };
+        let refusal = guard.refusal(name, req, "fed_not_authorized").await;
+        assert_eq!(
+            refusal["error"]["message"],
+            "the caller is not authorized for this fleet operation"
+        );
+    }
+    assert_eq!(
+        approvals.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+    assert_eq!(
+        direct.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+
+    // Nonce-verified, but doesn't list `fleet-guard/v1`: refused as today.
+    fixture
+        .guards
+        .send_replace(guard_registry(std::slice::from_ref(&no_role_guard)));
+    assert!(fixture.guards.borrow().is_empty());
+    for (name, req) in [
+        ("no_role_read", read_req.clone()),
+        ("no_role_watch", watch_req.clone()),
+    ] {
+        guard.refusal(name, req, "fed_not_authorized").await;
+    }
+
+    // The guard itself still goes through alongside a non-guard module.
+    fixture
+        .guards
+        .send_replace(guard_registry(&[verified_guard, unrelated]));
+    assert_eq!(
+        guard.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+    let mut outsider = Client::new(&fixture, "reserved:unrelated-module").await;
+    for (name, req) in [
+        ("unrelated_read", read_req.clone()),
+        ("unrelated_watch", watch_req.clone()),
+    ] {
+        outsider.refusal(name, req, "fed_not_authorized").await;
+    }
+
+    // Replaced spawn: the old spawn's open watch ends with `fed_not_authorized`.
+    let first_watch = guard.send(&watch_req).await;
+    assert_eq!(guard.notice(first_watch).await, expected_known);
+    fixture.guards.send_replace(guard_registry(&[catalog_entry(
+        SAMPLE_GUARD,
+        true,
+        true,
+        2,
+    )]));
+    let replaced = timeout(
+        HANG_GUARD,
+        guard.module.read_reply(guard.route, first_watch),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replaced.header.ty, FrameType::Error);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replaced.body).unwrap()["code"],
+        "fed_not_authorized"
+    );
+    assert_eq!(
+        guard.reply(&read_req, FrameType::Response).await,
+        expected_known
+    );
+
+    guard.module.shutdown().await;
+    outsider.module.shutdown().await;
+    approvals.module.shutdown().await;
+    direct.module.shutdown().await;
 }

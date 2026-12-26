@@ -386,6 +386,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         "fleet-resync-request/v1".into(),
         // `callosum.fleet_computers_read` is served.
         "fleet-computers-read/v1".into(),
+        // Guards may read and watch the status of records they issued.
+        "fleet-record-status-guards/v1".into(),
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
@@ -4144,6 +4146,7 @@ mod tests {
             "fleet-deny/v1",
             "fleet-resync-request/v1",
             "fleet-computers-read/v1",
+            "fleet-record-status-guards/v1",
             "hub-set-after-pairing/v1",
             "presence-request/v1",
             "presence-request-any/v1",

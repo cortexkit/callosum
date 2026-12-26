@@ -15,7 +15,7 @@ use super::{
     keybook::FleetKeyBook,
     management::{validate_lookup, Error},
     protocol::{decode_any, fits_kind, Meta},
-    BucketEntry, FleetCarrier, FleetLease,
+    BucketEntry, FleetCarrier, FleetLease, Guard,
 };
 use crate::blocking::run_blocking;
 
@@ -46,6 +46,33 @@ impl StatusRequest {
     }
 }
 
+/// Whose records a status call may show.
+#[derive(Clone)]
+pub(super) enum StatusReader {
+    /// Approvals or the direct caller: every record.
+    All,
+    /// A guard: only records it issued. Another record looks unseen.
+    Guard(Guard),
+}
+
+impl StatusReader {
+    fn issuer(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Guard(guard) => Some(&guard.module),
+        }
+    }
+
+    /// Whether this reader is still a registered spawn of its guard.
+    pub(super) fn check_live(&self, guards: &super::Guards) -> Result<(), Error> {
+        match self {
+            Self::All => Ok(()),
+            Self::Guard(guard) if super::management::same_spawn(guards, guard) => Ok(()),
+            Self::Guard(_) => Err(Error::denied()),
+        }
+    }
+}
+
 type ResultBinding = (String, String, String, String);
 
 #[derive(Default)]
@@ -69,6 +96,13 @@ impl Results {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.confirmed.is_empty()
+    }
+
+    /// Whether a verified result for this record id is held, even when no
+    /// record bytes for it are in the store.
+    #[cfg(test)]
+    pub(super) fn has_for(&self, id: &str) -> bool {
+        self.confirmed.keys().any(|(record_id, ..)| record_id == id)
     }
 
     pub(super) fn recheck(&mut self, lease: &FleetLease, keys: &FleetKeyBook) {
@@ -163,17 +197,27 @@ pub(super) fn verify_slot(
 }
 
 impl FleetCarrier {
-    pub(super) async fn status(self: &Arc<Self>, records: Vec<Lookup>) -> Result<Value, Error> {
+    pub(super) async fn status(
+        self: &Arc<Self>,
+        reader: &StatusReader,
+        records: Vec<Lookup>,
+    ) -> Result<Value, Error> {
+        reader.check_live(&self.guards.borrow())?;
         if let Some(lease) = self.active() {
             let carrier = self.clone();
             let lookup = records.clone();
+            let reader = reader.clone();
             let snapshot = run_blocking("fleet records status", move || {
+                reader.check_live(&carrier.guards.borrow())?;
                 let keys = carrier.book().map_err(Error::backend)?;
                 let results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
                 let guards = carrier.guards.borrow().clone();
+                let issuer = reader.issuer();
                 let statuses = lookup
                     .iter()
-                    .map(|record| carrier.status_row(&lease, record, &keys, &results, &guards))
+                    .map(|record| {
+                        carrier.status_row_for(&lease, record, &keys, &results, &guards, issuer)
+                    })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok::<_, Error>((lease, statuses))
             })
@@ -186,6 +230,7 @@ impl FleetCarrier {
         Ok(json!({"records":records.iter().map(unknown).collect::<Vec<_>>()}))
     }
 
+    #[cfg(test)]
     pub(super) fn status_row(
         &self,
         lease: &FleetLease,
@@ -193,6 +238,18 @@ impl FleetCarrier {
         keys: &FleetKeyBook,
         results: &Results,
         guards: &super::Guards,
+    ) -> Result<Value, Error> {
+        self.status_row_for(lease, lookup, keys, results, guards, None)
+    }
+
+    pub(super) fn status_row_for(
+        &self,
+        lease: &FleetLease,
+        lookup: &Lookup,
+        keys: &FleetKeyBook,
+        results: &Results,
+        guards: &super::Guards,
+        issuer: Option<&str>,
     ) -> Result<Value, Error> {
         let (id, digest) = (&lookup.id, &lookup.digest);
         let answer = self
@@ -219,6 +276,12 @@ impl FleetCarrier {
         let Some(meta) = Meta::from_record(&record) else {
             return Ok(unknown(lookup));
         };
+        // The issuer is only the one on the decoded record, never one named by
+        // a lone result or a store column. What isn't the guard's own record
+        // gets the exact bytes of a record nobody has seen.
+        if issuer.is_some_and(|only| meta.issuer != only) {
+            return Ok(unknown(lookup));
+        }
         let mut verified = if results.fleet == lease.id {
             results.verify_result(lease, keys, lookup, meta.issuer)
         } else {

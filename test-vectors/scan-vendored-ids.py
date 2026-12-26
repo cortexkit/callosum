@@ -417,6 +417,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated fleet-record-status-v1.2 vectors)",
         "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
+    "test-vectors/fleet-status-for-guards-v1/README.md": {
+        "sha256": "9289f20e5dffb72e8b8c00bd40980a77439788d59e206d7b3141f8f4a41ba71b",
+        "source_repo": "callosum (fleet-status-for-guards-v1 vectors)",
+        "source_path": "test-vectors/fleet-status-for-guards-v1/README.md",
+    },
+    "test-vectors/fleet-status-for-guards-v1/SHA256SUMS": {
+        "sha256": "691da91b85522adaa7d2d02abd1ac221b3cd2cf5cb6bd275c64f6bba67f7e953",
+        "source_repo": "callosum (fleet-status-for-guards-v1 vectors)",
+        "source_path": "test-vectors/fleet-status-for-guards-v1/SHA256SUMS",
+    },
+    "test-vectors/fleet-status-for-guards-v1/cases.json": {
+        "sha256": "395d75ba20037224235bc40b8565cca3443194bd4fd37c2808185897c95d0afd",
+        "source_repo": "callosum (production-generated fleet-status-for-guards-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
+    },
     "crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/README.md": {
         "sha256": "215c7fbe4bf8ab433ed4ba91673181ee10899fba5e1f47f04b6ad428811a9749",
         "source_repo": "callosum (fixture provenance)",

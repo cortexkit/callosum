@@ -13,7 +13,7 @@ use subc_protocol::Principal;
 
 use super::{
     protocol::{check_deny, check_revoke, decode_held, fits_kind, id_hex, Meta},
-    status::StatusRequest,
+    status::{StatusReader, StatusRequest},
     FleetCarrier, FleetLease, Guard, APPROVALS_MODULE, CALL_TIMEOUT, ENTORHINAL_MODULE,
 };
 use crate::{
@@ -178,7 +178,7 @@ enum Reader {
 /// What a watch sends.
 enum Watched {
     KeyBook(Reader),
-    Status(Vec<super::status::Lookup>),
+    Status(StatusReader, Vec<super::status::Lookup>),
 }
 
 async fn handle_request(
@@ -189,17 +189,28 @@ async fn handle_request(
     ctx: &RequestCtx,
 ) -> Result<Option<Value>, Error> {
     if matches!(method, STATUS | STATUS_WATCH) {
-        if !matches!(caller, Some(Principal::Direct))
-            && !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == APPROVALS_MODULE)
-        {
-            return Err(Error::denied());
-        }
+        let reader = match caller {
+            Some(Principal::Direct) => StatusReader::All,
+            Some(Principal::Reserved { module_id }) if module_id == APPROVALS_MODULE => {
+                StatusReader::All
+            }
+            Some(Principal::Reserved { module_id }) => {
+                // The check of the key book and the result report: `module_id`
+                // comes from a route principal that proved a launch nonce, and
+                // `guards` holds only live nonce-verified `fleet-guard/v1` spawns.
+                let guard = carrier
+                    .and_then(|carrier| carrier.guards.borrow().get(module_id).cloned())
+                    .ok_or_else(Error::denied)?;
+                StatusReader::Guard(guard)
+            }
+            _ => return Err(Error::denied()),
+        };
         let carrier = carrier.ok_or_else(Error::not_ready)?;
         let records = params::<StatusRequest>(request)?.validate()?;
         return if method == STATUS {
-            carrier.status(records).await.map(Some)
+            carrier.status(&reader, records).await.map(Some)
         } else {
-            watch(carrier, ctx, Watched::Status(records))
+            watch(carrier, ctx, Watched::Status(reader, records))
                 .await
                 .map(|()| None)
         };
@@ -592,7 +603,7 @@ async fn watch(
         approvals_takes_taps.borrow_and_update();
         let read = async {
             match &watched {
-                Watched::Status(records) => carrier.status(records.clone()).await,
+                Watched::Status(reader, records) => carrier.status(reader, records.clone()).await,
                 Watched::KeyBook(reader) => {
                     let (carrier, reader) = (carrier.clone(), reader.clone());
                     run_blocking("fleet key book watch", move || carrier.book_for(&reader))
@@ -604,8 +615,13 @@ async fn watch(
         let value =
             tokio::select! { biased; () = &mut ended => return Ok(()), result = read => result? };
         // The guard may have been replaced during the read.
-        if let Watched::KeyBook(reader) = &watched {
-            carrier.takes_taps(reader)?;
+        match &watched {
+            Watched::KeyBook(reader) => {
+                carrier.takes_taps(reader)?;
+            }
+            Watched::Status(reader, _) => {
+                reader.check_live(&carrier.guards.borrow())?;
+            }
         }
         if last.as_ref() != Some(&value) {
             tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(body(&value)) => if sent.is_err() { return Ok(()); } }
@@ -623,7 +639,7 @@ async fn watch(
     }
 }
 
-fn same_spawn(guards: &super::Guards, guard: &Guard) -> bool {
+pub(super) fn same_spawn(guards: &super::Guards, guard: &Guard) -> bool {
     guards
         .get(&guard.module)
         .is_some_and(|live| live.pin == guard.pin)

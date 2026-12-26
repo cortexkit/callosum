@@ -92,11 +92,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ),
         (
             "callosum.fleet_record_status",
-            "reserved:cingulate or direct caller",
+            "nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller",
         ),
         (
             "callosum.fleet_record_status_watch",
-            "reserved:cingulate or direct caller",
+            "nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller",
         ),
         ("callosum.fleet_computers_read", "direct caller"),
         ("callosum.account_pin_read", "reserved:ckbus"),
