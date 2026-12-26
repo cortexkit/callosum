@@ -1328,9 +1328,12 @@ impl PeerLink {
                 .catalog_session_current(accepted.session_generation)
         }) {
             if let Err(error) = self.persist_catalog(accepted, entry.roster_version).await {
-                tracing::error!(target: "runtime", %error,
-                    "catalog persistence after roster update failed");
-                self.shared.shutdown.cancel();
+                // The modules in use stay as they are, and only the stored copy
+                // for the time when this computer is away is missing. The next
+                // list that it sends is stored again, so a full or busy disk is
+                // no reason to end the connections of all other devices.
+                tracing::error!(target: "runtime", peer_id = %self.peer_fp, %error,
+                    "could not store the modules of a computer after its pairing changed");
             }
         }
         drop(latest);

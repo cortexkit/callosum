@@ -115,10 +115,11 @@ impl LedgerReachability {
         result
     }
 
-    fn prune_due(&self, retention_grace_ms: u64) {
+    /// False if the pass failed.
+    fn prune_due(&self, retention_grace_ms: u64) -> bool {
         // Retain evidence rather than prune using an untrustworthy clock.
         let Ok(claimed_ms) = self.claim_pending() else {
-            return;
+            return false;
         };
         match self
             .store
@@ -126,12 +127,17 @@ impl LedgerReachability {
         {
             Ok(LedgerRetentionResult::Committed { accrued_ms, .. }) => {
                 self.give_back(claimed_ms.saturating_sub(accrued_ms));
+                true
             }
-            Ok(LedgerRetentionResult::Noop) => self.give_back(claimed_ms),
+            Ok(LedgerRetentionResult::Noop) => {
+                self.give_back(claimed_ms);
+                true
+            }
             Err(error) => {
                 self.give_back(claimed_ms);
                 tracing::error!(target: "ledger", peer_id = %self.peer_fp, %error,
                     "a retention pass over the call ledger failed");
+                false
             }
         }
     }
@@ -234,10 +240,12 @@ impl LedgerRetention {
         .await;
     }
 
-    pub(crate) async fn prune_due_async(self: &Arc<Self>) {
+    /// False if the pass failed.
+    pub(crate) async fn prune_due_async(self: &Arc<Self>) -> bool {
         let retention = Arc::clone(self);
-        let _ =
-            crate::blocking::run_blocking("ledger retention", move || retention.prune_due()).await;
+        crate::blocking::run_blocking("ledger retention", move || retention.prune_due())
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn note_retention_input_changed(&self) {
@@ -251,28 +259,33 @@ impl LedgerRetention {
     /// frame waits for that.
     pub(crate) async fn maintain(self: Arc<Self>) {
         const RECOVERY_POLL: Duration = Duration::from_secs(300);
+        // A pass that can't write, for example because the disk is full, is due
+        // again at once. It waits instead, whatever else asks for a pass, so that
+        // it doesn't fill the log until there is room.
+        const FAILED_PASS_WAIT: Duration = Duration::from_secs(30);
         let mut settings = self.settings.clone();
         let mut recovery =
             tokio::time::interval_at(tokio::time::Instant::now() + RECOVERY_POLL, RECOVERY_POLL);
         recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut failed_until = tokio::time::Instant::now();
         let mut due = self.next_prune().await;
         loop {
+            let mut earliest = failed_until;
             tokio::select! {
-                () = self.reachability.maintenance.notified() => {
-                    due = self.next_prune().await;
-                }
-                () = crate::settings::changed(&mut settings) => {
-                    due = self.next_prune().await;
-                }
-                _ = recovery.tick() => {
-                    due = self.next_prune().await;
-                }
+                () = self.reachability.maintenance.notified() => {}
+                () = crate::settings::changed(&mut settings) => {}
+                _ = recovery.tick() => {}
                 () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                    self.prune_due_async().await;
-                    let earliest_retry = tokio::time::Instant::now() + Duration::from_secs(1);
-                    due = self.next_prune().await.map(|at| at.max(earliest_retry));
+                    let pruned = self.prune_due_async().await;
+                    let now = tokio::time::Instant::now();
+                    earliest = now + Duration::from_secs(1);
+                    if !pruned {
+                        failed_until = now + FAILED_PASS_WAIT;
+                        earliest = failed_until;
+                    }
                 }
             }
+            due = self.next_prune().await.map(|at| at.max(earliest));
         }
     }
 
@@ -442,8 +455,9 @@ impl LedgerRetention {
         retention.unwrap_or(self.retention_grace_ms)
     }
 
-    pub fn prune_due(&self) {
-        self.reachability.prune_due(self.grace_ms());
+    /// False if the pass failed.
+    pub fn prune_due(&self) -> bool {
+        self.reachability.prune_due(self.grace_ms())
     }
 }
 
@@ -861,6 +875,42 @@ mod tests {
             store.ledger_lookup(peer, &effect).unwrap(),
             LedgerAnswer::Expired
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A full disk fails every pass. The next one comes after a while, not every
+    /// second, also if a change of the ledger asks for one meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_pass_is_tried_again_after_a_while() {
+        use crate::store::FaultPoint;
+        let (store, dir) = temp_store("retention-failed-pass");
+        let peer = "peer-full-disk";
+        let effect = effect(INCARNATION, 1);
+        seed_recorded(&store, peer, &effect);
+        store
+            .ledger_note_confirmed_watermark(peer, &effect)
+            .unwrap();
+        let reachability = frozen_reachability(Arc::clone(&store), peer, 100);
+        let retention = Arc::new(make_retention(Arc::clone(&store), peer, 100, reachability));
+        store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
+        let started = tokio::time::Instant::now();
+        let upkeep = tokio::spawn(Arc::clone(&retention).maintain());
+        let pruned = || store.ledger_lookup(peer, &effect).unwrap() == LedgerAnswer::Expired;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            retention.note_retention_input_changed();
+            assert!(!pruned(), "tried again after {:?}", started.elapsed());
+        }
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while !pruned() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+        .await
+        .expect("the pass was never tried again");
+        upkeep.abort();
+        let _ = upkeep.await;
+        drop((retention, store));
         std::fs::remove_dir_all(dir).ok();
     }
 

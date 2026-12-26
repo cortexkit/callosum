@@ -196,12 +196,24 @@ impl FleetCarrier {
     pub(super) fn book(&self) -> Result<FleetKeyBook, String> {
         let mut history = self.keybook.lock().unwrap_or_else(|p| p.into_inner());
         let devices = self.store.fleet_keys().map_err(|e| e.to_string())?;
+        let mut unreadable = None;
         let members = self.membership.view_for_hub(|installed_hub_id| {
-            self.runtime
-                .as_ref()
-                .and_then(|runtime| runtime.hub_read().ok())
-                .is_some_and(|body| view_matches_hub(installed_hub_id, &HubProjection::from(&body)))
+            let hub = self.runtime.as_ref().map(|runtime| runtime.hub_read());
+            match hub.transpose() {
+                Ok(hub) => hub.is_some_and(|body| {
+                    view_matches_hub(installed_hub_id, &HubProjection::from(&body))
+                }),
+                Err(error) => {
+                    unreadable = Some(error);
+                    false
+                }
+            }
         });
+        // The hub's list says which computers were removed. Without it, they would
+        // count as paired as long as they have a pairing here.
+        if let Some(error) = unreadable {
+            return Err(error.to_string());
+        }
         let peers = self
             .runtime
             .as_ref()

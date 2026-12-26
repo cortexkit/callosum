@@ -296,3 +296,156 @@ async fn control_enqueue_time_counts_toward_ack_deadline() {
     drop((peer, runtime));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A task that has had its 30 s in one pass isn't given them again by the next
+/// ones, and isn't told again: its queue has room for other commands. The answer to
+/// the first command still counts when it comes.
+#[tokio::test(start_paused = true)]
+async fn a_silent_device_is_told_once_and_waited_for_only_briefly_after_that() {
+    let (root, runtime, mut peer) = withdrawal_fixture("withdraw-told-once");
+    let key = peer.peer.public_key;
+    while peer.control_rx.try_recv().is_ok() {}
+    let control = runtime.peers.lock().unwrap()[&key].control.clone();
+    let queued = || control.tx.max_capacity() - control.tx.capacity();
+    let unfinished = Err((vec![key.fingerprint()], false));
+
+    let started = tokio::time::Instant::now();
+    let pass = || runtime.reconcile_profile_peers(&runtime.shared.profile);
+    assert_eq!(pass().await, unfinished);
+    assert_eq!(started.elapsed(), PROFILE_WITHDRAW_ACK_TIMEOUT);
+    for _ in 0..3 {
+        let started = tokio::time::Instant::now();
+        assert_eq!(pass().await, unfinished);
+        assert_eq!(started.elapsed(), PROFILE_WITHDRAW_AGAIN_TIMEOUT);
+        assert_eq!(queued(), 1, "told once");
+    }
+
+    acknowledge_withdrawal(&mut peer).await;
+    assert_eq!(pass().await, Ok(()));
+    assert!(!runtime.peers.lock().unwrap().contains_key(&key));
+    runtime.shared.shutdown.cancel();
+    drop((control, peer, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The person changes something else while a device that leaves is waited for. The
+/// wait ends, so that the next pass can apply that change.
+#[tokio::test(start_paused = true)]
+async fn another_change_of_the_policy_ends_the_wait_for_a_silent_device() {
+    let (root, runtime, mut peer) = withdrawal_fixture("withdraw-policy-change");
+    let key = peer.peer.public_key;
+    let started = tokio::time::Instant::now();
+    let (result, ()) = tokio::join!(
+        runtime.reconcile_profile_peers(&runtime.shared.profile),
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            runtime.management_signals().notify_device_configuration();
+        }
+    );
+    assert_eq!(result, Err((vec![key.fingerprint()], false)));
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+    // The device was told all the same, and the next pass finds its answer.
+    acknowledge_withdrawal(&mut peer).await;
+    assert_eq!(
+        runtime
+            .reconcile_profile_peers(&runtime.shared.profile)
+            .await,
+        Ok(())
+    );
+    runtime.shared.shutdown.cancel();
+    drop((peer, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A device was paired again while its old task was still busy, and the pass didn't
+/// wait for that task any longer. Its new runtime starts when the old one has ended,
+/// not at the next look at the policy, which is an hour away here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_device_starts_as_soon_as_its_old_task_has_ended() {
+    let (root, runtime, device) = withdrawal_fixture("withdraw-ended-later");
+    let key = device.peer.public_key;
+    let old = Arc::clone(&device.admission);
+    let (release, busy) = std::sync::mpsc::channel::<()>();
+    *runtime.before_peer_run.lock().unwrap() = Some(Box::new(move || {
+        let _ = busy.recv();
+    }));
+    runtime.spawn_peer_runtime(device);
+    let store = Arc::clone(&runtime.shared.store);
+    let revision = store.device_configuration_revision().unwrap();
+    let watcher = runtime.watch_device_configuration(revision, Duration::from_secs(3600));
+    let withdrawing = || {
+        let peers = runtime.peers.lock().unwrap();
+        peers.get(&key).map(|entry| entry.withdrawing)
+    };
+
+    // The policy doesn't name the device, so any change of it tells the task to end.
+    store
+        .edit_device_configuration(|state| {
+            state.groups.insert(
+                "other".into(),
+                crate::store::PermissionGroup {
+                    expose: Vec::new(),
+                    share_operations: Vec::new(),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+    timeout(Duration::from_secs(30), async {
+        while withdrawing() != Some(true) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the device wasn't told to end");
+    store
+        .edit_device_configuration(|state| {
+            state.devices.push(crate::store::PairedDevice {
+                public_key: key,
+                name: "Desk".into(),
+                address: None,
+                bind_session: "desk-session".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    // Until the watcher sleeps: no pass ends for longer than one waits.
+    let passes = || {
+        let health = crate::lock_poison::lock(&runtime.shared.health.stored_policy);
+        let deferred = health.report.as_ref().is_some_and(|report| {
+            report.status == crate::runtime::device_configuration::StoredPolicyStatus::Deferred
+        });
+        deferred.then_some(health.reloads)
+    };
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let before = passes();
+            tokio::time::sleep(PROFILE_WITHDRAW_AGAIN_TIMEOUT * 2).await;
+            if before.is_some() && passes() == before {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the watcher didn't give up on the busy task");
+    assert_eq!(withdrawing(), Some(true));
+
+    drop(release);
+    timeout(Duration::from_secs(30), async {
+        while withdrawing() != Some(false) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the replacement didn't start when the old task had ended");
+    assert!(!Arc::ptr_eq(
+        &runtime.peers.lock().unwrap()[&key].admission,
+        &old
+    ));
+    runtime.shared.shutdown.cancel();
+    watcher.await.unwrap();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop((old, store, runtime));
+    std::fs::remove_dir_all(root).unwrap();
+}

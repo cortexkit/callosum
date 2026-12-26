@@ -191,22 +191,32 @@ impl SharingRegistry {
         )
     }
 
-    pub(super) fn publish_access_profiles(&self, profile: &Profile) {
-        self.0
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .access_profiles = Some(
-            profile
-                .peers
-                .iter()
-                .map(|peer| {
-                    (
-                        peer.public_key,
-                        (peer.name.clone(), peer.expose_profile.clone()),
-                    )
-                })
-                .collect(),
-        );
+    /// Show the names and permission groups of this policy. A device in `held_up`
+    /// still has the permissions of its previous group, so that group stays shown.
+    pub(super) fn publish_access_profiles(
+        &self,
+        profile: &Profile,
+        startup: &Profile,
+        held_up: &[&Peer],
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let shown = profile
+            .peers
+            .iter()
+            .map(|peer| {
+                let key = peer.public_key;
+                let group = if held_up.iter().any(|held_up| held_up.public_key == key) {
+                    state
+                        .access_profile(key, startup)
+                        .and_then(|(_, group)| group)
+                } else {
+                    peer.expose_profile.clone()
+                };
+                (key, (peer.name.clone(), group))
+            })
+            .collect();
+        state.access_profiles = Some(shown);
+        drop(state);
         self.notify_device_access_change();
     }
 
@@ -215,13 +225,10 @@ impl SharingRegistry {
         peer: PublicKey,
         startup: &Profile,
     ) -> Option<(String, Option<String>)> {
-        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        match &state.access_profiles {
-            Some(profiles) => profiles.get(&peer).cloned(),
-            None => startup
-                .peer_by_key(&peer)
-                .map(|peer| (peer.name.clone(), peer.expose_profile.clone())),
-        }
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .access_profile(peer, startup)
     }
 
     pub(super) fn device_access_modules(
@@ -610,6 +617,19 @@ impl SharingRegistry {
 }
 
 impl RegistryState {
+    fn access_profile(
+        &self,
+        peer: PublicKey,
+        startup: &Profile,
+    ) -> Option<(String, Option<String>)> {
+        match &self.access_profiles {
+            Some(profiles) => profiles.get(&peer).cloned(),
+            None => startup
+                .peer_by_key(&peer)
+                .map(|peer| (peer.name.clone(), peer.expose_profile.clone())),
+        }
+    }
+
     fn offered_access(&self) -> &AccessCatalog {
         self.offered_access_catalog
             .as_deref()
@@ -879,24 +899,14 @@ impl RendezvousRuntime {
         .ok_or_else(|| {
             crate::sharing::error("fed_bad_request", "share is not available for this device")
         })?;
+        let started_with = || {
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            let (_, _, name) = peers.get(&peer)?.admission.health.as_ref()?;
+            Some(name.clone())
+        };
         let name = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&peer)
-            .and_then(|entry| {
-                entry
-                    .admission
-                    .health
-                    .as_ref()
-                    .map(|(_, _, name)| name.clone())
-            })
-            .or_else(|| {
-                self.shared
-                    .profile
-                    .peer_by_key(&peer)
-                    .map(|peer| peer.name.clone())
-            })
+            .paired_name(peer)
+            .or_else(started_with)
             .unwrap_or_else(|| fingerprint.into());
         Ok(SharingTarget {
             peer,

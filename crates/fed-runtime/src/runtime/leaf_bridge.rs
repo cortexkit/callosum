@@ -1222,10 +1222,8 @@ impl RendezvousRuntime {
             .find(|(key, entry)| key.fingerprint() == fingerprint && !entry.withdrawing)
             .ok_or(LeafBridgeRefusal::Unavailable)?;
         let name = self
-            .shared
-            .profile
-            .peer_by_key(key)
-            .map_or_else(|| fingerprint.to_string(), |peer| peer.name.clone());
+            .paired_name(*key)
+            .unwrap_or_else(|| fingerprint.to_string());
         Ok((
             BridgePeer {
                 public_key: *key,

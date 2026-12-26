@@ -446,6 +446,10 @@ async fn device_access_shows_the_text_declared_for_paired_devices_first() {
         assert_eq!(row["title"], title, "{name}");
         assert_eq!(row["description"], description, "{name}");
     }
+
+    let renamed = [(f.key, "Ana's phone".into())];
+    f.inventory.runtime.publish_paired_names(renamed);
+    assert_eq!(f.read("renamed").await["name"], "Ana's phone");
 }
 
 #[tokio::test]

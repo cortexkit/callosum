@@ -910,6 +910,9 @@ pub struct RendezvousRuntime {
     peers: Arc<StdMutex<HashMap<PublicKey, RendezvousPeerEntry>>>,
     peer_lifecycle: Arc<Mutex<()>>,
     peer_tasks: Arc<StdMutex<Option<tokio::task::JoinSet<()>>>>,
+    /// Wakes the policy watcher when a runtime that a reload didn't wait for any
+    /// longer has ended, so that its replacement starts at once.
+    withdrawn_peer_ended: Arc<Notify>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
@@ -963,11 +966,18 @@ enum PeerMembershipStatus {
 /// close before it gives up; the next reload retries.
 const PROFILE_WITHDRAW_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a profile reload waits for a retiring peer that an earlier reload has
+/// already told to end.
+const PROFILE_WITHDRAW_AGAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct RendezvousPeerEntry {
     admission: Arc<PeerAdmission>,
     control: PeerControlHandle,
     origin: PeerOrigin,
     withdrawing: bool,
+    /// Answered when the task has carried out the command to end that a policy
+    /// reload gave it. Kept here between two reloads, so that a task is told once.
+    withdrawal_answer: Option<oneshot::Receiver<()>>,
     retired: CancellationToken,
     /// Advisory live addresses also served to local hub consumers. Dialing
     /// remains owned by the peer's connection manager.
@@ -1940,6 +1950,14 @@ type RelayDialResult = Result<(tokio::task::Id, Option<RawConnection>), tokio::t
 
 const MAX_PENDING_RELAY_DIALS: usize = 2;
 
+/// Why the next dial waits after a session that came to nothing after its hello.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivationPause {
+    /// One of the two sides turned the session down.
+    Refused,
+    ConnectionLost,
+}
+
 struct ConnectionManager {
     runtime: PeerRuntime,
     link: Arc<PeerLink>,
@@ -1948,15 +1966,18 @@ struct ConnectionManager {
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
     withdrawn: bool,
-    /// The last session came to nothing after its hello: it never opened here,
-    /// or the peer ended it with [`MACHINE_UNPROVEN_BYE`] or
-    /// [`RECOVERY_INCOMPLETE_BYE`]. A session that had opened resets `backoff`,
-    /// and an ended session is dialled again at once, so without a pause of its
-    /// own the two would connect in a tight loop.
+    /// One of the two sides ended the last session because it came to nothing
+    /// after its hello: it never opened here, or the peer ended it with
+    /// [`MACHINE_UNPROVEN_BYE`] or [`RECOVERY_INCOMPLETE_BYE`]. A session that had
+    /// opened resets `backoff`, and an ended session is dialled again at once, so
+    /// without a pause of its own the two would connect in a tight loop.
     refused_for_now: AtomicBool,
     /// The pause before the next dial after such an end. It grows until a
-    /// session ends in another way.
-    refused_backoff: Duration,
+    /// session that was open ends in another way.
+    refused_backoff: StdMutex<Duration>,
+    /// The connection was lost before the last session opened. The next dial
+    /// waits as after any failed dial.
+    lost_in_activation: AtomicBool,
     /// The restored-device hold has been logged for this peer, so each
     /// refused turn does not log it again.
     restore_hold_logged: bool,

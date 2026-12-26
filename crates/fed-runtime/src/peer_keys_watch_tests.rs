@@ -442,15 +442,19 @@ async fn an_unreadable_store_is_never_answered_as_an_empty_list() {
         "could not read peer keys".to_owned(),
     );
     let f = Fixture::new(Some("computer"));
-    let mut watch = f.watch(None, SIGNAL_ONLY);
-    let listed = watch.next_bytes().await;
 
+    // Before a watch is open: it reads the store by itself, too, and could take
+    // the fault that is meant for this read.
     f.store.fault_hooks().arm(FaultPoint::RosterRead);
     let read = local_peer_keys_read(Some(Arc::clone(&f.runtime)), None).await;
     assert_eq!(refusal(read), unreadable);
     let read = local_peer_keys_read(Some(Arc::clone(&f.runtime)), None).await;
-    assert!(matches!(read, HandlerOutcome::Response(body) if body == listed));
+    let HandlerOutcome::Response(listed) = read else {
+        panic!("the store can be read again: {read:?}");
+    };
 
+    let mut watch = f.watch(None, SIGNAL_ONLY);
+    assert_eq!(watch.next_bytes().await, listed);
     f.store.fault_hooks().arm(FaultPoint::RosterRead);
     f.runtime.management_signals().pairing_changed();
     let ended = timeout(HANG_GUARD, watch.task).await.unwrap().unwrap();

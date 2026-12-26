@@ -139,47 +139,55 @@ async fn later_direct_candidate_starts_before_slow_noise_leg_closes() {
     );
 }
 
-/// The next address and the relay wait for a direct attempt that is under way,
-/// not for one that has already failed.
-#[tokio::test]
-async fn the_relay_waits_only_while_a_direct_attempt_is_running() {
-    let fixture = dormant_relay_test_manager("no-head-start-after-failure");
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let direct = DirectCandidate {
+fn static_candidate(listener: &TcpListener) -> DirectCandidate {
+    DirectCandidate {
         source: CandidateSource::StaticProfile,
         kind: DirectCandidateKind::StaticProfile,
         provenance: None,
         addr: Some(listener.local_addr().unwrap().to_string()),
-    };
+    }
+}
+
+fn start_sweep(
+    fixture: &RelayManagerFixture,
+    candidates: Vec<DirectCandidate>,
+    control: Option<crate::rdv_relay::RelayControlHandle>,
+) -> tokio::task::JoinHandle<Option<RawConnection>> {
+    let local = Arc::clone(&fixture.shared.keypair);
+    let store = Arc::clone(&fixture.shared.store);
+    let admission = Arc::clone(&fixture.manager.runtime.admission);
+    let peer_key = fixture.peer_key.public();
+    tokio::spawn(async move {
+        ConnectionManager::dial_candidates_with(
+            local,
+            store,
+            peer_key,
+            "failing-direct-peer".into(),
+            &candidates,
+            (control, CancellationToken::new()),
+            admission,
+        )
+        .await
+    })
+}
+
+/// The relay waits for a direct attempt that is under way, not for one that has
+/// already failed.
+#[tokio::test]
+async fn the_relay_waits_only_while_a_direct_attempt_is_running() {
+    let fixture = dormant_relay_test_manager("no-head-start-after-failure");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let relay = DirectCandidate {
         source: CandidateSource::PersistedDiscovery,
         kind: DirectCandidateKind::Rendezvous(CandidateKind::Relay),
         provenance: None,
         addr: None,
     };
-    let (control, mut relay_requests) = crate::rdv_relay::relay_control_channel();
-    let sweep = |candidates: Vec<DirectCandidate>| {
-        let control = control.clone();
-        let local = Arc::clone(&fixture.shared.keypair);
-        let store = Arc::clone(&fixture.shared.store);
-        let admission = Arc::clone(&fixture.manager.runtime.admission);
-        let peer_key = fixture.peer_key.public();
-        tokio::spawn(async move {
-            ConnectionManager::dial_candidates_with(
-                local,
-                store,
-                peer_key,
-                "failing-direct-peer".into(),
-                &candidates,
-                (Some(control), CancellationToken::new()),
-                admission,
-            )
-            .await
-        })
-    };
+    let candidates = vec![static_candidate(&listener), relay];
 
     // The listener's backlog takes the connection, and nobody answers there.
-    let running = sweep(vec![direct.clone(), relay.clone()]);
+    let (control, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+    let running = start_sweep(&fixture, candidates.clone(), Some(control));
     let (stalled, _) = timeout(Duration::from_secs(30), listener.accept())
         .await
         .expect("the direct address was not contacted")
@@ -194,22 +202,63 @@ async fn the_relay_waits_only_while_a_direct_attempt_is_running() {
     assert!(running.await.is_err());
     drop(stalled);
 
-    // With a stagger after each failure ten addresses take three seconds, and
-    // the relay's own delay is two.
-    let closes_everything = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            drop(stream);
+    // Once the only direct attempt has failed, the relay starts before its delay is
+    // over. One round of a few is enough, because a busy computer can take longer
+    // than the delay for an attempt; if the relay waited, no round could do it.
+    let mut started_early = false;
+    for _ in 0..5 {
+        let (control, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+        let started = Instant::now();
+        let failing = start_sweep(&fixture, candidates.clone(), Some(control));
+        drop(listener.accept().await.unwrap());
+        let request = timeout(Duration::from_secs(30), relay_requests.recv())
+            .await
+            .expect("the relay never started");
+        assert!(request.is_some());
+        started_early = started.elapsed() < crate::runtime::dial::DIRECT_DIAL_HEAD_START;
+        failing.abort();
+        let _ = failing.await;
+        if started_early {
+            break;
         }
-    });
-    let mut candidates = vec![direct; 10];
-    candidates.push(relay);
-    let failing = sweep(candidates);
-    let request = timeout(Duration::from_millis(1_500), relay_requests.recv())
-        .await
-        .expect("the relay waited although every direct address had failed");
-    assert!(request.is_some());
-    failing.abort();
-    closes_everything.abort();
+    }
+    assert!(
+        started_early,
+        "the relay waited although the direct address had failed"
+    );
+    fixture.shared.shutdown.cancel();
+    std::fs::remove_dir_all(fixture.root).ok();
+}
+
+/// The same for the next address: its delay is a head start for an attempt that is
+/// under way.
+#[tokio::test]
+async fn the_next_address_does_not_wait_after_one_that_has_failed() {
+    let fixture = dormant_relay_test_manager("no-stagger-after-failure");
+    let first = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let second = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let candidates = vec![static_candidate(&first), static_candidate(&second)];
+    // As above: a busy computer can take longer than the delay for one attempt.
+    let mut started_early = false;
+    for _ in 0..20 {
+        let started = Instant::now();
+        let failing = start_sweep(&fixture, candidates.clone(), None);
+        drop(first.accept().await.unwrap());
+        let next = timeout(Duration::from_secs(30), second.accept())
+            .await
+            .expect("the next address was never contacted")
+            .unwrap();
+        started_early = started.elapsed() < crate::runtime::dial::DIRECT_DIAL_STAGGER;
+        drop(next);
+        assert!(failing.await.unwrap().is_none());
+        if started_early {
+            break;
+        }
+    }
+    assert!(
+        started_early,
+        "the next address waited although the first one had failed"
+    );
     fixture.shared.shutdown.cancel();
     std::fs::remove_dir_all(fixture.root).ok();
 }
@@ -934,6 +983,113 @@ async fn a_dormant_peer_is_not_dialed_at_once_after_a_failed_activation() {
     );
     shared.shutdown.cancel();
     turns.await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A connection that is lost before its session opens is a failed dial like any
+/// other: the next dial waits, and a waiting call ends that. Both pauses are longer
+/// here than the test waits, so only the call can end them in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_call_ends_the_pause_after_a_connection_lost_in_activation() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        mut manager,
+        peer_key,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+    } = dormant_relay_test_manager("connection-lost-in-activation");
+    shared
+        .store
+        .roster_commit(
+            peer_key.public(),
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    let (raw, peer_task) = relay_target_raw_connection(&manager, peer_key).await;
+    let prepared = timeout(Duration::from_secs(30), manager.prepare_session(raw))
+        .await
+        .unwrap()
+        .expect("the hello must succeed");
+    let (driver, handle, _events) = SessionDriver::new(
+        prepared.stream,
+        prepared.noise,
+        prepared.negotiated,
+        prepared.ours,
+    );
+    drop(driver);
+    let lost = tokio::spawn(async {
+        CloseReason::Transport {
+            what: "the network is gone".into(),
+        }
+    });
+    manager
+        .finish_failed_activation(lost, &handle, RECOVERY_INCOMPLETE_BYE, "test")
+        .await;
+
+    // The faked dial never touches this address.
+    manager.runtime.peer = Arc::new(Peer {
+        address: Some("127.0.0.1:1".to_string()),
+        ..(*manager.runtime.peer).clone()
+    });
+    manager.backoff = DIAL_BACKOFF_CAP;
+    *manager.refused_backoff.lock().unwrap() = DIAL_BACKOFF_CAP;
+    let (attempts_tx, mut attempts) = mpsc::unbounded_channel();
+    manager.set_dormant_dial_attempts(attempts_tx);
+    let mut dormant = dormant_relay_state(&manager, Instant::now() + Duration::from_secs(600));
+    let demand = Arc::clone(&dormant.demand_gate);
+    let turns = tokio::spawn(async move {
+        while let DormantTransition::Remain(next) = manager.run_dormant_turn(dormant).await {
+            dormant = next;
+        }
+    });
+    assert!(
+        timeout(Duration::from_millis(200), attempts.recv())
+            .await
+            .is_err(),
+        "dialled again without a pause"
+    );
+    demand.demand.notify_one();
+    let _dial = timeout(Duration::from_secs(30), attempts.recv())
+        .await
+        .expect("the waiting call didn't end the pause")
+        .unwrap();
+    peer_task.abort();
+    shared.shutdown.cancel();
+    turns.await.unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// The pause after a refused session grows only until a session has worked, however
+/// that one ends: here because a second connection takes its place.
+#[tokio::test]
+async fn a_session_that_worked_shortens_the_pause_after_the_next_refusal() {
+    let RelayManagerFixture {
+        root,
+        shared,
+        manager,
+        accepted_tx: _accepted_tx,
+        control_tx: _control_tx,
+        ..
+    } = dormant_relay_test_manager("refusal-pause-reset");
+    let pause = || *manager.refused_backoff.lock().unwrap();
+    *manager.refused_backoff.lock().unwrap() = DIAL_BACKOFF_CAP;
+    let refused = CloseReason::PeerBye {
+        code: MACHINE_UNPROVEN_BYE.into(),
+    };
+    manager
+        .after_session_close(&refused, CarrierKind::Tcp)
+        .await;
+    assert_eq!(pause(), DIAL_BACKOFF_CAP, "a refused session didn't work");
+    let replaced = CloseReason::LocalBye {
+        code: DUPLICATE_SESSION_BYE.into(),
+    };
+    manager
+        .after_session_close(&replaced, CarrierKind::Tcp)
+        .await;
+    assert_eq!(pause(), DIAL_BACKOFF_INITIAL);
+    shared.shutdown.cancel();
+    drop((manager, shared));
     std::fs::remove_dir_all(root).ok();
 }
 

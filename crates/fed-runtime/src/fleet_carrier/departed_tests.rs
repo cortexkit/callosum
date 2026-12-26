@@ -116,6 +116,34 @@ async fn fleet_carrier_departed_computers_removal_is_delivered_and_its_result_re
     }
 }
 
+/// Only the hub's list says that a computer was removed while it is still paired
+/// here. If the hub can't be read, there is no book, instead of one that names the
+/// removed computer as paired.
+#[tokio::test]
+async fn a_hub_that_cannot_be_read_never_makes_a_removed_computer_paired() {
+    let mut fixture = Fixture::new();
+    let members = Arc::new(Members::default());
+    let public = SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes();
+    let spki = configure_carrier(&mut fixture, OTHER, public, members.clone());
+    let removed = member(OTHER, None, &[public], true);
+    members.set(reply(Some(&spki), false, vec![removed]));
+    let carrier = &fixture.carrier;
+    carrier.membership.refresh().await;
+    let computers = || Ok::<_, String>(carrier.book()?.wire(false)["computers"].clone());
+    let listed = computers().unwrap();
+    assert_eq!(listed[0]["box_id"], OTHER);
+    assert!(listed[0].get("paired").is_none());
+
+    let conn = rusqlite::Connection::open(fixture._dir.join("store.db")).unwrap();
+    conn.execute_batch("ALTER TABLE hub RENAME TO hub_elsewhere")
+        .unwrap();
+    let error = computers().unwrap_err();
+    assert!(error.contains("hub"), "{error}");
+    conn.execute_batch("ALTER TABLE hub_elsewhere RENAME TO hub")
+        .unwrap();
+    assert_eq!(computers().unwrap(), listed);
+}
+
 #[tokio::test]
 async fn fleet_carrier_departed_computers_removal_is_delivered_after_a_restart() {
     let key = SigningKey::from_bytes(&[33; 32]);

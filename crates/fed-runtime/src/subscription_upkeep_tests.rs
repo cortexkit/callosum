@@ -359,6 +359,49 @@ async fn a_broken_audit_task_holds_up_no_list() {
     fixture.cleanup();
 }
 
+// A panic while the rows of one group are written costs only those rows. The ones
+// that arrived meanwhile are written before their list opens, and health counts the
+// gap.
+#[tokio::test]
+async fn a_panic_in_one_group_of_audit_rows_costs_no_row_of_another_list() {
+    let mut fixture = Fixture::new(16);
+    let (entered, writing) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    fixture.store.fault_hooks().arm_callback(
+        crate::store::FaultPoint::BeforeAuditBatchCommit,
+        move || {
+            let _ = entered.send(());
+            let _ = held.recv();
+            panic!("injected panic in the write of an audit group");
+        },
+    );
+    fixture.subscribe(1).await;
+    writing.await.unwrap();
+    fixture.subscribe(2).await;
+    eventually(|| matches!(fixture.relay.entries().get(&2), Some(Entry::Opening { .. }))).await;
+    // The row of the second list is queued right after that.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(release);
+
+    let mut opened = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let sent = fixture.next().await;
+        let FedHeader::Open { id } = sent.header else {
+            panic!("unexpected frame {sent:?}");
+        };
+        opened.insert(id, sent.audit);
+    }
+    assert_eq!(
+        opened,
+        std::collections::BTreeMap::from([
+            (1, vec![]),
+            (2, vec![(DECISION_OPENED.to_string(), None)]),
+        ])
+    );
+    assert_eq!(fixture.store.audit_write_health().failed_commits, 1);
+    fixture.cleanup();
+}
+
 // Ending every subscription of a session together (rotation, the daemon's
 // drain, the session closing) writes all of their ended rows in a single
 // transaction, and still sends each `end` after its row, in id order.

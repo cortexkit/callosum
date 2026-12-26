@@ -99,23 +99,30 @@
         assert!(install_exposure_record_locked(&mut state, newer));
         assert_eq!(state.authority_generation, 12);
     }
+    /// One device's permissions can't be changed for a moment, for each of the
+    /// reasons there are. The other one gets its new ones in the same pass, and the
+    /// first one gets them as soon as nothing holds it up any more.
     #[cfg(test)]
     #[test]
-    fn live_exposure_apply_is_atomic_when_second_peer_is_latched() {
-        let (root, mut shared) = catalog_test_shared("atomic-exposure-apply", Vec::new());
+    fn a_device_that_is_held_up_leaves_the_permissions_of_the_others_to_apply() {
+        let (root, mut shared) = catalog_test_shared("held-up-exposure-apply", Vec::new());
         let a = DeviceKeypair::generate().unwrap().public();
         let b = DeviceKeypair::generate().unwrap().public();
         let make_profile = |operation: &str| {
             let raw = format!(
-                r#"{{"device_key_path":"/tmp/fed.key","expose_profiles":{{"shared":{{"expose":[{{"module":"stub","tool":"{operation}"}}]}}}},"peers":[{{"name":"a","public_key_hex":"{}","expose_profile":"shared","bind_identity":{{"project_root":".","session":"s"}}}},{{"name":"b","public_key_hex":"{}","expose_profile":"shared","bind_identity":{{"project_root":".","session":"s"}}}}]}}"#,
+                r#"{{"device_key_path":"/tmp/fed.key","expose_profiles":{{"{operation}":{{"expose":[{{"module":"stub","tool":"{operation}"}}]}}}},"peers":[{{"name":"a","public_key_hex":"{}","expose_profile":"{operation}","bind_identity":{{"project_root":".","session":"s"}}}},{{"name":"b","public_key_hex":"{}","expose_profile":"{operation}","bind_identity":{{"project_root":".","session":"s"}}}}]}}"#,
                 a.to_hex(),
                 b.to_hex()
             );
             Profile::parse(&raw, shared.keypair.public()).unwrap()
         };
-        let boot = make_profile("old");
-        let edited = make_profile("new");
-        Arc::get_mut(&mut shared).unwrap().profile = boot.clone();
+        let boot = make_profile("boot");
+        let (first, second, third) = (
+            make_profile("first"),
+            make_profile("second"),
+            make_profile("third"),
+        );
+        Arc::get_mut(&mut shared).unwrap().profile = boot;
         let (_, _, runtime) = build_runtimes_with_control(shared);
         let (a_admission, b_admission) = {
             let peers = runtime.peers.lock().unwrap();
@@ -124,48 +131,53 @@
                 Arc::clone(&peers[&b].admission),
             )
         };
+        // The permission of each device, and the group that is shown for it.
+        let assert_applied = |to_a: &str, to_b: &str| {
+            for (key, admission, group) in [(a, &a_admission, to_a), (b, &b_admission, to_b)] {
+                assert_eq!(
+                    admission.authority_snapshot().static_expose.as_ref(),
+                    &[exposure_entry("stub", group)]
+                );
+                let shown = runtime
+                    .shared
+                    .sharing
+                    .access_profile(key, &runtime.shared.profile);
+                assert_eq!(shown.unwrap().1.as_deref(), Some(group));
+            }
+        };
+
         let latch = b_admission.reconcile_lock.try_lock().unwrap();
-        assert_eq!(runtime.apply(&edited), Err((vec!["b".into()], false)));
-        assert_eq!(
-            a_admission.authority_snapshot().static_expose[0],
-            ExposeEntry::Tool {
-                module: "stub".into(),
-                tool: "old".into()
-            }
-        );
-        assert_eq!(
-            b_admission.authority_snapshot().static_expose[0],
-            ExposeEntry::Tool {
-                module: "stub".into(),
-                tool: "old".into()
-            }
-        );
+        assert_eq!(runtime.apply(&first), Err((vec!["b".into()], false)));
+        assert_applied("first", "boot");
         drop(latch);
-        assert_eq!(runtime.apply(&edited), Ok(()));
-        assert_eq!(
-            a_admission.authority_snapshot().static_expose[0],
-            ExposeEntry::Tool {
-                module: "stub".into(),
-                tool: "new".into()
-            }
-        );
-        assert_eq!(
-            b_admission.authority_snapshot().static_expose[0],
-            ExposeEntry::Tool {
-                module: "stub".into(),
-                tool: "new".into()
-            }
-        );
-        b_admission.state.lock().unwrap().capability_generation = u64::MAX;
-        assert_eq!(runtime.apply(&boot), Err((vec!["b".into()], true)));
-        assert_eq!(
-            a_admission.authority_snapshot().static_expose[0],
-            edited.peers[0].expose[0]
-        );
-        assert_eq!(
-            b_admission.authority_snapshot().static_expose[0],
-            edited.peers[1].expose[0]
-        );
+        assert_eq!(runtime.apply(&first), Ok(()));
+        assert_applied("first", "first");
+
+        b_admission.lock_state().pending_exposure_retry = Some(ExposureRetryRequest {
+            token: 1,
+            cas_base: 0,
+            phase2_authority: 0,
+            target: None,
+            record: DurableExposureRecord {
+                org_grant_exposure: None,
+                exposure_provenance: ExposureProvenance::Local,
+                exposure_generation: 0,
+                authority_generation: 0,
+            },
+        });
+        assert_eq!(runtime.apply(&second), Err((vec!["b".into()], false)));
+        assert_applied("second", "first");
+        b_admission.lock_state().pending_exposure_retry = None;
+        assert_eq!(runtime.apply(&second), Ok(()));
+        assert_applied("second", "second");
+
+        b_admission.lock_state().capability_generation = u64::MAX;
+        assert_eq!(runtime.apply(&third), Err((vec!["b".into()], true)));
+        assert_applied("third", "second");
+        assert!(matches!(
+            b_admission.lock_state().gate,
+            MutationGateState::Closed(_)
+        ));
         runtime.shared.shutdown.cancel();
         std::fs::remove_dir_all(root).ok();
     }
