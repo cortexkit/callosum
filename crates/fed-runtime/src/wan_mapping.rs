@@ -1060,6 +1060,23 @@ async fn holds_own_entry<R: IgdRouterOps + ?Sized>(
     )
 }
 
+/// Whether the router's list shows our own entry at `external_port`, or why the
+/// list couldn't be read. This has to use the rule by which the mapping was
+/// accepted: with the internal port compared as well, a router that reports it
+/// wrongly would seem to have lost the mapping at every check. Whether the port
+/// really leads to this computer is for the probe from outside to find out.
+async fn lists_own_entry<R: IgdRouterOps + ?Sized>(
+    router: &R,
+    external_port: u16,
+    internal_addr: SocketAddr,
+) -> Result<bool, String> {
+    let entries = router.list_tcp_entries().await?;
+    Ok(entries.iter().any(|entry| {
+        entry.external_port == external_port
+            && is_own_entry(&entry.internal_client, &entry.description, internal_addr)
+    }))
+}
+
 /// When a router refuses to re-add the port we already hold, the conflicting
 /// entry is often our own. Delete it and add it again, but only after checking
 /// that it is ours by [`is_own_entry`]. The new entry gets the long lease, so
@@ -1508,12 +1525,7 @@ impl IgdPortMapper for NativeIgdPortMapper {
         external_port: u16,
         internal_addr: SocketAddr,
     ) -> Result<bool, String> {
-        Ok(self
-            .gateway()?
-            .list_tcp_entries()
-            .await?
-            .iter()
-            .any(|entry| entry.external_port == external_port && maps_to_us(entry, internal_addr)))
+        lists_own_entry(self.gateway()?, external_port, internal_addr).await
     }
 
     async fn bound_interface(&mut self) -> Result<BoundInterface, String> {
@@ -2836,6 +2848,9 @@ mod tests {
         /// Accept adds without listing them, like a router whose list does not
         /// show the mapping it just created.
         unlisted_adds: bool,
+        /// The internal port the list shows for every entry of ours, like a
+        /// router that reports it wrongly.
+        reported_internal_port: Option<u16>,
     }
 
     impl FakeRouter {
@@ -2859,6 +2874,7 @@ mod tests {
                 loses_long_answer: false,
                 during_lookup: Mutex::new(None),
                 unlisted_adds: false,
+                reported_internal_port: None,
             }
         }
 
@@ -2897,7 +2913,7 @@ mod tests {
             listed.push(ListedTcpEntry {
                 external_port,
                 internal_client: internal_addr.ip().to_string(),
-                internal_port: internal_addr.port(),
+                internal_port: self.reported_internal_port.unwrap_or(internal_addr.port()),
                 description: IGD_MAPPING_DESCRIPTION.to_string(),
             });
         }
@@ -3102,9 +3118,7 @@ mod tests {
             let Some(router) = self.router.as_ref() else {
                 return Ok(true);
             };
-            Ok(router.list_tcp_entries().await?.iter().any(|entry| {
-                entry.external_port == external_port && maps_to_us(entry, internal_addr)
-            }))
+            lists_own_entry(router, external_port, internal_addr).await
         }
 
         async fn bound_interface(&mut self) -> Result<BoundInterface, String> {

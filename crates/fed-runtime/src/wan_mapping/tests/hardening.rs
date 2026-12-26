@@ -63,6 +63,35 @@ async fn gateway_check_recovers_a_vanished_mapping_before_renewal() {
     assert_eq!(mapping.echo.probes.lock().unwrap().len(), 2);
 }
 
+/// Some routers list our entry with a wrong internal port. The mapping was
+/// accepted in spite of that, so the check between renewals must not take it
+/// for lost. An entry of another computer at the port still counts as a loss.
+#[tokio::test(start_paused = true)]
+async fn gateway_check_keeps_a_mapping_listed_with_a_wrong_internal_port() {
+    let now = Instant::now();
+    let mut router = FakeRouter::listing([]);
+    router.reported_internal_port = Some(1);
+    let fake = FakeIgd {
+        router: Some(router),
+        ..FakeIgd::default()
+    };
+    let mut mapping = controller(fake, [], now);
+    refresh_at(&mut mapping, now).await;
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    for minutes in [5, 10, 15] {
+        let update = refresh_at(&mut mapping, now + Duration::from_secs(minutes * 60)).await;
+        assert_eq!(update, MappingUpdate::UNCHANGED, "after {minutes} minutes");
+        assert_eq!(mapping.client.requested.len(), 1);
+        assert_eq!(mapping.echo.probes.lock().unwrap().len(), 1);
+        assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    }
+
+    *scripted_router(&mapping).listed.lock().unwrap() =
+        vec![listed(7841, "192.168.3.77:7841", IGD_MAPPING_DESCRIPTION)];
+    refresh_at(&mut mapping, now + Duration::from_secs(20 * 60)).await;
+    assert_eq!(mapping.client.requested.len(), 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn gateway_check_reprobes_the_public_address_after_wan_change() {
     let now = Instant::now();
