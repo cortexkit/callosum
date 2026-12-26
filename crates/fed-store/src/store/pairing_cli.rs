@@ -921,8 +921,9 @@ impl FedStore {
                         continue;
                     };
                     // Its approval keys ended when the person unpaired it, not now. The row below
-                    // ends keys with the time of this start, so they go first. A shared "no"
-                    // that the device took back in between would count here and nowhere else.
+                    // ends keys with the time of this start, so they go first. With that time,
+                    // this computer would accept what the device signed after the unpairing to
+                    // take back a denied shared permission, and no other computer would.
                     let now = now_unix_ms();
                     let retired_ms = line["retired_at_ms"].as_u64().unwrap_or(now).min(now);
                     super::consent_key::delete_peer_keys(tx, hex, None, sql_integer(retired_ms)?)?;

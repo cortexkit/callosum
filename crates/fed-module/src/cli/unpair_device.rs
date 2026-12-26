@@ -72,7 +72,7 @@ struct UnpairOptions {
 
 /// The devices that `computer` added here and that are still paired, as
 /// `--json` lists them. Unpairing the computer doesn't unpair them. One that is
-/// blocked just now is still paired, and can count again without anybody's doing.
+/// blocked just now is still paired, and can become trusted again by itself.
 fn added_devices(computer: &Value, devices: &[Value]) -> Vec<Value> {
     let added = computer["remote_pairing"]["confirmed_devices"]
         .as_array()
