@@ -399,6 +399,11 @@ mod leaf_bridge {
     // The byte pump
     // ------------------------------------------------------------------
 
+    fn heard() -> std::sync::Arc<crate::time::LastHeard> {
+        let clock = std::sync::Arc::new(crate::time::SystemSleepClock);
+        std::sync::Arc::new(crate::time::LastHeard::new(clock))
+    }
+
     struct RunningBridge {
         hub_leaf: tokio::io::DuplexStream,
         bridging_leaf: tokio::io::DuplexStream,
@@ -428,6 +433,7 @@ mod leaf_bridge {
             RecordReader::new(),
             hub_inner,
             std::future::pending(),
+            heard(),
         ));
         let bridging = tokio::spawn(pump_bridge(
             sa,
@@ -435,6 +441,7 @@ mod leaf_bridge {
             bridging_reader,
             bridging_inner,
             std::future::pending(),
+            heard(),
         ));
         RunningBridge {
             hub_leaf,
@@ -552,9 +559,10 @@ mod leaf_bridge {
         .unwrap();
         let (mut leaf, inner) = tokio::io::duplex(1024);
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let pump = tokio::spawn(pump_bridge(sa, na, reader, inner, async move {
+        let stop = async move {
             let _ = stop_rx.await;
-        }));
+        };
+        let pump = tokio::spawn(pump_bridge(sa, na, reader, inner, stop, heard()));
         stop_tx.send(()).unwrap();
         assert_eq!(pump.await.unwrap().end, BridgeEnd::Stopped);
         let mut rest = Vec::new();

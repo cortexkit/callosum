@@ -46,6 +46,7 @@ async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
     })
     .await
     .expect("the session didn't open");
+    let (_stop, mut stale, _hold) = shared.leaf_bridges.stop_signals(peer);
 
     clock.sleep(180);
     control_tx.send(PeerControl::Woke).await.unwrap();
@@ -55,12 +56,19 @@ async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
             .is_err(),
         "a short sleep cost the session"
     );
+    assert!(!stale.has_changed().unwrap());
     clock.sleep(1);
     control_tx.send(PeerControl::Woke).await.unwrap();
     let _again = dialed()
         .await
         .expect("the dead session is still there")
         .unwrap();
+    // The leaf bridges beside it hear for how long nothing may come.
+    timeout(Duration::from_secs(30), stale.changed())
+        .await
+        .expect("nobody told the bridges")
+        .unwrap();
+    assert_eq!(*stale.borrow_and_update(), Duration::from_secs(180));
 
     shared.shutdown.cancel();
     timeout(Duration::from_secs(30), turns)

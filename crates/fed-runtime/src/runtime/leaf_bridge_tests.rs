@@ -1431,6 +1431,42 @@ async fn unpairing_the_hub_closes_its_bridges() {
     closes(&mut leaf).await;
 }
 
+/// After a sleep or in another network, nothing arrives on the bridge any more,
+/// and no write fails for minutes. The ordinary session notices, on both sides.
+#[tokio::test]
+async fn a_silent_bridge_ends_after_the_silent_session_beside_it() {
+    const LIMIT: u64 = 45;
+    for on_hub in [false, true] {
+        let clock = crate::runtime::wake::TurnedClock::new();
+        let mut pair = pair("silent", true, true).await;
+        let (_, mut ckbus, mut leaf) = pair.connected().await;
+        let (side, peer) = if on_hub {
+            (&pair.hub.shared, pair.bridging.key())
+        } else {
+            (&pair.bridging.shared, pair.hub.key())
+        };
+        let session_went_stale = || {
+            let limit = Duration::from_secs(LIMIT);
+            side.leaf_bridges.ordinary_session_stale(peer, limit);
+        };
+        clock.sleep(LIMIT);
+        // Something arrives on both ends of the bridge.
+        carry(&mut ckbus, &mut leaf, b"up").await;
+        carry(&mut leaf, &mut ckbus, b"down").await;
+        session_went_stale();
+        carry(&mut ckbus, &mut leaf, b"still up").await;
+        carry(&mut leaf, &mut ckbus, b"still down").await;
+
+        clock.sleep(LIMIT);
+        session_went_stale();
+        closes(&mut ckbus).await;
+        closes(&mut leaf).await;
+        let hub = &pair.hub.shared.leaf_bridges;
+        wait_until(|| hub.serving_count(pair.bridging.key()) == 0).await;
+        wait_until(|| !side.leaf_bridges.has_stop_entry(peer)).await;
+    }
+}
+
 #[tokio::test]
 async fn hub_unpair_between_admission_and_stop_registration_prevents_leaf_connect() {
     let mut pair = pair("hub-unpair-before-stop", true, true).await;

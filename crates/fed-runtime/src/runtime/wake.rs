@@ -137,14 +137,17 @@ impl RendezvousRuntime {
     }
 }
 
+/// How long the peer of a session may be silent.
+pub(super) fn silence_limit(session: &NegotiatedSession) -> Duration {
+    Duration::from_millis(session.peer_keepalive_interval_ms).saturating_mul(3)
+}
+
 impl ActivePeerSession {
     /// End the session if the peer was silent for longer than it may be, time
     /// asleep included. The peer hasn't heard this computer during that time
     /// either and has given the session up.
     pub(super) fn close_if_silent(&self) {
-        let limit =
-            Duration::from_millis(self.negotiated.peer_keepalive_interval_ms).saturating_mul(3);
-        if self.last_heard.age() > limit {
+        if self.last_heard.age() > silence_limit(&self.negotiated) {
             self.handle.close_stale();
         }
     }

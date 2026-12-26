@@ -1141,6 +1141,7 @@ impl ConnectionManager {
                         carrier = ?current_carrier, reason = close_kind(&reason), detail = ?reason,
                         "session with a peer closed");
                     self.take_active_session(&mut active);
+                    self.judge_bridges_beside(&reason, &current_negotiated);
                     let class = self.after_session_close(&reason, current_carrier).await;
                     if matches!(
                         class,
@@ -2379,6 +2380,18 @@ impl ConnectionManager {
         session
     }
 
+    /// When a session has ended because its peer fell silent, whatever cut it
+    /// off has probably cut off the leaf bridges beside it, too. Their own
+    /// link would notice that only minutes later.
+    fn judge_bridges_beside(&self, reason: &CloseReason, session: &NegotiatedSession) {
+        if matches!(reason, CloseReason::Stale) {
+            self.runtime.shared.leaf_bridges.ordinary_session_stale(
+                self.peer().public_key,
+                super::wake::silence_limit(session),
+            );
+        }
+    }
+
     async fn prepared_admitted(&self, prepared: &mut PreparedSession) -> bool {
         // Hello runs outside the manager, so durable and live authority can
         // change while it is in flight. Re-read both before arbitration, even
@@ -2451,6 +2464,7 @@ impl ConnectionManager {
             tracing::info!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
                 name = %self.peer().name, ?carrier, reason = close_kind(&reason), detail = ?reason,
                 "session with a peer closed before a new session was admitted");
+            self.judge_bridges_beside(&reason, &closed.negotiated);
             let class = self.after_session_close(&reason, carrier).await;
             if matches!(
                 class,
