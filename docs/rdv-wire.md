@@ -1046,6 +1046,15 @@ Three codes of the table need care:
 - `merge_already_committed` also comes when the merge was cancelled. A client
   MUST NOT show it as "merged".
 
+**When a list is empty.** The list of merges (accounts waiting to be linked)
+answers for every account, because a merge waits for the person on every account.
+The lists of joins and removals are empty unless the account requires approval
+(`preparing` or `enforced`). A device that the approval service doesn't know yet
+gets an empty list of merges with 200, not `approver_removed`, so an empty list
+never says that this device was removed. An earlier service answered with an empty
+list of merges, too, unless the account required approval; reading and cancelling
+one merge worked for every account.
+
 **After a signed request.** The service keeps the answer of a used challenge and
 returns it to the same signature, also after the challenge has expired. It does
 so until seven days after the expiry; from then on the answer is
