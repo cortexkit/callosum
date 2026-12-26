@@ -550,7 +550,7 @@ impl EditPlan {
                 choices: next[keep..].to_vec(),
             }
         };
-        let future = model::lifted_restrictions(&universe.catalog, previous, &next, keep)
+        let future = model::lifted_restrictions(&universe.catalog, previous, &next)
             .into_iter()
             .map(|change| {
                 let title = change

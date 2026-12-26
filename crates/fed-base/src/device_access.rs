@@ -220,27 +220,14 @@ impl Change {
 
     fn matches(&self, operation: &Operation, member: &Member) -> bool {
         self.module() == operation.module
-            && self.matches_target(
-                Some(operation),
-                member.facts.group.as_deref(),
-                member.facts.kind == Some(Kind::Change),
-            )
-    }
-
-    fn matches_target(
-        &self,
-        operation: Option<&Operation>,
-        group: Option<&str>,
-        write: bool,
-    ) -> bool {
-        match self {
-            Self::Operation(change) => operation.is_some_and(|op| {
-                change.module == op.module && change.surface == op.surface && change.name == op.name
-            }),
-            Self::Group(change) => group == Some(change.group.as_str()),
-            Self::ViewOnly(_) => write,
-            Self::Module(_) => true,
-        }
+            && match self {
+                Self::Operation(change) => {
+                    change.surface == operation.surface && change.name == operation.name
+                }
+                Self::Group(change) => member.facts.group.as_ref() == Some(&change.group),
+                Self::ViewOnly(_) => member.facts.kind == Some(Kind::Change),
+                Self::Module(_) => true,
+            }
     }
 
     pub fn enables_operations(&self) -> bool {
@@ -358,163 +345,93 @@ pub fn merge_choices(previous: &[Choice], incoming: Vec<Choice>) -> Vec<Choice> 
     history
 }
 
-/// A choice that used to keep a target off but no longer does. Use the same
-/// target on both sides: an on exception to a new off choice doesn't restore
-/// access the device had before the save. The catalog need not list the target.
+/// The choices in `previous` that keep something off which `next` no longer keeps off.
+/// That includes actions that no module offers now, because it isn't running or
+/// because it brings them with a later version. An action that `next` leaves on as an
+/// exception from a new restriction isn't among them: the device had it before.
 pub fn lifted_restrictions<'a>(
     catalog: &Catalog,
     previous: &'a [Choice],
     next: &[Choice],
-    keep: usize,
 ) -> Vec<&'a Change> {
-    let mut changed = BTreeSet::new();
-    for choice in previous[keep..].iter().chain(&next[keep..]) {
-        changed.insert(choice.change.module().to_owned());
-        changed.extend(
-            choice
-                .named(true)
-                .chain(choice.named(false))
-                .map(|op| op.module),
-        );
-    }
-    let mut restored = BTreeSet::new();
-    for module in changed {
-        let before = ModuleChoices::new(&module, previous);
-        let after = ModuleChoices::new(&module, next);
-        if !before
-            .choices
-            .iter()
-            .any(|(_, choice)| !choice.change.enables_operations() || !choice.also_off.is_empty())
-        {
-            continue;
-        }
-        let groups: BTreeSet<_> = before
-            .choices
-            .iter()
-            .chain(&after.choices)
-            .filter_map(|(_, choice)| match &choice.change {
-                Change::Group(group) if group.module == module => Some(group.group.as_str()),
-                _ => None,
-            })
-            .collect();
-        let mut compare = |operation, group, write| {
-            if let Some(index) = before.restriction(operation, group, write) {
-                if after.restriction(operation, group, write).is_none() {
-                    restored.insert(index);
-                }
-            }
-        };
+    let choices = || previous.iter().chain(next);
+    let named: BTreeSet<Operation> = choices()
+        .flat_map(|choice| choice.named(true).chain(choice.named(false)))
+        .collect();
+    let modules: BTreeSet<&str> = choices()
+        .map(|choice| choice.change.module())
+        .chain(named.iter().map(|operation| operation.module.as_str()))
+        .collect();
+    let groups: BTreeSet<&str> = choices()
+        .filter_map(|choice| match &choice.change {
+            Change::Group(change) => Some(change.group.as_str()),
+            _ => None,
+        })
+        .collect();
 
-        // Any still-unnamed operation behaves alike within its group and kind.
-        // `None` also stands for groups that neither history names.
-        for group in groups.iter().copied().map(Some).chain([None]) {
-            for write in [false, true] {
-                compare(None, group, write);
-            }
-        }
-        let named: BTreeSet<_> = before
-            .choices
-            .iter()
-            .chain(&after.choices)
-            .flat_map(|(_, choice)| choice.named(true).chain(choice.named(false)))
-            .filter(|op| op.module == module)
-            .collect();
-        for operation in &named {
-            let facts = catalog.get(&module).and_then(|module| {
-                module
-                    .operations
-                    .get(&(operation.surface, operation.name.clone()))
+    // What a choice does to an action that it doesn't name depends only on the
+    // action's module, group and kind. So one made-up action for each of these stands
+    // for all of them, and `None` for every group that no choice speaks of.
+    let mut lifted = BTreeSet::new();
+    for group in groups.into_iter().map(Some).chain([None]) {
+        for kind in [Kind::Read, Kind::Change] {
+            let facts = Facts {
+                kind: Some(kind),
+                group: group.map(str::to_owned),
+                ..Facts::default()
+            };
+            let made_up = modules.iter().map(|module| Operation {
+                module: (*module).to_owned(),
+                surface: Surface::Tool,
+                name: "\0".to_owned(),
             });
-            if let Some(facts) = facts {
-                compare(
-                    Some(operation),
-                    facts.group.as_deref(),
-                    facts.kind == Some(Kind::Change),
-                );
-            } else {
-                // There may be no catalog for this operation. Compare both
-                // histories under every group and kind the switches distinguish.
-                for group in groups.iter().copied().map(Some).chain([None]) {
-                    for write in [false, true] {
-                        compare(Some(operation), group, write);
-                    }
-                }
-            }
+            let members = made_up
+                .chain(named.iter().cloned())
+                .map(|operation| {
+                    let known = catalog.get(&operation.module).and_then(|module| {
+                        let key = (operation.surface, operation.name.clone());
+                        module.operations.get(&key)
+                    });
+                    let member = Member {
+                        source: Source::Declared,
+                        facts: known.unwrap_or(&facts).clone(),
+                        unavailable: None,
+                    };
+                    (operation, member)
+                })
+                .collect();
+            let after = switched_off(&members, next);
+            lifted.extend(
+                switched_off(&members, previous)
+                    .into_iter()
+                    .filter(|(operation, _)| !after.contains_key(operation))
+                    .map(|(_, index)| index),
+            );
         }
     }
-    restored
+    lifted
         .into_iter()
         .map(|index| &previous[index].change)
         .collect()
 }
 
-/// Only choices that can affect this module, including dependency writes from
-/// another module. Keep their original indices for the confirmation's labels.
-struct ModuleChoices<'a> {
-    module: &'a str,
-    choices: Vec<(usize, &'a Choice)>,
-}
-
-impl<'a> ModuleChoices<'a> {
-    fn new(module: &'a str, choices: &'a [Choice]) -> Self {
-        Self {
-            module,
-            choices: choices
-                .iter()
-                .enumerate()
-                .filter(|(_, choice)| {
-                    choice.change.module() == module
-                        || choice
-                            .also_on
-                            .iter()
-                            .chain(&choice.also_off)
-                            .any(|op| op.module == module)
-                })
-                .collect(),
-        }
-    }
-
-    fn restriction(
-        &self,
-        operation: Option<&Operation>,
-        group: Option<&str>,
-        write: bool,
-    ) -> Option<usize> {
-        let mut off = None;
-        let mut off_by_name = false;
-        for &(index, choice) in &self.choices {
-            let enabled = choice.change.enables_operations();
-            let names_operation = operation.is_some_and(|op| {
-                matches!(&choice.change, Change::Operation(_))
-                    && choice.change.matches_target(Some(op), group, write)
-                    && !choice.refused.contains(op)
-                    || choice.members.contains(op)
-            });
-            if choice.change.module() == self.module
-                && choice.change.matches_target(operation, group, write)
-                && operation.is_none_or(|op| !choice.refused.contains(op))
-            {
-                if !enabled {
-                    off = Some(index);
-                } else if !(off_by_name && operation.is_some_and(|op| choice.didnt_have(op))) {
-                    off = None;
-                }
-            }
-            if (names_operation && enabled)
-                || operation.is_some_and(|op| choice.also_on.contains(op))
-            {
-                off = None;
-                off_by_name = false;
-            }
-            if (names_operation && !enabled)
-                || operation.is_some_and(|op| choice.also_off.contains(op))
-            {
-                off = Some(index);
-                off_by_name = true;
+/// What the choices leave off, each with the index of the choice that switched it off.
+fn switched_off(
+    members: &BTreeMap<Operation, Member>,
+    choices: &[Choice],
+) -> BTreeMap<Operation, usize> {
+    let mut requested = Requested::new(members);
+    let mut off = BTreeMap::new();
+    for (index, choice) in choices.iter().enumerate() {
+        requested.apply(choice);
+        off.retain(|operation, _| !requested.on.contains(operation));
+        for operation in members.keys() {
+            if !requested.on.contains(operation) {
+                off.entry(operation.clone()).or_insert(index);
             }
         }
-        off
     }
+    off
 }
 
 /// Add to every group that is switched off the operations that are in it now, so that
