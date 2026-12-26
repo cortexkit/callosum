@@ -598,6 +598,40 @@ async fn a_question_that_nobody_can_answer_is_asked_when_a_device_connects() {
     until("both are paired", || b.paired(&c) && c.paired(&b)).await;
 }
 
+/// The question stood open while the computer slept. A yes counts for five
+/// minutes, sleep included, and a no at any time.
+#[tokio::test]
+async fn a_late_yes_after_a_sleep_counts_as_no_answer() {
+    for (asleep, says, refused) in [
+        (299, Asked::Yes, None),
+        (300, Asked::Yes, Some(Refused::NoAnswer)),
+        (300, Asked::No, Some(Refused::Declined)),
+    ] {
+        let clock = crate::runtime::wake::TurnedClock::new();
+        let [a, b, c] = star(false, true);
+        let _ab = connect(&a, &b).await;
+        let _ac = connect(&a, &c).await;
+        until("B asks", || b.person.count() == 1).await;
+        clock.sleep(asleep);
+        b.person.says(Some(says));
+        let Some(refused) = refused else {
+            until("both are paired", || b.paired(&c) && c.paired(&b)).await;
+            continue;
+        };
+        until("the question is over", || {
+            b.hub.introductions.lock().question.is_none()
+        })
+        .await;
+        let states = b
+            .rig
+            .store()
+            .introductions_evaluate(fed_core::time::now_ms())
+            .unwrap();
+        assert_eq!(states[0].1, State::Refused(refused), "{asleep} s, {says:?}");
+        assert!(!b.paired(&c));
+    }
+}
+
 #[tokio::test]
 async fn a_question_goes_away_when_its_introduction_ends() {
     let [a, b, c] = star(false, true);

@@ -2,24 +2,13 @@
 // ends a dialer's pause is tested beside the other events that do.
 
 use super::*;
-use fed_core::time::SleepClock;
-
-/// A clock that the test sets, in seconds.
-struct SetClock(AtomicU64);
-
-impl SleepClock for SetClock {
-    fn now(&self) -> Duration {
-        Duration::from_secs(self.0.load(Ordering::SeqCst))
-    }
-}
 
 /// The peer promises to say something every minute, so the computer waits three
-/// minutes for it. Only the set clock shows that they have passed, as after a
+/// minutes for it. Only the turned clock shows that they have passed, as after a
 /// sleep: the timers of the session still have almost all of that time to go.
 #[tokio::test]
 async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
-    let clock = Arc::new(SetClock(AtomicU64::new(0)));
-    crate::runtime::wake::TEST_CLOCK.set(Some(clock.clone()));
+    let clock = crate::runtime::wake::TurnedClock::new();
     let RelayManagerFixture {
         root,
         shared,
@@ -57,7 +46,7 @@ async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
     .await
     .expect("the session didn't open");
 
-    clock.0.store(180, Ordering::SeqCst);
+    clock.sleep(180);
     control_tx.send(PeerControl::Woke).await.unwrap();
     assert!(
         timeout(Duration::from_millis(200), listener.accept())
@@ -65,7 +54,7 @@ async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
             .is_err(),
         "a short sleep cost the session"
     );
-    clock.0.store(181, Ordering::SeqCst);
+    clock.sleep(1);
     control_tx.send(PeerControl::Woke).await.unwrap();
     let _again = dialed()
         .await
@@ -77,6 +66,5 @@ async fn a_wake_replaces_a_session_only_if_its_peer_was_silent_for_too_long() {
         .await
         .unwrap()
         .unwrap();
-    crate::runtime::wake::TEST_CLOCK.set(None);
     std::fs::remove_dir_all(root).ok();
 }

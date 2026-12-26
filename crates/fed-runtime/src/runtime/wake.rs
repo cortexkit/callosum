@@ -21,8 +21,74 @@ pub(super) fn sleep_clock() -> Arc<dyn SleepClock> {
 #[cfg(test)]
 thread_local! {
     /// The clock for the sessions that open on this thread.
-    pub(super) static TEST_CLOCK: std::cell::RefCell<Option<Arc<dyn SleepClock>>> =
+    static TEST_CLOCK: std::cell::RefCell<Option<Arc<dyn SleepClock>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// The end of the time in which a person's yes, or the chance to give one, counts.
+///
+/// Time asleep is part of it: a yes from before a sleep must not hold when the
+/// computer wakes up, perhaps in front of somebody else. The timers of this
+/// program may stand still during sleep, so whoever uses the yes asks
+/// [`Self::passed`] at that moment.
+#[derive(Clone)]
+pub(crate) struct Deadline {
+    /// For the timer that ends the waiting. It can fire later than the time is
+    /// over, never earlier.
+    pub(crate) timer: tokio::time::Instant,
+    clock: Arc<dyn SleepClock>,
+    over_at: Duration,
+}
+
+impl Deadline {
+    pub(crate) fn after(limit: Duration) -> Self {
+        let clock = sleep_clock();
+        Self {
+            timer: tokio::time::Instant::now() + limit,
+            over_at: clock.now() + limit,
+            clock,
+        }
+    }
+
+    pub(crate) fn passed(&self) -> bool {
+        tokio::time::Instant::now() >= self.timer || self.clock.now() >= self.over_at
+    }
+}
+
+/// A clock that a test turns. Until it is dropped, sessions and deadlines that
+/// begin on this thread use it.
+#[cfg(test)]
+pub(crate) struct TurnedClock(Arc<Turned>);
+
+#[cfg(test)]
+struct Turned(AtomicU64);
+
+#[cfg(test)]
+impl SleepClock for Turned {
+    fn now(&self) -> Duration {
+        Duration::from_secs(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[cfg(test)]
+impl TurnedClock {
+    pub(crate) fn new() -> Self {
+        let clock = Arc::new(Turned(AtomicU64::new(1_000)));
+        TEST_CLOCK.set(Some(clock.clone()));
+        Self(clock)
+    }
+
+    /// The computer sleeps: only this clock goes on.
+    pub(crate) fn sleep(&self, seconds: u64) {
+        self.0 .0.fetch_add(seconds, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl Drop for TurnedClock {
+    fn drop(&mut self) {
+        TEST_CLOCK.set(None);
+    }
 }
 
 impl RendezvousRuntime {

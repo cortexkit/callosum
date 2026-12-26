@@ -34,7 +34,8 @@ const ASK_LATER: Duration = Duration::from_secs(60);
 /// sends questions only to devices that have subscribed to them
 /// (`callosum.presence_watch`), and a device does that after it connects.
 const DEVICE_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
-/// Longer than the service waits for a person's answer.
+/// Longer than the service waits for a person's answer. A yes that comes later
+/// than this, time asleep included, doesn't count.
 const ASK_DEADLINE: Duration = Duration::from_secs(300);
 /// A computer that was itself paired with the introducer this recently has
 /// its person in front of it, who knows what is going on.
@@ -981,6 +982,7 @@ impl RemotePairHub {
         };
         let hub = Arc::clone(self);
         let shutdown = self.config().map(|config| config.shutdown.clone());
+        let deadline = crate::runtime::wake::Deadline::after(ASK_DEADLINE);
         let started = self.spawn_tracked(async move {
             let stopped = async {
                 match shutdown {
@@ -996,6 +998,12 @@ impl RemotePairHub {
                 () = hub.introductions.stopping() => None,
                 () = withdrawn.cancelled() => Some(Asked::NoAnswer),
                 answer = ask.ask(at) => Some(answer),
+            };
+            // A late no still counts: it opens nothing, and it is remembered so
+            // that the person isn't asked about the same computer again.
+            let answer = match answer {
+                Some(Asked::Yes) if deadline.passed() => Some(Asked::NoAnswer),
+                answer => answer,
             };
             // Ends the prompt if it's still open.
             withdrawn.cancel();

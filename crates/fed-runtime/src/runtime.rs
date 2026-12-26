@@ -2807,7 +2807,7 @@ mod device_reads;
 pub(crate) mod device_removed;
 mod subscriptions;
 use subscriptions::*;
-mod wake;
+pub(crate) mod wake;
 use wake::sleep_clock;
 
 #[cfg(test)]

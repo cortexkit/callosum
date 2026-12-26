@@ -711,7 +711,8 @@ key not in the intersection ends `key_disagrees`; both D and C raise a
 security alert. This requires both C's introduction and the registry's key
 even though D trusts C as an introducer.
 
-An offer expires 120 seconds after approval if D has not accepted. The batch
+An offer expires 120 seconds after approval if D has not accepted; time in which
+C slept counts, as it does for the approval and for each window. The batch
 ends `cancelled`; unopened children are `skipped` with `fed_pairing_expired`.
 C retains ended batches in memory for 10 minutes for late local watchers.
 Cleanup does not interrupt an attached watch.
