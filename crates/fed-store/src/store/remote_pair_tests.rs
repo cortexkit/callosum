@@ -1243,7 +1243,10 @@ fn a_new_pairing_counts_although_its_line_in_the_journal_was_lost() {
         let unpairing = format!("{}\n", lines.lines().next().unwrap());
         std::fs::write(&journal, &unpairing).unwrap();
         let ended = || {
-            let start = rig.store.end_retired_pairings(false).unwrap();
+            let start = rig
+                .store
+                .end_retired_pairings(crate::store::instance::Opened::Same)
+                .unwrap();
             start.unpaired_again
         };
         assert!(ended().is_empty(), "{way}");

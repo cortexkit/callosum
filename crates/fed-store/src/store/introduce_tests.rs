@@ -1,5 +1,5 @@
 use super::{fixture::*, *};
-use crate::store::cpair::PairingAllows;
+use crate::store::{cpair::PairingAllows, instance::Opened};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -1122,7 +1122,7 @@ fn an_introduction_after_an_unpairing_counts_without_its_line_in_the_journal() {
     let lines = std::fs::read_to_string(&journal).unwrap();
     assert_eq!(lines.lines().count(), 2);
     std::fs::write(&journal, format!("{}\n", lines.lines().next().unwrap())).unwrap();
-    let ended = rig.store().end_retired_pairings(false).unwrap();
+    let ended = rig.store().end_retired_pairings(Opened::Same).unwrap();
     assert!(ended.unpaired_again.is_empty());
     assert!(rig.paired(c));
 }
@@ -1131,7 +1131,7 @@ fn an_introduction_after_an_unpairing_counts_without_its_line_in_the_journal() {
 /// unpairing still counts: another computer can't bring the computer back without a question.
 #[test]
 fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
-    let (rig, _, c, at) = receiver();
+    let (rig, a, c, at) = receiver();
     let saved = |store: &FedStore| {
         let devices = store.device_configuration().unwrap().devices;
         devices.iter().any(|device| device.public_key == c)
@@ -1164,6 +1164,11 @@ fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
     let store = rig.start_with(&copy);
     assert!(store.unpaired_again().is_empty(), "nothing was paired");
     assert!(!saved(&store), "the person took it off the list");
+    // The account's list releases the introducer, which the copy knew. Only the mark is left to
+    // ask for a person.
+    let binding = store.qr_account_binding().unwrap();
+    let released = store.trust_restore_release_listed(binding.as_deref(), &[a, c]);
+    assert!(released.unwrap().contains(&a));
     let state = store
         .introduction_open(rig.own(), at, c, &machine(0xc0), now_unix_ms())
         .unwrap();
@@ -1171,8 +1176,20 @@ fn a_store_from_before_a_pairing_still_asks_after_the_unpairing() {
 
     // The store that saw the unpairing knows it, so what the person does afterwards stays.
     save_by_hand();
-    rig.store().end_retired_pairings(false).unwrap();
+    rig.store().end_retired_pairings(Opened::Same).unwrap();
     assert!(saved(rig.store()));
+
+    // The same at the first start after an update: the previous version didn't note that it knew
+    // the unpairing. Neither the entry nor the question before an introduction may change.
+    let mark = "DELETE FROM introduction_marks WHERE device_key = ?1";
+    rig.sql(mark, &[&c.to_hex()]);
+    let known = "DELETE FROM fed_enrollment_state WHERE name = ?1";
+    assert_eq!(rig.sql(known, &[&"known_retirements"]), 1);
+    let start = rig.store().end_retired_pairings(Opened::Same).unwrap();
+    assert!(start.unpaired_again.is_empty());
+    assert!(saved(rig.store()));
+    assert!(!rig.marked(c));
+    assert_eq!(rig.sql(known, &[&"known_retirements"]), 1, "it's noted now");
 }
 
 /// A pairing that a person confirms while the journal can't be read must not end when somebody
@@ -1192,7 +1209,7 @@ fn a_pairing_made_with_an_unreadable_journal_outlives_an_earlier_unpairing() {
     ));
     std::fs::write(&journal, &unpairing).unwrap();
     let ended = |store: &FedStore| {
-        let start = store.end_retired_pairings(false).unwrap();
+        let start = store.end_retired_pairings(Opened::Same).unwrap();
         start.unpaired_again.len()
     };
     assert_eq!(ended(rig.store()), 0);
@@ -1205,4 +1222,50 @@ fn a_pairing_made_with_an_unreadable_journal_outlives_an_earlier_unpairing() {
     let store = rig.start_with(&copy);
     assert_eq!(store.unpaired_again().len(), 1);
     assert!(store.roster_entry(peer).unwrap().is_none());
+}
+
+/// After an older copy of the store was put back, a person's unpairing can be unknown here. An
+/// introducer that is paired again must not bring such a computer back by itself. It doesn't
+/// matter whether the copy knows the computer or can't tell because the journal is damaged.
+#[test]
+fn a_computer_that_may_have_been_unpaired_comes_back_only_by_a_person() {
+    for (in_the_copy, journal_readable) in [(true, false), (false, false), (true, true)] {
+        let case = format!("in the copy: {in_the_copy}, journal readable: {journal_readable}");
+        let (a, c) = (key(0x0a), key(0x0c));
+        let rig = Rig::new(&[a, c]);
+        rig.pair_by_code(a, &machine(0xa0), ALL);
+        if in_the_copy {
+            rig.pair_by_code(c, &machine(0xc0), PairingAllows::default());
+        }
+        if !journal_readable {
+            // It had the line about C.
+            let journal = rig.store().data_dir().join(ROSTER_RETIREMENTS_JOURNAL);
+            std::fs::write(journal, b"no entry\n").unwrap();
+        }
+        rig.store()
+            .end_retired_pairings(Opened::AnotherCopy {
+                account_removed_devices: false,
+            })
+            .unwrap();
+        rig.unpair(a);
+        let paired = rig.code_outcome(&rig.code_window(a), &machine(0xa0), ALL);
+        assert!(
+            matches!(
+                paired,
+                CpairGrantOutcome::Granted | CpairGrantOutcome::GrantedJournalRepairFailed(_)
+            ),
+            "{case}"
+        );
+
+        let at = ReceivedId {
+            introducer: a,
+            generation: rig.generation(a),
+            id: [1; 16],
+        };
+        assert_eq!(rig.open(at, c, &machine(0xc0)), PERSON, "{case}");
+        assert!(!rig.paired(c), "{case}");
+        assert_eq!(rig.answer(at, QuestionAnswer::Yes), State::Accepted);
+        assert_eq!(rig.commit(at).granted, Some(c), "{case}");
+        assert!(rig.paired(c), "{case}");
+    }
 }

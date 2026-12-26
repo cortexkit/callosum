@@ -685,9 +685,11 @@ module, phone, and result in the audit log, but not the prompt or signature.
 - **An older copy of the store brings old permissions back.** If only the store
   file is put back from a copy, this version notices it at its next start. A device
   that you unpaired since is unpaired again, and every other paired device is
-  refused until your account's device list names it or you pair it again. But a
-  permission that you took away since counts again, because nothing beside the store
-  remembers it. Check the sharing switches and permission groups then.
+  refused until your account's device list names it or you pair it again. That is
+  also so while this computer is signed out, if an account has ever removed a
+  device from it; sign in then. But a permission that you took away since counts
+  again, because nothing beside the store remembers it. Check the sharing switches
+  and permission groups then.
 - **`ck upgrade --undo` can bring removed devices back until the next update.** It
   puts the previous version back, too, and a version from before this check doesn't
   make it. If the undo also puts an older store back, a device that you unpaired or

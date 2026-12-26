@@ -255,8 +255,8 @@ impl FedStore {
         let mut store = Self::open(descriptor)?;
         // The hold is committed before the file beside the store names this copy.
         // A crash in between only repeats it.
-        let another_copy = store.is_another_copy()?;
-        store.start_retirements = store.end_retired_pairings(another_copy)?;
+        let opened = store.compare_with_last_used()?;
+        store.start_retirements = store.end_retired_pairings(opened)?;
         // Dropped answers leave unused space, so this comes before giving it back.
         store.forget_answers_of_removed_peers();
         store.compact();

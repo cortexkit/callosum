@@ -966,25 +966,29 @@ async fn state_machine_both_acceptors_end_with_no_pairing() {
 }
 
 /// The computer that waits to be called learns only from the window's timer that the time is
-/// over. If the store couldn't be written at that moment, its screen must not wait for good.
+/// over. If the store couldn't be written at that moment, its screen must not wait for good. It
+/// can stay so for hours, and then it must not fill the log.
 #[tokio::test]
-async fn a_failed_write_at_the_end_of_a_window_is_tried_again() {
+async fn a_failed_write_at_the_end_of_a_window_is_tried_again_quietly() {
+    const FAILURES: usize = 3;
     let (a, b) = pair().await;
     let window = b.open(a.key());
-    b.hub
-        .test_hooks
-        .fail_window_expiry
-        .store(true, Ordering::SeqCst);
+    let failures = &b.hub.test_hooks.fail_window_expiry;
+    failures.store(FAILURES, Ordering::SeqCst);
     let cancel = tokio_util::sync::CancellationToken::new();
-    let ended = tokio::time::timeout(
-        Duration::from_secs(30),
-        b.hub.end_when_over(window.id, &cancel),
-    )
-    .await
-    .expect("the end must be tried again");
-    assert!(ended);
-    assert!(!b.hub.test_hooks.fail_window_expiry.load(Ordering::SeqCst));
+    let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::WARN);
+    let guard = log.start();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
+    assert!(b.hub.end_when_over(window.id, &cancel).await);
+    let waited = started.elapsed();
+    tokio::time::resume();
+    drop(guard);
+    assert_eq!(failures.load(Ordering::SeqCst), 0);
     assert_eq!(b.window(window.id).state, CpairState::Expired);
+    assert!(waited >= Duration::from_secs(30) * 3, "{waited:?}");
+    let lines = log.text();
+    assert_eq!(lines.matches("whose time is over").count(), 1, "{lines}");
 }
 
 /// One failed read of the window says nothing about it. Only the dialer dials,

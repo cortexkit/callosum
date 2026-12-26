@@ -971,9 +971,12 @@ onto the account can get it paired where A has the permission below.
 `computer`, beside `phone` and `app`. It's kept per direction, and unpairing or
 pairing again clears it. Only a yes to a question that names computers sets it; a
 permission for phones or apps never includes it. B accepts an introduction
-without a question only while A has this permission on B and B has no mark (below)
-for the introduced computer. Otherwise B asks its person. An introduced computer
-gets no permission of its own.
+without a question only while A has this permission on B, B has no mark (below)
+for the introduced computer, and B isn't unsure about that mark. B is unsure about
+a computer that it holds back since its store was restored, and about every
+computer while an older store is in place and B can't read whom its person has
+unpaired. Otherwise B asks its person. An introduced computer gets no permission of
+its own.
 
 **When A introduces.** After a pairing by code (§3.8) with a computer X, A creates
 one introduction of X with each other computer that is paired on A. An

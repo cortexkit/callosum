@@ -1305,7 +1305,9 @@ paired again after a restore. When the daemon starts on a computer that is
 definitely not signed in to an account (rendezvous is off in its settings, or
 no device sign-in is recorded), no account can have removed anything from it,
 so it releases every restored device and logs each one. A sign-in it cannot
-read, for example because the vault does not answer, keeps the devices held.
+read, for example because the vault does not answer, keeps the devices held. An
+older copy of the store on a computer that was in an account before is the
+exception described below.
 
 The same hold applies if somebody put an older copy of `store.db` in the store's
 place. The store has an id that changes at each start and whenever the account
@@ -1316,6 +1318,16 @@ start judges nothing. A file that can't be read counts as another copy. Do not
 copy, edit or delete the file. It is only as good as what lies beside the store:
 if the whole folder is put back from a backup, the file and the journal are as old
 as the store, and nothing shows that it's an older copy.
+
+The file also remembers whether an account has ever removed a device from this
+computer. If it has, an older copy stays held on a computer that is signed out as
+well, at this start and every later one, because the copy may be from before the
+computer joined that account. Sign in, so that the account's list releases the
+devices, or pair them again. A computer from which no account ever removed a
+device releases them as described above. If the file can't be read, it counts as if
+an account had removed one. If it couldn't be written at the time of the removal
+(the log says so), the next start adds the note from the store, unless an older
+copy was put back before it.
 
 If `roster-retirements.jsonl` can't be read at that start either, nobody knows
 which of these devices you unpaired since. Then the account's list doesn't release

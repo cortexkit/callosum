@@ -847,16 +847,20 @@ impl FedStore {
     ///
     /// The journal lies beside the store and isn't put back with it, so an older copy of the
     /// store has the row of a device that was unpaired since. Every retirement that the store
-    /// doesn't know takes the saved device away and leaves the mark that makes another computer's
-    /// introduction ask a person first. A row that waits for a pairing stays, because it carries
-    /// no trust. The journal has the line already, so none is written.
+    /// doesn't know ends the pairing, takes the saved device away and leaves the mark that makes
+    /// another computer's introduction ask a person first. In an older copy the device and the
+    /// missing mark count without a pairing, too. In the store that was used last they don't: an
+    /// earlier version didn't note which retirements it knew, and the person may have entered the
+    /// device by hand since. A row that waits for a pairing stays, because it carries no trust.
+    /// The journal has the line already, so none is written.
     ///
     /// A copy also doesn't know which devices the account removed, and the journal doesn't tell.
     /// So its devices are held as after a trust import. If the journal can't be read either, they
-    /// stay held until it can.
+    /// stay held until it can. If an account has ever removed a device here, a computer that is
+    /// signed out keeps them held, too.
     pub(super) fn end_retired_pairings(
         &self,
-        another_copy: bool,
+        opened: super::instance::Opened,
     ) -> Result<StartRetirements, StoreError> {
         let read = lock_roster_retirement_journal(self.data_dir()).and_then(|mut journal| {
             let entries = read_locked_roster_retirement_journal(&mut journal, self.data_dir())?;
@@ -888,6 +892,12 @@ impl FedStore {
                     }
                     changed = true;
                     known[*hex] = line.clone();
+                    let entry = super::roster::roster_entry_conn(tx, hex)?.filter(|entry| {
+                        entry.provenance == Provenance::Local(LocalTrust::Verified)
+                    });
+                    if entry.is_none() && opened == super::instance::Opened::Same {
+                        continue;
+                    }
                     let peer =
                         PublicKey::from_hex(hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
                     let name = super::paired_devices::paired_device_name_conn(tx, peer)?
@@ -900,9 +910,7 @@ impl FedStore {
                         [hex],
                     )?;
                     delete_saved_device_tx(tx, hex)?;
-                    let Some(entry) = super::roster::roster_entry_conn(tx, hex)?.filter(|entry| {
-                        entry.provenance == Provenance::Local(LocalTrust::Verified)
-                    }) else {
+                    let Some(entry) = entry else {
                         continue;
                     };
                     delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;
@@ -924,14 +932,30 @@ impl FedStore {
                     )? != 0;
                 }
                 let mut held = 0;
-                if another_copy {
+                if let super::instance::Opened::AnotherCopy {
+                    account_removed_devices,
+                } = opened
+                {
                     changed = true;
                     hold_paired_devices_tx(tx, sql_integer(now_unix_ms())?)?;
                     held = held_device_count(tx)?;
-                    if journal_unreadable && held > 0 {
-                        let waits = serde_json::Value::Bool(true);
-                        super::enrollment::write_fields(tx, &[(HOLD_NEEDS_JOURNAL, waits)])?;
+                    let waits = serde_json::Value::Bool(true);
+                    // Also without a device to hold: introductions ask a person until then.
+                    if journal_unreadable {
+                        super::enrollment::write_fields(
+                            tx,
+                            &[(HOLD_NEEDS_JOURNAL, waits.clone())],
+                        )?;
                     }
+                    if account_removed_devices {
+                        super::enrollment::write_fields(tx, &[(HOLD_NEEDS_ACCOUNT, waits)])?;
+                    }
+                }
+                if held_device_count(tx)? == 0 {
+                    changed |= tx.execute(
+                        "DELETE FROM fed_enrollment_state WHERE name = ?1",
+                        [HOLD_NEEDS_ACCOUNT],
+                    )? != 0;
                 }
                 Ok(((ended, held, hold_needs_journal(tx)?), changed))
             })?;
