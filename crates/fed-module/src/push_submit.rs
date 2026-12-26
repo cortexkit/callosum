@@ -377,7 +377,10 @@ mod caller_order_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{push_device_stub, response_value, temp_dir, test_push_device_reader};
+    use crate::tests::{
+        push_device_stub, read_push_fixture_request, response_value, temp_dir,
+        test_push_device_reader,
+    };
     use base64::engine::general_purpose::STANDARD;
     use serde_json::json;
     use std::time::Duration;
@@ -1184,6 +1187,41 @@ mod tests {
             drop(reader);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+    /// The service here would take more requests on each connection, and the
+    /// second push must not count on the first one's still being alive.
+    #[tokio::test]
+    async fn every_push_goes_out_on_a_connection_of_its_own() {
+        use tokio::io::AsyncWriteExt;
+        let root = temp_dir("submit-connections");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reader = test_push_device_reader(
+            &format!("ws://{}/v1/ws", listener.local_addr().unwrap()),
+            &root,
+        );
+        let service = tokio::spawn(async move {
+            let mut open = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_push_fixture_request(&mut stream).await;
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                open.push(stream);
+            }
+        });
+        for _ in 0..2 {
+            handle(Some(&reader), Some(&caller()), &body(params())).await;
+        }
+        tokio::time::timeout(Duration::from_secs(30), service)
+            .await
+            .expect("the second push went out on the first one's connection")
+            .unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
     async fn push_submit_post_send_timeout_is_indeterminate() {
