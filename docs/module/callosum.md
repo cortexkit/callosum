@@ -296,13 +296,15 @@ the one in front of you. The two computers must already be paired.
 Let the new computer take over everything, and stop CortexKit on the old one before
 the new one starts:
 
-1. On the old computer, before you copy anything, run `ck setup --uninstall`. It
-   removes the programs and the start at login, and keeps your settings and data.
-2. Copy your files to the new computer. On macOS, use Apple's Migration Assistant:
-   only that brings the key along that opens Credential Vault. A home folder that you
-   copy by hand doesn't open the vault.
-3. On the new computer, run `ck setup`. It takes the old one's place in your account,
-   and your paired devices know it already.
+1. On the old computer, have a recovery key for Credential Vault. If you don't, run
+   `ck auth recovery-key create`.
+2. Still there, and before you copy anything, run `ck setup --uninstall`. It removes
+   the programs and the start at login, and keeps your settings and data.
+3. Copy your home folder to the new computer. On macOS, use Apple's Migration
+   Assistant: it also brings the key along that opens the vault.
+4. On the new computer, run `ck setup`. If the vault stays closed, run
+   `ck auth recover` and enter the recovery key. The new computer takes the old one's
+   place in your account, and your paired devices know it already.
 
 Don't use CortexKit on the old computer again. If it runs on both, the two are one
 computer for your account and your devices: they push each other off your account by
