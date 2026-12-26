@@ -1,5 +1,8 @@
 # Whether this computer was replaced (`replacement/v1`), pre-tag samples
 
+Pre-tag means: recorded from production code before the release tag of the
+feature is cut.
+
 `cases.json` records replies, refusals and watch notices of `callosum.replacement_read`,
 `callosum.replacement_watch` and `callosum.replacement_keep`, driven through the
 production management handler (`FedModuleHandler`) over an in-process module

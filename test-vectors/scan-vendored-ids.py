@@ -166,7 +166,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ),
         }
         for name, sha256 in {
-            "README.md": "05e119d098ddb68261ad94af7de4e79f4d2f12bb437fc4459edcf2c6c395e4c8",
+            "README.md": "5484f24cf8c1e7a5c996e028d11aec467e0251645f7f1a423b1661307470f698",
             "SHA256SUMS": "4da0ec269a3963da9eeb52a6b00e739734fdcff77be03d89e2843c43f4c883d9",
             "cases.json": "3b27f6bf00e35f53c47fab77e498a80133ed74ccf7b5a275f6c5bb49c544947f",
         }.items()
@@ -182,7 +182,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": f"test-vectors/device-replaces-pretag/{name}",
         }
         for name, sha256 in {
-            "README.md": "970673942918ddebfe73394fc5bdce6851b11533464af5f9db4dc72c6e5d1b21",
+            "README.md": "03e71e63866121a11d1b7a9166e5fdaf742f272393c94a0fbcedbbba1de5434e",
             "SHA256SUMS": "a11509311850db347e52a5d9790d83b4184e3320f0a6497cc5f9278e5c86316f",
             "device-replaces.json": "a5764fc9018ed31ae2f6b8732969e0d5728966915e5bc5f03f78e751834137cd",
         }.items()

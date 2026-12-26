@@ -1,5 +1,8 @@
 # Device replacement and removal (`device-replaces`), pre-tag samples from the account service
 
+Pre-tag means: recorded before the release tag of the feature is cut, so it may
+still change before release. `replaced_by` goes live not before 28 December 2026.
+
 These files are recorded by the **account service** (`cortexkit-cloud`),
 copied byte for byte from its pre-tag `device-replaces` recordings:
 
