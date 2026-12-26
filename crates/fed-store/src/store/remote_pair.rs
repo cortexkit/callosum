@@ -855,12 +855,10 @@ impl FedStore {
             }
             let ended = super::cpair::device_pairing_ended_by_rejoin(tx, device.key)?;
             // The device's old row can still name its enrollment in a former
-            // account. The same rows count as replaceable as for a pairing by
-            // QR code.
-            let replaces = matches!(
-                pairing::saved_pairing(tx, device.key)?,
-                pairing::SavedPairing::Replaceable { .. }
-            );
+            // account. The same rows are taken over as for a pairing by QR
+            // code.
+            let saved = pairing::saved_pairing(tx, device.key)?;
+            let replaces = pairing::takes_over_row(tx, &peer_hex, saved)?;
             let adopted = !replaces
                 || pairing::adopt_enrollment(
                     tx,
