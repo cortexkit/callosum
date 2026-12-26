@@ -125,6 +125,12 @@ impl Vault for LiveVault {
 
 /// Versions belong to reads, not to whichever value happens to be current when
 /// a writer finally runs. A conflict must never turn into an unconditional put.
+///
+/// The vault can go back while this process runs: an update of it is undone, or a
+/// backup is restored. An item is then gone or has a lower version than the one
+/// seen here, which no writer can cause. Our value is the newer one, and it goes in
+/// with the version that was read just now. A higher version is somebody else's
+/// write and stays a conflict. The identity is never written again.
 pub struct Backend {
     pub vault: Arc<dyn Vault>,
     observations: Mutex<BTreeMap<String, Observation>>,
@@ -213,6 +219,23 @@ impl Backend {
         Ok(item.map(|i| i.bytes))
     }
 
+    /// Take over the version of an item that went back, so that the next put names it. False if
+    /// the item isn't older than the one seen here.
+    fn take_older(name: &str, observation: &mut Observation, item: Option<&Item>) -> bool {
+        let Some(seen) = observation.version.filter(|_| name != IDENTITY) else {
+            return false;
+        };
+        let version = item.map(|item| item.version);
+        if version.is_some_and(|version| version >= seen) {
+            return false;
+        }
+        tracing::warn!(target: "secret-source", secret = name, seen, version,
+            "the Credential Vault went back to an older state; saving this computer's newer value again");
+        observation.version = version;
+        observation.uncertain = None;
+        true
+    }
+
     pub fn write(&self, name: &str, bytes: &[u8], protected: bool) -> Result<(), String> {
         let mut observations = self.observations.lock().unwrap_or_else(|p| p.into_inner());
         let observation = observations
@@ -220,12 +243,40 @@ impl Backend {
             .ok_or("secret must be read before writing")?;
         if observation.uncertain.is_some() {
             let item = self.read_item(name)?;
-            if Self::observe(observation, item.as_ref())?
-                && item.is_some_and(|item| item.bytes == bytes && (!protected || item.protected))
-            {
-                return Ok(());
+            match Self::observe(observation, item.as_ref()) {
+                Ok(true)
+                    if item
+                        .as_ref()
+                        .is_some_and(|i| i.bytes == bytes && (!protected || i.protected)) =>
+                {
+                    return Ok(())
+                }
+                Ok(_) => {}
+                Err(_) if Self::take_older(name, observation, item.as_ref()) => {}
+                Err(error) => return Err(error),
             }
         }
+        match self.put(observation, name, bytes, protected) {
+            Err(VaultError::Conflict) => {
+                let item = self.read_item(name)?;
+                if !Self::take_older(name, observation, item.as_ref()) {
+                    return Err(VaultError::Conflict.to_string());
+                }
+                self.put(observation, name, bytes, protected)
+            }
+            result => result,
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    /// One put with the version that was read last.
+    fn put(
+        &self,
+        observation: &mut Observation,
+        name: &str,
+        bytes: &[u8],
+        protected: bool,
+    ) -> Result<(), VaultError> {
         match self.vault.put(name, bytes, observation.version, protected) {
             Ok(version) => {
                 observation.version = Some(version);
@@ -245,7 +296,7 @@ impl Backend {
                         }
                     }
                 }
-                Err(error.to_string())
+                Err(error)
             }
         }
     }

@@ -15,6 +15,8 @@ struct FakeState {
     crash_after_put: bool,
     fail_get: bool,
     fail_pending_read: bool,
+    /// Somebody else writes the item right after the next read of it.
+    write_after_get: bool,
 }
 #[derive(Default)]
 struct FakeVault {
@@ -50,7 +52,7 @@ impl Vault for FakeVault {
         {
             return Err(VaultError::Unavailable);
         }
-        state
+        let item = state
             .items
             .get(name)
             .map(|(bytes, version, protected)| Item {
@@ -58,7 +60,14 @@ impl Vault for FakeVault {
                 version: *version,
                 protected: *protected,
             })
-            .ok_or(VaultError::Absent)
+            .ok_or(VaultError::Absent);
+        if std::mem::take(&mut state.write_after_get) {
+            let version = item.as_ref().map_or(1, |item| item.version + 1);
+            state
+                .items
+                .insert(name.into(), (b"somebody else's".to_vec(), version, false));
+        }
+        item
     }
     fn put(
         &self,
@@ -887,4 +896,94 @@ fn vault_bound_bearer_is_rechecked_when_account_changes_while_live() {
         source.token().err().as_deref(),
         Some(CREDENTIAL_BINDING_ERROR)
     );
+}
+
+/// An update of the vault that is undone, or a backup that is restored, can bring back an older
+/// state of it while this process runs. Then the renewed sign-in must not be refused until the
+/// next start. A higher version is somebody else's write, and that one stays.
+#[test]
+fn a_vault_that_went_back_takes_the_newer_value() {
+    let conflict = Err(VaultError::Conflict.to_string());
+    // The version in the vault when we write, after we saw version 5; whether somebody else
+    // writes in between; and the version afterwards, if our value went in.
+    for (there, raced, saved) in [
+        (Some(5), false, Some(6)),
+        (Some(2), false, Some(3)),
+        (None, false, Some(1)),
+        (Some(6), false, None),
+        (Some(2), true, None),
+        (None, true, None),
+    ] {
+        let case = format!("{there:?}, raced: {raced}");
+        let fake = Arc::new(FakeVault::default());
+        let set = |name: &str, version: Option<u64>| {
+            let mut state = fake.state.lock().unwrap();
+            state.items.remove(name);
+            if let Some(version) = version {
+                let item = (b"older".to_vec(), version, name == IDENTITY);
+                state.items.insert(name.into(), item);
+            }
+        };
+        let backend = vault::Backend::new(fake.clone());
+        set(DEVICE_TOKEN, Some(5));
+        backend.read(DEVICE_TOKEN).unwrap();
+        set(DEVICE_TOKEN, there);
+        fake.state.lock().unwrap().write_after_get = raced;
+        let written = backend.write(DEVICE_TOKEN, b"newer", false);
+        let now = fake.state.lock().unwrap().items.get(DEVICE_TOKEN).cloned();
+        match saved {
+            Some(version) => {
+                assert_eq!(written, Ok(()), "{case}");
+                assert_eq!(now, Some((b"newer".to_vec(), version, false)), "{case}");
+                backend.write(DEVICE_TOKEN, b"newest", false).unwrap();
+            }
+            None => {
+                assert_eq!(written, conflict, "{case}");
+                assert_ne!(now.clone().unwrap().0, b"newer", "{case}");
+                // It stays one at the next try, too.
+                assert_eq!(
+                    backend.write(DEVICE_TOKEN, b"newer", false),
+                    conflict,
+                    "{case}"
+                );
+                let after = fake.state.lock().unwrap().items.get(DEVICE_TOKEN).cloned();
+                assert_eq!(after, now, "{case}");
+            }
+        }
+        // Each put names a version, or that there is no item.
+        for (_, expected, _) in &fake.state.lock().unwrap().puts {
+            assert!(expected.is_some() || there.is_none(), "{case}");
+        }
+
+        // Another identity than the one that others know must never come from here.
+        set(IDENTITY, Some(5));
+        backend.read(IDENTITY).unwrap();
+        set(IDENTITY, there.filter(|version| *version != 5));
+        assert_eq!(backend.write(IDENTITY, b"newer", true), conflict, "{case}");
+    }
+}
+
+/// The same after a write whose answer got lost.
+#[test]
+fn a_vault_that_went_back_after_a_lost_answer_takes_the_newer_value() {
+    let fake = Arc::new(FakeVault::default());
+    for _ in 0..3 {
+        fake.insert(DEVICE_TOKEN, b"older".to_vec(), false);
+    }
+    let backend = vault::Backend::new(fake.clone());
+    backend.read(DEVICE_TOKEN).unwrap();
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.lost_put_reply = true;
+        state.crash_after_put = true;
+    }
+    assert!(backend.write(DEVICE_TOKEN, b"newer", false).is_err());
+    let older = (b"older".to_vec(), 1, false);
+    fake.state
+        .lock()
+        .unwrap()
+        .items
+        .insert(DEVICE_TOKEN.into(), older);
+    backend.write(DEVICE_TOKEN, b"newest", false).unwrap();
+    assert_eq!(fake.get(DEVICE_TOKEN).unwrap().bytes, b"newest");
 }
