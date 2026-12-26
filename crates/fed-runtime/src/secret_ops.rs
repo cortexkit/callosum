@@ -66,6 +66,7 @@ enum OperationError {
     Failed(String),
     AccountKeyUnproven,
     DeviceTokenKeyMismatch,
+    Unconfirmed,
 }
 
 impl From<String> for OperationError {
@@ -291,6 +292,9 @@ impl Context {
                 message: crate::signing_keys::UNPROVEN_MESSAGE.into(),
                 detail: json!({"reason": crate::signing_keys::UNPROVEN}),
             },
+            Ok(Err(OperationError::Unconfirmed)) => {
+                crate::device_approvals::unconfirmed("fed_operation_failed")
+            }
             Ok(Err(OperationError::DeviceTokenKeyMismatch)) => error(
                 "fed_device_token_key_mismatch",
                 "device token does not belong to this computer",
@@ -359,7 +363,10 @@ impl Context {
                     params,
                     operation == REMOVAL_CANCEL,
                 )
-                .map_err(|error| OperationError::Failed(error.to_string()))
+                .map_err(|error| match error.kind {
+                    crate::cli::CliErrorKind::Unconfirmed => OperationError::Unconfirmed,
+                    _ => OperationError::Failed(error.to_string()),
+                })
             }
             _ => Err(OperationError::Failed(
                 "unknown local secret operation".into(),

@@ -17,6 +17,19 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
         message: message.into(),
     }
 }
+/// What a person reads when a signed decision went out and nothing says whether it
+/// counts. "Try again" would be the wrong advice.
+pub const UNCONFIRMED: &str =
+    "The CortexKit service didn't confirm this. It may have counted; look at the list again.";
+
+/// The answer to a caller whose decision may have counted.
+pub(crate) fn unconfirmed(code: &str) -> HandlerOutcome {
+    HandlerOutcome::ErrorWithDetail {
+        code: code.into(),
+        message: UNCONFIRMED.into(),
+        detail: json!({"reason": "unconfirmed"}),
+    }
+}
 /// A refusal of an answer that a correct app can still receive. Apps decide on
 /// `detail.reason`, because the code is the same as for a malformed request.
 fn answer_refused(reason: &str, message: &str) -> HandlerOutcome {
@@ -405,8 +418,10 @@ where
         }
     }
     tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), _ = std::future::ready(()) => {} }
-    match backend.submit(row, approve).await.and_then(|r| r.card()) {
-        Ok(card) => response(json!({"approval":card})),
+    match backend.submit(row, approve).await.map(|row| row.card()) {
+        Ok(Ok(card)) => response(json!({"approval":card})),
+        // The service took the decision, and only its description is unusable.
+        Ok(Err(_)) => unconfirmed("fed_target_unavailable"),
         Err(e) => e,
     }
 }

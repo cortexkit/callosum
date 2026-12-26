@@ -13,7 +13,12 @@ use std::{io::Read, sync::Arc, time::Duration};
 
 #[derive(Debug)]
 pub(crate) enum Failure {
+    /// No connection came about, so the request never went out.
+    Unsent,
+    /// The request may have arrived, but no answer came back.
     Transport,
+    /// A signed decision went out, and nothing says whether it counts.
+    Unconfirmed,
     Refusal {
         code: String,
         status: u16,
@@ -25,7 +30,8 @@ pub(crate) enum Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport => f.write_str("device approval transport failed"),
+            Self::Unsent | Self::Transport => f.write_str("device approval transport failed"),
+            Self::Unconfirmed => f.write_str(crate::device_approvals::UNCONFIRMED),
             Self::Refusal { code, status, .. } => {
                 write!(f, "device approval refused: {code} (HTTP {status})")
             }
@@ -39,6 +45,16 @@ fn invalid(s: impl ToString) -> Failure {
 }
 fn cli_error(e: impl ToString) -> CliError {
     CliError::new(EXIT_FAILURE, e.to_string())
+}
+fn removal_error(failure: Failure) -> CliError {
+    let kind = match failure {
+        Failure::Unconfirmed => CliErrorKind::Unconfirmed,
+        _ => CliErrorKind::General,
+    };
+    CliError {
+        kind,
+        ..cli_error(failure)
+    }
 }
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
@@ -86,7 +102,7 @@ impl Http {
     /// so the repeat neither counts twice nor needs a second yes of the person
     /// (rdv-wire.md §3.6, "After a signed request").
     ///
-    /// `Failure::Transport` means that the decision may have counted. Any other
+    /// `Failure::Unconfirmed` means that the decision may have counted. Any other
     /// failure means that it didn't, except `removal_conflict` for
     /// `own_removal`, this computer's removal of itself: that one is stored.
     fn request_signed<T: DeserializeOwned>(
@@ -96,23 +112,17 @@ impl Http {
         body: &Value,
         own_removal: bool,
     ) -> Result<Reply<T>, Failure> {
-        let done = |failure: &Failure| own_removal && is_stored(failure);
         let first = match self.send(path, bearer, Some(body), FIRST_ANSWER_LIMIT) {
-            Err(failure) if is_no_usable_answer(&failure) && !done(&failure) => failure,
+            Err(failure)
+                if is_no_usable_answer(&failure) && !(own_removal && is_stored(&failure)) =>
+            {
+                failure
+            }
             answered => return answered,
         };
         std::thread::sleep(REPEAT_AFTER);
         self.send(path, bearer, Some(body), REPEAT_LIMIT)
-            .map_err(|second| {
-                // After a first answer that the removal is stored, no refusal
-                // can deny it.
-                let settled = settles_the_first(&second, own_removal) && !is_stored(&first);
-                if settled || done(&second) {
-                    second
-                } else {
-                    Failure::Transport
-                }
-            })
+            .map_err(|second| after_repeat(&first, second, own_removal))
     }
 
     fn send<T: DeserializeOwned>(
@@ -131,10 +141,13 @@ impl Http {
         if let Some(token) = bearer {
             request = request.bearer_auth(token);
         }
-        let response = request
-            .timeout(limit)
-            .send()
-            .map_err(|_| Failure::Transport)?;
+        let response = request.timeout(limit).send().map_err(|error| {
+            if error.is_connect() {
+                Failure::Unsent
+            } else {
+                Failure::Transport
+            }
+        })?;
         let status = response.status();
         let retry = response
             .headers()
@@ -183,6 +196,22 @@ impl Http {
     }
 }
 
+/// What a signed request ended with whose first attempt brought no usable answer.
+fn after_repeat(first: &Failure, second: Failure, own_removal: bool) -> Failure {
+    let settled = if matches!(first, Failure::Unsent) {
+        // Only the repeat can have counted, so its refusal is the answer.
+        matches!(second, Failure::Unsent) || !is_no_usable_answer(&second)
+    } else {
+        // After a first answer that the removal is stored, no refusal can deny it.
+        settles_the_first(&second, own_removal) && !is_stored(first)
+    };
+    if settled || (own_removal && is_stored(&second)) {
+        second
+    } else {
+        Failure::Unconfirmed
+    }
+}
+
 /// Whether the service says that it has stored the removal, and that only a later
 /// step failed.
 fn is_stored(failure: &Failure) -> bool {
@@ -194,7 +223,7 @@ fn is_stored(failure: &Failure) -> bool {
 /// only a step after the decision failed.
 fn is_no_usable_answer(failure: &Failure) -> bool {
     match failure {
-        Failure::Transport | Failure::Invalid(_) => true,
+        Failure::Unsent | Failure::Transport | Failure::Unconfirmed | Failure::Invalid(_) => true,
         Failure::Refusal { code, status, .. } => {
             is_stored(failure) || (*status >= 500 && code != "activation_pending")
         }
@@ -357,7 +386,8 @@ pub(crate) fn submit_enrollment_action(
 
 /// The service's answer to an approve or cancel, accepted only when it names the card that
 /// was checked and signed for and shows the action applied. A well-formed reply about
-/// another enrollment, or one still pending, must not read as success.
+/// another enrollment, or one still pending, must not read as success. Nor does it say
+/// that nothing happened, because the signed request arrived.
 fn answered(
     view: &EnrollmentView,
     action: &str,
@@ -374,9 +404,7 @@ fn answered(
         || result.fingerprint != view.fingerprint
         || result.state != expected
     {
-        return Err(invalid(format!(
-            "the service's answer does not show this enrollment {expected}"
-        )));
+        return Err(Failure::Unconfirmed);
     }
     Ok(result)
 }
@@ -784,9 +812,10 @@ pub(crate) fn daemon_remove(
         if view.account != identity.account_id {
             return Err(cli_error("removal belongs to another account"));
         }
-        removal_action(&http, &token, &device, &view, "cancel", input).map_err(cli_error)?
+        removal_action(&http, &token, &device, &view, "cancel", input).map_err(removal_error)?
     } else if params.target.as_deref() == Some(&device.public().to_hex()) {
-        let view = self_revoke(&http, &device, &identity.account_id, input).map_err(cli_error)?;
+        let view =
+            self_revoke(&http, &device, &identity.account_id, input).map_err(removal_error)?;
         let Some(view) = view else {
             // The caller looks once more whether the removal is finished.
             return Ok(json!({"state":"retiring"}));
@@ -820,7 +849,7 @@ pub(crate) fn daemon_remove(
             params.confirmed.as_ref().expect("validated target"),
             params.rotate_token,
         )
-        .map_err(cli_error)?;
+        .map_err(removal_error)?;
         let Some(view) = view else {
             return Ok(json!({"ok":true}));
         };

@@ -1500,7 +1500,11 @@ at a time, because enrollment, login and withdrawal share staged state.
   none. Its message says why in words, and when to try again.
 
 A failure reported by the cloud or the enrollment client returns
-`fed_operation_failed` with its message. If `callosum.enroll` couldn't check that
+`fed_operation_failed` with its message. For `callosum.device_remove` and
+`callosum.device_removal_cancel`, `detail.reason` `unconfirmed` says that the
+signed decision went out and the service didn't confirm it: it may have counted,
+as for [a device approval](#local-device-approvals-callosumdevice_approvals_read-callosumdevice_approvals_watch-callosumdevice_approval_answer).
+If `callosum.enroll` couldn't check that
 the account's signing key comes from CortexKit (rdv-wire §3.3), it has
 `detail.reason` `account_key_unproven` and a message for the person; nothing of the
 answer was saved, and the same call can be made again. A local failure to complete the
@@ -1752,6 +1756,10 @@ starts, route loss cannot guarantee that the cloud did not apply the action.
 
 Missing configuration is `fed_not_ready`. Network, invalid cloud data and local
 credential failures are `fed_target_unavailable`, never a successful empty list.
+If the signed decision went out and the service didn't confirm it, the refusal has
+`detail.reason` `unconfirmed` (`device-approval-ops-v1.7`): the decision may have
+counted, so the caller MUST read the list again and MUST NOT show it as failed.
+`fed_target_unavailable` without that detail means that no decision went out.
 Cloud refusals use `fed_device_approval_refused` with detail `cloud_code`,
 `http_status`, and `retry_after_s`. For the approval of a join, `cloud_code`
 `activation_pending` means that the account has no room for another device:
@@ -1778,7 +1786,8 @@ device's removal uses a fresh human sign-in token file (see
 `callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`;
 `device-approval-ops-v1.4` adds the card `revision`, and `device-approval-ops-v1.5`
 adds the refusal reasons of `fed_bad_request`. `device-approval-ops-v1.6` adds
-those of a missing confirmation.
+those of a missing confirmation, and `device-approval-ops-v1.7` a decision that
+the service didn't confirm.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
 no network I/O. They carry no `self.pending_approvals` member: approval notices
@@ -5681,3 +5690,4 @@ the test-vector set that publishes them.
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
+| `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |

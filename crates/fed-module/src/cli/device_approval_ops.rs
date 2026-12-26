@@ -6,7 +6,10 @@ use serde_json::json;
 use std::io::{BufRead, Write};
 
 fn ops_error((code, message): (String, String)) -> CliError {
-    if crate::trust_confirmation::speaks_to_person(&code) || code == "fed_device_approval_refused" {
+    if crate::trust_confirmation::speaks_to_person(&code)
+        || code == "fed_device_approval_refused"
+        || message == crate::device_approvals::UNCONFIRMED
+    {
         return CliError::new(EXIT_FAILURE, message);
     }
     CliError::new(EXIT_FAILURE, format!("{code}: {message}"))
@@ -408,6 +411,15 @@ mod tests {
             }
             assert_eq!(calls.len(), if action == "list" { 1 } else { 2 });
         }
+    }
+    /// The person reads the sentence alone. Every other failure of the daemon keeps its code.
+    #[test]
+    fn an_unconfirmed_decision_is_shown_without_a_code() {
+        let shown =
+            |message: &str| ops_error(("fed_target_unavailable".into(), message.into())).message;
+        let unconfirmed = crate::device_approvals::UNCONFIRMED;
+        assert_eq!(shown(unconfirmed), unconfirmed);
+        assert_eq!(shown("failed"), "fed_target_unavailable: failed");
     }
     #[tokio::test]
     async fn bad_code_does_not_call_answer() {

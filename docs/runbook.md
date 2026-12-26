@@ -788,14 +788,15 @@ connect directly, these numbers tell whether the limiter dropped it.
 - The dialer redials with backoff from 1 s up to 60 s, with ±20% jitter.
   Restoring the link needs no operator action; the catalog registers again on
   the next snapshot.
-- When this computer wakes up, it doesn't wait for any of these limits. Within 5 s
-  it logs `this computer slept` with `slept_ms`, checks its connection to the
-  CortexKit service, closes the sessions whose peer was silent for longer than the
-  window, dials again from the shortest backoff, and publishes a new address at
-  once. It reads its addresses again 5 s and 15 s later, because the network often
-  comes up only then. An address that is only missing isn't withdrawn at these
-  looks; if it stays away, the ordinary checks withdraw it 75 s after the wake. A
-  busy computer or a corrected clock can log the same line; it does no harm.
+- When this computer wakes up, it doesn't wait for any of these limits. Within 5 s it
+  logs `this computer slept` with `slept_ms`, checks its connection to the CortexKit
+  service, closes the sessions whose peer was silent for longer than the window, dials
+  again from the shortest backoff, and publishes a new address at once. It reads its
+  addresses again 5 s and 15 s later, because the network often comes up only then.
+  Approval requests and open computer pairing windows whose time ran out during the
+  sleep end. An address that is only missing isn't withdrawn at these looks; if it stays
+  away, the ordinary checks withdraw it 75 s after the wake. A busy computer or a
+  corrected clock can log the same line; it does no harm.
 
 To test a partition for real, note that `ufw deny` does not cut an established
 session, because connection tracking lets established flows bypass new deny

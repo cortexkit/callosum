@@ -39,6 +39,7 @@ fn cloud_failure(e: Failure) -> HandlerOutcome {
             message: refusal_message(&code),
             detail: json!({"cloud_code":code,"http_status":status,"retry_after_s":retry}),
         },
+        Failure::Unconfirmed => unconfirmed("fed_target_unavailable"),
         other => failure(other),
     }
 }
@@ -297,5 +298,29 @@ mod tests {
             refused("Not a code\u{1b}[31m"),
             "the account service refused the request"
         );
+    }
+
+    /// Only a signed decision that went out may have counted. For everything else, trying
+    /// again later is the right advice.
+    #[test]
+    fn only_a_decision_that_went_out_is_unconfirmed() {
+        assert!(matches!(
+            cloud_failure(Failure::Unconfirmed),
+            HandlerOutcome::ErrorWithDetail { code, message, detail }
+                if code == "fed_target_unavailable"
+                    && message == UNCONFIRMED
+                    && detail == json!({"reason": "unconfirmed"})
+        ));
+        for failure in [
+            Failure::Unsent,
+            Failure::Transport,
+            Failure::Invalid("bad".into()),
+        ] {
+            assert!(matches!(
+                cloud_failure(failure),
+                HandlerOutcome::Error { code, message }
+                    if code == "fed_target_unavailable" && message.ends_with("; retry later")
+            ));
+        }
     }
 }

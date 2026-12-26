@@ -495,6 +495,8 @@ pub struct CpairHub {
     /// Held across every open and cancel, from the store write to the live
     /// registration, so an older open can never retire a newer window.
     windows: StdMutex<()>,
+    /// Tells every open window to look whether its time is over.
+    pub(crate) clock_looks: watch::Sender<()>,
     /// Every pairing task: dial loops, sessions, relay grants and window
     /// timers. Each watches its window's cancellation, which shutdown also
     /// cancels, and main waits for them, up to its shutdown budget, during
@@ -682,6 +684,7 @@ impl CpairHub {
             live: StdMutex::new(HashMap::new()),
             config: OnceLock::new(),
             windows: StdMutex::new(()),
+            clock_looks: watch::Sender::default(),
             tasks: tokio_util::task::TaskTracker::new(),
             #[cfg(test)]
             test_hooks: TestHooks::default(),
@@ -803,12 +806,32 @@ impl CpairHub {
             let hub = Arc::downgrade(self);
             let id = row.id;
             let lifetime = Duration::from_millis(row.expires_at_ms.saturating_sub(now_ms()));
+            let expires_at_ms = row.expires_at_ms;
+            let mut looks = self.clock_looks.subscribe();
             let cancel = live.cancel.clone();
             let _ = runtime;
+            let over = {
+                let hub = hub.clone();
+                async move {
+                    let timer = tokio::time::sleep(lifetime);
+                    tokio::pin!(timer);
+                    loop {
+                        tokio::select! {
+                            () = &mut timer => return,
+                            Ok(()) = looks.changed() => {
+                                let now = hub.upgrade().map_or_else(now_ms, |hub| hub.clock_ms());
+                                if now >= expires_at_ms {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
             self.tasks.spawn(async move {
                 tokio::select! {
                     () = cancel.cancelled() => {}
-                    () = tokio::time::sleep(lifetime) => {
+                    () = over => {
                         let Some(hub) = hub.upgrade() else { return };
                         if hub.end_when_over(id, &cancel).await {
                             hub.publish_end(id).await;
@@ -829,6 +852,12 @@ impl CpairHub {
             let hub = Arc::clone(self);
             self.tasks.spawn(dial_loop(hub, live));
         }
+    }
+
+    /// End the windows whose time is over by the wall clock. For the moment when
+    /// the computer wakes up: their own timers can have stood still.
+    pub(crate) fn look_at_clock(&self) {
+        self.clock_looks.send_replace(());
     }
 
     /// End the window whose five minutes are over, unless an attempt owns it. Returns whether
