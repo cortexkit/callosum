@@ -401,9 +401,9 @@ Turning a switch on asks for your approval. Turning it off doesn't.
   your local modules declare. Only the computer (through the desktop app or
   `ck`), never the device the switch limits, can turn optional ones off or back on.
   Turning actions back on or restoring defaults that give more access asks you
-  to verify it's you, and that question never goes to the device itself. Turning them
-  off doesn't ask. If another of your computers pairs the device again while it's still
-  paired here, what you turned off stays off.
+  to verify it's you, on this computer or on one of your paired devices. Turning
+  them off doesn't ask. If another of your computers pairs the device again while
+  it's still paired here, what you turned off stays off.
 - That phone's share sheet works by itself, too: sending a photo or a link into a
   chat needs no permission group. What counts is that the phone proved the
   genuine app when you paired it.

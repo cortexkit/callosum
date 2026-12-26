@@ -283,23 +283,25 @@ impl FedStore {
         Ok(saved)
     }
 
-    /// The devices that `confirmer` added here and that are still paired in this
-    /// way: what the device list shows as `confirmed_devices` of that computer. An
-    /// entry that can't be read is an error, so that nobody is missing.
-    pub fn remote_pair_added_by(
+    /// The devices whose yes could really be that of `computer`: those that it added
+    /// here (what the device list shows as its `confirmed_devices`), and those whose
+    /// approval key it vouched for. An entry that can't be read is an error, so that
+    /// nobody is missing.
+    pub fn remote_pair_devices_of(
         &self,
-        confirmer: PublicKey,
+        computer: PublicKey,
     ) -> Result<std::collections::HashSet<PublicKey>, StoreError> {
         self.store.with_conn(|conn| {
-            let added = conn
+            let devices = conn
                 .prepare_cached(
                     "SELECT g.peer_pubkey_hex FROM remote_pair_grants g JOIN roster r USING (peer_pubkey_hex)
-                     WHERE g.confirmer = ?1 AND g.pairing_generation = r.ceremony_counter",
+                     WHERE g.confirmer = ?1 AND g.pairing_generation = r.ceremony_counter
+                     UNION SELECT peer_pubkey_hex FROM consent_keys WHERE vouched_by = ?1",
                 )?
-                .query_map([confirmer.to_hex()], |row| row.get::<_, String>(0))?
+                .query_map([computer.to_hex()], |row| row.get::<_, String>(0))?
                 .map(|hex| PublicKey::from_hex(&hex?).map_err(|_| rusqlite::Error::InvalidQuery))
                 .collect();
-            added
+            devices
         })
     }
 

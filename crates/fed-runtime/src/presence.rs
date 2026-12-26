@@ -1439,8 +1439,8 @@ impl PresenceRegistry {
 
     /// Says that `question` asks about a computer that `introducer` introduced. Until
     /// the returned value is dropped, a request with this text doesn't go to devices
-    /// that the introducer itself added here: with a permission for apps alone it
-    /// could otherwise say yes to its own introductions.
+    /// that the introducer itself added here or whose approval key it vouched for: with
+    /// a permission for apps alone it could otherwise say yes to its own introductions.
     ///
     /// The text has to do, because the service names neither the module nor the
     /// operation in a request, and promises to pass the text on unchanged. If
@@ -1486,7 +1486,7 @@ impl PresenceRegistry {
         crate::blocking::run_blocking(READ, move || {
             let mut devices = HashSet::new();
             for introducer in introducers {
-                devices.extend(store.remote_pair_added_by(introducer)?);
+                devices.extend(store.remote_pair_devices_of(introducer)?);
             }
             Ok::<_, StoreError>(devices)
         })

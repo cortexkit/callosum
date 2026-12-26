@@ -2535,8 +2535,7 @@ Save and reset ask you to verify it's you before widening access, including
 when a saved change can restore access to actions that aren't available now.
 A change that only takes access away doesn't ask. A mixed change asks once
 and names the actions it turns on, including their requirements. A reset asks
-whether to restore everything that was switched off. The device itself never gets
-this question. If no other device can answer, it comes up at this computer only. The
+whether to restore everything that was switched off. The
 [local access change setting](#local-access-change-setting) is checked first for
 a widening request. After a successful write, reusing a request ID returns the
 first response unchanged without another question, even with a stale revision.
@@ -2809,9 +2808,7 @@ operation (used by <devices>)?`. A verified pairing still counts for these
 checks and for the app-only setting if the device is missing from the account's
 list or temporarily suspended. Removing operations, clearing a group,
 changing groups without adding access, and configuring a group for an unpaired
-device do not ask. The devices that the change is about don't get the question. If no other
-device can answer, it comes up at this computer only. Approval uses `operator.confirm`
-with kind `enrollment`. Callosum rechecks
+device do not ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
 the store unchanged. A missing confirmation is refused as in [Why a confirmation
 is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses without
@@ -5884,7 +5881,7 @@ the test-vector set that publishes them.
 | `device-approval-ops-v1.9` | Cancelling a removal (`callosum.device_approval_answer` with `kind: "removal"` and `decision: "cancel"`, and `callosum.device_removal_cancel`) asks the person to verify it's them, because it keeps a device in the account. An app that gave up after a few seconds needs the same patience as for an approval. No member changed. |
 | Sign-ins and keys on a desktop | The vault's `connectors.list` and `manage.*` operations are no longer for phones only: a paired desktop app may call them, too ([fed-wire.md](fed-wire.md)). |
 | `introduce-v1.1` | The question of `callosum.remote_pairing_permission_set` says that phones can confirm things here, too. A question about an introduced computer (`callosum.introduce_ask`) doesn't go to devices that the introducing computer added or vouched for. No request or reply changed. |
-| Who is asked about more access | A question that gives a paired device more access (`callosum.device_access_save`, `callosum.device_access_reset`, `callosum.peer_set_profile`, `callosum.expose_edit`) doesn't go to that device. A device that another computer pairs again keeps its group and its switches. No member changed. |
+| Pairing a device again | A device that another computer pairs again while it's paired here keeps its group and its switches. No member changed. |
 | `devices-batch-left-out-v1` | Added the optional `batch_left_out` to the rows of `callosum.devices_read` and `callosum.devices_watch`: `older_version` or `too_many` for a connected computer that a pairing with all computers leaves out. Absent otherwise. |
 | `devices-identity-in-use-v1` | Added the optional `self.identity_in_use_elsewhere` to `callosum.devices_read` and `callosum.devices_watch`: another computer uses this computer's identity. Absent otherwise. |
 | `devices-computer-returned-v1` | `trust` in `callosum.devices_read` and `callosum.devices_watch` is `suspended` for a computer that has to be paired again because this computer was removed from the account and joined it again. It was `verified` before. No member is new. |

@@ -294,9 +294,10 @@ fn vouch_app(f: &Fixture, app: PublicKey, confirmer: PublicKey, bytes: &[u8]) {
     ));
 }
 
-/// A computer that may add apps here, and nothing else, adds an app and a phone of its
-/// own. Then it introduces a computer. Its devices must not say yes to that: not at once,
-/// not with a later connection, and no alert may go to them.
+/// A computer that may add apps here, and nothing else, adds a phone. It also vouches for
+/// the approval key of an app that was paired by code. Then it introduces a computer. The
+/// two devices must not say yes to that: not at once, not with a later connection, and no
+/// alert may go to them.
 #[tokio::test]
 async fn an_introducers_own_devices_are_not_asked_about_its_introduction() {
     let mut g = AnyFixture::new();
@@ -307,14 +308,12 @@ async fn an_introducers_own_devices_are_not_asked_about_its_introduction() {
     g.f.record_phone_release_proof(phone);
     g.f.register_phone(phone, 3, &g.f.key);
     let db = rusqlite::Connection::open(g.f.root.join("store.db")).unwrap();
-    for (device, counter) in [(g.app, 2), (phone, 3)] {
-        db.execute(
-            "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
-             VALUES (?1, ?2, ?3, 0)",
-            rusqlite::params![device.to_hex(), counter, g.confirmer.to_hex()],
-        )
-        .unwrap();
-    }
+    db.execute(
+        "INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
+         VALUES (?1, 3, ?2, 0)",
+        [phone.to_hex(), g.confirmer.to_hex()],
+    )
+    .unwrap();
     drop(db);
     let watch_phone = async || {
         let watch = g.f.registry.watch_opts(phone, Some(3), any_options(true));
@@ -356,10 +355,9 @@ async fn an_introducers_own_devices_are_not_asked_about_its_introduction() {
     cancel.cancel();
     any_reply(hold).await;
     assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
-    let _other = g
-        .f
-        .registry
-        .introduction_asked("Pair another one?", g.confirmer);
+    let _other =
+        g.f.registry
+            .introduction_asked("Pair another one?", g.confirmer);
     let cancel = CancellationToken::new();
     let mut hold = g.start(5, cancel.clone());
     any_notice(&mut hold, &mut *app).await;
