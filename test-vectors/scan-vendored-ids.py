@@ -182,7 +182,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": f"test-vectors/device-replaces-pretag/{name}",
         }
         for name, sha256 in {
-            "README.md": "af70b12b41d107540e073a445ecb561cda27624a932181c8204184da824c8fcc",
+            "README.md": "970673942918ddebfe73394fc5bdce6851b11533464af5f9db4dc72c6e5d1b21",
             "SHA256SUMS": "a11509311850db347e52a5d9790d83b4184e3320f0a6497cc5f9278e5c86316f",
             "device-replaces.json": "a5764fc9018ed31ae2f6b8732969e0d5728966915e5bc5f03f78e751834137cd",
         }.items()
