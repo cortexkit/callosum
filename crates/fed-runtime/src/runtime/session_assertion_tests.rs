@@ -111,7 +111,7 @@ async fn deliver_assertion(
     assert_eq!(
         state,
         PeerSessionState::Active,
-        "an assertion never ends the session"
+        "the store answered the assertion check, so the session stays open"
     );
 }
 
@@ -122,6 +122,54 @@ fn stored_counter(harness: &Harness) -> Option<u32> {
         .unwrap()
         .unwrap()
         .counter
+}
+
+#[tokio::test]
+async fn a_phone_retries_its_session_when_the_proof_record_could_not_be_read() {
+    let sample = sample();
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    enroll(&harness, Some(DeviceClass::Phone), Some(&sample.key));
+    let (session, forwarder, retention, mut outputs) =
+        new_session(&mut harness, sample.handshake_hash);
+    let db = rusqlite::Connection::open(harness.store.data_dir().join("store.db")).unwrap();
+    db.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    db.execute(
+        "UPDATE roster SET attest_counter = 'unreadable' WHERE peer_pubkey_hex = ?1",
+        [harness.peer_public.to_hex()],
+    )
+    .unwrap();
+    assert!(harness
+        .store
+        .session_proof_row(harness.peer_public)
+        .is_err());
+    for event in [
+        SessionEvent::SessionAssertion {
+            assertion: sample.assertions[0].to_vec(),
+        },
+        SessionEvent::AndroidSessionSignature {
+            signature: Vec::new(),
+        },
+    ] {
+        let ended = session
+            .handle_session_event(
+                Some(event),
+                &forwarder,
+                &retention,
+                &mut outputs,
+                &mut PeerSessionState::Active,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(ended, Some(CloseReason::LocalBye { code }) if code == FED_REKEY_NEEDED_BYE)
+        );
+        assert!(!session.release_build.load(Ordering::Acquire));
+    }
+    drop(db);
+    forwarder.shutdown();
+    drop(session);
+    harness.cleanup();
 }
 
 #[tokio::test]
