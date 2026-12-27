@@ -20,7 +20,7 @@ fn settings_handler(user_file: PathBuf) -> (FedModuleHandler, Arc<ModuleSettings
 }
 
 async fn checked_health(handler: &FedModuleHandler) -> HealthReport {
-    let report = handler.health().await;
+    let (report, _) = handler.health_report_and_causes().await;
     // The supervisor drops invalid summaries in subc-daemon/src/health_summary.rs.
     if let Some(summary) = &report.summary {
         assert!(!summary.trim().is_empty());

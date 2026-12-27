@@ -2243,7 +2243,7 @@ The local terminal mapping is fixed:
 | unknown reason | the same `fed_subscription_ended` Error with the reason string unchanged; the unknown opaque body is not interpreted |
 | session loss | the same Error with detail `{"reason":"session_closed"}` |
 
-A `subscription_refused` becomes a local Error with its code unchanged. Callosum never resubscribes for a local caller, including after rotation or session loss: the caller decides when to reopen. The local shapes are pinned by `test-vectors/fed-reexport-watch-v1/`, generated through the production relay and the local module SDK.
+A `subscription_refused` becomes a local Error with its code unchanged. Callosum never resubscribes for a local caller, including after rotation or session loss: the caller decides when to reopen. The local shapes are pinned by `test-vectors/fed-reexport-watch-v2/`, generated through the production relay and the local module SDK.
 
 **Ids.** The origin chooses the `id`. Within one session, every `subscribe` id MUST be greater than every earlier `subscribe` id on that session, refused ones included, so an id is never reused; a lower or equal id is a §12 violation. The receiver needs only one high-water mark per session plus its live set. Ids are scoped to the session: a successor session starts afresh. The serving side records the id before admission, so even a refused `subscribe` raises the mark.
 

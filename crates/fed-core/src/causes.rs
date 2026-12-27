@@ -547,6 +547,26 @@ mod tests {
                 assert_eq!(cause.values["part"], Value::thing("calendar"));
             }
         }
+        for (reason, expected) in [
+            ("revoked", "not_allowed_there"),
+            ("not_exposed", "not_allowed_there"),
+            ("module_restarted", "part_starting"),
+            ("draining", "computer_restarting"),
+            ("lagged", "connection_lost"),
+            ("a reason of a later version", "connection_lost"),
+        ] {
+            let ended = for_wire_code(
+                "fed_subscription_ended",
+                Some(&serde_json::json!({"reason": reason})),
+                CallSource::Watch,
+                Some(target("work", None)),
+                Some("calendar"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(ended.code, expected, "{reason}");
+            assert!(ended.started.is_none());
+        }
         let disabled = for_wire_code(
             "fed_remote_tools_off",
             None,
@@ -587,6 +607,11 @@ pub fn for_wire_code(
         .and_then(|detail| detail.get("away_since_ms"))
         .and_then(serde_json::Value::as_u64)
         .filter(|&n| n <= cortexkit_causes::MAX_SAFE_INTEGER);
+    let hint = |field| {
+        detail
+            .and_then(|detail| detail.get(field))
+            .and_then(serde_json::Value::as_str)
+    };
     let cause = match code {
         "fed_peer_away" => computer_away(target?, since),
         "fed_not_exposed" => not_allowed_there(target?),
@@ -608,11 +633,6 @@ pub fn for_wire_code(
         | "fed_claim_unsupported" => computer_needs_update(target?),
         "fed_target_unavailable" => {
             let (target, part) = (target?, Value::thing(part?));
-            let hint = |field| {
-                detail
-                    .and_then(|detail| detail.get(field))
-                    .and_then(serde_json::Value::as_str)
-            };
             if hint("host_reason") == Some("restoring") {
                 part_restoring(target, part)
             } else if matches!(
@@ -624,13 +644,19 @@ pub fn for_wire_code(
                 part_not_answering(target, part)
             }
         }
+        // `docs/fed-wire.md` §8.9 lists how a watch can end.
+        "fed_subscription_ended" => match hint("reason") {
+            Some("not_exposed" | "revoked") => not_allowed_there(target?),
+            Some("module_restarted") => part_starting(target?, Value::thing(part?)),
+            Some("draining") => computer_restarting(target?),
+            _ => connection_lost(target?),
+        },
         "fed_deadline" => no_answer_in_time(target?),
         "fed_partition"
         | "fed_session_closed"
         | "fed_shutdown"
         | "fed_dispatch_ambiguous"
-        | "fed_admission_fenced"
-        | "fed_subscription_ended" => connection_lost(target?),
+        | "fed_admission_fenced" => connection_lost(target?),
         "fed_not_sent" => not_sent(target?),
         "fed_outcome_expired" | "fed_seq_fenced" => outcome_forgotten(target?),
         "fed_tombstoned" | "fed_suspended" => target_left_account(target?),

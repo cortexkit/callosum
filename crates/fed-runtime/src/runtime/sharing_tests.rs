@@ -1907,7 +1907,9 @@ async fn a_share_can_be_turned_off_while_its_module_is_away() {
         assert!(
             matches!(
                 set(&f, request(peer, true)).await,
-                subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_bad_request"
+                subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                    if code == "fed_bad_request"
+                        && detail["causes"][0]["code"] == "sharing_switch_gone"
             ),
             "turning on needs the running module"
         );
@@ -1931,7 +1933,8 @@ async fn a_share_can_be_turned_off_while_its_module_is_away() {
         unknown["params"]["share"] = "other".into();
         assert!(matches!(
             set(&f, unknown).await,
-            subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_bad_request"
+            subc_client_rs::HandlerOutcome::ErrorWithDetail { code, .. }
+                if code == "fed_bad_request"
         ));
     }
 }

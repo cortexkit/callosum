@@ -5484,7 +5484,7 @@ mod tests {
     #[tokio::test]
     async fn health_reports_os_bound_listener_address() {
         let handler = test_handler();
-        let metrics = handler.health().await.metrics.unwrap();
+        let metrics = handler.health_report_and_causes().await.0.metrics.unwrap();
         assert!(metrics["listen_addr"].is_null());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5492,7 +5492,7 @@ mod tests {
         assert_ne!(address.port(), 0);
         handler.state.listen_addr.set(address).unwrap();
 
-        let metrics = handler.health().await.metrics.unwrap();
+        let metrics = handler.health_report_and_causes().await.0.metrics.unwrap();
         assert_eq!(metrics["listen_addr"], address.to_string());
     }
 
@@ -5501,12 +5501,12 @@ mod tests {
     #[tokio::test]
     async fn health_reports_unwritten_and_dropped_read_summaries() {
         let handler = test_handler();
-        let metrics = handler.health().await.metrics.unwrap();
+        let metrics = handler.health_report_and_causes().await.0.metrics.unwrap();
         assert!(metrics["audit"].get("read_summaries").is_none());
         let root = temp_dir("health-read-summaries");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
-        let metrics = handler.health().await.metrics.unwrap();
+        let metrics = handler.health_report_and_causes().await.0.metrics.unwrap();
         assert_eq!(
             metrics["audit"]["read_summaries"],
             serde_json::json!({"unwritten_rows": 0, "dropped_rows": 0, "dropped_reads": 0})
@@ -5528,7 +5528,7 @@ mod tests {
             )
             .await;
         assert!(handler.state.health.serving_drain().is_draining());
-        let metrics = handler.health().await.metrics.unwrap();
+        let metrics = handler.health_report_and_causes().await.0.metrics.unwrap();
         assert_eq!(metrics["draining"], true);
         assert!(handler.state.health.serving_drain().is_restarting());
     }

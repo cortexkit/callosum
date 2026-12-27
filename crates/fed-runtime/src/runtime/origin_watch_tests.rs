@@ -499,10 +499,9 @@ async fn assert_origin_watch_session_closed(local: &mut TcpStream) {
     );
     let error: subc_protocol::ErrorBody = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(error.code, "fed_subscription_ended");
-    assert_eq!(
-        error.detail,
-        Some(serde_json::json!({"reason":"session_closed"}))
-    );
+    let detail = error.detail.unwrap();
+    assert_eq!(detail["reason"], "session_closed");
+    assert_eq!(detail["causes"][0]["code"], "connection_lost");
 }
 
 // The daemon half of a real SDK provider registration. Keep the listener so
@@ -1247,6 +1246,8 @@ async fn origin_watch_local_vectors_match_production_relay_and_sdk() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
     harness.negotiated.peer_max_subscriptions = Some(1);
     let handler = origin_watch_handler(&harness);
+    // The peer has a new key in each run. The recording names it by a fixed one.
+    let peer_fp = handler.peer_fp.clone();
     let pump = harness.spawn_origin_pump();
     let mut local =
         subc_client_rs::test_support::ModuleHarness::start(|_| OriginWatchModule(handler), [])
@@ -1257,10 +1258,13 @@ async fn origin_watch_local_vectors_match_production_relay_and_sdk() {
         )))
         .await;
     let mut rows = Vec::new();
-    fn row(case: &str, frame: &subc_protocol::frame::Frame) -> serde_json::Value {
+    let row = |case: &str, frame: &subc_protocol::frame::Frame| {
+        let body = std::str::from_utf8(&frame.body)
+            .unwrap()
+            .replace(&peer_fp, &"1".repeat(32));
         serde_json::json!({"case":case,"module_id":"fixture-module","frame_type":format!("{:?}",frame.header.ty),
-            "body_hex":hex::encode(&frame.body),"body_json":serde_json::from_slice::<serde_json::Value>(&frame.body).ok()})
-    }
+            "body_hex":hex::encode(&body),"body_json":serde_json::from_str::<serde_json::Value>(&body).ok()})
+    };
     for (index, reason) in [
         "completed",
         "unsubscribed",
@@ -1348,7 +1352,7 @@ async fn origin_watch_local_vectors_match_production_relay_and_sdk() {
     let bytes = serde_json::to_vec_pretty(&rows).unwrap();
     let checksum = format!("{:x}  local.json\n", Sha256::digest(&bytes));
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/fed-reexport-watch-v1");
+        .join("../../test-vectors/fed-reexport-watch-v2");
     if std::env::var_os("CK_GENERATE_REEXPORT_WATCH_VECTORS").is_some() {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("local.json"), &bytes).unwrap();

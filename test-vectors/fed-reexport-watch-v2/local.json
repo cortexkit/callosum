@@ -1,0 +1,277 @@
+[
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f6c696d6974222c226d657373616765223a227065657220737562736372697074696f6e206361702072656163686564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22746f6f5f6d7563685f61745f6f6e6365222c2267726f7570223a2277616974222c2273746172746564223a226e6f222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d7d7d",
+    "body_json": {
+      "code": "fed_subscription_limit",
+      "detail": {
+        "causes": [
+          {
+            "code": "too_much_at_once",
+            "group": "wait",
+            "started": "no",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ]
+      },
+      "message": "peer subscription cap reached"
+    },
+    "case": "cap_refusal",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "case": "open",
+    "local_frames": [],
+    "module_id": "fixture-module",
+    "request": {
+      "method": "fixture.watch",
+      "params": {
+        "cursor": "one"
+      }
+    }
+  },
+  {
+    "body_hex": "207b22736e617073686f74223a317d0a",
+    "body_json": {
+      "snapshot": 1
+    },
+    "case": "notice",
+    "frame_type": "StreamData",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "",
+    "body_json": null,
+    "case": "completed",
+    "frame_type": "StreamEnd",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "",
+    "body_json": null,
+    "case": "unsubscribed",
+    "frame_type": "StreamEnd",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a2264656e696564222c226d657373616765223a2270726976617465222c2264657461696c223a7b2273636f7065223a2261227d7d",
+    "body_json": {
+      "code": "denied",
+      "detail": {
+        "scope": "a"
+      },
+      "message": "private"
+    },
+    "case": "module_error",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22636f6e6e656374696f6e5f6c6f7374222c2267726f7570223a22636f6e6e656374696f6e222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a226c6167676564227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "connection_lost",
+            "group": "connection",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "lagged"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "lagged",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22706172745f7374617274696e67222c2267726f7570223a2277616974222c2276616c756573223a7b2270617274223a7b226964223a22666978747572652d6d6f64756c65227d2c22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a226d6f64756c655f726573746172746564227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "part_starting",
+            "group": "wait",
+            "values": {
+              "part": {
+                "id": "fixture-module"
+              },
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "module_restarted"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "module_restarted",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a226e6f745f616c6c6f7765645f7468657265222c2267726f7570223a227065726d697373696f6e222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a226e6f745f6578706f736564227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "not_allowed_there",
+            "group": "permission",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "not_exposed"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "not_exposed",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a226e6f745f616c6c6f7765645f7468657265222c2267726f7570223a227065726d697373696f6e222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a227265766f6b6564227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "not_allowed_there",
+            "group": "permission",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "revoked"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "revoked",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22636f6e6e656374696f6e5f6c6f7374222c2267726f7570223a22636f6e6e656374696f6e222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a22726f746174696e67227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "connection_lost",
+            "group": "connection",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "rotating"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "rotating",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22636f6d70757465725f72657374617274696e67222c2267726f7570223a2277616974222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a22647261696e696e67227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "computer_restarting",
+            "group": "wait",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "draining"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "draining",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22636f6e6e656374696f6e5f6c6f7374222c2267726f7570223a22636f6e6e656374696f6e222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a226675747572655f726561736f6e227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "connection_lost",
+            "group": "connection",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "future_reason"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "future_reason",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  },
+  {
+    "body_hex": "7b22636f6465223a226665645f737562736372697074696f6e5f656e646564222c226d657373616765223a2272656d6f746520737562736372697074696f6e20656e646564222c2264657461696c223a7b22636175736573223a5b7b22636f6465223a22636f6e6e656374696f6e5f6c6f7374222c2267726f7570223a22636f6e6e656374696f6e222c2276616c756573223a7b22746172676574223a7b226964223a223131313131313131313131313131313131313131313131313131313131313131222c226e616d65223a2270656572227d7d7d5d2c22726561736f6e223a2273657373696f6e5f636c6f736564227d7d",
+    "body_json": {
+      "code": "fed_subscription_ended",
+      "detail": {
+        "causes": [
+          {
+            "code": "connection_lost",
+            "group": "connection",
+            "values": {
+              "target": {
+                "id": "11111111111111111111111111111111",
+                "name": "peer"
+              }
+            }
+          }
+        ],
+        "reason": "session_closed"
+      },
+      "message": "remote subscription ended"
+    },
+    "case": "session_closed",
+    "frame_type": "Error",
+    "module_id": "fixture-module"
+  }
+]
