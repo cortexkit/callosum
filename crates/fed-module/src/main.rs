@@ -160,7 +160,11 @@ fn main() -> ExitCode {
     // umbrella dispatch). `--subc` is exclusively the supervision flag — no CLI
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
-    if is_manifest_probe() {
+    if is_probe("--causes") {
+        print!("{}", fed_core::causes::CAUSES.to_list().to_json());
+        return ExitCode::SUCCESS;
+    }
+    if is_probe("--manifest") {
         return print_manifest_probe();
     }
     if parse_subc_arg().is_none() {
@@ -3728,14 +3732,10 @@ fn parse_local_effect_status_value(value: &Value) -> Result<EffectRef, String> {
     })
 }
 
-/// Whether this invocation is the offline manifest probe: exactly
-/// `ck-callosum --manifest` and nothing else. The daemon's lint runs each
-/// module program this way, with stdin closed, and reads the registration
-/// manifest from stdout. `--subc` still selects serve mode wherever it
-/// appears, so a probe never carries it and this check stays exact.
-fn is_manifest_probe() -> bool {
+/// A probe takes one flag, so `--subc` still selects serve mode wherever it appears.
+fn is_probe(flag: &str) -> bool {
     let mut args = std::env::args_os().skip(1);
-    matches!((args.next(), args.next()), (Some(only), None) if only == "--manifest")
+    matches!((args.next(), args.next()), (Some(only), None) if only == flag)
 }
 
 /// The exact bytes the `--manifest` probe prints: the registration manifest

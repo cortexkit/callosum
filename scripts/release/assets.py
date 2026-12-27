@@ -15,6 +15,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 
 BINARY = "ck-callosum"
+CAUSES = "causes-callosum.json"
 NOTICES = "THIRD-PARTY-NOTICES.md"
 APP = "Connected Devices.app"
 APP_PROGRAM = f"{APP}/Contents/MacOS/{BINARY}"
@@ -299,6 +300,10 @@ def assemble(args):
     content = source.read_bytes()
     if not content:
         raise ValueError(f"{source}: module page is empty")
+    catalog = SCRIPTS.parent / "crates/fed-core" / CAUSES
+    causes = catalog.read_bytes()
+    if not causes:
+        raise ValueError(f"{catalog}: causes catalog is empty")
 
     args.output.mkdir(parents=True)
     for name in sorted(files):
@@ -306,6 +311,9 @@ def assemble(args):
     page = args.output / "module-callosum.md"
     page.write_bytes(content)
     page.with_suffix(".md.sha256").write_bytes(checksum(page))
+    catalog = args.output / CAUSES
+    catalog.write_bytes(causes)
+    catalog.with_suffix(".json.sha256").write_bytes(checksum(catalog))
     # `ck upgrade` copies only the databases named here before an update. Without
     # them, its undo would leave the old program with a store it can't open.
     manifest: dict[str, object] = {
@@ -315,7 +323,7 @@ def assemble(args):
         "requires_core": floor,
     }
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(files) + 3} files in {args.output}")
+    print(f"Verified {len(archives)} ZIPs and sidecars; prepared {len(files) + 5} files in {args.output}")
 
 
 def main():
