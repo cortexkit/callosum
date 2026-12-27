@@ -7,6 +7,7 @@
 pub mod cli;
 
 pub use fed_base::blocking;
+pub use fed_runtime::{account_devices_read, ACCOUNT_DEVICES_READ_OPERATION};
 pub use fed_runtime::{
     admission, computer_pairing, computers_read, config_consent, consent_key, consent_statement,
     cpair_runtime, device_approvals, device_names, devices_read, devices_watch, doctor,

@@ -37,8 +37,8 @@ impl Report {
 /// can be out of date, and it is empty whenever this computer isn't connected
 /// to the service. A device that is missing here is unknown, not disconnected.
 ///
-/// It is kept in memory only. Each connection starts empty, so nothing that an
-/// earlier connection or another account reported can be shown.
+/// It is kept in memory only. Each connection starts without device reports,
+/// but the arrival time of the account's list survives a disconnect.
 #[derive(Default)]
 pub struct AccountOnline(watch::Sender<Reports>);
 
@@ -47,6 +47,7 @@ pub struct Reports {
     /// The account and signing key that the devices below belong to.
     binding: Option<String>,
     devices: HashMap<PublicKey, Report>,
+    as_of_ms: Option<u64>,
 }
 
 impl Reports {
@@ -55,6 +56,7 @@ impl Reports {
         if self.binding.as_deref() != binding {
             self.binding = binding.map(str::to_owned);
             self.devices.clear();
+            self.as_of_ms = None;
         }
     }
 
@@ -68,9 +70,10 @@ impl Reports {
 
 impl AccountOnline {
     /// Applies the signed device list, which replaces everything known before.
-    pub fn replace(&self, binding: Option<&str>, rows: &[RegistryRow]) {
+    pub fn replace(&self, binding: Option<&str>, rows: &[RegistryRow], received_at_ms: u64) {
         self.edit(|reports| {
             reports.belong_to(binding);
+            reports.as_of_ms = Some(received_at_ms);
             reports.devices = rows
                 .iter()
                 .filter_map(|row| {
@@ -82,35 +85,47 @@ impl AccountOnline {
     }
 
     /// Applies the row of a single signed change other than a removal.
-    pub fn update(&self, binding: Option<&str>, row: &RegistryRow) {
+    pub fn update(&self, binding: Option<&str>, row: &RegistryRow, received_at_ms: u64) {
         let Ok(device) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             return;
         };
         self.edit(|reports| {
             reports.belong_to(binding);
+            reports.as_of_ms = Some(received_at_ms);
             reports.devices.insert(device, Report::of(row));
         });
     }
 
-    pub fn remove(&self, device: PublicKey) {
+    pub fn remove(&self, binding: Option<&str>, device: PublicKey, received_at_ms: u64) {
         self.edit(|reports| {
+            reports.belong_to(binding);
+            reports.as_of_ms = Some(received_at_ms);
             reports.devices.remove(&device);
         });
     }
 
     /// Forgets everything, because the connection that reported it has ended.
     pub fn clear(&self) {
-        self.edit(|reports| *reports = Reports::default());
+        self.edit(|reports| reports.devices.clear());
     }
 
     /// The reports for the account with this binding; empty if the known ones
     /// belong to another account.
     pub fn of_account(&self, binding: Option<&str>) -> HashMap<PublicKey, Report> {
+        self.inventory_of_account(binding).1
+    }
+
+    /// Arrival time of the last applied list or change, and current device
+    /// reports, both read together and only for the given account binding.
+    pub fn inventory_of_account(
+        &self,
+        binding: Option<&str>,
+    ) -> (Option<u64>, HashMap<PublicKey, Report>) {
         let reports = self.0.borrow();
         if binding.is_some() && reports.binding.as_deref() == binding {
-            reports.devices.clone()
+            (reports.as_of_ms, reports.devices.clone())
         } else {
-            HashMap::new()
+            (None, HashMap::new())
         }
     }
 

@@ -66,6 +66,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ),
         ("callosum.device_names", "reserved:cingulate"),
         ("callosum.account_read", "any local caller"),
+        ("callosum.account_devices_read", "direct caller"),
         (
             "callosum.fleet_keybook_read",
             "nonce-verified `fleet-guard/v1` module, reserved:cingulate or reserved:entorhinal",
@@ -302,6 +303,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("vault_approval_key::handle(")
                 || body.contains("tap_key::handle(")
                 || body.contains("computers_read::handle_value(")
+                || body.contains("account_devices_read::handle_value(")
                 || body.contains("device_names::handle_value(")
                 || body.contains("fleet_carrier::handle(")
                 || body.contains("fleet_carrier::handle_shared_permissions_use(")
@@ -344,6 +346,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fleet_carrier::STATUS_WATCH" => "callosum.fleet_record_status_watch",
                 "fleet_carrier::COMPUTERS_READ" => "callosum.fleet_computers_read",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
+                "fed_module::ACCOUNT_DEVICES_READ_OPERATION" => "callosum.account_devices_read",
                 "ACCOUNT_PIN_READ_OPERATION" => "callosum.account_pin_read",
                 "HUB_READ_OPERATION" => "callosum.hub_read",
                 "HUB_WATCH_OPERATION" => "callosum.hub_watch",
