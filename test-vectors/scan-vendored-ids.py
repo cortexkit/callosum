@@ -254,7 +254,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ),
         }
         for name, sha256 in {
-            "README.md": "c3b2c50d5ac80d50673a936ad0fef4c9e303ba4b88f84385ecba487226870066",
+            "README.md": "4d1c482dd17c506c3c2658d848e773dfb0f0101631ab698ed973797e4bd8fa02",
             "SHA256SUMS": "583e8ff4ddc5b70549453abb41dccd772c9828e83387d6d3368638f27e649437",
             "cases.json": "b22e099086db5c9fc7a9f74f04fe9cae11e48b57be0cee81877c535a7d6937af",
         }.items()
