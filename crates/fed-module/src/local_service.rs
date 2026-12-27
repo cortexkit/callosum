@@ -120,10 +120,7 @@ mod tests {
             CopyServiceError::Superseded
         ));
         for error in [refused("machine_unavailable"), ScopeCallError::Timeout] {
-            assert!(matches!(
-                copy_error(error),
-                CopyServiceError::Unanswered(_)
-            ));
+            assert!(matches!(copy_error(error), CopyServiceError::Unanswered(_)));
         }
     }
 }

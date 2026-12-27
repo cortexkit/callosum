@@ -29,10 +29,7 @@ impl DeviceCopyFacts {
     pub fn header(&self, own_key: fed_core::identity::PublicKey) -> Option<String> {
         use sha2::{Digest, Sha256};
         let system = self.system_id_hash.as_ref()?.to_ascii_lowercase();
-        let input = format!(
-            "ck-account-copy|v1|{}|{system}",
-            own_key.to_hex()
-        );
+        let input = format!("ck-account-copy|v1|{}|{system}", own_key.to_hex());
         let hash = hex::encode(Sha256::digest(input.as_bytes()));
         Some(format!(
             "v1 {} {}",
