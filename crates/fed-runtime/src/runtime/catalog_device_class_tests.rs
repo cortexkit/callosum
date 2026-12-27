@@ -121,7 +121,7 @@ async fn restore_status_samples_and_paired_catalog() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../test-vectors/restore-status-v1-pretag")
+                .join("../../test-vectors/restore-status-v1")
         });
     if writing.is_some() {
         std::fs::create_dir_all(&dir).unwrap();

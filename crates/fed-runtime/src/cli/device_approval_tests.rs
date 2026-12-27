@@ -3094,7 +3094,7 @@ mod join_flow {
         use crate::{pair_join::COPY, replacement::DeviceCopyFacts};
 
         let vectors: Vec<Value> = serde_json::from_str(include_str!(
-            "../../../../test-vectors/join-copy-v1-pretag/cases.json"
+            "../../../../test-vectors/join-copy-v1/cases.json"
         ))
         .unwrap();
         let mut bytes = [1; 65];

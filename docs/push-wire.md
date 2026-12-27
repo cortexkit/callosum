@@ -1680,7 +1680,7 @@ another sign-in over the join.
   `POST /v1/device/pair/challenge` only; `/v1/device/pair` does not read it.
   Versions without `join copy` exit 1, with empty standard output and
   `ck-callosum: unknown join step 'copy'` on standard error. See
-  [samples](../test-vectors/join-copy-v1-pretag/README.md).
+  [samples](../test-vectors/join-copy-v1/README.md).
 - `callosum.join_cancel` takes `{}` or `{"enrollment_id"}` and stops the join.
   With `enrollment_id` it stops only the join that is saved under this id. If
   another request waits, of whatever kind, or one that can't be read, the call is
@@ -2631,7 +2631,7 @@ come from federation: a service refusal with a reserved code is wrapped as
 If the service is unreachable or too old to know the operation, the answer is
 `not_ready`. Invalid params return `bad_request`, and an unauthorized caller
 at the module gets `not_authorized`. See the
-[samples](../test-vectors/restore-status-v1-pretag/README.md).
+[samples](../test-vectors/restore-status-v1/README.md).
 
 #### A phone's own proof of the genuine app: `callosum.own_proof_read`
 
@@ -6291,4 +6291,4 @@ the test-vector set that publishes them.
 | `join-copy/v1` | Added read-only `callosum.join_copy` and optional `same_key` on replacement rows. |
 | `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |
-| `restore-status-v1-pretag` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |
+| `restore-status-v1` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |

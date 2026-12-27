@@ -12,7 +12,7 @@ projects the catalog through the same path a paired phone uses. By default it
 compares the output and checksum to the checked-in files. To generate them:
 
 ```sh
-CK_CALLOSUM_WRITE_RESTORE_STATUS_VECTORS="$PWD/test-vectors/restore-status-v1-pretag" \
+CK_CALLOSUM_WRITE_RESTORE_STATUS_VECTORS="$PWD/test-vectors/restore-status-v1" \
   CARGO_PROFILE_DEV_DEBUG=line-tables-only cargo test --locked -p fed-runtime --lib restore_status_samples_and_paired_catalog
 ```
 

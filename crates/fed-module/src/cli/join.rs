@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn join_copy_samples_match_stdout() {
         let samples: Vec<Value> = serde_json::from_str(include_str!(
-            "../../../../test-vectors/join-copy-v1-pretag/cases.json"
+            "../../../../test-vectors/join-copy-v1/cases.json"
         ))
         .unwrap();
         for sample in samples.iter().filter(|sample| sample["exit"] == 0) {

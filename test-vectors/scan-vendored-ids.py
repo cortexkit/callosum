@@ -216,10 +216,10 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/join-copy-v1-pretag/{name}": {
+        f"test-vectors/join-copy-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (join copy command samples)",
-            "source_path": f"test-vectors/join-copy-v1-pretag/{name}",
+            "source_path": f"test-vectors/join-copy-v1/{name}",
         }
         for name, sha256 in {
             "README.md": "1b694db44927d278d047e63d7cf8965abcd13626e698c134836178f5a7d31698",
@@ -244,11 +244,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/restore-status-v1-pretag/{name}": {
+        f"test-vectors/restore-status-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated restore-status-v1-pretag vectors)",
+            "source_repo": "callosum (production-generated restore-status-v1 vectors)",
             "source_path": (
-                f"test-vectors/restore-status-v1-pretag/{name}"
+                f"test-vectors/restore-status-v1/{name}"
                 if name in ("README.md", "SHA256SUMS")
                 else "crates/fed-runtime/src/runtime/catalog_device_class_tests.rs"
             ),
@@ -3594,7 +3594,7 @@ SCOPED_SCENARIO_IDS = {
     },
     "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
     "test-vectors/declared-operations-v3/watch.json": {"remote"},
-    "test-vectors/restore-status-v1-pretag/cases.json": {"example"},  # The service's invented module.
+    "test-vectors/restore-status-v1/cases.json": {"example"},  # The service's invented module.
     # The access fixtures use a notes module and an unresolved dependency, not fleet ids.
     "test-vectors/device-access-v1/operations.json": {"remote", "missing"},
     "test-vectors/device-access-v1/watch.json": {"remote", "missing"},
