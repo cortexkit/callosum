@@ -387,7 +387,11 @@ async fn fleet_carrier_management_replies_and_watch_notices_are_bare_objects() {
         .await;
     let (_, revoke, canonical) = record_vector("revoke_ed25519");
     let id = Meta::from_record(&revoke).unwrap().id;
-    let book = json!({"devices":[],"computers":[],"fleet_id":FLEET,"box_id":SELF});
+    const MEMBERSHIP: &str = "0123456789abcdef0123456789abcdef";
+    let store = &fixture.carrier.store;
+    store.set_shared_membership_for_test(MEMBERSHIP).unwrap();
+    let book = json!({"devices":[],"computers":[],"fleet_id":FLEET,"box_id":SELF,
+        "membership":MEMBERSHIP});
     let status = json!({"records":[]});
     for (method, params, expected) in [
         (KEYBOOK_READ, json!({}), book.clone()),
