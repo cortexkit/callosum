@@ -15,6 +15,7 @@ const LIMIT: Duration = Duration::from_secs(30);
 pub(super) struct Instance {
     pub(super) shared: Arc<Shared>,
     pub(super) address: SocketAddr,
+    control: Arc<RendezvousRuntime>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -54,30 +55,54 @@ impl Instance {
 
     /// Serve `device` as this program's settings say.
     pub(super) fn run(shared: Shared, device: PublicKey, listener: TcpListener) -> Self {
+        Self::listen(shared, listener, Some(device))
+    }
+
+    async fn managed(shared: Shared) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::listen(shared, listener, None)
+    }
+
+    fn listen(shared: Shared, listener: TcpListener, explicit_pin: Option<PublicKey>) -> Self {
         let shared = Arc::new(shared);
         shared
             .catalog_tx
             .send_replace(Some(Ok(Arc::new(local_catalog(1)))));
         let (runtimes, router, control) = build_runtimes_with_control(Arc::clone(&shared));
-        let entry = shared.store.roster_entry(device).unwrap().unwrap();
-        control.publish_roster_entry_startup(device, entry);
+        for (device, entry) in shared.store.roster_entries().unwrap() {
+            control.publish_roster_entry_startup(device, entry);
+        }
         let address = listener.local_addr().unwrap();
         let mut tasks: Vec<_> = runtimes
             .into_iter()
             .map(|runtime| tokio::spawn(runtime.run()))
             .collect();
-        tasks.push(tokio::spawn(run_listener(
-            listener,
-            Arc::clone(&shared.keypair),
-            vec![device],
-            Arc::new(router),
-            Default::default(),
-            shared.shutdown.clone(),
-            Arc::clone(&shared.health),
-        )));
+        let listen = Arc::clone(&shared);
+        tasks.push(tokio::spawn(async move {
+            let key = Arc::clone(&listen.keypair);
+            let router = Arc::new(router);
+            let shutdown = listen.shutdown.clone();
+            let health = Arc::clone(&listen.health);
+            if let Some(device) = explicit_pin {
+                run_listener(
+                    listener,
+                    key,
+                    vec![device],
+                    router,
+                    Default::default(),
+                    shutdown,
+                    health,
+                )
+                .await;
+            } else {
+                run_managed_listener(listener, key, router, Default::default(), shutdown, health)
+                    .await;
+            }
+        }));
         Self {
             shared,
             address,
+            control,
             tasks,
         }
     }
@@ -106,6 +131,99 @@ impl Instance {
             timeout(LIMIT, task).await.unwrap().unwrap();
         }
     }
+}
+
+fn configured(store: &FedStore, computer: PublicKey) -> Profile {
+    store
+        .device_configuration()
+        .unwrap()
+        .policy(computer, |key| {
+            store
+                .roster_entry(key)
+                .unwrap()
+                .and_then(|row| row.device_class)
+                .map(DeviceClass::exposure_class)
+                .unwrap_or_default()
+        })
+        .unwrap()
+}
+
+fn pair_device(path: &Path, computer: PublicKey, peer: PublicKey, class: DeviceClass) {
+    crate::store::add_unpaired_device(
+        path,
+        computer,
+        crate::store::PairedDevice {
+            public_key: peer,
+            name: format!("{}-{}", class.as_str(), peer.fingerprint()),
+            address: None,
+            bind_session: format!("device-{}", peer.fingerprint()),
+            permission_group: None,
+        },
+    )
+    .unwrap();
+    crate::store::rdv_cli_begin_pairing_ceremony(path, peer, unix_now_ms() + 60_000).unwrap();
+    assert_eq!(
+        crate::store::rdv_cli_confirm_pairing_ceremony_for_device(path, peer, None, class.as_str())
+            .unwrap(),
+        crate::store::RdvPairingConfirmationOutcome::Granted
+    );
+}
+
+async fn unpair(instance: &Instance, path: &Path, peer: PublicKey) {
+    let pairing = crate::computer_pairing::LocalPairing::from_store(
+        path.to_owned(),
+        Arc::clone(&instance.shared.store),
+        instance.shared.keypair.public(),
+    );
+    let reply = crate::computer_pairing::handle_value(
+        Some(&pairing),
+        Some(&subc_protocol::Principal::Direct),
+        &json!({
+            "method": "callosum.unpair", "params": { "fingerprint": peer.fingerprint() }
+        }),
+    )
+    .await;
+    assert!(matches!(reply, subc_client_rs::HandlerOutcome::Response(_)));
+}
+
+async fn reload_devices(instance: &Instance) {
+    let control = Arc::clone(&instance.control);
+    run_blocking("reload test device configuration", move || {
+        control.reload_device_configuration(None)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_managed_startup_computer_gets_no_message_two_after_unpairing() {
+    let root = temp_dir("computer-unpair-pin");
+    let path = root.join("store.db");
+    let local = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = Arc::new(DeviceKeypair::generate().unwrap());
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    pair_device(&path, local.public(), peer.public(), DeviceClass::Computer);
+    let profile = configured(&store, local.public());
+    let instance = Instance::managed(Shared::for_test(local.clone(), profile, store, &root)).await;
+    let handshake = || async {
+        let mut stream = TcpStream::connect(instance.address).await.unwrap();
+        timeout(
+            LIMIT,
+            fed_core::transport::initiate(&mut stream, peer.clone(), local.public()),
+        )
+        .await
+        .unwrap()
+    };
+    assert!(handshake().await.is_ok());
+    unpair(&instance, &path, peer.public()).await;
+    reload_devices(&instance).await;
+    assert!(
+        matches!(handshake().await, Err(fed_core::transport::TransportError::Io(error))
+        if error.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    instance.stop(&[]).await;
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 async fn next(link: &ReconnectingSession<MemoryStore>, seen: &LinkStatus) -> LinkStatus {

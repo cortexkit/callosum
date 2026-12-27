@@ -2865,9 +2865,9 @@ pub use leaf_bridge::{HubAway, LeafBridgeRefusal, LeafBridges};
 
 mod listener;
 pub(crate) use listener::inspect_listener_stream;
-pub use listener::run_listener;
 #[cfg(test)]
 use listener::*;
+pub use listener::{run_listener, run_managed_listener};
 
 mod own_computer;
 mod own_key;

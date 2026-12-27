@@ -197,6 +197,28 @@ pub async fn run_listener(
     .await;
 }
 
+/// Listen with the managed router's live pins, including the peers installed
+/// at startup. Keeping a second startup list would outlive their withdrawal.
+pub async fn run_managed_listener(
+    listener: TcpListener,
+    keypair: Arc<DeviceKeypair>,
+    router: Arc<AcceptRouter>,
+    probe_watch: ProbeWatch,
+    shutdown: CancellationToken,
+    health: Arc<HealthState>,
+) {
+    run_listener(
+        listener,
+        keypair,
+        Vec::new(),
+        router,
+        probe_watch,
+        shutdown,
+        health,
+    )
+    .await;
+}
+
 #[allow(clippy::too_many_arguments)] // The accept loop's socket, keys, router, watches and limits stay explicit parameters.
 pub(super) async fn run_listener_with_pairing_limits(
     listener: TcpListener,
