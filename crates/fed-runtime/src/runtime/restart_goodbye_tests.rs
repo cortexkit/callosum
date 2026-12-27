@@ -55,15 +55,29 @@ impl Instance {
 
     /// Serve `device` as this program's settings say.
     pub(super) fn run(shared: Shared, device: PublicKey, listener: TcpListener) -> Self {
-        Self::listen(shared, listener, Some(device))
+        Self::run_with(shared, device, listener, |peer| tokio::spawn(peer.run()))
+    }
+
+    fn run_with(
+        shared: Shared,
+        device: PublicKey,
+        listener: TcpListener,
+        start_peer: impl FnMut(PeerRuntime) -> tokio::task::JoinHandle<()>,
+    ) -> Self {
+        Self::listen(shared, listener, Some(device), start_peer)
     }
 
     async fn managed(shared: Shared) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        Self::listen(shared, listener, None)
+        Self::listen(shared, listener, None, |peer| tokio::spawn(peer.run()))
     }
 
-    fn listen(shared: Shared, listener: TcpListener, explicit_pin: Option<PublicKey>) -> Self {
+    fn listen(
+        shared: Shared,
+        listener: TcpListener,
+        explicit_pin: Option<PublicKey>,
+        start_peer: impl FnMut(PeerRuntime) -> tokio::task::JoinHandle<()>,
+    ) -> Self {
         let shared = Arc::new(shared);
         shared
             .catalog_tx
@@ -73,10 +87,7 @@ impl Instance {
             control.publish_roster_entry_startup(device, entry);
         }
         let address = listener.local_addr().unwrap();
-        let mut tasks: Vec<_> = runtimes
-            .into_iter()
-            .map(|runtime| tokio::spawn(runtime.run()))
-            .collect();
+        let mut tasks: Vec<_> = runtimes.into_iter().map(start_peer).collect();
         let listen = Arc::clone(&shared);
         tasks.push(tokio::spawn(async move {
             let key = Arc::clone(&listen.keypair);
@@ -286,6 +297,295 @@ async fn a_managed_startup_computer_gets_no_message_two_after_unpairing() {
     );
     instance.stop(&[]).await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+const REMOVED: LinkStatus = LinkStatus::Away(AwayReason::RemovedByComputer);
+
+fn store_phone(root: &Path, store: &FedStore, phone: PublicKey) {
+    use crate::store::{device_configuration_cli_write, PairedDevice, PermissionGroup};
+
+    let path = root.join("store.db");
+    let entry = store
+        .roster_upsert(phone, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    crate::store::roster_cli_set_class(&path, phone, entry.roster_version, None, "phone").unwrap();
+    device_configuration_cli_write(&path, |state| {
+        state.groups.insert(
+            "allowed".into(),
+            PermissionGroup {
+                expose: vec![json!({"module":"remote","tool":"mutate"})],
+                share_operations: Vec::new(),
+            },
+        );
+        state.devices.push(PairedDevice {
+            public_key: phone,
+            name: "Phone".into(),
+            address: None,
+            bind_session: "personal".into(),
+            permission_group: Some("allowed".into()),
+        });
+        Ok(())
+    })
+    .unwrap();
+}
+
+async fn unpair_phone(computer: &Instance, root: &Path, phone: PublicKey) {
+    use crate::computer_pairing::{handle_value, LocalPairing};
+    let pairing = LocalPairing::from_store(
+        root.join("store.db"),
+        Arc::clone(&computer.shared.store),
+        computer.shared.keypair.public(),
+    );
+    let outcome = handle_value(
+        Some(&pairing),
+        Some(&subc_protocol::Principal::Direct),
+        &json!({"method":"callosum.unpair", "params":{"fingerprint":phone.fingerprint()}}),
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        subc_client_rs::HandlerOutcome::Response(_)
+    ));
+    assert!(computer.shared.store.roster_entry(phone).unwrap().is_none());
+}
+
+async fn reload_phone_policy(computer: &Instance) {
+    let control = Arc::clone(&computer.control);
+    tokio::task::spawn_blocking(move || control.reload_device_configuration(None))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("forced policy reload");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Removal {
+    ProfileFirst,
+    RosterFirst,
+    FromAccount,
+    AfterHello,
+}
+
+async fn phone_hears_removal(case: Removal) {
+    let root = temp_dir("phone-hears-removal");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let computer = Arc::new(DeviceKeypair::generate().unwrap());
+    let phone = Arc::new(DeviceKeypair::generate().unwrap());
+    let key = phone.public();
+    store_phone(&root, &store, key);
+    let profile = store
+        .device_configuration()
+        .unwrap()
+        .policy(computer.public(), |_| DeviceClass::Phone.exposure_class())
+        .unwrap();
+    let shared = Shared::for_test(Arc::clone(&computer), profile, Arc::clone(&store), &root);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (prepared_tx, prepared_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+    let mut setup = Some((prepared_tx, resume_rx));
+    let running = Instance::run_with(shared, key, listener, |peer| {
+        if case != Removal::AfterHello {
+            return tokio::spawn(peer.run());
+        }
+        let (prepared_tx, resume_rx) = setup.take().unwrap();
+        tokio::spawn(async move {
+            let mut manager = ConnectionManager::new(peer);
+            let (stream, noise, remote) = manager.runtime.accepted_rx.recv().await.unwrap();
+            let prepared = manager
+                .prepare_session(RawConnection::accepted_tcp(stream, noise, remote))
+                .await
+                .expect("hello negotiated before unpair");
+            prepared_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            let (mut active, mut dormant) = (None, None);
+            manager
+                .admit_prepared(&mut active, &mut dormant, prepared)
+                .await;
+            assert!(
+                active.is_none(),
+                "the removed phone's prepared session was installed"
+            );
+        })
+    });
+
+    let binding = if case == Removal::FromAccount {
+        let account = "01K00000000000000000000F01";
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed(account, [1; 32]).pin();
+        store
+            .set_sign_in_fields(&[
+                ("account_signing_key", json!(pin)),
+                ("account_id", json!(account)),
+            ])
+            .unwrap();
+        store
+            .qr_select_vault_credential(true, unix_now_ms())
+            .unwrap();
+        let binding = store.qr_account_binding().unwrap();
+        assert!(binding.is_some());
+        let mut row = snapshot_registry_row(key);
+        row.enrollment_id = "enrolled-phone".into();
+        row.supersession_generation = Some(DecimalString::from(1));
+        assert!(
+            running
+                .control
+                .apply_registry_snapshot_bound(&[row], 1, binding.clone())
+                .await
+        );
+        binding
+    } else {
+        None
+    };
+
+    if case == Removal::RosterFirst {
+        let mut module = sender_local_module("remote".into(), vec!["mutate".into()], vec![]);
+        module.tools[0].execution_mode = WireExecutionMode::Mutating;
+        let local = sender_local_catalog(1, vec![module]);
+        running.shared.sharing.install_access_catalog(&local);
+        running
+            .shared
+            .catalog_tx
+            .send_replace(Some(Ok(Arc::new(local))));
+    }
+
+    let phone_store = Arc::new(MemoryStore::new());
+    phone_store.pin_peer(computer.public()).unwrap();
+    let mut config = LeafDialConfig::new(phone, "Phone".into(), computer.public());
+    config.direct = vec![running.address.to_string()].into();
+    let library = Arc::new(ClientCoordinator::new(phone_store));
+    let link = library.reconnect_leaf(config.clone()).unwrap();
+    if case == Removal::AfterHello {
+        timeout(LIMIT, prepared_rx).await.unwrap().unwrap();
+    } else {
+        timeout(LIMIT, link.session()).await.unwrap().unwrap();
+        running.session_is_open(key).await;
+    }
+
+    let admission = Arc::clone(&running.control.peers.lock().unwrap()[&key].admission);
+    match case {
+        Removal::FromAccount => {
+            assert!(
+                running
+                    .control
+                    .apply_registry_snapshot_bound(&[], 1, binding)
+                    .await
+            );
+            assert!(store.roster_entry(key).unwrap().unwrap().gone_from_account);
+        }
+        Removal::ProfileFirst => {
+            // Drive the policy reload without running the independent roster poller.
+            unpair_phone(&running, &root, key).await;
+            reload_phone_policy(&running).await;
+            assert!(running.control.refresh_roster_pass().await);
+        }
+        Removal::RosterFirst => {
+            let dispatch = &running.shared.dispatch;
+            dispatch.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response {
+                body: b"answer".to_vec(),
+                binary: false,
+            });
+            let gate = dispatch.gate_dispatches();
+            let session = link.session().await.unwrap();
+            timeout(LIMIT, session.wait_for_catalog_change(None))
+                .await
+                .expect("the phone never received a catalog")
+                .unwrap();
+            let origin = Arc::clone(&library);
+            let mut call = tokio::spawn(async move {
+                origin
+                    .call_mutating(
+                        &session,
+                        "remote",
+                        cortexkit_fed_client::OriginRequest::Unary {
+                            surface: CallSurface::Tool,
+                            body: call_body("mutate"),
+                        },
+                        cortexkit_fed_client::ChangeOrder::Now,
+                        600_000,
+                    )
+                    .await
+            });
+            tokio::select! {
+                ended = &mut call => panic!("the phone's call ended before dispatch: {ended:?}"),
+                started = timeout(LIMIT, async {
+                    while dispatch.dispatched_calls() == 0 {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }) => {
+                    started.expect("the phone's call never started");
+                }
+            }
+            let draining = admission.drain_wait_entered.notified();
+            tokio::pin!(draining);
+            draining.as_mut().enable();
+            unpair_phone(&running, &root, key).await;
+            assert!(running.control.refresh_roster_pass().await);
+            timeout(LIMIT, draining)
+                .await
+                .expect("roster change never entered its drain");
+            assert!(
+                !call.is_finished(),
+                "the running call must still block the drain"
+            );
+            reload_phone_policy(&running).await;
+            gate.add_permits(1);
+            call.abort();
+            let _ = timeout(LIMIT, call).await.unwrap();
+        }
+        Removal::AfterHello => {
+            unpair_phone(&running, &root, key).await;
+            assert!(running.control.refresh_roster_pass().await);
+            resume_tx.send(()).unwrap();
+        }
+    }
+
+    let observed = timeout(LIMIT, async {
+        let mut status = link.status();
+        while !matches!(status, LinkStatus::Away(_)) {
+            status = link.wait_for_status_change(&status).await;
+        }
+        status
+    })
+    .await
+    .expect("the phone never went away");
+    assert_eq!(observed, REMOVED, "{case:?}");
+    if case == Removal::ProfileFirst {
+        // Pairing again opens a new link; shutting down the old link would
+        // shut down its whole coordinator, rather than just dropping the link.
+        drop(link);
+        store_phone(&root, &store, key);
+        reload_phone_policy(&running).await;
+        let repaired = library.reconnect_leaf(config).unwrap();
+        timeout(LIMIT, repaired.session()).await.unwrap().unwrap();
+        running.session_is_open(key).await;
+        repaired.shutdown().await;
+    } else {
+        link.shutdown().await;
+    }
+    let control = Arc::clone(&running.control);
+    running.stop(&[]).await;
+    control.await_peer_shutdown(LIMIT).await;
+    drop((control, store));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_phone_hears_that_it_was_unpaired() {
+    phone_hears_removal(Removal::ProfileFirst).await;
+}
+
+#[tokio::test]
+async fn a_phone_hears_that_it_was_unpaired_when_the_roster_drains_first() {
+    phone_hears_removal(Removal::RosterFirst).await;
+}
+
+#[tokio::test]
+async fn a_phone_hears_that_it_was_unpaired_when_the_account_drops_it() {
+    phone_hears_removal(Removal::FromAccount).await;
+}
+
+#[tokio::test]
+async fn a_phone_hears_that_it_was_unpaired_after_hello_before_install() {
+    phone_hears_removal(Removal::AfterHello).await;
 }
 
 async fn next(link: &ReconnectingSession<MemoryStore>, seen: &LinkStatus) -> LinkStatus {

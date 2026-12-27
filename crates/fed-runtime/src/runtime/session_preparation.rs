@@ -480,13 +480,20 @@ impl SessionPreparation {
             }
         };
 
-        use cortexkit_fed_client::dial::{exchange_admitted_hello, AdmittedHelloError};
+        use cortexkit_fed_client::dial::{
+            exchange_admitted_hello, AdmittedHelloError, HelloAdmissionStage,
+        };
         let mut negotiated = match exchange_admitted_hello(
             &mut raw.stream,
             &mut raw.noise,
             &ours,
             Some(&announce),
-            |_stage| async move {
+            |stage| async move {
+                // Check after hello below, where a connection that was let in
+                // can be told of a removal instead of ending in silence.
+                if stage == HelloAdmissionStage::AfterHello {
+                    return true;
+                }
                 let admitted = ConnectionManager::dial_admitted_async(
                     &self.shared.store,
                     peer.public_key,
@@ -494,9 +501,7 @@ impl SessionPreparation {
                 )
                 .await;
                 #[cfg(test)]
-                if admitted
-                    && _stage == cortexkit_fed_client::dial::HelloAdmissionStage::BeforeHello
-                {
+                if admitted {
                     self.wait_before_hello().await;
                 }
                 admitted
@@ -521,6 +526,24 @@ impl SessionPreparation {
                 return None;
             }
         };
+
+        // For every kind of session: authority can have changed during hello.
+        let admitted = ConnectionManager::dial_admitted_async(
+            &self.shared.store,
+            peer.public_key,
+            &self.admission,
+        )
+        .await;
+        if let Some(code) = self.admission.pairing_removal_bye() {
+            log_undelivered_bye(
+                &peer.name,
+                send_bye_bounded(&mut raw.stream, &mut raw.noise, code, code).await,
+            );
+            return None;
+        }
+        if !admitted {
+            return None;
+        }
 
         if let Err((code, message)) = self.introduced_machine_admitted(&negotiated).await {
             log_undelivered_bye(

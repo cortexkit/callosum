@@ -1094,7 +1094,8 @@ is the trust authority, so an unconfirmed key is refused with:
 accepted peer has no roster authority; refusing connection peer_id=<fp>
 ```
 
-and the peer receives `fed_suspended`.
+and the connection closes without a `bye`. This is a new, unconfirmed key, not
+an open session that the computer closes because it unpaired the old device.
 
 ### Do this
 
