@@ -10,7 +10,7 @@ use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, Request
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    approval_public_key::{key_fingerprint, ApprovalKey, RSA_SPKI_LEN},
+    approval_public_key::{ApprovalKey, RSA_SPKI_LEN},
     blocking::run_blocking,
     sharing::error,
     store::{FedStore, LocalApprovalKey, LocalKeyRegistration},
@@ -182,7 +182,7 @@ where
     let binding = json!([
         REGISTER,
         route.id,
-        key_fingerprint(key.as_bytes()),
+        key.fingerprint(),
         status(current.as_ref())
     ])
     .to_string();
@@ -236,7 +236,7 @@ pub(crate) fn status(row: Option<&LocalApprovalKey>) -> Value {
     match row {
         Some(row) => json!({
             "registered": true,
-            "fingerprint": key_fingerprint(row.key.as_bytes()),
+            "fingerprint": row.key.fingerprint(),
             "registered_at_ms": row.registered_ms,
         }),
         None => json!({"registered": false}),

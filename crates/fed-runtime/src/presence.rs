@@ -24,7 +24,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
+use crate::approval_public_key::{ApprovalKey, KeyKind, RSA_SIGNATURE_LEN};
 use crate::config_consent::{reply_result, StoreDirectory};
 use crate::consent_statement::CurrentPhone;
 use crate::forwarder::{DispatchOutcome, ServingDrain};
@@ -2269,7 +2269,7 @@ fn check_answer(
         return Err(Check::Members.into());
     }
     let statement = params["statement"].as_str().ok_or(Check::Members)?;
-    let max_encoded_len = if key.is_some_and(ApprovalKey::is_rsa) {
+    let max_encoded_len = if key.is_some_and(|key| key.kind() == KeyKind::Rsa2048) {
         RSA_SIGNATURE_LEN.div_ceil(3) * 4
     } else {
         96

@@ -624,28 +624,28 @@ async fn the_second_key_approves_no_settings_change() {
         filed_at_ms: 1_763_100_000_000,
         expires_at_ms: 1_763_100_300_000,
     };
+    let device_fingerprint = reply["device_fingerprint"].as_str().unwrap();
     let statement = Statement {
-        v: STATEMENT_VERSION.into(),
         computer: COMPUTER_HEX.into(),
-        device_fingerprint: reply["device_fingerprint"].as_str().unwrap().into(),
-        pairing_id: reply["pairing_id"].as_str().unwrap().into(),
+        signer: StatementSigner::Paired {
+            device_fingerprint: device_fingerprint.into(),
+            pairing_id: reply["pairing_id"].as_str().unwrap().into(),
+        },
         elicitation_id: card.elicitation_id.clone(),
-        round: "0".into(),
+        round: 0,
         plan_digest: card.plan_digest.clone(),
         base_revision: card.base_revision.clone(),
-        decision: "approved".into(),
-        issued_at_ms: (card.filed_at_ms + 2_000).to_string(),
+        approved: true,
+        issued_at_ms: card.filed_at_ms + 2_000,
     };
-    let bytes = serde_jcs::to_vec(&statement).unwrap();
+    let bytes = statement.to_bytes();
     let directory = crate::config_consent::StoreDirectory::new(Arc::clone(&fixture.store));
     let verdict = |seed| {
         verify(
             &bytes,
             Some(&sign(seed, &bytes)),
             "approve",
-            Some(AnsweringSurface::Paired(
-                statement.device_fingerprint.clone(),
-            )),
+            Some(AnsweringSurface::Paired(device_fingerprint.into())),
             COMPUTER_HEX,
             &card,
             &directory,

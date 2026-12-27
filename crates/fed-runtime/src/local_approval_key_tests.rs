@@ -2,7 +2,7 @@ use super::*;
 
 use std::{future::ready, path::Path};
 
-use crate::runtime::qr_pairing_tests::Fixture;
+use crate::{approval_public_key::key_fingerprint, runtime::qr_pairing_tests::Fixture};
 
 fn request(method: &str, params: Value) -> Value {
     json!({"method": method, "params": params})

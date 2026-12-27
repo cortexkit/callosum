@@ -1,12 +1,11 @@
 use super::*;
 use crate::config_consent::ServiceError;
-use crate::consent_statement::{
-    verify, AnsweringSurface, CardBinding, Check, Statement, STATEMENT_VERSION,
-};
+use crate::consent_statement::{verify, AnsweringSurface, CardBinding, Check};
 use crate::store::{
     rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
     RdvPairingConfirmationOutcome,
 };
+use cortexkit_approval_statement::settings::{Signer as StatementSigner, Statement};
 use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
 use std::{sync::Mutex, time::Duration};
 
@@ -175,29 +174,29 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
         filed_at_ms: 1_763_100_000_000,
         expires_at_ms: 1_763_100_300_000,
     };
+    let device_fingerprint = reply["device_fingerprint"].as_str().unwrap();
     let mut statement = Statement {
-        v: STATEMENT_VERSION.into(),
         computer: reply["computer"].as_str().unwrap().into(),
-        device_fingerprint: reply["device_fingerprint"].as_str().unwrap().into(),
-        pairing_id: reply["pairing_id"].as_str().unwrap().into(),
+        signer: StatementSigner::Paired {
+            device_fingerprint: device_fingerprint.into(),
+            pairing_id: reply["pairing_id"].as_str().unwrap().into(),
+        },
         elicitation_id: card.elicitation_id.clone(),
-        round: card.round.to_string(),
+        round: card.round,
         plan_digest: card.plan_digest.clone(),
         base_revision: card.base_revision.clone(),
-        decision: "approved".into(),
-        issued_at_ms: (card.filed_at_ms + 2_000).to_string(),
+        approved: true,
+        issued_at_ms: card.filed_at_ms + 2_000,
     };
     let directory = crate::config_consent::StoreDirectory::new(Arc::clone(&fixture.store));
     let verdict = |statement: &Statement| {
-        let bytes = serde_jcs::to_vec(statement).unwrap();
+        let bytes = statement.to_bytes();
         let signature: p256::ecdsa::Signature = key.sign(&bytes);
         verify(
             &bytes,
             Some(signature.to_der().as_bytes()),
             "approve",
-            Some(AnsweringSurface::Paired(
-                statement.device_fingerprint.clone(),
-            )),
+            Some(AnsweringSurface::Paired(device_fingerprint.into())),
             COMPUTER_HEX,
             &card,
             &directory,
@@ -206,7 +205,10 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
     assert_eq!(verdict(&statement), Ok(()));
     // Restoring paired-device trust mints a new store incarnation, but
     // ceremony counters can repeat. The counter alone cannot name a pairing.
-    statement.pairing_id = "1".into();
+    statement.signer = StatementSigner::Paired {
+        device_fingerprint: device_fingerprint.into(),
+        pairing_id: "1".into(),
+    };
     assert_eq!(verdict(&statement), Err(Check::Device));
 }
 

@@ -1,7 +1,6 @@
 use super::*;
-use crate::consent_statement::{
-    Statement, CLOCK_SKEW_MS, LOCAL_STATEMENT_VERSION, STATEMENT_VERSION,
-};
+use crate::consent_statement::{CLOCK_SKEW_MS, LOCAL_STATEMENT_VERSION, STATEMENT_VERSION};
+use cortexkit_approval_statement::settings::{Signer as StatementSigner, Statement};
 use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
 use std::path::Path;
 use std::sync::Mutex;
@@ -192,12 +191,13 @@ fn handler(cingulate: Arc<FakeCingulate>, key: bool) -> ConsentHandler {
 /// The phone's signed approval for the filed card, with `change` applied.
 pub(super) fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> (String, String) {
     let mut statement = Statement {
-        v: STATEMENT_VERSION.into(),
         computer: COMPUTER_HEX.into(),
-        device_fingerprint: phone().fingerprint(),
-        pairing_id: PAIRING.into(),
+        signer: StatementSigner::Paired {
+            device_fingerprint: phone().fingerprint(),
+            pairing_id: PAIRING.into(),
+        },
         elicitation_id: "el_1".into(),
-        round: "0".into(),
+        round: 0,
         plan_digest: filing["config_plan"]["plan_digest"]
             .as_str()
             .unwrap()
@@ -206,11 +206,11 @@ pub(super) fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> 
             .as_str()
             .unwrap()
             .into(),
-        decision: "approved".into(),
-        issued_at_ms: (NOW_MS + 2_000).to_string(),
+        approved: true,
+        issued_at_ms: NOW_MS + 2_000,
     };
     change(&mut statement);
-    let bytes = serde_jcs::to_vec(&statement).unwrap();
+    let bytes = statement.to_bytes();
     let signature: p256::ecdsa::Signature = signing_key().sign(&bytes);
     (
         URL_SAFE_NO_PAD.encode(&bytes),
@@ -472,7 +472,7 @@ async fn ambiguous_unverified_report_only_retries_the_current_answer() {
                         2,
                         "approve",
                         Some(statement(filing, |s| {
-                            s.round = "1".into();
+                            s.round = 1;
                         })),
                     );
                     record["round"] = json!(1);
@@ -513,7 +513,7 @@ async fn an_approval_that_cannot_be_reopened_expires() {
             1,
             "approve",
             Some(statement(filing, |s| {
-                s.issued_at_ms = (NOW_MS - CLOCK_SKEW_MS - 1).to_string()
+                s.issued_at_ms = NOW_MS - CLOCK_SKEW_MS - 1
             })),
         ))),
         "consent.report_unverified" => Reply::Now(Err(ServiceError {
@@ -792,19 +792,20 @@ fn desktop_card(request: &ConsentRequest) -> CardBinding {
 }
 
 fn desktop_statement(card: &CardBinding) -> Vec<u8> {
-    serde_jcs::to_vec(&Statement {
-        v: STATEMENT_VERSION.into(),
+    Statement {
         computer: COMPUTER_HEX.into(),
-        device_fingerprint: desktop().fingerprint(),
-        pairing_id: DESKTOP_PAIRING.into(),
+        signer: StatementSigner::Paired {
+            device_fingerprint: desktop().fingerprint(),
+            pairing_id: DESKTOP_PAIRING.into(),
+        },
         elicitation_id: card.elicitation_id.clone(),
-        round: card.round.to_string(),
+        round: card.round,
         plan_digest: card.plan_digest.clone(),
         base_revision: card.base_revision.clone(),
-        decision: "approved".into(),
-        issued_at_ms: (NOW_MS + 2_000).to_string(),
-    })
-    .unwrap()
+        approved: true,
+        issued_at_ms: NOW_MS + 2_000,
+    }
+    .to_bytes()
 }
 
 /// The published filing samples predate the dedup key, so check it here and
@@ -1103,18 +1104,20 @@ fn register_local(fixture: &DesktopConsent, bytes: &[u8]) -> Value {
     status
 }
 
-fn local_statement(card: &CardBinding, status: &Value, decision: &str) -> Value {
-    json!({
-        "v": LOCAL_STATEMENT_VERSION,
-        "computer": COMPUTER_HEX,
-        "local_key_fingerprint": status["fingerprint"],
-        "elicitation_id": card.elicitation_id,
-        "round": card.round.to_string(),
-        "plan_digest": card.plan_digest,
-        "base_revision": card.base_revision,
-        "decision": decision,
-        "issued_at_ms": (NOW_MS + 2_000).to_string(),
-    })
+fn local_statement(card: &CardBinding, status: &Value, approved: bool) -> Vec<u8> {
+    Statement {
+        computer: COMPUTER_HEX.into(),
+        signer: StatementSigner::Local {
+            key_fingerprint: status["fingerprint"].as_str().unwrap().into(),
+        },
+        elicitation_id: card.elicitation_id.clone(),
+        round: card.round,
+        plan_digest: card.plan_digest.clone(),
+        base_revision: card.base_revision.clone(),
+        approved,
+        issued_at_ms: NOW_MS + 2_000,
+    }
+    .to_bytes()
 }
 
 fn signed_record(choice: &str, statement: &[u8], signature: &[u8]) -> Value {
@@ -1181,9 +1184,8 @@ async fn local_statement_case(rsa: bool, approve: bool) -> Value {
     let status = register_local(&store, bytes);
     let request = desktop_request();
     let card = desktop_card(&request);
-    let decision = if approve { "approved" } else { "declined" };
     let choice = if approve { "approve" } else { "decline" };
-    let statement = serde_jcs::to_vec(&local_statement(&card, &status, decision)).unwrap();
+    let statement = local_statement(&card, &status, approve);
     let signature = if rsa {
         fixture::sign(&statement, false).to_vec()
     } else {
@@ -1211,7 +1213,7 @@ async fn local_statement_case(rsa: bool, approve: bool) -> Value {
         Settled::Declined => "declined",
         _ => panic!("unexpected end of consent wait"),
     };
-    assert_eq!(outcome, decision);
+    assert_eq!(outcome, if approve { "approved" } else { "declined" });
     assert_eq!(cingulate.methods(), ["consent.await"]);
     let key = local_sample_key(&status, bytes);
     json!({
@@ -1255,7 +1257,7 @@ async fn local_config_consent_refuses_the_second_key() {
     );
     let own = json!({"fingerprint": crate::approval_public_key::key_fingerprint(&public_key(TAP))});
     for (named, refusal) in [(&status, Check::Signature), (&own, Check::Key)] {
-        let statement = serde_jcs::to_vec(&local_statement(&card, named, "approved")).unwrap();
+        let statement = local_statement(&card, named, true);
         let record = local_record("approve", &statement, &sign(TAP, &statement));
         assert_eq!(handler.check_answer(&record, &card).await, Err(refusal));
     }
@@ -1268,7 +1270,7 @@ async fn local_replaced_key() -> Value {
     let status = register_local(&store, &old);
     let request = desktop_request();
     let card = desktop_card(&request);
-    let statement = serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap();
+    let statement = local_statement(&card, &status, true);
     let record = local_record("approve", &statement, &signed_low_s_p256(&statement));
     let handler = local_handler(
         FakeCingulate::new(|method, _, _| panic!("{method}")),
@@ -1298,7 +1300,7 @@ async fn local_config_consent_paired_key_cannot_supply_local_slot() {
     let card = desktop_card(&request);
     let status =
         json!({"fingerprint": crate::approval_public_key::key_fingerprint(&registered_key())});
-    let local = serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap();
+    let local = local_statement(&card, &status, true);
     let handler = local_handler(
         FakeCingulate::new(|method, _, _| panic!("{method}")),
         &fixture,
@@ -1348,7 +1350,7 @@ async fn local_route_mismatch(case: RouteMismatch) -> Value {
     let card = desktop_card(&request);
     let local = matches!(case, RouteMismatch::LocalOnPaired | RouteMismatch::Both);
     let statement = if local {
-        serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap()
+        local_statement(&card, &status, true)
     } else {
         desktop_statement(&card)
     };
@@ -1470,7 +1472,7 @@ async fn local_filing(supports_local: bool) -> Value {
     let status = register_local(&fixture, &bytes);
     let request = desktop_request();
     let card = desktop_card(&request);
-    let statement = serde_jcs::to_vec(&local_statement(&card, &status, "declined")).unwrap();
+    let statement = local_statement(&card, &status, false);
     let answer = local_record("decline", &statement, &signed_low_s_p256(&statement));
     let submitted = answer.clone();
     let cingulate = FakeCingulate::new(move |method, _, _| match method {
@@ -2007,7 +2009,7 @@ async fn restart_or_hidden_case(name: &str, mut plan: Value) -> Value {
     let fixture = DesktopConsent::new();
     let status = register_local(&fixture, &registered_key());
     let card = desktop_card(&request);
-    let statement = serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap();
+    let statement = local_statement(&card, &status, true);
     let answer = local_record("approve", &statement, &signed_low_s_p256(&statement));
     let submitted = answer.clone();
     let cingulate = FakeCingulate::new(move |method, _, _| match method {
@@ -4317,7 +4319,7 @@ async fn initial_and_reopened_cards_require_distinct_signed_rounds() {
                     "approve",
                     Some(statement(filing, |s| {
                         if awaits > 1 {
-                            s.round = round.to_string();
+                            s.round = round;
                         }
                     })),
                 );
@@ -4501,7 +4503,7 @@ async fn an_unconfirmed_filing_is_repeated_and_its_card_awaited() {
             "consent.await" => {
                 // Dated after the first filing's own lifetime.
                 let signed = statement(filing, |s| {
-                    s.issued_at_ms = (NOW_MS + 60_000 + 300_000 + CLOCK_SKEW_MS).to_string();
+                    s.issued_at_ms = NOW_MS + 60_000 + 300_000 + CLOCK_SKEW_MS;
                 });
                 Reply::Now(Ok(answered(1, "approve", Some(signed))))
             }

@@ -1,122 +1,15 @@
 //! Accepted approval key forms and fingerprints over their original bytes.
 
-use aws_lc_rs::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
-use der::asn1::{BitStringRef, Null, ObjectIdentifier, UintRef};
-use der::{Decode, Encode, Sequence};
-use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+pub use cortexkit_approval_statement::{ApprovalKey, KeyKind};
 use sha2::{Digest, Sha256};
 
 pub const RSA_SPKI_LEN: usize = 294;
 pub const RSA_SIGNATURE_LEN: usize = 256;
-const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-
-/// A parsed public key for a device's approval signatures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalKey(Key);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Key {
-    P256([u8; 65]),
-    Rsa2048(Box<Rsa2048>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Rsa2048 {
-    spki: [u8; RSA_SPKI_LEN],
-    pkcs1_offset: usize,
-}
-
-#[derive(Sequence)]
-struct AlgorithmIdentifier {
-    oid: ObjectIdentifier,
-    params: Null,
-}
-
-#[derive(Sequence)]
-struct RsaSpki<'a> {
-    algorithm: AlgorithmIdentifier,
-    public_key: BitStringRef<'a>,
-}
-
-#[derive(Sequence)]
-struct RsaPublicKey<'a> {
-    modulus: UintRef<'a>,
-    exponent: u32,
-}
-
-impl Rsa2048 {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        let spki = <[u8; RSA_SPKI_LEN]>::try_from(bytes).ok()?;
-        let outer = RsaSpki::from_der(bytes).ok()?;
-        if outer.algorithm.oid != RSA_ENCRYPTION {
-            return None;
-        }
-        let pkcs1 = outer.public_key.as_bytes()?;
-        let inner = RsaPublicKey::from_der(pkcs1).ok()?;
-        let modulus = inner.modulus.as_bytes();
-        if modulus.len() != RSA_SIGNATURE_LEN || modulus[0] & 0x80 == 0 || inner.exponent != 65537 {
-            return None;
-        }
-        // The BIT STRING's payload is itself DER, so compare both encodings.
-        let mut canonical = [0; RSA_SPKI_LEN];
-        if inner.encode_to_slice(&mut canonical).ok()? != pkcs1
-            || outer.encode_to_slice(&mut canonical).ok()? != bytes
-        {
-            return None;
-        }
-        Some(Self {
-            spki,
-            pkcs1_offset: bytes.len() - pkcs1.len(),
-        })
-    }
-}
-
-impl ApprovalKey {
-    pub fn parse(bytes: &[u8]) -> Option<Self> {
-        match bytes.len() {
-            65 => uncompressed_p256_key(bytes).map(Key::P256).map(Self),
-            RSA_SPKI_LEN => Rsa2048::parse(bytes)
-                .map(Box::new)
-                .map(Key::Rsa2048)
-                .map(Self),
-            _ => None,
-        }
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        match &self.0 {
-            Key::P256(key) => key,
-            Key::Rsa2048(key) => &key.spki,
-        }
-    }
-
-    pub fn is_rsa(&self) -> bool {
-        matches!(&self.0, Key::Rsa2048(_))
-    }
-
-    pub fn verify(&self, statement: &[u8], signature: Option<&[u8]>) -> bool {
-        match &self.0 {
-            Key::P256(key) => p256_signature_verifies(key, statement, signature),
-            Key::Rsa2048(key) => signature.is_some_and(|signature| {
-                signature.len() == RSA_SIGNATURE_LEN
-                    && UnparsedPublicKey::new(
-                        &RSA_PKCS1_2048_8192_SHA256,
-                        &key.spki[key.pkcs1_offset..],
-                    )
-                    .verify(statement, signature)
-                    .is_ok()
-            }),
-        }
-    }
-}
 
 /// A P-256 point in the 65-byte uncompressed SEC1 form phones register.
 pub fn uncompressed_p256_key(bytes: &[u8]) -> Option<[u8; 65]> {
     let key = <[u8; 65]>::try_from(bytes).ok()?;
-    if key[0] != 0x04 || VerifyingKey::from_sec1_bytes(&key).is_err() {
-        return None;
-    }
-    Some(key)
+    (ApprovalKey::parse(&key)?.kind() == KeyKind::P256).then_some(key)
 }
 
 /// DER ECDSA P-256 with SHA-256 over the exact statement bytes.
@@ -125,17 +18,10 @@ pub(crate) fn p256_signature_verifies(
     statement: &[u8],
     signature: Option<&[u8]>,
 ) -> bool {
-    // Two P-256 scalars can each need one sign byte in a DER INTEGER.
-    let Some(signature) = signature.filter(|signature| signature.len() <= 72) else {
-        return false;
-    };
-    let Ok(key) = VerifyingKey::from_sec1_bytes(key) else {
-        return false;
-    };
-    let Ok(signature) = Signature::from_der(signature) else {
-        return false;
-    };
-    key.verify(statement, &signature).is_ok()
+    signature.is_some_and(|signature| {
+        ApprovalKey::parse(key)
+            .is_some_and(|key| key.kind() == KeyKind::P256 && key.verifies(statement, signature))
+    })
 }
 
 pub fn fingerprint(bytes: &[u8]) -> [u8; 32] {
@@ -268,10 +154,7 @@ mod tests {
             ("trailing bytes after SPKI", trailing_outer),
         ] {
             assert!(
-                matches!(
-                    ApprovalKey::parse(&good),
-                    Some(ApprovalKey(Key::Rsa2048(_)))
-                ),
+                ApprovalKey::parse(&good).is_some_and(|key| key.kind() == KeyKind::Rsa2048),
                 "control for {case}"
             );
             assert!(ApprovalKey::parse(&input).is_none(), "accepted {case}");

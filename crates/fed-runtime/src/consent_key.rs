@@ -384,7 +384,7 @@ impl ConsentKeys {
                     "pairing_id": pairing,
                 });
                 if let Some(key) = key {
-                    reply["fingerprint"] = json!(key_fingerprint(key.key.as_bytes()));
+                    reply["fingerprint"] = json!(key.key.fingerprint());
                     reply["fleet_records"] = json!(key.fleet.fleet_records);
                     reply["fleet_since_ms"] = json!(key.fleet.fleet_since_ms);
                 }
