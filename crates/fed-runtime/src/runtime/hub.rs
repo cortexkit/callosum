@@ -23,7 +23,13 @@ const HUB_PIN_FAST_RETRIES: [Duration; 6] = [
 pub(crate) struct HubTarget {
     pub fingerprint: Option<String>,
     pub name: String,
-    peer: Option<(PublicKey, RosterEntry)>,
+    peer: Option<HubPeer>,
+}
+
+struct HubPeer {
+    key: PublicKey,
+    entry: RosterEntry,
+    cause_target: fed_core::causes::Value,
 }
 
 /// What a write of the hub choice did.
@@ -506,10 +512,19 @@ impl RendezvousRuntime {
             .paired_name(key)
             .or_else(started_with)
             .unwrap_or_else(|| fingerprint.clone());
+        let cause_target = crate::cause_reply::paired_target(
+            &self.shared.store,
+            key,
+            (name != fingerprint).then_some(name.as_str()),
+        );
         Ok(HubTarget {
             fingerprint: Some(fingerprint),
             name,
-            peer: Some((key, entry)),
+            peer: Some(HubPeer {
+                key,
+                entry,
+                cause_target,
+            }),
         })
     }
 
@@ -538,15 +553,16 @@ impl RendezvousRuntime {
             + 'static,
     ) -> subc_client_rs::HandlerOutcome {
         let runtime = self.clone();
-        let peer = target.peer.as_ref().map(|(peer, _)| *peer);
+        let peer = target.peer.as_ref().map(|peer| peer.key);
         let work = move || {
-            if target.peer.as_ref().is_some_and(|(peer, entry)| {
-                runtime.shared.roster.entry(*peer).as_ref() != Some(entry)
-            }) {
+            if let Some(changed) = target
+                .peer
+                .filter(|peer| runtime.shared.roster.entry(peer.key).as_ref() != Some(&peer.entry))
+            {
                 return crate::cause_reply::refused(
                     "fed_not_paired",
                     "pairing changed during confirmation",
-                    fed_core::causes::device_changed(),
+                    fed_core::causes::pairing_changed_meanwhile(changed.cause_target),
                 );
             }
             match write(&runtime.shared.store, &runtime.own_fingerprint(), peer) {

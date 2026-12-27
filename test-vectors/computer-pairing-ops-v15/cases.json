@@ -339,7 +339,15 @@
       },
       "error": {
         "code": "fed_bad_request",
-        "message": "that fingerprint isn't an available computer on this account"
+        "message": "that fingerprint isn't an available computer on this account",
+        "detail": {
+          "causes": [
+            {
+              "code": "device_not_pairable",
+              "group": "not_found"
+            }
+          ]
+        }
       }
     },
     {
@@ -541,6 +549,12 @@
       "events": [
         {
           "by": "here",
+          "causes": [
+            {
+              "code": "pairing_over",
+              "group": "other"
+            }
+          ],
           "state": "expired"
         }
       ]
@@ -559,8 +573,8 @@
           "by": "peer",
           "causes": [
             {
-              "code": "pairing_expired",
-              "group": "wait"
+              "code": "pairing_over",
+              "group": "other"
             }
           ],
           "state": "expired"
@@ -826,7 +840,15 @@
       },
       "error": {
         "code": "fed_bad_request",
-        "message": "share is not available for this device"
+        "message": "share is not available for this device",
+        "detail": {
+          "causes": [
+            {
+              "code": "sharing_switch_gone",
+              "group": "not_found"
+            }
+          ]
+        }
       }
     },
     {

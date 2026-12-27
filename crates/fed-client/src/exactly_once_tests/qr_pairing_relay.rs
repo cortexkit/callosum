@@ -211,7 +211,22 @@ async fn qr_pairing_says_that_the_computer_is_offline_unless_something_answered(
         })
         .await;
         assert_eq!(ended, expected, "{site:?}, {code}");
+        if ended == ComputerOffline {
+            assert_eq!(ended.cause(None).unwrap().code, "no_way_to_computer");
+            let key = far.key.public();
+            let target = crate::CauseTarget::from_public_key(&key, Some("Office"));
+            let cause = ended.cause(Some(&target)).unwrap();
+            assert_eq!(cause.code, "computer_away");
+            assert_eq!(
+                cause.values["target"],
+                fed_core::causes::target(&key.fingerprint(), Some("Office"))
+            );
+        }
     }
+    assert_eq!(
+        QrPairingResult::Declined.cause(None).unwrap().code,
+        "pairing_refused"
+    );
 }
 
 #[tokio::test(start_paused = true)]

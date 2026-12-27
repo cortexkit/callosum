@@ -666,12 +666,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/pairing-qr-ops-v3/README.md",
     },
     "test-vectors/pairing-qr-ops-v3/SHA256SUMS": {
-        "sha256": "1b7b36c1afb2799ea8f3a136f006fcbbede790335b0722b6afef74fbb18d1901",
+        "sha256": "055644ddfcc4dd9b8ea1b5fed0d837a09a9794ccf80d86ff3d1bcd68758f4ca4",
         "source_repo": "callosum (production-generated pairing-qr-ops-v3 vectors)",
         "source_path": "test-vectors/pairing-qr-ops-v3/SHA256SUMS",
     },
     "test-vectors/pairing-qr-ops-v3/ops.json": {
-        "sha256": "6719ea2ad1a11ed7916c936063ea00a5cf83dc5bd5c3095736afd6138797edd7",
+        "sha256": "cee3be262206eab81e4aa77736ccf8a9d0172e8ec8d0e6b355d6c759d0d5f361",
         "source_repo": "callosum (production-generated pairing-qr-ops-v3 vectors)",
         "source_path": "test-vectors/pairing-qr-ops-v3/ops.json",
     },
@@ -696,7 +696,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/pairing-qr-watch-v4/README.md",
     },
     "test-vectors/pairing-qr-watch-v4/SHA256SUMS": {
-        "sha256": "c77a4745cfd42ad88fb236cda2dff892f150fee24e7424673a84557ba8e67dbe",
+        "sha256": "88786afaf2431b5a765e1ec57adf7aee5edb284d26ec36f0786d6b025e6f5b2e",
         "source_repo": "callosum (production-generated pairing-qr-watch-v4 vectors)",
         "source_path": "test-vectors/pairing-qr-watch-v4/SHA256SUMS",
     },
@@ -706,7 +706,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/pairing-qr-watch-v4/confirm.json",
     },
     "test-vectors/pairing-qr-watch-v4/events.json": {
-        "sha256": "05b87dc9ab1313606ead2ab79286e8e1c0a162912813616e4b4348262178f867",
+        "sha256": "ba5ef312be6a92fbadbe9e4f1b633cb5a15bf192e82eb3282ded16e09305fa59",
         "source_repo": "callosum (production-generated pairing-qr-watch-v4 vectors)",
         "source_path": "test-vectors/pairing-qr-watch-v4/events.json",
     },
@@ -746,12 +746,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/remote-pairing-ops-v3/README.md",
     },
     "test-vectors/remote-pairing-ops-v3/SHA256SUMS": {
-        "sha256": "d5d237595c0ad3dc6d5f9f00f50115b97093912f1d841bd47982a5f2e6ba803e",
+        "sha256": "a7d76df36166e04184c6e1043b21b04f80a3dbeddc215a94c977dada12e912f0",
         "source_repo": "callosum (remote-pairing-ops-v3 vectors)",
         "source_path": "test-vectors/remote-pairing-ops-v3/SHA256SUMS",
     },
     "test-vectors/remote-pairing-ops-v3/ops.json": {
-        "sha256": "94e2a1b0cc606c66a8b2d98c670e531c954e8632c638c4a0f24b9c107978002a",
+        "sha256": "4acba0b001d5e896051b25e102d1b83cedb4437df70744b573b8130eda7c25a7",
         "source_repo": "callosum (production-generated remote-pairing-ops-v3 vectors)",
         "source_path": "crates/fed-runtime/src/remote_pairing_tests.rs:remote_pairing_ops_vectors_are_built_by_the_handlers",
     },
@@ -1261,12 +1261,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/hub-set-v4/README.md",
     },
     "test-vectors/hub-set-v4/SHA256SUMS": {
-        "sha256": "47dc95b5c367055908b49fb7abe9320a0d768568302a428f061fed37e2f3f3cb",
+        "sha256": "41b039f02dcd6f761351d641294303d4fd2897b46f7abb7a38d9e1cae2c17953",
         "source_repo": "callosum (hub-set-v4 vectors)",
         "source_path": "test-vectors/hub-set-v4/SHA256SUMS",
     },
     "test-vectors/hub-set-v4/cases.json": {
-        "sha256": "06006bae833a03949d3fefd295f77cc95a1c032ace03717e809cd2cddcc860c8",
+        "sha256": "893632cf87c84714769cc0a2f22353b03a1db910746ea47fa48010bd7bb955a5",
         "source_repo": "callosum (production-generated hub-set-v4 vectors)",
         "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
@@ -3487,7 +3487,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_batch_left_out_vectors_match_production",
     },
     "test-vectors/computer-pairing-ops-v15/cases.json": {
-        "sha256": "b53cec0e876247b10855e91f730354df2a00fc8c306caa9ce432581dc580bb3f",
+        "sha256": "c4e74a7726244e413c5f1545d197d955834c5f0079c2f8629fe6edaac3f35234",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },

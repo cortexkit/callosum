@@ -177,8 +177,14 @@
         "detail": {
           "causes": [
             {
-              "code": "device_changed",
-              "group": "other"
+              "code": "pairing_changed_meanwhile",
+              "group": "other",
+              "values": {
+                "target": {
+                  "id": "425ed4e4a36b30ea21b90e21c712c649",
+                  "name": "Studio"
+                }
+              }
             }
           ]
         },

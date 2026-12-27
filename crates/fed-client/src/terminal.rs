@@ -2,7 +2,7 @@
 
 use fed_core::{
     causes::{self, CallSource, Cause},
-    frame::{CallFrameKind, EffectRef},
+    frame::{ledgered_refusal_proves_never_ran, CallFrameKind, EffectRef},
 };
 use serde::Deserialize;
 
@@ -24,7 +24,7 @@ impl Terminal {
     /// Set `may_have_effects` for changes or calls with a cost.
     pub fn cause(
         &self,
-        target: Option<&crate::PairedComputer>,
+        target: &crate::CauseTarget<'_>,
         part: Option<&str>,
         may_have_effects: bool,
     ) -> Option<Cause> {
@@ -40,7 +40,7 @@ impl Terminal {
             } else {
                 CallSource::UnaryTerminal
             },
-            target.map(crate::PairedComputer::cause_target),
+            Some(target.value()),
             part,
             None,
         )
@@ -146,7 +146,7 @@ pub fn ledgered_terminal_disposition(
     };
     match error.code.as_str() {
         "fed_body_too_large" => Recorded,
-        code if causes::ledgered_refusal_proves_never_ran(code) => NotSent,
+        code if ledgered_refusal_proves_never_ran(code) => NotSent,
         code if !code.starts_with("fed_") => Recorded,
         code => {
             tracing::warn!(target: "recovery", code = code, incarnation = %effect.incarnation, seq = effect.seq, "a peer terminal code cannot prove the outcome of a ledgered effect; settling ambiguous");

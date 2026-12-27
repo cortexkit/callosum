@@ -138,6 +138,8 @@ define_causes! {
         "A connection to a paired device ended because one side sent something that the other can't accept. It clears after the next good connection.";
     device_list_missing() => WAIT,
         "This device is in the account but hasn't read the account's list of devices yet.";
+    device_not_pairable() => NOT_FOUND,
+        "The device that was chosen can't be paired now, for example because it's paired already or left the account.";
     device_needs_update() => UPDATE,
         "This device's program is too old for the computer or for the account service. Nothing was done.";
     device_settings_unread() => DISK,
@@ -218,6 +220,11 @@ define_causes! {
         ], |cause| {
             with_optional(cause, "for", duration_ms.map(Value::duration))
         };
+    pairing_changed_meanwhile(target: Value) => OTHER,
+        "The two devices were unpaired or paired again while the person was asked. Nothing was changed.",
+        [StaticValueSpec::thing("target", "computer")], |cause| {
+            cause.with_value("target", target)
+        };
     pairing_declined(location: &str) => PERMISSION,
         "Somebody said no, on this device or on the other one. Nothing was paired.",
         [
@@ -240,6 +247,10 @@ define_causes! {
         "The pairing broke off on this device. The other one may show it as paired.";
     pairing_not_confirmed() => PERMISSION,
         "The person didn't confirm the words on this device. Nothing was saved here.";
+    pairing_over() => OTHER,
+        "This pairing has ended: its time was over, it was stopped, or a newer one took its place. Nothing was paired.";
+    pairing_refused() => PERMISSION,
+        "The computer ended the pairing: somebody declined there, the words were typed wrong, or it couldn't finish. Only the computer knows which.";
     pairing_unanswered() => CONNECTION,
         "The other device took the connection, but no pairing came of it. The cause can't be known.";
     part_not_answering(target: Value, part: Value) => CONNECTION,
@@ -259,6 +270,16 @@ define_causes! {
         ], |cause| {
             let cause = cause.with_value("target", target);
             cause.with_value("part", part)
+        };
+    part_restoring(target: Value, part: Value) => WAIT,
+        "The data of that part is being brought back from a backup on that computer, which can take hours. It starts by itself after it. Nothing was done.",
+        [StaticValueSpec::thing("part", "module"), StaticValueSpec::thing("target", "computer")], |cause| {
+            cause.with_value("target", target).with_value("part", part)
+        };
+    part_starting(target: Value, part: Value) => WAIT,
+        "The part of CortexKit that was asked is starting on that computer. Nothing was done; the same can be asked again.",
+        [StaticValueSpec::thing("part", "module"), StaticValueSpec::thing("target", "computer")], |cause| {
+            cause.with_value("target", target).with_value("part", part)
         };
     permissions_paused() => PERMISSION,
         "This computer is back in the account and waits to hear from another computer which shared permissions were taken away meanwhile.";
@@ -280,6 +301,8 @@ define_causes! {
             let cause = cause.with_value("taken", Value::name(taken));
             cause.with_value("used", Value::name(used))
         };
+    remote_tools_off() => SETTINGS,
+        "The person switched off tools of other computers in the settings of this computer. Nothing was done.";
     removal_too_new() => UPDATE,
         "A shared permission was taken away in a form that this version can't read.";
     removed_by_computer(target: Value) => PERMISSION,
@@ -298,10 +321,14 @@ define_causes! {
         ], |cause| {
             cause.with_value("target", target)
         };
+    saved_request_unreadable() => DISK,
+        "The saved request to join an account can't be read, so this computer can't sign in before it's removed.";
     settings_not_approved() => SETTINGS,
         "Connected Devices runs with its built-in settings until the person approves the saved ones.";
     settings_refused() => SETTINGS,
         "The settings of Connected Devices have a mistake, so they aren't used.";
+    sharing_switch_gone() => NOT_FOUND,
+        "The switch for something shared with a device doesn't exist any more. Nothing was changed.";
     sign_in_ending(at: u64) => SIGN_IN,
         "The sign-in to the account couldn't be renewed and ends soon. Connected Devices goes on trying.",
         [
@@ -362,6 +389,8 @@ define_causes! {
         ], |cause| {
             cause.with_value("count", Value::count(count))
         };
+    unpaired_device_fault() => CONNECTION,
+        "A device that isn't paired yet can't be used until something changes. The paired ones are fine.";
     unpaired_record_unreadable() => DISK,
         "The record of unpaired devices can't be read. It's needed only if an older device list is ever put back.";
     vault_too_old() => UPDATE,
@@ -470,26 +499,54 @@ mod tests {
         .unwrap();
         assert_eq!(payload.values["most"], Value::size(4096));
         assert_eq!(payload.started.unwrap().as_str(), "no");
+        for (detail, expected) in [
+            (
+                serde_json::json!({"host_reason": "restoring", "host_refusal": "module_warming"}),
+                "part_restoring",
+            ),
+            (
+                serde_json::json!({"host_refusal": "module_warming"}),
+                "part_starting",
+            ),
+            (
+                serde_json::json!({"host_refusal": "module_reloading"}),
+                "part_starting",
+            ),
+            (
+                serde_json::json!({"host_reason": "other"}),
+                "part_not_answering",
+            ),
+        ] {
+            for (source, started) in [
+                (CallSource::UnaryTerminal, Some("no")),
+                (CallSource::Watch, None),
+            ] {
+                let cause = for_wire_code(
+                    "fed_target_unavailable",
+                    Some(&detail),
+                    source,
+                    Some(target("work", Some("Work computer"))),
+                    Some("calendar"),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(cause.code, expected);
+                assert_eq!(cause.started.as_ref().map(Started::as_str), started);
+                assert_eq!(cause.values["part"], Value::thing("calendar"));
+            }
+        }
+        let disabled = for_wire_code(
+            "fed_remote_tools_off",
+            None,
+            CallSource::UnaryTerminal,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(disabled.code, "remote_tools_off");
+        assert_eq!(disabled.started.unwrap().as_str(), "no");
     }
-}
-
-/// Whether a peer's direct reply proves it did not dispatch a mutation.
-/// This does not classify watches, local transport failures, or recovery replies.
-pub fn ledgered_refusal_proves_never_ran(code: &str) -> bool {
-    matches!(
-        code,
-        "fed_not_exposed"
-            | "fed_unknown_module"
-            | "fed_bad_call"
-            | "fed_claim_unsupported"
-            | "fed_payload_not_accepted"
-            | "fed_payload_too_large"
-            | "fed_busy"
-            | "fed_duplicate_effect"
-            | "fed_ledger_full"
-            | "fed_not_ready"
-            | "fed_target_unavailable"
-    )
 }
 
 #[derive(Clone, Copy)]
@@ -537,7 +594,24 @@ pub fn for_wire_code(
         | "fed_payload_not_accepted"
         | "fed_link_not_quantum_safe"
         | "fed_claim_unsupported" => computer_needs_update(target?),
-        "fed_target_unavailable" => part_not_answering(target?, Value::thing(part?)),
+        "fed_target_unavailable" => {
+            let (target, part) = (target?, Value::thing(part?));
+            let hint = |field| {
+                detail
+                    .and_then(|detail| detail.get(field))
+                    .and_then(serde_json::Value::as_str)
+            };
+            if hint("host_reason") == Some("restoring") {
+                part_restoring(target, part)
+            } else if matches!(
+                hint("host_refusal"),
+                Some("module_warming" | "module_reloading")
+            ) {
+                part_starting(target, part)
+            } else {
+                part_not_answering(target, part)
+            }
+        }
         "fed_deadline" => no_answer_in_time(target?),
         "fed_partition"
         | "fed_session_closed"
@@ -549,6 +623,7 @@ pub fn for_wire_code(
         "fed_outcome_expired" | "fed_seq_fenced" => outcome_forgotten(target?),
         "fed_tombstoned" | "fed_suspended" => target_left_account(target?),
         "fed_not_authorized" => not_from_this_program(),
+        "fed_remote_tools_off" => remote_tools_off(),
         "fed_bad_call"
         | "fed_bad_route"
         | "fed_duplicate_effect"
@@ -568,7 +643,7 @@ pub fn for_wire_code(
             return cause.check().ok().map(|()| cause)
         }
         "fed_not_exposed" | "fed_target_unavailable" if !unary => None,
-        code if ledgered_refusal_proves_never_ran(code) => Some(Started::NO),
+        code if crate::frame::ledgered_refusal_proves_never_ran(code) => Some(Started::NO),
         // These codes prove the request was refused before dispatch or the
         // origin later verified it did not dispatch. They aren't proofs drawn
         // from a peer's direct reply to a mutation.
@@ -582,6 +657,7 @@ pub fn for_wire_code(
         | "fed_not_sent"
         | "fed_tombstoned"
         | "fed_not_authorized"
+        | "fed_remote_tools_off"
         | "fed_bad_route"
         | "fed_mutability_stale"
         | "fed_not_deferrable" => Some(Started::NO),

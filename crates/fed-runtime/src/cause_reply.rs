@@ -48,6 +48,23 @@ pub(crate) fn refused(code: &str, message: &str, cause: Cause) -> HandlerOutcome
     }
 }
 
+/// Keep the ID of the pairing that a question was about, even if it is gone
+/// by the time the person answers.
+pub(crate) fn paired_target(
+    store: &crate::store::FedStore,
+    peer: fed_core::identity::PublicKey,
+    name: Option<&str>,
+) -> fed_core::causes::Value {
+    let id = store
+        .paired_device_snapshot(peer)
+        .ok()
+        .flatten()
+        .filter(|row| row.entry.effective_verified() && !row.tombstoned)
+        .and_then(|row| row.machine_id)
+        .unwrap_or_else(|| peer.fingerprint());
+    fed_core::causes::target(&id, name)
+}
+
 pub(crate) fn state_bytes(state: &impl Serialize, cause: Option<Cause>) -> Vec<u8> {
     #[derive(Serialize)]
     struct Explained<'a, T> {

@@ -45,6 +45,29 @@ pub const MAX_LIST_EFFECTS: usize = 32;
 /// `keepalive` (fed-wire §8.8). Encoders and the decoder share it.
 pub const MAX_CONFIRMED_RANGES: usize = 64;
 
+/// Whether an authenticated unary reply proves the mutation was never dispatched.
+/// `docs/fed-wire.md` §8.8 lists the codes. `fed_target_unavailable` counts on
+/// this path because the serving side records “never dispatched” before sending
+/// it (§8.5). A plain `fed_internal` can happen after dispatch, so it isn't proof.
+/// The serving side and the client both use this list: only a proven refusal
+/// makes retrying a change safe. Watches and recovery have their own rules.
+pub fn ledgered_refusal_proves_never_ran(code: &str) -> bool {
+    matches!(
+        code,
+        "fed_not_exposed"
+            | "fed_unknown_module"
+            | "fed_bad_call"
+            | "fed_claim_unsupported"
+            | "fed_payload_not_accepted"
+            | "fed_payload_too_large"
+            | "fed_busy"
+            | "fed_duplicate_effect"
+            | "fed_ledger_full"
+            | "fed_not_ready"
+            | "fed_target_unavailable"
+    )
+}
+
 /// One decoded fed-frame: a validated header and its raw body bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FedFrame {

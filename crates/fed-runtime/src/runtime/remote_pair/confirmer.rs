@@ -140,16 +140,16 @@ impl Confirmer {
         };
         let cause = match code {
             Some(RefusalCode::Declined) => Some(causes::pairing_declined("unknown")),
-            Some(RefusalCode::Expired) => Some(causes::pairing_expired()),
+            Some(RefusalCode::Expired) => Some(causes::pairing_over()),
             Some(RefusalCode::Busy) => Some(causes::pairing_busy(
                 fields["retry_after_s"]
                     .as_u64()
                     .and_then(|seconds| seconds.checked_mul(1000)),
             )),
-            Some(RefusalCode::TargetUnavailable) => Some(causes::pairing_failed_there(target())),
+            Some(RefusalCode::TargetUnavailable) => Some(causes::computer_away(target(), None)),
             Some(RefusalCode::NotPaired) => Some(causes::not_paired(target())),
             Some(RefusalCode::NotAllowed) => Some(causes::computer_needs_permission(target())),
-            Some(RefusalCode::NotAccountDevice) => Some(causes::device_changed()),
+            Some(RefusalCode::NotAccountDevice) => Some(causes::device_gone()),
             Some(RefusalCode::ClassNotAllowed) => Some(causes::wrong_kind_of_device()),
             None if state == "result_unknown" => Some(causes::pairing_interrupted()),
             None => None,

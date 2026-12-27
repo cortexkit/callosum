@@ -627,10 +627,7 @@ pub enum TerminalReason {
 
 impl TerminalReason {
     /// Explains the renewal failures covered by the Connected Devices list.
-    pub fn cause(
-        &self,
-        _target: Option<&crate::PairedComputer>,
-    ) -> Option<fed_core::causes::Cause> {
+    pub fn cause(&self) -> Option<fed_core::causes::Cause> {
         use fed_core::causes;
         Some(match self {
             Self::DeviceRemoved => causes::computer_removed(),

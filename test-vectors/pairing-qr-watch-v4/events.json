@@ -9,7 +9,7 @@
       "id": "granted"
     },
     {
-      "event_json": "{\"state\":\"declined\",\"causes\":[{\"code\":\"pairing_failed\",\"group\":\"defect\"}]}",
+      "event_json": "{\"state\":\"declined\",\"causes\":[{\"code\":\"pairing_declined\",\"group\":\"permission\",\"values\":{\"where\":\"unknown\"}}]}",
       "id": "declined"
     },
     {

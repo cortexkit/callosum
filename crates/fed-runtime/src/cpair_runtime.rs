@@ -183,7 +183,7 @@ impl WatchState {
                 "peer" => "there",
                 _ => "unknown",
             })),
-            Self::Expired { by } if by == "peer" => Some(causes::pairing_expired()),
+            Self::Expired { .. } => Some(causes::pairing_over()),
             Self::Failed { reason, .. } => match reason.as_str() {
                 "confirm_failed" => None,
                 "device_changed" | "grant_withdrawn" => Some(causes::device_changed()),

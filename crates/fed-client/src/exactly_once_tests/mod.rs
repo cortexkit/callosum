@@ -1684,12 +1684,12 @@ async fn lost_written_pure_call_carries_effect_tag() {
     assert!(matches!(unsent, OriginCallError::SessionClosed));
     assert_eq!(unknown_cause(&sent), UnknownCause::ConnectionEnded);
     let target = cause_test_computer();
-    let cause = sent.cause(Some(&target)).unwrap();
+    let cause = sent.cause(&target).unwrap();
     assert_eq!(cause.code, "connection_lost");
     assert!(cause.started.is_none());
     assert_eq!(
         unsent
-            .cause(Some(&target))
+            .cause(&target)
             .unwrap()
             .started
             .as_ref()
@@ -1704,12 +1704,8 @@ async fn lost_written_pure_call_carries_effect_tag() {
     client.shutdown().await;
 }
 
-fn cause_test_computer() -> crate::PairedComputer {
-    crate::PairedComputer {
-        key: DeviceKeypair::generate().unwrap().public(),
-        name: "Work computer".into(),
-        address: crate::qr_pairing::RELAY_ADDRESS.into(),
-    }
+fn cause_test_computer() -> crate::CauseTarget<'static> {
+    crate::CauseTarget::new("11111111111111111111111111111111", Some("Work computer"))
 }
 
 fn spawn_leaf_pure_call(
@@ -2070,7 +2066,7 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
     );
     assert_eq!(
         error
-            .cause(Some(&cause_test_computer()))
+            .cause(&cause_test_computer())
             .unwrap()
             .started
             .as_ref()

@@ -455,9 +455,10 @@ pub async fn open(
 }
 
 fn not_available() -> HandlerOutcome {
-    error(
+    crate::cause_reply::refused(
         "fed_bad_request",
         "that fingerprint isn't an available computer on this account",
+        causes::device_not_pairable(),
     )
 }
 

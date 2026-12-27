@@ -230,6 +230,11 @@
       "about": "This device's program is too old for the computer or for the account service. Nothing was done."
     },
     {
+      "code": "device_not_pairable",
+      "group": "not_found",
+      "about": "The device that was chosen can't be paired now, for example because it's paired already or left the account."
+    },
+    {
       "code": "device_settings_unread",
       "group": "disk",
       "about": "The saved devices and permission groups couldn't be read or applied."
@@ -392,6 +397,18 @@
       ]
     },
     {
+      "code": "pairing_changed_meanwhile",
+      "group": "other",
+      "about": "The two devices were unpaired or paired again while the person was asked. Nothing was changed.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
       "code": "pairing_declined",
       "group": "permission",
       "about": "Somebody said no, on this device or on the other one. Nothing was paired.",
@@ -440,6 +457,16 @@
       "about": "The person didn't confirm the words on this device. Nothing was saved here."
     },
     {
+      "code": "pairing_over",
+      "group": "other",
+      "about": "This pairing has ended: its time was over, it was stopped, or a newer one took its place. Nothing was paired."
+    },
+    {
+      "code": "pairing_refused",
+      "group": "permission",
+      "about": "The computer ended the pairing: somebody declined there, the words were typed wrong, or it couldn't finish. Only the computer knows which."
+    },
+    {
       "code": "pairing_unanswered",
       "group": "connection",
       "about": "The other device took the connection, but no pairing came of it. The cause can't be known."
@@ -465,6 +492,40 @@
       "code": "part_not_offered",
       "group": "not_found",
       "about": "The computer doesn't have the part that was asked, or doesn't offer it to this device.",
+      "values": [
+        {
+          "name": "part",
+          "type": "thing",
+          "of": "module"
+        },
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "part_restoring",
+      "group": "wait",
+      "about": "The data of that part is being brought back from a backup on that computer, which can take hours. It starts by itself after it. Nothing was done.",
+      "values": [
+        {
+          "name": "part",
+          "type": "thing",
+          "of": "module"
+        },
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "part_starting",
+      "group": "wait",
+      "about": "The part of CortexKit that was asked is starting on that computer. Nothing was done; the same can be asked again.",
       "values": [
         {
           "name": "part",
@@ -515,6 +576,11 @@
       ]
     },
     {
+      "code": "remote_tools_off",
+      "group": "settings",
+      "about": "The person switched off tools of other computers in the settings of this computer. Nothing was done."
+    },
+    {
       "code": "removal_too_new",
       "group": "update",
       "about": "A shared permission was taken away in a form that this version can't read."
@@ -549,6 +615,11 @@
       ]
     },
     {
+      "code": "saved_request_unreadable",
+      "group": "disk",
+      "about": "The saved request to join an account can't be read, so this computer can't sign in before it's removed."
+    },
+    {
       "code": "settings_not_approved",
       "group": "settings",
       "about": "Connected Devices runs with its built-in settings until the person approves the saved ones."
@@ -557,6 +628,11 @@
       "code": "settings_refused",
       "group": "settings",
       "about": "The settings of Connected Devices have a mistake, so they aren't used."
+    },
+    {
+      "code": "sharing_switch_gone",
+      "group": "not_found",
+      "about": "The switch for something shared with a device doesn't exist any more. Nothing was changed."
     },
     {
       "code": "sign_in_ending",
@@ -659,6 +735,11 @@
           "type": "count"
         }
       ]
+    },
+    {
+      "code": "unpaired_device_fault",
+      "group": "connection",
+      "about": "A device that isn't paired yet can't be used until something changes. The paired ones are fine."
     },
     {
       "code": "unpaired_record_unreadable",

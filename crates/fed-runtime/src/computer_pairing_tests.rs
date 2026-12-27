@@ -2491,7 +2491,8 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
     )
     .await;
     assert!(
-        matches!(refused, HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
+        matches!(&refused, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+            if code == "fed_bad_request" && detail["causes"][0]["code"] == "device_not_pairable"),
         "{refused:?}"
     );
 }

@@ -244,7 +244,7 @@ fn terminal_notices_end_once() {
         ("granted", r#"{"state":"granted"}"#),
         (
             "declined",
-            r#"{"state":"declined","causes":[{"code":"pairing_failed","group":"defect"}]}"#,
+            r#"{"state":"declined","causes":[{"code":"pairing_declined","group":"permission","values":{"where":"unknown"}}]}"#,
         ),
         (
             "expired",

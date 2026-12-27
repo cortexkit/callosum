@@ -106,6 +106,7 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
     use fed_core::causes;
     if let Some(cause) = match code {
         "fed_not_authorized" => Some(causes::not_from_this_program()),
+        "fed_pairing_not_found" => Some(causes::pairing_over()),
         "fed_target_unavailable" => Some(causes::pairing_failed()),
         _ => None,
     } {
@@ -494,7 +495,11 @@ impl PairingQr {
         .await
         {
             Ok(Ok(Some(true))) => response(json!({"result":"cancelled"})),
-            Ok(Ok(Some(false))) => error("fed_pairing_not_pending", "QR window has already ended"),
+            Ok(Ok(Some(false))) => crate::cause_reply::refused(
+                "fed_pairing_not_pending",
+                "QR window has already ended",
+                fed_core::causes::pairing_over(),
+            ),
             Ok(Ok(None)) => error("fed_pairing_not_found", "QR window not found"),
             _ => error("fed_target_unavailable", "could not cancel QR window"),
         }
@@ -502,13 +507,26 @@ impl PairingQr {
 
     async fn pending(&self, id: i64) -> Result<(QrWindow, QrApproval), HandlerOutcome> {
         let store = self.store.clone();
+        let managed = Arc::clone(&self.managed_store);
         match crate::blocking::run_blocking("QR pending read", move || {
-            qr_pending_approval(&store, id)
+            let approval = qr_pending_approval(&store, id)?;
+            let ended = approval.is_none()
+                && managed.qr_session_window(id, now_ms()).is_ok_and(|window| {
+                    window.is_none_or(|row| {
+                        matches!(row.state.as_str(), "granted" | "declined" | "expired")
+                    })
+                });
+            Ok::<_, cortexkit_store::StoreError>((approval, ended))
         })
         .await
         {
-            Ok(Ok(Some(snapshot))) => Ok(snapshot),
-            Ok(Ok(_)) => Err(error(
+            Ok(Ok((Some(snapshot), _))) => Ok(snapshot),
+            Ok(Ok((None, true))) => Err(crate::cause_reply::refused(
+                "fed_pairing_not_pending",
+                "QR window is not pending confirmation",
+                fed_core::causes::pairing_over(),
+            )),
+            Ok(Ok((None, false))) => Err(error(
                 "fed_pairing_not_pending",
                 "QR window is not pending confirmation",
             )),
@@ -812,8 +830,9 @@ impl PairingQr {
             biased;
             _ = &mut cancelled => return error(
                 "fed_operator_confirmation_refused", "confirmation request was cancelled"),
-            () = self.window_ended(p.window_id) => return error(
-                "fed_pairing_not_pending", "the QR pairing attempt ended before it was confirmed"),
+            () = self.window_ended(p.window_id) => return crate::cause_reply::refused(
+                "fed_pairing_not_pending", "the QR pairing attempt ended before it was confirmed",
+                fed_core::causes::pairing_over()),
             result = operator(summary.clone()) => result,
         };
         if let Err(refusal) = &approval {
@@ -989,7 +1008,8 @@ impl Notice {
     fn to_bytes(&self) -> Vec<u8> {
         use fed_core::causes;
         let cause = match self {
-            Self::Declined | Self::Inconsistent => Some(causes::pairing_failed()),
+            Self::Declined => Some(causes::pairing_declined("unknown")),
+            Self::Inconsistent => Some(causes::pairing_failed()),
             Self::Expired => Some(causes::code_expired()),
             _ => None,
         };
@@ -2647,7 +2667,13 @@ mod tests {
             notices.push(next_notice(&mut rx).await);
             assert_eq!(
                 notices[2],
-                json!({"state":if approve_words { "granted" } else { "declined" }})
+                if approve_words {
+                    json!({"state":"granted"})
+                } else {
+                    json!({"state":"declined", "causes":[{
+                        "code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}
+                    }]})
+                }
             );
             assert!(matches!(watch.await.unwrap(), HandlerOutcome::Streamed));
             assert!(
@@ -2690,6 +2716,8 @@ mod tests {
                 vec!["device_name", "fingerprint", "source_addr", "state"]
             } else if notice["state"] == "foreign_attempt" {
                 vec!["source_addr", "state"]
+            } else if notice["state"] == "declined" {
+                vec!["causes", "state"]
             } else {
                 vec!["state"]
             };
@@ -2942,7 +2970,7 @@ mod tests {
         assert_eq!(
             next_value(&mut notices).await,
             json!({"state":"declined",
-            "causes":[{"code":"pairing_failed", "group":"defect"}]})
+            "causes":[{"code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}}]})
         );
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
@@ -2977,7 +3005,7 @@ mod tests {
         assert_eq!(
             next_value(&mut notices).await,
             json!({"state":"declined",
-            "causes":[{"code":"pairing_failed", "group":"defect"}]})
+            "causes":[{"code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}}]})
         );
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
@@ -3019,7 +3047,7 @@ mod tests {
         assert_eq!(
             next_value(&mut notices).await,
             json!({"state":"declined",
-            "causes":[{"code":"pairing_failed", "group":"defect"}]})
+            "causes":[{"code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}}]})
         );
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
@@ -3367,7 +3395,7 @@ mod tests {
         assert_eq!(
             next_value(&mut notices).await,
             json!({"state":"declined",
-            "causes":[{"code":"pairing_failed", "group":"defect"}]})
+            "causes":[{"code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}}]})
         );
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
@@ -3493,7 +3521,13 @@ mod tests {
                         );
                         cancelled += 1;
                     }
-                    HandlerOutcome::Error { ref code, .. } if code == "fed_pairing_not_pending" => {
+                    HandlerOutcome::ErrorWithDetail {
+                        ref code,
+                        ref detail,
+                        ..
+                    } if code == "fed_pairing_not_pending"
+                        && detail["causes"][0]["code"] == "pairing_over" =>
+                    {
                         not_pending += 1;
                     }
                     other => panic!("unexpected cancel outcome {other:?}"),
@@ -3729,7 +3763,7 @@ mod tests {
         assert_eq!(
             next_value(&mut notices).await,
             json!({"state":"declined",
-            "causes":[{"code":"pairing_failed", "group":"defect"}]})
+            "causes":[{"code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}}]})
         );
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
@@ -3774,7 +3808,7 @@ mod tests {
         assert_eq!(
             next_value(&mut notices).await,
             json!({"state":"declined",
-            "causes":[{"code":"pairing_failed", "group":"defect"}]})
+            "causes":[{"code":"pairing_declined", "group":"permission", "values":{"where":"unknown"}}]})
         );
         assert!(matches!(
             tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
@@ -3970,7 +4004,8 @@ mod tests {
         let mut request = cancel_req(cancelled_id);
         let outcome = service.cancel(Some(&Principal::Direct), &request).await;
         assert!(
-            matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_pairing_not_pending"),
+            matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if code == "fed_pairing_not_pending" && detail["causes"][0]["code"] == "pairing_over"),
             "{outcome:?}"
         );
         assert_eq!(f.row(cancelled_id).state, "declined");
@@ -4006,7 +4041,8 @@ mod tests {
         let request = cancel_req(4242);
         let outcome = service.cancel(Some(&Principal::Direct), &request).await;
         assert!(
-            matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_pairing_not_found"),
+            matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if code == "fed_pairing_not_found" && detail["causes"][0]["code"] == "pairing_over"),
             "{outcome:?}"
         );
         cases.push(json!({

@@ -28,8 +28,9 @@ use std::time::Instant;
 use fed_core::time::now_ms as now_unix_ms;
 use fed_core::{
     catalog::{WireExecutionMode, WireOpKind},
-    causes::ledgered_refusal_proves_never_ran as refusal_proves_never_ran,
-    frame::{CallSurface, EffectRef},
+    frame::{
+        ledgered_refusal_proves_never_ran as refusal_proves_never_ran, CallSurface, EffectRef,
+    },
     profile::{valid_operation_name, ExposeEntry, Peer},
 };
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};

@@ -800,6 +800,16 @@
                 message: "Tools on other computers are off on this computer.".into(),
             }
         );
+        assert_eq!(
+            handler.explain_refusal(refusal, fed_core::causes::CallSource::UnaryTerminal),
+            subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                code: "fed_remote_tools_off".into(),
+                message: "Tools on other computers are off on this computer.".into(),
+                detail: serde_json::json!({"causes": [
+                    {"code": "remote_tools_off", "group": "settings", "started": "no"}
+                ]}),
+            }
+        );
         assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
         assert!(harness
             .store

@@ -141,7 +141,9 @@ fn error_for_target(code: &str, target: Option<causes::Value>) -> HandlerOutcome
     };
     let cause = match code {
         "fed_not_authorized" => Some(causes::not_from_this_program()),
+        "fed_pairing_expired" => Some(causes::pairing_over()),
         "fed_pairing_busy" => Some(causes::pairing_busy(None)),
+        "fed_not_account_device" => Some(causes::device_not_pairable()),
         "fed_not_paired" => target.map(causes::not_paired),
         "fed_class_not_allowed" => Some(causes::wrong_kind_of_device()),
         "fed_target_unavailable" => Some(causes::pairing_failed()),

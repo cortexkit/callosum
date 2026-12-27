@@ -889,13 +889,14 @@ pub(crate) struct SharingTarget {
     pub share: Share,
     roster: RosterEntry,
     ceremony_counter: i64,
+    cause_target: fed_core::causes::Value,
 }
 
-fn pairing_changed() -> subc_client_rs::HandlerOutcome {
+fn pairing_changed(target: fed_core::causes::Value) -> subc_client_rs::HandlerOutcome {
     crate::cause_reply::refused(
         "fed_not_paired",
         "pairing changed during confirmation",
-        fed_core::causes::device_changed(),
+        fed_core::causes::pairing_changed_meanwhile(target),
     )
 }
 
@@ -940,7 +941,13 @@ impl RendezvousRuntime {
                 crate::sharing::error("fed_target_unavailable", "could not read sharing switch")
             })?
             .filter(|(version, _)| *version == roster.roster_version)
-            .ok_or_else(pairing_changed)?;
+            .ok_or_else(|| {
+                pairing_changed(crate::cause_reply::paired_target(
+                    &self.shared.store,
+                    peer,
+                    self.paired_name(peer).as_deref(),
+                ))
+            })?;
         let key = (module.to_owned(), id.to_owned());
         let saved = !enabled
             && self
@@ -985,8 +992,13 @@ impl RendezvousRuntime {
             })
         }
         .ok_or_else(|| {
-            crate::sharing::error("fed_bad_request", "share is not available for this device")
+            crate::cause_reply::refused(
+                "fed_bad_request",
+                "share is not available for this device",
+                fed_core::causes::sharing_switch_gone(),
+            )
         })?;
+        drop(state);
         let started_with = || {
             let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
             let (_, _, name) = peers.get(&peer)?.admission.health.as_ref()?;
@@ -996,6 +1008,11 @@ impl RendezvousRuntime {
             .paired_name(peer)
             .or_else(started_with)
             .unwrap_or_else(|| fingerprint.into());
+        let cause_target = crate::cause_reply::paired_target(
+            &self.shared.store,
+            peer,
+            (name != fingerprint).then_some(name.as_str()),
+        );
         Ok(SharingTarget {
             peer,
             name,
@@ -1003,6 +1020,7 @@ impl RendezvousRuntime {
             share,
             roster,
             ceremony_counter,
+            cause_target,
         })
     }
 
@@ -1032,7 +1050,7 @@ impl RendezvousRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if self.shared.roster.entry(target.peer).as_ref() != Some(&target.roster) {
-            return Err(pairing_changed());
+            return Err(pairing_changed(target.cause_target));
         }
         if enabled
             && state
@@ -1040,9 +1058,10 @@ impl RendezvousRuntime {
                 .get(&(target.module.clone(), target.share.id.clone()))
                 != Some(&target.share)
         {
-            return Err(crate::sharing::error(
+            return Err(crate::cause_reply::refused(
                 "fed_bad_request",
                 "share changed during confirmation; approve it again",
+                fed_core::causes::sharing_switch_gone(),
             ));
         }
         let saved = self
@@ -1060,7 +1079,9 @@ impl RendezvousRuntime {
             })?;
         match saved {
             crate::store::SharingWrite::Saved => {}
-            crate::store::SharingWrite::PairingChanged => return Err(pairing_changed()),
+            crate::store::SharingWrite::PairingChanged => {
+                return Err(pairing_changed(target.cause_target))
+            }
             crate::store::SharingWrite::NoPeer => {
                 return Err(crate::cause_reply::refused(
                     "fed_not_paired",

@@ -72,7 +72,6 @@ pub use origin::{
 };
 #[cfg(feature = "own-networks")]
 pub use own_networks::own_networks;
-pub use qr_pairing::PairedComputer;
 pub use recovery::{
     advance_watermark, follow_live_effect, pending_status_queries, reconcile_live_effect,
     reconcile_peer, route_status_reply, Asked, LiveFollowUp, LiveReconcile, PendingStatusQueries,
@@ -93,6 +92,31 @@ pub use terminal::{
     LedgeredTerminalDisposition, MutationVerdict, Terminal,
 };
 pub use watch::{Watch, WatchEnd, WatchError, WatchSession};
+
+/// A computer named in a cause. Use its machine ID if you have it, otherwise
+/// use its fingerprint. A display name is optional.
+#[derive(Clone, Debug)]
+pub struct CauseTarget<'a> {
+    id: std::borrow::Cow<'a, str>,
+    name: Option<&'a str>,
+}
+
+impl<'a> CauseTarget<'a> {
+    pub fn new(id: impl Into<std::borrow::Cow<'a, str>>, name: Option<&'a str>) -> Self {
+        Self {
+            id: id.into(),
+            name,
+        }
+    }
+
+    pub fn from_public_key(key: &fed_core::identity::PublicKey, name: Option<&'a str>) -> Self {
+        Self::new(key.fingerprint(), name)
+    }
+
+    fn value(&self) -> fed_core::causes::Value {
+        fed_core::causes::target(&self.id, self.name)
+    }
+}
 
 #[cfg(test)]
 extern crate self as cortexkit_fed_client;

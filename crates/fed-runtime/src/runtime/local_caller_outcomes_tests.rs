@@ -387,7 +387,7 @@ fn wire_terminals_match_documented_local_outcomes() {
         .split_once("#[cfg(test)]")
         .unwrap()
         .0;
-    let shared_proof = include_str!("../../../fed-core/src/causes.rs")
+    let shared_proof = include_str!("../../../fed-core/src/frame.rs")
         .split_once("pub fn ledgered_refusal_proves_never_ran(")
         .unwrap()
         .1

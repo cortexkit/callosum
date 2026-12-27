@@ -112,12 +112,6 @@ pub struct PairedComputer {
     pub address: String,
 }
 
-impl PairedComputer {
-    pub(crate) fn cause_target(&self) -> fed_core::causes::Value {
-        fed_core::causes::target(&self.key.fingerprint(), Some(&self.name))
-    }
-}
-
 /// How a pairing by QR code ended. Only `Paired` saved a computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -185,17 +179,22 @@ pub enum QrPairingFailure {
 impl QrPairingResult {
     /// Explains an unsuccessful QR pairing. Some replies deliberately don't
     /// distinguish among causes; the target's watch can say more.
-    pub fn cause(&self, target: Option<&PairedComputer>) -> Option<fed_core::causes::Cause> {
+    pub fn cause(
+        &self,
+        target: Option<&crate::CauseTarget<'_>>,
+    ) -> Option<fed_core::causes::Cause> {
         use fed_core::causes;
         Some(match self {
             Self::Paired(_) | Self::Proved(_) => return None,
             Self::NotConfirmed => causes::pairing_not_confirmed(),
             Self::NotInAccount => causes::code_not_from_account(),
             Self::NotReady => causes::device_list_missing(),
-            Self::Declined => causes::pairing_failed(),
+            Self::Declined => causes::pairing_refused(),
             Self::Expired => causes::code_expired(),
             Self::NoAnswer => causes::pairing_unanswered(),
-            Self::ComputerOffline => causes::computer_away(target?.cause_target(), None),
+            Self::ComputerOffline => target.map_or_else(causes::no_way_to_computer, |target| {
+                causes::computer_away(target.value(), None)
+            }),
             Self::NoNetworkPath => causes::no_way_to_computer(),
             Self::NotAPairingCode => causes::code_unknown(),
             Self::NewerVersion => causes::code_too_new(),

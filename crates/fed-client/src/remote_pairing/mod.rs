@@ -117,10 +117,7 @@ impl std::fmt::Display for PairingStartError {
 
 impl PairingStartError {
     /// Explains a refusal before the pairing attempt could be installed.
-    pub fn cause(
-        &self,
-        _target: Option<&crate::PairedComputer>,
-    ) -> Option<fed_core::causes::Cause> {
+    pub fn cause(&self) -> Option<fed_core::causes::Cause> {
         use fed_core::causes;
         Some(match self {
             Self::Busy => causes::pairing_busy(None),
@@ -161,13 +158,13 @@ pub enum PairingFailure {
 
 impl PairingFailure {
     /// Explains a failure using only the facts known to this end of the pairing.
-    pub fn cause(&self, target: Option<&crate::PairedComputer>) -> Option<fed_core::causes::Cause> {
+    pub fn cause(&self, target: &crate::CauseTarget<'_>) -> Option<fed_core::causes::Cause> {
         use fed_core::causes;
         Some(match self {
             Self::ClassNotAllowed => causes::wrong_kind_of_device(),
             Self::Declined => causes::pairing_declined("unknown"),
             Self::Expired => causes::pairing_expired(),
-            Self::PeerRefused => causes::pairing_failed_there(target?.cause_target()),
+            Self::PeerRefused => causes::pairing_failed_there(target.value()),
             Self::NotAdmitted => causes::device_changed(),
             Self::Transport => causes::pairing_interrupted(),
             Self::Provider(_) => causes::device_key_unusable(),
