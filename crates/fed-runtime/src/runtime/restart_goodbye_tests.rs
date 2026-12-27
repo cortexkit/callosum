@@ -499,19 +499,15 @@ async fn a_connected_computer_remembers_the_unpair_across_redials_until_repaired
             .apply_roster_change(b.public(), suspended)
             .await
     );
+    // The next dial can replace the reason of the goodbye at once, so wait for the end of the
+    // session only.
     timeout(LIMIT, async {
-        let expected = format!(
-            "closed:{:?}",
-            CloseReason::PeerBye {
-                code: FED_SUSPENDED_BYE.into()
-            }
-        );
-        while second.shared.health.peer_snapshot(a.public())["transport_fault"] != expected {
+        while second.shared.health.peer_snapshot(a.public())["tunnel"] == "established" {
             sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("suspending the computer did not send fed_suspended");
+    .expect("suspending the computer did not end the session");
     assert!(!second.shared.health.unpaired_there(a.public()));
     second.stop(&[]).await;
     repaired.stop(&[]).await;
