@@ -234,7 +234,7 @@ fn vault_hold_question(
         Some(name) => device_question(name, fingerprint, |device, key| {
             Question::new(
                 "allow_device_sign_ins_and_keys",
-                format!("Allow \"{device}\" ({key}) to use sign-ins and keys here?"),
+                format!("Allow \"{device}\" (key {key}) to use sign-ins and keys here?"),
                 [
                     ("identity", Word::choice("named")),
                     ("device", Word::name(device)),
@@ -269,12 +269,14 @@ fn permission_question(
     let phones = after.phone && !before.phone;
     let desktops = after.app && !before.app;
     let computers = after.computer && !before.computer;
+    // The question for all three kinds retains its published wording.
+    let all = phones && desktops && computers;
     let Some(name) = name else {
         return unnamed_permission_question(&fingerprint[..8], before, after);
     };
     let new: Vec<_> = [
         (phones, "phones"),
-        (desktops, "desktops"),
+        (desktops, if all { "desktops" } else { "desktop apps" }),
         (computers, "computers"),
     ]
     .into_iter()
@@ -288,7 +290,7 @@ fn permission_question(
     let devices = match (phones, desktops) {
         (true, true) => "Phones and desktops",
         (true, false) => "Phones",
-        (false, _) => "Desktops",
+        (false, _) => "Desktop apps",
     };
     let follows = match (phones || desktops, computers) {
         (true, true) => format!(
@@ -307,9 +309,16 @@ fn permission_question(
         (false, false, _) => "computers",
     };
     device_question(name, fingerprint, |computer, key| {
+        let key_label = if all {
+            String::from(key)
+        } else {
+            format!("key {key}")
+        };
         crate::trust_confirmation::Question::new(
             "allow_named_computer_to_add_devices",
-            format!("May \"{computer}\" ({key}) add new {classes} to this computer?{follows}"),
+            format!(
+                "May \"{computer}\" ({key_label}) add new {classes} to this computer?{follows}"
+            ),
             [
                 ("target", Word::name(computer)),
                 ("key", Word::name(key)),
@@ -328,25 +337,17 @@ fn unnamed_permission_question(
     let adds_devices = (after.phone && !before.phone) || (after.app && !before.app);
     let adds_computers = after.computer && !before.computer;
     let (kind, classes) = match (after.phone, after.app) {
-        (true, true) => ("phones_and_desktops", "phones and desktops"),
+        (true, true) => ("phones_and_desktops", "phones and desktop apps"),
         (true, false) => ("phones", "phones"),
-        _ => ("desktops", "desktops"),
+        _ => ("desktops", "desktop apps"),
     };
-    let mut question = if adds_devices {
-        format!("May the computer with key {key} confirm new {classes} for this computer?")
+    let question = if adds_devices && adds_computers {
+        format!("May the computer with key {key} confirm new {classes} here? They can then confirm here. May it also add other computers? They share like one you pair by hand. One yes allows both.")
+    } else if adds_devices {
+        format!("May the computer with key {key} confirm new {classes} for this computer? They can then confirm things here.")
     } else {
-        format!("May the computer with key {key} add other computers here?")
+        format!("May the computer with key {key} add other computers here? They share like one you pair by hand.")
     };
-    if adds_devices {
-        question.push_str(" They can then confirm things here.");
-    }
-    if adds_computers {
-        question.push_str(if adds_devices {
-            " And add other computers? They share like one you pair by hand."
-        } else {
-            " They share like one you pair by hand."
-        });
-    }
     crate::trust_confirmation::Question::new(
         "allow_unnamed_computer_to_add_devices",
         question,

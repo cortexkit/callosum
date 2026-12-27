@@ -224,8 +224,19 @@ pub(crate) fn trusted_desktop_route(
 /// (the first of equals) loses its last character behind an ellipsis, one
 /// at a time. Only names shrink: the code, keys and the access described
 /// stay whole. A text that can't fit even with every name cut to one
-/// character is returned at that shortest.
+/// character and its ellipsis is returned at that shortest.
 pub(crate) fn fit_prompt<T: AsRef<str>>(names: &[&str], render: impl Fn(&[String]) -> T) -> T {
+    fit_prompt_names(names, 2, names.len(), render)
+}
+
+/// Fit names without cutting below `minimum` displayed characters. Cut the
+/// first `first` names before touching the rest.
+pub(crate) fn fit_prompt_names<T: AsRef<str>>(
+    names: &[&str],
+    minimum: usize,
+    first: usize,
+    render: impl Fn(&[String]) -> T,
+) -> T {
     let names: Vec<Vec<char>> = names.iter().map(|name| name.chars().collect()).collect();
     let mut kept: Vec<usize> = names.iter().map(Vec::len).collect();
     let shown = |kept: &[usize]| -> Vec<String> {
@@ -249,14 +260,26 @@ pub(crate) fn fit_prompt<T: AsRef<str>>(names: &[&str], render: impl Fn(&[String
         let longest = kept
             .iter()
             .enumerate()
-            .filter(|(_, &kept)| kept > 1)
             .map(|(index, &kept)| (kept + usize::from(kept < names[index].len()), index))
-            .max_by_key(|&(length, index)| (length, std::cmp::Reverse(index)));
+            .filter(|&(length, _)| length > minimum)
+            .max_by_key(|&(length, index)| (index < first, length, std::cmp::Reverse(index)));
         let Some((_, index)) = longest else {
             return text;
         };
         kept[index] -= 1;
     }
+}
+
+pub(crate) fn known_platform_name(platform: &str) -> Option<&'static str> {
+    Some(match platform {
+        "ios" => "iOS",
+        "android" => "Android",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        "unknown" => "unknown system",
+        _ => return None,
+    })
 }
 
 pub(crate) struct Ticket {

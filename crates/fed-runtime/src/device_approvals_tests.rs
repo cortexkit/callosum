@@ -275,7 +275,7 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
                 let summary = summary.english();
                 assert_eq!(
                     summary,
-                    "Let \"Office computer\" (macos) join your account?"
+                    "Let \"Office computer\" (macOS) join your account?"
                 );
                 async move { Err(error) }
             },
@@ -1189,7 +1189,7 @@ fn self_rotation_can_be_cancelled_but_not_approved_here() {
     };
     assert_eq!(
         keep_removal_summary(view).english(),
-        "Leave the sign-in of \"Old computer\" (linux) as it is? Somebody asked to replace it."
+        "Leave the sign-in of \"Old computer\" (Linux) as it is? Somebody asked to replace it."
     );
     assert!(
         matches!(cloud.validate_answer(&row, true), Err(HandlerOutcome::Error { ref code, .. }) if code == "fed_bad_request")

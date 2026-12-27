@@ -13,25 +13,28 @@ allow_device_actions = Let "{ $device }" { $availability ->
     }
     }?
 allow_device_sign_ins_and_keys = Allow { $identity ->
-    [named] "{ $device }" ({ $key })
+    [named] "{ $device }" (key { $key })
    *[key_only] the device with key { $key }
     } to use sign-ins and keys here?
-allow_named_computer_to_add_devices = May "{ $target }" ({ $key }) add new { $kinds ->
+allow_named_computer_to_add_devices = May "{ $target }" ({ $kinds ->
+    [all] { $key }
+   *[computers] key { $key }
+    }) add new { $kinds ->
     [all] phones, desktops and computers
-    [phones_and_desktops] phones and desktops
+    [phones_and_desktops] phones and desktop apps
     [phones_and_computers] phones and computers
-    [desktops_and_computers] desktops and computers
+    [desktops_and_computers] desktop apps and computers
     [phones] phones
-    [desktops] desktops
+    [desktops] desktop apps
    *[computers] computers
     } to this computer? { $kinds ->
     [all] Phones and desktops can then confirm things here, and computers share like ones you pair by hand.
     [phones_and_computers] Phones can then confirm things here, and computers share like ones you pair by hand.
-    [desktops_and_computers] Desktops can then confirm things here, and computers share like ones you pair by hand.
+    [desktops_and_computers] Desktop apps can then confirm things here, and computers share like ones you pair by hand.
     [computers] Computers then share like ones you pair by hand.
    *[phones] They can then confirm things here.
     }
-allow_sharing_switch = Allow "{ $target }" ({ $key }) on this computer: { $switch } ({ $count } { $count ->
+allow_sharing_switch = Allow "{ $target }" (key { $key }) on this computer: { $switch } ({ $count } { $count ->
         [one] operation
        *[other] operations
     })?
@@ -42,11 +45,11 @@ allow_unnamed_computer_to_add_devices = May the computer with key { $key } { $de
     }
    *[phones_and_desktops] confirm new { $devices ->
         [phones] phones
-        [desktops] desktops
-       *[phones_and_desktops] phones and desktops
-    } for this computer? They can then confirm things here.{ $computers ->
-        [yes] { " " }And add other computers? They share like one you pair by hand.
-       *[no] { "" }
+        [desktops] desktop apps
+       *[phones_and_desktops] phones and desktop apps
+    } { $computers ->
+        [yes] here? They can then confirm here. May it also add other computers? They share like one you pair by hand. One yes allows both.
+       *[no] for this computer? They can then confirm things here.
     }
     }
 choose_computer_hub = { $choice ->
@@ -54,31 +57,31 @@ choose_computer_hub = { $choice ->
    *[clear] Stop using a hub for your computers?
     }
 confirm_pairing_with_other_computer = Pair "{ $device }" ({ $platform ->
-    [ios] ios
-    [android] android
-    [macos] macos
-    [windows] windows
-    [linux] linux
-   *[unknown] unknown platform
-    }, key { $key }) with "{ $target }"? Only if it shows { $digits }. It gets { $class ->
-    [phone] standard phone access there. To use sign-ins and keys, it needs a confirmation there.
-   *[app] standard desktop app access there. To use sign-ins and keys, it may need a confirmation there.
+    [ios] iOS
+    [android] Android
+    [macos] macOS
+    [windows] Windows
+    [linux] Linux
+   *[unknown] unknown system
+    }, key { $key }) with "{ $target }"? Only if "{ $device }" shows { $digits }. It gets { $class ->
+    [phone] standard phone access. Sign-ins and keys need a confirmation there.
+   *[app] standard desktop app access. Sign-ins and keys may need a confirmation there.
     }
 give_device_more_operations = Give "{ $device }" access to { $count } more { $count ->
     [one] operation
    *[other] operations
     }?
-give_future_devices_more_operations = Give { $class ->
-    [phone] phones
-   *[app] desktop apps
-    } that another computer adds { $count } more { $count ->
+give_future_devices_more_operations = Give { $count } more { $count ->
     [one] operation
    *[other] operations
-    } with the "{ $group }" group?
+    } to { $class ->
+    [phone] phones
+   *[app] desktop apps
+    } that another computer adds, with the "{ $group }" group?
 give_group_operation = Give the "{ $group }" group { $grant ->
     [share_sheet] 1 more share-sheet operation
    *[operation] 1 more operation
-    } (used by { $used_by ->
+    }: { $operation }? Used by { $used_by ->
     [future] devices that another computer adds
    *[current] { $devices }{ $has_more ->
         [yes] { " " }and { $more } more
@@ -87,7 +90,7 @@ give_group_operation = Give the "{ $group }" group { $grant ->
         [current_and_future] { " " }and devices that another computer adds
        *[current] { "" }
     }
-    })?
+    }.
 introduce_two_computers = Pair "{ $left }" and "{ $right }" with each other? This computer then vouches for each of them. They share like computers you pair by hand.
 join_computer_to_account = Let the computer "{ $device }" ({ $platform }) join your account and connect to your other devices?
 join_device_to_account = Let "{ $device }" ({ $platform }) join your account?
@@ -106,7 +109,7 @@ pair_computer = { $access ->
     [alfonso_and_add_computers] Pair this computer and Alfonso with "{ $target }" (key { $key })? Alfonso can use it{ $answers ->
         [yes] { " " }and answer its confirmations
        *[no] { "" }
-    }. It may add other computers here that share like it.
+    }. "{ $target }" may add computers here sharing like it.
     [alfonso] Pair this computer and Alfonso with "{ $target }" (key { $key })? Alfonso can then use it{ $answers ->
         [yes] { " " }and answer its confirmations
        *[no] { "" }
@@ -114,8 +117,8 @@ pair_computer = { $access ->
    *[pair_only] Pair this computer with "{ $target }" (key { $key })?
     } { $introduces ->
     [some] { $others ->
-        [one] It's then also paired with your other computer.
-       *[other] It's then also paired with your { $others } other computers.
+        [one] "{ $target }" is then also paired with your other computer.
+       *[other] "{ $target }" is then also paired with your { $others } other computers.
     }{ " " }
    *[none] { "" }
     }{ $access ->
@@ -126,9 +129,9 @@ pair_computer = { $access ->
 pair_device_with_computers = Give { $class ->
     [phone] phone
    *[app] desktop app
-    } "{ $device }" (key { $key }) standard access to{ $targets ->
-    [none] { " " }no computers? None is available right now.
-   *[listed] : { $computers }? { $class ->
+    } "{ $device }" (key { $key }) standard access{ $targets ->
+    [none] ? None of your computers is available right now.
+   *[listed] { " " }to: { $computers }? { $class ->
         [phone] Each still has to confirm sign-ins and keys.
        *[app] Each may still have to confirm sign-ins and keys.
     }
@@ -136,7 +139,7 @@ pair_device_with_computers = Give { $class ->
 pair_introduced_computer = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer
-    } with "{ $target }" ({ $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand.
+    } with "{ $target }" (key { $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand.
 pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [app] an app
     [sim] a simulated phone
@@ -144,7 +147,7 @@ pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     } { $access ->
     [group] with "{ $group }" access
     [none] with no operations shared
-   *[declared] with the actions its modules declare
+   *[declared] with standard access
     }{ $proof ->
     [verified] { " " }(release build verified)
     [waiting] { " " }(it can't approve until Google's key list is loaded)
@@ -158,10 +161,10 @@ pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [yes] { " " }It can then use sign-ins and keys and confirm things here.
    *[no] { "" }
     }
-record_phone_release_build = Record { $verification ->
-    [waiting] a release build
-   *[verified] a verified release build
-    } for "{ $phone }" (key { $key })? { $verification ->
+record_phone_release_build = Count "{ $phone }" (key { $key }) as running { $verification ->
+    [waiting] a release
+   *[verified] a verified release
+    } of Alfonso? { $verification ->
     [waiting] It can use sign-ins and keys and confirm things here once Google's list of withdrawn keys is loaded.
    *[verified] It can then use sign-ins and keys and confirm things here.
     }

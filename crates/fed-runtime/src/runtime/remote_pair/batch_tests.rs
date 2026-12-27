@@ -12,10 +12,7 @@ fn remote_pair_audit_platform_is_a_prompt_label_not_free_text() {
     for known in ["ios", "android", "macos", "windows", "linux"] {
         assert_eq!(prompt_platform(known), known);
     }
-    assert_eq!(
-        prompt_platform("ios), open another grant ("),
-        "unknown platform"
-    );
+    assert_eq!(prompt_platform("ios), open another grant ("), "unknown");
 }
 
 /// The prompt limit is 200 characters, and a confirmation has to name every
@@ -126,7 +123,7 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
     assert_eq!([batch.english(), single.english()], [
         format!("Give phone \"{d_fp}\" (key {d_fp}) standard access to: \"{t_fp}\"? Each still has to confirm sign-ins and keys."),
-        format!("Pair \"{d_fp}\" (ios, key {d_fp}) with \"{t_fp}\"? Only if it shows {}. It gets standard phone access there. To use sign-ins and keys, it needs a confirmation there.", wire::code(&proof.transcript_hash).render()),
+        format!("Pair \"{d_fp}\" (iOS, key {d_fp}) with \"{t_fp}\"? Only if \"{d_fp}\" shows {}. It gets standard phone access. Sign-ins and keys need a confirmation there.", wire::code(&proof.transcript_hash).render()),
     ]);
 }
 
@@ -1783,10 +1780,9 @@ mod review_requests {
     }
 }
 
-/// The daemon refuses an operator prompt over 200 Unicode scalars. Ordinary
-/// names (the target appears three times) and the longest names a prompt
-/// accepts must still produce a prompt that fits, keeps the code, the
-/// device's key and the access described, and lets a yes reach the attempt.
+/// The daemon refuses an operator prompt over 200 Unicode scalars.
+/// Even the longest names must leave room for the code, the device's key and
+/// the access described, so a yes reaches the attempt.
 #[tokio::test]
 async fn remote_pair_single_prompt_fits_the_daemon_limit() {
     use subc_protocol::Principal;

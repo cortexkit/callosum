@@ -299,11 +299,11 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> Question {
             let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
             let name = &names[0];
             let english = format!(
-                "Record {} for \"{name}\" (key {key})?{}",
+                "Count \"{name}\" (key {key}) as running {} of Alfonso?{}",
                 if waiting {
-                    "a release build"
+                    "a release"
                 } else {
-                    "a verified release build"
+                    "a verified release"
                 },
                 if waiting {
                     " It can use sign-ins and keys and confirm things here once Google's list of withdrawn keys is loaded."
@@ -361,10 +361,7 @@ fn pairing_question(row: &QrWindow, fingerprint: &str) -> Question {
             } else if row.class == "sim" {
                 ("none", "with no operations shared".to_owned())
             } else {
-                (
-                    "declared",
-                    "with the actions its modules declare".to_owned(),
-                )
+                ("declared", "with standard access".to_owned())
             };
             let mut values = vec![
                 ("device", Word::name(name)),
@@ -443,7 +440,7 @@ pub(crate) fn question_samples(long: &str) -> Vec<Question> {
     row.already_paired = false;
     row.android_proof = None;
     row.group = None;
-    for class in ["sim", "app"] {
+    for class in ["sim", "app", "phone"] {
         row.class = class.into();
         cases.push(pairing_question(&row, &fingerprint));
     }
@@ -1740,7 +1737,7 @@ mod tests {
     async fn the_qr_question_names_sign_ins_and_confirming() {
         for (class, group, expected) in [
             ("phone", Some("mobile"), "as a phone with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
-            ("phone", None, "as a phone with the actions its modules declare? It can then use sign-ins and keys and confirm things here."),
+            ("phone", None, "as a phone with standard access? It can then use sign-ins and keys and confirm things here."),
             ("app", Some("mobile"), "as an app with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
             ("sim", Some("mobile"), "as a simulated phone with \"mobile\" access?"),
         ] {
@@ -2135,7 +2132,7 @@ mod tests {
             .unwrap();
         let key = f.phone.fingerprint();
         let expected = format!(
-            "Record a verified release build for \"iPhone[31m\" (key {} {})? It can then use sign-ins and keys and confirm things here.",
+            "Count \"iPhone[31m\" (key {} {}) as running a verified release of Alfonso? It can then use sign-ins and keys and confirm things here.",
             &key[..4],
             &key[4..8]
         );
@@ -3969,7 +3966,7 @@ mod tests {
                         &json!({"params":{"window_id":id,"words":WORDS}}),
                         |summary| async move {
                             assert!(
-                                summary.contains("Record a verified release build"),
+                                summary.contains("as running a verified release of Alfonso?"),
                                 "{summary}"
                             );
                             entered.send(()).unwrap();

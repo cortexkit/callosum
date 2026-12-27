@@ -276,7 +276,7 @@ fn question_text(
         };
         let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
         let english = format!(
-            "Pair {own} with \"{}\" ({key})? \"{}\" vouches for it. It shares like a computer you pair by hand.",
+            "Pair {own} with \"{}\" (key {key})? \"{}\" vouches for it. It shares like a computer you pair by hand.",
             names[1],
             names[2],
         );
@@ -1162,6 +1162,7 @@ pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Que
     };
     let unnamed = question_text(None, &introduction);
     introduction.device_name = long.into();
+    introduction.introducer_name = long.into();
     vec![
         unnamed,
         question_text(Some(long), &introduction),

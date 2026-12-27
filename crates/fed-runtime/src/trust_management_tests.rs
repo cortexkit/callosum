@@ -51,7 +51,7 @@ fn requests() -> [(Value, &'static str); 3] {
         ),
         (
             json!({"method":EXPOSE_EDIT,"params":{"add":true,"group":"basic","module":"notes","tool":"read"}}),
-            "Give the \"basic\" group 1 more operation (used by My device)?",
+            "Give the \"basic\" group 1 more operation: notes read? Used by My device.",
         ),
     ]
 }
@@ -167,7 +167,7 @@ async fn future_profiles_and_their_exposure_prompt_only_for_widening() {
     let decline = call(&f, &expanded, |summary| {
         assert_eq!(
             summary,
-            "Give phones that another computer adds 2 more operations with the \"expanded\" group?"
+            "Give 2 more operations to phones that another computer adds, with the \"expanded\" group?"
         );
         ready(Err(OperatorConfirmError::Declined))
     })
@@ -184,7 +184,7 @@ async fn future_profiles_and_their_exposure_prompt_only_for_widening() {
     let before = snapshot(&f).0;
     let refused = call(&f, &expose, |summary| {
         assert!(
-            summary.contains("used by devices that another computer adds"),
+            summary.contains("Used by devices that another computer adds."),
             "{summary}"
         );
         ready(Err(OperatorConfirmError::Declined))
@@ -497,6 +497,35 @@ async fn expose_prompt_fits_even_when_many_verified_devices_use_the_group() {
     })
     .await;
     assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+
+    let group = "g".repeat(100);
+    let affected = ["d".repeat(100), "e".repeat(100), "Other device".into()];
+    for (operation, shown) in [
+        (format!("notes {}", "r".repeat(40)), "r".repeat(40)),
+        (
+            format!("notes {}", "r".repeat(200)),
+            format!("{}…", "r".repeat(46)),
+        ),
+    ] {
+        let question = expose_question(&group, &operation, true, &affected, true);
+        let text = question.english();
+        assert_eq!(
+            text.chars().count(),
+            confirmation::MAX_PROMPT_CHARS,
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("share-sheet operation: notes {shown}?")),
+            "{text}"
+        );
+        if operation.len() > 100 {
+            assert!(text.contains("\"ggggggggggg…\""), "{text}");
+            assert!(
+                text.contains("Used by ddddddddddd…, eeeeeeeeeee… and 1 more"),
+                "{text}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -562,7 +591,7 @@ async fn share_edit_requires_approval_to_add_and_removes_without_prompting() {
     let declined = call(&f, &add, |summary| {
         assert_eq!(
             summary,
-            "Give the \"basic\" group 1 more share-sheet operation (used by My device)?"
+            "Give the \"basic\" group 1 more share-sheet operation: notes list? Used by My device."
         );
         ready(Err(OperatorConfirmError::Declined))
     })

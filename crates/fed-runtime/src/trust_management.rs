@@ -143,14 +143,20 @@ fn future_profile_question(group: &str, class: &str, devices: &str, count: usize
     confirmation::fit_prompt(&[group], |names| {
         let group = &names[0];
         Question::new("give_future_devices_more_operations",
-            format!("Give {devices} that another computer adds {count} more {operations} with the \"{group}\" group?"), [
+            format!("Give {count} more {operations} to {devices} that another computer adds, with the \"{group}\" group?"), [
                 ("class", Word::choice(class)), ("count", Word::count(count as u64)), ("group", Word::name(group)),
             ])
     })
 }
 
-fn expose_question(group: &str, share: bool, affected: &[String], future: bool) -> Question {
-    let render = |group: &str, listed: &str, remaining: usize| {
+fn expose_question(
+    group: &str,
+    operation: &str,
+    share: bool,
+    affected: &[String],
+    future: bool,
+) -> Question {
+    let render = |group: &str, operation: &str, listed: &str, remaining: usize| {
         let grant = if share {
             "1 more share-sheet operation"
         } else {
@@ -172,6 +178,7 @@ fn expose_question(group: &str, share: bool, affected: &[String], future: bool) 
         };
         let mut values = vec![
             ("group", Word::name(group)),
+            ("operation", Word::name(operation)),
             (
                 "grant",
                 Word::choice(if share { "share_sheet" } else { "operation" }),
@@ -190,20 +197,23 @@ fn expose_question(group: &str, share: bool, affected: &[String], future: bool) 
         }
         Question::new(
             "give_group_operation",
-            format!("Give the \"{group}\" group {grant} (used by {used_by})?"),
+            format!("Give the \"{group}\" group {grant}: {operation}? Used by {used_by}."),
             values,
         )
     };
-    let full = render(group, &affected.join(", "), 0);
+    let full = render(group, operation, &affected.join(", "), 0);
     if full.english().chars().count() <= confirmation::MAX_PROMPT_CHARS {
         full
     } else {
         let mut names = vec![group];
         names.extend(affected.iter().take(2).map(String::as_str));
-        confirmation::fit_prompt(&names, |names| {
+        names.push(operation);
+        let last = names.len() - 1;
+        confirmation::fit_prompt_names(&names, 12, last, |names| {
             render(
                 &names[0],
-                &names[1..].join(", "),
+                &names[last],
+                &names[1..last].join(", "),
                 affected.len().saturating_sub(2),
             )
         })
@@ -470,8 +480,15 @@ fn prepare(
                 edit.reply["used_for_future_devices"] = json!(true);
             }
             if p.add && changed && (!affected.is_empty() || future_devices) {
+                let operation = p
+                    .tool
+                    .as_deref()
+                    .or(p.operation.as_deref())
+                    .expect("expose entry");
+                let operation = display_safe(&format!("{} {operation}", p.module));
                 edit.summary = Some(expose_question(
                     &display_safe(&p.group),
+                    &operation,
                     p.share,
                     &affected,
                     future_devices,
@@ -646,13 +663,25 @@ pub(crate) fn question_samples(long: &str) -> Vec<Question> {
         profile_question("Phone", 1),
         profile_question(long, 4),
         future_profile_question("Briefing", "phone", "phones", 1),
-        future_profile_question(long, "app", "desktop apps", 5),
-        expose_question("Briefing", false, &[], true),
-        expose_question("Briefing", false, &["Phone".into(), "Studio".into()], false),
+        future_profile_question(
+            long,
+            "app",
+            "desktop apps",
+            cortexkit_causes::MAX_SAFE_INTEGER as usize,
+        ),
+        expose_question("Briefing", "notes list", false, &[], true),
+        expose_question(
+            "Briefing",
+            "notes read",
+            false,
+            &["Phone".into(), "Studio".into()],
+            false,
+        ),
         expose_question(
             long,
+            long,
             true,
-            &[long.into(), "Studio".into(), "Phone".into()],
+            &[long.into(), long.into(), "Phone".into()],
             true,
         ),
     ]

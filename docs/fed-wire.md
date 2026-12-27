@@ -679,7 +679,8 @@ specified in push-wire's **Local batch management on C**.
 Build the confirmation from C's own records, not caller
 text. Name D with its short fingerprint and every T by name, adding a T's short
 fingerprint if two targets have the same name. Say that each T gives its
-standard access for D's class. For a phone, say that each T still has to confirm
+standard access for D's class. When no targets are available, say so and omit
+the sentence about sign-ins and keys. For a phone with targets, say that each T still has to confirm
 sign-ins and keys; for an app, that it may have to, because T doesn't tell C
 whether its pairing with C already allowed them. An
 unavailable, cancelled, lost or timed-out prompt outside that typed-confirmation

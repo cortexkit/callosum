@@ -65,19 +65,20 @@ fn pairing_question(
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     let (category, vault) = match class {
-        Class::Phone => ("standard phone access", "it needs a confirmation there"),
+        Class::Phone => ("standard phone access", "need"),
         Class::App => (
             // The target may already have allowed sign-ins and keys for this app.
             "standard desktop app access",
-            "it may need a confirmation there",
+            "may need",
         ),
     };
+    let system = crate::trust_confirmation::known_platform_name(platform).expect("fixed platform");
     crate::trust_confirmation::fit_prompt(&[device, target], |names| {
         let (device, target) = (&names[0], &names[1]);
         crate::trust_confirmation::Question::new("confirm_pairing_with_other_computer",
-            format!("Pair \"{device}\" ({platform}, key {key}) with \"{target}\"? Only if it shows {code}. It gets {category} there. To use sign-ins and keys, {vault}."), [
+            format!("Pair \"{device}\" ({system}, key {key}) with \"{target}\"? Only if \"{device}\" shows {code}. It gets {category}. Sign-ins and keys {vault} a confirmation there."), [
                 ("device", Word::name(device)), ("target", Word::name(target)),
-                ("platform", Word::choice(if platform == "unknown platform" { "unknown" } else { platform })),
+                ("platform", Word::choice(platform)),
                 ("key", Word::name(key)), ("digits", Word::name(code)), ("class", Word::choice(class.as_str())),
             ])
     })
@@ -85,25 +86,13 @@ fn pairing_question(
 
 #[cfg(test)]
 pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Question> {
-    [
-        "ios",
-        "android",
-        "macos",
-        "windows",
-        "linux",
-        "unknown platform",
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(i, platform)| {
-        let (class, name) = if i < 2 {
-            (Class::Phone, "Handset")
-        } else {
-            (Class::App, long)
-        };
-        pairing_question(class, name, "Studio", platform, "ab12cd34", "012 345")
-    })
-    .collect()
+    ["ios", "android", "macos", "windows", "linux", "unknown"]
+        .into_iter()
+        .flat_map(|platform| {
+            [Class::Phone, Class::App]
+                .map(|class| pairing_question(class, long, long, platform, "ab12cd34", "012 345"))
+        })
+        .collect()
 }
 
 impl Confirmer {
