@@ -2583,6 +2583,14 @@ fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
             "Pair this computer with \"NAME\" (key 0123 4567)? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show 482 913.",
         ),
         (
+            AlsoAllows::AddingDevicesAndComputers,
+            "Pair with \"NAME\" (key 0123 4567)? It may then add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here. Only if both show 482 913.",
+        ),
+        (
+            AlsoAllows::AddingComputers,
+            "Pair this computer with \"NAME\" (key 0123 4567)? It may then add other computers here. They share like one you pair by hand. Only if both show 482 913.",
+        ),
+        (
             AlsoAllows::Alfonso { answers_confirmations: false, adds_computers: false },
             "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can then use it. Only if both computers show the code 482 913.",
         ),
