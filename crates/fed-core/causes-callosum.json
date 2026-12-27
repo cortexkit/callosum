@@ -851,7 +851,7 @@
     {
       "code": "removed_allowed_again",
       "as": "value",
-      "about": "The risk: what the person took away on another computer, while this one was out of the account, is allowed on this one again until that computer is on.",
+      "about": "The risk: what the person took away on another computer, while this one was out of the account, would be allowed on this one again until that computer is on.",
       "values": [
         {
           "name": "target",
@@ -863,7 +863,7 @@
     {
       "code": "stop_asking",
       "as": "sentence",
-      "about": "What the yes means: Fonsos on this computer stop asking for what the person allowed on all computers. A line below the button, without a full stop.",
+      "about": "What the yes means: Fonsos on this computer no longer ask about what the person allowed for all computers. A line below the button, without a full stop.",
       "values": [
         {
           "name": "target",
@@ -896,7 +896,7 @@
     {
       "code": "use_permissions_here",
       "as": "sentence",
-      "about": "The question with the computer's name: may Fonsos on it use what the person allowed on all computers?",
+      "about": "The question with the computer's name: may Fonsos on it use what the person allowed for all computers?",
       "values": [
         {
           "name": "target",

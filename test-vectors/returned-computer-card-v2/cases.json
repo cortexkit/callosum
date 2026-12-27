@@ -11,11 +11,11 @@
       "facts": [
         {
           "label": "This computer",
-          "value": "Studio, back in your account since 26 December"
+          "value": "Studio, back in your account since 26 Dec"
         },
         {
           "label": "What can happen",
-          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+          "value": "What you took away on another computer meanwhile would be allowed on Studio again until that computer is on"
         }
       ],
       "kind": "consent",
@@ -25,7 +25,7 @@
       "on_expiry": "deny",
       "options": [
         {
-          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "detail": "Fonsos on Studio no longer ask about what you allowed for all your computers",
           "effect": "grant",
           "id": "use",
           "label": "Use them now"
@@ -37,7 +37,7 @@
           "label": "Wait for the others"
         }
       ],
-      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "prompt": "Let Fonsos on Studio use what you allowed for all your computers?",
       "require_presence": true,
       "scope": {
         "operation": "shared_permissions.use"
@@ -149,7 +149,7 @@
       "facts": [
         {
           "label": "This computer",
-          "value": "Studio, back in your account since 26 December"
+          "value": "Studio, back in your account since 26 Dec"
         },
         {
           "label": "Couldn't reach",
@@ -157,7 +157,7 @@
         },
         {
           "label": "What can happen",
-          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+          "value": "What you took away on another computer meanwhile would be allowed on Studio again until that computer is on"
         }
       ],
       "kind": "consent",
@@ -167,7 +167,7 @@
       "on_expiry": "deny",
       "options": [
         {
-          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "detail": "Fonsos on Studio no longer ask about what you allowed for all your computers",
           "effect": "grant",
           "id": "use",
           "label": "Use them now"
@@ -179,7 +179,7 @@
           "label": "Wait for the others"
         }
       ],
-      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "prompt": "Let Fonsos on Studio use what you allowed for all your computers?",
       "require_presence": true,
       "scope": {
         "operation": "shared_permissions.use"
@@ -307,15 +307,15 @@
       "facts": [
         {
           "label": "This computer",
-          "value": "Studio, back in your account since 26 December"
+          "value": "Studio, back in your account since 26 Dec"
         },
         {
           "label": "Couldn't reach",
-          "value": "Laptop, Server, Studio Two"
+          "value": "Laptop, Server and Studio Two"
         },
         {
           "label": "What can happen",
-          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+          "value": "What you took away on another computer meanwhile would be allowed on Studio again until that computer is on"
         }
       ],
       "kind": "consent",
@@ -325,7 +325,7 @@
       "on_expiry": "deny",
       "options": [
         {
-          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "detail": "Fonsos on Studio no longer ask about what you allowed for all your computers",
           "effect": "grant",
           "id": "use",
           "label": "Use them now"
@@ -337,7 +337,7 @@
           "label": "Wait for the others"
         }
       ],
-      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "prompt": "Let Fonsos on Studio use what you allowed for all your computers?",
       "require_presence": true,
       "scope": {
         "operation": "shared_permissions.use"
@@ -467,7 +467,7 @@
       "facts": [
         {
           "label": "This computer",
-          "value": "Studio, back in your account since 26 December"
+          "value": "Studio, back in your account since 26 Dec"
         },
         {
           "label": "Couldn't reach",
@@ -475,7 +475,7 @@
         },
         {
           "label": "What can happen",
-          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+          "value": "What you took away on another computer meanwhile would be allowed on Studio again until that computer is on"
         }
       ],
       "kind": "consent",
@@ -485,7 +485,7 @@
       "on_expiry": "deny",
       "options": [
         {
-          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "detail": "Fonsos on Studio no longer ask about what you allowed for all your computers",
           "effect": "grant",
           "id": "use",
           "label": "Use them now"
@@ -497,7 +497,7 @@
           "label": "Wait for the others"
         }
       ],
-      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "prompt": "Let Fonsos on Studio use what you allowed for all your computers?",
       "require_presence": true,
       "scope": {
         "operation": "shared_permissions.use"
@@ -627,7 +627,7 @@
       "facts": [
         {
           "label": "This computer",
-          "value": "Studio, back in your account since 26 December"
+          "value": "Studio, back in your account since 26 Dec"
         },
         {
           "label": "Couldn't reach",
@@ -635,7 +635,7 @@
         },
         {
           "label": "What can happen",
-          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+          "value": "What you took away on another computer meanwhile would be allowed on Studio again until that computer is on"
         }
       ],
       "kind": "consent",
@@ -645,7 +645,7 @@
       "on_expiry": "deny",
       "options": [
         {
-          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "detail": "Fonsos on Studio no longer ask about what you allowed for all your computers",
           "effect": "grant",
           "id": "use",
           "label": "Use them now"
@@ -657,7 +657,7 @@
           "label": "Wait for the others"
         }
       ],
-      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "prompt": "Let Fonsos on Studio use what you allowed for all your computers?",
       "require_presence": true,
       "scope": {
         "operation": "shared_permissions.use"
@@ -682,7 +682,7 @@
       "facts": [
         {
           "label": "This computer",
-          "value": "Studio, back in your account since 26 December"
+          "value": "Studio, back in your account since 26 Dec"
         },
         {
           "label": "Couldn't reach",
@@ -690,7 +690,7 @@
         },
         {
           "label": "What can happen",
-          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+          "value": "What you took away on another computer meanwhile would be allowed on Studio again until that computer is on"
         }
       ],
       "kind": "consent",
@@ -700,7 +700,7 @@
       "on_expiry": "deny",
       "options": [
         {
-          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "detail": "Fonsos on Studio no longer ask about what you allowed for all your computers",
           "effect": "grant",
           "id": "use",
           "label": "Use them now"
@@ -712,7 +712,7 @@
           "label": "Wait for the others"
         }
       ],
-      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "prompt": "Let Fonsos on Studio use what you allowed for all your computers?",
       "require_presence": true,
       "scope": {
         "operation": "shared_permissions.use"

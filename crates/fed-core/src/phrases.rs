@@ -23,10 +23,10 @@ pub static PHRASES: &[Phrase] = &[
         "What happens without an answer: until another of the person's computers is on, Fonsos on this computer go on asking each time.")
         .with_values(TARGET),
     Phrase::new("removed_allowed_again", "value",
-        "The risk: what the person took away on another computer, while this one was out of the account, is allowed on this one again until that computer is on.")
+        "The risk: what the person took away on another computer, while this one was out of the account, would be allowed on this one again until that computer is on.")
         .with_values(TARGET),
     Phrase::new("stop_asking", "sentence",
-        "What the yes means: Fonsos on this computer stop asking for what the person allowed on all computers. A line below the button, without a full stop.")
+        "What the yes means: Fonsos on this computer no longer ask about what the person allowed for all computers. A line below the button, without a full stop.")
         .with_values(TARGET),
     Phrase::new("this_computer", "label",
         "Stands before the name of the computer that asks."),
@@ -36,7 +36,7 @@ pub static PHRASES: &[Phrase] = &[
     Phrase::new("use_permissions_again", "title",
         "The question of the card: may this computer use the permissions for all the person's computers again, before it has heard from the others?"),
     Phrase::new("use_permissions_here", "sentence",
-        "The question with the computer's name: may Fonsos on it use what the person allowed on all computers?")
+        "The question with the computer's name: may Fonsos on it use what the person allowed for all computers?")
         .with_values(TARGET),
     Phrase::new("use_them_now", "button",
         "The yes. \"Them\" are the permissions for all the person's computers."),

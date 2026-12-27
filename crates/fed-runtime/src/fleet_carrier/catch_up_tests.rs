@@ -476,6 +476,7 @@ async fn returned_computer_card_yes_without_a_hub_answers_each_ready_guard_and_q
 struct Approvals {
     available: std::sync::atomic::AtomicBool,
     advertises: std::sync::atomic::AtomicBool,
+    refuses_words: std::sync::atomic::AtomicBool,
     probes: std::sync::atomic::AtomicUsize,
     state: Mutex<ApprovalState>,
 }
@@ -484,6 +485,7 @@ struct Approvals {
 struct ApprovalState {
     cards: BTreeMap<String, Value>,
     filed: Vec<String>,
+    refused: usize,
     withdrawn: Vec<String>,
 }
 
@@ -529,6 +531,10 @@ impl ModuleService for Approvals {
         self.advertises.load(SeqCst) && self.available.load(SeqCst)
     }
 
+    async fn card_words(&self) -> bool {
+        true
+    }
+
     async fn call(&self, method: &str, params: Value, _: Duration) -> Result<Value, ServiceError> {
         let refusal = |code: &str| ServiceError {
             code: Some(code.into()),
@@ -550,6 +556,12 @@ impl ModuleService for Approvals {
                     !state.cards.contains_key(key),
                     "do not refile a card that can still be read"
                 );
+                let refuses = self.refuses_words.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(params.get("words").is_none(), refuses && state.refused == 1);
+                if refuses && state.refused == 0 {
+                    state.refused = 1;
+                    return Err(refusal("elicitation_invalid_request"));
+                }
                 let id = format!("el_{}", state.filed.len());
                 state.cards.insert(
                     key.into(),
@@ -697,6 +709,29 @@ async fn returned_computer_card_refiles_after_retention_and_recovers_an_answer_o
     })
     .await;
     assert_eq!(computer.times_told(), count);
+    computer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn returned_computer_card_is_filed_in_english_if_its_phrases_are_refused() {
+    let mut computer = Computer::new();
+    computer.use_own_hub();
+    computer.return_with_other_computers();
+    computer.age_return(600_000);
+    let approvals = Approvals::new();
+    approvals.enable(true);
+    approvals
+        .refuses_words
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    computer.use_approvals(approvals.clone());
+    computer.stage(&status_vectors_tests::grant(1, &[SELF], ISSUER));
+    computer.start();
+    tokio::time::sleep(Duration::from_secs(125)).await;
+    until("the card is filed without its phrases", || {
+        approvals.filed().len() == 1
+    })
+    .await;
+    assert_eq!(approvals.state.lock().unwrap().refused, 1);
     computer.stop().await;
 }
 

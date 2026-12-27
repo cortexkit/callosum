@@ -31,13 +31,13 @@ fn english(text: &Value) -> String {
     match phrase.code.as_str() {
         "use_permissions_again" => "Use the permissions for all your computers again?".into(),
         "use_permissions_here" => format!(
-            "Let Fonsos on {} use what you allowed on all your computers?",
+            "Let Fonsos on {} use what you allowed for all your computers?",
             target()
         ),
         "this_computer" => "This computer".into(),
         "back_in_account" => {
             assert_eq!(phrase.values["since"], Word::time(SINCE_MS));
-            format!("{}, back in your account since 26 December", target())
+            format!("{}, back in your account since 26 Dec", target())
         }
         "could_not_reach" => "Couldn't reach".into(),
         "unreached_computers" => {
@@ -49,18 +49,21 @@ fn english(text: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             match names["total"].as_u64().unwrap() - shown.len() as u64 {
-                0 => joined,
+                0 => match joined.rsplit_once(", ") {
+                    Some((first, last)) => format!("{first} and {last}"),
+                    None => joined,
+                },
                 more => format!("{joined} and {more} more"),
             }
         }
         "what_can_happen" => "What can happen".into(),
         "removed_allowed_again" => format!(
-            "What you took away on another computer meanwhile is allowed on {} again until that computer is on",
+            "What you took away on another computer meanwhile would be allowed on {} again until that computer is on",
             target()
         ),
         "use_them_now" => "Use them now".into(),
         "stop_asking" => format!(
-            "Fonsos on {} stop asking for what you allowed on all your computers",
+            "Fonsos on {} no longer ask about what you allowed for all your computers",
             target()
         ),
         "wait_for_others" => "Wait for the others".into(),
@@ -163,9 +166,19 @@ fn returned_computer_card_replays_the_approvals_recording() {
             .join("../../test-vectors/consent-requester-callosum-v1");
         serde_json::from_slice::<Value>(&std::fs::read(directory.join(name)).unwrap()).unwrap()
     };
+    // Recorded with earlier texts. Approvals answers by the rest of the card.
+    let without_texts = |mut card: Value| {
+        for text in ["prompt", "facts"] {
+            assert!(card.as_object_mut().unwrap().remove(text).is_some());
+        }
+        for option in card["options"].as_array_mut().unwrap() {
+            assert!(option.as_object_mut().unwrap().remove("detail").is_some());
+        }
+        card
+    };
     assert_eq!(
-        card("Studio", &["Laptop".into(), "Server".into()], false),
-        fixture("filing.json")
+        without_texts(card("Studio", &["Laptop".into(), "Server".into()], false)),
+        without_texts(fixture("filing.json"))
     );
     for (name, expected) in [
         ("yes.json", "use"),
@@ -240,14 +253,14 @@ fn returned_computer_card_samples() {
     for (count, label) in [
         (0, None),
         (1, Some("Laptop")),
-        (3, Some("Laptop, Server, Studio Two")),
+        (3, Some("Laptop, Server and Studio Two")),
         (5, Some("Laptop, Server, Studio Two and 2 more")),
     ] {
         let body = card("Studio", &others[..count], true);
         assert_words_say_the_card(&body);
         assert_eq!(
             body["facts"][0]["value"],
-            "Studio, back in your account since 26 December"
+            "Studio, back in your account since 26 Dec"
         );
         assert_eq!(
             body["facts"][1]["label"],

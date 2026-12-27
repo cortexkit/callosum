@@ -27,7 +27,7 @@ use crate::{
 pub(super) const WAITS_WITH_CARD: &str = "This computer hasn't heard from your other computers. There's a question in Alfonso about using the permissions for all your computers again. You can also run ck callosum use-shared-permissions.";
 pub const COMMAND_WARNING: &str = "What you took away on another computer meanwhile is allowed on this computer again until that computer is on.";
 /// What "Verify it's you" asks before the command. The service shows at most 200 characters.
-const COMMAND_QUESTION: &str = "Use the permissions for all your computers here again? What you took away on another computer meanwhile is allowed here again until that computer is on.";
+const COMMAND_QUESTION: &str = "Use the permissions for all your computers here again? What you took away on another computer meanwhile would be allowed here again until that computer is on.";
 const STARTUP_WAIT: Duration = Duration::from_secs(120);
 /// How often to look while this computer waits for the others or a card may be open.
 const POLL: Duration = Duration::from_secs(5);
@@ -104,6 +104,10 @@ fn not_found(error: &ServiceError) -> bool {
     error.code.as_deref() == Some("elicitation_not_found")
 }
 
+fn refused_as_invalid(error: &ServiceError) -> bool {
+    error.code.as_deref() == Some("elicitation_invalid_request")
+}
+
 fn decision<'a>(card: &'a Value, computer: &str, nonce: &str) -> Option<ReturnDecision<'a>> {
     if card["state"] != "answered" || !bound_to(card, computer, nonce) {
         return None;
@@ -154,18 +158,7 @@ struct Return<'a> {
 /// `translated`: Approvals takes the phrases beside the English.
 fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Value> {
     const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     /// The names on the card. A count stands for the others.
     const NAMES: usize = 3;
@@ -194,7 +187,7 @@ fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Valu
     );
     let prompt = said(
         "use_permissions_here",
-        format!("Let Fonsos on {computer} use what you allowed on all your computers?"),
+        format!("Let Fonsos on {computer} use what you allowed for all your computers?"),
         [target()],
     );
     let mut facts = vec![(
@@ -207,10 +200,13 @@ fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Valu
     )];
     if !others.is_empty() {
         let shown = &others[..others.len().min(NAMES)];
-        let mut names = shown.join(", ");
-        if others.len() > NAMES {
-            names.push_str(&format!(" and {} more", others.len() - NAMES));
-        }
+        let names = match (shown, others.len() - shown.len()) {
+            ([first @ .., last], 0) if !first.is_empty() => {
+                format!("{} and {last}", first.join(", "))
+            }
+            (_, 0) => shown.concat(),
+            (_, more) => format!("{} and {more} more", shown.join(", ")),
+        };
         facts.push((
             said("could_not_reach", "Couldn't reach", []),
             said(
@@ -224,14 +220,14 @@ fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Valu
         said("what_can_happen", "What can happen", []),
         said(
             "removed_allowed_again",
-            format!("What you took away on another computer meanwhile is allowed on {computer} again until that computer is on"),
+            format!("What you took away on another computer meanwhile would be allowed on {computer} again until that computer is on"),
             [target()],
         ),
     ));
     let yes = said("use_them_now", "Use them now", []);
     let yes_detail = said(
         "stop_asking",
-        format!("Fonsos on {computer} stop asking for what you allowed on all your computers"),
+        format!("Fonsos on {computer} no longer ask about what you allowed for all your computers"),
         [target()],
     );
     let no = said("wait_for_others", "Wait for the others", []);
@@ -439,7 +435,7 @@ impl FleetCarrier {
             .own_name
             .filter(|name| !name.is_empty())
             .unwrap_or_else(crate::pairing_qr::computer_name);
-        let Some(params) = filing(
+        let Some(mut params) = filing(
             &Return {
                 computer: &name,
                 since_ms,
@@ -462,16 +458,25 @@ impl FleetCarrier {
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
-        if kept
-            && service
-                .call("consent.request", params, CALL_TIMEOUT)
-                .await
-                .is_ok_and(|value| {
-                    value["elicitation_id"]
-                        .as_str()
-                        .is_some_and(|id| !id.is_empty())
-                })
+        if !kept {
+            return Ok(());
+        }
+        let mut filed = service
+            .call("consent.request", params.clone(), CALL_TIMEOUT)
+            .await;
+        // Phrases that Approvals refuses must not cost the person the question.
+        if filed.as_ref().is_err_and(refused_as_invalid)
+            && params
+                .as_object_mut()
+                .is_some_and(|card| card.remove("words").is_some())
         {
+            filed = service.call("consent.request", params, CALL_TIMEOUT).await;
+        }
+        if filed.is_ok_and(|value| {
+            value["elicitation_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        }) {
             self.returned_card.show_open(Some(nonce));
         }
         Ok(())
