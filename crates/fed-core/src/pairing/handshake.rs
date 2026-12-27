@@ -121,8 +121,9 @@ pub fn plain_ik_trial(
     plain_trial_with(message1, pinned, || build_trial(local, None))
 }
 
-/// Authenticate an ordinary listener message 1 without writing. The caller
-/// must still apply its pin or goodbye-only check before finishing the reply.
+/// Authenticate an ordinary listener message 1 without writing. This
+/// proves the initiator's key and nothing more: before the caller finishes the
+/// reply, it has to check whether that key is paired, or may only be told goodbye.
 pub fn authenticate_plain_message1(
     message1: &[u8; 96],
     local: Arc<dyn IdentityProvider>,

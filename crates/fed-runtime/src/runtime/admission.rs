@@ -2327,9 +2327,10 @@ impl PeerAdmission {
         self.lock_state().roster_entry.clone()
     }
 
-    /// What an already admitted connection should hear, not a local fence.
-    /// A missing roster row is handled separately from a suspension: retiring
-    /// an org-granted row publishes a synthetic suspension for local callers.
+    /// The goodbye for a device whose pairing ended for good, or `None`. Local
+    /// callers keep getting the code of the closed gate. The removal has flags
+    /// of its own, because a deleted row of an organization's device is
+    /// published as `Suspended` and would look like a pause.
     pub(super) fn pairing_removal_bye(&self) -> Option<&'static str> {
         let state = self.lock_state();
         let class = state
