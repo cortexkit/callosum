@@ -10,6 +10,7 @@ use super::*;
 use crate::secret_source::{PushSealVault, SecretSource};
 
 pub fn client(secrets: Arc<SecretSource>, key_path: &Path) -> EnrollmentClient {
+    let copy = secrets.device_copy();
     let push = Arc::new(PushSealVault {
         secrets: secrets.clone(),
         device_key_path: key_path.to_owned(),
@@ -21,6 +22,7 @@ pub fn client(secrets: Arc<SecretSource>, key_path: &Path) -> EnrollmentClient {
         secrets,
         Some(push),
     )
+    .with_device_copy(copy)
 }
 
 /// The account of a sign-in that another program hands over. `None` if the token isn't one: the

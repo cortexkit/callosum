@@ -190,6 +190,24 @@ impl Context {
         self.renewal.host_signed_out();
     }
 
+    pub(crate) async fn sign_out_copy(
+        &self,
+        credential: CheckedCredential,
+        by: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> Result<(), String> {
+        let secrets = self.secrets.clone();
+        let left = crate::blocking::run_blocking("replaced copy sign-out", move || {
+            secrets.sign_out_replaced_copy(&credential.device_token, by)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+        if left {
+            self.renewal.host_signed_out();
+        }
+        Ok(())
+    }
+
     pub async fn handle(
         self: &Arc<Self>,
         operation: &str,
@@ -291,14 +309,17 @@ impl Context {
                 // while there is none. A removal it hasn't finished is found later, when it
                 // refuses this computer's connection.
                 if self_revoke && value["state"] == "retiring" {
-                    if let CredentialStanding::Removed(credential) =
-                        self.credential_standing().await
-                    {
-                        if let Err(error) =
+                    let signed_out = match self.credential_standing().await {
+                        CredentialStanding::Removed(credential) => {
                             self.sign_out(credential, SignedOut::DeviceRemoved).await
-                        {
-                            tracing::warn!(target: "secret-source", %error, "could not sign out the removed computer yet");
                         }
+                        CredentialStanding::SameKeyReplaced(credential, by) => {
+                            self.sign_out_copy(credential, by).await
+                        }
+                        _ => Ok(()),
+                    };
+                    if let Err(error) = signed_out {
+                        tracing::warn!(target: "secret-source", %error, "could not sign out the removed computer yet");
                     }
                 }
                 HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))

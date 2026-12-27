@@ -192,6 +192,12 @@ pub fn spawn_control_client(
             credentials,
             &host,
             &shared.shutdown,
+        )
+        .with_device_copy(
+            shared
+                .secrets()
+                .ok()
+                .and_then(|secrets| secrets.device_copy()),
         );
         let run = client.run(&renewal, &mut relay_requests, Some(&mut candidate_updates));
         tokio::pin!(run);
@@ -398,6 +404,40 @@ impl ControlHooks for CallosumControl<'_> {
             .await
     }
 
+    async fn device_copy_replaced(
+        &self,
+        _account: &str,
+        bearer: &str,
+        by: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> bool {
+        let Ok(secrets) = self.shared.secrets() else {
+            return false;
+        };
+        let health = Arc::clone(&self.shared.health);
+        let bearer = bearer.to_owned();
+        match crate::blocking::run_blocking("replaced copy sign-out", move || {
+            if secrets.sign_out_replaced_copy(&bearer, by)? {
+                health.set_rendezvous(RendezvousHealth::DeviceRemoved);
+            }
+            Ok::<_, cortexkit_store::StoreError>(matches!(
+                secrets.optional_authentication_credential(),
+                Ok(None)
+            ))
+        })
+        .await
+        {
+            Ok(Ok(left)) => left,
+            Ok(Err(error)) => {
+                tracing::error!(target: "rdv-control", %error, "could not record the replaced copy");
+                false
+            }
+            Err(error) => {
+                tracing::error!(target: "rdv-control", %error, "could not sign out the replaced copy");
+                false
+            }
+        }
+    }
+
     fn credential_error(&self, invalid: bool) {
         self.shared.health.set_rendezvous_credential_error(invalid);
     }
@@ -439,6 +479,9 @@ impl ControlHooks for CallosumControl<'_> {
                     return Err(ControlError::RegistrySnapshotNotDurable);
                 }
                 self.account_online().replace(binding, &rows, unix_now_ms());
+                if let Ok(secrets) = self.shared.secrets() {
+                    secrets.account_contact_succeeded();
+                }
             }
             RegistryUpdateView::Delta {
                 server_seq,

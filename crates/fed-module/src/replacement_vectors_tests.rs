@@ -124,6 +124,8 @@ fn seed_row(store: &FedStore, by: Option<&str>, at_ms: u64) {
                 own_x25519_hex: OWN_HEX.to_owned(),
                 by: by.map(str::to_owned),
                 at_ms,
+                same_key: false,
+                own_counts_since_ms: None,
             }),
         )
         .unwrap();

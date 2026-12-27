@@ -9,6 +9,8 @@ fn new_claim(at_ms: u64, by: Option<&str>) -> NewReplacement {
         own_x25519_hex: OWN_KEY.to_owned(),
         by: by.map(str::to_owned),
         at_ms,
+        same_key: false,
+        own_counts_since_ms: None,
     }
 }
 
@@ -32,6 +34,68 @@ fn replacement_id_is_pinned_and_opaque_shaped() {
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     assert_eq!(id, replacement_id(OWN_KEY, T1));
     assert_ne!(id, replacement_id(OWN_KEY, T1 + 1));
+}
+
+#[test]
+fn replacement_copy_start_uses_local_counts_and_seeds_an_older_row() {
+    let dir = TestDir::new("replacement-copy");
+    let descriptor = trust_store_descriptor(&dir.join("store.db"));
+    let old = MarkedChain::new(&MIGRATIONS[..MIGRATIONS.len() - 1], &[]);
+    let sqlite = open_sqlite(&descriptor).unwrap();
+    sqlite.migrate_marked("fed", old).unwrap();
+    sqlite.with_conn(|conn| conn.execute(
+        "INSERT INTO replacements (id, by_name, at_ms, state) VALUES ('old', 'Studio', ?1, 'replaced')", [i64::try_from(T1).unwrap()],
+    )).unwrap();
+    drop(sqlite);
+
+    let store = FedStore::open(&descriptor).unwrap();
+    let mut watch = store.management_signals.subscribe_replacement();
+    let old_row = store.replacement().unwrap().unwrap();
+    assert!(!old_row.same_key);
+    assert!(serde_json::to_value(&old_row)
+        .unwrap()
+        .get("same_key")
+        .is_none());
+    // The person had already answered a long time ago, but the older program
+    // did not keep that answer with the row. This first start must not keep it.
+    store.reconcile_replacement_at_start(300).unwrap();
+    assert_eq!(store.replacement().unwrap().unwrap(), old_row);
+    assert!(!watch.has_changed().unwrap());
+    store.reconcile_replacement_at_start(300).unwrap();
+    assert_eq!(
+        store.replacement().unwrap().unwrap().state,
+        ReplacementState::Replaced
+    );
+    store.reconcile_replacement_at_start(301).unwrap();
+    assert_eq!(
+        store.replacement().unwrap().unwrap().state,
+        ReplacementState::Kept
+    );
+    assert!(watch.has_changed().unwrap());
+    watch.borrow_and_update();
+
+    let mut copy = new_claim(T1 + 1, None);
+    copy.same_key = true;
+    copy.own_counts_since_ms = Some(5);
+    assert!(store.record_replacement(&copy).unwrap());
+    assert!(!store.record_replacement(&copy).unwrap());
+    copy.at_ms += 1;
+    assert!(store.record_replacement(&copy).unwrap());
+    assert_eq!(row_count(&store), 3);
+    let row = store.replacement().unwrap().unwrap();
+    assert_eq!(row.at_ms, T1 + 2);
+    assert_eq!(serde_json::to_value(&row).unwrap()["same_key"], true);
+    store.reconcile_replacement_at_start(4).unwrap();
+    store.reconcile_replacement_at_start(5).unwrap();
+    assert_eq!(
+        store.replacement().unwrap().unwrap().state,
+        ReplacementState::Replaced
+    );
+    store.reconcile_replacement_at_start(6).unwrap();
+    assert_eq!(
+        store.replacement().unwrap().unwrap().state,
+        ReplacementState::Kept
+    );
 }
 
 #[test]

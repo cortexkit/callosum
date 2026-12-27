@@ -304,6 +304,10 @@ POST /v1/device/enroll/challenge   (JWT)            → challenge
 POST /v1/device/enroll             (JWT + proofs)   → device record + token
 ```
 
+Both requests carry `CK-Device-Copy` when the computer has copy information.
+The service refuses a superseded copy with `409 device_replaced` as described
+in §3.3, before either step saves anything.
+
 1. The `challenge` request carries `{account_jwt}` in a header and the body
    `{x25519_pubkey_hex, ed25519_pubkey_hex, device_name, platform}`.
    - New enrollment writers also send `signin_context`: the opaque, account-issued
@@ -621,6 +625,43 @@ operations that expose and keep this state are in `push-wire.md` ("Whether
 this computer was replaced"). Recorded service replies with and without
 `replaced_by` are in
 [`device-replaces-pretag`](../test-vectors/device-replaces-pretag/README.md).
+
+**Copies of the same computer.** A computer that knows the local service's hash
+of its system ID sends `CK-Device-Copy: v1 <copy> <counts_since_ms>` on every
+`GET /v1/ws`, `POST /v1/device/token/renew/challenge`, `POST /v1/device/token/renew`,
+`POST /v1/device/enroll/challenge`, `POST /v1/device/enroll` and
+`POST /v1/device/pair/challenge` request. It does not send it on `POST /v1/device/pair`.
+`copy` is the first 32 lowercase hex characters of SHA-256 over these UTF-8 bytes:
+`ck-account-copy|v1|<own X25519 public key, 64 lowercase hex>|<system ID hash, lowercase hex>`.
+`counts_since_ms` is the UTC Unix time in milliseconds when the person chose that
+this copy replaces the old one (decimal, at most 15 digits), or `0` if nobody
+answered. Without the hash, leave out the entire header. The service treats an
+unknown header version or unreadable value as no header.
+
+The service remembers the copy, its greatest `counts_since_ms` (no later than
+the service's present time) and the service time when it took over. It keeps
+nothing until a number above zero was accepted. A different copy with a higher
+number takes over only after proving the device key in a control `hello`, a
+completed renewal or a completed enrollment. An upgrade or challenge alone
+does not take over, nor does `POST /v1/device/pair`. Equal numbers leave the
+stored copy unchanged. At takeover the service closes the other copy's control
+socket with `4001 revoked`, not a new close code. Two connections by the same
+copy, or two copies both sending zero, still supersede with `4002`.
+
+A lower-numbered copy gets `401 device_removed` on the upgrade or on either
+renewal route, even with an older token, with
+`"replaced_by": {"at_ms":"1798286400000","same_key":true}`. On either enrollment
+route or the pair challenge it gets `409 device_replaced` with the same member,
+before the service saves anything. The timestamp is the service's time of
+takeover; there is no `name`, since the copies share a device entry. The entry,
+token and registry row belong to the copy that counts and are not removed.
+Removing the device entry from the service also forgets the copy it kept.
+
+A client with the old copy signs out locally, never asks the account service to
+remove the shared entry, and records the replacement with `same_key: true`; if
+refused at sign-in while signed out, it writes only the replacement row. A close
+with no body still needs the ordinary renewal challenge to learn why it was
+closed. See [the recorded exchanges](../test-vectors/device-copy-pretag/README.md).
 
 **Vectors.** The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs
 the client's production exchange, transcript and signature builder, HTTP
@@ -1186,6 +1227,11 @@ The account service's recorded phone set, `device-approval-phone-v1`, is copied
 to `test-vectors/device-approval-phone/`.
 
 ## 4. Control WebSocket
+
+Computers with copy information send `CK-Device-Copy` on the upgrade per §3.3
+("Copies of the same computer"). A `401 device_removed` naming a same-key
+replacement can be used directly if its body is available; otherwise the renewal
+challenge after the refused upgrade is sufficient.
 
 - The device opens `GET /v1/ws` with subprotocol `rdv-v1` and
   `Authorization: Bearer <device_token>`. The Worker validates the token's
@@ -2794,3 +2840,4 @@ escapes.
 | r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). A device name is composed (NFC) before it is sent (§3.1). A key is live in one account at a time; a second one gets the new code `enrolled_elsewhere` (§3.2). A full account refuses a device with 409 `enroll_limit` or, for a computer pair, `key_limit` (§3.6). `relay_open` got rate limits of its own (§6.6), and a computer sends `connect_request` only to paired devices (§6.2). |
 | r7 | The service proves an account's signing key at the enrollment: `account_key_certificate` behind the header `CK-Account-Key: 1`, and the client's checks (§2.2, §3.3). |
 | r7, later amendments | The capability `approval-rows-v1`, and the rule that new values in the lists of joins and removals go only to programs that announced a capability for them (§3.6). The route with which a device changes its name, which computers already used (§3.5.1). |
+| r7, device copy | Optional `CK-Device-Copy` on enrollment, renewal, pair challenge and control upgrade; same-key replacement refusals and local sign-out (§3.3, §4). |

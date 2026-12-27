@@ -160,6 +160,8 @@ pub struct SecretSource {
     boot_request: Mutex<Result<crate::rdv_pending::SavedRequest, String>>,
     boot_transition_present: bool,
     boot_recovered_key_id: Mutex<Option<String>>,
+    device_copy: std::sync::OnceLock<crate::replacement::DeviceCopyFacts>,
+    account_told: watch::Sender<bool>,
 }
 
 impl IdentityProvider for SecretSource {
@@ -210,11 +212,52 @@ impl SecretSource {
             boot_request: Mutex::new(Ok(crate::rdv_pending::SavedRequest::None)),
             boot_transition_present: false,
             boot_recovered_key_id: Mutex::default(),
+            device_copy: Default::default(),
+            account_told: watch::Sender::new(false),
         }
     }
 
     pub fn keypair(&self) -> Arc<DeviceKeypair> {
         Arc::clone(&self.keypair)
+    }
+
+    /// Reconcile the newest row before handing the facts to the network clients.
+    pub fn install_device_copy_facts(
+        &self,
+        facts: crate::replacement::DeviceCopyFacts,
+    ) -> Result<(), cortexkit_store::StoreError> {
+        self.store
+            .reconcile_replacement_at_start(facts.counts_since_ms.unwrap_or(0))?;
+        let _ = self.device_copy.set(facts);
+        Ok(())
+    }
+
+    pub(crate) fn device_copy_header(&self) -> Option<String> {
+        Some(self.device_copy.get()?.header(self.keypair.public()))
+    }
+
+    pub(crate) fn device_copy(&self) -> Option<cortexkit_fed_client::device_copy::DeviceCopy> {
+        cortexkit_fed_client::device_copy::DeviceCopy::from_header(&self.device_copy_header()?).ok()
+    }
+
+    pub(crate) fn account_contact_succeeded(&self) {
+        if self
+            .device_copy
+            .get()
+            .and_then(|facts| facts.counts_since_ms)
+            .is_some_and(|ms| ms > 0)
+        {
+            self.account_told
+                .send_if_modified(|told| !std::mem::replace(told, true));
+        }
+    }
+
+    pub(crate) fn copy_notification(&self) -> Option<(u64, watch::Receiver<bool>)> {
+        let facts = self.device_copy.get()?;
+        Some((
+            facts.counts_since_ms.unwrap_or(0),
+            self.account_told.subscribe(),
+        ))
     }
 
     pub(crate) fn store(&self) -> Arc<FedStore> {
@@ -754,34 +797,81 @@ impl SecretSource {
         bearer: &str,
         replaced_by: Option<&cortexkit_fed_client::renewal::ReplacedBy>,
     ) -> bool {
-        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        let current = state.token.as_ref().ok().and_then(Option::as_deref);
-        if !current.is_some_and(|current| same_sign_in(current, bearer)) {
-            return false;
-        }
-        let Ok(account) = enrollment_account(bearer) else {
-            return false;
-        };
         let replacement = replaced_by.map(|replaced| crate::store::NewReplacement {
             own_x25519_hex: self.keypair.public().to_hex(),
             by: replaced.name.clone(),
             at_ms: replaced.at_ms,
+            same_key: false,
+            own_counts_since_ms: self.copy_notification().map(|(counts, _)| counts),
         });
-        self.fence_cloud_session(&mut state);
+        self.sign_out_replaced_bearer(bearer, replacement.as_ref())
+            .unwrap_or(true)
+    }
+
+    fn same_key_replacement(
+        &self,
+        by: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> crate::store::NewReplacement {
+        crate::store::NewReplacement {
+            own_x25519_hex: self.keypair.public().to_hex(),
+            by: None,
+            at_ms: by.at_ms,
+            same_key: true,
+            own_counts_since_ms: self.copy_notification().map(|(counts, _)| counts),
+        }
+    }
+
+    pub(crate) fn sign_out_replaced_copy(
+        &self,
+        bearer: &str,
+        by: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> Result<bool, cortexkit_store::StoreError> {
+        self.sign_out_replaced_bearer(bearer, Some(&self.same_key_replacement(by)))
+    }
+
+    fn sign_out_replaced_bearer(
+        &self,
+        bearer: &str,
+        replacement: Option<&crate::store::NewReplacement>,
+    ) -> Result<bool, cortexkit_store::StoreError> {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let current = state.token.as_ref().ok().and_then(Option::as_deref);
+        if !current.is_some_and(|current| same_sign_in(current, bearer)) {
+            return Ok(false);
+        }
+        let Ok(account) = enrollment_account(bearer) else {
+            return Ok(false);
+        };
+        self.record_removal(&mut state, bearer, &account, replacement)?;
+        Ok(true)
+    }
+
+    fn record_removal(
+        &self,
+        state: &mut TokenState,
+        bearer: &str,
+        account: &str,
+        replacement: Option<&crate::store::NewReplacement>,
+    ) -> Result<(), cortexkit_store::StoreError> {
+        self.fence_cloud_session(state);
         // The record comes first: a credential that is gone without one looks
         // lost, and then neither a join nor health could tell what to do.
         // Without it the bearer stays, and the next check finds the same again.
         // A replacement row is written in that same transaction or not at all.
         match self.store.record_sign_out_of_removed_computer(
-            &account,
+            account,
             &sign_in_of(bearer),
             crate::qr_pairing::now_ms(),
-            replacement.as_ref(),
+            replacement,
         ) {
             Ok(learned_replacement) => {
-                self.remove_signed_out_bearer(&state);
-                if learned_replacement {
-                    let name = replaced_by.and_then(|r| r.name.as_deref()).unwrap_or("");
+                self.remove_signed_out_bearer(state);
+                if replacement.is_some_and(|row| row.same_key) {
+                    if learned_replacement {
+                        tracing::info!(target: "secret-source", "this computer's data was copied to another computer, and it signed out locally");
+                    }
+                } else if learned_replacement {
+                    let name = replacement.and_then(|r| r.by.as_deref()).unwrap_or("");
                     // `name` is a local-only field that problem reports never print.
                     tracing::info!(target: "secret-source", name = %name, "this computer was replaced by another computer and signed out");
                 } else {
@@ -790,9 +880,29 @@ impl SecretSource {
             }
             Err(error) => {
                 tracing::error!(target: "secret-source", %error, "could not record why this computer is signed out; keeping its credential until the next check");
+                return Err(error);
             }
         }
-        true
+        Ok(())
+    }
+
+    pub(crate) fn sign_in_refused_as_copy(
+        &self,
+        by: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> Result<(), cortexkit_store::StoreError> {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let current = state.token.as_ref().ok().and_then(Option::as_ref).cloned();
+        let replacement = self.same_key_replacement(by);
+        if let Some((bearer, account)) = current.and_then(|bearer| {
+            enrollment_account(&bearer)
+                .ok()
+                .map(|account| (bearer, account))
+        }) {
+            self.record_removal(&mut state, &bearer, &account, Some(&replacement))
+        } else {
+            self.store.record_replacement(&replacement)?;
+            Ok(())
+        }
     }
 
     /// Finish a sign-out that a crash interrupted before it removed the bearer.
@@ -936,6 +1046,10 @@ pub(crate) fn client_store_error(message: String) -> cortexkit_fed_client::Store
 }
 
 impl cortexkit_fed_client::CredentialStore for SecretSource {
+    fn account_contact_succeeded(&self) {
+        SecretSource::account_contact_succeeded(self);
+    }
+
     fn renewal_blocked(&self) -> Result<bool, cortexkit_fed_client::StoreError> {
         crate::rdv_pending::waiting_for_approval(self, &self.keypair).map_err(client_store_error)
     }
@@ -990,6 +1104,14 @@ impl cortexkit_fed_client::CredentialStore for SecretSource {
 }
 
 impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
+    fn record_same_key_replacement(
+        &self,
+        replacement: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        self.sign_in_refused_as_copy(replacement)
+            .map_err(|error| client_store_error(error.to_string()))
+    }
+
     fn read_pending(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
         self.read_secret(
             vault::PENDING,

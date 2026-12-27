@@ -2532,6 +2532,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: FIRST_MARKED_SCHEMA,
         statements: "SELECT 1;",
     },
+    Migration {
+        version: SAME_KEY_REPLACEMENT_SCHEMA,
+        statements: "
+            ALTER TABLE replacements ADD COLUMN same_key INTEGER NOT NULL DEFAULT 0
+                CHECK (same_key IN (0, 1));
+            ALTER TABLE replacements ADD COLUMN own_counts_since_ms INTEGER;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2547,6 +2555,9 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 ///   doesn't run again.
 ///
 /// Never name a step that was released without it: the number may not go down.
-pub(super) const HARMLESS: &[HarmlessStep] = &[];
+pub(super) const HARMLESS: &[HarmlessStep] = &[HarmlessStep {
+    version: SAME_KEY_REPLACEMENT_SCHEMA,
+    because: "Older programs read a copy replacement as an ordinary replacement and can still write rows, which get the column defaults. Keeping the sign-out and replacement on undo is safer than restoring a store that could sign the old computer back in.",
+}];
 
 pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);

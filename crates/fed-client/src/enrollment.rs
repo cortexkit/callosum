@@ -35,6 +35,15 @@ use install::PendingInstall;
 /// be protected like the active credential. The client accesses the store on
 /// the blocking pool.
 pub trait EnrollmentStore: Send + Sync + 'static {
+    /// Handle a sign-in refusal that says this computer's copy is no longer the
+    /// one in the account. Called on the blocking pool before returning the refusal.
+    fn record_same_key_replacement(
+        &self,
+        _replacement: crate::device_copy::SameKeyReplacement,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     /// Read the currently staged enrollment, if any.
     fn read_pending(&self) -> Result<Option<Vec<u8>>, StoreError>;
     /// Durably replace the staged enrollment.
@@ -452,6 +461,7 @@ pub struct EnrollmentClient {
     signer: Arc<dyn CloudSigner>,
     allow_insecure_http: bool,
     signing_keys: Option<Arc<dyn SigningKeyList>>,
+    device_copy: Option<crate::device_copy::DeviceCopy>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     writer: Arc<tokio::sync::Mutex<()>>,
     work: Arc<Work>,
@@ -481,6 +491,7 @@ impl EnrollmentClient {
             signer,
             allow_insecure_http: false,
             signing_keys: None,
+            device_copy: None,
             clock: Arc::new(fed_core::time::now_ms),
             writer: Default::default(),
             work: Arc::new(Work::default()),
@@ -502,9 +513,40 @@ impl EnrollmentClient {
         self
     }
 
+    /// Attach an optional copy header to both requests that start an enrollment.
+    pub fn with_device_copy(mut self, copy: Option<crate::device_copy::DeviceCopy>) -> Self {
+        self.device_copy = copy;
+        self
+    }
+
     fn http(&self, control_url: &str) -> Result<Http, EnrollmentError> {
         let http = Http::new(control_url, self.allow_insecure_http)?;
-        Ok(http.asking_for_certificate(self.signing_keys.is_some()))
+        Ok(http
+            .asking_for_certificate(self.signing_keys.is_some())
+            .with_device_copy(self.device_copy.clone()))
+    }
+
+    async fn start_failure(
+        &self,
+        failure: http::StartFailure,
+        writer: &WriterReservation,
+    ) -> EnrollmentError {
+        if let Some(by) = failure.same_key {
+            let store = self.store.clone();
+            let writer = Arc::clone(writer);
+            if let Err(error) = self
+                .storage(move || {
+                    let _writer = writer;
+                    store
+                        .record_same_key_replacement(by)
+                        .map_err(EnrollmentError::Store)
+                })
+                .await
+            {
+                return error;
+            }
+        }
+        failure.error
     }
 
     /// Start a new enrollment or install an immediate active response. Recover
@@ -590,7 +632,7 @@ impl EnrollmentClient {
             signin_context: params.signin_context,
         };
         let prepared = async {
-            let (challenge, _) = http
+            let challenge = http
                 .start_request(
                     "v1/device/enroll/challenge",
                     &params.account_token,
@@ -599,8 +641,11 @@ impl EnrollmentClient {
                     parse_challenge_body,
                     "challenge",
                 )
-                .await
-                .map_err(|failure| failure.error)?;
+                .await;
+            let (challenge, _) = match challenge {
+                Ok(challenge) => challenge,
+                Err(failure) => return Err(self.start_failure(failure, &writer).await),
+            };
             let context = EnrollPopContext::new(
                 self.identity.as_ref(),
                 self.signer.as_ref(),
@@ -700,12 +745,12 @@ impl EnrollmentClient {
                         );
                     }
                 }
-                return Err(failure.error);
+                return Err(self.start_failure(failure, &writer).await);
             }
         };
         // If the key isn't proven, the sealing key and its submission mark stay
         // as after a lost reply: the service repeats its answer to the next try.
-        match self.proven(response, &params.account_id).await? {
+        let result = match self.proven(response, &params.account_id).await? {
             EnrollmentSuccess::Active(active) => {
                 let install = join.then(|| PendingInstall::of_join(&active, &params.account_id));
                 self.install_active(&writer, active, &params.account_id, push_key, install)
@@ -739,7 +784,17 @@ impl EnrollmentClient {
                 self.save_pending(&pending).await?;
                 Ok(outcome)
             }
+        };
+        if result.is_ok() && self.device_copy.is_some() {
+            let credentials = self.credentials.clone();
+            let _ = self
+                .storage(move || {
+                    credentials.account_contact_succeeded();
+                    Ok(())
+                })
+                .await;
         }
+        result
     }
 
     /// Poll a saved enrollment, if any, and install when it is ready. Recover

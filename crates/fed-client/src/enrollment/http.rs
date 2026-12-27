@@ -44,11 +44,13 @@ pub(super) struct Http {
     client: Client,
     base: Url,
     ask_for_certificate: bool,
+    device_copy: Option<crate::device_copy::DeviceCopy>,
 }
 
 #[derive(Debug)]
 pub(super) struct StartFailure {
     pub(super) error: EnrollmentError,
+    pub(super) same_key: Option<crate::device_copy::SameKeyReplacement>,
     cleanup: RefusedKeyCleanup,
     /// Set if the service hasn't answered the request itself: the shortest wait
     /// before it can be sent again.
@@ -91,6 +93,7 @@ impl From<EnrollmentError> for StartFailure {
             ask_again_after: matches!(error, EnrollmentError::Transport(_))
                 .then_some(Duration::ZERO),
             error,
+            same_key: None,
             cleanup: RefusedKeyCleanup::Never,
         }
     }
@@ -110,6 +113,7 @@ impl Http {
         Ok(Self {
             base,
             ask_for_certificate: false,
+            device_copy: None,
             client: http_client_builder()
                 .timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
@@ -122,6 +126,11 @@ impl Http {
     /// asks for that key's certificate. The service sends it only then.
     pub(super) fn asking_for_certificate(mut self, ask: bool) -> Self {
         self.ask_for_certificate = ask;
+        self
+    }
+
+    pub(super) fn with_device_copy(mut self, copy: Option<crate::device_copy::DeviceCopy>) -> Self {
+        self.device_copy = copy;
         self
     }
 
@@ -192,6 +201,9 @@ impl Http {
         if let Some(secret) = dev_secret {
             request = request.header("x-dev-enroll-secret", secret);
         }
+        if let Some(copy) = &self.device_copy {
+            request = request.header(crate::device_copy::HEADER, copy.value());
+        }
         let is_enroll = stage == "enrollment";
         if is_enroll && self.ask_for_certificate {
             request = request.header(ACCOUNT_KEY_HEADER, "1");
@@ -254,6 +266,9 @@ impl Http {
             let wait = (retry > 0 && status == 503).then(|| Duration::from_secs(retry));
             return Err(StartFailure {
                 ask_again_after: wait,
+                same_key: body.as_ref().and_then(|body| {
+                    crate::device_copy::SameKeyReplacement::from_sign_in_refusal(status, body)
+                }),
                 error: EnrollmentError::StartRefusal {
                     stage,
                     status,

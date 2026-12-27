@@ -58,6 +58,8 @@ struct State {
     fail_one_renewal_write: bool,
     renew_writes: Vec<String>,
     events: Vec<&'static str>,
+    copied_at: Option<u64>,
+    copy_contacts: usize,
     pause_delete: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
@@ -69,6 +71,10 @@ fn store_failure() -> StoreError {
 }
 
 impl CredentialStore for Memory {
+    fn account_contact_succeeded(&self) {
+        self.0.lock().unwrap().copy_contacts += 1;
+    }
+
     fn renewal_token(&self) -> Result<String, StoreError> {
         self.0
             .lock()
@@ -117,6 +123,14 @@ impl CredentialStore for Memory {
 }
 
 impl EnrollmentStore for Memory {
+    fn record_same_key_replacement(
+        &self,
+        by: cortexkit_fed_client::device_copy::SameKeyReplacement,
+    ) -> Result<(), StoreError> {
+        self.0.lock().unwrap().copied_at = Some(by.at_ms);
+        Ok(())
+    }
+
     fn read_pending(&self) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.0.lock().unwrap().pending.clone())
     }
@@ -483,6 +497,134 @@ fn start_params(control_url: String, account_id: &str) -> StartEnrollment {
         signin_context: Some("current-signin-context".into()),
         dev_operator_secret: Some("operator".into()),
     }
+}
+
+#[tokio::test]
+async fn device_copy_pretag_enrollment_requests_and_outcomes() {
+    use cortexkit_fed_client::device_copy::DeviceCopy;
+
+    let vectors: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-copy-pretag/device-copy.json"
+    ))
+    .unwrap();
+    let at = 1_800_000_060_000;
+    let additional = [
+        json!({"name":"older-client", "request":{"path":"/v1/device/enroll"}, "reply":{"status":200}}),
+        json!({"name":"old refused at submit", "request":{"path":"/v1/device/enroll", "ck-device-copy":"v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"},
+            "reply":{"status":409, "body": json!({"error":"device_replaced", "replaced_by":{"at_ms":at.to_string(), "same_key":true}}).to_string()}}),
+    ];
+    let mut exercised = 0;
+    for row in vectors.iter().chain(&additional) {
+        let path = row["request"]["path"].as_str().unwrap();
+        if !path.starts_with("/v1/device/enroll") {
+            continue;
+        }
+        exercised += 1;
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let header = row["request"]["ck-device-copy"].as_str();
+        let client = client(store.clone(), device.clone(), false)
+            .with_insecure_http(true)
+            .with_device_copy(header.map(|value| DeviceCopy::from_header(value).unwrap()));
+        let params = start_params(
+            format!("http://{}", listener.local_addr().unwrap()),
+            ACCOUNT,
+        );
+        let status = row["reply"]["status"].as_u64().unwrap();
+        let refused = row["reply"]["body"].as_str();
+        let check_header = |headers: &str| {
+            let actual: Vec<_> = headers
+                .lines()
+                .filter_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("ck-device-copy")
+                        .then_some(value.trim())
+                })
+                .collect();
+            assert_eq!(
+                actual,
+                header.into_iter().collect::<Vec<_>>(),
+                "{}",
+                row["name"]
+            );
+        };
+        let active_token = token(&device, EXPIRY, "seal");
+        let mock = async {
+            let challenge = ChallengeBody {
+                challenge_id: CHALLENGE.into(),
+                nonce: NONCE.into(),
+                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
+                expires_at_ms: DecimalString::from(EXPIRY),
+            };
+            let enroll_step = path == "/v1/device/enroll";
+            let body = serde_json::to_vec(&challenge).unwrap();
+            let (headers, _) = exchange_bytes(
+                &listener,
+                "POST /v1/device/enroll/challenge HTTP/1.1",
+                "human",
+                if enroll_step {
+                    "200 OK"
+                } else {
+                    "409 Conflict"
+                },
+                if enroll_step {
+                    &body
+                } else {
+                    refused.unwrap().as_bytes()
+                },
+            )
+            .await;
+            check_header(&headers);
+            if enroll_step {
+                let active = serde_json::to_vec(&active_reply(active_token.clone())).unwrap();
+                let (headers, proof) = exchange_bytes(
+                    &listener,
+                    "POST /v1/device/enroll HTTP/1.1",
+                    "human",
+                    if status == 200 {
+                        "200 OK"
+                    } else {
+                        "409 Conflict"
+                    },
+                    refused.map_or(active.as_slice(), str::as_bytes),
+                )
+                .await;
+                check_header(&headers);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&proof).unwrap()["challenge_id"],
+                    CHALLENGE
+                );
+            }
+        };
+        let (_, result) = timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(mock, client.start(params))
+        })
+        .await
+        .unwrap();
+        let state = store.0.lock().unwrap();
+        if status == 409 {
+            assert!(
+                matches!(result, Err(EnrollmentError::StartRefusal { status: 409, code: Some(code), .. }) if code == "device_replaced")
+            );
+            assert_eq!(state.copied_at, Some(at));
+            assert!(state.active.is_none());
+            assert_eq!(state.copy_contacts, 0);
+        } else {
+            assert!(
+                matches!(result, Ok(EnrollmentOutcome::Active { .. })),
+                "{}: expected an active enrollment",
+                row["name"]
+            );
+            assert_eq!(state.active.as_ref().unwrap().0, active_token);
+            assert_eq!(state.copy_contacts, usize::from(header.is_some()));
+            assert_eq!(state.copied_at, None);
+        }
+    }
+    assert_eq!(
+        exercised, 5,
+        "three recorded enrollment steps and two compatibility controls"
+    );
 }
 
 async fn replay_enrollment_exchange(listener: &TcpListener, case: &Value) -> Vec<u8> {

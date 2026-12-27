@@ -1,0 +1,339 @@
+[
+  {
+    "name": "old_connects_before_the_question",
+    "now_ms": "1800000000000",
+    "request": {
+      "by": "old",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 101,
+      "body": null
+    }
+  },
+  {
+    "name": "new_connects_before_the_question",
+    "now_ms": "1800000000000",
+    "request": {
+      "by": "new",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 0"
+    },
+    "reply": {
+      "status": 101,
+      "body": null
+    },
+    "ends_connection_of": {
+      "by": "old",
+      "code": 4002,
+      "reason": "superseded"
+    }
+  },
+  {
+    "name": "old_connects_again",
+    "now_ms": "1800000000000",
+    "request": {
+      "by": "old",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 101,
+      "body": null
+    },
+    "ends_connection_of": {
+      "by": "new",
+      "code": 4002,
+      "reason": "superseded"
+    }
+  },
+  {
+    "name": "new_takes_over_with_its_hello",
+    "now_ms": "1800000060000",
+    "request": {
+      "by": "new",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1800000060000"
+    },
+    "reply": {
+      "status": 101,
+      "body": null
+    },
+    "ends_connection_of": {
+      "by": "old",
+      "code": 4001,
+      "reason": "revoked"
+    }
+  },
+  {
+    "name": "old_connects_after_it",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "old",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\",\"replaced_by\":{\"at_ms\":\"1800000060000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "old_asks_for_a_challenge",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "current",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\",\"replaced_by\":{\"at_ms\":\"1800000060000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "old_renews",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew",
+      "token": "current",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\",\"replaced_by\":{\"at_ms\":\"1800000060000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "old_signs_in",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/enroll/challenge",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 409,
+      "body": "{\"error\":\"device_replaced\",\"replaced_by\":{\"at_ms\":\"1800000060000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "another_copy_with_the_same_number",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "third",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "current",
+      "ck-device-copy": "v1 cccccccccccccccccccccccccccccccc 1800000060000"
+    },
+    "reply": {
+      "status": 200,
+      "body": null
+    }
+  },
+  {
+    "name": "no_header",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "current",
+      "ck-device-copy": null
+    },
+    "reply": {
+      "status": 200,
+      "body": null
+    }
+  },
+  {
+    "name": "a_later_form_of_the_header",
+    "now_ms": "1800000120000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "current",
+      "ck-device-copy": "v2 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 200,
+      "body": null
+    }
+  },
+  {
+    "name": "old_with_an_older_token",
+    "now_ms": "1800000600000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "older",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\",\"replaced_by\":{\"at_ms\":\"1800000060000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "no_header_with_an_older_token",
+    "now_ms": "1800000600000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "older",
+      "ck-device-copy": null
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"revoked\"}"
+    }
+  },
+  {
+    "name": "new_connects_with_its_new_token",
+    "now_ms": "1800000600000",
+    "request": {
+      "by": "new",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1800000060000"
+    },
+    "reply": {
+      "status": 101,
+      "body": null
+    }
+  },
+  {
+    "name": "third_takes_over_with_its_sign_in",
+    "now_ms": "1800001200000",
+    "request": {
+      "by": "third",
+      "method": "POST",
+      "path": "/v1/device/enroll",
+      "ck-device-copy": "v1 cccccccccccccccccccccccccccccccc 1800001200000"
+    },
+    "reply": {
+      "status": 200,
+      "body": null
+    },
+    "ends_connection_of": {
+      "by": "new",
+      "code": 4001,
+      "reason": "revoked"
+    }
+  },
+  {
+    "name": "new_was_replaced_as_well",
+    "now_ms": "1800001200000",
+    "request": {
+      "by": "new",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "older",
+      "ck-device-copy": "v1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 1800000060000"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\",\"replaced_by\":{\"at_ms\":\"1800001200000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "third_connects",
+    "now_ms": "1800001200000",
+    "request": {
+      "by": "third",
+      "method": "GET",
+      "path": "/v1/ws",
+      "token": "current",
+      "ck-device-copy": "v1 cccccccccccccccccccccccccccccccc 1800001200000"
+    },
+    "reply": {
+      "status": 101,
+      "body": null
+    }
+  },
+  {
+    "name": "fourth_takes_over_with_its_renewal",
+    "now_ms": "1800001800000",
+    "request": {
+      "by": "fourth",
+      "method": "POST",
+      "path": "/v1/device/token/renew",
+      "token": "current",
+      "ck-device-copy": "v1 dddddddddddddddddddddddddddddddd 1800001800000"
+    },
+    "reply": {
+      "status": 200,
+      "body": null
+    },
+    "ends_connection_of": {
+      "by": "third",
+      "code": 4001,
+      "reason": "revoked"
+    }
+  },
+  {
+    "name": "third_was_replaced",
+    "now_ms": "1800001800000",
+    "request": {
+      "by": "third",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "current",
+      "ck-device-copy": "v1 cccccccccccccccccccccccccccccccc 1800001200000"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\",\"replaced_by\":{\"at_ms\":\"1800001800000\",\"same_key\":true}}"
+    }
+  },
+  {
+    "name": "old_after_the_removal",
+    "now_ms": "1800001800000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/token/renew/challenge",
+      "token": "current",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 401,
+      "body": "{\"error\":\"device_removed\"}"
+    }
+  },
+  {
+    "name": "old_signs_in_after_the_removal",
+    "now_ms": "1800001800000",
+    "request": {
+      "by": "old",
+      "method": "POST",
+      "path": "/v1/device/enroll",
+      "ck-device-copy": "v1 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0"
+    },
+    "reply": {
+      "status": 200,
+      "body": null
+    }
+  }
+]

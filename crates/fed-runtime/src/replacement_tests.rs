@@ -41,6 +41,8 @@ fn seed_replacement(store: &FedStore, by: Option<&str>, at_ms: u64) -> Replaceme
                 own_x25519_hex: OWN_HEX.to_owned(),
                 by: by.map(str::to_owned),
                 at_ms,
+                same_key: false,
+                own_counts_since_ms: None,
             }),
         )
         .unwrap();
@@ -52,6 +54,146 @@ fn outcome_code(outcome: &HandlerOutcome) -> &str {
         HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => code,
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
+    use cortexkit_fed_client::device_copy::SameKeyReplacement;
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Call {
+        Replaced(u64, bool),
+        Told(u64),
+    }
+    struct Service {
+        calls: tokio::sync::mpsc::UnboundedSender<Call>,
+        fail_once: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl CopyService for Service {
+        async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), String> {
+            self.calls.send(Call::Replaced(at_ms, same_key)).unwrap();
+            if self
+                .fail_once
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Err("answer lost".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn account_told(&self, counts_since_ms: u64) -> Result<(), String> {
+            self.calls.send(Call::Told(counts_since_ms)).unwrap();
+            Ok(())
+        }
+    }
+
+    let root = temp_root("copy-service");
+    let store = Arc::new(FedStore::open(&descriptor_for(&root)).unwrap());
+    let key = Arc::new(DeviceKeypair::generate().unwrap());
+    let secrets = Arc::new(SecretSource::from_keypair(key.clone(), store.clone()));
+    let stop = CancellationToken::new();
+    let (calls, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let service = Service {
+        calls,
+        fail_once: true.into(),
+    };
+    let next = |mut rx: tokio::sync::mpsc::UnboundedReceiver<Call>| async move {
+        let call = timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        (rx, call)
+    };
+    seed_replacement(&store, Some("Studio"), AT_MS);
+    report_copy_to_service(secrets.clone(), &service, stop.clone()).await;
+    assert!(matches!(
+        recv.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    secrets
+        .install_device_copy_facts(DeviceCopyFacts {
+            system_id_hash: "f1".repeat(32),
+            counts_since_ms: Some(5),
+        })
+        .unwrap();
+    let worker = report_copy_to_service(secrets.clone(), &service, stop.clone());
+    let report = async {
+        let (rx, call) = next(recv).await;
+        assert_eq!(call, Call::Replaced(AT_MS, false));
+        let (rx, call) = next(rx).await;
+        assert_eq!(
+            call,
+            Call::Replaced(AT_MS, false),
+            "a lost reply is retried"
+        );
+        secrets.account_contact_succeeded();
+        secrets.account_contact_succeeded();
+        let (rx, call) = next(rx).await;
+        assert_eq!(call, Call::Told(5));
+
+        let by = SameKeyReplacement { at_ms: AT_MS + 1 };
+        let earlier_sign_out = store.enrollment_field("removed_from_account").unwrap();
+        secrets.sign_in_refused_as_copy(by).unwrap();
+        secrets.sign_in_refused_as_copy(by).unwrap();
+        assert_eq!(
+            store.enrollment_field("removed_from_account").unwrap(),
+            earlier_sign_out
+        );
+        let (mut rx, call) = next(rx).await;
+        assert_eq!(call, Call::Replaced(AT_MS + 1, true));
+        assert!(timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .is_err());
+        assert_eq!(
+            response_json(handle_read(Some(store.clone()), None, &json!({"params":{}})).await)
+                ["replacement"]["same_key"],
+            true
+        );
+        store.reconcile_replacement_at_start(5).unwrap();
+        assert_eq!(
+            store.replacement().unwrap().unwrap().state,
+            ReplacementState::Replaced
+        );
+        store.reconcile_replacement_at_start(6).unwrap();
+        assert_eq!(
+            store.replacement().unwrap().unwrap().state,
+            ReplacementState::Kept
+        );
+
+        let token_path = root.join("credential.json");
+        secrets.initialize_credential(&token_path).unwrap();
+        let token = device_token_for(
+            &key,
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+        );
+        secrets
+            .publish_sign_in(
+                token,
+                AccountSigningKeyPair::from_seed("pin", [11; 32]).pin(),
+            )
+            .unwrap();
+        let before = store.durable_transaction_commit_count();
+        secrets
+            .sign_in_refused_as_copy(SameKeyReplacement { at_ms: AT_MS + 2 })
+            .unwrap();
+        assert_eq!(store.durable_transaction_commit_count(), before + 1);
+        assert!(store
+            .enrollment_field("removed_from_account")
+            .unwrap()
+            .is_some());
+        assert!(secrets.token().is_err());
+        assert!(!token_path.exists());
+        let (_, call) = next(rx).await;
+        assert_eq!(call, Call::Replaced(AT_MS + 2, true));
+        stop.cancel();
+    };
+    tokio::join!(worker, report);
+    drop((secrets, store));
+    std::fs::remove_dir_all(root).ok();
 }
 
 fn refusal_reason(outcome: &HandlerOutcome) -> &Value {
@@ -89,6 +231,7 @@ fn question_and_health_summary_texts() {
         by: Some("Studio".into()),
         at_ms: AT_MS,
         state: ReplacementState::Replaced,
+        same_key: false,
     };
     let sentence = health_summary(&named).unwrap();
     assert_eq!(sentence, "This computer was replaced by another of your computers on 26 December. Its Fonsos work there now. To keep this one as a new computer, run ck callosum keep-as-new.");

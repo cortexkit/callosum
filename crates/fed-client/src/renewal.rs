@@ -53,6 +53,18 @@ pub trait RenewalHttp: Send + Sync {
         bearer: &str,
         body: Option<RenewRequest>,
     ) -> Result<HttpReply, TransportFailure>;
+
+    /// Send a request with the caller's optional copy information. Existing
+    /// transports may ignore it; the built-in transport sends it on both routes.
+    async fn post_with_device_copy(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: Option<RenewRequest>,
+        _copy: Option<&crate::device_copy::DeviceCopy>,
+    ) -> Result<HttpReply, TransportFailure> {
+        self.post(url, bearer, body).await
+    }
 }
 
 /// Raw response to a renewal challenge or proof.
@@ -113,7 +125,20 @@ impl RenewalHttp for NativeHttp {
         bearer: &str,
         body: Option<RenewRequest>,
     ) -> Result<HttpReply, TransportFailure> {
+        self.post_with_device_copy(url, bearer, body, None).await
+    }
+
+    async fn post_with_device_copy(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: Option<RenewRequest>,
+        copy: Option<&crate::device_copy::DeviceCopy>,
+    ) -> Result<HttpReply, TransportFailure> {
         let mut request = self.0.post(url).bearer_auth(bearer);
+        if let Some(copy) = copy {
+            request = request.header(crate::device_copy::HEADER, copy.value());
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -487,6 +512,7 @@ const CLIENT_TOO_OLD: &str = "client_too_old";
 fn parse_reply<T: serde::de::DeserializeOwned>(
     reply: HttpReply,
     challenge_step: bool,
+    same_key: &mut Option<crate::device_copy::SameKeyReplacement>,
 ) -> Result<T, Failure> {
     let json_site = if challenge_step {
         "challenge.reply_json"
@@ -533,6 +559,10 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
     };
     let reason = RetryReason::http(refusal_site, reply.status, Some(&refusal.error));
     let replaced_by = if reply.status == 401 && refusal.error == "device_removed" {
+        *same_key = refusal
+            .replaced_by
+            .as_ref()
+            .and_then(crate::device_copy::SameKeyReplacement::from_replaced_by);
         parse_replaced_by(refusal.replaced_by)
     } else {
         None
@@ -658,7 +688,7 @@ impl TerminalReason {
 
 #[cfg(test)]
 pub(crate) fn renewal_reply_terminal(reply: HttpReply, challenge: bool) -> Option<TerminalReason> {
-    match parse_reply::<serde_json::Value>(reply, challenge) {
+    match parse_reply::<serde_json::Value>(reply, challenge, &mut None) {
         Err(Failure::Terminal(code)) => Some(TerminalReason::from_renewal_refusal(code)),
         Err(Failure::Removed(_)) => Some(TerminalReason::DeviceRemoved),
         _ => None,
@@ -708,6 +738,8 @@ pub enum CredentialStanding {
     Accepted,
     /// The device was removed from the account.
     Removed(CheckedCredential),
+    /// Another copy of this device took over using the same key.
+    SameKeyReplaced(CheckedCredential, crate::device_copy::SameKeyReplacement),
     /// The account's deletion has started.
     AccountDeleted(CheckedCredential),
     /// The service refused the credential for a reason that doesn't prove a
@@ -720,7 +752,10 @@ pub enum CredentialStanding {
 /// Why the control runner must stop using the credential it holds.
 pub(crate) enum Withdrawal {
     /// The service said that this device was removed.
-    Removed(CheckedCredential),
+    Removed(
+        CheckedCredential,
+        Option<crate::device_copy::SameKeyReplacement>,
+    ),
     /// The host has already signed out.
     SignedOut,
 }
@@ -734,6 +769,7 @@ pub struct Renewal {
     identity: Arc<dyn IdentityProvider>,
     signer: Arc<dyn CloudSigner>,
     http: Arc<dyn RenewalHttp>,
+    device_copy: Option<crate::device_copy::DeviceCopy>,
     clock: Arc<dyn RenewalClock>,
     state: Mutex<State>,
     terminal: watch::Sender<Option<TerminalReason>>,
@@ -774,6 +810,7 @@ impl Renewal {
             signer,
             base: renewal_base(control_url),
             http,
+            device_copy: None,
             clock,
             state: Mutex::new(State::default()),
             terminal: watch::channel(None).0,
@@ -837,7 +874,18 @@ impl Renewal {
         }
     }
 
-    async fn exchange(&self, old_token: &str, old: &Claims) -> Result<(String, u64), Failure> {
+    /// Attach an optional copy header to each challenge and renewal request.
+    pub fn with_device_copy(mut self, copy: Option<crate::device_copy::DeviceCopy>) -> Self {
+        self.device_copy = copy;
+        self
+    }
+
+    async fn exchange(
+        &self,
+        old_token: &str,
+        old: &Claims,
+        same_key: &mut Option<crate::device_copy::SameKeyReplacement>,
+    ) -> Result<(String, u64), Failure> {
         let base = self.base.as_ref().map_err(Clone::clone)?;
         if old.x25519_pubkey_hex != self.identity.public_key().to_hex() {
             return Err(Failure::LocalTerminal("exchange.keypair_mismatch"));
@@ -848,10 +896,16 @@ impl Renewal {
             let result = async {
                 let challenge: Challenge = parse_reply(
                     self.http
-                        .post(&format!("{base}/challenge"), old_token, None)
+                        .post_with_device_copy(
+                            &format!("{base}/challenge"),
+                            old_token,
+                            None,
+                            self.device_copy.as_ref(),
+                        )
                         .await
                         .map_err(|failure| retry_transport("challenge.transport", failure))?,
                     true,
+                    same_key,
                 )?;
                 // The expiry is parsed only to check the reply's shape. It is
                 // never compared with local time: a device clock running more
@@ -872,10 +926,16 @@ impl Renewal {
                 };
                 let reply: RenewReply = parse_reply(
                     self.http
-                        .post(base, old_token, Some(body))
+                        .post_with_device_copy(
+                            base,
+                            old_token,
+                            Some(body),
+                            self.device_copy.as_ref(),
+                        )
                         .await
                         .map_err(|failure| retry_transport("renew.transport", failure))?,
                     false,
+                    same_key,
                 )?;
                 let new = claims_at(&reply.device_token, true)?;
                 let expiry = reply
@@ -1024,7 +1084,12 @@ impl Renewal {
         };
         let reply = self
             .http
-            .post(&format!("{base}/challenge"), &device_token, None)
+            .post_with_device_copy(
+                &format!("{base}/challenge"),
+                &device_token,
+                None,
+                self.device_copy.as_ref(),
+            )
             .await
             .map_err(|failure| retry_transport("challenge.transport", failure))?;
         let checked = CheckedCredential {
@@ -1033,7 +1098,8 @@ impl Renewal {
             replaced_by: None,
         };
         let status = reply.status;
-        match parse_reply::<Challenge>(reply, true) {
+        let mut same_key = None;
+        match parse_reply::<Challenge>(reply, true, &mut same_key) {
             Ok(_) => Ok(CredentialStanding::Accepted),
             Err(Failure::Removed(replaced_by)) => {
                 let refusal =
@@ -1043,8 +1109,11 @@ impl Renewal {
                     replaced_by,
                     ..checked
                 };
-                self.record_terminal(TerminalReason::DeviceRemoved, checked.clone());
-                Ok(CredentialStanding::Removed(checked))
+                self.record_terminal(TerminalReason::DeviceRemoved, checked.clone(), same_key);
+                Ok(match same_key {
+                    Some(by) => CredentialStanding::SameKeyReplaced(checked, by),
+                    None => CredentialStanding::Removed(checked),
+                })
             }
             Err(Failure::Terminal(code)) => {
                 let refusal = RetryReason::http("challenge.refusal", status, Some(&code));
@@ -1057,7 +1126,7 @@ impl Renewal {
                     _ => return Ok(CredentialStanding::Refused),
                 };
                 state.refusal = Some(refusal);
-                self.record_terminal(reason, checked);
+                self.record_terminal(reason, checked, None);
                 Ok(standing)
             }
             Err(failure) => Err(failure),
@@ -1066,14 +1135,19 @@ impl Renewal {
 
     /// Attribute a final reason to the credential that was checked, not to one
     /// that a concurrent sign-in may have installed.
-    fn record_terminal(&self, reason: TerminalReason, checked: CheckedCredential) {
+    fn record_terminal(
+        &self,
+        reason: TerminalReason,
+        checked: CheckedCredential,
+        same_key: Option<crate::device_copy::SameKeyReplacement>,
+    ) {
         match reason {
             TerminalReason::AccountDeleted => {
                 self.deleted_account.send_replace(Some(checked.account_id));
             }
             TerminalReason::DeviceRemoved => {
                 self.withdrawal
-                    .send_replace(Some(Withdrawal::Removed(checked)));
+                    .send_replace(Some(Withdrawal::Removed(checked, same_key)));
             }
             _ => {}
         }
@@ -1248,7 +1322,8 @@ impl Renewal {
         {
             return CheckOutcome::Usable;
         }
-        let exchange = self.exchange(&token, &old).await;
+        let mut same_key = None;
+        let exchange = self.exchange(&token, &old, &mut same_key).await;
         if exchange.is_err() {
             self.failed_expiry_ms
                 .store(expiry, std::sync::atomic::Ordering::Relaxed);
@@ -1257,10 +1332,16 @@ impl Renewal {
             Ok((new_token, expiry)) => {
                 let store = Arc::clone(&self.store);
                 let replacement = new_token.clone();
+                let told_copy = self.device_copy.is_some();
                 state.pending_replacement = Some(new_token.clone());
                 let write = self
                     .work
-                    .blocking_tracked_by(runner_work, move || store.renew(&token, replacement))
+                    .blocking_tracked_by(runner_work, move || {
+                        if told_copy {
+                            store.account_contact_succeeded();
+                        }
+                        store.renew(&token, replacement)
+                    })
                     .await;
                 if !matches!(write, Ok(Ok(true)) | Err(crate::CoordinatorError::Stopped)) {
                     self.failed_expiry_ms
@@ -1305,6 +1386,7 @@ impl Renewal {
                         device_token: token,
                         replaced_by,
                     },
+                    same_key,
                 );
                 CheckOutcome::Terminal
             }
@@ -1327,6 +1409,7 @@ impl Renewal {
                         device_token: token,
                         replaced_by: None,
                     },
+                    None,
                 );
                 CheckOutcome::Terminal
             }
@@ -1491,9 +1574,9 @@ pub mod test_probes {
 
     pub fn parse_wire_reply(reply: HttpReply, challenge: bool) -> Option<Failure> {
         if challenge {
-            parse_reply::<Challenge>(reply, true).err()
+            parse_reply::<Challenge>(reply, true, &mut None).err()
         } else {
-            parse_reply::<RenewReply>(reply, false).err()
+            parse_reply::<RenewReply>(reply, false, &mut None).err()
         }
     }
 
@@ -1545,7 +1628,7 @@ pub mod test_probes {
 
     pub fn challenge_transcript(token: &str, reply: HttpReply) -> Vec<u8> {
         let old = claims(token).expect("valid device token fixture");
-        let challenge = parse_reply(reply, true).expect("valid challenge fixture");
+        let challenge = parse_reply(reply, true, &mut None).expect("valid challenge fixture");
         transcript(&old, &challenge).expect("valid transcript fixture")
     }
 

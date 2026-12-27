@@ -32,13 +32,17 @@ pub struct Replacement {
     pub by: Option<String>,
     pub at_ms: u64,
     pub state: ReplacementState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_key: bool,
 }
 
-/// A replacement heard in a `device_removed` refusal, before it is stored.
+/// A replacement heard in a service refusal, before it is stored.
 pub struct NewReplacement {
     pub own_x25519_hex: String,
     pub by: Option<String>,
     pub at_ms: u64,
+    pub same_key: bool,
+    pub own_counts_since_ms: Option<u64>,
 }
 
 /// What `keep_replacement` did with the row the caller named.
@@ -83,12 +87,13 @@ fn row_to_replacement(row: &rusqlite::Row<'_>) -> rusqlite::Result<Replacement> 
         at_ms: u64::try_from(at_ms)
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(2, at_ms))?,
         state,
+        same_key: row.get(4)?,
     })
 }
 
 fn latest_replacement(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Replacement>> {
     conn.query_row(
-        "SELECT id, by_name, at_ms, state FROM replacements ORDER BY at_ms DESC LIMIT 1",
+        "SELECT id, by_name, at_ms, state, same_key FROM replacements ORDER BY at_ms DESC LIMIT 1",
         [],
         row_to_replacement,
     )
@@ -116,12 +121,15 @@ pub(super) fn insert_replacement_tx(
     }
     let id = replacement_id(&new.own_x25519_hex, new.at_ms);
     tx.execute(
-        "INSERT INTO replacements (id, by_name, at_ms, state) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO replacements (id, by_name, at_ms, state, same_key, own_counts_since_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![
             id,
             new.by,
             sql_integer(new.at_ms)?,
-            ReplacementState::Replaced.as_str()
+            ReplacementState::Replaced.as_str(),
+            new.same_key,
+            new.own_counts_since_ms.map(sql_integer).transpose()?,
         ],
     )?;
     Ok(true)
@@ -132,6 +140,42 @@ impl FedStore {
     /// learned one. Rows are ordered by the account service's `at_ms`.
     pub fn replacement(&self) -> Result<Option<Replacement>, StoreError> {
         self.store.with_conn(latest_replacement)
+    }
+
+    /// Remember a refusal heard when there is no sign-in to end.
+    pub fn record_replacement(&self, new: &NewReplacement) -> Result<bool, StoreError> {
+        let inserted = with_write_transaction(self, |tx| insert_replacement_tx(tx, new))?;
+        if inserted {
+            self.management_signals.replacement_changed();
+        }
+        Ok(inserted)
+    }
+
+    /// Honor an answer made after this computer learned it was replaced. An
+    /// older row has no baseline, so its first start with facts establishes one.
+    pub fn reconcile_replacement_at_start(&self, counts_since_ms: u64) -> Result<(), StoreError> {
+        let changed = with_write_transaction(self, |tx| {
+            let counts = sql_integer(counts_since_ms)?;
+            let changed = tx.execute(
+                "UPDATE replacements SET state = 'kept'
+                 WHERE id = (SELECT id FROM replacements ORDER BY at_ms DESC LIMIT 1)
+                   AND state = 'replaced' AND own_counts_since_ms < ?1",
+                [counts],
+            )? != 0;
+            if !changed {
+                tx.execute(
+                    "UPDATE replacements SET own_counts_since_ms = ?1
+                     WHERE id = (SELECT id FROM replacements ORDER BY at_ms DESC LIMIT 1)
+                       AND state = 'replaced' AND own_counts_since_ms IS NULL",
+                    [counts],
+                )?;
+            }
+            Ok(changed)
+        })?;
+        if changed {
+            self.management_signals.replacement_changed();
+        }
+        Ok(())
     }
 
     /// Turn the present row `id` from `replaced` to `kept`. A row already

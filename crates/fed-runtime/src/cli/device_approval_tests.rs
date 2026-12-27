@@ -3089,6 +3089,35 @@ mod join_flow {
         }
     }
 
+    #[tokio::test]
+    async fn join_copy_samples_match_management_replies() {
+        use crate::{pair_join::COPY, replacement::DeviceCopyFacts};
+
+        let vectors: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../test-vectors/join-copy-v1-pretag/cases.json"
+        ))
+        .unwrap();
+        let mut bytes = [1; 65];
+        bytes[33..].fill(2);
+        let device = Arc::new(DeviceKeypair::from_secret_bytes(&bytes).unwrap());
+        let h = harness_with_device("http://127.0.0.1:1", None, device);
+        for (index, have_facts) in [(1, false), (0, true)] {
+            if have_facts {
+                h.context
+                    .secrets
+                    .install_device_copy_facts(DeviceCopyFacts {
+                        system_id_hash: "A1".repeat(32),
+                        counts_since_ms: Some(1_800_000_060_000),
+                    })
+                    .unwrap();
+            }
+            let reply = call(&h, COPY, json!({})).await.unwrap();
+            let sample: Value =
+                serde_json::from_str(vectors[index]["stdout"].as_str().unwrap()).unwrap();
+            assert_eq!(reply, sample);
+        }
+    }
+
     async fn call(h: &Harness, operation: &str, params: Value) -> Result<Value, (String, Value)> {
         match h
             .context
