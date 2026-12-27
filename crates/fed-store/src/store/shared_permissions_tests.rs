@@ -35,17 +35,37 @@ fn remove(store: &FedStore, account: &str) {
 fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
     let dir = TestDir::new("outside-same-account");
     let store = open(&dir);
+    assert_eq!(store.enrollment_field(SHARED_MEMBERSHIP).unwrap(), None);
+    let before = store.shared_membership().unwrap().unwrap();
+    assert_eq!(before.len(), 32);
+    assert!(before
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    let original = Some(json!(before));
+    assert_eq!(store.enrollment_field(SHARED_MEMBERSHIP).unwrap(), original);
+    assert_eq!(store.shared_membership().unwrap().as_ref(), Some(&before));
+    drop(store);
+
+    let store = open(&dir);
+    assert_eq!(store.shared_membership().unwrap().as_ref(), Some(&before));
     sign_in(&store, HOME);
+    assert_eq!(store.shared_membership().unwrap().as_ref(), Some(&before));
     let changes = store.management_signals.subscribe_shared_permissions();
     assert!(!store.outside_shared_permissions().unwrap());
 
     remove(&store, HOME);
     assert!(store.outside_shared_permissions().unwrap());
+    assert_eq!(store.shared_membership().unwrap(), None);
+    let rotated = store.enrollment_field(SHARED_MEMBERSHIP).unwrap();
+    assert!(rotated.is_some());
+    assert_ne!(rotated, original, "the removal rotates membership");
     assert_eq!(*changes.borrow(), 1);
 
     // Somebody else may have taken over the computer.
     sign_in(&store, OTHER);
     assert!(store.outside_shared_permissions().unwrap());
+    assert_eq!(store.shared_membership().unwrap(), None);
+    assert_eq!(store.enrollment_field(SHARED_MEMBERSHIP).unwrap(), rotated);
     // The record that health and the next join go by ends with any sign-in.
     assert_eq!(store.enrollment_field(REMOVED_FROM_ACCOUNT).unwrap(), None);
     // A sign-in without a readable account names none, so it isn't the same one.
@@ -57,8 +77,11 @@ fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
 
     sign_in(&store, HOME);
     assert!(!store.outside_shared_permissions().unwrap());
+    let back = store.shared_membership().unwrap().unwrap();
+    assert_eq!(Some(json!(back)), rotated);
     assert_eq!(*changes.borrow(), 2);
     sign_in(&store, HOME);
+    assert_eq!(store.shared_membership().unwrap().as_ref(), Some(&back));
     assert_eq!(*changes.borrow(), 2, "nothing changed");
 
     let first = store.shared_standing(None).unwrap().catching_up.unwrap();
@@ -81,6 +104,8 @@ fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
     remove(&store, HOME);
     assert!(store.shared_standing(None).unwrap().catching_up.is_none());
     sign_in(&store, HOME);
+    let back_again = store.shared_membership().unwrap().unwrap();
+    assert_ne!(back_again, back);
     assert!(!store.decide_return(&first.nonce, use_card()).unwrap());
     let second = store.shared_standing(None).unwrap().catching_up.unwrap();
     assert_ne!(second.nonce, first.nonce);
@@ -94,6 +119,12 @@ fn a_removed_computer_stands_outside_until_it_signs_in_to_the_same_account() {
         .decide_return(&second.nonce, ReturnDecision::UseFromCommand)
         .unwrap());
     assert_eq!(store.audit_len().unwrap(), audit_before + 2);
+    store.finish_catching_up(&second.nonce).unwrap();
+    assert!(store.shared_standing(None).unwrap().catching_up.is_none());
+    assert_eq!(
+        store.shared_membership().unwrap().as_ref(),
+        Some(&back_again)
+    );
 }
 
 #[test]
@@ -101,9 +132,14 @@ fn a_later_account_cannot_end_the_removal_from_the_first_one() {
     let dir = TestDir::new("outside-two-removals");
     let store = open(&dir);
     remove(&store, HOME);
+    let membership = store.enrollment_field(SHARED_MEMBERSHIP).unwrap();
     let changes = store.management_signals.subscribe_shared_permissions();
     sign_in(&store, OTHER);
     remove(&store, OTHER);
+    assert_eq!(
+        store.enrollment_field(SHARED_MEMBERSHIP).unwrap(),
+        membership
+    );
     for account in [OTHER, THIRD] {
         sign_in(&store, account);
         assert!(store.outside_shared_permissions().unwrap(), "{account}");
@@ -119,6 +155,7 @@ fn only_another_group_ends_it_and_no_group_is_not_another_one() {
     let store = open(&dir);
     store.vault_answered_group(Some("first")).unwrap();
     remove(&store, HOME);
+    let membership = store.enrollment_field(SHARED_MEMBERSHIP).unwrap();
     let changes = store.management_signals.subscribe_shared_permissions();
     for group in [Some("first"), None, Some("first")] {
         store.vault_answered_group(group).unwrap();
@@ -133,6 +170,10 @@ fn only_another_group_ends_it_and_no_group_is_not_another_one() {
     let changes = store.management_signals.subscribe_shared_permissions();
     store.vault_answered_group(Some("second")).unwrap();
     assert!(!store.outside_shared_permissions().unwrap());
+    assert_eq!(
+        store.enrollment_field(SHARED_MEMBERSHIP).unwrap(),
+        membership
+    );
     assert_eq!(*changes.borrow(), 1);
 
     // Removed in no group: the first one that the vault names is another one.

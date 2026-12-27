@@ -110,6 +110,8 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
 
 #[test]
 fn trust_export_and_legacy_import_omit_local_join_workflow() {
+    use super::shared_permissions::SHARED_MEMBERSHIP;
+
     let source = TestDir::new("trust-local-join-source");
     let directory = TestDir::new("trust-local-join-restore");
     let pin =
@@ -117,6 +119,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     let account = serde_json::json!("account");
     let local_attempt = serde_json::json!({"machine_key_id": "local-vault-id", "push_seal_pubkey_hex": "local-push-seal"});
     let local_result = serde_json::json!({"state": "active"});
+    let membership = serde_json::json!("ab".repeat(16));
     let store = FedStore::open(&descriptor(&source)).unwrap();
     store
         .set_enrollment_fields(&[
@@ -131,6 +134,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
                 serde_json::json!({"account_id": "a", "group": "unknown"}),
             ),
             (CATCHING_UP_AFTER_RETURN, serde_json::json!({"nonce": "n"})),
+            (SHARED_MEMBERSHIP, membership.clone()),
             (DEVICE_LIST_IS_WHOLE, true.into()),
         ])
         .unwrap();
@@ -154,6 +158,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
         ![
             crate::pair_join::ATTEMPT_FIELD,
             crate::pair_join::RESULT_FIELD,
+            SHARED_MEMBERSHIP,
         ]
         .iter()
         .any(|name| row["name"] == TrustSqlValue::Text((*name).into()))
@@ -161,6 +166,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     for (name, value) in [
         (crate::pair_join::ATTEMPT_FIELD, local_attempt),
         (crate::pair_join::RESULT_FIELD, local_result),
+        (SHARED_MEMBERSHIP, membership.clone()),
     ] {
         rows.push(TrustRow::from([
             ("name".into(), TrustSqlValue::Text(name.into())),
@@ -170,6 +176,14 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     legacy.digest = trust_digest(&legacy).unwrap();
     import_trust_document(&serde_json::to_vec(&legacy).unwrap(), &directory, None).unwrap();
     let restored = FedStore::open(&descriptor(&directory)).unwrap();
+    assert_eq!(restored.enrollment_field(SHARED_MEMBERSHIP).unwrap(), None);
+    assert_ne!(
+        restored
+            .shared_membership()
+            .unwrap()
+            .map(serde_json::Value::from),
+        Some(membership)
+    );
     assert_eq!(
         restored.enrollment_field("account_id").unwrap(),
         Some(account)

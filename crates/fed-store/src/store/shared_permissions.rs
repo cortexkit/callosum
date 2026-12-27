@@ -17,6 +17,8 @@ use super::*;
 /// Kept in the enrollment state table while this computer stands outside.
 pub(crate) const OUTSIDE_SHARED_PERMISSIONS: &str = "outside_shared_permissions";
 
+pub(super) const SHARED_MEMBERSHIP: &str = "shared_membership";
+
 /// Kept in the enrollment state table from the sign-in that ended the time outside until this
 /// computer has read what the others have.
 pub const CATCHING_UP_AFTER_RETURN: &str = "catching_up_after_return";
@@ -172,6 +174,71 @@ fn delete(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<()> {
 
 pub(super) fn is_outside(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     Ok(read_field(conn, OUTSIDE_SHARED_PERMISSIONS)?.is_some())
+}
+
+fn new_membership() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+fn read_membership(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    read_field(conn, SHARED_MEMBERSHIP)?
+        .map(|value| {
+            let membership: String = serde_json::from_value(value).map_err(conversion_error)?;
+            if membership.len() != 32
+                || !membership
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return Err(conversion_error(serde::de::Error::custom(
+                    "invalid shared membership",
+                )));
+            }
+            Ok(membership)
+        })
+        .transpose()
+}
+
+fn write_membership(conn: &rusqlite::Connection, membership: &str) -> rusqlite::Result<()> {
+    write_fields(conn, &[(SHARED_MEMBERSHIP, membership.into())])
+}
+
+pub(super) fn with_membership_snapshot<T>(
+    store: &FedStore,
+    include_membership: bool,
+    read: impl Fn(&rusqlite::Connection, bool, Option<String>) -> rusqlite::Result<T>,
+) -> Result<T, StoreError> {
+    let snapshot = store.store.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let outside = is_outside(&tx)?;
+        let snapshot = if outside || !include_membership {
+            Some(read(&tx, outside, None)?)
+        } else {
+            read_membership(&tx)?
+                .map(|membership| read(&tx, outside, Some(membership)))
+                .transpose()?
+        };
+        tx.commit()?;
+        Ok(snapshot)
+    })?;
+    if let Some(snapshot) = snapshot {
+        return Ok(snapshot);
+    }
+
+    // Take the write lock only to initialize a missing row. A removal or another
+    // reader may have acted since the first snapshot; check both fields again.
+    with_write_transaction(store, |tx| {
+        let outside = is_outside(tx)?;
+        let membership = if outside {
+            None
+        } else if let Some(membership) = read_membership(tx)? {
+            Some(membership)
+        } else {
+            let membership = new_membership();
+            write_membership(tx, &membership)?;
+            Some(membership)
+        };
+        read(tx, outside, membership)
+    })
 }
 
 fn catching_up(conn: &rusqlite::Connection) -> rusqlite::Result<Option<CatchingUp>> {
@@ -385,6 +452,7 @@ pub(super) fn begin(
         known_computers,
     };
     write(tx, &outside)?;
+    write_membership(tx, &new_membership())?;
     delete(tx, CATCHING_UP_AFTER_RETURN)?;
     Ok(true)
 }
@@ -460,6 +528,17 @@ impl FedStore {
 
     pub fn outside_shared_permissions(&self) -> Result<bool, StoreError> {
         self.store.with_conn(is_outside)
+    }
+
+    /// The local membership since the last removal, or `None` while outside.
+    pub fn shared_membership(&self) -> Result<Option<String>, StoreError> {
+        with_membership_snapshot(self, true, |_, _, membership| Ok(membership))
+    }
+
+    /// Set a deterministic value for wire samples.
+    #[cfg(any(test, feature = "fault-hooks"))]
+    pub fn set_shared_membership_for_test(&self, membership: &str) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| write_membership(tx, membership))
     }
 
     /// `connected` is the hub that the bus client's connection names, by the SHA-256 of its

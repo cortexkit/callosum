@@ -56,6 +56,12 @@ fn set_guard_takes_taps(fixture: &Fixture, takes_taps: bool) {
 /// file that `WRITE_TAP_KEY_BOOK_VECTORS` names.
 #[tokio::test]
 async fn tap_key_book_vectors_match_production() {
+    // The published tap samples predate membership.
+    fn legacy(mut reply: Value) -> Value {
+        reply.as_object_mut().unwrap().remove("membership");
+        reply
+    }
+
     let fixture = with_second_keys();
     let today = json!({"devices": [row(FIRST, 100)], "computers": [],
         "fleet_id": FLEET, "box_id": SELF});
@@ -75,7 +81,7 @@ async fn tap_key_book_vectors_match_production() {
             ("a guard", &mut guard),
             ("reserved:cingulate", &mut approvals),
         ] {
-            let reply = client.reply(&read(), FrameType::Response).await;
+            let reply = legacy(client.reply(&read(), FrameType::Response).await);
             assert_eq!(&reply, expected, "{caller}, {takes_taps}");
             cases.push(json!({
                 "caller": caller,
@@ -87,7 +93,7 @@ async fn tap_key_book_vectors_match_production() {
     }
     // Agents and Projects never gets the second keys, not even while Approvals does.
     let mut agents = Client::new(&fixture, "reserved:entorhinal").await;
-    let reply = agents.reply(&read(), FrameType::Response).await;
+    let reply = legacy(agents.reply(&read(), FrameType::Response).await);
     assert_eq!(reply, today);
     let mut other = Client::new(&fixture, "reserved:unknown-module").await;
     let error = other.reply(&read(), FrameType::Error).await;
@@ -114,7 +120,7 @@ async fn tap_key_book_vectors_match_production() {
         if let Some(answer) = answer {
             set_fleet(&fixture, Ok(answer)).await;
         }
-        let reply = guard.reply(&read(), FrameType::Response).await;
+        let reply = legacy(guard.reply(&read(), FrameType::Response).await);
         fleets.push(json!({"name": name, "request": read(), "reply": reply}));
     }
     assert!(fleets[0]["reply"].get("fleet_id").is_none());
@@ -131,7 +137,7 @@ async fn tap_key_book_vectors_match_production() {
             let peer = fed_core::identity::PublicKey::try_from_bytes([PAIRED_PEER; 32]).unwrap();
             fixture.carrier.store.roster_delete(peer).unwrap();
         }
-        let reply = guard.reply(&read(), FrameType::Response).await;
+        let reply = legacy(guard.reply(&read(), FrameType::Response).await);
         let mark = reply["computers"][0].get("paired");
         assert_eq!(mark, is_paired.then_some(&json!(true)));
         computers.push(json!({"name": name, "request": read(), "reply": reply}));
@@ -174,6 +180,7 @@ async fn a_key_book_watch_tells_an_unknown_group_from_none() {
     let first = client.notice(corr).await;
     assert_eq!(first["box_id"], SELF);
     assert!(first.get("fleet_id").is_none(), "{first}");
+    let membership = first["membership"].as_str().unwrap();
 
     // Reads that fail before the first answer leave it unknown. A changed key
     // makes the watch send, and it still doesn't name a group.
@@ -192,6 +199,7 @@ async fn a_key_book_watch_tells_an_unknown_group_from_none() {
     set_fleet(&fixture, Ok(None)).await;
     let next = client.notice(corr).await;
     assert_eq!(next.get("fleet_id"), Some(&Value::Null));
+    assert_eq!(next["membership"], membership);
 
     // Each change of the group is one notice: no `null` in between.
     for fleet in ["first-fleet", "second-fleet"] {

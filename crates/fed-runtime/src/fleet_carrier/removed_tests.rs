@@ -31,19 +31,25 @@ fn read() -> Value {
     json!({"method": KEYBOOK_READ, "params": {}})
 }
 
-/// Compare the generated samples with the published ones, or write them to the
-/// file that `WRITE_KEY_BOOK_REMOVED_VECTORS` names.
+/// Compare each version's production samples, or write the requested version.
 #[tokio::test]
 async fn key_book_removed_vectors_match_production() {
+    const BEFORE: &str = "11111111111111111111111111111111";
+    const BACK: &str = "22222222222222222222222222222222";
     let mut fixture = with_second_keys();
     let peer_key = SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes();
     configure_carrier(&mut fixture, OTHER, peer_key, Arc::default());
+    let store = &fixture.carrier.store;
+    store.set_shared_membership_for_test(BEFORE).unwrap();
     let mut guard = Client::new(&fixture, "reserved:test-guard").await;
     let mut cases = Vec::new();
     for name in ["before_the_removal", "removed", "back_in_the_account"] {
         match name {
             "removed" => remove(&fixture),
-            "back_in_the_account" => sign_in(&fixture, HOME),
+            "back_in_the_account" => {
+                store.set_shared_membership_for_test(BACK).unwrap();
+                sign_in(&fixture, HOME);
+            }
             _ => {}
         }
         let reply = guard.reply(&read(), FrameType::Response).await;
@@ -51,22 +57,45 @@ async fn key_book_removed_vectors_match_production() {
     }
     let before = &cases[0]["reply"];
     assert_eq!(before["fleet_id"], FLEET);
+    assert_eq!(before["membership"], BEFORE);
     for rows in ["devices", "computers"] {
         assert!(!before[rows].as_array().unwrap().is_empty(), "{rows}");
     }
     let mut outside = before.clone();
     outside["fleet_id"] = Value::Null;
+    outside.as_object_mut().unwrap().remove("membership");
     assert_eq!(cases[1]["reply"], outside, "everything else stays");
-    assert_eq!(&cases[2]["reply"], before);
+    let mut back = before.clone();
+    back["membership"] = json!(BACK);
+    assert_eq!(cases[2]["reply"], back);
 
-    let generated = json!({"version": 1, "caller": "a guard", "cases": cases});
-    let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
-    if let Some(output) = std::env::var_os("WRITE_KEY_BOOK_REMOVED_VECTORS") {
-        std::fs::write(output, generated).unwrap();
-    } else {
+    for (version, folder, env) in [
+        (1, "key-book-removed-v1", "WRITE_KEY_BOOK_REMOVED_VECTORS"),
+        (
+            2,
+            "key-book-removed-v2-pretag",
+            "WRITE_KEY_BOOK_REMOVED_V2_VECTORS",
+        ),
+    ] {
+        let mut cases = cases.clone();
+        if version == 1 {
+            for case in &mut cases {
+                case["reply"].as_object_mut().unwrap().remove("membership");
+            }
+        }
+        let generated = json!({"version": version, "caller": "a guard", "cases": cases});
+        let generated = serde_json::to_string_pretty(&generated).unwrap() + "\n";
+        if let Some(output) = std::env::var_os(env) {
+            std::fs::write(output, generated).unwrap();
+            return;
+        }
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/key-book-removed-v1/cases.json");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+            .join(format!("../../test-vectors/{folder}/cases.json"));
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            generated,
+            "{folder}"
+        );
     }
 }
 
@@ -79,8 +108,10 @@ async fn a_key_book_watch_tells_a_removal_and_its_end_once_each() {
         .await;
     let before = client.notice(corr).await;
     assert_eq!(before["fleet_id"], FLEET);
+    assert_eq!(before["membership"].as_str().unwrap().len(), 32);
     let mut outside = before.clone();
     outside["fleet_id"] = Value::Null;
+    outside.as_object_mut().unwrap().remove("membership");
 
     remove(&fixture);
     assert_eq!(client.notice(corr).await, outside);
@@ -92,7 +123,12 @@ async fn a_key_book_watch_tells_a_removal_and_its_end_once_each() {
     let reply = client.reply(&read(), FrameType::Response).await;
     assert_eq!(reply, outside);
     sign_in(&fixture, HOME);
-    assert_eq!(client.notice(corr).await, before);
+    let back = client.notice(corr).await;
+    assert_eq!(back["membership"].as_str().unwrap().len(), 32);
+    assert_ne!(back["membership"], before["membership"]);
+    let mut expected = before;
+    expected["membership"] = back["membership"].clone();
+    assert_eq!(back, expected);
 
     remove(&fixture);
     assert_eq!(client.notice(corr).await, outside);
@@ -122,6 +158,7 @@ async fn a_removed_computer_is_in_no_group_before_the_vault_answers_after_a_rest
     let mut guard = Client::new(&fixture, "reserved:test-guard").await;
     let book = guard.reply(&read(), FrameType::Response).await;
     assert_eq!(book.get("fleet_id"), Some(&Value::Null));
+    assert!(book.get("membership").is_none());
 
     assert!(!set_fleet(&fixture, Err("the vault is away".into())).await);
     let book = guard.reply(&read(), FrameType::Response).await;
@@ -131,9 +168,12 @@ async fn a_removed_computer_is_in_no_group_before_the_vault_answers_after_a_rest
     sign_in(&fixture, HOME);
     let book = guard.reply(&read(), FrameType::Response).await;
     assert_eq!(book.get("fleet_id"), None);
+    assert_eq!(book["membership"].as_str().unwrap().len(), 32);
+    let membership = book["membership"].clone();
     set_fleet(&fixture, Ok(Some(FLEET.into()))).await;
     let book = guard.reply(&read(), FrameType::Response).await;
     assert_eq!(book["fleet_id"], FLEET);
+    assert_eq!(book["membership"], membership);
 }
 
 #[tokio::test]

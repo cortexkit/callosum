@@ -5258,7 +5258,7 @@ missing, non-object or non-empty params
 receive `fed_bad_request`. Caller fields in JSON convey no authority. A peer
 call is refused with `fed_not_exposed`, even when the operation is exposed.
 
-The vault's reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
+The vault's reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>","membership":"<32 lowercase hex>"},
 "devices":[{"fingerprint":"<32 lowercase hex>","class":"phone",
 "pairing_id":"<opaque string>","shares":[{"share":"<id>","enabled":false}]},...],
 "tombstones":[{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"},...]}`,
@@ -5266,7 +5266,7 @@ with `devices` and `tombstones` sorted by fingerprint. Both arrays are always
 present, including when empty (`[]`).
 For ck-bus each device contains only `fingerprint` and `class`, never
 `pairing_id` or `shares`. Its `tombstones` are identical to the vault's, its
-`self` is the vault's without `removed_from_account`, and its optional `self_app`
+`self` is the vault's without `removed_from_account` or `membership`, and its optional `self_app`
 omits the key form and bytes. This view does not wait for ck-bus sharing
 declarations to load.
 `self.static_public_key_hex` is the X25519 Noise static public key served by
@@ -5281,7 +5281,9 @@ For the vault, `self` has `"removed_from_account": true` while this computer
 [stands outside the shared permissions](#a-computer-that-was-removed-from-its-account)
 because it was removed from its account. The member is `true` or absent, never
 `false`. While it is there, the vault signs no fleet records as this computer and
-answers `computer_removed`.
+answers `computer_removed`. Otherwise `self.membership` gives the local
+[membership value](#noticing-a-removal-while-you-were-stopped). It is never `null`,
+never beside `removed_from_account`, and never sent to ck-bus.
 
 For the vault, the reply also has
 `"returned":[{"fingerprint":"<32 lowercase hex>","removal_id":"<string>"},...]`,
@@ -5416,11 +5418,11 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v9/cases.json`, including the ck-bus view,
+in `test-vectors/paired-devices-v10-pretag/cases.json`, including the ck-bus view,
 approval key registration, vouch, replacement and removal notices for desktops
 and a paired phone, phones with each kind of proof, this computer's removal
-from its account, and the return of a removed computer. Earlier versions remain
-unchanged.
+from its account and its membership change, and the return of a removed computer.
+Earlier versions remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -5436,8 +5438,8 @@ The first notice is the complete `paired_devices_read` reply at once. A fresh
 full snapshot follows when a device is added or removed, its `pairing_id` or
 class changes, its caller-scoped `shares` change, or the current account tombstone
 set changes (including a new removal or its supersession). For the vault, one also
-follows when `self.removed_from_account` appears or ends. A serving identity
-change or a change to the approval keys visible to the caller also produces a
+follows when `self.removed_from_account` appears or ends, or `self.membership` changes.
+A serving identity change or a change to the approval keys visible to the caller also produces a
 snapshot. The inventory is re-read off the async workers when a roster, tombstone,
 registry, approval-key, sharing-switch or catalog change, or this computer's
 removal from its account or its return, is reported,
@@ -5605,8 +5607,8 @@ successful replies and watch notices as bare JSON objects, without a `result`
 wrapper.
 
 - `callosum.fleet_keybook_read {}` returns an object with `devices` and
-  `computers` arrays and the members `box_id` and `fleet_id`, for example
-  `{"devices": [], "computers": [], "box_id": "<32 lowercase hex>", "fleet_id": "<id>"}`.
+  `computers` arrays and the members `box_id`, `fleet_id` and `membership`, for example
+  `{"devices": [], "computers": [], "box_id": "<32 lowercase hex>", "fleet_id": "<id>", "membership": "<32 lowercase hex>"}`.
   `box_id` is this computer's own machine id, which addresses it in a record's
   scope. `fleet_id` is the group that this computer is in, as the vault last
   answered. `null` means that no shared permission counts here: the vault said "in no
@@ -5618,6 +5620,9 @@ wrapper.
   later answer that fails changes nothing. A missing `box_id` means "not known yet",
   too. The rows and both ids are of the same moment, and a change of the group
   arrives as one object.
+  The local [membership value](#noticing-a-removal-while-you-were-stopped) is
+  absent while this computer stands outside, but is present before the vault
+  has answered and when it answers "no group". It is never `null`.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
   the computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
   marks another computer that is paired here now, and that was neither removed
@@ -5744,9 +5749,10 @@ out by a removal before this version is outside, too.
 
 While the computer stands outside:
 
-- `fleet_id` in the key book is `null`. Everything else in the book stays as it is.
+- `fleet_id` in the key book is `null` and `membership` is absent. Everything
+  else in the book stays as it is.
 - `self` in the vault's `callosum.paired_devices_read` has
-  `"removed_from_account": true`.
+  `"removed_from_account": true` and no `membership`.
 - `callosum.fleet_revoke_sign` and `callosum.fleet_deny_sign` answer as before. The
   vault refuses to sign with
   `{"code": "computer_removed", "class": "permanent"}`. The record stays queued, and
@@ -5756,7 +5762,26 @@ While the computer stands outside:
   `fleet.records_caught_up`.
 
 Both watches send the change when it begins and when it ends. Samples of the key book
-are in [`key-book-removed-v1`](../test-vectors/key-book-removed-v1/README.md).
+are in [`key-book-removed-v2-pretag`](../test-vectors/key-book-removed-v2-pretag/README.md).
+
+#### Noticing a removal while you were stopped
+
+`membership` is a random local value of 32 lowercase hex characters. It changes
+when this computer begins to stand outside, and is sent again only when it is back.
+It doesn't change on a restart, a token renewal, a hub change, a sign-in, the end
+of catching up or a new answer from the vault. If no value was saved, the first
+read that needs one creates it. A trust backup doesn't carry it.
+
+Guards read it in the key book; the vault reads it in `self` of the paired-device
+reply. A missing value means "not known": this computer stands outside, or Connected
+Devices is version 0.1.7 or earlier. Don't discard a value you have kept. The first
+value you ever hear pauses nothing. If a value differs from the one you kept, pause
+shared permissions and send your own named `callosum.fleet_resync`. Let the permissions
+count again only after `fleet.records_caught_up` echoes that call's `request`.
+
+A removal and return entirely before the update leave no trace in this value. If
+this computer goes back to an earlier version, is removed and returns there, and
+then updates again, it still has the old value.
 
 ### When "caught up" comes after a removal
 
@@ -6340,6 +6365,7 @@ the test-vector set that publishes them.
 | `returned-computer-card-v1` | A returned computer can [ask to use the permissions anyway](#use-the-permissions-without-waiting-for-the-others), or a direct caller can make the same checked decision with `callosum.shared_permissions_use`. After a yes the form of `fleet.records_caught_up` is unchanged; it can also be sent without a hub. |
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
+| `paired-devices-v10-pretag` and `key-book-removed-v2-pretag` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
