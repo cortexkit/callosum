@@ -216,8 +216,9 @@ impl Waiting {
     /// have asked once more before it heard of it. That request doesn't count.
     async fn goes_offline(&mut self) {
         self.change(RegistryChange::Offline, false).await;
-        sleep(Duration::from_millis(50)).await;
-        while let Ok(request) = self.requests.try_recv() {
+        let soon = Duration::from_millis(50);
+        while let Ok(request) = tokio::time::timeout(soon, self.requests.recv()).await {
+            let request = request.unwrap();
             if !request.response.is_closed() {
                 Self::refuse(request);
             }
