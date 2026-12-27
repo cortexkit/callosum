@@ -124,13 +124,19 @@ const FINAL_CARD_CODES: [&str; 4] = [
     "elicitation_invalid_request",
 ];
 
+/// This version refuses a yes to a card with content that it can't explain, spells out
+/// hidden characters, and lets an unused yes expire. The daemon sends settings cards
+/// only to a Callosum that says so.
+pub const CONSENT_STRICT_V1: &str = "consent.strict/v1";
+
 /// The HELLO `control_ops` callosum adds beyond the SDK's own, given whether
 /// `consent/v1` is served. The SDK adapter passes [`CONSENT_V1_SERVED`].
 /// [`CONSENT_WAITS_V1`] only tells the daemon that a `consent/v1` request may carry
-/// `waits`; no request comes under that name.
+/// `waits`, and [`CONSENT_STRICT_V1`] that a yes counts only for a card that explains
+/// everything; no request comes under these names.
 pub fn extra_control_ops(consent_served: bool) -> Vec<&'static str> {
     if consent_served {
-        vec![CONSENT_V1, CONSENT_WAITS_V1]
+        vec![CONSENT_V1, CONSENT_WAITS_V1, CONSENT_STRICT_V1]
     } else {
         Vec::new()
     }

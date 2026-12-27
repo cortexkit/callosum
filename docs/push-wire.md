@@ -4513,6 +4513,12 @@ advertises `config-plan-local/v1` in its live catalog. If none of these keys
 can answer, Connected Devices returns `approval_surface_unavailable` to the
 daemon without filing a card.
 
+Connected Devices lists `consent.strict/v1` in the `control_ops` of its HELLO beside
+`consent/v1`. No request comes under that name: it says that Connected Devices refuses
+a yes to a card with content the card can't explain, spells out hidden characters, and
+lets a yes that was never used expire, as described below. The daemon sends settings
+cards only to a Connected Devices that lists it.
+
 **Waiting requests.** Connected Devices lists `consent.waits/v1` in the
 `control_ops` of its HELLO beside `consent/v1`. No request comes under that name:
 it says that a `consent/v1` request may carry these members beside `plan`. None of
@@ -6261,6 +6267,7 @@ the test-vector set that publishes them.
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |
 | `consent.waits/v1` | A `consent/v1` request can wait for days, with `waits` and `replaces`, and then has the answer `expired` and the error `approval_plan_too_large`. It can carry `field_texts` and `field_directions` with or without `waits`. A request without these members gets the same card and the same answers as before. |
+| `consent.strict/v1` | A signed yes to a settings card with `other_sections` is refused, control and invisible characters on the card are spelled out as `\u{…}`, and an answer that was never used counts again for ten minutes at most, only until another settings card was answered. |
 | `device-names-v1` | Added `callosum.device_names`, a local-only query for `reserved:cingulate` that returns the display-filtered names and classes of paired devices for 1 to 100 fingerprints. |
 | `tap-key-v1` | Added a second key for each device, which signs everyday lasting permissions without asking the person: `callosum.tap_key_register` and `callosum.tap_key_status` for paired phones and apps, and `callosum.local_tap_key_register` and `callosum.local_tap_key_status` for Alfonso on this computer. Both keys sign the statement: the registrations require `tap_key_signature` beside `signature`. The key book has the member `tap_devices` for modules that provide `fleet-guard-tap/v1`; everybody else gets the book without it. Approvals may read and watch the key book, and every reader gets the new members `box_id` and `fleet_id`, and `paired` in the rows of computers. An approval key that is or was a second key is refused as malformed. Grants signed with it reach their guard, which can answer `waiting` with the new reason `needs_check`. |
 | Phone-acknowledged sealing keys | The phone supplies its own sealing key in `push.sender_key_ack`; the service's key is used only for older apps without an acknowledged key (§2, §7.2). Clarified that authenticated payload text is for display, not for taking action on an item (§6). |

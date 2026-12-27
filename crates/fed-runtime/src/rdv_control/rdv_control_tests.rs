@@ -1750,10 +1750,7 @@ fn write_credential_writes_expected_content() {
     let temp_dir = std::env::temp_dir().join(format!(
         "fed-rdv-credential-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        rand::random::<u64>()
     ));
     fs::create_dir_all(&temp_dir).unwrap();
     let path = temp_dir.join("rendezvous.json");
@@ -1798,10 +1795,7 @@ fn concurrent_credential_writes_never_publish_a_blend() {
     let temp_dir = std::env::temp_dir().join(format!(
         "fed-rdv-credential-race-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        rand::random::<u64>()
     ));
     fs::create_dir_all(&temp_dir).unwrap();
     let path = temp_dir.join("rendezvous.json");
@@ -1922,10 +1916,7 @@ fn test_runtime_with_profile(
     let root = std::env::temp_dir().join(format!(
         "fed-rdv-control-{tag}-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+        rand::random::<u64>()
     ));
     std::fs::create_dir_all(&root).unwrap();
     let peers = peer
