@@ -1,0 +1,73 @@
+{
+  "running": {
+    "op": "restore.status",
+    "recent": [],
+    "run": {
+      "alive": true,
+      "can": ["stop"],
+      "causes": [],
+      "changed": true,
+      "confirmed_at_ms": 1798290000000,
+      "expires_at_ms": 1798894800000,
+      "lost": {"name": "Fern Study", "this_computer": false},
+      "lost_removed": true,
+      "modules": [
+        {"done_bytes": 262144, "module": "example", "state": "preparing", "total_bytes": 1048576},
+        {"module": "astrocyte", "state": "waiting"}
+      ],
+      "run": "rr_9da95001c17845e88500869270afb3aa",
+      "started_at_ms": 1798289999000,
+      "state": "running",
+      "step": {"module": "example", "phase": "prepare"}
+    }
+  },
+  "partial": {
+    "op": "restore.status",
+    "recent": [],
+    "run": {
+      "alive": false,
+      "can": ["try_again", "undo", "dismiss"],
+      "causes": [{"code": "update_required", "group": "update", "module": "example"}],
+      "changed": true,
+      "confirmed_at_ms": 1798290000000,
+      "ended_at_ms": 1798290120000,
+      "expires_at_ms": 1798894800000,
+      "lost": {"name": "Fern Study", "this_computer": false},
+      "lost_removed": true,
+      "modules": [
+        {
+          "causes": [{"code": "update_required", "group": "update", "module": "example"}],
+          "done_bytes": 1048576,
+          "module": "example",
+          "state": "held",
+          "total_bytes": 1048576
+        },
+        {"module": "astrocyte", "state": "back"}
+      ],
+      "run": "rr_9da95001c17845e88500869270afb3aa",
+      "started_at_ms": 1798289999000,
+      "state": "partial",
+      "summary": "One module needs an update and is still held."
+    }
+  },
+  "done": {
+    "op": "restore.status",
+    "recent": [{
+      "changed": true,
+      "ended_at_ms": 1798290180000,
+      "lost": {"name": "Fern Study"},
+      "lost_removed": true,
+      "run": "rr_9da95001c17845e88500869270afb3aa",
+      "started_at_ms": 1798289999000,
+      "state": "done"
+    }],
+    "todo": {
+      "rows": [{
+        "code": "switch_on", "done": false, "group": "settings", "id": "todo_1",
+        "module": "example", "values": {"count": 3}
+      }],
+      "run": "rr_9da95001c17845e88500869270afb3aa"
+    }
+  },
+  "tick": {"op": "restore.todo", "id": "todo_1", "done": true}
+}

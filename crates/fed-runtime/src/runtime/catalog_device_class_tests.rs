@@ -1,5 +1,144 @@
 use super::*;
 
+#[tokio::test]
+async fn restore_status_samples_and_paired_catalog() {
+    use crate::{restore_status as restore, subc::tests::phone_catalog_script_modules};
+    use serde_json::{json, Value};
+    use subc_protocol::manifest::{Concurrency, OperationDelivery, ProviderRole};
+
+    let mut entry = subc_control::CatalogEntry::new(
+        "callosum",
+        vec![ProviderRole::ManagementSurface {
+            operations: restore::operations().collect(),
+            config_schema: json!({"type":"object"}),
+            observability: vec![],
+            identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
+        }],
+        vec![],
+    );
+    entry.first_party = Some(true);
+    entry.incarnation = Some("daemon-incarnation".into());
+    entry.spawn = Some(7);
+    entry.effective_declarations_digest = Some("b".repeat(64));
+    entry
+        .operation_delivery
+        .insert(restore::WATCH.into(), OperationDelivery::Watch);
+    let mut filtered = entry.clone();
+    filtered.effective_declarations = Some(BTreeMap::from([(
+        "callosum".into(),
+        restore::declaration().as_object().unwrap().clone(),
+    )]));
+    let (catalog, server, reads, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![entry], Duration::ZERO),
+        (Some("callosum"), 1, vec![filtered], Duration::ZERO),
+    ])
+    .await;
+    let local = catalog.list_for_provider("callosum").await.unwrap();
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let (mut session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    session.release_build = harness
+        .admission
+        .session_release_build(session.admission_generation);
+    publish_catalog_if_changed(&session.shared, local.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        1,
+        "read the effective declaration"
+    );
+    let mut cases = restore::tests::sample_cases().await;
+    let expected = [
+        json!({"name": restore::READ, "kind": "query"}),
+        json!({"name": restore::TODO_SET, "kind": "mutate"}),
+        json!({"name": restore::WATCH, "kind": "query", "delivery": "watch"}),
+    ];
+    for (index, (class, proven, allowed)) in [
+        (DeviceClass::Phone, false, false),
+        (DeviceClass::Computer, false, false),
+        (DeviceClass::Sim, false, false),
+        (DeviceClass::App, false, true),
+        (DeviceClass::Phone, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut roster = RosterEntry::local(LocalTrust::Verified, index as u64 + 1);
+        roster.device_class = Some(class);
+        // The store is only needed for access choices. Change the class in the
+        // session's roster cache to exercise the other catalog audiences.
+        if index == 0 {
+            roster = harness.commit_access_fixture_roster(roster);
+        }
+        assert!(harness.admission.publish_roster_entry(roster));
+        session.release_build.store(proven, Ordering::Release);
+        harness.register_access_catalog(&session, &local);
+        session.send_snapshot(&local, &mut None).await;
+        let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+        let mut operations: Vec<Value> = catalog["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|module| module["module_id"] == "callosum")
+            .flat_map(|module| {
+                module["management"]["operations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|operation| {
+                operation["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("callosum.restore_"))
+            })
+            .cloned()
+            .collect();
+        operations.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        assert_eq!(
+            operations.as_slice(),
+            if allowed { expected.as_slice() } else { &[] },
+            "{class:?} (proven: {proven})"
+        );
+        if class == DeviceClass::Phone && proven {
+            cases.extend(
+                operations
+                    .into_iter()
+                    .map(|operation| json!({"case": "phone-catalog", "operation": operation})),
+            );
+        }
+    }
+    server.await.unwrap();
+
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_string_pretty(&cases).unwrap() + "\n";
+    let sums = format!("{:x}  cases.json\n", Sha256::digest(bytes.as_bytes()));
+    let writing = std::env::var_os("CK_CALLOSUM_WRITE_RESTORE_STATUS_VECTORS");
+    let dir = writing
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/restore-status-v1-pretag")
+        });
+    if writing.is_some() {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cases.json"), bytes).unwrap();
+        std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("cases.json")).unwrap(),
+            bytes
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
+}
+
 fn phone_declaration_shared(harness: &Harness, catalog: CatalogClient) -> Shared {
     let keypair = Arc::new(DeviceKeypair::generate().unwrap());
     let profile = Profile::parse(

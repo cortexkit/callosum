@@ -126,6 +126,9 @@ impl PeerAdmission {
         facts: &ShareFacts,
         expected: Option<&ShareAuthority>,
     ) -> Result<ShareAuthority, &'static str> {
+        if crate::restore_status::is_operation(module, method) {
+            return Err("fed_not_exposed");
+        }
         let _barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();

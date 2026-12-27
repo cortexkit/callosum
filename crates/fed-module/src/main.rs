@@ -70,6 +70,7 @@ use fed_module::{
     REMOTE_PAIRING_PERMISSION_SET_OPERATION, REMOTE_PAIRING_WATCH_OPERATION,
     VAULT_HOLD_CLEAR_OPERATION,
 };
+use fed_runtime::restore_status;
 mod push_submit;
 mod push_targets;
 mod settings_health;
@@ -372,6 +373,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
 
     let mut provided_capabilities = vec![
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
+        subc_protocol::peer::PEER_BUILD_CAPABILITY.into(),
         "scope-on-behalf-of/v1".into(),
         "flow-scopes/v1".into(),
         "flow-identity-scopes/v1".into(),
@@ -798,7 +800,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
-            })).collect(),
+            })).chain(restore_status::operations()).collect(),
             config_schema: serde_json::json!({ "type": "object" }),
             observability: vec![],
             identity_scope: vec![],
@@ -826,6 +828,10 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         SHARED_PERMISSIONS_USE_OPERATION.into(),
         REPLACEMENT_KEEP_OPERATION.into(),
     ]);
+    manifest.provider_declarations = Some(
+        serde_json::from_value(serde_json::json!({"callosum": restore_status::declaration()}))
+            .expect("restore operation declarations are valid"),
+    );
     for watch in [
         HUB_WATCH_OPERATION,
         fleet_carrier::KEYBOOK_WATCH,
@@ -835,6 +841,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         PAIRING_CANDIDATES_WATCH_OPERATION,
         device_approvals::WATCH,
         device_access::WATCH,
+        restore_status::WATCH,
         PAIRED_DEVICES_WATCH_OPERATION,
         PEER_KEYS_WATCH_OPERATION,
         REMOTE_PROVIDERS_WATCH_OPERATION,
@@ -1004,6 +1011,8 @@ async fn run_module(
         push_device_reader: std::sync::Mutex::new(None),
         account_source: std::sync::Mutex::new(None),
         push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        restore_peer_routes: Default::default(),
+        restore_service: Default::default(),
         batch_app_routes: Default::default(),
         candidate_updates: std::sync::OnceLock::new(),
         device_keypair: std::sync::Mutex::new(None),
@@ -1867,6 +1876,8 @@ struct FedModuleHandlerState {
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     account_source: std::sync::Mutex<Option<Arc<fed_module::secret_source::SecretSource>>>,
     push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
+    restore_peer_routes: std::sync::Mutex<std::collections::HashSet<(u16, u32)>>,
+    restore_service: std::sync::OnceLock<Arc<dyn restore_status::RestoreService>>,
     batch_app_routes: std::sync::Mutex<std::collections::HashMap<(u16, u32), CancellationToken>>,
     candidate_updates:
         std::sync::OnceLock<tokio::sync::watch::Receiver<fed_module::rdv_control::CandidateSet>>,
@@ -2425,6 +2436,23 @@ impl ModuleHandler for FedModuleHandler {
                     .clone();
                 device_access::handle_watch(runtime.as_ref(), caller.as_ref(), &request.value, &ctx)
                     .await
+            }
+            restore_status::READ | restore_status::WATCH | restore_status::TODO_SET => {
+                let peer_bind = self
+                    .state
+                    .restore_peer_routes
+                    .lock()
+                    .unwrap()
+                    .contains(&(route.channel, route.epoch));
+                restore_status::handle(
+                    self.state.restore_service.get().map(Arc::as_ref),
+                    caller.as_ref(),
+                    peer_bind,
+                    &request.method,
+                    &request.value["params"],
+                    &ctx,
+                )
+                .await
             }
             "fed.effect_status" => local_effect_status(store, request.value).await,
             fed_module::ACCOUNT_DEVICES_READ_OPERATION => {
@@ -3073,6 +3101,13 @@ impl ModuleHandler for FedModuleHandler {
     ) -> subc_client_rs::BindDecision {
         let route = (req.handle.channel, req.handle.epoch);
         {
+            let mut peers = self.state.restore_peer_routes.lock().unwrap();
+            peers.remove(&route);
+            if restore_status::is_restore_peer_bind(req) {
+                peers.insert(route);
+            }
+        }
+        {
             let mut apps = self.state.batch_app_routes.lock().unwrap();
             if let Some(old) = apps.remove(&route) {
                 old.cancel();
@@ -3102,6 +3137,11 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_route_gone(&self, handle: &subc_client_rs::RouteHandle) {
+        self.state
+            .restore_peer_routes
+            .lock()
+            .unwrap()
+            .remove(&(handle.channel, handle.epoch));
         if let Some(ended) = self
             .state
             .batch_app_routes
@@ -3119,6 +3159,7 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
+        self.state.restore_peer_routes.lock().unwrap().clear();
         for (_, ended) in self.state.batch_app_routes.lock().unwrap().drain() {
             ended.cancel();
         }
@@ -4349,6 +4390,9 @@ mod tests {
             (device_access::PREVIEW, "query"),
             (device_access::SAVE, "mutate"),
             (device_access::RESET, "mutate"),
+            (restore_status::READ, "query"),
+            (restore_status::WATCH, WATCH),
+            (restore_status::TODO_SET, "mutate"),
             (fed_module::DEVICE_NAMES_OPERATION, "query"),
             (ACCOUNT_READ_OPERATION, "query"),
             (PEER_KEYS_WATCH_OPERATION, WATCH),
@@ -4397,6 +4441,71 @@ mod tests {
         assert!(operations
             .iter()
             .all(|operation| operation["name"] != "callosum.declared_operation_set"));
+    }
+
+    #[test]
+    fn restore_status_manifest_declares_phone_and_app_access_without_confirmation() {
+        let manifest = serde_json::to_value(local_manifest("callosum")).unwrap();
+        assert!(manifest["capabilities"]["provides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|capability| capability == subc_protocol::peer::PEER_BUILD_CAPABILITY));
+        let declarations = manifest["provider_declarations"]["callosum"]["phone_operations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(declarations.len(), 3);
+        for name in [
+            restore_status::READ,
+            restore_status::WATCH,
+            restore_status::TODO_SET,
+        ] {
+            let declaration = declarations.iter().find(|row| row["name"] == name).unwrap();
+            assert_eq!(declaration["surface"], "management");
+            assert_eq!(declaration["audience"], serde_json::json!(["phone", "app"]));
+            for key in ["title", "description"] {
+                assert!(declaration[key]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty()));
+            }
+            assert!(manifest["confirm_operations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|op| op != name));
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_status_bind_authority_is_cleared_on_rebind_and_route_end() {
+        let handler = test_handler();
+        let handle = subc_client_rs::RouteHandle::detached(7, 3);
+        let mut req = subc_client_rs::RouteBindRequest::new(
+            handle,
+            subc_protocol::RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            subc_protocol::BindIdentity::new("fed-phone:test", "test"),
+        )
+        .with_principal(subc_protocol::Principal::Reserved {
+            module_id: "callosum".into(),
+        });
+        let assert_bound = |bound| {
+            let routes = handler.state.restore_peer_routes.lock().unwrap();
+            assert_eq!(routes.contains(&(7, 3)), bound);
+            assert!(!routes.contains(&(7, 4)));
+        };
+        req.peer.peer_build = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+        handler.on_bind(&req).await;
+        assert_bound(true);
+        req.peer.peer_build = None;
+        handler.on_bind(&req).await;
+        assert_bound(false);
+        req.peer.peer_build = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
+        handler.on_bind(&req).await;
+        assert_bound(true);
+        handler.on_route_gone(&handle).await;
+        assert_bound(false);
     }
 
     /// Drive `callosum.pairing_qr_cancel` through the real management dispatch,
@@ -4736,6 +4845,8 @@ mod tests {
             push_device_reader: std::sync::Mutex::new(None),
             account_source: std::sync::Mutex::new(None),
             push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            restore_peer_routes: Default::default(),
+            restore_service: Default::default(),
             batch_app_routes: Default::default(),
             candidate_updates: std::sync::OnceLock::new(),
             device_keypair: std::sync::Mutex::new(None),
@@ -5122,6 +5233,8 @@ mod tests {
                 push_device_reader: std::sync::Mutex::new(None),
                 account_source: std::sync::Mutex::new(None),
                 push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                restore_peer_routes: Default::default(),
+                restore_service: Default::default(),
                 batch_app_routes: Default::default(),
                 candidate_updates: std::sync::OnceLock::new(),
                 device_keypair: std::sync::Mutex::new(None),

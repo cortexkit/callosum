@@ -19,6 +19,61 @@ pub fn literal_free_text(source: &str) -> String {
 }
 
 #[test]
+fn restore_service_guards_allow_only_status_watch_and_todo() {
+    use std::collections::BTreeSet;
+
+    let allowed = ["status", "todo", "watch"];
+    let mut calls = BTreeSet::new();
+    for source in crate::launch_nonce_readers::production_sources() {
+        let text = source
+            .lines
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (_, suffix) in text.match_indices("\"restore.").map(|(index, prefix)| {
+            let rest = &text[index + prefix.len()..];
+            (
+                index,
+                &rest[..rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len())],
+            )
+        }) {
+            assert!(
+                suffix.is_empty() || allowed.contains(&suffix),
+                "unexpected restore operation restore.{suffix} in {}",
+                source.path.display()
+            );
+        }
+        // Check SDK calls as well as wire words: SDK methods do not spell the
+        // control word as a string at the call site.
+        for prefix in [".restore_", "::restore_"] {
+            for (index, _) in text.match_indices(prefix) {
+                let rest = &text[index + prefix.len()..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(rest.len());
+                if rest[end..].trim_start().starts_with('(') {
+                    match &rest[..end] {
+                        // Local store, roster and catalog helpers don't call the restore service.
+                        "sign_out" | "away_catalog" | "away_catalog_body" | "unconfirmed" => {}
+                        name if allowed.contains(&name) => {
+                            calls.insert(name.to_owned());
+                        }
+                        name => panic!(
+                            "unexpected restore SDK call restore_{name} in {}",
+                            source.path.display()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(calls, BTreeSet::from(allowed.map(str::to_owned)));
+}
+
+#[test]
 fn the_skipper_blanks_each_cfg_test_item_and_nothing_after_it() {
     let source = r#####"
 fn before() { "P1"; }

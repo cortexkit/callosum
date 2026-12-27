@@ -2592,6 +2592,38 @@ other extra param gets `fed_bad_request`.
 See [`device-access-v1`](../test-vectors/device-access-v1) for generated
 desktop and phone replies, watch notices and refusals.
 
+#### Restore status and to-do tasks
+
+These operations are declared for phones that prove their current session runs
+the genuine release app and for paired Alfonso apps. They can be switched off
+on the computer. Direct callers on the computer can also use them. Paired
+computers, simulators, unproven phones and share connections don't get them.
+
+- `callosum.restore_read {}` is a query. It returns the CortexKit service's
+  `restore.status` reply without `op`: `{run?, recent, todo?}`. If there has
+  never been a restore, it returns `{"recent":[]}`.
+- `callosum.restore_watch {}` is a query with watch delivery. Use `subscribe`,
+  not `call`. The service sends the first snapshot immediately and later sends
+  whole snapshots at most once a second. Each notice is the service's `status`
+  object, with no added envelope. Each open watch has one service subscription
+  and ends when that subscription ends. The app can then subscribe again.
+- `callosum.restore_todo_set {id, done}` ticks (`done: true`) or unticks
+  (`done: false`) the row with that string ID and returns `{}`. It does not
+  ask you to verify it's you. These operations cannot start, stop, continue,
+  undo or dismiss a restore.
+
+The status belongs to the service, which defines it in
+[`restore-run/v1`](https://github.com/cortexkit/subconscious/blob/master/docs/control-plane.md#restore-runs).
+Skip unknown members and don't interpret words you don't recognize. Connected
+Devices does not filter or cache the snapshots. A service refusal retains its
+`code`, `message` and optional `detail`. On the paired connection, `fed_` codes
+come from federation: a service refusal with a reserved code is wrapped as
+`executor_error`.
+If the service is unreachable or too old to know the operation, the answer is
+`not_ready`. Invalid params return `bad_request`, and an unauthorized caller
+at the module gets `not_authorized`. See the
+[samples](../test-vectors/restore-status-v1-pretag/README.md).
+
 #### A phone's own proof of the genuine app: `callosum.own_proof_read`
 
 `callosum.own_proof_read {}` is a query that every paired phone may call, also
@@ -4277,6 +4309,9 @@ it.
 | `callosum.device_access_preview` | Direct caller | Never federated |
 | `callosum.device_access_save` | Direct caller; operator confirmation when widening access | Never federated |
 | `callosum.device_access_reset` | Direct caller; operator confirmation when widening access | Never federated |
+| `callosum.restore_read` | Direct caller or eligible paired app on a Callosum route | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.restore_watch` | Direct caller or eligible paired app on a Callosum route | By declaration only: release-proven phone or paired Alfonso |
+| `callosum.restore_todo_set` | Direct caller or eligible paired app on a Callosum route; no presence check | By declaration only: release-proven phone or paired Alfonso |
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
@@ -6241,3 +6276,4 @@ the test-vector set that publishes them.
 | `replacement/v1` | Added `callosum.replacement_read`, `callosum.replacement_watch` and `callosum.replacement_keep` ([Whether this computer was replaced](#whether-this-computer-was-replaced), [samples](../test-vectors/replacement-v1/README.md)): a removed computer that learned it was replaced by another of its computers serves and keeps that state locally, never federated. |
 | `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |
+| `restore-status-v1-pretag` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |

@@ -220,6 +220,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/restore-status-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated restore-status-v1-pretag vectors)",
+            "source_path": (
+                f"test-vectors/restore-status-v1-pretag/{name}"
+                if name in ("README.md", "SHA256SUMS")
+                else "crates/fed-runtime/src/runtime/catalog_device_class_tests.rs"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "c3b2c50d5ac80d50673a936ad0fef4c9e303ba4b88f84385ecba487226870066",
+            "SHA256SUMS": "583e8ff4ddc5b70549453abb41dccd772c9828e83387d6d3368638f27e649437",
+            "cases.json": "b22e099086db5c9fc7a9f74f04fe9cae11e48b57be0cee81877c535a7d6937af",
+        }.items()
+    },
+    **{
         f"test-vectors/consent-requester-callosum-v1/{name}": {
             "sha256": sha256,
             "source_repo": "cingulate (Approvals, tag consent-requester-callosum-v1)",
@@ -3554,6 +3570,7 @@ SCOPED_SCENARIO_IDS = {
     },
     "test-vectors/declared-operations-v3/release-phone.json": {"remote"},
     "test-vectors/declared-operations-v3/watch.json": {"remote"},
+    "test-vectors/restore-status-v1-pretag/cases.json": {"example"},  # The service's invented module.
     # The access fixtures use a notes module and an unresolved dependency, not fleet ids.
     "test-vectors/device-access-v1/operations.json": {"remote", "missing"},
     "test-vectors/device-access-v1/watch.json": {"remote", "missing"},
