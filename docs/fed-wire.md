@@ -2190,8 +2190,10 @@ before enqueue can all prevent dispatch. A ledgered unary `fed_not_exposed`
 or `fed_target_unavailable` terminal carries the zero-dispatch guarantee of
 §8.8, unlike a watch refusal with the same code. Do not infer these subcases
 from the human-readable message. The change ID, when included, is carried only
-in the message text; a structured proof that a call was never sent would be a
-later protocol addition.
+in the message text. For the sentence that a person reads, the cause in
+`detail.causes` tells these paths apart with `started`
+([push-wire.md](push-wire.md#causes)); a program's own retries still go by the
+class above.
 
 See [local caller outcome examples](../test-vectors/local-caller-outcomes-v2/)
 for sample local error bodies and their classes.

@@ -1,6 +1,16 @@
-# Local federation caller outcomes, version 1
+# Local federation caller outcomes, version 2
 
-local-caller-outcomes-v2 has the cases of local-caller-outcomes-v1, with `causes` added.
+The cases of version 1, with `causes` added in `error.detail` wherever Connected
+Devices can explain its own refusal. `code`, `message` and every member of
+`detail` that version 1 has are the same. Errors of a module have no `causes`
+from Connected Devices. The relayed cases answer a change, so an outcome that
+nobody knows says `started: "unknown"` there; the answer to a read leaves
+`started` out.
+
+`started` can say more than `class`. The class belongs to the code, whichever
+way it came; `started` belongs to this one answer. So `fed_not_exposed` and
+`fed_target_unavailable` are `possibly forwarded`, but as the direct answer to a
+call they prove that it didn't run, and their cause says `started: "no"`.
 
 These examples show JSON error bodies returned to a local tool or management
 caller of a `fed:<fingerprint>:<module>` provider. They are not peer wire frames
@@ -23,5 +33,5 @@ inputs. The restricted-route diagnostic substitutes a generic message for
 the live one. All peer names, module names and change IDs shown are examples.
 
 The production-comparison test is
-`cargo test --locked -p fed-module --lib local_caller_outcomes`.
+`cargo test --locked -p fed-runtime --lib local_caller_outcomes`.
 `SHA256SUMS` pins the published examples and this README.

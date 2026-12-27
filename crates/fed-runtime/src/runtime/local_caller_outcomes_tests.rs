@@ -71,13 +71,17 @@ fn error_body(code: &str, message: &str) -> Value {
     .unwrap()
 }
 
-fn relay_error(body: Vec<u8>) -> Value {
-    local_error(reexport::terminal_to_handler_outcome(OutboundTerminal {
+fn relayed(body: Vec<u8>) -> HandlerOutcome {
+    reexport::terminal_to_handler_outcome(OutboundTerminal {
         kind: CallFrameKind::Error,
         body,
         body_omitted: false,
         binary: false,
-    }))
+    })
+}
+
+fn relay_error(body: Vec<u8>) -> Value {
+    local_error(relayed(body))
 }
 
 /// What a module says besides its code and its sentence is often the part that
@@ -285,9 +289,10 @@ async fn local_watch_examples() -> Vec<(&'static str, &'static str, Value)> {
     examples
 }
 
-fn sample_error_bodies() -> Vec<Value> {
-    // Supplying peer error bodies exercises the local relay without a serving
-    // module or an execution ledger on the peer.
+/// Supplying peer error bodies exercises the local relay without a serving
+/// module or an execution ledger on the peer. `explain` adds the causes, as the
+/// handler does for the answer to a change.
+fn sample_error_bodies(explain: impl Fn(HandlerOutcome, CallSource) -> Value) -> Vec<Value> {
     let mut examples: Vec<_> = [
         (
             "fed_admission_fenced",
@@ -349,30 +354,55 @@ fn sample_error_bodies() -> Vec<Value> {
         ),
     ]
     .into_iter()
-    .map(|(code, message)| relay_error(serde_json::to_vec(&error_body(code, message)).unwrap()))
+    .map(|(code, message)| relayed(serde_json::to_vec(&error_body(code, message)).unwrap()))
+    .map(|outcome| explain(outcome, CallSource::ChangeTerminal))
     .collect();
     let effect = EffectRef {
         incarnation: "00000000000000000000000000000001".into(),
         seq: 7,
     };
-    examples.extend([
-        relay_error(crate::forwarder::relayed_module_error_body(
-            br#"{"code":"invalid_argument","message":"limit must be positive"}"#.to_vec(),
-        )),
-        local_error(peer_session::end_outcome(
-            "module_error",
-            &crate::forwarder::relayed_module_error_body(
-                br#"{"code":"fed_busy","message":"try again later"}"#.to_vec(),
+    examples.extend(
+        [
+            (
+                relayed(crate::forwarder::relayed_module_error_body(
+                    br#"{"code":"invalid_argument","message":"limit must be positive"}"#.to_vec(),
+                )),
+                CallSource::ChangeTerminal,
             ),
-        )),
-        local_error(peer_session::end_outcome("session_closed", &[])),
-        relay_error(crate::forwarder::target_unavailable_error_body(None)),
-        relay_error(b"not an error body".to_vec()),
-        error_body(
-            "fed_not_sent",
-            &reexport::with_effect_suffix("recovery proved the call was not sent", &effect),
-        ),
-    ]);
+            (
+                peer_session::end_outcome(
+                    "module_error",
+                    &crate::forwarder::relayed_module_error_body(
+                        br#"{"code":"fed_busy","message":"try again later"}"#.to_vec(),
+                    ),
+                ),
+                CallSource::Watch,
+            ),
+            (
+                peer_session::end_outcome("session_closed", &[]),
+                CallSource::Watch,
+            ),
+            (
+                relayed(crate::forwarder::target_unavailable_error_body(None)),
+                CallSource::ChangeTerminal,
+            ),
+            (
+                relayed(b"not an error body".to_vec()),
+                CallSource::ChangeTerminal,
+            ),
+            (
+                HandlerOutcome::Error {
+                    code: "fed_not_sent".into(),
+                    message: reexport::with_effect_suffix(
+                        "recovery proved the call was not sent",
+                        &effect,
+                    ),
+                },
+                CallSource::ChangeTerminal,
+            ),
+        ]
+        .map(|(outcome, source)| explain(outcome, source)),
+    );
     examples
 }
 
@@ -463,7 +493,13 @@ async fn local_admission_and_examples_match_documented_local_outcomes() {
         assert_eq!(rows[code], class, "{code}: origin admission");
         assert!(examples.insert(code.to_owned(), body).is_none(), "{code}");
     }
-    for body in sample_error_bodies() {
+    let harness = Harness::new(&[]).await;
+    let handler = harness.provider_handler(30_000);
+    let relayed = sample_error_bodies(|outcome, source| {
+        recording_error(handler.explain_refusal(outcome, source), &handler.peer_fp)
+    });
+    harness.cleanup();
+    for body in relayed {
         let code = body["code"].as_str().unwrap().to_owned();
         assert!(examples.insert(code.clone(), body).is_none(), "{code}");
     }

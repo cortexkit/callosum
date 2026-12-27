@@ -378,17 +378,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "vectors/catalog-state-v1/catalog-list.replaced.reply.json",
     },
     "test-vectors/local-caller-outcomes-v2/README.md": {
-        "sha256": "38b1ea086ad6627995e75acbef67c54a1fca1c2e0bb6c47be42fd1ef51715737",
+        "sha256": "ede1ddde3c21356cccc1cad1d6a9e285039a1767914c795f479865955466a595",
         "source_repo": "callosum (local-caller-outcomes-v2 vectors)",
         "source_path": "test-vectors/local-caller-outcomes-v2/README.md",
     },
     "test-vectors/local-caller-outcomes-v2/SHA256SUMS": {
-        "sha256": "4c32091ddc73c9d046a81f86d1dde8b060022afefdc7723eb61a1f1c296d45fe",
+        "sha256": "a16679196ad21fed167c2fa960c36a605618a6feb6bb3e06bf587a3446fc7154",
         "source_repo": "callosum (local-caller-outcomes-v2 vectors)",
         "source_path": "test-vectors/local-caller-outcomes-v2/SHA256SUMS",
     },
     "test-vectors/local-caller-outcomes-v2/cases.json": {
-        "sha256": "c31850e4de402c6f741cfd965eab32b23eae45da385b2e900bae9e30dc8807a6",
+        "sha256": "73fc7cad0348ec920e2ec4f1d9fcec260b48148b3fd8e08d2d3703d46467c36d",
         "source_repo": "callosum (production-generated local-caller-outcomes-v2 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/local_caller_outcomes_tests.rs",
     },
