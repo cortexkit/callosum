@@ -388,6 +388,17 @@ impl SessionPreparation {
                     .map(str::to_owned),
                 )
                 .chain(
+                    (crate::presence::PRESENCE_WORDS_SERVED
+                        && crate::consent_key::approval_class_admits(
+                            self.admission
+                                .roster_entry()
+                                .and_then(|entry| entry.device_class),
+                            crate::presence::WATCH,
+                        ))
+                    .then_some(fed_core::session::FEATURE_PRESENCE_WORDS_V1)
+                    .map(str::to_owned),
+                )
+                .chain(
                     self.shared
                         .store
                         .share_ready()

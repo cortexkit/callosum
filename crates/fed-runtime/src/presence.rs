@@ -8,6 +8,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
+use cortexkit_causes::Text;
 use cortexkit_store::StoreError;
 use fed_core::approval_key::State as KeyState;
 use fed_core::identity::PublicKey;
@@ -63,6 +64,9 @@ const EXPIRED: &str = "fed_presence_expired";
 const ALREADY_ANSWERED: &str = "fed_presence_already_answered";
 const BAD_STATEMENT: &str = "fed_presence_bad_statement";
 const MAX_REVIEW_BYTES: usize = 65_536;
+const MAX_WORDS_BYTES: usize = 4096;
+const WORDS_RELAY_QUEUE_BYTES: usize =
+    MAX_REPLAY_NOTICES * (MAX_WORDS_BYTES + b",\"words\":".len());
 const MAX_ENCODED_REVIEW_BYTES: usize = (MAX_REVIEW_BYTES * 4).div_ceil(3);
 // Repeated header strings fit inside the canonical byte cap. Leave room for
 // transport-only fields, identity bindings, and JSON member names.
@@ -71,6 +75,8 @@ const REVIEW_RELAY_QUEUE_BYTES: usize =
     MAX_REPLAY_NOTICES * MAX_REVIEW_NOTICE_BYTES + REPLAYED_MARK.len();
 /// Keep manifest advertisement and review watch opt-in in step.
 pub const REVIEWS_ADVERTISED: bool = true;
+/// Keep the daemon manifest and federation hello in step until the SDK supplies words.
+pub const PRESENCE_WORDS_SERVED: bool = false;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WatchOptions {
@@ -79,20 +85,23 @@ pub(crate) struct WatchOptions {
     /// Send the time left with every request, and a mark after the replay.
     /// Never stored: it says how this watch is served, not what it may get.
     pub(crate) marks: bool,
+    /// Send display words if they fit this watch's body cap. Never stored.
+    pub(crate) words_cap: Option<u64>,
 }
 
-/// `marks_advertised` says whether this session's hello listed
-/// `presence-marks-v1`. Without it `marks` is an unknown member.
+/// `marks` and `words` are known only if our hello listed the respective feature.
 pub(crate) fn watch_params(
     params: &Value,
     peer_max_body_bytes: u64,
     marks_advertised: bool,
+    words_advertised: bool,
 ) -> WatchOptions {
     parse_watch_params(
         params,
         peer_max_body_bytes,
         REVIEWS_ADVERTISED,
         marks_advertised,
+        words_advertised,
     )
 }
 
@@ -101,6 +110,7 @@ fn parse_watch_params(
     cap: u64,
     reviews_advertised: bool,
     marks_advertised: bool,
+    words_advertised: bool,
 ) -> WatchOptions {
     let Some(fields) = params.as_object() else {
         return WatchOptions::default();
@@ -109,7 +119,8 @@ fn parse_watch_params(
         value != &Value::Bool(true)
             || !(name == "any_device"
                 || (reviews_advertised && name == "reviews")
-                || (marks_advertised && name == "marks"))
+                || (marks_advertised && name == "marks")
+                || (words_advertised && name == "words"))
     }) {
         return WatchOptions::default();
     }
@@ -117,6 +128,7 @@ fn parse_watch_params(
         any_device: fields.contains_key("any_device"),
         review_cap: fields.contains_key("reviews").then_some(cap),
         marks: fields.contains_key("marks"),
+        words_cap: fields.contains_key("words").then_some(cap),
     }
 }
 
@@ -229,6 +241,11 @@ struct RequestFields<'a> {
 }
 
 impl Request {
+    fn daemon_words(&self) -> Option<Value> {
+        // Read `words` from the daemon request variants when the SDK exposes it.
+        None
+    }
+
     fn from_review(request: PresenceReviewRequest) -> Option<Self> {
         match request {
             PresenceReviewRequest::Device(req) => Some(Self::DeviceReview(req)),
@@ -375,6 +392,22 @@ fn display_computer_name(name: &str) -> String {
         .collect()
 }
 
+fn validate_words(words: &Value) -> Result<(), &'static str> {
+    if serde_json::to_string(words)
+        .map_err(|_| "invalid_json")?
+        .len()
+        > MAX_WORDS_BYTES
+    {
+        return Err("too_large");
+    }
+    match Text::from_json(words) {
+        Ok(Text::Phrase(phrase)) if phrase.module.is_some() => Ok(()),
+        Ok(Text::Phrase(_)) => Err("missing_module"),
+        Ok(_) => Err("not_a_phrase"),
+        Err(_) => Err("invalid_phrase"),
+    }
+}
+
 #[derive(Serialize)]
 struct RequestNotice<'a> {
     request_id: &'a str,
@@ -382,6 +415,8 @@ struct RequestNotice<'a> {
     request_ref: Option<&'a str>,
     asked_by: &'a str,
     summary: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<&'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     summary_sha256: Option<&'a str>,
     expires_at_ms: u64,
@@ -444,6 +479,7 @@ impl End {
 
 struct Pending {
     request: Arc<Request>,
+    words: Option<Value>,
     request_ref: Option<String>,
     recipients: Recipients,
     digest: String,
@@ -520,6 +556,7 @@ impl Pending {
             request_ref: self.request_ref.as_deref(),
             asked_by: fields.asked_by,
             summary: fields.summary,
+            words: None,
             summary_sha256: review.is_none().then_some(&self.digest),
             expires_at_ms: fields.expires_at_ms,
             computer,
@@ -550,11 +587,19 @@ impl Pending {
         }
     }
 
-    /// The notice for one watch. A review's notice is the same with and
-    /// without `marks`.
-    fn notice_bytes(&self, computer: &str, owner: &CurrentPhone, marks: bool) -> Vec<u8> {
-        serde_json::to_vec(&self.notice(computer, owner, &owner.peer.fingerprint(), marks))
-            .expect("serialize presence notice")
+    fn notice_bytes(&self, computer: &str, owner: &CurrentPhone, options: WatchOptions) -> Vec<u8> {
+        let fingerprint = owner.peer.fingerprint();
+        let mut notice = self.notice(computer, owner, &fingerprint, options.marks);
+        if let (Some(cap), Some(words)) = (options.words_cap, &self.words) {
+            notice.words = Some(words);
+            let bytes = serde_json::to_vec(&notice).expect("serialize presence notice");
+            if bytes.len() as u64 <= cap {
+                return bytes;
+            }
+            // Display words must not stop an otherwise fitting notice.
+            notice.words = None;
+        }
+        serde_json::to_vec(&notice).expect("serialize presence notice")
     }
 
     fn remaining(&self) -> Duration {
@@ -698,13 +743,12 @@ impl State {
         });
     }
 
-    /// Send a notice to the device's watches. `bytes` builds it for a watch
-    /// with or without `marks`.
+    /// Send a notice to the device's watches with each watch's display options.
     fn send(
         &mut self,
         owner: &CurrentPhone,
         purpose: Purpose,
-        bytes: impl Fn(bool) -> Vec<u8>,
+        bytes: impl Fn(WatchOptions) -> Vec<u8>,
     ) -> bool {
         // A watch that has stopped taking notices must reconnect for a fresh
         // list; it cannot hold up the other watches of the same device.
@@ -716,7 +760,7 @@ impl State {
             if !watch.receives(owner, purpose) {
                 return true;
             }
-            let delivered = watch.sender.try_send(bytes(watch.options.marks)).is_ok();
+            let delivered = watch.sender.try_send(bytes(watch.options)).is_ok();
             sent |= delivered;
             delivered
         });
@@ -727,7 +771,7 @@ impl State {
         &mut self,
         owner: &CurrentPhone,
         request_id: &str,
-        bytes: impl Fn(bool) -> Vec<u8>,
+        bytes: impl Fn(WatchOptions) -> Vec<u8>,
     ) -> bool {
         let sent = self.send(owner, Purpose::AnyDevice, bytes);
         // A watch that could not take the notice is gone from the list now.
@@ -751,16 +795,27 @@ impl State {
             .any(|watch| !watch.sender.is_closed() && watch.fits_review(owner, bytes.len()))
     }
 
-    fn send_review(&mut self, owner: &CurrentPhone, request_id: &str, bytes: &[u8]) -> bool {
+    fn send_review(
+        &mut self,
+        owner: &CurrentPhone,
+        request_id: &str,
+        plain: &[u8],
+        with_words: impl Fn(WatchOptions) -> Vec<u8>,
+    ) -> bool {
         let mut sent = false;
         self.watches.retain_mut(|watch| {
             if watch.sender.is_closed() {
                 return false;
             }
-            if !watch.fits_review(owner, bytes.len()) {
+            if !watch.fits_review(owner, plain.len()) {
                 return true;
             }
-            if watch.sender.try_send(bytes.to_vec()).is_err() {
+            let bytes = if watch.options.words_cap.is_some() {
+                with_words(watch.options)
+            } else {
+                plain.to_vec()
+            };
+            if watch.sender.try_send(bytes).is_err() {
                 return false;
             }
             watch.sent.insert(request_id.to_owned());
@@ -1195,9 +1250,26 @@ impl PresenceRegistry {
 
     async fn request_inner(
         self: &Arc<Self>,
-        mut req: Request,
+        req: Request,
         cancel: CancellationToken,
     ) -> RequestResult {
+        let words = req.daemon_words();
+        self.request_with_words(req, words, cancel).await
+    }
+
+    async fn request_with_words(
+        self: &Arc<Self>,
+        mut req: Request,
+        words: Option<Value>,
+        cancel: CancellationToken,
+    ) -> RequestResult {
+        let words = words.filter(|words| match validate_words(words) {
+            Ok(()) => true,
+            Err(reason) => {
+                tracing::warn!(target: "presence", reason, "Ignoring malformed presence request words");
+                false
+            }
+        });
         if let Request::AnyDevice(req) = &mut req {
             req.computer_name = display_computer_name(&req.computer_name);
         }
@@ -1216,7 +1288,7 @@ impl PresenceRegistry {
         self.tasks.spawn(async move {
             let started = Instant::now();
             let req = Arc::new(req);
-            let result = registry.run_request(Arc::clone(&req), cancel).await;
+            let result = registry.run_request(Arc::clone(&req), words, cancel).await;
             let event = audit_event(&req, &result, started);
             // A review can be large; the audit row does not need it.
             drop(req);
@@ -1233,6 +1305,7 @@ impl PresenceRegistry {
     async fn run_request(
         self: &Arc<Self>,
         req: Arc<Request>,
+        words: Option<Value>,
         cancel: CancellationToken,
     ) -> RequestResult {
         let fields = req.fields();
@@ -1287,6 +1360,7 @@ impl PresenceRegistry {
                 ),
             },
             request: Arc::clone(&req),
+            words,
             request_ref: request_ref.clone(),
             recipients,
             deadline,
@@ -1553,11 +1627,11 @@ impl PresenceRegistry {
         let mut unreached_phones = Vec::new();
         match &pending.recipients {
             Recipients::Device(owner) => {
-                let bytes = pending.notice_bytes(&self.computer, owner, false);
-                if is_review
-                    && state.watched(owner, Purpose::Device)
-                    && !state.review_watched(owner, &bytes)
-                {
+                let notice = |options| pending.notice_bytes(&self.computer, owner, options);
+                let review_bytes = is_review.then(|| notice(WatchOptions::default()));
+                if review_bytes.as_ref().is_some_and(|bytes| {
+                    state.watched(owner, Purpose::Device) && !state.review_watched(owner, bytes)
+                }) {
                     return Err("review_unsupported");
                 }
                 if !state.watched(owner, purpose) {
@@ -1566,17 +1640,15 @@ impl PresenceRegistry {
                 if state.pending_for_peer(owner.peer) >= MAX_PENDING {
                     return Err("busy");
                 }
-                if is_review {
+                if let Some(bytes) = review_bytes {
                     if let Some(end) = pending.due() {
                         return Err(terminal_reason(end));
                     }
-                    if !state.send_review(owner, &id, &bytes) {
+                    if !state.send_review(owner, &id, &bytes, notice) {
                         return Err("not_connected");
                     }
                 } else {
-                    state.send(owner, purpose, |marks| {
-                        pending.notice_bytes(&self.computer, owner, marks)
-                    });
+                    state.send(owner, purpose, notice);
                 }
             }
             Recipients::AnyDevice(_) => {
@@ -1588,7 +1660,8 @@ impl PresenceRegistry {
                         peer: candidate.peer,
                         pairing_id: candidate.pairing_id.clone(),
                     };
-                    let bytes = pending.notice_bytes(&self.computer, &owner, false);
+                    let bytes =
+                        pending.notice_bytes(&self.computer, &owner, WatchOptions::default());
                     review_fits(candidate.review_cap, bytes.len())
                         || ((!candidate.phone || (self.release_proven)(candidate.peer))
                             && state.review_watched(&owner, &bytes))
@@ -1632,20 +1705,18 @@ impl PresenceRegistry {
                             let (opted_in, review_cap) = (candidate.opted_in, candidate.review_cap);
                             let binding = DeviceBinding::from(candidate);
                             let owner = &binding.owner;
+                            let notice =
+                                |options| pending.notice_bytes(&self.computer, owner, options);
                             let (can_alert, reached) = if is_review {
-                                let bytes = pending.notice_bytes(&self.computer, owner, false);
+                                let bytes = notice(WatchOptions::default());
                                 (
                                     review_fits(review_cap, bytes.len()),
-                                    current && state.send_review(owner, &id, &bytes),
+                                    current && state.send_review(owner, &id, &bytes, notice),
                                 )
                             } else {
                                 (
                                     opted_in,
-                                    opted_in
-                                        && current
-                                        && state.send_shared(owner, &id, |marks| {
-                                            pending.notice_bytes(&self.computer, owner, marks)
-                                        }),
+                                    opted_in && current && state.send_shared(owner, &id, notice),
                                 )
                             };
                             let alerted = phone && can_alert && !reached;
@@ -1816,7 +1887,7 @@ impl PresenceRegistry {
             if !watch.receives(&watch.owner, purpose) {
                 continue;
             }
-            let bytes = pending.notice_bytes(&self.computer, &watch.owner, options.marks);
+            let bytes = pending.notice_bytes(&self.computer, &watch.owner, options);
             let is_review = matches!(purpose, Purpose::Review(_));
             if is_review && !watch.fits_review(&watch.owner, bytes.len()) {
                 continue;
@@ -1860,6 +1931,7 @@ impl PresenceRegistry {
             id,
             receiver,
             reviews: options.review_cap.is_some(),
+            words: options.words_cap.is_some(),
         }))
     }
 
@@ -1938,7 +2010,9 @@ impl PresenceRegistry {
             let still_wanted = match request.request.purpose() {
                 Purpose::Review(_) => review_fits(
                     review_cap,
-                    request.notice_bytes(&self.computer, owner, false).len(),
+                    request
+                        .notice_bytes(&self.computer, owner, WatchOptions::default())
+                        .len(),
                 ),
                 _ => opted_in,
             };
@@ -2340,15 +2414,21 @@ struct Watch {
     id: u64,
     receiver: mpsc::Receiver<Vec<u8>>,
     reviews: bool,
+    words: bool,
 }
 
 #[async_trait::async_trait]
 impl ModuleWatch for Watch {
     fn relay_queue_bytes(&self) -> usize {
-        if self.reviews {
+        let base = if self.reviews {
             REVIEW_RELAY_QUEUE_BYTES
         } else {
             crate::subscription::RELAY_QUEUE_BYTES
+        };
+        base + if self.words {
+            WORDS_RELAY_QUEUE_BYTES
+        } else {
+            0
         }
     }
 

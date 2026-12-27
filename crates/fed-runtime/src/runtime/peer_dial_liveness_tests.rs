@@ -664,8 +664,10 @@ async fn hello_logging_raw_connection(
 }
 
 #[tokio::test]
-async fn hello_announces_presence_review_and_marks_for_phone_and_app() {
-    use fed_core::session::{FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_REVIEW_V1};
+async fn hello_announces_presence_features_for_phone_and_app() {
+    use fed_core::session::{
+        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_WORDS_V1,
+    };
 
     let fixture = hello_logging_fixture("presence-review-hello");
     let remote_key = Arc::new(fixture.peer_key);
@@ -698,10 +700,23 @@ async fn hello_announces_presence_review_and_marks_for_phone_and_app() {
         .expect("the hello exchange must finish");
         assert!(prepared.is_some(), "ordinary session for {class:?}");
         let offered = hello.unwrap().peer_offered_features;
-        for wanted in [FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_MARKS_V1] {
+        for (wanted, enabled) in [
+            (
+                FEATURE_PRESENCE_REVIEW_V1,
+                crate::presence::REVIEWS_ADVERTISED,
+            ),
+            (
+                FEATURE_PRESENCE_MARKS_V1,
+                crate::presence::REVIEWS_ADVERTISED,
+            ),
+            (
+                FEATURE_PRESENCE_WORDS_V1,
+                crate::presence::PRESENCE_WORDS_SERVED,
+            ),
+        ] {
             assert_eq!(
                 offered.iter().any(|feature| feature == wanted),
-                crate::presence::REVIEWS_ADVERTISED && offers_presence_watch,
+                enabled && offers_presence_watch,
                 "{wanted} announcement for {class:?}",
             );
         }
