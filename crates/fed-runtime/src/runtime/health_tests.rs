@@ -656,15 +656,26 @@ async fn a_health_check_that_fails_itself_is_not_ok() {
 #[tokio::test]
 async fn health_summary_names_newer_keys_seen_by_a_peer() {
     let health = Arc::new(HealthState::default());
-    health.identity_alerts().key_record_echoes.insert(
-        "fingerprint".into(),
-        ("peer".into(), BTreeMap::from([("seal_x25519".into(), 5)])),
-    );
-    assert_health_summary(
-        health.report_async().await,
-        HealthStatus::Degraded,
-        "A paired device last saw newer keys for this computer",
-    );
+    for (fingerprint, device) in [
+        ("1", Some(causes::target("1", Some("Laptop")))),
+        // With two, the reason names neither.
+        ("2", None),
+    ] {
+        health.identity_alerts().key_record_echoes.insert(
+            fingerprint.into(),
+            ("Laptop".into(), BTreeMap::from([("seal_x25519".into(), 5)])),
+        );
+        let mut report = health.report_async().await;
+        assert_eq!(
+            report.3.take().unwrap().first(),
+            &causes::older_data_here(device)
+        );
+        assert_health_summary(
+            report,
+            HealthStatus::Degraded,
+            "A paired device last saw newer keys for this computer",
+        );
+    }
 }
 
 #[tokio::test]

@@ -2042,7 +2042,16 @@ impl HealthState {
         drop(peers);
         // The first echo above what this machine can open is enough: it is
         // how a machine restored from an old backup learns it.
-        let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
+        let newer_keys_at = {
+            let alerts = self.identity_alerts();
+            let mut devices = alerts
+                .key_record_echoes
+                .iter()
+                .map(|(fingerprint, (name, _))| causes::target(fingerprint, Some(name)));
+            devices
+                .next()
+                .map(|first| devices.next().is_none().then_some(first))
+        };
         let audit_broken = crate::lock_poison::lock(&self.audit_chain_broken).is_some();
         let audit_unrecorded = self
             .audit_store()
@@ -2174,10 +2183,10 @@ impl HealthState {
                 }),
                 audit_unrecorded
                     .then(|| HealthReason::new(AUDIT_ROWS_UNRECORDED, causes::history_not_kept())),
-                key_record_echoed.then(|| {
+                newer_keys_at.map(|device| {
                     HealthReason::new(
                         "a paired device last saw newer keys for this computer",
-                        causes::older_data_here(),
+                        causes::older_data_here(device),
                     )
                 }),
                 bus_unreachable,

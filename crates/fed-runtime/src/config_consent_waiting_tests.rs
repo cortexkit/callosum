@@ -274,7 +274,8 @@ impl ModuleService for Approvals {
             "consent.request"
                 if self.refuses_texts.load(Ordering::SeqCst)
                     && (params.get("field_texts").is_some()
-                        || params.get("field_directions").is_some()) =>
+                        || params.get("field_directions").is_some()
+                        || params.get("changed_by").is_some()) =>
             {
                 Err(failure(Some("elicitation_invalid_request")))
             }
@@ -1318,11 +1319,126 @@ async fn display_texts_go_beside_the_plan_only_when_approvals_takes_them() {
 }
 
 #[tokio::test]
+async fn the_card_says_who_changed_a_setting_and_has_the_services_words() {
+    let setting = serde_json::to_value(&request().plan.changeset.fields[0]).unwrap();
+    let agent = |n: usize| format!("agent_{n:016x}");
+    let named = |n: usize| json!({"agent_id": agent(n), "by": "tool"});
+    let row = |rest: Value| {
+        let mut row = json!({
+            "module_id": setting["module_id"],
+            "path": setting["path"],
+            "project_id": setting["project_id"],
+        });
+        for (member, value) in rest.as_object().unwrap() {
+            row[member] = value.clone();
+        }
+        Some(json!([row]))
+    };
+    let five: Vec<Value> = (0..5).map(named).collect();
+    let command = json!([
+        {"agent_id": agent(1), "by": "command", "worker": true, "description": "Raise the\nwait"},
+        {"by": "command", "description": "x".repeat(201)},
+    ]);
+    let answers = json!([{"id": "decline", "label": "Undo"}, {"id": "approve", "label": "Keep"}]);
+    let note = json!("The changes are already in the file.");
+    let words = json!({"approve": "Keep", "decline": "Undo", "note": "The changes are already in the file."});
+    let cases = [
+        (
+            json!([named(1)]),
+            json!([{"authors": [0]}]),
+            row(json!({"authors": [named(1)]})),
+        ),
+        (
+            command,
+            json!([{"authors": [0, 1, 0], "others": true}]),
+            row(json!({"others": true, "authors": [
+                {"agent_id": agent(1), "by": "command", "worker": true, "description": "Raise the wait"},
+                {"by": "command", "description": format!("{}…", "x".repeat(199))},
+            ]})),
+        ),
+        // Whoever isn't named is somebody else, never left unsaid.
+        (
+            json!(five),
+            json!([{"authors": [0, 1, 2, 3, 4]}]),
+            row(json!({"authors": five[..4], "others": true})),
+        ),
+        (
+            json!([named(1)]),
+            json!([{"authors": [7]}]),
+            row(json!({"others": true})),
+        ),
+        (
+            json!([{"by": "By Hand!"}]),
+            json!([{"authors": [0]}]),
+            row(json!({"others": true})),
+        ),
+        (json!([]), json!([{}]), None),
+        (
+            json!([named(1)]),
+            json!([{"authors": [0]}, {"authors": [0]}]),
+            None,
+        ),
+        (json!(7), json!("of a later version"), None),
+    ];
+    for (authors, rows, filed) in cases {
+        for supported in [true, false] {
+            let fixture = Fixture::new();
+            fixture.approvals.support.lock().unwrap().authors = supported;
+            let mut body = waiting(&request());
+            body["authors"] = authors.clone();
+            body["field_authors"] = rows.clone();
+            body["answers"] = answers.clone();
+            body["note"] = note.clone();
+            let asked = fixture.start().serve(body, &CancellationToken::new());
+            fixture.approvals.called("consent.await", 1).await;
+            let filing = &fixture.approvals.calls("consent.request")[0];
+            assert_eq!(
+                filing.get("changed_by"),
+                filed.as_ref().filter(|_| supported),
+                "{authors} {rows}"
+            );
+            assert_eq!(
+                filing.get("answer_words"),
+                supported.then_some(&words),
+                "{authors} {rows}"
+            );
+            assert!(filing["config_plan"].get("changed_by").is_none());
+            fixture.approvals.decline(0);
+            assert_eq!(outcome(asked).await, "declined");
+        }
+    }
+    for (answers, note) in [
+        (json!([{"id": "approve", "label": "Keep"}]), note.clone()),
+        (answers.clone(), Value::Null),
+        (
+            json!([{"id": "decline", "label": "y".repeat(41)}, {"id": "approve", "label": "Keep"}]),
+            note,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.approvals.support.lock().unwrap().authors = true;
+        let mut body = serde_json::to_value(request()).unwrap();
+        body["answers"] = answers;
+        body["note"] = note;
+        let asked = fixture.start().serve(body, &CancellationToken::new());
+        fixture.approvals.called("consent.await", 1).await;
+        let filing = &fixture.approvals.calls("consent.request")[0];
+        assert!(
+            filing.get("answer_words").is_none(),
+            "all three or the usual words"
+        );
+        fixture.approvals.decline(0);
+        assert_eq!(outcome(asked).await, "declined");
+    }
+}
+
+#[tokio::test]
 async fn texts_that_approvals_refuses_do_not_cost_the_card() {
     let setting = serde_json::to_value(&request().plan.changeset.fields[0]).unwrap();
     for waits in [false, true] {
         let fixture = Fixture::new();
         fixture.approvals.support.lock().unwrap().texts = true;
+        fixture.approvals.support.lock().unwrap().authors = true;
         fixture
             .approvals
             .refuses_texts
@@ -1337,6 +1453,7 @@ async fn texts_that_approvals_refuses_do_not_cost_the_card() {
             "project_id": setting["project_id"],
             "direction": "loosens",
         }]);
+        body["field_authors"] = json!([{"others": true}]);
         let asked = fixture.start().serve(body, &CancellationToken::new());
         fixture.approvals.called("consent.await", 1).await;
         let mut filings = fixture.approvals.calls("consent.request");
@@ -1346,6 +1463,8 @@ async fn texts_that_approvals_refuses_do_not_cost_the_card() {
             .unwrap()
             .remove("field_directions");
         assert!(texts.is_some());
+        let authors = filings[0].as_object_mut().unwrap().remove("changed_by");
+        assert!(authors.is_some());
         assert_eq!(filings[0], filings[1]);
         fixture.approvals.decline(0);
         assert_eq!(outcome(asked).await, "declined");

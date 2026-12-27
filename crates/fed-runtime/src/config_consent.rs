@@ -56,7 +56,7 @@ use crate::subc::{CatalogClient, LocalManagementCall};
 
 #[path = "config_consent_waiting.rs"]
 mod waiting;
-use waiting::{remove_texts, RequestExtras, WaitingCards};
+use waiting::{remove_display, RequestExtras, WaitingCards};
 pub use waiting::{EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_REQUESTS};
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
@@ -90,6 +90,7 @@ const CINGULATE: &str = "cingulate";
 const LOCAL_CONFIG_PLAN_CAPABILITY: &str = "config-plan-local/v1";
 const CONFIG_PLAN_FILES_CAPABILITY: &str = "config-plan-files/v1";
 const CONFIG_PLAN_TEXTS_CAPABILITY: &str = "config-plan-texts/v1";
+const CONFIG_PLAN_AUTHORS_CAPABILITY: &str = "config-plan-authors/v1";
 const CONFIG_PLAN_NO_EXPIRY_CAPABILITY: &str = "config-plan-no-expiry/v1";
 const GET_BY_KEY_CAPABILITY: &str = "consent-get-by-key/v1";
 
@@ -200,6 +201,8 @@ pub struct ConfigPlanSupport {
     pub files: bool,
     /// It accepts `field_texts` and `field_directions` beside the plan.
     pub texts: bool,
+    /// It accepts `changed_by` and `answer_words` beside the plan.
+    pub authors: bool,
     /// It accepts a card without `expires_in_ms`.
     pub no_expiry: bool,
     /// Its `consent.get` finds a card by the `dedup_key` it was filed under.
@@ -276,11 +279,12 @@ impl ModuleService for ManagementService {
         if self.catalog.is_none() {
             return Some(ConfigPlanSupport::default());
         }
-        let [local_answers, files, texts, no_expiry, get_by_key] = self
+        let [local_answers, files, texts, authors, no_expiry, get_by_key] = self
             .provides([
                 LOCAL_CONFIG_PLAN_CAPABILITY,
                 CONFIG_PLAN_FILES_CAPABILITY,
                 CONFIG_PLAN_TEXTS_CAPABILITY,
+                CONFIG_PLAN_AUTHORS_CAPABILITY,
                 CONFIG_PLAN_NO_EXPIRY_CAPABILITY,
                 GET_BY_KEY_CAPABILITY,
             ])
@@ -289,6 +293,7 @@ impl ModuleService for ManagementService {
             local_answers,
             files,
             texts,
+            authors,
             no_expiry,
             get_by_key,
         })
@@ -500,7 +505,7 @@ impl ConsentHandler {
         let mut support = ConfigPlanSupport::default();
         let mut any_key = paired_key;
         let needs_support =
-            has_plan_facts(&request.plan.changeset.apply_plan) || !extras.texts.is_empty();
+            has_plan_facts(&request.plan.changeset.apply_plan) || extras.need_support();
         if local_candidate || (paired_key && needs_support) {
             support = match self.cingulate.config_plan_support().await {
                 Some(support) => support,
@@ -533,7 +538,7 @@ impl ConsentHandler {
         // Approvals returns the pending card for a repeated key. The key is
         // separate from the correlation, which only the binding may carry.
         params["dedup_key"] = json!(hex::encode(rand::random::<[u8; 16]>()));
-        extras.add_texts(&mut params, support);
+        extras.add_display(&mut params, &request, support);
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
         let mut filed = self.file_card(&params).await;
@@ -586,16 +591,16 @@ impl ConsentHandler {
 
     /// File the card once. A repeat of a filing whose reply was lost restarts
     /// the card's lifetime, so its times come from the filing that answered.
-    /// File the card. The texts beside the plan only help to read it, so if
-    /// Approvals refuses the form of a filing that has them, the card comes
-    /// without them.
+    /// File the card. What stands beside the plan only helps to read it, so if
+    /// Approvals refuses the form of a filing that has it, the card comes
+    /// without it.
     async fn file_card(&self, params: &Value) -> Result<FiledCard, FilingFailure> {
         let filed = self.file_card_once(params).await;
         if !matches!(filed, Err(FilingFailure::BadForm)) {
             return filed;
         }
         let mut plain = params.clone();
-        if !remove_texts(&mut plain) {
+        if !remove_display(&mut plain) {
             return filed;
         }
         tracing::info!(target: "consent", "filing the approval card again without its display texts");

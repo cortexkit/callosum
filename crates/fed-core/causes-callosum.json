@@ -381,7 +381,15 @@
     {
       "code": "older_data_here",
       "group": "other",
-      "about": "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again."
+      "about": "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again. `device` is there if it's exactly one.",
+      "values": [
+        {
+          "name": "device",
+          "type": "thing",
+          "of": "computer",
+          "optional": true
+        }
+      ]
     },
     {
       "code": "outcome_forgotten",

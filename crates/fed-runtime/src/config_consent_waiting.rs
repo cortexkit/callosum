@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use subc_client_rs::{CatalogUpdateError, ModuleHandle};
-use subc_protocol::consent::Digest;
+use subc_protocol::consent::{ConfigAuthorRow, ConfigPlanAuthor, ConsentAnswer, Digest};
 use tokio::sync::Notify;
 
 use super::*;
@@ -39,6 +39,12 @@ const UNCONFIRMED_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// The display texts are left out beyond this many bytes each.
 const MAX_TEXTS_LEN: usize = 32 * 1024;
 
+/// How many authors of one change the card names.
+const MAX_AUTHORS: usize = 4;
+
+/// How long the words of an agent about its command can be on the card.
+const MAX_DESCRIPTION_CHARS: usize = 200;
+
 const MAX_EARLY_REQUESTS: usize = 16;
 
 /// How long the card of a request that got an error, during the start or later, waits
@@ -48,20 +54,37 @@ const EARLY_KEPT: Duration = Duration::from_secs(600);
 /// The members with the display texts, in a request and in a filing.
 const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
 
+/// What a filing says about who changed the settings, and instead of the usual words
+/// for the two answers.
+const AUTHOR_MEMBERS: [&str; 2] = ["changed_by", "answer_words"];
+
 /// Everything that [`RequestExtras`] takes out of a request.
-const EXTRA_MEMBERS: [&str; 4] = ["waits", "replaces", TEXT_MEMBERS[0], TEXT_MEMBERS[1]];
+const EXTRA_MEMBERS: [&str; 8] = [
+    "waits",
+    "replaces",
+    TEXT_MEMBERS[0],
+    TEXT_MEMBERS[1],
+    "authors",
+    "field_authors",
+    "answers",
+    "note",
+];
 
 /// The members of a `consent/v1` request that stand beside the plan. They are read
 /// here and not by `ConsentRequest`, which can't read the request at all if one of them
-/// has an unknown form. A display text in a form from a newer daemon would then mean
-/// that nobody is asked.
+/// has an unknown form. A display text or an author in a form from a newer daemon would
+/// then mean that nobody is asked.
 #[derive(Default)]
 pub(super) struct RequestExtras {
     pub waits: bool,
     replaces: Option<Digest>,
     /// `field_texts` and `field_directions`: each changed setting in words, for
     /// Approvals. They aren't part of the plan or its digest.
-    pub texts: Vec<(&'static str, Value)>,
+    texts: Vec<(&'static str, Value)>,
+    authors: Vec<ConfigPlanAuthor>,
+    field_authors: Vec<ConfigAuthorRow>,
+    answers: Vec<ConsentAnswer>,
+    note: Option<String>,
 }
 
 impl RequestExtras {
@@ -90,24 +113,104 @@ impl RequestExtras {
             .filter(|(_, texts)| texts.is_array() && json_fits(texts, MAX_TEXTS_LEN).is_ok())
             .map(|(member, texts)| (member, texts.clone()))
             .collect();
+        fn known<T: serde::de::DeserializeOwned + Default>(body: &Value, member: &str) -> T {
+            body.get(member)
+                .and_then(|value| T::deserialize(value).ok())
+                .unwrap_or_default()
+        }
         Some(Self {
             waits,
             replaces,
             texts,
+            authors: known(body, "authors"),
+            field_authors: known(body, "field_authors"),
+            answers: known(body, "answers"),
+            note: known(body, "note"),
         })
     }
 
-    /// Put the display texts beside the plan if this Approvals takes them. Row by
-    /// row they belong to the plan's changed settings. Approvals refuses a filing
-    /// with a row for another setting, because the person would read one change
-    /// and sign another. So such a list is left out, and the card still comes.
-    pub(super) fn add_texts(&self, filing: &mut Value, support: ConfigPlanSupport) {
-        if !support.texts {
-            return;
-        }
+    /// Whether something here goes on the card only if Approvals takes it.
+    pub(super) fn need_support(&self) -> bool {
+        !self.texts.is_empty() || !self.field_authors.is_empty() || !self.answers.is_empty()
+    }
+
+    /// Put what helps to read the card beside the plan, as far as this Approvals
+    /// takes it. None of it is part of what a person approves.
+    pub(super) fn add_display(
+        &self,
+        filing: &mut Value,
+        request: &ConsentRequest,
+        support: ConfigPlanSupport,
+    ) {
         let Some(changes) = filing["config_plan"]["changes"].as_array().cloned() else {
             return;
         };
+        if support.texts {
+            self.add_texts(filing, &changes);
+        }
+        if support.authors {
+            let rows = self.changed_by(&changes);
+            if !rows.is_empty() {
+                filing[AUTHOR_MEMBERS[0]] = json!(rows);
+            }
+            let mut request = request.clone();
+            request.answers.clone_from(&self.answers);
+            request.note.clone_from(&self.note);
+            if let Some(words) = request.answer_words() {
+                filing[AUTHOR_MEMBERS[1]] = json!({
+                    "approve": words.approve,
+                    "decline": words.decline,
+                    "note": words.note,
+                });
+            }
+        }
+    }
+
+    /// Who changed the file of each change, by setting instead of by position. A
+    /// change about which nothing is known has no row.
+    fn changed_by(&self, changes: &[Value]) -> Vec<Value> {
+        if self.field_authors.len() != changes.len() {
+            return Vec::new();
+        }
+        self.field_authors
+            .iter()
+            .zip(changes)
+            .filter_map(|(row, change)| {
+                let mut positions = std::collections::BTreeSet::new();
+                let mut authors: Vec<Value> = row
+                    .authors
+                    .iter()
+                    .filter(|&&position| positions.insert(position))
+                    .filter_map(|&position| author_row(self.authors.get(position)?))
+                    .collect();
+                // Somebody whom the card has no room for is somebody else.
+                let others =
+                    row.others || authors.len() < positions.len() || authors.len() > MAX_AUTHORS;
+                authors.truncate(MAX_AUTHORS);
+                if authors.is_empty() && !others {
+                    return None;
+                }
+                let mut by = Map::new();
+                for member in ["module_id", "path", "project_id"] {
+                    if let Some(value) = change.get(member) {
+                        by.insert(member.into(), value.clone());
+                    }
+                }
+                if !authors.is_empty() {
+                    by.insert("authors".into(), json!(authors));
+                }
+                if others {
+                    by.insert("others".into(), json!(true));
+                }
+                Some(Value::Object(by))
+            })
+            .collect()
+    }
+
+    /// Row by row the display texts belong to the plan's changed settings. Approvals
+    /// refuses a filing with a row for another setting, because the person would read
+    /// one change and sign another. So such a list is left out, and the card still comes.
+    fn add_texts(&self, filing: &mut Value, changes: &[Value]) {
         let same_setting = |(row, change): (&Value, &Value)| {
             ["module_id", "path", "project_id"]
                 .iter()
@@ -115,7 +218,7 @@ impl RequestExtras {
         };
         for (member, texts) in &self.texts {
             if texts.as_array().is_some_and(|rows| {
-                rows.len() == changes.len() && rows.iter().zip(&changes).all(same_setting)
+                rows.len() == changes.len() && rows.iter().zip(changes).all(same_setting)
             }) {
                 filing[*member] = texts.clone();
             }
@@ -123,13 +226,48 @@ impl RequestExtras {
     }
 }
 
-/// Take the display texts out of a filing. `false` if it had none.
-pub(super) fn remove_texts(filing: &mut Value) -> bool {
+/// One author as the card has it: `None` for a way of changing that it has no word for.
+fn author_row(author: &ConfigPlanAuthor) -> Option<Value> {
+    let by = author.by.as_str();
+    if !(1..=32).contains(&by.len()) || !by.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        return None;
+    }
+    let mut row = json!({"by": by});
+    if let Some(agent_id) = &author.agent_id {
+        row["agent_id"] = json!(agent_id);
+    }
+    if author.worker {
+        row["worker"] = json!(true);
+    }
+    let words: Vec<&str> = author
+        .description
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let mut description = fed_core::pairing::display_safe(&words.join(" "));
+    if description.chars().count() > MAX_DESCRIPTION_CHARS {
+        description = description
+            .chars()
+            .take(MAX_DESCRIPTION_CHARS - 1)
+            .collect();
+        description.push('…');
+    }
+    if !description.is_empty() {
+        row["description"] = json!(description);
+    }
+    Some(row)
+}
+
+/// Take out of a filing what only helps to read it. `false` if it had none.
+pub(super) fn remove_display(filing: &mut Value) -> bool {
     let Some(members) = filing.as_object_mut() else {
         return false;
     };
     let before = members.len();
-    members.retain(|member, _| !TEXT_MEMBERS.contains(&member.as_str()));
+    members.retain(|member, _| {
+        !TEXT_MEMBERS.contains(&member.as_str()) && !AUTHOR_MEMBERS.contains(&member.as_str())
+    });
     members.len() != before
 }
 
@@ -812,7 +950,7 @@ impl ConsentHandler {
                 }
             })?;
         params["dedup_key"] = json!(card.dedup_key);
-        extras.add_texts(&mut params, support);
+        extras.add_display(&mut params, request, support);
         if !repeated {
             if !cards.save(&card).await {
                 return Err(ConsentReply::unavailable(

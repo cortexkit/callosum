@@ -1,4 +1,5 @@
-//! Structured explanations shared by the module and its client.
+//! The reasons that Connected Devices and its client library (`cortexkit-fed-client`) give for a
+//! refusal, a lost connection or a health state, as codes with values that an app can translate.
 
 pub use cortexkit_causes::{Cause, Causes, Started, Value, MAX_CAUSES};
 use cortexkit_causes::{Group, StaticCauseDefinition, StaticCauseList, StaticValueSpec, ValueType};
@@ -207,8 +208,13 @@ define_causes! {
         ], |cause| {
             cause.with_value("target", target)
         };
-    older_data_here() => OTHER,
-        "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again.";
+    older_data_here(device: Option<Value>) => OTHER,
+        "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again. `device` is there if it's exactly one.",
+        [
+            StaticValueSpec::thing("device", "computer").optional(),
+        ], |cause| {
+            with_optional(cause, "device", device)
+        };
     outcome_forgotten(target: Value) => OTHER,
         "The computer no longer knows how an earlier change ended.",
         [
@@ -566,7 +572,8 @@ mod tests {
             assert!(ended.started.is_none());
         }
         for definition in &CAUSES.to_list().causes {
-            let takes_device = definition.values.iter().any(|value| value.name == "device");
+            let takes_device = definition.code != "older_data_here"
+                && definition.values.iter().any(|value| value.name == "device");
             let named = asked_by(
                 Cause::new(definition.code.clone(), definition.group.clone()),
                 target("studio", None),
@@ -715,9 +722,9 @@ pub fn for_wire_code(
     Some(cause)
 }
 
-/// Names the computer that isn't allowed to do something. The reasons speak of "this device", and
-/// that's the one that shows them only if it asked itself. A phone can also get the reason from
-/// a computer that asked another one.
+/// Adds to a refusal which computer was refused. The sentences say "this device", which is right
+/// when the device that shows the sentence made the call. But a phone can also show a refusal
+/// that one computer got from another; then the sentence needs that computer's name.
 pub fn asked_by(cause: Cause, device: Value) -> Cause {
     match cause.code.as_str() {
         "not_allowed_there" | "too_many_unconfirmed" => cause.with_value("device", device),
