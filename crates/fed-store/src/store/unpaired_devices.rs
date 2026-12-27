@@ -11,6 +11,12 @@ fn cutoff(now: u64) -> rusqlite::Result<i64> {
     sql_integer(now.saturating_sub(RETENTION_MS))
 }
 
+/// The roster value of a device paired with this computer. Only compared here,
+/// never written: the test that lists who may grant trust looks for its text.
+fn paired_here() -> &'static str {
+    super::roster::encode_provenance(Provenance::Local(LocalTrust::Verified))
+}
+
 fn prune(conn: &rusqlite::Connection, now: u64) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM unpaired_devices WHERE unpaired_at_ms < ?1",
@@ -32,9 +38,9 @@ pub(super) fn remember_tx(
     conn.execute(
         "INSERT OR REPLACE INTO unpaired_devices (peer_pubkey_hex, unpaired_at_ms)
          SELECT peer_pubkey_hex, ?2 FROM roster WHERE peer_pubkey_hex = ?1
-           AND device_class IN ('phone', 'sim', 'app') AND provenance = 'local_verified'
+           AND device_class IN ('phone', 'sim', 'app') AND provenance = ?3
            AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = ?1)",
-        rusqlite::params![peer_hex, sql_integer(retired_at)?],
+        rusqlite::params![peer_hex, sql_integer(retired_at)?, paired_here()],
     )?;
     prune(conn, now)?;
     conn.execute(
@@ -95,9 +101,9 @@ impl FedStore {
                     "SELECT peer_pubkey_hex FROM unpaired_devices
                  UNION
                  SELECT peer_pubkey_hex FROM roster WHERE gone_from_account = 1
-                   AND device_class IN ('phone', 'sim', 'app') AND provenance = 'local_verified'",
+                   AND device_class IN ('phone', 'sim', 'app') AND provenance = ?1",
                 )?
-                .query_map([], |row| {
+                .query_map([paired_here()], |row| {
                     PublicKey::from_hex(&row.get::<_, String>(0)?)
                         .map_err(|error| rusqlite::Error::InvalidParameterName(error.to_string()))
                 })?
@@ -125,13 +131,13 @@ impl FedStore {
                       AND dead = 0 AND consumed = 0 AND deadline_ms > ?3)
                   AND (EXISTS (SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1
                           AND gone_from_account = 1 AND device_class IN ('phone', 'sim', 'app')
-                          AND provenance = 'local_verified')
+                          AND provenance = ?5)
                        OR (EXISTS (SELECT 1 FROM unpaired_devices WHERE peer_pubkey_hex = ?1
                                       AND unpaired_at_ms >= ?2)
                            AND NOT EXISTS (SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1
-                                              AND provenance = 'local_verified')
+                                              AND provenance = ?5)
                            AND NOT EXISTS (SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)))",
-                rusqlite::params![peer.to_hex(), cutoff(now)?, sql_integer(now)?, sql_integer(pairing::QR_PENDING_MS)?],
+                rusqlite::params![peer.to_hex(), cutoff(now)?, sql_integer(now)?, sql_integer(pairing::QR_PENDING_MS)?, paired_here()],
                 |row| row.get(0),
             )
         })

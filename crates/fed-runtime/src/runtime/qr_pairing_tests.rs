@@ -468,6 +468,8 @@ async fn remembered_direct_goodbyes_obey_the_first_message_budget_and_tombstones
             (socket, outcome)
         }
     };
+    // The settings' own listener loads this list when it starts; this one doesn't.
+    fixture.store.refresh_unpaired_devices(now_ms()).unwrap();
     let no_message_two = |outcome| {
         assert!(
             matches!(outcome, Err(fed_core::transport::TransportError::Io(error))
