@@ -515,12 +515,17 @@ impl serde::Serialize for HostRefusalCode {
     }
 }
 
-/// The not-ready reasons a peer may be told about, only alongside
-/// [`HostRefusalCode::ModuleWarming`].
+/// The reasons a peer may be told about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostRefusalReason {
+    /// Only with [`HostRefusalCode::ModuleWarming`].
     DeclaredNotReady,
+    /// Only with [`HostRefusalCode::ModuleWarming`].
     RequiredCapabilityUnprovided,
+    /// Only with [`HostRefusalCode::TargetUnavailable`]: the module's data is
+    /// being brought back from a backup, which can take hours, and the module
+    /// starts by itself after it.
+    Restoring,
 }
 
 impl HostRefusalReason {
@@ -529,6 +534,7 @@ impl HostRefusalReason {
         match self {
             Self::DeclaredNotReady => NotReadyReason::DECLARED_NOT_READY,
             Self::RequiredCapabilityUnprovided => NotReadyReason::REQUIRED_CAPABILITY_UNPROVIDED,
+            Self::Restoring => "restoring",
         }
     }
 }
@@ -10116,6 +10122,15 @@ mod tests {
                 vec!["some_future_reason"],
             ),
             ("not_a_route_open_refusal", None, Vec::new()),
+            (
+                "restoring_from_a_backup",
+                Some(subc_protocol::ErrorBody {
+                    code: "target_unavailable".to_string(),
+                    message: "secret-vault is being restored".to_string(),
+                    detail: Some(json!({ "reason": "restoring", "expected_back": false })),
+                }),
+                vec!["secret-vault", "expected_back"],
+            ),
         ]
     }
 
@@ -10163,7 +10178,7 @@ mod tests {
             .collect();
         assert_eq!(
             vectors.len(),
-            3,
+            4,
             "vector count is pinned so a truncated file fails loudly"
         );
         assert_eq!(vectors, generated_host_refusal_vectors());

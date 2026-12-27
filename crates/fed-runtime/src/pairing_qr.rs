@@ -154,7 +154,7 @@ fn failure(error: impl std::fmt::Display) -> CliError {
     CliError::new(1, error.to_string())
 }
 
-fn store_failure(error: crate::store::StoreError) -> CliError {
+fn store_failure(error: cortexkit_store::StoreError) -> CliError {
     match crate::store::qr_refusal_sentence(&error) {
         Some(sentence) => failure(sentence),
         None => failure(error),
