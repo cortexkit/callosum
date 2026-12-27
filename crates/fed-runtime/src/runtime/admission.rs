@@ -2327,21 +2327,23 @@ impl PeerAdmission {
         self.lock_state().roster_entry.clone()
     }
 
+    pub(super) fn unpaired_there(&self) -> bool {
+        self.health
+            .as_ref()
+            .is_some_and(|(health, peer, _)| health.unpaired_there(*peer))
+    }
+
     /// The goodbye for a device whose pairing ended for good, or `None`. Local
     /// callers keep getting the code of the closed gate. The removal has flags
     /// of its own, because a deleted row of an organization's device is
     /// published as `Suspended` and would look like a pause.
     pub(super) fn pairing_removal_bye(&self) -> Option<&'static str> {
         let state = self.lock_state();
-        let class = state
-            .roster_entry
-            .as_ref()
-            .and_then(|entry| entry.device_class);
         ((state.profile_pairing_removed || state.roster_pairing_removed)
-            && matches!(
-                class,
-                Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App)
-            ))
+            && state
+                .roster_entry
+                .as_ref()
+                .is_some_and(|entry| entry.device_class.is_some()))
         .then_some(RECIPIENT_TOMBSTONED_BYE)
     }
 

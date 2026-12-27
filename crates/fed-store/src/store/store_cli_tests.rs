@@ -516,15 +516,17 @@ fn unpaired_devices_migrate_from_an_older_store_and_prune_oldest() {
     assert!(!store.unpaired_device_candidates().contains(&expired));
     assert!(old.check(&conn, "fed").unwrap().can_serve());
 
-    let gone = peer_key();
-    pair(&path, gone, "phone");
-    assert!(!store.may_send_unpaired_goodbye(gone, now).unwrap());
-    conn.execute(
-        "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
-        [gone.to_hex()],
-    )
-    .unwrap();
-    store.refresh_unpaired_devices(now).unwrap();
-    assert!(store.unpaired_device_candidates().contains(&gone));
-    assert!(store.may_send_unpaired_goodbye(gone, now).unwrap());
+    for class in ["phone", "computer"] {
+        let gone = peer_key();
+        pair(&path, gone, class);
+        assert!(!store.may_send_unpaired_goodbye(gone, now).unwrap());
+        conn.execute(
+            "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+            [gone.to_hex()],
+        )
+        .unwrap();
+        store.refresh_unpaired_devices(now).unwrap();
+        assert!(store.unpaired_device_candidates().contains(&gone));
+        assert!(store.may_send_unpaired_goodbye(gone, now).unwrap());
+    }
 }

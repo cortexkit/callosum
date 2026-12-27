@@ -6,8 +6,10 @@ use cortexkit_fed_client::{
     AwayReason, ClientCoordinator, ClientStore, LeafDialConfig, LinkStatus, ReconnectingSession,
 };
 use fed_app_stdio::MemoryStore;
+use std::future::Future;
 use std::net::SocketAddr;
 use subc_client_rs::RouteCloseReason;
+use subc_protocol::session::HealthStatus;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -172,6 +174,10 @@ fn pair_device(path: &Path, computer: PublicKey, peer: PublicKey, class: DeviceC
         },
     )
     .unwrap();
+    confirm_device_pairing(path, peer, class);
+}
+
+fn confirm_device_pairing(path: &Path, peer: PublicKey, class: DeviceClass) {
     crate::store::rdv_cli_begin_pairing_ceremony(path, peer, unix_now_ms() + 60_000).unwrap();
     assert_eq!(
         crate::store::rdv_cli_confirm_pairing_ceremony_for_device(path, peer, None, class.as_str())
@@ -270,45 +276,260 @@ async fn offline_phone_hears_unpair_before_hello_and_after_module_restart() {
 }
 
 #[tokio::test]
-async fn a_managed_startup_computer_gets_no_message_two_after_unpairing() {
+async fn an_offline_computer_hears_it_was_unpaired_after_the_other_restarts() {
     let root = temp_dir("computer-unpair-pin");
     let path = root.join("store.db");
     let local = Arc::new(DeviceKeypair::generate().unwrap());
     let peer = Arc::new(DeviceKeypair::generate().unwrap());
     let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
     pair_device(&path, local.public(), peer.public(), DeviceClass::Computer);
-    let profile = configured(&store, local.public());
-    let instance = Instance::managed(Shared::for_test(local.clone(), profile, store, &root)).await;
-    let handshake = || async {
-        let mut stream = TcpStream::connect(instance.address).await.unwrap();
-        timeout(
-            LIMIT,
-            fed_core::transport::initiate(&mut stream, peer.clone(), local.public()),
-        )
-        .await
-        .unwrap()
+    let start = |store: Arc<FedStore>| {
+        let profile = configured(&store, local.public());
+        Instance::managed(Shared::for_test(local.clone(), profile, store, &root))
     };
-    assert!(handshake().await.is_ok());
+    let instance = start(store).await;
+    assert!(handshake(instance.address, &peer, local.public())
+        .await
+        .is_ok());
     unpair(&instance, &path, peer.public()).await;
     reload_devices(&instance).await;
-    assert!(
-        matches!(handshake().await, Err(fed_core::transport::TransportError::Io(error))
-        if error.kind() == std::io::ErrorKind::UnexpectedEof)
-    );
     instance.stop(&[]).await;
+
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let instance = start(store).await;
+    let (peer_root, peer_store) = computer_dial_store(&peer, local.public(), instance.address);
+    let remote = Instance::managed(Shared::for_test(
+        peer.clone(),
+        configured(&peer_store, peer.public()),
+        peer_store,
+        &peer_root,
+    ))
+    .await;
+    wait_for_removed_by(&remote, local.public()).await;
+
+    unpair(&remote, &peer_root.join("store.db"), local.public()).await;
+    reload_devices(&remote).await;
+    assert!(!remote.shared.health.unpaired_there(local.public()));
+    remote.stop(&[]).await;
+    instance.stop(&[]).await;
+    std::fs::remove_dir_all(peer_root).ok();
+    std::fs::remove_dir_all(root).ok();
+}
+
+async fn handshake(
+    address: SocketAddr,
+    key: &Arc<DeviceKeypair>,
+    remote: PublicKey,
+) -> Result<fed_core::transport::NoiseSession, fed_core::transport::TransportError> {
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    timeout(
+        LIMIT,
+        fed_core::transport::initiate(&mut stream, key.clone(), remote),
+    )
+    .await
+    .unwrap()
+}
+
+fn computer_dial_store(
+    key: &DeviceKeypair,
+    remote: PublicKey,
+    address: SocketAddr,
+) -> (PathBuf, Arc<FedStore>) {
+    let root = temp_dir("computer-unpair-dialer");
+    let path = root.join("store.db");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    pair_device(&path, key.public(), remote, DeviceClass::Computer);
+    crate::store::device_configuration_cli_write(&path, |config| {
+        config
+            .devices
+            .iter_mut()
+            .find(|peer| peer.public_key == remote)
+            .unwrap()
+            .address = Some(address.to_string());
+        Ok(())
+    })
+    .unwrap();
+    (root, store)
+}
+
+const UNPAIRED_BY_COMPUTER: &str = "A paired computer no longer accepts this one; pair them again";
+
+async fn wait_for_removed_by(instance: &Instance, peer: PublicKey) {
+    timeout(LIMIT, async {
+        while !instance.shared.health.unpaired_there(peer) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the receiving computer never recorded the goodbye");
+    assert_removed_by(instance, peer).await;
+}
+
+async fn assert_removed_by(instance: &Instance, peer: PublicKey) {
+    let (status, summary, _, causes) = instance.shared.health.report_async().await;
+    assert_eq!(status, HealthStatus::Ok, "{summary:?}");
+    assert_eq!(summary.as_deref(), Some(UNPAIRED_BY_COMPUTER));
+    let causes = serde_json::to_value(causes).unwrap();
+    assert_eq!(causes[0]["code"], "removed_by_computer", "{causes}");
+    assert!(causes.to_string().contains(&peer.fingerprint()), "{causes}");
+    assert!(instance
+        .shared
+        .store
+        .roster_entry(peer)
+        .unwrap()
+        .unwrap()
+        .effective_verified());
+}
+
+/// Bound an I/O wait with real time while the retry clock is held still.
+async fn wait_with_clock_held<T>(future: impl Future<Output = T>) -> T {
+    tokio::pin!(future);
+    let deadline = std::time::Instant::now() + LIMIT;
+    loop {
+        tokio::select! {
+            biased;
+            value = &mut future => return value,
+            () = tokio::task::yield_now() => assert!(std::time::Instant::now() < deadline,
+                "the expected I/O did not finish while the retry clock was held"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_connected_computer_remembers_the_unpair_across_redials_until_repaired() {
+    let root = temp_dir("computer-live-unpair");
+    let path = root.join("store.db");
+    let a = Arc::new(DeviceKeypair::generate().unwrap());
+    let b = Arc::new(DeviceKeypair::generate().unwrap());
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    pair_device(&path, a.public(), b.public(), DeviceClass::Computer);
+    let a_shared = || {
+        Shared::for_test(
+            a.clone(),
+            configured(&store, a.public()),
+            store.clone(),
+            &root,
+        )
+    };
+    let first = Instance::managed(a_shared()).await;
+    let address = first.address;
+    let (b_root, b_store) = computer_dial_store(&b, a.public(), address);
+    let second = Instance::managed(Shared::for_test(
+        b.clone(),
+        configured(&b_store, b.public()),
+        b_store.clone(),
+        &b_root,
+    ))
+    .await;
+    first.session_is_open(b.public()).await;
+    second.session_is_open(a.public()).await;
+
+    unpair(&first, &path, b.public()).await;
+    reload_devices(&first).await;
+    wait_for_removed_by(&second, a.public()).await;
+    first.stop(&[]).await;
+
+    // At A's old address tear down the TCP connection before Noise can finish.
+    // Advance the clock only between attempts; health must survive actual dials.
+    let refused = TcpListener::bind(address).await.unwrap();
+    tokio::time::pause();
+    let mut previous = None;
+    for _ in 0..3 {
+        let accepted = wait_with_clock_held(async {
+            let mut last_tick = std::time::Instant::now();
+            loop {
+                tokio::select! {
+                    result = refused.accept() => break result.unwrap().0,
+                    () = tokio::task::yield_now() => {
+                        if last_tick.elapsed() >= Duration::from_millis(5) {
+                            tokio::time::advance(Duration::from_secs(1)).await;
+                            last_tick = std::time::Instant::now();
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        let now = tokio::time::Instant::now();
+        if let Some(previous) = previous.replace(now) {
+            assert!(
+                now - previous >= TOMBSTONED_BACKOFF,
+                "the next dial came too soon"
+            );
+        }
+        drop(accepted);
+        assert_removed_by(&second, a.public()).await;
+    }
+    drop(refused);
+
+    pair_device(&path, a.public(), b.public(), DeviceClass::Computer);
+    let listener = TcpListener::bind(address).await.unwrap();
+    store.refresh_unpaired_devices(unix_now_ms()).unwrap();
+    assert!(!store.unpaired_device_candidates().contains(&b.public()));
+    confirm_device_pairing(&b_root.join("store.db"), a.public(), DeviceClass::Computer);
+    let publication = GrantPublisher::default();
+    publication.attach(&second.control);
+    wait_with_clock_held(async {
+        second.control.refresh_roster_from_store().await;
+        assert_eq!(
+            publication.publish_granted_peer(&b_store, a.public()).await,
+            GrantPublication::Published
+        );
+        assert!(!second.shared.health.unpaired_there(a.public()));
+    })
+    .await;
+    let repaired = Instance::listen(a_shared(), listener, None, |peer| tokio::spawn(peer.run()));
+    wait_with_clock_held(async {
+        while second.shared.health.peer_snapshot(a.public())["tunnel"] != "established" {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::time::resume();
+    assert_ne!(
+        second.shared.health.report_async().await.1.as_deref(),
+        Some(UNPAIRED_BY_COMPUTER)
+    );
+
+    let mut suspended = store.roster_entry(b.public()).unwrap().unwrap();
+    suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+    assert!(
+        repaired
+            .control
+            .apply_roster_change(b.public(), suspended)
+            .await
+    );
+    timeout(LIMIT, async {
+        let expected = format!(
+            "closed:{:?}",
+            CloseReason::PeerBye {
+                code: FED_SUSPENDED_BYE.into()
+            }
+        );
+        while second.shared.health.peer_snapshot(a.public())["transport_fault"] != expected {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("suspending the computer did not send fed_suspended");
+    assert!(!second.shared.health.unpaired_there(a.public()));
+    second.stop(&[]).await;
+    repaired.stop(&[]).await;
+    std::fs::remove_dir_all(b_root).ok();
     std::fs::remove_dir_all(root).ok();
 }
 
 const REMOVED: LinkStatus = LinkStatus::Away(AwayReason::RemovedByComputer);
 
-fn store_phone(root: &Path, store: &FedStore, phone: PublicKey) {
+fn store_removal_test_device(root: &Path, store: &FedStore, phone: PublicKey, class: DeviceClass) {
     use crate::store::{device_configuration_cli_write, PairedDevice, PermissionGroup};
 
     let path = root.join("store.db");
     let entry = store
         .roster_upsert(phone, RosterEntry::local(LocalTrust::Verified, 1))
         .unwrap();
-    crate::store::roster_cli_set_class(&path, phone, entry.roster_version, None, "phone").unwrap();
+    crate::store::roster_cli_set_class(&path, phone, entry.roster_version, None, class.as_str())
+        .unwrap();
     device_configuration_cli_write(&path, |state| {
         state.groups.insert(
             "allowed".into(),
@@ -366,17 +587,17 @@ enum Removal {
     AfterHello,
 }
 
-async fn phone_hears_removal(case: Removal) {
+async fn device_hears_removal(case: Removal, class: DeviceClass) {
     let root = temp_dir("phone-hears-removal");
     let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
     let computer = Arc::new(DeviceKeypair::generate().unwrap());
     let phone = Arc::new(DeviceKeypair::generate().unwrap());
     let key = phone.public();
-    store_phone(&root, &store, key);
+    store_removal_test_device(&root, &store, key, class);
     let profile = store
         .device_configuration()
         .unwrap()
-        .policy(computer.public(), |_| DeviceClass::Phone.exposure_class())
+        .policy(computer.public(), |_| class.exposure_class())
         .unwrap();
     let shared = Shared::for_test(Arc::clone(&computer), profile, Arc::clone(&store), &root);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -552,7 +773,7 @@ async fn phone_hears_removal(case: Removal) {
         // Pairing again opens a new link; shutting down the old link would
         // shut down its whole coordinator, rather than just dropping the link.
         drop(link);
-        store_phone(&root, &store, key);
+        store_removal_test_device(&root, &store, key, class);
         reload_phone_policy(&running).await;
         let repaired = library.reconnect_leaf(config).unwrap();
         timeout(LIMIT, repaired.session()).await.unwrap().unwrap();
@@ -570,22 +791,33 @@ async fn phone_hears_removal(case: Removal) {
 
 #[tokio::test]
 async fn a_phone_hears_that_it_was_unpaired() {
-    phone_hears_removal(Removal::ProfileFirst).await;
+    device_hears_removal(Removal::ProfileFirst, DeviceClass::Phone).await;
 }
 
 #[tokio::test]
 async fn a_phone_hears_that_it_was_unpaired_when_the_roster_drains_first() {
-    phone_hears_removal(Removal::RosterFirst).await;
+    device_hears_removal(Removal::RosterFirst, DeviceClass::Phone).await;
 }
 
 #[tokio::test]
 async fn a_phone_hears_that_it_was_unpaired_when_the_account_drops_it() {
-    phone_hears_removal(Removal::FromAccount).await;
+    device_hears_removal(Removal::FromAccount, DeviceClass::Phone).await;
 }
 
 #[tokio::test]
 async fn a_phone_hears_that_it_was_unpaired_after_hello_before_install() {
-    phone_hears_removal(Removal::AfterHello).await;
+    device_hears_removal(Removal::AfterHello, DeviceClass::Phone).await;
+}
+
+#[tokio::test]
+async fn a_computer_hears_that_it_was_unpaired_on_each_roster_path() {
+    for path in [
+        Removal::RosterFirst,
+        Removal::FromAccount,
+        Removal::AfterHello,
+    ] {
+        device_hears_removal(path, DeviceClass::Computer).await;
+    }
 }
 
 async fn next(link: &ReconnectingSession<MemoryStore>, seen: &LinkStatus) -> LinkStatus {

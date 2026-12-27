@@ -28,10 +28,11 @@ use crate::{
 #[path = "hello_exchange_tests.rs"]
 mod tests;
 
-/// What the peer's hello must offer beyond the ordinary rules.
+/// Which first frame the dialing side requires from its peer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PeerRequirement {
-    Nothing,
+    Ordinary,
+    LeafBridge,
     /// A serving cap for subscriptions, if they are negotiated.
     SubscriptionCap,
     /// The feature `share-v1`. Without it the dialing side sends nothing.
@@ -82,9 +83,12 @@ async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     require: PeerRequirement,
     deadline: Instant,
 ) -> Result<ExchangedHellos, HelloError> {
-    // An ordinary leaf may be hearing that its pairing ended while offline.
-    // The other session kinds still require a hello from the responder.
-    let may_hear_removal = require == PeerRequirement::SubscriptionCap;
+    // An ordinary dialer may be hearing that its pairing ended while offline.
+    // Share sessions and leaf bridges still require a responder hello.
+    let may_hear_removal = matches!(
+        require,
+        PeerRequirement::Ordinary | PeerRequirement::SubscriptionCap
+    );
     let first = read_first_frame(stream, noise, may_hear_removal, deadline)
         .await
         .map_err(|error| match error {

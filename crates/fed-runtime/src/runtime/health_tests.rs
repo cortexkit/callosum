@@ -960,10 +960,26 @@ async fn health_says_which_computers_unpaired_this_one() {
     );
     named(&causes, &peers[0]);
 
+    let follower = peers[1].1;
+    let failed = CloseReason::PeerBye {
+        code: FED_SUSPENDED_BYE.into(),
+    };
+    health.set_session_ended_for_peer(follower, peers[1].2, &failed);
+    health.set_gate_closed_for_peer(follower, peers[1].2, FED_SUSPENDED_BYE);
+    assert_eq!(health.report_async().await.0, HealthStatus::Ok);
+    assert!(health.peer_snapshot(follower)["transport_fault"].is_null());
+
     health.set_for_peer(peers[0].1, peers[0].2, "established");
     let (status, _, _, causes) = health.report_async().await;
     assert_eq!(status, HealthStatus::Ok);
     named(&causes, &peers[1]);
+
+    health.set_session_ended_for_peer(peers[0].1, peers[0].2, &failed);
+    let (status, _, _, causes) = health.report_async().await;
+    assert_eq!(status, HealthStatus::Degraded);
+    let causes = serde_json::to_value(causes).unwrap();
+    assert_eq!(causes[0]["code"], "device_link_failed", "{causes}");
+    assert_eq!(causes[1]["code"], "removed_by_computer", "{causes}");
 }
 
 /// A device removed from the account counts neither as unavailable nor as

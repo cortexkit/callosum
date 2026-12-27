@@ -523,7 +523,21 @@ impl SessionPreparation {
             Ok(negotiated) => negotiated,
             Err(AdmittedHelloError::NotAdmitted) => return None,
             Err(AdmittedHelloError::Hello(error)) => {
-                if matches!(error, fed_core::session::HelloError::Transport(_))
+                if matches!(&error, fed_core::session::HelloError::PeerBye { code }
+                    if code == RECIPIENT_TOMBSTONED_BYE)
+                    && self.admission.is_computer()
+                {
+                    self.shared.health.set_session_ended_for_peer(
+                        peer.public_key,
+                        &peer.name,
+                        &CloseReason::PeerBye {
+                            code: RECIPIENT_TOMBSTONED_BYE.into(),
+                        },
+                    );
+                } else if self.shared.health.unpaired_there(peer.public_key) {
+                    tracing::debug!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                        name = %peer.name, %error, "hello with a peer failed");
+                } else if matches!(error, fed_core::session::HelloError::Transport(_))
                     && self.admission.has_other_connection_for_hello_log()
                 {
                     tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
