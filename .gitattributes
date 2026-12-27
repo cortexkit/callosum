@@ -11,6 +11,9 @@ crates/fed-module/tests/fixtures/** -text
 # them byte for byte with the published samples, so they keep their LF bytes.
 crates/fed-core/data/** -text
 
+# A test compares the list of causes byte for byte with what the program writes.
+crates/fed-core/causes-callosum.json -text
+
 # The doctor helper validates the embedded manifest's exact canonical bytes.
 crates/fed-module/doctor-manifest.json -text
 
