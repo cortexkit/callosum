@@ -1,6 +1,6 @@
 //! Structured explanations shared by the module and its client.
 
-pub use cortexkit_causes::{Cause, Causes, Started, Value};
+pub use cortexkit_causes::{Cause, Causes, Started, Value, MAX_CAUSES};
 use cortexkit_causes::{Group, StaticCauseDefinition, StaticCauseList, StaticValueSpec, ValueType};
 
 macro_rules! define_causes {
@@ -382,5 +382,202 @@ mod tests {
         list.check().expect("valid Callosum causes");
         let published = include_str!("../causes-callosum.json");
         assert_eq!(list.to_json(), published);
+    }
+
+    #[test]
+    fn started_agrees_with_published_local_caller_classes() {
+        let file = include_str!("../../../test-vectors/local-caller-outcomes-v1/cases.json");
+        let records: serde_json::Value = serde_json::from_str(file).unwrap();
+        for case in records["cases"].as_array().unwrap() {
+            let error = &case["error"];
+            let code = error["code"].as_str().unwrap();
+            if !code.starts_with("fed_") {
+                continue;
+            }
+            let cause = for_wire_code(
+                code,
+                error.get("detail"),
+                CallSource::Unspecified,
+                Some(target("peer", None)),
+                Some("example-module"),
+                None,
+            );
+            if code == "fed_cancelled" {
+                assert!(cause.is_none());
+                continue;
+            }
+            let cause = cause.unwrap_or_else(|| panic!("missing explanation of {code}"));
+            CAUSES.to_list().allows(&cause).unwrap();
+            assert_eq!(
+                cause.started.as_ref().unwrap().as_str(),
+                if case["class"] == "never sent" {
+                    "no"
+                } else {
+                    "unknown"
+                },
+                "{code}"
+            );
+        }
+        for (code, expected) in [
+            ("fed_not_exposed", None),
+            ("fed_target_unavailable", Some("unknown")),
+        ] {
+            let explanation = |source| {
+                for_wire_code(
+                    code,
+                    None,
+                    source,
+                    Some(target("peer", None)),
+                    Some("module"),
+                    None,
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                explanation(CallSource::Watch)
+                    .started
+                    .as_ref()
+                    .map(Started::as_str),
+                expected
+            );
+            assert_eq!(
+                explanation(CallSource::UnaryTerminal)
+                    .started
+                    .unwrap()
+                    .as_str(),
+                "no"
+            );
+        }
+    }
+}
+
+/// Whether a peer's direct reply proves it did not dispatch a mutation.
+/// This does not classify watches, local transport failures, or recovery replies.
+pub fn ledgered_refusal_proves_never_ran(code: &str) -> bool {
+    matches!(
+        code,
+        "fed_not_exposed"
+            | "fed_unknown_module"
+            | "fed_bad_call"
+            | "fed_claim_unsupported"
+            | "fed_payload_not_accepted"
+            | "fed_payload_too_large"
+            | "fed_busy"
+            | "fed_duplicate_effect"
+            | "fed_ledger_full"
+            | "fed_not_ready"
+            | "fed_target_unavailable"
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum CallSource {
+    /// The error answers a unary call. `docs/fed-wire.md` §8.5 gives some codes
+    /// stronger guarantees here than they have on a watch.
+    UnaryTerminal,
+    Watch,
+    /// The response doesn't establish that it came from a unary call.
+    Unspecified,
+}
+
+/// Builds the shared explanation, but only when all required values are known.
+/// `most` is the declared limit at the refusal site, not parsed from a message.
+pub fn for_wire_code(
+    code: &str,
+    detail: Option<&serde_json::Value>,
+    source: CallSource,
+    target: Option<Value>,
+    part: Option<&str>,
+    most: Option<u64>,
+) -> Option<Cause> {
+    let since = detail
+        .and_then(|detail| detail.get("away_since_ms"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&n| n <= cortexkit_causes::MAX_SAFE_INTEGER);
+    let cause = match code {
+        "fed_peer_away" => computer_away(target?, since),
+        "fed_not_exposed" => not_allowed_there(target?),
+        "fed_unknown_module" => part_not_offered(target?, Value::thing(part?)),
+        "fed_not_ready" => still_starting(target?),
+        "fed_busy" | "fed_subscription_limit" | "fed_deferred_quota_full" => {
+            too_much_at_once(target?)
+        }
+        "fed_payload_too_large" => {
+            too_large(most.filter(|&n| n <= cortexkit_causes::MAX_SAFE_INTEGER))
+        }
+        "fed_body_too_large" => too_large(None),
+        "fed_ledger_full" => too_many_unconfirmed(target?),
+        "fed_effects_unsupported"
+        | "fed_subscription_unsupported"
+        | "fed_limits_unsupported"
+        | "fed_payload_not_accepted"
+        | "fed_link_not_quantum_safe"
+        | "fed_claim_unsupported" => computer_needs_update(target?),
+        "fed_target_unavailable" => part_not_answering(target?, Value::thing(part?)),
+        "fed_deadline" => no_answer_in_time(target?),
+        "fed_partition"
+        | "fed_session_closed"
+        | "fed_shutdown"
+        | "fed_dispatch_ambiguous"
+        | "fed_admission_fenced"
+        | "fed_subscription_ended" => connection_lost(target?),
+        "fed_not_sent" => not_sent(target?),
+        "fed_outcome_expired" | "fed_seq_fenced" => outcome_forgotten(target?),
+        "fed_tombstoned" | "fed_suspended" => target_left_account(target?),
+        "fed_not_authorized" => not_from_this_program(),
+        "fed_bad_call"
+        | "fed_bad_route"
+        | "fed_duplicate_effect"
+        | "fed_mutability_stale"
+        | "fed_claim_mismatch"
+        | "fed_not_deferrable"
+        | "fed_internal" => internal_fault(),
+        _ => return None,
+    };
+    let started = match code {
+        "fed_not_exposed" if matches!(source, CallSource::Watch) => {
+            return cause.check().ok().map(|()| cause)
+        }
+        "fed_not_exposed" | "fed_target_unavailable"
+            if !matches!(source, CallSource::UnaryTerminal) =>
+        {
+            Started::UNKNOWN
+        }
+        code if ledgered_refusal_proves_never_ran(code) => Started::NO,
+        // These codes prove the request was refused before dispatch or the
+        // origin later verified it did not dispatch. They aren't proofs drawn
+        // from a peer's direct reply to a mutation.
+        "fed_peer_away"
+        | "fed_subscription_limit"
+        | "fed_deferred_quota_full"
+        | "fed_effects_unsupported"
+        | "fed_subscription_unsupported"
+        | "fed_limits_unsupported"
+        | "fed_link_not_quantum_safe"
+        | "fed_not_sent"
+        | "fed_tombstoned"
+        | "fed_not_authorized"
+        | "fed_bad_route"
+        | "fed_mutability_stale"
+        | "fed_not_deferrable" => Started::NO,
+        _ => Started::UNKNOWN,
+    };
+    let cause = cause.with_started(started);
+    cause.check().ok()?;
+    Some(cause)
+}
+
+/// A computer's saved name is optional, even when the caller has one: drop it
+/// if it cannot be represented as a value rather than losing the explanation.
+pub fn target(id: &str, name: Option<&str>) -> Value {
+    match name {
+        Some(name)
+            if !name.is_empty()
+                && name.chars().count() <= cortexkit_causes::MAX_VALUE_TEXT_CHARS
+                && !name.chars().any(char::is_control) =>
+        {
+            Value::thing_named(id, name)
+        }
+        _ => Value::thing(id),
     }
 }

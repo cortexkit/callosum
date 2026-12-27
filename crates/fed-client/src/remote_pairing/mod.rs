@@ -115,6 +115,21 @@ impl std::fmt::Display for PairingStartError {
     }
 }
 
+impl PairingStartError {
+    /// Explains a refusal before the pairing attempt could be installed.
+    pub fn cause(
+        &self,
+        _target: Option<&crate::PairedComputer>,
+    ) -> Option<fed_core::causes::Cause> {
+        use fed_core::causes;
+        Some(match self {
+            Self::Busy => causes::pairing_busy(None),
+            Self::NotAdmitted => causes::no_way_to_computer(),
+            Self::OwnKey | Self::Entropy | Self::Stopped | Self::Store => causes::pairing_failed(),
+        })
+    }
+}
+
 impl std::error::Error for PairingStartError {}
 
 /// A terminal local or peer refusal; no peer pin was published.
@@ -142,6 +157,25 @@ pub enum PairingFailure {
     WrongTarget,
     /// The operating system did not provide a fresh nonce.
     Entropy,
+}
+
+impl PairingFailure {
+    /// Explains a failure using only the facts known to this end of the pairing.
+    pub fn cause(&self, target: Option<&crate::PairedComputer>) -> Option<fed_core::causes::Cause> {
+        use fed_core::causes;
+        Some(match self {
+            Self::ClassNotAllowed => causes::wrong_kind_of_device(),
+            Self::Declined => causes::pairing_declined("unknown"),
+            Self::Expired => causes::pairing_expired(),
+            Self::PeerRefused => causes::pairing_failed_there(target?.cause_target()),
+            Self::NotAdmitted => causes::device_changed(),
+            Self::Transport => causes::pairing_interrupted(),
+            Self::Provider(_) => causes::device_key_unusable(),
+            Self::Store | Self::Protocol | Self::WrongTarget | Self::Entropy => {
+                causes::pairing_failed()
+            }
+        })
+    }
 }
 
 /// Observable state of one ceremony. Only `Granted` means a pin is durable.

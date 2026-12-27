@@ -58,6 +58,7 @@ pub use coordinator::{
 pub use cortexkit_tls::proxy::{Provided as ProvidedProxy, ProxyError};
 pub use fed_core::app_version::{AppVersion, BadAppVersion};
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
+pub use fed_core::causes::Cause;
 pub use fed_core::cpair::MachineId;
 pub use fed_core::session::OlderSide;
 pub use internet::provide_proxy;
@@ -71,6 +72,7 @@ pub use origin::{
 };
 #[cfg(feature = "own-networks")]
 pub use own_networks::own_networks;
+pub use qr_pairing::PairedComputer;
 pub use recovery::{
     advance_watermark, follow_live_effect, pending_status_queries, reconcile_live_effect,
     reconcile_peer, route_status_reply, Asked, LiveFollowUp, LiveReconcile, PendingStatusQueries,

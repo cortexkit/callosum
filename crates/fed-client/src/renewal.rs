@@ -626,6 +626,21 @@ pub enum TerminalReason {
 }
 
 impl TerminalReason {
+    /// Explains the renewal failures covered by the Connected Devices list.
+    pub fn cause(
+        &self,
+        _target: Option<&crate::PairedComputer>,
+    ) -> Option<fed_core::causes::Cause> {
+        use fed_core::causes;
+        Some(match self {
+            Self::DeviceRemoved => causes::computer_removed(),
+            Self::Revoked | Self::SignatureInvalid => causes::sign_in_needed(),
+            Self::AccountDeleted => causes::account_deleted(),
+            Self::AppTooOld => causes::device_needs_update(),
+            Self::AccountNotActive | Self::OtherRefusal(_) | Self::Local(_) => return None,
+        })
+    }
+
     /// Interpret a rendezvous control or relay WebSocket close code.
     pub fn from_close_code(code: u16) -> Option<Self> {
         (code == 4011).then_some(Self::AccountDeleted)
