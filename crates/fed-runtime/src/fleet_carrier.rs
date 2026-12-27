@@ -15,6 +15,7 @@ mod returned_card;
 pub(crate) use returned_card::command_question;
 mod service_reads;
 mod settings;
+mod shown;
 mod status;
 
 use std::{
@@ -53,6 +54,7 @@ const TAP_CAPABILITY: &str = "fleet-guard-tap/v1";
 /// The capability of a guard that also takes grants and revokes which name only
 /// other computers, to list them. They count nowhere on this computer.
 const OTHERS_CAPABILITY: &str = "fleet-guard-others/v1";
+const SHOWN_CAPABILITY: &str = "fleet-guard-shown/v1";
 /// Reads the key book, too, to check signed answers on its cards. It needn't be
 /// a guard for that.
 const APPROVALS_MODULE: &str = "cingulate";
@@ -73,6 +75,7 @@ pub struct Guard {
     takes_taps: bool,
     /// Whether it also takes grants and revokes for other computers only.
     takes_others: bool,
+    takes_shown: bool,
 }
 
 impl Guard {
@@ -136,6 +139,7 @@ pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
                     ready: entry.ready,
                     takes_taps: provides(entry, TAP_CAPABILITY),
                     takes_others: provides(entry, OTHERS_CAPABILITY),
+                    takes_shown: provides(entry, SHOWN_CAPABILITY),
                     pin: RouteTargetPin {
                         incarnation: entry.incarnation.clone()?,
                         spawn: entry.spawn?,
@@ -379,6 +383,14 @@ struct Fence {
     answer: Option<Option<String>>,
 }
 
+#[derive(Clone)]
+struct GuardResync {
+    token: String,
+    request: Option<String>,
+    /// Two requests with the same name still start separate rounds of shown copies.
+    serial: u64,
+}
+
 pub struct FleetCarrier {
     store: Arc<FedStore>,
     machine: String,
@@ -422,7 +434,7 @@ pub struct FleetCarrier {
     broken_reads: Mutex<std::collections::BTreeSet<String>>,
     /// The newest name that each guard gave to a question for all its records,
     /// with the process that asked.
-    resyncs: Mutex<BTreeMap<String, (String, String)>>,
+    resyncs: Mutex<BTreeMap<String, GuardResync>>,
     /// Asks for a check of this computer's own lines.
     lines_wanted: tokio::sync::Notify,
     /// Asks for a check that the hub still holds every guard's records.
@@ -575,10 +587,21 @@ impl FleetCarrier {
     /// newest one had no name.
     fn name_resync(&self, guard: &Guard, name: Option<String>) {
         let mut resyncs = self.resyncs.lock().unwrap_or_else(|p| p.into_inner());
-        match name {
-            Some(name) => resyncs.insert(guard.module.clone(), (guard.token(), name)),
-            None => resyncs.remove(&guard.module),
-        };
+        if name.is_none() && !guard.takes_shown {
+            resyncs.remove(&guard.module);
+            return;
+        }
+        let serial = resyncs
+            .get(&guard.module)
+            .map_or(1, |old| old.serial.wrapping_add(1));
+        resyncs.insert(
+            guard.module.clone(),
+            GuardResync {
+                token: guard.token(),
+                request: name,
+                serial,
+            },
+        );
     }
 
     fn recut(&self) {

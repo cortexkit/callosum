@@ -5552,6 +5552,7 @@ Admit only `reserved:callosum` on your local management surface:
 | Operation and parameters | Result |
 | --- | --- |
 | `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. Revokes, denies and lifts come before grants, and a deny before its lift. A lift comes even if its deny isn't here yet, and again with the deny when that arrives. If a call goes unanswered, your deliveries pause for 5 seconds, doubling to 10 minutes while that lasts. |
+| `fleet.record_shown {container_b64url}` | `{}`. The original, locally unchecked grant container, for display only. Do not report a result or list it in `fleet.records_held`. See [Records that this computer can't check](#records-that-this-computer-cant-check). |
 | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, denies and lifts, preserving the original container bytes. Connected Devices puts back the ones that a hub has lost. |
 | `fleet.records_caught_up {through, fleet_id, request?}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes, denies, lifts and settings addressed here, and until no revoke or deny issued in your name is held for an unknown signer. Lifts have two exceptions, described below. Another guard's records don't hold yours up. On a computer that was removed from its account it isn't sent, and after the return it waits for the other computers ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). `request` is the name of your newest `callosum.fleet_resync` that this answers, and is absent if that had none. If the bucket is unreachable, keep restored fleet grants suspended. |
 
@@ -5599,6 +5600,44 @@ get the grants and revokes in your name that don't name this computer, with the 
   comes once the signer is.
 - Denies and lifts for other computers aren't sent, and in `fleet.records_held` you name
   only records for this computer.
+
+### Records that this computer can't check
+
+If your guard lists `fleet-guard-shown/v1` in `capabilities.provides`, it can get
+`fleet.record_shown` for a grant in its name even when this computer doesn't know
+the signer's key. This is a separate operation: **a shown grant allows nothing on
+this computer**, even if it names this computer. Keep it apart from checked grants.
+
+A shown grant must be well-formed and canonical, belong to the current group, and
+be under its own grant key. A listed computer that is paired here, other than this
+computer, must have reported `applied` or `applied_overridden` for exactly the same
+record id and digest, signed with a current key. Fleet-wide grants are refused by
+the grant verifier and are never shown. The grant's `deliver_until_ms` limits first
+application, not display: a permission that still counts elsewhere can be shown
+after that time. A checked copy under the same grant key takes precedence. A
+checked revoke that cancels the grant id suppresses all digests of that grant. No
+shown grants are sent to a computer outside its account.
+
+Use `callosum.fleet_record_status` for the state of the same id and digest. Show the
+grant under the other computers whose row says `applied` or `applied_overridden`,
+never under this computer. Names in the grant are unchecked: clean them before
+display, just as you clean names from a paired computer. A compromised paired
+computer can falsely claim that it accepted a grant that names itself; that claim
+still allows nothing here.
+
+Shown grants come after other deliveries and never hold up
+`fleet.records_caught_up`. A guard gets a shown copy once per module start and
+again after its `callosum.fleet_resync`. An error pauses only this operation for
+that guard for ten minutes. Each pass considers only the newest 256 eligible grants
+by `issued_at_ms`; keep at most the newest 256 shown copies yourself. If the signer
+becomes known and `fleet.record_deliver` brings the same id and digest, drop the
+shown copy and judge the delivery from scratch. Reports about shown copies are
+refused, and they do not belong in `fleet.records_held`.
+
+To take back a shown grant, use `callosum.fleet_revoke_sign` with scope `"fleet"`
+and the grant id. Follow the status for the other computer: `removed`, `expired`,
+`superseded` or a permanent refusal ends the copy. `unconfirmed` and
+`unverifiable` do not mean the grant ended.
 
 ### Operations your guard calls
 
@@ -6364,6 +6403,7 @@ the test-vector set that publishes them.
 | `returned-computer-card-v2` | The card of a returned computer has `words` beside its English texts if Approvals has `card-words/v1`, and a few of those are clearer. Everything else is as in `returned-computer-card-v1`. |
 | `returned-computer-card-v1` | A returned computer can [ask to use the permissions anyway](#use-the-permissions-without-waiting-for-the-others), or a direct caller can make the same checked decision with `callosum.shared_permissions_use`. After a yes the form of `fleet.records_caught_up` is unchanged; it can also be sent without a hub. |
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
+| `fleet-record-shown-v1`, `fleet-guard-shown/v1` | Opt-in `fleet.record_shown` gives the guard display-only grants with an unknown signer and a checked result from a paired computer named by the grant ([contract](#records-that-this-computer-cant-check), [samples](../test-vectors/fleet-record-shown-v1-pretag/README.md)). Without the capability, calls are unchanged. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v10-pretag` and `key-book-removed-v2-pretag` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |

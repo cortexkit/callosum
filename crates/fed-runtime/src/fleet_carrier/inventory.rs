@@ -6,11 +6,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 
-use cortexkit_fleet_records::{bucket_key, fingerprint, Computers, Context, Kind, Record, Refusal};
+use cortexkit_fleet_records::{
+    bucket_key, fingerprint, Cancel, Computers, Context, Grant, Kind, Record, Refusal,
+};
 use subc_protocol::fleet_settings::FleetDeliverRecord;
 
 use super::{
@@ -20,7 +22,7 @@ use super::{
         Meta, CLOCK_SKEW_MS, PERMISSIONS,
     },
     settings::{self, SettingDelivery, SettingsSweep},
-    BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
+    shown, BucketEntry, FleetCarrier, FleetLease, Guard, Guards, SETTING,
 };
 use crate::store::{FleetRemoval, SeenFleetContainer};
 
@@ -49,6 +51,8 @@ struct Checked {
     for_others: bool,
     /// Such a record whose signer's key this computer doesn't know, or not yet.
     others_signer_unknown: bool,
+    showable: Option<Grant>,
+    cancels_grants: Vec<String>,
     /// When a container from the future is worth checking again.
     recheck_at_ms: Option<u64>,
 }
@@ -63,8 +67,10 @@ struct CheckedRecord {
 }
 
 struct Slot {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     hash: String,
+    /// Kept removals and records remembered after a delete aren't live hub entries.
+    on_hub: bool,
     /// Whether a guard must answer this record before it is caught up.
     in_cut: bool,
     checked: Option<Checked>,
@@ -95,6 +101,8 @@ pub(super) struct Inventory {
     /// A record is on its way to a guard or the daemon. Its row has to last
     /// until the answer is stored, so nothing is pruned meanwhile.
     delivering: bool,
+    watching_hub: bool,
+    shown: BTreeMap<String, Arc<Mutex<shown::Lane>>>,
 }
 
 impl Inventory {
@@ -119,6 +127,7 @@ impl Inventory {
     pub(super) fn resume_without_hub(&mut self, lease: &FleetLease, kept: Vec<BucketEntry>) {
         if self.generation != lease.generation {
             self.slots.clear();
+            self.shown.clear();
             self.generation = lease.generation;
         }
         for entry in kept {
@@ -126,7 +135,9 @@ impl Inventory {
         }
         for slot in self.slots.values_mut().flatten() {
             slot.in_cut = true;
+            slot.on_hub = false;
         }
+        self.watching_hub = false;
         // The absence of a connection says nothing about which records left the hub.
         self.prune = false;
     }
@@ -155,6 +166,7 @@ impl Inventory {
         if self.generation != lease.generation {
             // A check names the fleet it was made for.
             known.clear();
+            self.shown.clear();
             self.generation = lease.generation;
         }
         for entry in entries {
@@ -169,19 +181,22 @@ impl Inventory {
                 Some(slots.swap_remove(index))
             });
             let mut slot = checked.unwrap_or(Slot {
-                bytes,
+                bytes: bytes.into(),
                 hash,
+                on_hub: true,
                 in_cut: true,
                 checked: None,
                 recorded: None,
                 kept: None,
             });
             slot.in_cut = true;
+            slot.on_hub = true;
             // The store can have had no room for one that isn't verified.
             slot.kept = slot.kept.filter(|verified| *verified);
             slots.push(slot);
         }
         self.prune = true;
+        self.watching_hub = true;
     }
 
     /// Follow one change after the cut.
@@ -193,6 +208,9 @@ impl Inventory {
             // would let anyone who can write the hub grow this map.
             if let Some(slots) = self.slots.get_mut(&entry.key) {
                 slots.retain(|slot| !setting && !slot.rejected());
+                for slot in slots.iter_mut() {
+                    slot.on_hub = false;
+                }
                 if slots.is_empty() {
                     self.slots.remove(&entry.key);
                 }
@@ -202,6 +220,10 @@ impl Inventory {
         };
         let hash = fingerprint(&bytes);
         let slots = self.slots.entry(entry.key).or_default();
+        // Keep earlier versions for conflict checks, not as live hub entries.
+        for slot in slots.iter_mut() {
+            slot.on_hub = slot.hash == hash;
+        }
         if slots.iter().any(|slot| slot.hash == hash) {
             if setting {
                 slots.retain(|slot| slot.hash == hash);
@@ -219,8 +241,9 @@ impl Inventory {
         }
         self.prune |= slots.len() != before;
         slots.push(Slot {
-            bytes,
+            bytes: bytes.into(),
             hash,
+            on_hub: true,
             in_cut,
             checked: None,
             recorded: None,
@@ -254,6 +277,7 @@ pub(super) struct Sweep {
     /// Grants and revokes for other computers only, for the guards that list
     /// them, in the same order. No guard waits for these.
     pub for_others: Vec<Delivery>,
+    pub shown: BTreeMap<String, shown::Batch>,
     pub settings: SettingsSweep,
     pub next_check: Duration,
     pub changed: bool,
@@ -374,7 +398,7 @@ impl FleetCarrier {
                 let delivery = |guard: &Guard| Delivery {
                     hash: slot.hash.clone(),
                     guard: guard.clone(),
-                    bytes: slot.bytes.clone(),
+                    bytes: slot.bytes.to_vec(),
                     record: record.canonical.clone(),
                     kind: record.kind,
                     for_others: checked.for_others,
@@ -434,8 +458,153 @@ impl FleetCarrier {
         }
         sweep.deliveries.sort_by_key(Delivery::order);
         sweep.for_others.sort_by_key(Delivery::order);
+        sweep.shown = self.select_shown(lease, guards, inventory);
         self.note_unknown_signers(unknown_signers);
         Ok(sweep)
+    }
+
+    fn select_shown(
+        &self,
+        lease: &FleetLease,
+        guards: &Guards,
+        inventory: &mut Inventory,
+    ) -> BTreeMap<String, shown::Batch> {
+        let can_show =
+            |guard: &Guard| guard.ready && guard.takes_shown && guard.kinds.contains(&Kind::Grant);
+        if !inventory.watching_hub {
+            return BTreeMap::new();
+        }
+        let (slots, lanes) = (&inventory.slots, &mut inventory.shown);
+        lanes.retain(|module, lane| {
+            if !guards.get(module).is_some_and(|guard| guard.takes_shown) {
+                return false;
+            }
+            lane.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .sent
+                .retain(|(key, digest)| {
+                    slots.get(key).is_some_and(|versions| {
+                        versions.iter().any(|slot| {
+                            slot.on_hub
+                                && match slot
+                                    .checked
+                                    .as_ref()
+                                    .and_then(|checked| checked.record.as_ref())
+                                {
+                                    Some(record) => record.digest == *digest,
+                                    None => decode_record(&slot.bytes)
+                                        .and_then(|record| record.canonical_digest().ok())
+                                        .is_some_and(|held| held == *digest),
+                                }
+                        })
+                    })
+                });
+            true
+        });
+        if !guards.values().any(can_show) {
+            return BTreeMap::new();
+        }
+        let resyncs = self
+            .resyncs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let checks = |slot: &Slot| {
+            slot.checked
+                .as_ref()
+                .expect("every slot was checked")
+                .outcome
+        };
+        let mut revoked = BTreeSet::new();
+        let mut candidates = BTreeMap::<_, Vec<_>>::new();
+        for (key, versions) in slots {
+            for slot in versions {
+                let checked = slot.checked.as_ref().expect("every slot was checked");
+                if slot.on_hub {
+                    revoked.extend(checked.cancels_grants.iter());
+                }
+            }
+            if versions.iter().any(|slot| {
+                checks(slot) == "deliver"
+                    || slot
+                        .checked
+                        .as_ref()
+                        .is_some_and(|checked| checked.for_others)
+            }) {
+                continue;
+            }
+            for slot in versions.iter().filter(|slot| slot.on_hub) {
+                let checked = slot.checked.as_ref().expect("every slot was checked");
+                if let Some(grant) = &checked.showable {
+                    if guards.get(&grant.issuer).is_some_and(can_show) {
+                        let record = checked.record.as_ref().expect("showable grant was checked");
+                        candidates.entry(grant.issuer.as_str()).or_default().push((
+                            grant,
+                            key,
+                            &record.digest,
+                            &slot.bytes,
+                        ));
+                    }
+                }
+            }
+        }
+        // One result snapshot for the pass; both this lane and status use the
+        // same binding and current-key verification.
+        let results = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        let mut offers = BTreeMap::new();
+        for guard in guards.values().filter(|guard| can_show(guard)) {
+            let start = shown::Start::of(guard, resyncs.get(&guard.module));
+            let lane = lanes.entry(guard.module.clone()).or_insert_with(|| {
+                Arc::new(Mutex::new(shown::Lane::new(shown::Start::of(
+                    guard,
+                    resyncs.get(&guard.module),
+                ))))
+            });
+            if lane.lock().unwrap_or_else(|p| p.into_inner()).start != start {
+                *lane = Arc::new(Mutex::new(shown::Lane::new(start)));
+            }
+            let state = lane.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut pending) = candidates.remove(guard.module.as_str()) else {
+                continue;
+            };
+            pending.sort_unstable_by(|a, b| {
+                (b.0.issued_at_ms, b.1, b.2).cmp(&(a.0.issued_at_ms, a.1, a.2))
+            });
+            let mut seen = BTreeSet::new();
+            let due = pending
+                .into_iter()
+                .filter(|(grant, key, digest, _)| {
+                    !revoked.contains(&grant.id)
+                        && seen.insert((*key, *digest))
+                        && shown::witnessed(
+                            lease,
+                            &inventory.book,
+                            &results,
+                            &self.machine,
+                            grant,
+                            digest,
+                        )
+                })
+                .take(shown::LIMIT)
+                .filter_map(|(_, key, digest, bytes)| {
+                    let binding = (key.clone(), digest.clone());
+                    (!state.sent.contains(&binding)).then(|| shown::Offer {
+                        binding,
+                        bytes: bytes.clone(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !due.is_empty() {
+                offers.insert(
+                    guard.module.clone(),
+                    shown::Batch {
+                        lane: lane.clone(),
+                        offers: due,
+                    },
+                );
+            }
+        }
+        offers
     }
 
     fn check(
@@ -468,6 +637,8 @@ impl FleetCarrier {
             removal: None,
             for_others: false,
             others_signer_unknown: false,
+            showable: None,
+            cancels_grants: Vec::new(),
             recheck_at_ms: None,
         };
         let Some(record) = record else {
@@ -500,6 +671,29 @@ impl FleetCarrier {
             && matches!(record.kind(), Kind::Grant | Kind::Revoke))
         .then(|| decide_for_named(lease, book, now, &self.machine, bytes, &record))
         .flatten();
+        let digest = fingerprint(&canonical);
+        let unknown = matches!(named, Some(Decision::Hold(Refusal::SignerUnknown)));
+        let shape = match &record {
+            Record::Grant(grant) if outcome == "signer_unknown" || unknown => {
+                Some(shown::check_unknown(grant, bytes, &digest, book, now))
+            }
+            _ => None,
+        };
+        let (showable, cancels_grants) = match record {
+            Record::Grant(ref grant) if shape == Some(Ok(())) => (Some(grant.clone()), Vec::new()),
+            Record::Revoke(ref revoke) if removal == Some(true) => (
+                None,
+                revoke
+                    .cancels
+                    .iter()
+                    .filter_map(|cancel| match cancel {
+                        Cancel::Grant { grant_id, .. } => Some(grant_id.clone()),
+                        Cancel::Subject { .. } => None,
+                    })
+                    .collect(),
+            ),
+            _ => (None, Vec::new()),
+        };
         Ok(Checked {
             outcome,
             rejected: false,
@@ -508,13 +702,16 @@ impl FleetCarrier {
             wire,
             removal,
             for_others: matches!(named, Some(Decision::Deliver(_))),
-            others_signer_unknown: matches!(named, Some(Decision::Hold(Refusal::SignerUnknown))),
+            others_signer_unknown: unknown,
+            showable,
+            cancels_grants,
             recheck_at_ms: (outcome == "issued_in_future"
+                || shape == Some(Err(Refusal::IssuedInFuture))
                 || matches!(named, Some(Decision::Hold(Refusal::IssuedInFuture))))
             .then(|| meta.issued_at_ms.saturating_sub(CLOCK_SKEW_MS)),
             record: Some(CheckedRecord {
                 id: meta.id.into(),
-                digest: fingerprint(&canonical),
+                digest,
                 issuer: meta.issuer.into(),
                 kind: record.kind(),
                 kind_name: meta.kind,

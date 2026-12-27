@@ -490,14 +490,31 @@ impl FleetCarrier {
             let digest = answer.record_digest.clone();
             let issuer = guard.module.clone();
             let token = incarnation.clone();
+            let takes_shown = guard.takes_shown;
             run_blocking("fleet report receipt", move || {
-                carrier
+                let receipt = carrier
                     .store
                     .fleet_record_for_report(&fleet, &id, &digest, &issuer, &token)
+                    .map_err(Error::backend)?;
+                // A guard restoring its checked records may be trusted to name
+                // what it held. A locally unverified grant is not one of them.
+                if receipt.is_none()
+                    && takes_shown
+                    && carrier
+                        .store
+                        .fleet_record_from_bucket(&fleet, &id, &digest)
+                        .map_err(Error::backend)?
+                        .is_some_and(|(record, outcome)| {
+                            outcome == "signer_unknown"
+                                && matches!(Record::decode(&record), Ok(Record::Grant(_)))
+                        })
+                {
+                    return Err(Error::denied());
+                }
+                Ok(receipt)
             })
             .await
-            .map_err(Error::backend)?
-            .map_err(Error::backend)?
+            .map_err(Error::backend)??
         };
         let record = if let Some(record) = local {
             record

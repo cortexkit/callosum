@@ -49,6 +49,8 @@ mod service_reads_tests;
 mod settings_samples_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
+#[path = "shown_tests.rs"]
+mod shown_tests;
 #[path = "status_vectors_tests.rs"]
 mod status_vectors_tests;
 #[path = "tap_devices_tests.rs"]
@@ -146,7 +148,7 @@ fn fleet_carrier_guard_registry_uses_live_nonce_verified_spawns() {
 }
 
 #[test]
-fn a_guard_gets_second_keys_and_others_records_only_if_its_live_registration_asks() {
+fn a_guard_gets_second_keys_and_display_copies_only_if_its_live_registration_asks() {
     let entry = |module: &str, provides: &[&str]| {
         let declaration = json!({"kinds":[GRANT]});
         let mut entry = CatalogEntry::new(module, vec![], vec![])
@@ -166,11 +168,16 @@ fn a_guard_gets_second_keys_and_others_records_only_if_its_live_registration_ask
         entry("with", &["other/v1", "fleet-guard-tap/v1"]),
         entry("without", &["fleet-guard-tap/v2"]),
         entry("lists", &["fleet-guard-others/v1"]),
+        entry("shows", &["fleet-guard-shown/v1"]),
     ]);
     let takes = |name: &str| (guards[name].takes_taps, guards[name].takes_others);
     assert_eq!(takes("with"), (true, false));
     assert_eq!(takes("without"), (false, false));
     assert_eq!(takes("lists"), (false, true));
+    assert_eq!(takes("shows"), (false, false));
+    for (name, guard) in &guards {
+        assert_eq!(guard.takes_shown, name == "shows");
+    }
 
     let mut approvals = entry("cingulate", &["fleet-guard-tap/v1"]);
     approvals.role_declarations.clear();
@@ -503,6 +510,7 @@ impl Fixture {
             ready: true,
             takes_taps: false,
             takes_others: false,
+            takes_shown: false,
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
