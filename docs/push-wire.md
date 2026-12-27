@@ -3206,6 +3206,45 @@ CALLOSUM_OPERATOR_TEST_DAEMON="$(realpath ../subconscious/target/debug/ck-subc-u
 If `CARGO_TARGET_DIR` is set, use the actual daemon artifact path instead. Run
 without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 
+## The account's devices: `callosum.account_devices_read`
+
+This local query takes exactly `{}`. It checks that the daemon identified the
+caller as direct before checking params. Other callers get `fed_not_authorized`;
+direct callers with any other params get `fed_bad_request`. The operation is never
+federated and does not need the pairing hub. It reads the local store without
+asking the account service.
+
+The reply names this computer's currently selected account (`account_id`, 26
+characters), whether the account service is connected now (`live`), and a
+nonempty `devices` array sorted by `account_device`. When present, `as_of_ms` is
+the Unix millisecond time when this process last applied a signed list or list
+change for the account. This time is kept only in memory; losing the connection
+does not erase it, but a restart does. A cached verified list can be read with
+`live: false`.
+
+- `account_device` is the device's X25519 public key (64 lowercase hex characters).
+- `name`, when known, is the display-filtered account name. This computer falls
+  back to its system name if it has no displayable account name.
+- `kind` is `computer` if the signed registry row advertises `fed-serve`, or if
+  the row describes this computer. Otherwise it is `other`.
+- `platform` is included when known. `this_computer` is always a boolean and
+  identifies this computer's row, which is included even if the list didn't name
+  it. Removed and revoked peers don't appear.
+- `online` is the account service's report on the current connection, absent
+  when unknown. `last_seen_ms` is included only for a known offline device with
+  a nonzero, JSON-safe Unix millisecond time, as in the pairing-candidate read.
+- `machine_id` (32 lowercase hex characters) is this computer's recorded id or
+  the id bound in another device's local roster row at pairing. A session's
+  unpaired claim is not a binding. Unknown ids are omitted.
+
+Optional members are omitted, never `null`. With no selected sign-in the
+operation refuses with `fed_not_ready` and `detail.reason: "not_in_account"`.
+With a sign-in but no verified list for that account and signing key it refuses
+with `fed_not_ready` and `detail.reason: "no_device_list"`. An unreadable store
+is `fed_target_unavailable`.
+
+Samples: [`account-devices-v1`](../test-vectors/account-devices-v1/README.md).
+
 ## Local computer pairing: `callosum.pairing_candidates_read`, `callosum.pairing_candidates_watch`, `callosum.unpair`
 
 These operations require the daemon-stamped `Principal::Direct`; module,
@@ -4241,6 +4280,7 @@ it.
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_cancel` | Direct caller (`ck` terminal app, desktop app), no prompt | Never federated |
+| `callosum.account_devices_read` | Direct caller | Never federated |
 | `callosum.pairing_candidates_read` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_candidates_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |
@@ -6176,4 +6216,5 @@ the test-vector set that publishes them.
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
 | `fleet-status-for-guards-v1`, `fleet-record-status-guards/v1` | A nonce-verified `fleet-guard/v1` module may call `callosum.fleet_record_status` and `callosum.fleet_record_status_watch` for records it issued ([Status for clients](#status-for-clients), [samples](../test-vectors/fleet-status-for-guards-v1/README.md)). Another issuer's record, or one whose issuer can't be determined, is `{id, digest, known: false}` and causes no watch notice. Approvals and direct callers keep their replies byte for byte. Both operations stay never federated. |
 | `replacement/v1` | Added `callosum.replacement_read`, `callosum.replacement_watch` and `callosum.replacement_keep` ([Whether this computer was replaced](#whether-this-computer-was-replaced), [samples](../test-vectors/replacement-v1/README.md)): a removed computer that learned it was replaced by another of its computers serves and keeps that state locally, never federated. |
+| `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |

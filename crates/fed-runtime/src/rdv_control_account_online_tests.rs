@@ -199,6 +199,22 @@ impl Setup {
         serde_json::from_slice(&body).unwrap()
     }
 
+    async fn read_account_devices(&self) -> Value {
+        let subc_client_rs::HandlerOutcome::Response(body) =
+            crate::account_devices_read::handle_value(
+                Some(self.shared.store.clone()),
+                &self.shared.health,
+                Some(&Principal::Direct),
+                &json!({"method": crate::ACCOUNT_DEVICES_READ_OPERATION, "params": {}}),
+                || Some("Test system".into()),
+            )
+            .await
+        else {
+            panic!("the account inventory was refused")
+        };
+        serde_json::from_slice(&body).unwrap()
+    }
+
     fn known(&self) -> HashMap<PublicKey, crate::account_online::Report> {
         let store = &self.shared.store;
         let binding = store.qr_account_binding().unwrap();
@@ -234,6 +250,9 @@ fn connection_states(reply: &Value) -> Value {
 #[tokio::test]
 async fn account_online_follows_single_changes_and_ends_with_the_connection() {
     let mut setup = Setup::new("account-online-changes").await;
+    let own = setup.shared.keypair.public();
+    setup.shared.store.record_public_key(own, None).unwrap();
+    let before_snapshot = unix_now_ms();
     setup.device_list(vec![
         seen(desk(), "Desk", true, 4),
         seen(lamp(), "Lamp", false, 5),
@@ -241,7 +260,29 @@ async fn account_online_follows_single_changes_and_ends_with_the_connection() {
     setup
         .notice(json!({"Desk": {"online": true}, "Lamp": {"online": false, "last_seen_ms": 5}}))
         .await;
+    let inventory = setup.read_account_devices().await;
+    let snapshot_at = inventory["as_of_ms"].as_u64().unwrap();
+    assert!((before_snapshot..=unix_now_ms()).contains(&snapshot_at));
+    assert_eq!(inventory["live"], true);
+    assert!(inventory["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|device| {
+            device["account_device"] == own.to_hex()
+                && device["name"] == "Test system"
+                && device["kind"] == "computer"
+                && device["this_computer"] == true
+        }));
 
+    // The clock has millisecond resolution; send the delta in a later tick.
+    timeout(Duration::from_secs(30), async {
+        while unix_now_ms() <= snapshot_at {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     setup.change(RegistryChange::Offline, seen(desk(), "Desk", false, 7));
     setup
         .notice(json!({
@@ -249,6 +290,10 @@ async fn account_online_follows_single_changes_and_ends_with_the_connection() {
             "Lamp": {"online": false, "last_seen_ms": 5},
         }))
         .await;
+    let delta_at = setup.read_account_devices().await["as_of_ms"]
+        .as_u64()
+        .unwrap();
+    assert!((snapshot_at + 1..=unix_now_ms()).contains(&delta_at));
     setup.change(RegistryChange::Online, seen(lamp(), "Lamp", true, 8));
     setup
         .notice(json!({"Desk": {"online": false, "last_seen_ms": 7}, "Lamp": {"online": true}}))
@@ -265,11 +310,21 @@ async fn account_online_follows_single_changes_and_ends_with_the_connection() {
     })
     .await
     .expect("nothing may stay known about a removed device");
+    let before_disconnect = setup.read_account_devices().await;
+    assert!(before_disconnect["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|device| device["account_device"] != desk().to_hex()));
 
     assert!(setup.steps.send(Step::Disconnect).is_ok());
     setup.notice(json!({"Lamp": {}})).await;
     setup.connection().await;
     assert_eq!(connection_states(&setup.read().await), json!({"Lamp": {}}));
+    assert_eq!(
+        setup.read_account_devices().await["as_of_ms"],
+        before_disconnect["as_of_ms"]
+    );
 
     // The new connection's list decides, not what was known before.
     setup.device_list(vec![seen(lamp(), "Lamp", false, 9)]);
@@ -384,8 +439,8 @@ async fn account_online_of_a_former_account_is_never_shown() {
 #[test]
 fn account_online_never_mixes_two_accounts() {
     let online = crate::account_online::AccountOnline::default();
-    online.replace(Some("first"), &[seen(desk(), "Desk", true, 4)]);
-    online.update(Some("second"), &seen(lamp(), "Lamp", true, 5));
+    online.replace(Some("first"), &[seen(desk(), "Desk", true, 4)], 10);
+    online.update(Some("second"), &seen(lamp(), "Lamp", true, 5), 11);
     assert!(online.of_account(Some("first")).is_empty());
     assert!(online.of_account(None).is_empty());
     let second = online.of_account(Some("second"));

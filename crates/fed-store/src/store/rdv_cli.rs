@@ -454,6 +454,10 @@ pub struct RegistryAccountDevice {
     pub name: Option<String>,
     pub platform: String,
     pub this_computer: bool,
+    pub serves: bool,
+    /// The machine id in the running module's inventory: local identity for
+    /// self, the pairing-bound roster identity for peers.
+    pub machine_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +467,9 @@ pub struct RegistryAccountDeviceList {
     /// False until a verified signed list for the selected credential's account
     /// and signing key is held; `devices` is then empty.
     pub synced: bool,
+    /// The account and signing-key binding of the verified list, if held.
+    pub binding: Option<String>,
+    pub account_id: Option<String>,
     pub devices: Vec<RegistryAccountDevice>,
 }
 
@@ -474,36 +481,76 @@ pub struct RegistryAccountDeviceList {
 pub fn rdv_cli_registry_account_devices(
     path: &Path,
 ) -> Result<RegistryAccountDeviceList, StoreError> {
+    read_registry_account_devices(path, false)
+}
+
+impl FedStore {
+    /// The verified account inventory, including this computer even if an
+    /// older list didn't name it.
+    pub fn registry_account_devices(&self) -> Result<RegistryAccountDeviceList, StoreError> {
+        read_registry_account_devices(&self.database_path, true)
+    }
+}
+
+fn read_registry_account_devices(
+    path: &Path,
+    inventory: bool,
+) -> Result<RegistryAccountDeviceList, StoreError> {
     let mut conn = open_daemon_migrated_store_read_only(path)?;
-    let has_own_name_table = table_has_column(&conn, "rdv_own_registry_name", "name")?;
     let snapshot = conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(|e| StoreError::Backend(format!("begin account device list read: {e}")))?;
+    let has_own_name_table = table_has_column(&snapshot, "rdv_own_registry_name", "name")?;
+    // The CLI can read a store still served by an older Connected Devices.
+    let capabilities = if table_has_column(&snapshot, "rdv_registry_platform", "capabilities")? {
+        "p.capabilities"
+    } else {
+        "NULL"
+    };
+    let own_machine_id = if table_has_column(&snapshot, "fed_identity", "machine_id")? {
+        "machine_id"
+    } else {
+        "NULL"
+    };
     let read = (|| -> rusqlite::Result<RegistryAccountDeviceList> {
-        let signed_in = pairing::selected_binding(&snapshot)?.is_some();
-        let synced = pairing::bound(&snapshot)?;
-        if !signed_in || !synced {
-            return Ok(RegistryAccountDeviceList {
-                signed_in,
-                synced,
-                devices: Vec::new(),
-            });
-        }
-        let binding: String = snapshot.query_row(
-            "SELECT binding FROM qr_account_snapshot WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        let own_key_hex: Option<String> = snapshot
+        let selected = pairing::selected_binding(&snapshot)?;
+        let bound = snapshot
             .query_row(
-                "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+                "SELECT binding FROM qr_account_snapshot WHERE id = 1",
                 [],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
             .optional()?;
-        let own_key = own_key_hex
-            .as_deref()
-            .and_then(|hex| PublicKey::from_hex(hex).ok());
+        let binding = bound.filter(|binding| selected.as_ref() == Some(binding));
+        let Some(binding) = binding else {
+            return Ok(RegistryAccountDeviceList {
+                signed_in: selected.is_some(),
+                synced: false,
+                binding: None,
+                account_id: None,
+                devices: Vec::new(),
+            });
+        };
+        // The selected binding was computed from this field in the same snapshot.
+        let account_id = super::enrollment::read_field(&snapshot, "account_id")?
+            .and_then(|value| value.as_str().map(str::to_owned));
+        let (own_key, own_id) = snapshot
+            .query_row(
+                &format!("SELECT public_key_hex, {own_machine_id} FROM fed_identity WHERE id = 0"),
+                [],
+                |row| {
+                    let hex: String = row.get(0)?;
+                    Ok((
+                        PublicKey::from_hex(&hex).ok(),
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        if inventory && own_key.is_none() {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         let own_name: Option<String> = match (has_own_name_table, &own_key) {
             (true, Some(own_key)) => snapshot
                 .query_row(
@@ -515,14 +562,14 @@ pub fn rdv_cli_registry_account_devices(
                 .optional()?,
             _ => None,
         };
-        let mut statement = snapshot.prepare(
-            "SELECT d.peer_pubkey_hex, d.name, p.registry_name, p.platform
+        let mut statement = snapshot.prepare(&format!(
+            "SELECT d.peer_pubkey_hex, d.name, p.registry_name, p.platform, {capabilities}
              FROM qr_account_devices d
              LEFT JOIN rdv_registry_platform p USING(peer_pubkey_hex)
              LEFT JOIN roster r USING(peer_pubkey_hex)
              WHERE COALESCE(r.provenance IN ('local_revoked','org_tombstoned','org_dissolved'), 0) = 0
              ORDER BY d.peer_pubkey_hex",
-        )?;
+        ))?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
@@ -530,12 +577,14 @@ pub fn rdv_cli_registry_account_devices(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?.is_some()
+                        && super::rendezvous::registry_row_serves(row, 4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(statement);
         let mut devices = Vec::with_capacity(rows.len());
-        for (hex, device_name, registry_name, platform) in rows {
+        for (hex, device_name, registry_name, platform, serves) in rows {
             if rdv_is_tombstoned_conn(&snapshot, &hex)? {
                 continue;
             }
@@ -545,6 +594,15 @@ pub fn rdv_cli_registry_account_devices(
                 ))))
             })?;
             let this_computer = own_key == Some(public_key);
+            let machine_id = if !inventory {
+                None
+            } else if this_computer {
+                own_id.clone()
+            } else {
+                roster::pairing_roster_identity(&snapshot, public_key)
+                    .optional()?
+                    .and_then(|(_, bound_id)| bound_id)
+            };
             // Own registry labels are kept apart from peer labels so own's row
             // never lands in the pairing picker; prefer that label for own.
             let name = if this_computer {
@@ -566,11 +624,27 @@ pub fn rdv_cli_registry_account_devices(
                 name,
                 platform,
                 this_computer,
+                serves: this_computer || serves,
+                machine_id,
+            });
+        }
+        if let Some(public_key) =
+            own_key.filter(|_| inventory && !devices.iter().any(|device| device.this_computer))
+        {
+            devices.push(RegistryAccountDevice {
+                public_key,
+                name: own_name,
+                platform: std::env::consts::OS.to_owned(),
+                this_computer: true,
+                serves: true,
+                machine_id: own_id,
             });
         }
         Ok(RegistryAccountDeviceList {
-            signed_in,
-            synced,
+            signed_in: true,
+            synced: true,
+            binding: Some(binding),
+            account_id,
             devices,
         })
     })();

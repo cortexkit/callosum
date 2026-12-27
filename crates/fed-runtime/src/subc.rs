@@ -3852,10 +3852,10 @@ fn allows_non_dispatch_proof(
 /// lets a peer see on `fed_target_unavailable`.
 ///
 /// Only subc's retryable route-open codes produce a hint: those say the
-/// target may come up, which is what a peer's user should be told. The
-/// not-ready reason is kept only for `module_warming` and only when it is a
-/// reason this crate names; subc's reason vocabulary is open, and an unknown
-/// value is dropped rather than passed through. The refusal's message and
+/// target may come up, which is what a peer's user should be told. A reason is
+/// kept only beside the code that it belongs to and only when this crate names
+/// it; subc's reason vocabulary is open, and an unknown value is dropped
+/// rather than passed through. The refusal's message and
 /// `detail.capability` are never read: they describe what is installed on
 /// this machine.
 pub(crate) fn host_refusal_hint(body: &subc_protocol::ErrorBody) -> Option<HostRefusalHint> {
@@ -3867,21 +3867,24 @@ pub(crate) fn host_refusal_hint(body: &subc_protocol::ErrorBody) -> Option<HostR
         error_codes::MODULE_TIMEOUT => HostRefusalCode::ModuleTimeout,
         _ => return None,
     };
-    let host_reason = if host_refusal == HostRefusalCode::ModuleWarming {
-        match body
-            .detail
-            .as_ref()
-            .and_then(|detail| detail.get("reason"))
-            .and_then(serde_json::Value::as_str)
-        {
-            Some(NotReadyReason::DECLARED_NOT_READY) => Some(HostRefusalReason::DeclaredNotReady),
-            Some(NotReadyReason::REQUIRED_CAPABILITY_UNPROVIDED) => {
-                Some(HostRefusalReason::RequiredCapabilityUnprovided)
-            }
-            _ => None,
+    let reason = body
+        .detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"))
+        .and_then(serde_json::Value::as_str);
+    let host_reason = match (host_refusal, reason) {
+        (HostRefusalCode::ModuleWarming, Some(NotReadyReason::DECLARED_NOT_READY)) => {
+            Some(HostRefusalReason::DeclaredNotReady)
         }
-    } else {
-        None
+        (HostRefusalCode::ModuleWarming, Some(NotReadyReason::REQUIRED_CAPABILITY_UNPROVIDED)) => {
+            Some(HostRefusalReason::RequiredCapabilityUnprovided)
+        }
+        // `expected_back` beside it only tells a client that repeating at once
+        // is useless. The word alone says that the module comes back.
+        (HostRefusalCode::TargetUnavailable, Some("restoring")) => {
+            Some(HostRefusalReason::Restoring)
+        }
+        _ => None,
     };
     Some(HostRefusalHint {
         host_refusal,
@@ -6578,6 +6581,32 @@ pub(crate) mod tests {
                 }),
                 "{code} must carry its code and no reason"
             );
+        }
+    }
+
+    #[test]
+    fn a_restore_is_named_by_its_reason_alone() {
+        use subc_protocol::error_codes::{MODULE_RELOADING, TARGET_UNAVAILABLE};
+        for (code, detail, expected) in [
+            (
+                TARGET_UNAVAILABLE,
+                json!({"reason": "restoring", "expected_back": false}),
+                Some(HostRefusalReason::Restoring),
+            ),
+            (
+                TARGET_UNAVAILABLE,
+                json!({"reason": "restoring"}),
+                Some(HostRefusalReason::Restoring),
+            ),
+            (
+                TARGET_UNAVAILABLE,
+                json!({"state": "disabled", "expected_back": false}),
+                None,
+            ),
+            (MODULE_RELOADING, json!({"reason": "restoring"}), None),
+        ] {
+            let hint = host_refusal_hint(&refusal(code, "restoring", Some(detail.clone())));
+            assert_eq!(hint.unwrap().host_reason, expected, "{code} {detail}");
         }
     }
 

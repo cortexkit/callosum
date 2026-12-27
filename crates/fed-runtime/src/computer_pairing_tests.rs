@@ -1320,6 +1320,7 @@ async fn account_online_cases() -> Vec<Case> {
             row(paired(), false, 1_789_000_000_000),
             row(pending(), false, 0),
         ],
+        1_791_000_000_000,
     );
     let connected = run(
         "candidates_account_connected",

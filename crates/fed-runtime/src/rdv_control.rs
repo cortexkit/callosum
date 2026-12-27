@@ -438,7 +438,7 @@ impl ControlHooks for CallosumControl<'_> {
                 {
                     return Err(ControlError::RegistrySnapshotNotDurable);
                 }
-                self.account_online().replace(binding, &rows);
+                self.account_online().replace(binding, &rows, unix_now_ms());
             }
             RegistryUpdateView::Delta {
                 server_seq,
@@ -449,9 +449,8 @@ impl ControlHooks for CallosumControl<'_> {
                     let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).map_err(|e| {
                         ControlError::Protocol(format!("registry row has invalid public key: {e}"))
                     })?;
-                    let binding = binding.map(str::to_owned);
                     self.runtime
-                        .withdraw_registry_peer(peer, binding)
+                        .withdraw_registry_peer(peer, binding.map(str::to_owned))
                         .await
                         .map_err(|error| {
                             ControlError::Protocol(format!(
@@ -459,7 +458,7 @@ impl ControlHooks for CallosumControl<'_> {
                             ))
                         })?
                         .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
-                    self.account_online().remove(peer);
+                    self.account_online().remove(binding, peer, unix_now_ms());
                 } else {
                     self.runtime
                         .apply_registry_row_bound(
@@ -475,7 +474,7 @@ impl ControlHooks for CallosumControl<'_> {
                                 "could not save a change from the account's device list");
                             ControlError::RegistryDeltaNotDurable
                         })?;
-                    self.account_online().update(binding, &row);
+                    self.account_online().update(binding, &row, unix_now_ms());
                 }
             }
             // This leaves the shown connection state alone: an old tombstone can
