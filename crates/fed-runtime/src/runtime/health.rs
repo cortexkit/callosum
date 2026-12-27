@@ -336,7 +336,7 @@ pub(super) struct HealthIssues {
     /// the status: it takes the update back if a module that was `ok` before stays
     /// `degraded` after it. A sentence that an older version didn't have would
     /// otherwise undo every update that brings it.
-    notes: [Option<HealthReason>; 7],
+    notes: [Option<HealthReason>; 8],
     fallback_note: Option<HealthReason>,
 }
 
@@ -411,6 +411,15 @@ pub(super) fn unpaired_again_note(devices: usize) -> Option<String> {
             "{count} devices that were unpaired here are unpaired again, after an older copy of \
              the device list was put back; the Connected Devices log names them"
         )),
+    }
+}
+
+/// The health note while other computers refuse this one because it was unpaired there. Causes name
+/// the first of them; the line itself names none, because people copy it into public reports.
+fn unpaired_there_note(computers: usize) -> String {
+    match computers {
+        1 => "a paired computer no longer accepts this one; pair them again".into(),
+        count => format!("{count} paired computers no longer accept this one; pair them again"),
     }
 }
 
@@ -2014,10 +2023,14 @@ impl HealthState {
         let mut down = 0;
         let mut paired = 0;
         let mut paired_down = 0;
+        let unpaired_label = session_end_label(&CloseReason::PeerBye {
+            code: RECIPIENT_TOMBSTONED_BYE.into(),
+        });
         let mut transport_fault = false;
+        let mut unpaired_there = Vec::new();
         let mut catalog_refused = false;
         let mut changes_refused = false;
-        for peer in peers.values() {
+        for (key, peer) in peers.iter() {
             let standing = peer.tunnel.standing();
             if standing == Standing::Removed {
                 continue;
@@ -2039,7 +2052,12 @@ impl HealthState {
                 paired += 1;
                 paired_down += usize::from(peer_down);
             }
-            transport_fault |= peer.transport_fault.is_some();
+            // A person ended that pairing, or this computer left the account. Nothing is broken.
+            if peer.computer && peer.transport_fault.as_ref() == Some(&unpaired_label) {
+                unpaired_there.push((key.fingerprint(), peer.name.clone()));
+            } else {
+                transport_fault |= peer.transport_fault.is_some();
+            }
             catalog_refused |= peer.catalog_refusal_reason.is_some();
             changes_refused |= peer
                 .ledger_capacity
@@ -2059,6 +2077,13 @@ impl HealthState {
                 .next()
                 .map(|first| devices.next().is_none().then_some(first))
         };
+        // The same one each time, whatever order the map has.
+        let unpaired_there = unpaired_there.iter().min().map(|(fingerprint, name)| {
+            HealthReason::new(
+                unpaired_there_note(unpaired_there.len()),
+                causes::removed_by_computer(causes::target(fingerprint, Some(name))),
+            )
+        });
         let audit_broken = crate::lock_poison::lock(&self.audit_chain_broken).is_some();
         let audit_unrecorded = self
             .audit_store()
@@ -2240,6 +2265,7 @@ impl HealthState {
             sign_in_again: sign_in_again
                 .then(|| HealthReason::new(SIGN_IN_AGAIN, causes::sign_in_needed())),
             notes: [
+                unpaired_there,
                 unpaired_again,
                 retirements_unreadable.then(|| {
                     HealthReason::new(RETIREMENTS_UNREADABLE, causes::unpaired_record_damaged())

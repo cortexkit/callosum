@@ -404,8 +404,9 @@ in §3.3, before either step saves anything.
 The response is a success union, not an always-present device token. The other
 HTTP 200 variant is exactly `{status:"pending",enrollment:EnrollmentView,
 enrollment_token:"<opaque>",retry_after_s:5}` (§3.6). Readers continue to
-accept an active response without `status` and `enrollment_id`, as sent before
-approval was enforced. They MUST NOT interpret a pending response as an empty or
+accept an active response without `status` and `enrollment_id`. Until
+27 December 2026 the service sent that form on accounts without approvals; since
+then it always sends both. They MUST NOT interpret a pending response as an empty or
 missing device credential. The signed HTTP snapshot is unchanged: its payload
 has **no `server_seq`** and is not a control-socket cursor. Its envelope is
 `{type:"signed",key_id,payload:{type:"registry_snapshot",devices:[RegistryRow]},sig_hex}`

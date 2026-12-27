@@ -1352,6 +1352,8 @@ A computer that was removed from its account has no credential either and return
 `not_enrolled`.
 The query is local-only and
 is refused to federation peers even if an expose list names it.
+[`account-read-v1`](../test-vectors/account-read-v1/README.md) has every answer that says
+something about the account.
 
 ## Local identity lookup: `callosum.identity_read`
 
@@ -1642,7 +1644,10 @@ another sign-in over the join.
   that the sign-in is of the account that the machine key belongs to; callosum
   compares the account's signing key if it still knows that account. It replies
   `{"state":"active","enrollment_id","account"}`, or `{"state":"pending","enrollment_id",
-  "code","activate_after_ms"}` if another device has to approve it. `code` is
+  "code","activate_after_ms"}` if another device has to approve it. `enrollment_id` is
+  always a ULID. A service that approves nothing may not name one; then a finished join
+  gets an id made from the account's id, which names nothing on the service, and versions
+  before 0.1.7 answer with an empty string. `code` is
   the 12-digit code to compare, in three groups. At `activate_after_ms` (decimal string,
   unix milliseconds) the computer joins by itself. `join_status` and `join_cancel` go on
   from there as for a pair, and `join_accept_new_key` works, too.

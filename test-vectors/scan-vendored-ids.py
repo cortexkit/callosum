@@ -1070,6 +1070,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (catalog-provides-v1 vectors)",
         "source_path": "crates/fed-core/src/catalog.rs:catalog_provides_vectors_match_production",
     },
+    "test-vectors/account-read-v1/README.md": {
+        "sha256": "5ab6b16c55332daaa3326fa258eb551ac04857f23ca7515ca4896eead2509f44",
+        "source_repo": "callosum (production-generated account-read-v1 vectors)",
+        "source_path": "test-vectors/account-read-v1/README.md",
+    },
+    "test-vectors/account-read-v1/SHA256SUMS": {
+        "sha256": "88f2904421f66e438aa2c5f78309c92bd11b4ddabadecd564df04dd5a5fd5f16",
+        "source_repo": "callosum (production-generated account-read-v1 vectors)",
+        "source_path": "test-vectors/account-read-v1/SHA256SUMS",
+    },
+    "test-vectors/account-read-v1/cases.json": {
+        "sha256": "89526ec20ef2263fe5a6634eb0d0cadf23c7b96305e23af94ab431dbba897913",
+        "source_repo": "callosum (production-generated account-read-v1 vectors)",
+        "source_path": "crates/fed-module/src/main.rs:account_read_samples_match_production",
+    },
     "test-vectors/identity-read-v1/README.md": {
         "sha256": "e6784e590af88457aace6ee7e22f63f025485bae5400c9a0fd58a2337608b7ce",
         "source_repo": "callosum (production-generated identity-read-v1 vectors)",
@@ -2090,23 +2105,23 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     "test-vectors/device-approval-server/enroll-flow.json": {
-        "sha256": "e3abfd990041b596c6f2080866be401a5272a610b21646f4e95435e3219b8c06",
-        "source_repo": "cortexkit-cloud (7a1dd2b8)",
+        "sha256": "eee3e6928297eb488970066098e4252bbe8471f737a3d375d102fafaa1aa4a8d",
+        "source_repo": "cortexkit-cloud (device-approval-enroll-flow-v1.1)",
         "source_path": "test-vectors/device-approval-server/enroll-flow.json",
     },
     "test-vectors/account-key-v1/README.md": {
         "sha256": "4bba8d0f6ecb677db0fc7b09fdea29b0e7a1dd60c5b6150ecc4be0a80c2e0838",
-        "source_repo": "cortexkit-cloud (account-key-v1 samples)",
+        "source_repo": "cortexkit-cloud (account-key-v1.1)",
         "source_path": "test-vectors/account-key-v1/README.md",
     },
     "test-vectors/account-key-v1/SHA256SUMS": {
-        "sha256": "1e880e1161e1181a47ebe50494830340a814764f854d8e3db134ffcaf89ad53e",
-        "source_repo": "cortexkit-cloud (account-key-v1 samples)",
+        "sha256": "a045f17816e51aa169436d98466e6b43c25b794dda32be1eb59eea4137d1f910",
+        "source_repo": "cortexkit-cloud (account-key-v1.1)",
         "source_path": "test-vectors/account-key-v1/SHA256SUMS",
     },
     "test-vectors/account-key-v1/cases.json": {
-        "sha256": "6c7cd1854d5a6764b607b9c734e8928d5b3f74634ae9cb2da59f30371515777b",
-        "source_repo": "cortexkit-cloud (account-key-v1 samples)",
+        "sha256": "6057d9d1cae7c51172374e58a22c6f5dd84f9eaec853b010ca41d06f9eb5971a",
+        "source_repo": "cortexkit-cloud (account-key-v1.1)",
         "source_path": "test-vectors/account-key-v1/cases.json",
     },
     "test-vectors/device-approval-pair/SHA256SUMS": {

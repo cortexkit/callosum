@@ -5282,6 +5282,26 @@ mod join_flow {
             );
             assert_eq!(server.finish(), 2);
 
+            // An older service names no enrollment in its active reply. `ck account` refuses a
+            // reply without an id, so the join has one all the same, and keeps it.
+            let mut unnamed = serde_json::to_value(credential(new, &key)).unwrap();
+            unnamed.as_object_mut().unwrap().remove("status");
+            unnamed.as_object_mut().unwrap().remove("enrollment_id");
+            let server = Server::new(enroll_answer(unnamed));
+            let h = computer(&server.url);
+            let reply = call(&h, ENROLL, enroll_params()).await.unwrap();
+            assert_eq!(reply["state"], "active");
+            let id = reply["enrollment_id"].as_str().unwrap();
+            assert!(
+                id.parse::<fed_core::rdv::device_approval::Ulid>().is_ok(),
+                "{id:?}"
+            );
+            assert_eq!(call(&h, STATUS, json!({})).await.unwrap(), reply);
+            // Not stored: the time in a stored id would count as the time of joining.
+            let kept = h.context.secrets.read_pair_join_result().unwrap().unwrap();
+            assert_eq!(kept.enrollment_id, "");
+            assert_eq!(server.finish(), 2);
+
             // Another request waits already: one of its own, or one that a person started.
             let waiting = view(&device, "pending");
             let mut steps = enroll_waits(&device);

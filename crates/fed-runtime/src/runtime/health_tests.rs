@@ -798,6 +798,8 @@ async fn health_stays_ok_during_the_grace_time_after_a_session() {
 async fn health_follows_the_table_of_device_states() {
     const UNREACHABLE: Option<&str> = Some("No paired device can be reached");
     const FAULT: Option<&str> = Some("A connection to a paired device failed");
+    const UNPAIRED_THERE: Option<&str> =
+        Some("A paired computer no longer accepts this one; pair them again");
     enum State {
         Label(&'static str),
         Dormant,
@@ -880,10 +882,10 @@ async fn health_follows_the_table_of_device_states() {
     ] {
         rows.extend(ended_by(code).map(|reason| (Ended(reason), FAULT, FAULT)));
     }
-    // The other side refusing this computer is a fault. This side sends the
+    // A computer that refuses this one was unpaired by a person there. This side sends the
     // same code when the device itself was removed from the account.
     let [by_peer, by_us, by_us_unsent] = ended_by(RECIPIENT_TOMBSTONED_BYE);
-    rows.push((Ended(by_peer), FAULT, FAULT));
+    rows.push((Ended(by_peer), FAULT, UNPAIRED_THERE));
     rows.push((Ended(by_us), None, None));
     rows.push((Ended(by_us_unsent), None, None));
 
@@ -916,7 +918,7 @@ async fn health_follows_the_table_of_device_states() {
                 }
             };
             let status = match *expected {
-                None => HealthStatus::Ok,
+                None | UNPAIRED_THERE => HealthStatus::Ok,
                 UNREACHABLE => HealthStatus::Failing,
                 _ => HealthStatus::Degraded,
             };
@@ -928,6 +930,40 @@ async fn health_follows_the_table_of_device_states() {
             );
         }
     }
+}
+
+/// Two computers unpaired this one. The line counts them, the cause names one, and a good session
+/// with one of them leaves the other.
+#[tokio::test]
+async fn health_says_which_computers_unpaired_this_one() {
+    let health = Arc::new(HealthState::default());
+    let bye = CloseReason::PeerBye {
+        code: RECIPIENT_TOMBSTONED_BYE.into(),
+    };
+    let mut peers = ["studio", "laptop"].map(|name| {
+        let peer = DeviceKeypair::generate().unwrap().public();
+        health.set_computer_for_peer(peer, name, true);
+        health.set_session_ended_for_peer(peer, name, &bye);
+        (peer.fingerprint(), peer, name)
+    });
+    peers.sort_by(|a, b| a.0.cmp(&b.0));
+    let named = |report: &Option<fed_core::causes::Causes>, peer: &(String, PublicKey, &str)| {
+        let causes = serde_json::to_value(report).unwrap();
+        assert_eq!(causes[0]["code"], "removed_by_computer", "{causes}");
+        assert!(causes.to_string().contains(peer.2), "{causes}");
+    };
+    let (status, summary, _, causes) = health.report_async().await;
+    assert_eq!(status, HealthStatus::Ok);
+    assert_eq!(
+        summary.as_deref(),
+        Some("2 paired computers no longer accept this one; pair them again")
+    );
+    named(&causes, &peers[0]);
+
+    health.set_for_peer(peers[0].1, peers[0].2, "established");
+    let (status, _, _, causes) = health.report_async().await;
+    assert_eq!(status, HealthStatus::Ok);
+    named(&causes, &peers[1]);
 }
 
 /// A device removed from the account counts neither as unavailable nor as

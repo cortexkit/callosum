@@ -38,8 +38,8 @@ use std::{sync::Arc, time::Duration};
 
 use cortexkit_fed_client::{
     enrollment::{
-        EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState,
-        PendingEnrollment, PushSealProvider, StartEnrollment, TerminalReason,
+        EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinResult,
+        PairJoinState, PendingEnrollment, PushSealProvider, StartEnrollment, TerminalReason,
     },
     renewal::CredentialStanding,
 };
@@ -51,6 +51,7 @@ use fed_core::rdv::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use subc_protocol::Principal;
 
@@ -1038,6 +1039,25 @@ fn remember_poll_delay(context: &Context, enrollment_id: &str, retry_after_s: u6
     });
 }
 
+/// The id of a finished join. An older service names none in an active reply, and `ck account`
+/// refuses a reply without one. So such a join is shown with an id that is always the same for this
+/// account. It is not stored, because the time in a stored id counts as the time of joining.
+fn shown_id(result: &PairJoinResult) -> String {
+    const DIGITS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    if !result.enrollment_id.is_empty() {
+        return result.enrollment_id.clone();
+    }
+    let hash = Sha256::digest(format!("join without an id:{}", result.account));
+    // A higher first digit wouldn't fit into the 128 bits of an id.
+    let digits = hash[1..26]
+        .iter()
+        .map(|byte| DIGITS[usize::from(byte % 32)]);
+    std::iter::once(b'0')
+        .chain(digits)
+        .map(char::from)
+        .collect()
+}
+
 async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
     let client = client(context);
     let Some(saved) = saved_request(context, &client).await? else {
@@ -1068,7 +1088,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         return match ended {
             Some(result) if result.state == PairJoinState::Active => Ok(json!({
                 "state": "active",
-                "enrollment_id": result.enrollment_id,
+                "enrollment_id": shown_id(&result),
                 "account": result.account,
             })),
             Some(result) => Err(refused_enrollment(

@@ -2060,9 +2060,10 @@ impl FedModuleHandler {
             self.state.health.report_async().await;
         if let Some(carrier) = self.state.fleet_carrier.get() {
             metrics["fleet_containers_dropped"] = serde_json::json!(carrier.dropped_containers());
-            // Not a fault, so the status stays as it is, and anything else to
-            // say about this module goes first.
-            if summary.is_none() {
+            // The person's shared permissions are paused on this computer. That is no fault, so
+            // the status stays as it is, and a fault keeps the summary. Any other note, such as a
+            // moved port, gives way to this one; the causes still name both.
+            if summary.is_none() || status == subc_protocol::session::HealthStatus::Ok {
                 if let Some(waiting) = carrier.waits_for_other_computers().await {
                     summary = Some(waiting.into());
                     causes = settings_health::prepend(
@@ -6499,6 +6500,78 @@ mod tests {
             "credential_invalid"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Every answer that says something about the account, for readers in other programs.
+    #[test]
+    fn account_read_samples_match_production() {
+        use sha2::Digest;
+
+        const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let root = temp_dir("account-read-samples");
+        let request = account_read_request(json!({}));
+        let mut cases = Vec::new();
+        let mut record = |name: &str, source: Option<&fed_module::secret_source::SecretSource>| {
+            let mut case = json!({"name": name, "request": request});
+            let (code, message, detail) = match handle_local_account_read_value(&request, source) {
+                HandlerOutcome::Response(body) => {
+                    case["reply"] = serde_json::from_slice(&body).unwrap();
+                    cases.push(case);
+                    return;
+                }
+                HandlerOutcome::Error { code, message } => (code, message, None),
+                HandlerOutcome::ErrorWithDetail {
+                    code,
+                    message,
+                    detail,
+                } => (code, message, Some(detail)),
+                other => panic!("unexpected answer {other:?}"),
+            };
+            case["error"] = json!({"code": code, "message": message});
+            if let Some(detail) = detail {
+                case["error"]["detail"] = detail;
+            }
+            cases.push(case);
+        };
+
+        let joined = root.join("joined.json");
+        write_account_credential(&joined, &account_token(ACCOUNT, "0"));
+        record("in_an_account", Some(&test_secret_source(&joined)));
+        let none = test_secret_source(&root.join("none.json"));
+        record("in_no_account", Some(&none));
+        let deleted = test_secret_source(&root.join("deleted.json"));
+        deleted
+            .store_for_test()
+            .set_enrollment_field(
+                "deleted_account",
+                &json!({"account_id": ACCOUNT, "deleted_at_ms": 1}),
+            )
+            .unwrap();
+        record("its_account_was_deleted", Some(&deleted));
+        let unreadable = root.join("unreadable.json");
+        write_account_credential(&unreadable, "not-a-device-token");
+        record(
+            "the_sign_in_cannot_be_read",
+            Some(&test_secret_source(&unreadable)),
+        );
+        drop((none, deleted));
+        std::fs::remove_dir_all(root).ok();
+
+        let samples = json!({"version": "account-read-v1", "cases": cases});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+        let sums = format!("{:x}  cases.json\n", sha2::Sha256::digest(bytes.as_bytes()));
+        let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if let Some(output) = std::env::var_os("ACCOUNT_READ_V1_VECTOR_OUTPUT") {
+            let directory = repository.join(output);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("cases.json"), &bytes).unwrap();
+            std::fs::write(directory.join("SHA256SUMS"), &sums).unwrap();
+            return;
+        }
+        let published = repository.join("test-vectors/account-read-v1");
+        let read = |name: &str| std::fs::read_to_string(published.join(name)).unwrap();
+        assert_eq!(read("cases.json"), bytes);
+        assert_eq!(read("SHA256SUMS"), sums);
     }
 
     #[test]

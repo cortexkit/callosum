@@ -1,0 +1,51 @@
+{
+  "cases": [
+    {
+      "name": "in_an_account",
+      "reply": {
+        "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+      },
+      "request": {
+        "method": "callosum.account_read",
+        "params": {}
+      }
+    },
+    {
+      "error": {
+        "code": "not_enrolled",
+        "message": "this device has no enrolled account credential"
+      },
+      "name": "in_no_account",
+      "request": {
+        "method": "callosum.account_read",
+        "params": {}
+      }
+    },
+    {
+      "error": {
+        "code": "account_deleted",
+        "detail": {
+          "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+        },
+        "message": "this computer's CortexKit account was deleted"
+      },
+      "name": "its_account_was_deleted",
+      "request": {
+        "method": "callosum.account_read",
+        "params": {}
+      }
+    },
+    {
+      "error": {
+        "code": "credential_invalid",
+        "message": "could not read the local rendezvous credential: invalid device token shape"
+      },
+      "name": "the_sign_in_cannot_be_read",
+      "request": {
+        "method": "callosum.account_read",
+        "params": {}
+      }
+    }
+  ],
+  "version": "account-read-v1"
+}
