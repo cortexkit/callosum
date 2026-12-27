@@ -101,7 +101,7 @@ keep_replaced_computer = Keep this computer as a new one? The Fonsos and sign-in
     } took over stay there.
 pair_computer = { $access ->
     [add_devices] Pair this computer with "{ $target }" (key { $key })? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here.
-    [add_devices_and_computers] Pair this computer with "{ $target }" (key { $key })? It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here.
+    [add_devices_and_computers] Pair with "{ $target }" (key { $key })? It may then add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here.
     [add_computers] Pair this computer with "{ $target }" (key { $key })? It may then add other computers here. They share like one you pair by hand.
     [alfonso_and_add_computers] Pair this computer and Alfonso with "{ $target }" (key { $key })? Alfonso can use it{ $answers ->
         [yes] { " " }and answer its confirmations

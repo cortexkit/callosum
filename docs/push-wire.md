@@ -3575,7 +3575,7 @@ prompt. `match: true` first asks the daemon's operator confirmation with kind
 With `allow_remote_pairing: true` it is
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
 With `allow_introductions: true` as well it is
-`Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
+`Pair with "<name>" (key <4 hex> <4 hex>)? It may then add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
 With `allow_introductions: true` alone it is
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add other computers here. They share like one you pair by hand. Only if both show <NNN NNN>.`
 If the question would exceed the daemon's 200-scalar limit, the name is shortened with an ellipsis; the key, the code and what the other computer may do stay whole. What a yes allows is what this question says,

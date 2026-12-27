@@ -603,7 +603,7 @@ fn question_text(
     let (kind, english) = match also {
         AlsoAllows::Nothing => ("pair_only", format!("Pair this computer {with} {digits}")),
         AlsoAllows::AddingDevices => ("add_devices", format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. {short_digits}")),
-        AlsoAllows::AddingDevicesAndComputers => ("add_devices_and_computers", format!("Pair this computer {with} It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. {short_digits}")),
+        AlsoAllows::AddingDevicesAndComputers => ("add_devices_and_computers", format!("Pair {with} It may then add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here. {short_digits}")),
         AlsoAllows::AddingComputers => ("add_computers", format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. {short_digits}")),
         AlsoAllows::Alfonso {
             answers_confirmations,
