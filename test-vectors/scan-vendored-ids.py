@@ -3051,19 +3051,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.4 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
     },
-    "test-vectors/join-enroll-v1/README.md": {
-        "sha256": "6d507fdf396b0a0edf3fd94ba66dc6c21088a319b7f06a5e290835a1a9f87a29",
-        "source_repo": "callosum (production-generated join-enroll-v1 vectors)",
-        "source_path": "test-vectors/join-enroll-v1/README.md",
+    "test-vectors/join-enroll-v2/README.md": {
+        "sha256": "26a6ca90f8f6363268fe093a6b94a9a35f2c790f75bfd9a42970bf76a674ab52",
+        "source_repo": "callosum (production-generated join-enroll-v2 vectors)",
+        "source_path": "test-vectors/join-enroll-v2/README.md",
     },
-    "test-vectors/join-enroll-v1/SHA256SUMS": {
-        "sha256": "423cb4df4df435df139054c8991d29985431f2699768f686cf2ee216dab8126a",
-        "source_repo": "callosum (production-generated join-enroll-v1 vectors)",
+    "test-vectors/join-enroll-v2/SHA256SUMS": {
+        "sha256": "920a0b9c27e8edecff5049fa56841a3210ca4703cce46b11d2d62b0784833ba5",
+        "source_repo": "callosum (production-generated join-enroll-v2 vectors)",
         "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
     },
-    "test-vectors/join-enroll-v1/cases.json": {
-        "sha256": "d0ac2955cbe239c7c51dbb0af194d9ff3502d9b7ca667733324595a62b646119",
-        "source_repo": "callosum (production-generated join-enroll-v1 vectors)",
+    "test-vectors/join-enroll-v2/cases.json": {
+        "sha256": "c1584fe6ea528cdd9521fac9f62d3b80e782abc04f51505b206bff3d44e88cdc",
+        "source_repo": "callosum (production-generated join-enroll-v2 vectors)",
         "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
     },
     "test-vectors/join-cancel-v1/README.md": {

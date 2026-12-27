@@ -480,11 +480,8 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
         assert!(message.contains(&format!("{:?}", old_pin.key_id)));
         assert!(message.contains(&format!("{:?}", reply.account_signing_key.key_id)));
         assert!(message.contains("enrollment cannot reset the pin"));
-        assert!(message.contains(
-            "If this computer is signed out and you reset the account, run `ck callosum join accept-new-key`"
-        ));
-        assert!(message.contains("If you did not reset it, stop and ask for help."));
-        assert!(message.contains("no command yet for a computer that is still signed in"));
+        assert!(message.contains("ask for help at cortexkit.io/support"));
+        assert!(!message.contains("accept-new-key"));
         assert_eq!(
             install_file_bytes(&dir),
             before,
@@ -5004,7 +5001,7 @@ mod join_flow {
                 assert_eq!(
                     refusal,
                     json!({
-                        "message": "The signing key of this account isn't the one that this computer knows. If you reset the account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.",
+                        "message": "The signing key of this account isn't the one that this computer knows. That never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support.",
                         "detail": {"reason": "account_key_mismatch", "enrollment_id": ID},
                     })
                 );
@@ -5386,7 +5383,7 @@ mod join_flow {
                 fs::write(output.join("cases.json"), bytes).unwrap();
             } else {
                 let published = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../test-vectors/join-enroll-v1/cases.json");
+                    .join("../../test-vectors/join-enroll-v2/cases.json");
                 assert_eq!(fs::read_to_string(published).unwrap(), bytes);
             }
         }

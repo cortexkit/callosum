@@ -980,9 +980,9 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum withdraw`: withdraws this computer's pending enrollment.
 - `ck callosum login (--token <token> | --token-file <token path>) --account-key-id <id> --account-key-pubkey <hex>`:
   repairs or imports a device token that your account already issued.
-- `ck callosum join accept-new-key`: accepts the new signing key of your account on
-  a signed-out computer, after you reset the account. It asks you to verify it's
-  you.
+- `ck callosum join accept-new-key`: accepts another signing key of your account on
+  a signed-out computer. An account's key never changes by itself, so run this only if
+  CortexKit support tells you to. It asks you to verify it's you.
 - `ck callosum pair --qr --class <phone|sim|app> [--group <group>]`:
   pairs a phone, simulator or desktop app by scanning or pasting the QR text,
   entering four words, and approving the pairing on this computer. A device that

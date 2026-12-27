@@ -1272,8 +1272,8 @@ of its store should re-enroll instead of importing.
 Then start Connected Devices and sign in with `ck account login --pair`. The backup
 names the account, but the sign-in itself isn't in it. Until then, health says that
 this computer has to sign in again, and the restored devices stay blocked. The new
-sign-in must present the account key from the backup. If you reset the account since,
-run `ck callosum join accept-new-key` first.
+sign-in must present the account key from the backup. An account's key never changes by
+itself. If the sign-in says that it differs, stop and ask for help at cortexkit.io/support.
 
 Step 2 records a machine id in the trust document: the one stored in the
 backed-up store (`fed_identity.machine_id`, written by the daemon that served

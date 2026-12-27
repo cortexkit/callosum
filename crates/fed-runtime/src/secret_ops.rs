@@ -843,12 +843,12 @@ mod login_tests {
             })
         );
         // After the service actually ends the sign-in, the kept pin still
-        // prevents replacement, but there is now a command that can help.
+        // prevents replacement.
         assert!(source.sign_out_removed_computer(&token, None));
         let result = login(&token, kept).await;
         assert!(
             matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }
-            if code == "fed_operation_failed" && message.contains("run ck callosum join accept-new-key")
+            if code == "fed_operation_failed" && message.contains("ask for help at cortexkit.io/support")
                 && detail["reason"] == "account_key_mismatch"),
             "{result:?}"
         );

@@ -218,7 +218,7 @@
         "detail": {
           "reason": "account_key_mismatch"
         },
-        "message": "The signing key of this account isn't the one that this computer knows. If you reset the account, run ck callosum join accept-new-key. If you didn't, stop and ask for help."
+        "message": "The signing key of this account isn't the one that this computer knows. That never happens by itself. Don't sign in on this computer, and ask for help at cortexkit.io/support."
       },
       "name": "the_account_has_another_key",
       "request": {

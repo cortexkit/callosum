@@ -1,4 +1,8 @@
-# Enrolling only Connected Devices, version 1
+# Enrolling only Connected Devices, version 2
+
+Version 1 with one other message: `the_account_has_another_key` sends the person to
+support. An account's key is made once and never changes, so there is no harmless reason
+for it. Every other byte is the same.
 
 `cases.json` records replies of the production handler of `callosum.join_enroll`
 (`ck callosum join enroll`), and of `callosum.join_status` and `callosum.join_cancel`
@@ -21,7 +25,7 @@ The two secrets of the request are replaced by a description in angle brackets.
 | `status_after_another_device_refused_it` | The status that finds it out. |
 | `the_account_is_full` | The service refused the sign-in. `cloud_code` and `http_status` say why; `cloud_code` is `null` if the service named no reason. |
 | `the_service_is_busy` | Nobody refused anything. Try again later. |
-| `the_account_has_another_key` | This computer still knows the account by another signing key. The person decides with `ck callosum join accept-new-key`. |
+| `the_account_has_another_key` | This computer still knows the account by another signing key. Decide by `detail.reason`, never by the message. |
 | `the_sign_in_is_of_another_account` | The service handed out a sign-in of another account or device. |
 | `the_accounts_key_is_not_proven` | Nothing was saved. The message is written for the person. |
 | `not_a_sign_in` | `account_token` isn't a token. |

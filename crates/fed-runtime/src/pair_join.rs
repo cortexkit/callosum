@@ -70,7 +70,7 @@ pub const STATUS: &str = "callosum.join_status";
 pub const CANCEL: &str = "callosum.join_cancel";
 pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
 
-const ACCEPT_NEW_KEY_PROMPT: &str = "Accept the new signing key of your CortexKit account on this computer? Say yes only if you reset the account. Otherwise somebody may be pretending to be the account service.";
+const ACCEPT_NEW_KEY_PROMPT: &str = "Accept the new signing key of your CortexKit account on this computer? Say yes only if CortexKit support asked you to. Otherwise somebody may be pretending to be the account service.";
 
 /// The vault credentials holding an account machine key are named
 /// `signing:ck-account-machine:<n>`. `ck account login` mints the next number when the
@@ -109,11 +109,13 @@ const LOST_SIGN_IN: &str =
     "this computer's sign-in can't be completed, because a key that belongs to it is gone; run ck \
      callosum join cancel";
 
-/// The account presents another signing key than the saved one, and the person can say that this
-/// is right.
+/// The account presents another signing key than the saved one. An account's key is made once and
+/// never changes, so the message doesn't name `join accept-new-key`: somebody who reads the way
+/// around a warning takes it.
 pub(crate) const KEY_CHANGED: &str =
-    "The signing key of this account isn't the one that this computer knows. If you reset the \
-     account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.";
+    "The signing key of this account isn't the one that this computer knows. That never \
+     happens by itself. Don't sign in on this computer, and ask for help at \
+     cortexkit.io/support.";
 
 const KEY_CHANGED_WHILE_SIGNED_IN: &str =
     "The signing key of this account isn't the one that this computer knows. This computer is still \

@@ -147,7 +147,7 @@ the join ended only here because nothing could tell how it stands in the cloud.
 
   --enrollment <id>       Stop only the join saved under this id. If another request waits,
                           nothing changes and the command exits 3."),
-        ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept the new signing key of your account after you reset the account. Asks you to\nverify it's you, then finishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
+        ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept another signing key of your account. An account's key never changes by itself, so\nrun this only if CortexKit support tells you to. Asks you to verify it's you, then\nfinishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
         ("join", _) => ("join", " <material|proofs|adopt|enroll|status|cancel|accept-new-key>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
@@ -162,7 +162,7 @@ Commands:
   status        Check the join and collect its credential once approved.
   cancel        Stop the join and discard its staged key.
   accept-new-key
-                Accept your account's new signing key after you reset the account."),
+                Accept another signing key of your account. Only if support tells you to."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint> [--allow | --no-allow]

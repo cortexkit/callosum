@@ -210,9 +210,10 @@ lockout:
 
 A computer that was signed out because it was removed keeps the pin of that
 account (§3.3). If it joins the same account
-again and the key differs, the join is refused. The person can then accept the
-new key with `ck callosum join accept-new-key`, after verifying that it's them.
-Callosum has no command yet for a computer that is still signed in.
+again and the key differs, the join is refused, and the person is told to ask for help:
+the cloud makes an account's key once and never replaces it. If support finds that the
+new key is right, `ck callosum join accept-new-key` accepts it, after the person verified
+that it's them. Callosum has no command for a computer that is still signed in.
 
 The cloud can therefore force a device offline from discovery, which was always
 within its power as denial of service. It can never use a key swap to steer a

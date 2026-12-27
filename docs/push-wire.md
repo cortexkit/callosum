@@ -1655,7 +1655,7 @@ another sign-in over the join.
   `cloud_code` (or `null`) and `http_status`. A cloud that is busy or doesn't answer is
   `fed_target_unavailable`. If the answer got lost, the same call goes on with the same
   request. Versions without this operation answer the command with a usage error (exit
-  status 2). Samples are in `test-vectors/join-enroll-v1/`.
+  status 2). Samples are in `test-vectors/join-enroll-v2/`.
 - `callosum.join_status` takes `{}` and runs one status round of the saved join,
   collecting and installing the credential once its view is `active`. A pair's
   view reports `access_ready` only once both halves are in, so this half does not
@@ -1696,7 +1696,8 @@ another sign-in over the join.
   `fed_target_unavailable` and ends nothing.
 - `callosum.join_accept_new_key` takes `{}` and accepts the new signing key of the
   account that this computer was signed out of, or whose sign-in it lost. A person
-  runs it as `ck callosum join accept-new-key`, after resetting the account. Callosum first asks the
+  runs it as `ck callosum join accept-new-key`, and only if support told them to: an account's
+  key is made once and never changes. No message names the command. Callosum first asks the
   person to verify that it's them. Where the computer has no prompt for that, it
   refuses with `fed_operator_typed_confirmation_required`, and the call is
   repeated with the `confirm` token from `detail` after a typed yes. A declined
