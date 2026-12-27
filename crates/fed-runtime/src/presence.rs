@@ -75,8 +75,8 @@ const REVIEW_RELAY_QUEUE_BYTES: usize =
     MAX_REPLAY_NOTICES * MAX_REVIEW_NOTICE_BYTES + REPLAYED_MARK.len();
 /// Keep manifest advertisement and review watch opt-in in step.
 pub const REVIEWS_ADVERTISED: bool = true;
-/// Keep the daemon manifest and federation hello in step until the SDK supplies words.
-pub const PRESENCE_WORDS_SERVED: bool = false;
+/// Keep the daemon manifest and federation hello in step.
+pub const PRESENCE_WORDS_SERVED: bool = true;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WatchOptions {
@@ -242,8 +242,10 @@ struct RequestFields<'a> {
 
 impl Request {
     fn daemon_words(&self) -> Option<Value> {
-        // Read `words` from the daemon request variants when the SDK exposes it.
-        None
+        match self {
+            Self::Device(req) | Self::DeviceReview(req) => req.words.clone(),
+            Self::AnyDevice(req) | Self::AnyDeviceReview(req) => req.words.clone(),
+        }
     }
 
     fn from_review(request: PresenceReviewRequest) -> Option<Self> {

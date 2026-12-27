@@ -4937,7 +4937,8 @@ hello on the current ordinary session, a device can add `"words": true` to
 `any_device`, and `reviews`. Like `marks`, `words` is never remembered and does
 not opt into more requests. If the hello omits `presence-words-v1`, leave
 `words` out: it is unknown and opens a plain watch, ignoring any other opt-ins
-in the request. Check each new session's hello. This feature is not announced yet.
+in the request. Check each new session's hello. Versions before 0.1.8 don't
+announce it.
 
 A watch that asks for `words` can receive one phrase in its request notices,
 including replays: a `cortexkit-causes` phrase with `code`, `module`, and any
@@ -6366,7 +6367,7 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
-| `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. The hello feature is not announced yet. |
+| `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. Announced from 0.1.8 on. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |

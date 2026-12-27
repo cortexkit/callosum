@@ -4421,6 +4421,34 @@ fn presence_words_require_one_bounded_phrase_with_a_module() {
 }
 
 #[tokio::test]
+async fn words_of_the_service_reach_a_watch_that_asked_for_them() {
+    let g = AnyFixture::new();
+    let words = json!({"code":"ask_reset_cache", "module":"subc"});
+    let watch = json!({"any_device":true, "words":true});
+    let options = watch_params(&watch, REVIEW_TEST_CAP, false, PRESENCE_WORDS_SERVED);
+    let mut notices = g
+        .f
+        .registry
+        .watch_opts(g.f.phone, Some(1), options)
+        .await
+        .unwrap();
+    let mut request = g.daemon_request(1, "Studio");
+    request.words = Some(words.clone());
+    let cancel = CancellationToken::new();
+    let asked = tokio::spawn({
+        let (registry, cancel) = (Arc::clone(&g.f.registry), cancel.clone());
+        async move {
+            registry
+                .request_inner(Request::AnyDevice(request), cancel)
+                .await
+        }
+    });
+    assert_eq!(notice(&mut *notices).await["words"], words);
+    cancel.cancel();
+    asked.await.unwrap();
+}
+
+#[tokio::test]
 async fn presence_words_vectors_match_production() {
     let mut g = AnyFixture::new();
     g.f.configure(|registry| {

@@ -433,7 +433,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         provided_capabilities.push(PRESENCE_REQUEST_REVIEW_CAPABILITY.into());
     }
     if fed_module::presence::PRESENCE_WORDS_SERVED {
-        provided_capabilities.push("presence-request-words/v1".into());
+        provided_capabilities
+            .push(subc_protocol::session::PRESENCE_REQUEST_WORDS_CAPABILITY.into());
     }
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
