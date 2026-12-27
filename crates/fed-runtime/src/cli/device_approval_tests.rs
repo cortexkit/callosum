@@ -3106,7 +3106,7 @@ mod join_flow {
                 h.context
                     .secrets
                     .install_device_copy_facts(DeviceCopyFacts {
-                        system_id_hash: "A1".repeat(32),
+                        system_id_hash: Some("A1".repeat(32)),
                         counts_since_ms: Some(1_800_000_060_000),
                     })
                     .unwrap();

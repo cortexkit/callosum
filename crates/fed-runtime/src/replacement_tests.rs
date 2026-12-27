@@ -56,6 +56,47 @@ fn outcome_code(outcome: &HandlerOutcome) -> &str {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_report_that_a_newer_decision_overtook_is_not_repeated() {
+    #[derive(Default)]
+    struct Decided(std::sync::atomic::AtomicUsize);
+    #[async_trait::async_trait]
+    impl CopyService for Decided {
+        async fn replaced(&self, _at_ms: u64, _same_key: bool) -> Result<(), CopyServiceError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(CopyServiceError::Superseded)
+        }
+
+        async fn account_told(&self, _counts_since_ms: u64) -> Result<(), CopyServiceError> {
+            unreachable!("nobody has decided on this computer")
+        }
+    }
+
+    let root = temp_root("copy-service-superseded");
+    let store = Arc::new(FedStore::open(&descriptor_for(&root)).unwrap());
+    let key = Arc::new(DeviceKeypair::generate().unwrap());
+    let secrets = Arc::new(SecretSource::from_keypair(key, store.clone()));
+    seed_replacement(&store, None, AT_MS);
+    secrets
+        .install_device_copy_facts(DeviceCopyFacts {
+            system_id_hash: None,
+            counts_since_ms: None,
+        })
+        .unwrap();
+    assert!(
+        secrets.device_copy_header().is_none(),
+        "no header without a lasting id of the system"
+    );
+    let service = Decided::default();
+    let report = report_copy_to_service(secrets, &service, Default::default());
+    timeout(Duration::from_secs(600), report)
+        .await
+        .expect_err("the report goes on waiting for a new replacement");
+    assert_eq!(service.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
     use cortexkit_fed_client::device_copy::SameKeyReplacement;
@@ -72,19 +113,19 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
     }
     #[async_trait::async_trait]
     impl CopyService for Service {
-        async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), String> {
+        async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), CopyServiceError> {
             self.calls.send(Call::Replaced(at_ms, same_key)).unwrap();
             if self
                 .fail_once
                 .swap(false, std::sync::atomic::Ordering::Relaxed)
             {
-                Err("answer lost".into())
+                Err(CopyServiceError::Unanswered("answer lost".into()))
             } else {
                 Ok(())
             }
         }
 
-        async fn account_told(&self, counts_since_ms: u64) -> Result<(), String> {
+        async fn account_told(&self, counts_since_ms: u64) -> Result<(), CopyServiceError> {
             self.calls.send(Call::Told(counts_since_ms)).unwrap();
             Ok(())
         }
@@ -115,7 +156,7 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
     ));
     secrets
         .install_device_copy_facts(DeviceCopyFacts {
-            system_id_hash: "f1".repeat(32),
+            system_id_hash: Some("f1".repeat(32)),
             counts_since_ms: Some(5),
         })
         .unwrap();

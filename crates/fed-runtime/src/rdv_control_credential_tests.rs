@@ -1092,7 +1092,7 @@ async fn device_copy_pretag_control_requests_and_outcomes() {
     let control = start_signed_in_control_with_facts(
         "copy-close-without-body",
         Some(crate::replacement::DeviceCopyFacts {
-            system_id_hash: "f1".repeat(32),
+            system_id_hash: Some("f1".repeat(32)),
             counts_since_ms: Some(5),
         }),
     )

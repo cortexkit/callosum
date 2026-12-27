@@ -233,7 +233,7 @@ impl SecretSource {
     }
 
     pub(crate) fn device_copy_header(&self) -> Option<String> {
-        Some(self.device_copy.get()?.header(self.keypair.public()))
+        self.device_copy.get()?.header(self.keypair.public())
     }
 
     pub(crate) fn device_copy(&self) -> Option<cortexkit_fed_client::device_copy::DeviceCopy> {

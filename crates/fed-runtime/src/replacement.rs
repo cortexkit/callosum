@@ -18,29 +18,53 @@ use crate::{
 pub const REPLACEMENT_CAPABILITY: &str = "replacement/v1";
 
 /// Facts from the local service about this installation, read once at startup.
+/// There are none from a service that doesn't know copied computers yet.
 pub struct DeviceCopyFacts {
-    pub system_id_hash: String,
+    /// `None` where the system has no lasting id, for example in a container.
+    pub system_id_hash: Option<String>,
     pub counts_since_ms: Option<u64>,
 }
 
 impl DeviceCopyFacts {
-    pub fn header(&self, own_key: fed_core::identity::PublicKey) -> String {
+    pub fn header(&self, own_key: fed_core::identity::PublicKey) -> Option<String> {
         use sha2::{Digest, Sha256};
+        let system = self.system_id_hash.as_ref()?.to_ascii_lowercase();
         let input = format!(
-            "ck-account-copy|v1|{}|{}",
-            own_key.to_hex(),
-            self.system_id_hash.to_ascii_lowercase()
+            "ck-account-copy|v1|{}|{system}",
+            own_key.to_hex()
         );
         let hash = hex::encode(Sha256::digest(input.as_bytes()));
-        format!("v1 {} {}", &hash[..32], self.counts_since_ms.unwrap_or(0))
+        Some(format!(
+            "v1 {} {}",
+            &hash[..32],
+            self.counts_since_ms.unwrap_or(0)
+        ))
+    }
+}
+
+/// Why the local service didn't take a report.
+#[derive(Debug)]
+pub enum CopyServiceError {
+    /// The person has decided about this computer since, so the report is out
+    /// of date and never needed again.
+    Superseded,
+    Unanswered(String),
+}
+
+impl std::fmt::Display for CopyServiceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Superseded => f.write_str("the person has decided about this computer since"),
+            Self::Unanswered(error) => f.write_str(error),
+        }
     }
 }
 
 /// Reports account answers to the local service that owns machine-copy choices.
 #[async_trait::async_trait]
 pub trait CopyService: Send + Sync {
-    async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), String>;
-    async fn account_told(&self, counts_since_ms: u64) -> Result<(), String>;
+    async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), CopyServiceError>;
+    async fn account_told(&self, counts_since_ms: u64) -> Result<(), CopyServiceError>;
 }
 
 /// Report a replacement already present at start, and each later replacement.
@@ -79,6 +103,10 @@ pub async fn report_copy_to_service(
                 {
                     match service.replaced(row.at_ms, row.same_key).await {
                         Ok(()) => acknowledged = Some(row.at_ms),
+                        Err(error @ CopyServiceError::Superseded) => {
+                            tracing::warn!(target: "replacement", %error, "the service keeps this computer running, although its account says that it was replaced");
+                            acknowledged = Some(row.at_ms);
+                        }
                         Err(error) => {
                             tracing::debug!(target: "replacement", %error, "could not report that this computer was replaced");
                             retry = true;

@@ -71,6 +71,7 @@ use fed_module::{
     VAULT_HOLD_CLEAR_OPERATION,
 };
 use fed_runtime::restore_status;
+mod local_service;
 mod management_request_pools;
 mod push_submit;
 mod push_targets;
@@ -1045,6 +1046,8 @@ async fn run_module(
         .await
         .map_err(|e| format!("module registration failed: {e}"))?;
     let _ = handler_state.module_handle.set(handle.clone());
+    let service = Arc::new(local_service::LocalService(handle.clone()));
+    let _ = handler_state.restore_service.set(service.clone());
     let serve_task = tokio::spawn(serve_future);
 
     if let Err(end) = managed_settings.ready_at_start(&mut connection_end).await? {
@@ -1099,9 +1102,20 @@ async fn run_module(
         "Loading saved device configuration",
     )));
     let keypair = secrets.keypair();
+    // Before anything speaks to the account: every contact names this copy.
+    let copy_facts = handle
+        .daemon_supports(subc_control::machine::CAPABILITY)
+        .then(|| fed_module::replacement::DeviceCopyFacts {
+            system_id_hash: handle.system().map(str::to_owned),
+            counts_since_ms: handle.counts_since_ms(),
+        });
     let policy = {
         let store = Arc::clone(&store);
+        let secrets = Arc::clone(&secrets);
         run_blocking("load device configuration", move || {
+            if let Some(facts) = copy_facts {
+                secrets.install_device_copy_facts(facts)?;
+            }
             store.device_configuration()
         })
         .await
@@ -1540,6 +1554,12 @@ async fn run_module(
         rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
     let wake_checks = rendezvous_runtime.spawn_wake_checks(wakes);
+    let copy_report = tokio::spawn({
+        let (secrets, shutdown) = (Arc::clone(&secrets), shutdown.clone());
+        async move {
+            fed_module::replacement::report_copy_to_service(secrets, &*service, shutdown).await;
+        }
+    });
 
     // Publish readiness for dial-out-only setups as well as for a bound listener.
     handle
@@ -1617,6 +1637,7 @@ async fn run_module(
             ("hub pin refresh", hub_pin_refresh),
             ("device removal publisher", device_removed_publisher),
             ("wake checks", wake_checks),
+            ("copy report", copy_report),
         ],
     };
     let mut share_upkeep_stopped = false;
