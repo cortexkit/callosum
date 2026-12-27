@@ -4953,7 +4953,7 @@ library renders the English for `words` exactly as `summary`, letter for
 letter. Otherwise, including when the phrase is absent or unknown, the app
 shows `summary`. `presence-request-words/v1` is the local relay manifest
 capability that lets the service supply phrases; it is not a watch opt-in.
-See `test-vectors/presence-words-v1-pretag/` for production-path samples.
+See `test-vectors/presence-words-v1/` for production-path samples.
 
 #### Full operator reviews
 

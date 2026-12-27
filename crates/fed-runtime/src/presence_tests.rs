@@ -4532,7 +4532,7 @@ async fn presence_words_vectors_match_production() {
     }
 
     let vectors = json!({
-        "version": "presence-words-v1-pretag",
+        "version": "presence-words-v1",
         "hello_feature": fed_core::session::FEATURE_PRESENCE_WORDS_V1,
         "words_watch": {
             "request": {"method": WATCH, "params": with_words},
@@ -4552,7 +4552,7 @@ async fn presence_words_vectors_match_production() {
         std::fs::write(output.join("cases.json"), &bytes).unwrap();
     } else {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/presence-words-v1-pretag/cases.json");
+            .join("../../test-vectors/presence-words-v1/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }

@@ -1385,19 +1385,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated presence-marks-v1 vectors)",
         "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_marks_vectors_match_production",
     },
-    "test-vectors/presence-words-v1-pretag/README.md": {
+    "test-vectors/presence-words-v1/README.md": {
         "sha256": "d10d837ea739389b00ce560fd60835eb900478c33d16d219ebb27fc670539fee",
-        "source_repo": "callosum (presence-words-v1-pretag vectors)",
-        "source_path": "test-vectors/presence-words-v1-pretag/README.md",
+        "source_repo": "callosum (presence-words-v1 vectors)",
+        "source_path": "test-vectors/presence-words-v1/README.md",
     },
-    "test-vectors/presence-words-v1-pretag/SHA256SUMS": {
-        "sha256": "c6b64b020278b3329bb4ec1f4f18e08a5f7d995f062511191e0e6733085a4486",
-        "source_repo": "callosum (presence-words-v1-pretag vectors)",
-        "source_path": "test-vectors/presence-words-v1-pretag/SHA256SUMS",
+    "test-vectors/presence-words-v1/SHA256SUMS": {
+        "sha256": "b0764cda1cf13dcef3035d64fb4e67e0927a88ab4954ec2259c6b620e2adee4a",
+        "source_repo": "callosum (presence-words-v1 vectors)",
+        "source_path": "test-vectors/presence-words-v1/SHA256SUMS",
     },
-    "test-vectors/presence-words-v1-pretag/cases.json": {
-        "sha256": "a34dcbbe4c72ea69c0c1ed55a85844ee4c55a880eedaf5a5a90876de25c4ccea",
-        "source_repo": "callosum (production-generated presence-words-v1-pretag vectors)",
+    "test-vectors/presence-words-v1/cases.json": {
+        "sha256": "dfd7e4a0095bff7508500b122d7299f64a341a5d979eb0dbebeea19a857d8a0a",
+        "source_repo": "callosum (production-generated presence-words-v1 vectors)",
         "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_words_vectors_match_production",
     },
     "test-vectors/device-names-v1/README.md": {

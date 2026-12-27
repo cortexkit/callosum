@@ -89,7 +89,7 @@
       }
     }
   },
-  "version": "presence-words-v1-pretag",
+  "version": "presence-words-v1",
   "words_watch": {
     "ended": {
       "ended": "answered",
