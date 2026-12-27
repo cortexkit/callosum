@@ -285,6 +285,15 @@ pub async fn run_managed_listener(
     shutdown: CancellationToken,
     health: Arc<HealthState>,
 ) {
+    let store = router.inner.store.clone();
+    if !matches!(
+        crate::blocking::run_blocking("load unpaired device list", move || store
+            .refresh_unpaired_devices(unix_now_ms()))
+        .await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(target: "runtime", "could not load the unpaired device list; maintenance will retry");
+    }
     run_listener(
         listener,
         keypair,
@@ -308,15 +317,6 @@ pub(super) async fn run_listener_with_pairing_limits(
     pairing_limits: Arc<crate::qr_pairing::TrialLimits>,
     health: Arc<HealthState>,
 ) {
-    let store = router.inner.store.clone();
-    if !matches!(
-        crate::blocking::run_blocking("load unpaired device list", move || store
-            .refresh_unpaired_devices(unix_now_ms()))
-        .await,
-        Ok(Ok(()))
-    ) {
-        tracing::warn!(target: "runtime", "could not load the unpaired device list; maintenance will retry");
-    }
     let half_open = Arc::new(tokio::sync::Semaphore::new(LISTENER_HALF_OPEN_CAP));
     let source_limits = SourceLimits::new(
         LISTENER_SOURCE_HALF_OPEN_CAP,
