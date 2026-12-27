@@ -1,0 +1,684 @@
+{
+  "schema": "cortexkit.causes/v1",
+  "owner": "callosum",
+  "causes": [
+    {
+      "code": "account_deleted",
+      "group": "sign_in",
+      "about": "The account of this computer was deleted, so the computer is signed out. Pairings stay."
+    },
+    {
+      "code": "account_key_changed",
+      "group": "sign_in",
+      "about": "The account presents another signing key than the one this computer knows. An account's key never changes by itself."
+    },
+    {
+      "code": "account_refused_computer",
+      "group": "sign_in",
+      "about": "The account service refused this computer's connection. Direct connections go on working."
+    },
+    {
+      "code": "account_unreachable",
+      "group": "connection",
+      "about": "The account service couldn't be reached. Devices still connect directly in the same network.",
+      "values": [
+        {
+          "name": "since",
+          "type": "time",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "address_unusable",
+      "group": "settings",
+      "about": "Connected Devices can't accept direct connections at the address in its settings. Devices connect through the account meanwhile.",
+      "values": [
+        {
+          "name": "address",
+          "type": "name"
+        },
+        {
+          "name": "why",
+          "type": "choice",
+          "options": [
+            "in_use",
+            "not_allowed",
+            "not_here",
+            "other"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "app_proof_missing",
+      "group": "permission",
+      "about": "No valid proof came that the phone runs a released version of Alfonso."
+    },
+    {
+      "code": "bus_unreachable",
+      "group": "connection",
+      "about": "The message bus on this computer doesn't answer Connected Devices, so other parts don't hear about removed devices.",
+      "values": [
+        {
+          "name": "for",
+          "type": "duration"
+        }
+      ]
+    },
+    {
+      "code": "changes_full",
+      "group": "limit",
+      "about": "A paired device has so many unconfirmed changes here that this computer takes no more from it."
+    },
+    {
+      "code": "check_failed",
+      "group": "defect",
+      "about": "Connected Devices couldn't check its own state, so nothing is known about it."
+    },
+    {
+      "code": "code_expired",
+      "group": "input",
+      "about": "The pairing code is too old, or a newer one has replaced it."
+    },
+    {
+      "code": "code_not_from_account",
+      "group": "not_found",
+      "about": "The computer in the pairing code isn't one of the account's computers, so the app doesn't connect to it."
+    },
+    {
+      "code": "code_too_new",
+      "group": "update",
+      "about": "The pairing code comes from a newer version than this app knows."
+    },
+    {
+      "code": "code_unknown",
+      "group": "input",
+      "about": "What was scanned isn't a pairing code."
+    },
+    {
+      "code": "codes_differ",
+      "group": "permission",
+      "about": "The two devices computed different codes. Somebody may have got in between. Nothing was paired."
+    },
+    {
+      "code": "computer_away",
+      "group": "connection",
+      "about": "The computer can't be reached. Whether it's off, asleep or offline can't be known from here.",
+      "values": [
+        {
+          "name": "since",
+          "type": "time",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "computer_hung_up",
+      "group": "connection",
+      "about": "Something at the computer's address closed the connection without a word. The cause can't be known.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "computer_lists_failed",
+      "group": "update",
+      "about": "Two paired computers couldn't exchange the lists of what they offer each other, so something of the other computer can be missing here."
+    },
+    {
+      "code": "computer_needs_permission",
+      "group": "permission",
+      "about": "The target computer doesn't let this computer add devices of that kind.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "computer_needs_update",
+      "group": "update",
+      "about": "The computer's CortexKit is too old for this device or for what was asked. Nothing was done.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "computer_removed",
+      "group": "sign_in",
+      "about": "This computer was taken out of the account. Add it again with a sign-in, then pair it again."
+    },
+    {
+      "code": "computer_replaced",
+      "group": "other",
+      "about": "This computer's data was brought to another computer, and its Fonsos work there now.",
+      "values": [
+        {
+          "name": "at",
+          "type": "time"
+        }
+      ]
+    },
+    {
+      "code": "computer_restarting",
+      "group": "wait",
+      "about": "The computer said that CortexKit restarts there. It comes back within a minute.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "connection_lost",
+      "group": "connection",
+      "about": "The connection ended before the answer came. The work may have happened.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "device_changed",
+      "group": "other",
+      "about": "The device or its place in the account changed while it was being paired. Nothing was paired."
+    },
+    {
+      "code": "device_gone",
+      "group": "not_found",
+      "about": "The device isn't in the account any more, or it was removed during the pairing."
+    },
+    {
+      "code": "device_key_unusable",
+      "group": "defect",
+      "about": "The program couldn't use this device's own key."
+    },
+    {
+      "code": "device_link_failed",
+      "group": "connection",
+      "about": "A connection to a paired device ended because one side sent something that the other can't accept. It clears after the next good connection."
+    },
+    {
+      "code": "device_list_missing",
+      "group": "wait",
+      "about": "This device is in the account but hasn't read the account's list of devices yet."
+    },
+    {
+      "code": "device_needs_update",
+      "group": "update",
+      "about": "This device's program is too old for the computer or for the account service. Nothing was done."
+    },
+    {
+      "code": "device_settings_unread",
+      "group": "disk",
+      "about": "The saved devices and permission groups couldn't be read or applied."
+    },
+    {
+      "code": "devices_cannot_connect",
+      "group": "connection",
+      "about": "No device is connected, and at least one can't be used until something changes. A device that sleeps or is off never causes this."
+    },
+    {
+      "code": "devices_held",
+      "group": "disk",
+      "about": "An older device list was put back, and nobody can tell which of its devices were unpaired since, so none may connect."
+    },
+    {
+      "code": "history_not_kept",
+      "group": "disk",
+      "about": "What devices do here isn't being recorded at the moment. The devices work."
+    },
+    {
+      "code": "history_unverified",
+      "group": "disk",
+      "about": "The record of what devices did here failed its check: something in it was changed or lost."
+    },
+    {
+      "code": "identity_in_two_places",
+      "group": "settings",
+      "about": "Another computer runs with the same identity, usually after a home folder was copied. Stop CortexKit on one of the two."
+    },
+    {
+      "code": "identity_missing",
+      "group": "not_found",
+      "about": "The vault doesn't have this computer's key any more, so no paired device can connect. Put the vault's earlier data back."
+    },
+    {
+      "code": "identity_of_another_computer",
+      "group": "settings",
+      "about": "The vault's data is from another computer, so no paired device can connect. Put this computer's own vault data back."
+    },
+    {
+      "code": "identity_waiting",
+      "group": "wait",
+      "about": "The vault hasn't answered yet, so this computer's key isn't loaded and no device can connect."
+    },
+    {
+      "code": "internal_fault",
+      "group": "defect",
+      "about": "A fault of Connected Devices that the person can't solve."
+    },
+    {
+      "code": "no_answer_in_time",
+      "group": "connection",
+      "about": "No answer came in time. The work may have happened.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "no_network",
+      "group": "connection",
+      "about": "This device has no network."
+    },
+    {
+      "code": "no_network_address",
+      "group": "connection",
+      "about": "The computer's network interfaces couldn't be listed, so its addresses may be out of date for other devices."
+    },
+    {
+      "code": "no_way_to_computer",
+      "group": "connection",
+      "about": "Neither a direct connection nor one through the account could be opened."
+    },
+    {
+      "code": "nobody_can_connect",
+      "group": "connection",
+      "about": "A phone couldn't reach this computer: no address accepts connections, and the account isn't connected."
+    },
+    {
+      "code": "not_allowed_there",
+      "group": "permission",
+      "about": "The computer doesn't allow this device to do that.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "not_from_this_program",
+      "group": "permission",
+      "about": "Only certain programs on this computer may ask for that. Nothing was done."
+    },
+    {
+      "code": "not_in_account",
+      "group": "sign_in",
+      "about": "This computer isn't in a CortexKit account yet, so it can't pair with anything."
+    },
+    {
+      "code": "not_paired",
+      "group": "not_found",
+      "about": "This device has no pairing with the computer.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "not_sent",
+      "group": "connection",
+      "about": "The connection ended before the change was sent. Nothing was done; the same can be sent again.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "older_data_here",
+      "group": "other",
+      "about": "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back."
+    },
+    {
+      "code": "outcome_forgotten",
+      "group": "other",
+      "about": "The computer no longer knows how an earlier change ended.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "paired_otherwise",
+      "group": "input",
+      "about": "The device is already paired in another way, for example as a computer."
+    },
+    {
+      "code": "pairing_busy",
+      "group": "wait",
+      "about": "Another pairing is going on. It ends after a few minutes at most.",
+      "values": [
+        {
+          "name": "for",
+          "type": "duration",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "pairing_declined",
+      "group": "permission",
+      "about": "Somebody said no, on this device or on the other one. Nothing was paired.",
+      "values": [
+        {
+          "name": "where",
+          "type": "choice",
+          "options": [
+            "here",
+            "there",
+            "unknown"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "pairing_expired",
+      "group": "wait",
+      "about": "Nobody answered in time. Nothing was paired."
+    },
+    {
+      "code": "pairing_failed",
+      "group": "defect",
+      "about": "The pairing failed for a reason that the person can't change."
+    },
+    {
+      "code": "pairing_failed_there",
+      "group": "other",
+      "about": "The other device couldn't finish the pairing, or the connection to it was lost.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "pairing_interrupted",
+      "group": "connection",
+      "about": "The pairing broke off on this device. The other one may show it as paired."
+    },
+    {
+      "code": "pairing_not_confirmed",
+      "group": "permission",
+      "about": "The person didn't confirm the words on this device. Nothing was saved here."
+    },
+    {
+      "code": "pairing_unanswered",
+      "group": "connection",
+      "about": "The other device took the connection, but no pairing came of it. The cause can't be known."
+    },
+    {
+      "code": "part_not_answering",
+      "group": "connection",
+      "about": "The part of CortexKit that was asked doesn't answer on that computer.",
+      "values": [
+        {
+          "name": "part",
+          "type": "thing",
+          "of": "module"
+        },
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "part_not_offered",
+      "group": "not_found",
+      "about": "The computer doesn't have the part that was asked, or doesn't offer it to this device.",
+      "values": [
+        {
+          "name": "part",
+          "type": "thing",
+          "of": "module"
+        },
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "permissions_paused",
+      "group": "permission",
+      "about": "This computer is back in the account and waits to hear from another computer which shared permissions were taken away meanwhile."
+    },
+    {
+      "code": "permissions_unread",
+      "group": "connection",
+      "about": "Changes to shared permissions from the person's other computers couldn't be read since the given time, so one that was taken away can still count here.",
+      "values": [
+        {
+          "name": "since",
+          "type": "time"
+        }
+      ]
+    },
+    {
+      "code": "phone_not_verified",
+      "group": "permission",
+      "about": "The phone isn't a paired and verified phone here any more."
+    },
+    {
+      "code": "port_moved",
+      "group": "settings",
+      "about": "Another program had the usual port, so Connected Devices took the next free one. Nothing to do, except for a firewall rule.",
+      "values": [
+        {
+          "name": "taken",
+          "type": "name"
+        },
+        {
+          "name": "used",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "removal_too_new",
+      "group": "update",
+      "about": "A shared permission was taken away in a form that this version can't read."
+    },
+    {
+      "code": "removed_by_computer",
+      "group": "permission",
+      "about": "The computer proved that it no longer accepts this device. Pair it again.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "router_port_lost",
+      "group": "connection",
+      "about": "The router ended the port mapping. Devices still connect in the local network and through the account."
+    },
+    {
+      "code": "same_computer_id",
+      "group": "settings",
+      "about": "The other computer has the same id as another one of the person's, usually because it's a copy of it.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "settings_not_approved",
+      "group": "settings",
+      "about": "Connected Devices runs with its built-in settings until the person approves the saved ones."
+    },
+    {
+      "code": "settings_refused",
+      "group": "settings",
+      "about": "The settings of Connected Devices have a mistake, so they aren't used."
+    },
+    {
+      "code": "sign_in_ending",
+      "group": "sign_in",
+      "about": "The sign-in to the account couldn't be renewed and ends soon. Connected Devices goes on trying.",
+      "values": [
+        {
+          "name": "at",
+          "type": "time"
+        }
+      ]
+    },
+    {
+      "code": "sign_in_needed",
+      "group": "sign_in",
+      "about": "Only a part of this computer's sign-in to the account is left, for example after a restore. Sign in again."
+    },
+    {
+      "code": "some_devices_cannot_connect",
+      "group": "connection",
+      "about": "Some paired devices can't be used until something changes. A device that sleeps or is off doesn't count.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "total",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "still_starting",
+      "group": "wait",
+      "about": "CortexKit is starting on the computer. Nothing was done; the same can be asked again.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "target_left_account",
+      "group": "not_found",
+      "about": "The computer was removed from the account. Nothing was done.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "too_large",
+      "group": "limit",
+      "about": "What was sent, or the answer to it, is larger than the connection takes.",
+      "values": [
+        {
+          "name": "most",
+          "type": "size",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "too_many_unconfirmed",
+      "group": "limit",
+      "about": "The computer takes no more changes from this device, because too many earlier ones are unconfirmed. Nothing was done.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "too_much_at_once",
+      "group": "wait",
+      "about": "Too much goes on between the two devices at once. Nothing was done; the same can be asked again.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "unpaired_again",
+      "group": "other",
+      "about": "An older device list was put back. Devices that had been unpaired since were unpaired again. Nothing to do.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        }
+      ]
+    },
+    {
+      "code": "unpaired_record_unreadable",
+      "group": "disk",
+      "about": "The record of unpaired devices can't be read. It's needed only if an older device list is ever put back."
+    },
+    {
+      "code": "vault_too_old",
+      "group": "update",
+      "about": "The vault is too old for this version of Connected Devices, so no device can connect. Update the vault."
+    },
+    {
+      "code": "words_wrong",
+      "group": "input",
+      "about": "The four words that were typed don't match the ones on the phone. Nothing was paired."
+    },
+    {
+      "code": "wrong_kind_of_device",
+      "group": "input",
+      "about": "The device isn't of the kind that was chosen, for example a computer and not a phone."
+    }
+  ]
+}
