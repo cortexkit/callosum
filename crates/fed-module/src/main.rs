@@ -3190,11 +3190,11 @@ impl ModuleHandler for FedModuleHandler {
         }
     }
 
-    async fn health(&self) -> subc_protocol::session::HealthReport {
-        let (report, _causes) = self.health_report_and_causes().await;
-        // Add the composed causes to the report once Subconscious can carry them.
-        report
+    async fn health_answer(&self) -> subc_protocol::session::HealthAnswer {
+        let (report, causes) = self.health_report_and_causes().await;
+        subc_protocol::session::HealthAnswer::new(report).with_causes(causes)
     }
+
     /// The daemon is about to stop this module. Close serving admission so no
     /// new peer call starts; calls already admitted keep running, and the
     /// `ledgered_in_flight` gauge in `health` keeps the drain open until the
@@ -5149,12 +5149,16 @@ mod tests {
             causes.unwrap().first(),
             &fed_core::causes::identity_waiting()
         );
+        let sent = serde_json::to_value(handler.health_answer().await).unwrap();
+        assert_eq!(sent["causes"][0]["code"], "identity_waiting");
 
         *handler.state.startup_stage.lock().unwrap() = Some(("starting", "Opening the store"));
         let (report, causes) = handler.health_report_and_causes().await;
         assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
         assert_eq!(report.summary.as_deref(), Some("Opening the store"));
         assert!(causes.is_none());
+        let sent = serde_json::to_value(handler.health_answer().await).unwrap();
+        assert!(sent.get("causes").is_none());
     }
 
     /// The first answer comes before the store is open, and each new connection can be to another
@@ -5460,7 +5464,7 @@ mod tests {
     #[tokio::test]
     async fn health_reports_every_declared_busy_gauge_as_a_top_level_integer() {
         let handler = test_handler();
-        let report = handler.health().await;
+        let (report, _) = handler.health_report_and_causes().await;
         let metrics = report.metrics.expect("health reports metrics");
         let manifest = local_manifest("callosum");
         for signal in manifest.self_signals.iter().flatten() {

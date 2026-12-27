@@ -7,7 +7,7 @@ use serde_json::json;
 use sha2::Digest;
 use subc_client_rs::{
     test_support::{ModuleHarness, OperatorAnswer, OperatorRefusal},
-    ModuleHandler, RouteBindRequest, RouteHandle,
+    RouteBindRequest, RouteHandle,
 };
 use subc_protocol::{
     session::{HealthStatus, OperatorConfirmKind},
@@ -255,7 +255,7 @@ async fn replacement_dispatch_end_to_end_callers_prompts_watch_and_health() {
     assert_eq!(read_named["replacement"]["at_ms"], json!(AT_NAMED));
 
     // Health through the module's health handler: healthy and replaced sentence.
-    let report = handler.health().await;
+    let (report, _) = handler.health_report_and_causes().await;
     assert_eq!(report.status, HealthStatus::Ok);
     assert_eq!(
         report.summary.as_deref(),
@@ -350,7 +350,7 @@ async fn replacement_dispatch_end_to_end_callers_prompts_watch_and_health() {
     }
 
     // With the row kept, the replacement summary is gone from health.
-    let report = handler.health().await;
+    let (report, _) = handler.health_report_and_causes().await;
     assert_eq!(report.status, HealthStatus::Ok);
     assert_eq!(
         report.summary.as_deref(),

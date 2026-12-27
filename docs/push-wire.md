@@ -6111,11 +6111,12 @@ can explain what happened in the person's language. The outer error code, Englis
   that names `causes/v1` in `CORTEXKIT_DOCTOR_READS`. The database being too new and
   a store that wasn't checked are causes of the shared libraries, with their owner in
   `module`.
-- The health report will put `causes` beside `summary` once its protocol supports
-  that member; it is not sent by the current health report. Health causes follow
-  the order of the summary, including settings refusals or approvals still
-  needed. The list keeps up to eight causes even if fitting the summary takes
-  fewer words. A startup summary has no causes for the health line it replaced.
+- The answer to a health check has `causes` beside its `summary`. They follow the
+  order of the summary, including settings refusals or approvals still needed.
+  The list keeps up to eight causes, also those that the summary has no room for.
+  The CortexKit service passes on the first 4 KiB of it. While Connected Devices
+  starts and says so in its summary, there are no causes. An entry can also be
+  there with the status `ok`; then it is news and no fault.
 
 These lists follow the [causes contract](https://github.com/cortexkit/commons/blob/HEAD/crates/cortexkit-causes/CONTRACT.md).
 Readers skip unknown members; they must not require `causes`. The catalog is
