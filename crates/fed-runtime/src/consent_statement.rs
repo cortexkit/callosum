@@ -100,6 +100,8 @@ pub enum Check {
     Time,
     /// The statement approves, and the person chose the approve option.
     Decision,
+    /// The card has content that it can't explain, so nobody can approve it.
+    DeclineOnly,
     Unreadable,
 }
 
@@ -116,6 +118,7 @@ impl Check {
             Self::Signature => "signature",
             Self::Time => "time",
             Self::Decision => "decision",
+            Self::DeclineOnly => "decline_only",
             Self::Unreadable => "unreadable",
         }
     }
@@ -131,7 +134,7 @@ impl Check {
             Self::Computer | Self::Binding | Self::Round => "plan",
             Self::Device | Self::Key => "key",
             Self::Time => "time",
-            Self::Decision => "decision",
+            Self::Decision | Self::DeclineOnly => "decision",
             Self::Unreadable => return None,
         })
     }
@@ -151,6 +154,8 @@ pub struct CardBinding {
     pub filed_at_ms: u64,
     /// `filed_at_ms` plus the card's lifetime.
     pub expires_at_ms: u64,
+    /// The card has content that it can't explain, so no approval counts.
+    pub decline_only: bool,
 }
 
 /// A paired approving device as the store currently records it.
@@ -247,6 +252,9 @@ pub fn verify(
     }
     if field("decision") != "approved" || chosen_option != APPROVE_OPTION {
         return Err(Check::Decision);
+    }
+    if card.decline_only {
+        return Err(Check::DeclineOnly);
     }
     Ok(())
 }

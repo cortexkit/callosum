@@ -32,6 +32,7 @@ fn phone() -> PublicKey {
 
 fn card() -> CardBinding {
     CardBinding {
+        decline_only: false,
         elicitation_id: ELICITATION_ID.into(),
         round: 0,
         plan_digest: PLAN_DIGEST.into(),
@@ -165,6 +166,7 @@ impl Case {
             Some(AnsweringSurface::Paired(phone().fingerprint())),
             COMPUTER_HEX,
             &CardBinding {
+                decline_only: false,
                 round: self.round,
                 ..card()
             },

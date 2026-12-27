@@ -4529,7 +4529,7 @@ them is part of the plan's digest.
 | --- | --- |
 | `waits` | `true`: the card has no deadline, and the request stays open until a person has answered or the card is gone. Without it, or with `false`, the card ends after five minutes and every end without an approval is `declined`. |
 | `replaces` | Only with `waits`: the `plan_digest` of the earlier waiting request whose place this one takes. The daemon sends no CANCEL for that one; it's answered `expired` once the new card is there. |
-| `field_texts`, `field_directions` | With or without `waits`: two lists, each with one entry for every entry of `plan.changeset.fields` in the same order, which say each change in words. Connected Devices doesn't read them and passes each on as a member of the same name beside `config_plan` in the filing, if Approvals provides `config-plan-texts/v1`. Each entry names its setting with `module_id`, `path` and `project_id`. A list that doesn't match the plan's settings row by row, a list with more than 32 KiB, or a value that isn't a list is left out. If Approvals refuses the form of the filing (`elicitation_invalid_request`), Connected Devices files it once more without both. The card is filed all the same. |
+| `field_texts`, `field_directions` | With or without `waits`: two lists, each with one entry for every entry of `plan.changeset.fields` in the same order, which say each change in words. Connected Devices passes each on as a member of the same name beside `config_plan` in the filing, if Approvals provides `config-plan-texts/v1`. Each entry names its setting with `module_id`, `path` and `project_id`. A list that doesn't match the plan's settings row by row, a list with more than 32 KiB, or a value that isn't a list is left out. If Approvals refuses the form of the filing (`elicitation_invalid_request`), Connected Devices files it once more without both. The card is filed all the same. |
 | `authors`, `field_authors` | With or without `waits`: who changed the settings files. `field_authors` has one entry for every entry of `plan.changeset.fields` in the same order, with positions in `authors` and `others`. Beside the plan, not part of its digest. If the running Approvals names `config-plan-authors/v1` in its `capabilities.provides`, the filing carries them as `changed_by`, by setting: at most 4 authors for one change, `others: true` for anybody more or unknown, no row for a change about which nothing is known. |
 | `answers`, `note` | With or without `waits`: words for the two answers and one sentence beside them. With `config-plan-authors/v1` they go into the filing as `answer_words` (`approve`, `decline`, `note`), all three or none. What an answer means doesn't change. |
 | `note_code` | With or without `waits`: what a "no" does with the settings file, as a word (1 to 32 characters `a-z 0-9 _`), such as `leaves_the_file`. If the running Approvals names `config-plan-decline-does/v1` in its `capabilities.provides`, the filing carries the word as `decline_does`, also one that Connected Devices doesn't know. |
@@ -4553,8 +4553,9 @@ After a restart of either side the daemon sends the same request again. Connecte
 Devices finds the card by the plan's digest and goes on with it, so an answer given
 meanwhile counts. If Approvals no longer has the card, a new one is filed. An answer
 that Connected Devices has given may have got lost with the connection, so its next
-process gives it once more. Within one process, a new request for an answered plan
-asks the person again.
+process gives it once more. That holds for ten minutes after the answer, and only
+until a person answers another settings card. After that, and always within one process,
+a new request for an answered plan asks the person again.
 
 A CANCEL for a waiting request withdraws its card, a lost connection doesn't. To tell
 them apart, Connected Devices calls the daemon once after either: only a connection
@@ -4583,6 +4584,14 @@ plan safely: `previous`, `snapshot`, `reviewed_programs`, `edit_plan`,
 `tuple_targets`, `project_approval_digests`, `fleet_records` and
 `review.edit_registry`. Every other member that the card has no place for goes into
 `other_sections`, and an answering app offers only Decline for such a card.
+Connected Devices accepts no approval for it either: a signed one is reported with
+the code `decision`, and the card asks again.
+
+Every text of the plan shows a control, invisible or reordering character as its
+code: a line break is `\u{a}`, a right-to-left override `\u{202e}`. A `\u{` that
+stands in the text itself becomes `\u{5c}u{`, so two different values never look the
+same. In `field_texts` and `field_directions` line breaks and tabs become spaces
+first.
 
 Three members of `config_plan` come from `apply_plan` members that used to stay in
 `other_sections.apply_plan` in every case. Connected Devices sends them only if

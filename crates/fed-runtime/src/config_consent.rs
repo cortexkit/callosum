@@ -576,6 +576,7 @@ impl ConsentHandler {
         };
         let elicitation_id = filed.elicitation_id;
         let card = CardBinding {
+            decline_only: is_decline_only(&params),
             elicitation_id: elicitation_id.clone(),
             round: 0,
             plan_digest: request.plan_digest.as_str().to_string(),
@@ -589,6 +590,11 @@ impl ConsentHandler {
             () = tokio::time::sleep_until(deadline) => Settled::Expired,
             settled = self.follow_card(&elicitation_id, &card, Some(deadline)) => settled,
         };
+        if matches!(settled, Settled::Approved | Settled::Declined) {
+            if let Some(cards) = &self.waiting {
+                cards.forget_earlier_answers().await;
+            }
+        }
         match settled {
             Settled::Approved if !cancel.is_cancelled() => {
                 tracing::info!(target: "consent", "an eligible device approved the settings change");
@@ -835,6 +841,8 @@ impl ConsentHandler {
             None => 0,
             Some(round) => round.as_u64().ok_or(Check::Round)?,
         };
+        // The card can have been filed for an Approvals that takes less than today's.
+        card.decline_only |= is_decline_only(record);
         // Bound decoding by the largest supported signature. The verifier
         // applies the bound for the actual key after the device and key checks.
         let mut signature_bytes = [0; RSA_SIGNATURE_LEN];
@@ -893,6 +901,31 @@ pub fn filing_params(
 }
 
 type FilingResult<T> = Result<T, ()>;
+
+/// Whether a filing or its record has content that the card can't explain. Such a
+/// card can only be declined, whatever an app offers.
+fn is_decline_only(filing: &Value) -> bool {
+    filing["config_plan"].get("other_sections").is_some()
+}
+
+/// The same content with every hidden or reordering character spelled out, in values
+/// and in member names. It runs before the bounds are checked and the two sides of a
+/// change are compared, so nothing is cut or taken as equal because of it.
+fn escaped<T: serde::Serialize + serde::de::DeserializeOwned>(content: &T) -> FilingResult<T> {
+    fn walk(value: Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(fed_core::pairing::display_escaped(&text)),
+            Value::Array(items) => items.into_iter().map(walk).collect(),
+            Value::Object(members) => members
+                .into_iter()
+                .map(|(name, value)| (fed_core::pairing::display_escaped(&name), walk(value)))
+                .collect(),
+            other => other,
+        }
+    }
+    let content = serde_json::to_value(content).map_err(|_| ())?;
+    serde_json::from_value(walk(content)).map_err(|_| ())
+}
 
 fn fits(condition: bool) -> FilingResult<()> {
     condition.then_some(()).ok_or(())
@@ -957,7 +990,7 @@ fn build_filing(
     files_supported: bool,
 ) -> FilingResult<Value> {
     let base_revision = request.base_revision.to_string();
-    let changeset = &request.plan.changeset;
+    let changeset = &escaped(&request.plan.changeset)?;
     fits(expires_in_ms.is_none_or(|ms| (1..=300_000).contains(&ms)))?;
     fits(changeset.fields.len() <= 64)?;
     let changes: Vec<Value> = changeset.fields.iter().map(change_row).collect();

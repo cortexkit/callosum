@@ -186,6 +186,21 @@ pub fn display_safe(label: &str) -> String {
         .collect()
 }
 
+/// Show the characters that [`display_safe`] strips as `\u{202e}` instead, for text
+/// whose exact value matters. Different texts stay different: a `\u{` that stands in
+/// the text itself becomes `\u{5c}u{`.
+pub fn display_escaped(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        if hides_or_disguises_text(c) || text[at..].starts_with("\\u{") {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
+}
+
 /// True for a character that renders as nothing, or as blank space that is not
 /// a real space, or that reorders, joins or restyles the text around it.
 ///

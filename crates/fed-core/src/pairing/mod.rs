@@ -18,7 +18,10 @@ pub use proof::{
     decode_android_chain, PairingProof, ProofChallenge, ProofFrameError, SessionProof,
     ANDROID_PROOF_FORMAT, MAX_ANDROID_CHAIN, MAX_PROOF_HEADER,
 };
-pub use qr::{display_safe, QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
+pub use qr::{
+    display_escaped, display_safe, QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS,
+    QR_PREFIX,
+};
 pub use verdict::{PairingVerdict, VerdictReader, VerdictViolation};
 
 use snow::{

@@ -7,8 +7,9 @@
 //!   filed, so that a request with the same digest goes on with the same card
 //!   after a restart of either side, and an answer given meanwhile counts.
 //! - When a person has answered, the row stays: the answer may get lost with the
-//!   connection. The next process reads it from the card once more. In this
-//!   process, a new request for the same plan asks the person again.
+//!   connection. The next process reads it from the card once more, for ten minutes
+//!   and only until a person answers another card. In this process, a new request
+//!   for the same plan asks the person again.
 //! - A CANCEL from the daemon withdraws the card. A lost connection doesn't.
 //! - `replaces` names the plan of the earlier waiting request whose place this
 //!   one takes. Both cards share their `dedup_key`, so Approvals withdraws the
@@ -50,6 +51,10 @@ const MAX_EARLY_REQUESTS: usize = 16;
 /// How long the card of a request that got an error, during the start or later, waits
 /// for the daemon to ask again. The daemon does that within a few minutes.
 const EARLY_KEPT: Duration = Duration::from_secs(600);
+
+/// How long an answer counts again for a request with the same plan, after a restart.
+/// It's time enough for the daemon to ask again when the first reply got lost.
+const ANSWER_KEPT_MS: u64 = 600_000;
 
 /// The members with the display texts, in a request and in a filing.
 const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
@@ -229,6 +234,9 @@ impl RequestExtras {
                 .all(|member| row[*member] == change[*member])
         };
         for (member, texts) in &self.texts {
+            let Some(texts) = shown_texts(texts) else {
+                continue;
+            };
             if texts.as_array().is_some_and(|rows| {
                 rows.len() == changes.len() && rows.iter().zip(changes).all(same_setting)
             }) {
@@ -236,6 +244,23 @@ impl RequestExtras {
             }
         }
     }
+}
+
+/// The display texts without hidden characters. A module may break the lines of a
+/// description, and a space says the same.
+fn shown_texts(texts: &Value) -> Option<Value> {
+    fn one_line(value: &Value) -> Value {
+        match value {
+            Value::String(text) => json!(text.replace("\r\n", " ").replace(['\n', '\t'], " ")),
+            Value::Array(items) => items.iter().map(one_line).collect(),
+            Value::Object(members) => members
+                .iter()
+                .map(|(name, value)| (name.clone(), one_line(value)))
+                .collect(),
+            other => other.clone(),
+        }
+    }
+    escaped(&one_line(texts)).ok()
 }
 
 /// A word of the service that Approvals takes: other text would cost the card.
@@ -649,7 +674,28 @@ impl WaitingCards {
         // Without this mark, the next process waits on the card and gets the
         // same answer.
         self.save(&settled).await;
+        self.forget_answers_but(Some(&card.plan_digest)).await;
         true
+    }
+
+    /// A person has just answered another card, so an earlier answer whose change was
+    /// never made doesn't count any more.
+    pub(super) async fn forget_earlier_answers(&self) {
+        let _changing = self.changing.lock().await;
+        self.forget_answers_but(None).await;
+    }
+
+    async fn forget_answers_but(&self, latest: Option<&str>) {
+        let latest = latest.map(str::to_owned);
+        self.with_store(move |store| {
+            for card in store.waiting_cards()? {
+                if card.settled_ms.is_some() && Some(&card.plan_digest) != latest.as_ref() {
+                    store.waiting_card_delete(&card)?;
+                }
+            }
+            Ok(())
+        })
+        .await;
     }
 
     /// The cancellation of this turn's request fired. Find out why, off the
@@ -724,6 +770,14 @@ impl WaitingCards {
 struct Replaced {
     plan_digest: String,
     card: Option<WaitingCard>,
+}
+
+/// The open card of a waiting request.
+struct OpenedCard {
+    card: WaitingCard,
+    /// It was filed earlier.
+    found: bool,
+    decline_only: bool,
 }
 
 /// Approvals has no such card, or keeps it no longer.
@@ -817,7 +871,11 @@ impl ConsentHandler {
     ) -> ConsentReply {
         let mut card_unknown = false;
         loop {
-            let (card, found) = match self
+            let OpenedCard {
+                card,
+                found,
+                decline_only,
+            } = match self
                 .open_card(cards, turn, request, extras, card_unknown)
                 .await
             {
@@ -825,6 +883,7 @@ impl ConsentHandler {
                 Err(reply) => return reply,
             };
             let binding = CardBinding {
+                decline_only,
                 elicitation_id: card.elicitation_id.clone().unwrap_or_default(),
                 round: 0,
                 plan_digest: card.plan_digest.clone(),
@@ -871,8 +930,7 @@ impl ConsentHandler {
         }
     }
 
-    /// Make sure that the plan has an open card. The flag says whether it was
-    /// filed earlier. `card_unknown` means that Approvals has just said that it
+    /// Make sure that the plan has an open card. `card_unknown` means that Approvals has just said that it
     /// doesn't know the card of the plan's row.
     async fn open_card(
         &self,
@@ -881,7 +939,7 @@ impl ConsentHandler {
         request: &ConsentRequest,
         extras: &RequestExtras,
         card_unknown: bool,
-    ) -> Result<(WaitingCard, bool), ConsentReply> {
+    ) -> Result<OpenedCard, ConsentReply> {
         let _changing = cards.changing.lock().await;
         let plan_digest = turn.plan_digest.clone();
         let replaces: Option<String> = extras.replaces.clone().map(String::from);
@@ -907,11 +965,31 @@ impl ConsentHandler {
             .and_then(|replaced| replaced.card.as_ref())
             .or(row.as_ref())
             .map(|card| card.dedup_key.clone());
-        let ask_anew = card_unknown || cards.state().settled.contains(&turn.plan_digest);
+        let now_ms = (self.clock)();
+        // A clock that was set back makes the age unknown.
+        let too_old = |settled_ms: u64| {
+            now_ms
+                .checked_sub(settled_ms)
+                .is_none_or(|age| age > ANSWER_KEPT_MS)
+        };
+        let ask_anew = card_unknown
+            || cards.state().settled.contains(&turn.plan_digest)
+            || row
+                .as_ref()
+                .and_then(|card| card.settled_ms)
+                .is_some_and(too_old);
+        // What was filed earlier isn't kept. This is the least that such a card can't
+        // explain; the record of an answer has the rest.
+        let earlier = |card| OpenedCard {
+            card,
+            found: true,
+            decline_only: build_filing(request, "", None, true)
+                .map_or(true, |filing| is_decline_only(&filing)),
+        };
         let mut known = row.filter(|_| !ask_anew);
         if let Some(card) = known.take_if(|card| card.elicitation_id.is_some()) {
             cards.stands(turn, &card, replaced).await;
-            return Ok((card, true));
+            return Ok(earlier(card));
         }
         let Some(support) = self.cingulate.config_plan_support().await else {
             return Err(ConsentReply::unavailable(
@@ -929,7 +1007,7 @@ impl ConsentHandler {
                 cards.save(card).await;
                 let card = card.clone();
                 cards.stands(turn, &card, replaced).await;
-                return Ok((card, true));
+                return Ok(earlier(card));
             }
         }
         let directory = Arc::clone(&self.directory);
@@ -995,7 +1073,11 @@ impl ConsentHandler {
         card.elicitation_id = Some(filed.elicitation_id);
         cards.save(&card).await;
         cards.stands(turn, &card, replaced).await;
-        Ok((card, false))
+        Ok(OpenedCard {
+            card,
+            found: false,
+            decline_only: is_decline_only(&params),
+        })
     }
 }
 
