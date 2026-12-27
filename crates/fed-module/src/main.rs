@@ -4323,6 +4323,7 @@ mod tests {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         let mut expected = vec![
             "bind-no-project/v1",
+            "peer-build/v1",
             "scope-on-behalf-of/v1",
             "flow-scopes/v1",
             "flow-identity-scopes/v1",
