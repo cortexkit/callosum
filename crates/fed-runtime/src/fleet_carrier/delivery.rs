@@ -354,6 +354,14 @@ impl FleetCarrier {
                 results.observe(&lease, &keys, entry);
             }
             carrier.signal();
+            if carrier
+                .guards
+                .borrow()
+                .values()
+                .any(|guard| guard.ready && guard.takes_shown)
+            {
+                carrier.want_records();
+            }
             Ok(())
         })
         .await
@@ -392,6 +400,7 @@ impl FleetCarrier {
         let offline = through.is_none();
         let mut updates = Vec::new();
         let mut lanes = BTreeMap::<String, GuardLane>::new();
+        let mut showing = BTreeSet::new();
         let mut settings = SettingsLane::default();
         let mut work = JoinSet::<Result<Done, String>>::new();
         let mut wanted = self.records_wanted.subscribe();
@@ -479,6 +488,8 @@ impl FleetCarrier {
                 && removals.is_none_or(|removals| removals == KeptRemovals::InReading);
             let mut offered = by_guard(sweep.deliveries);
             let mut for_others = by_guard(sweep.for_others);
+            let mut shown = sweep.shown;
+            let shown_pass = CancellationToken::new();
             for guard in guards.values().filter(|guard| guard.ready) {
                 let lane = lanes.entry(guard.module.clone()).or_default();
                 if lane.busy {
@@ -533,7 +544,31 @@ impl FleetCarrier {
                 if !batch.is_empty() {
                     lane.busy = true;
                     work.spawn(carrier.deliver_batch(lease, guard.module.clone(), batch));
+                    continue;
                 }
+                if offline || now.standing.outside || showing.contains(&guard.module) {
+                    continue;
+                }
+                let Some(batch) = shown.remove(&guard.module) else {
+                    continue;
+                };
+                let pause = batch
+                    .lane
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pause_until;
+                if let Some(until) = pause.filter(|until| *until > Instant::now()) {
+                    wake = wake.min(until);
+                    continue;
+                }
+                let guard = guard.clone();
+                let link = now.link.clone();
+                let pass = shown_pass.clone();
+                showing.insert(guard.module.clone());
+                work.spawn(async move {
+                    carrier.show_batch(&lease, &guard, link, batch, pass).await;
+                    Ok(Done::Shown(guard.module))
+                });
             }
             if self.settings_available() {
                 if let Some(attempt) = settings.start(&sweep.settings) {
@@ -565,14 +600,19 @@ impl FleetCarrier {
                             }
                         }
                         Done::Settings(attempt, result) => settings.finish(attempt, result),
+                        Done::Shown(module) => { showing.remove(&module); }
                     }
                 }
                 _ = wanted.changed() => {
+                    shown_pass.cancel();
                     // A guard that restarts reports on every record at once.
                     tokio::time::sleep_until(swept_at + SWEEP_GAP).await;
                 }
                 () = tokio::time::sleep_until(wake) => {},
             }
+            // Recheck the unsent copies after any change. A call already sent
+            // can still finish so its successful reply isn't lost.
+            shown_pass.cancel();
         }
     }
 
@@ -857,7 +897,7 @@ fn by_guard(deliveries: Vec<Delivery>) -> BTreeMap<String, Vec<Delivery>> {
 struct CutStart {
     footing: Footing,
     /// As in [`FleetCarrier::resyncs`].
-    resyncs: Arc<BTreeMap<String, (String, String)>>,
+    resyncs: Arc<BTreeMap<String, super::GuardResync>>,
     offline_told: Arc<Mutex<OfflineTold>>,
 }
 
@@ -875,12 +915,12 @@ struct OfflineKey {
 }
 
 impl OfflineKey {
-    fn new(guard: &Guard, resyncs: &BTreeMap<String, (String, String)>) -> Self {
+    fn new(guard: &Guard, resyncs: &BTreeMap<String, super::GuardResync>) -> Self {
         let token = guard.token();
         let request = resyncs
             .get(&guard.module)
-            .filter(|(who, _)| *who == token)
-            .map(|(_, question)| question.clone());
+            .filter(|entry| entry.token == token)
+            .and_then(|entry| entry.request.clone());
         Self {
             module: guard.module.clone(),
             token,
@@ -1038,6 +1078,7 @@ enum Done {
         sent: Option<Result<(), GuardError>>,
     },
     Settings(SettingsAttempt, Result<(), DeliveryError>),
+    Shown(String),
 }
 
 /// The keys the hub holds of records that guards could put back, for as long

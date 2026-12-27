@@ -1,0 +1,92 @@
+{
+  "cases": [
+    {
+      "name": "shown_to_guard",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_shown",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjpbIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhIiwiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGIiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTcwMDAwMDA2MDAwMCwiZmxlZXRfaWQiOiJmaXh0dXJlLWZsZWV0IiwiaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMSIsImlzc3VlZF9hdF9tcyI6MTcwMDAwMDAwMDAwMCwiaXNzdWVyIjoidGVzdC1ndWFyZCIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiZmZiYzJkZmM0MDI3ODIzMjVkYTcxMTMyMTAwZTc0ZmY1MTFkMTU4NWRkODBlNGVhMTk2ZWQ0YmNhY2UzZmVmMiJ9LCJzaWduZXIiOnsia2V5IjoiZGV2aWNlIiwiZmluZ2VycHJpbnQiOiI4OWVhZTQ0YTI2YTZlMTlmMzhlMTA2Mjg3NTI3MGY4YTNmNDA3YWU5N2ZkZTA5NmY2OGUwYWY3NzRjM2Y4MGQ4In0sInNpZ25hdHVyZSI6Ik1FUUNJQ1dIaEhwbTd1SldNZUpPSVpBUTVOeTUtbWdlTnlZaV9XcVFOclNPSmJKSUFpQTc2Tmhrb0pEYk1ubDlUT05pemdaWGJfc1RYSF8xeGt3eVFxUFo0RUdwWHciLCJwYXlsb2FkIjoiZXlKbWFYaDBkWEpsSWpwMGNuVmxmUSJ9"
+        }
+      }
+    },
+    {
+      "caller": "reserved:test-guard",
+      "name": "status_of_shown_grant",
+      "reply": {
+        "records": [
+          {
+            "digest": "6a5af1c399c07ba17216c88b7e23cf3311d760f44e44dd7d11f35dc28ce1a717",
+            "id": "00000000000000000000000000000001",
+            "kind": "fleet-grant/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "reason": "signer_unknown",
+                "state": "waiting"
+              },
+              {
+                "machine_id": "0000000000000000000000000000000b",
+                "result_at_ms": 1700000000012,
+                "revision": 7,
+                "state": "applied"
+              }
+            ],
+            "targets_complete": true
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "6a5af1c399c07ba17216c88b7e23cf3311d760f44e44dd7d11f35dc28ce1a717",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "real_delivery_after_pairing",
+      "reply": {},
+      "request": {
+        "method": "fleet.record_deliver",
+        "params": {
+          "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjpbIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhIiwiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGIiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTcwMDAwMDA2MDAwMCwiZmxlZXRfaWQiOiJmaXh0dXJlLWZsZWV0IiwiaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMSIsImlzc3VlZF9hdF9tcyI6MTcwMDAwMDAwMDAwMCwiaXNzdWVyIjoidGVzdC1ndWFyZCIsImtpbmQiOiJmbGVldC1ncmFudC92MSIsInBheWxvYWRfZGlnZXN0IjoiZmZiYzJkZmM0MDI3ODIzMjVkYTcxMTMyMTAwZTc0ZmY1MTFkMTU4NWRkODBlNGVhMTk2ZWQ0YmNhY2UzZmVmMiJ9LCJzaWduZXIiOnsia2V5IjoiZGV2aWNlIiwiZmluZ2VycHJpbnQiOiI4OWVhZTQ0YTI2YTZlMTlmMzhlMTA2Mjg3NTI3MGY4YTNmNDA3YWU5N2ZkZTA5NmY2OGUwYWY3NzRjM2Y4MGQ4In0sInNpZ25hdHVyZSI6Ik1FUUNJQ1dIaEhwbTd1SldNZUpPSVpBUTVOeTUtbWdlTnlZaV9XcVFOclNPSmJKSUFpQTc2Tmhrb0pEYk1ubDlUT05pemdaWGJfc1RYSF8xeGt3eVFxUFo0RUdwWHciLCJwYXlsb2FkIjoiZXlKbWFYaDBkWEpsSWpwMGNuVmxmUSJ9"
+        }
+      }
+    },
+    {
+      "name": "take_back_from_this_computer",
+      "published": {
+        "container_b64url": "eyJyZWNvcmQiOnsiY2FuY2VscyI6W3siZ3JhbnRfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMSJ9XSwiY29tcHV0ZXJzIjoiZmxlZXQiLCJmbGVldF9pZCI6ImZpeHR1cmUtZmxlZXQiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAzIiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJ0ZXN0LWd1YXJkIiwia2luZCI6ImZsZWV0LXJldm9rZS92MSJ9LCJzaWduZXIiOnsia2V5IjoiY29tcHV0ZXIiLCJib3hfaWQiOiIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYSJ9LCJzaWduYXR1cmUiOiJqNXpNZnlIMWZYTkkzLXNHcm1lLWRLeENycXZuNnY3VmlIV2lWZWppRmJQYjhYS0d0MmdLUnlvS3NrYlpxdWdHU18wZG0wUjhMSGZLTjI5eTN5QTdEdyJ9",
+        "key": "revoke.00000000000000000000000000000003"
+      },
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000003"
+      },
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000001"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000003",
+            "issued_at_ms": 1700000000000,
+            "issuer": "test-guard",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    }
+  ]
+}

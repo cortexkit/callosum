@@ -141,7 +141,7 @@ impl Results {
         }
     }
 
-    fn verify_result(
+    pub(super) fn verify_result(
         &self,
         lease: &FleetLease,
         keys: &FleetKeyBook,

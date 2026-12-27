@@ -1076,6 +1076,7 @@ async fn fleet_revoke_sign_samples() -> Value {
                 ready: true,
                 takes_taps: false,
                 takes_others: false,
+                takes_shown: false,
             },
         );
     });
@@ -1483,6 +1484,7 @@ async fn fleet_status_for_guards_samples() -> Value {
                 ready: true,
                 takes_taps: false,
                 takes_others: false,
+                takes_shown: false,
             },
         );
     });
