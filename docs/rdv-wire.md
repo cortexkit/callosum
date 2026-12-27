@@ -1292,45 +1292,39 @@ challenge after the refused upgrade is sufficient.
 
   Normative rules:
 
-  - **Counter.** There is one durable counter per (account_id, recipient
-    x25519_pubkey). It survives reconnects and control-session supersession. A
-    new pubkey, including a re-enrollment under a new pubkey, starts at 0, so
-    its first dispatched message is `1`.
-  - **Durable dispatch queue.** This is the atomicity mechanism. The DO actor
-    is not atomic across awaits, because async signing opens its input gate, so
-    assign, sign and send MUST be a persisted state machine rather than an
-    in-memory sequence:
-    1. In one synchronous SQL transaction, with no await between reserve and
-       commit, reserve n = counter + 1 and insert the dispatch-intent row
-       (recipient, n, session_generation, unsigned payload intent). The
-       durable per-recipient high-water mark advances at reservation.
-    2. Materialize the final wire bytes for exactly that head row (sign
-       enveloped types; serialize plain types the same way) and persist them
-       to the row under a CAS or version check.
-    3. Send only the persisted bytes. Never dispatch n+1 to a recipient while
-       its n is pending.
-    4. After the local `ws.send` call succeeds, retire the head row only:
-       advance or delete that row and nothing else.
-
-    A crash between steps may redeliver an exact duplicate n with the same
-    bytes. It never causes a gap, and never different payload bytes under the
-    same n. Persisted backlog and queue rows are unsigned intents, and final
-    bytes are materialized only at dispatch. A pre-signed stored envelope would
-    freeze a `server_seq` before the dispatch order is known.
-  - **Session rollover.** Generation fencing decides what happens to a pending
-    queue when the control session dies or is superseded.
-    `session_generation` is durable and persisted with the recipient's counter
-    row. A new proven hello runs one synchronous transaction: it bumps the
-    generation, fences all old-generation intent rows, and reserves the number
-    for the new barrier snapshot under the new generation. The
-    materialize-CAS and the send step are both conditional on the row's
-    generation being the active one. A stale old-generation signing completion,
-    whose await lands after supersession, fails its CAS and cannot dispatch.
-    Old-generation rows are fenced and their reserved numbers are burned:
-    never sent. That is legal because the cursor is per session and seeds from
-    the barrier snapshot, so the recipient never sees the hole. Burning happens
-    only at rollover. A crash within one generation never burns a number: the
-    dispatcher resumes the durable head under the crash rule above.
+  - **What a client may rely on.** Within one control session the numbers are
+    contiguous, and no number ever carries two different payloads. Across
+    sessions they only grow: a session starts above every number of the
+    sessions before it, with a gap of any size. The numbers belong to
+    (account_id, recipient x25519_pubkey), and a new pubkey, including a
+    re-enrollment under one, starts anew. How the service keeps this is its own
+    matter; the next three rules are what it has to hold on the way.
+  - **Dispatch.** The DO actor is not atomic across awaits, because async
+    signing opens its input gate. So one dispatcher per session takes the
+    messages in order: it assigns the number, builds and signs the final bytes,
+    and sends them, and it never dispatches n+1 while n is pending. Queued
+    messages are unsigned intents. A pre-signed envelope would freeze a
+    `server_seq` before the dispatch order is known.
+  - **Lost memory ends the session.** The queue may live in memory. Then the
+    socket itself carries what a service without its memory needs to know: the
+    highest number assigned, written before that message is sent; whether
+    anything is waiting to be sent, written in the same synchronous step that
+    decides it; and the revision of the account's device list that the client
+    was last told. A service that wakes up without its memory MUST close a
+    control session with `1012` if a message was assigned and may not have been
+    sent, if anything was waiting, or if the device list has moved on since. It
+    never resumes such a queue and never guesses. The client treats `1012` like
+    a lost connection, and the next session's snapshot has everything. An idle
+    session with nothing owed stays open through a hibernation.
+  - **Numbers between sessions.** The counter's durable value is an upper
+    bound: the service raises it before it uses a number above it, and may raise
+    it by a whole block for a session. Unused numbers of a block are never sent.
+  - **Session rollover.** Generation fencing decides what happens to the
+    waiting messages when the control session dies or is superseded.
+    `session_generation` is durable. A new proven hello bumps it in one
+    synchronous transaction. Every send is conditional on its session still
+    being the active one, so a signing that completes after the supersession
+    can't dispatch. Messages of an old session are dropped with it.
 
     Fencing disposition for every dispatched class (exhaustive):
 
@@ -1347,15 +1341,11 @@ challenge after the refused upgrade is sufficient.
       six approval, removal and merge notices of §5.7) is not lost. The
       durable source rows survive: the §5.5 delivery state and evidence
       sidecar, or the durable notice inbox for §5.7. After the new session's
-      barrier snapshot, the dispatcher rematerializes fresh intents from
-      source state under the new generation, with fresh numbers.
-      Rematerialization is idempotent by construction, with the dedup key
-      (recipient, generation, source kind, source id). A crash between the
-      generation bump and rematerialization just re-runs the source scan. A
-      head that was sent but not retired rematerializes too. That is
-      at-least-once backlog delivery with fresh numbers, which is explicitly
-      legal. It does not break the same-n rule, which constrains one n, not
-      one logical item.
+      barrier snapshot, the dispatcher sends them anew from source state, with
+      fresh numbers and once per item and session. An item that was sent but
+      not acknowledged is sent again, too. That is at-least-once delivery,
+      which is explicitly legal: the same-n rule constrains one n, not one
+      logical item.
     - `device_joined_receipt` is dropped. A receipt's source is the
       (recipient, join_event_id) delivery-row state itself. If the ack changed
       the row before the crash, the client recovers by acking again and gets a
@@ -1400,14 +1390,13 @@ challenge after the refused upgrade is sufficient.
     signature to verify, so a plain frame at a gap is quarantined by sequence
     alone. A regression (`≤` last seen) or an exact duplicate is dropped and
     counted and never acted on. An exact duplicate is byte-identical to the
-    frame already acted on at that n, which is the dispatcher's crash
-    redelivery case. A different payload at an already-seen n is a
+    frame already acted on at that n. A service up to r7 could send one after a
+    crash. A different payload at an already-seen n is a
     signing-authority violation: drop it, count it, and close.
 
     Precedence: the exact-duplicate rule is checked before the snapshot
     exception. A byte-identical redelivery of an n already acted on is dropped
-    even when it is a `registry_snapshot`, so a crash redelivery from the
-    dispatcher never re-applies a snapshot. A verified snapshot that differs
+    even when it is a `registry_snapshot`, so it never re-applies a snapshot. A verified snapshot that differs
     from the frame seen at that n, or arrives at an n not yet seen, is
     authoritative under the exception.
   - An authoritative `registry_snapshot` resets the recipient cursor to
@@ -1814,8 +1803,7 @@ barrier, duplicate/regression, gap and cursor advancement rules are exactly §4;
 discarding a notice's presentation does not exempt it from cursor participation.
 
 The durable notice inbox is the replay source, not stored signed envelopes.
-Same-session dispatch-crash redelivery retains identical signed bytes/sequence
-under §4. Logical retries retain the stable `notice_id`, operation id and
+Logical retries retain the stable `notice_id`, operation id and
 `state_version`. A new proven session gets its signed `registry_snapshot` barrier
 first, then fresh dispatches of **current** pending/resolved notice state, with
 fresh contiguous sequence numbers. Never rematerialize an obsolete actionable
@@ -2492,6 +2480,7 @@ Everything else from a device is `bad_request` or `4008`.
 
 | code | meaning |
 |---|---|
+| 1012 | the service lost its memory with something owed to this session (control; §4). The client connects again as after a lost connection |
 | 4000 | idle teardown (relay; dormant, not partition) |
 | 4001 | token revoked or version stale |
 | 4002 | superseded by a newer session (control) |
@@ -2708,26 +2697,18 @@ escapes.
 - Different bytes at an already-seen n are dropped and the socket is closed,
   as a signing-authority violation.
 - An invalid signature never advances the cursor.
-- Dispatcher crash vectors at each state-machine step (after reserve, after
-  materialize, after send but before retire) yield an exact duplicate n or a
-  clean retry. They never yield a gap or different bytes under one n.
+- A service that lost its memory with a message assigned, waiting or being
+  signed, or with a newer device list than the client was told, closes the
+  session with `1012`. It never sends a gap or different bytes under one n. With
+  nothing owed, the session stays open.
 - A duplicate n followed by a valid n+1 is accepted.
 - n+1 is never dispatched while n is pending.
-- The high-water mark advances at reservation.
-- A crash within one generation resumes the durable head and produces an
-  exact duplicate n. Numbers burn only at a generation rollover.
-- Session rollover: old-generation heads in each state (unsigned intent,
-  materialized, sent but not retired) are fenced during supersession and their
-  numbers burn. Intents bound to `of_seq`, signaling intents and receipt
-  intents are dropped. Backlog-sourced intents are rematerialized from source
-  state with fresh numbers after the new barrier. A rematerialized head that
-  was already sent is at-least-once delivery with fresh numbers, which is
-  legal.
-- A crash between the generation bump and rematerialization re-runs the source
-  scan idempotently, with the dedup key (recipient, generation, source kind,
-  source id).
-- A stale signing completion (an old-generation CAS landing after
-  supersession) cannot dispatch.
+- A session starts above every number that a session before it may have used,
+  also after a crash and when a session used more than one block.
+- Session rollover: messages bound to `of_seq`, signaling messages and receipts
+  are dropped with their session. What is owed from durable state is sent anew
+  after the new barrier with fresh numbers, also if it was already sent.
+- A signing that completes after its session was superseded cannot dispatch.
 - A no-op receipt lost at rollover is recovered by the client re-acking.
   Receipts never rematerialize.
 - Evicted-join evidence: a demoted join rematerializes as the original
@@ -2841,3 +2822,4 @@ escapes.
 | r7 | The service proves an account's signing key at the enrollment: `account_key_certificate` behind the header `CK-Account-Key: 1`, and the client's checks (§2.2, §3.3). |
 | r7, later amendments | The capability `approval-rows-v1`, and the rule that new values in the lists of joins and removals go only to programs that announced a capability for them (§3.6). The route with which a device changes its name, which computers already used (§3.5.1). |
 | r7, device copy | Optional `CK-Device-Copy` on enrollment, renewal, pair challenge and control upgrade; same-key replacement refusals and local sign-out (§3.3, §4). |
+| r7, dispatch in memory | §4 states what a client may rely on instead of how the service stores its queue. The queue of a session may live in memory. A service that lost it with something owed closes the session with `1012`, and `server_seq` may jump between sessions. No message changed, and a client of any earlier revision copes with both. |
