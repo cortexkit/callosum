@@ -31,7 +31,10 @@ use std::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::roster::{DeviceClass, LocalTrust, OrgMembership, Provenance, RosterEntry};
-use cortexkit_store::{open_sqlite, Migration, SqliteStore, StorageDescriptor, StoreError};
+use cortexkit_store::{
+    open_sqlite, HarmlessStep, MarkedChain, MarkedOutcome, Migration, SqliteStore,
+    StorageDescriptor, StoreError,
+};
 use fed_core::time::now_ms as now_unix_ms;
 use fed_core::{
     authority_digest::{
@@ -145,6 +148,17 @@ const BLOCK: u64 = 1024;
 /// versions are dense.
 pub const STORE_SCHEMA_VERSION: usize = MIGRATIONS[MIGRATIONS.len() - 1].version as usize;
 
+/// The migration that a program has to know to use a store that this one has migrated. The
+/// release manifest names it, and `ck upgrade` copies the store when it rises.
+pub fn store_schema_needed() -> u32 {
+    CHAIN.needed()
+}
+
+/// Compare a store with this program's migrations, on any connection and without a change.
+pub fn check_store_schema(conn: &rusqlite::Connection) -> Result<MarkedOutcome, StoreError> {
+    CHAIN.check(conn, "fed")
+}
+
 /// Recorded origin bodies remain available for at least this long before compaction.
 pub const BODY_RETENTION_FLOOR_MS: u64 = 3_600_000;
 
@@ -180,6 +194,7 @@ const FLEET_REMOVALS_SCHEMA: u32 = 114;
 const FLEET_REVOKE_REFUSED_SCHEMA: u32 = 115;
 const UNPAIRED_COMPUTERS_SCHEMA: u32 = 116;
 const REPLACEMENT_SCHEMA: u32 = 117;
+const FIRST_MARKED_SCHEMA: u32 = 118;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 

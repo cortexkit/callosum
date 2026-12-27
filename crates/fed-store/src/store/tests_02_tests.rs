@@ -1269,6 +1269,50 @@
         assert!(!reopened.migrate("fed", &longer).unwrap().store_ahead());
         std::fs::remove_dir_all(dir).ok();
     }
+    /// `ck upgrade --undo` leaves the store as it is after a harmless step. So this program has
+    /// to open it, and may not claim the newer schema for a trust document that it writes.
+    #[test]
+    fn a_harmless_step_of_a_newer_program_keeps_the_store_usable() {
+        let dir = temp_dir("store-ahead-harmless");
+        let desc = descriptor(&dir);
+        let ahead_version = MIGRATIONS.last().unwrap().version + 1;
+        let mut longer = MIGRATIONS.to_vec();
+        longer.push(Migration {
+            version: ahead_version,
+            statements: "CREATE TABLE from_a_newer_build (x INTEGER);",
+        });
+        drop(FedStore::open(&desc).unwrap());
+        for (harmless, opens) in [(true, true), (false, false)] {
+            let named = [HarmlessStep {
+                version: ahead_version,
+                because: "a table that no older program reads",
+            }];
+            let chain = MarkedChain::new(&longer, if harmless { &named } else { &[] });
+            let store = open_sqlite(&desc).unwrap();
+            if !harmless {
+                // The same step again, this time as one that a program has to know.
+                store
+                    .with_conn(|conn| {
+                        conn.execute_batch(
+                            "DROP TABLE from_a_newer_build;
+                             DELETE FROM cortexkit_schema_version
+                              WHERE version = (SELECT MAX(version) FROM cortexkit_schema_version);",
+                        )
+                    })
+                    .unwrap();
+            }
+            store.migrate_marked("fed", chain).unwrap();
+            drop(store);
+            assert_eq!(FedStore::open(&desc).is_ok(), opens, "harmless: {harmless}");
+            if opens {
+                let sqlite_path = dir.join("store.db");
+                let artifact = export_trust_document(&sqlite_path).unwrap();
+                let document: serde_json::Value = serde_json::from_slice(&artifact.bytes).unwrap();
+                assert_eq!(document["schema_version"], STORE_SCHEMA_VERSION);
+            }
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
     #[cfg(test)]
     #[test]
     fn audit_hash_migration_keeps_legacy_rows_verifiable() {

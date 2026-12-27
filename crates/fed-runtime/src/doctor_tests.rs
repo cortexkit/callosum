@@ -428,13 +428,7 @@ fn store_held_open_is_in_use_and_never_changed() {
 fn store_in_use_suppresses_schema_and_deep_findings() {
     let fixture = Fixture::migrated("in-use-suppresses-store");
     let store_version = STORE_SCHEMA_VERSION as u32 + 1;
-    Connection::open(&fixture.paths.store)
-        .unwrap()
-        .execute(
-            "INSERT INTO cortexkit_schema_version VALUES ('fed', ?1, 0)",
-            [store_version],
-        )
-        .unwrap();
+    migrated_by_a_newer_program(&fixture, store_version, store_version);
 
     let holder = HolderProcess::start("sqlite", &fixture.paths.store);
     let module_dir = fixture.paths.store.parent().unwrap();
@@ -452,17 +446,36 @@ fn store_in_use_suppresses_schema_and_deep_findings() {
     );
 }
 
+/// A newer program's bookkeeping: its last step, and the last one that a program has to know.
+fn migrated_by_a_newer_program(fixture: &Fixture, version: u32, needed: u32) {
+    let connection = Connection::open(&fixture.paths.store).unwrap();
+    connection
+        .execute(
+            "INSERT INTO cortexkit_schema_version VALUES ('fed', ?1, 0)",
+            [version],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE cortexkit_schema_needed SET version = ?1 WHERE namespace = 'fed'",
+            [needed],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_newer_store_that_this_program_can_use_is_checked_like_its_own() {
+    let fixture = Fixture::migrated("newer-schema-served");
+    let known = STORE_SCHEMA_VERSION as u32;
+    migrated_by_a_newer_program(&fixture, known + 1, known);
+    assert_eq!(ids(&fixture.check(Mode::Full)), Vec::<&str>::new());
+}
+
 #[test]
 fn newer_fed_schema_reports_store_and_build_versions() {
     let fixture = Fixture::migrated("newer-schema");
     let store_version = STORE_SCHEMA_VERSION as u32 + 1;
-    Connection::open(&fixture.paths.store)
-        .unwrap()
-        .execute(
-            "INSERT INTO cortexkit_schema_version VALUES ('fed', ?1, 0)",
-            [store_version],
-        )
-        .unwrap();
+    migrated_by_a_newer_program(&fixture, store_version, store_version);
 
     let findings = fixture.check(Mode::Quick);
     assert_eq!(ids(&findings), vec!["store.newer_than_program"]);

@@ -472,8 +472,13 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(|error| trust_error(format!("begin trust export snapshot: {error}")))?;
-    let schema_version = current_schema_version(&transaction)
+    let mut schema_version = current_schema_version(&transaction)
         .map_err(|error| trust_error(format!("read source schema_version: {error}")))?;
+    // A newer program added steps that this one can go on without. This one writes only
+    // what it knows, so the document may not claim more.
+    if check_store_schema(&transaction)?.can_serve() {
+        schema_version = schema_version.min(STORE_SCHEMA_VERSION as u32);
+    }
     let source_incarnation = transaction
         .query_row(
             "SELECT incarnation FROM fed_identity WHERE id = 0",

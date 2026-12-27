@@ -208,12 +208,12 @@ define_causes! {
         ], |cause| {
             cause.with_value("target", target)
         };
-    older_data_here(device: Option<Value>) => OTHER,
+    older_data_here() => OTHER,
         "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again. `device` is there if it's exactly one.",
         [
             StaticValueSpec::thing("device", "computer").optional(),
         ], |cause| {
-            with_optional(cause, "device", device)
+            cause
         };
     outcome_forgotten(target: Value) => OTHER,
         "The computer no longer knows how an earlier change ended.",

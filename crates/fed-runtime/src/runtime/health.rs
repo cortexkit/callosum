@@ -427,6 +427,13 @@ fn records_unread_note(since_ms: u64) -> String {
     )
 }
 
+fn with_device(cause: causes::Cause, device: Option<causes::Value>) -> causes::Cause {
+    match device {
+        Some(device) => cause.with_value("device", device),
+        None => cause,
+    }
+}
+
 /// The health note for a removal that a computer with a newer version made. Shared
 /// permissions count here only as far as their receivers can do without it.
 const REMOVAL_UNREAD: &str =
@@ -2186,7 +2193,7 @@ impl HealthState {
                 newer_keys_at.map(|device| {
                     HealthReason::new(
                         "a paired device last saw newer keys for this computer",
-                        causes::older_data_here(device),
+                        with_device(causes::older_data_here(), device),
                     )
                 }),
                 bus_unreachable,

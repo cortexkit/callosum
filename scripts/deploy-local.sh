@@ -90,7 +90,11 @@ sys.exit(not (ack["module_id"] == "callosum"
 import pathlib, sqlite3, sys
 db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True)
 try:
-    print(db.execute("SELECT COALESCE(MAX(version), 0) FROM cortexkit_schema_version WHERE namespace = 'fed'").fetchone()[0])
+    # The store says which step a program has to know. A store that is silent needs its last.
+    # No apostrophe in here: the bash of macOS counts it as a quote inside $(...).
+    marked = db.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cortexkit_schema_needed'").fetchone()
+    needed = marked and db.execute("SELECT version FROM cortexkit_schema_needed WHERE namespace = 'fed'").fetchone()
+    print((needed or db.execute("SELECT COALESCE(MAX(version), 0) FROM cortexkit_schema_version WHERE namespace = 'fed'").fetchone())[0])
 finally:
     db.close()
 PY
@@ -98,7 +102,7 @@ PY
     if [[ ! "$supported" =~ ^[0-9]+$ || ! "$actual" =~ ^[0-9]+$ ]]; then
       echo 'deploy-local: rollback refused: store or backup schema is unknown' >&2
     elif [ "$actual" -gt "$supported" ]; then
-      echo "deploy-local: rollback refused: store schema ${actual} exceeds backup support ${supported}" >&2
+      echo "deploy-local: rollback refused: the store needs schema ${actual}, and the backup supports ${supported}" >&2
     else
       restore="$(mktemp "${bin_dir}/.ck-callosum.rollback.XXXXXX")" || return
       # The record names the candidate's program, so it must not outlive it.

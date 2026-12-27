@@ -856,9 +856,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-store"
-version = "0.5.11"
+version = "0.5.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3250d9eaa39d93adfbc25d9068c123ffbc550d7a4c2941d85943cc137f5ee15"
+checksum = "8a6922f86a6b3ded89b7ed78059bb2fc490af05682b5ab3aabbafa8152c10fce"
 dependencies = [
  "cortexkit-causes",
  "cortexkit-lease",
@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "fed-base"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "fed-module"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "fed-runtime"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1377,7 +1377,7 @@ dependencies = [
 
 [[package]]
 name = "fed-store"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -163,19 +163,22 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
     let Ok(connection) = opened else {
         return (vec![store_unreadable_finding()], Vec::new());
     };
-    let Ok(version) = store::current_schema_version(&connection) else {
+    let Ok(schema) = store::check_store_schema(&connection) else {
         drop(connection);
         return (vec![store_unreadable_finding()], Vec::new());
     };
 
     let mut quick = Vec::new();
-    if version as usize > STORE_SCHEMA_VERSION {
+    if !schema.can_serve() {
         quick.push(no_fix_finding(
             "store.newer_than_program",
             Severity::Error,
             STORE_NEWER_SUMMARY,
             vec![
-                evidence("store_version", EvidenceValue::Version(version.to_string())),
+                evidence(
+                    "store_version",
+                    EvidenceValue::Version(schema.migrated.recorded.to_string()),
+                ),
                 evidence(
                     "build_version",
                     EvidenceValue::Version(STORE_SCHEMA_VERSION.to_string()),
@@ -191,7 +194,7 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
         // A newer schema may have changed the audit tables. This build can
         // verify only the schema it knows, while SQLite's integrity check
         // remains meaningful for either version.
-        if (version as usize) <= STORE_SCHEMA_VERSION {
+        if schema.can_serve() {
             match store::verify_audit_chain_connection(&connection) {
                 Ok(AuditChainState::BrokenAt { row_id }) => {
                     let audit_evidence = u64::try_from(row_id).map_or_else(

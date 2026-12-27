@@ -134,11 +134,14 @@ if commit:
         out.write(digest)
 PY
   printf 'old binary\n' >"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum"
-  "$real_python" - "$data/store.db" "$2" <<'PY'
+  "$real_python" - "$data/store.db" "$2" "$1" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     db.execute('CREATE TABLE cortexkit_schema_version(namespace TEXT, version INTEGER)')
     db.execute('INSERT INTO cortexkit_schema_version VALUES (?, ?)', ('fed', int(sys.argv[2])))
+    if sys.argv[3] == 'harmless_step':
+        db.execute('CREATE TABLE cortexkit_schema_needed(namespace TEXT PRIMARY KEY, version INTEGER NOT NULL)')
+        db.execute("INSERT INTO cortexkit_schema_needed VALUES ('fed', 7)")
 PY
   if [ "$1" = unknown_schema ]; then rm -f "$data/store.db"; fi
   if [ "$1" = temp ]; then
@@ -250,8 +253,9 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
       if [ "$status" != 0 ] || [ "$(<"$CK_TEST_DIR/victim")" != 'victim remains intact' ]; then
         echo "FAIL $test_name: debugger output followed attacker path or deploy failed"; failed=1; return
       fi ;;
-    same_schema|already_stopped)
+    same_schema|already_stopped|harmless_step)
       test_name=deploy_local_failed_health_restores_previous_binary
+      if [ "$1" = harmless_step ]; then test_name=deploy_local_rollback_accepts_a_newer_store_that_the_backup_can_use; fi
       if [ "$1" = already_stopped ]; then test_name=deploy_local_rollback_accepts_an_already_stopped_module; fi
       if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ] \
         || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:%040d\nrestart\nstop\nrecord:\nstart' 1)" ]; then
@@ -264,7 +268,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
         echo "FAIL $test_name: rollback replaced or started a binary without a safe stopped schema"; failed=1; return
       fi
       local reason='could not confirm callosum is stopped'
-      if [ "$1" = migration_during_stop ]; then reason='store schema 8 exceeds backup support 7'; fi
+      if [ "$1" = migration_during_stop ]; then reason='the store needs schema 8, and the backup supports 7'; fi
       if ! grep -q "rollback refused: $reason" "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: refusal did not name the failed guard"; failed=1; return
       fi ;;
@@ -279,6 +283,7 @@ with zipfile.ZipFile(sys.argv[1], "w") as package:
 run_case temp 7
 run_case same_schema 7
 run_case already_stopped 7
+run_case harmless_step 8
 run_case migration_during_stop 7
 run_case stop_failed 7
 run_case stop_unconfirmed 7
@@ -304,4 +309,4 @@ run_case package_unsigned 7
 run_case package_app_unsigned 7
 run_case package_unpublished 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 22 mocked tests passed'
+echo 'deploy-local: 23 mocked tests passed'

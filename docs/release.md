@@ -56,9 +56,10 @@ before checksumming it.
 Each ZIP has a separate SHA-256 checksum file. `release-manifest.json` tells
 `ck setup` the minimum core daemon version and the commit prefix that
 `--version` must print; setup refuses a download that prints another one. It also
-names the database and its schema version from `scripts/release/stores.json`, so
-that `ck upgrade` copies the database before an update. A new migration needs its
-version there, and a test checks that. All five archives must be present and
-verified. The workflow publishes the draft only
-after downloading and comparing every uploaded asset and rechecking that the
+names the database with the migration that a program has to know to open it, from
+`scripts/release/stores.json`. When that number rises, `ck upgrade` copies the database
+before the update, and `ck upgrade --undo` puts the copy back. A new migration needs its
+version there unless `HARMLESS` in `crates/fed-store/src/store/migrations.rs` names it; a
+test checks that. The archive of each of the five systems must be present and verified.
+The workflow publishes the draft only after downloading and comparing every uploaded asset and rechecking that the
 tag still points at the built commit.

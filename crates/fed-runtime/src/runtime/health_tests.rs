@@ -668,7 +668,7 @@ async fn health_summary_names_newer_keys_seen_by_a_peer() {
         let mut report = health.report_async().await;
         assert_eq!(
             report.3.take().unwrap().first(),
-            &causes::older_data_here(device)
+            &with_device(causes::older_data_here(), device)
         );
         assert_health_summary(
             report,

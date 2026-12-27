@@ -17,7 +17,7 @@ fn trust_restore_classifies_every_migrated_table_exactly_once() {
         .with_conn(|conn| {
             let mut query = conn.prepare(
                 "SELECT name FROM sqlite_schema WHERE type = 'table'
-             AND name NOT IN ('cortexkit_owner', 'cortexkit_schema_version')",
+             AND name NOT IN ('cortexkit_owner', 'cortexkit_schema_version', 'cortexkit_schema_needed')",
             )?;
             let rows = query.query_map([], |row| row.get::<_, String>(0))?;
             rows.map(|row| row.map(|name| (name, 1)))

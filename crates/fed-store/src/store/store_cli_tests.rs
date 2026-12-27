@@ -448,8 +448,8 @@ fn release_manifest_names_the_store_and_its_schema() {
     let stores: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(
         stores,
-        serde_json::json!({ "store.db": STORE_SCHEMA_VERSION }),
-        "set the last migration's version in {}",
+        serde_json::json!({ "store.db": store_schema_needed() }),
+        "set the number of the last migration that isn't harmless in {}",
         path.display()
     );
 }

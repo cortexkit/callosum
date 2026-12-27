@@ -2525,4 +2525,28 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             CREATE INDEX replacements_at_ms ON replacements (at_ms DESC);
         ",
     },
+    // From here on a step says whether an older program can go on after it (`HARMLESS`).
+    // Every program before this one refuses any newer store, whatever the store says. So the
+    // number in the release manifest has to rise once, which makes `ck` copy the store.
+    Migration {
+        version: FIRST_MARKED_SCHEMA,
+        statements: "SELECT 1;",
+    },
 ];
+
+/// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
+/// as it is. After any other step it puts the copy from before the update back, and what the
+/// person changed since is lost, such as a permission taken away.
+///
+/// Name a step only if all of this is true, and say why in `because`:
+/// - Every statement of the older program still works, and no value that is written since
+///   misleads it or fails one of its lists.
+/// - The older program may act as if the step weren't there. A table that takes something away
+///   or holds it back never qualifies.
+/// - This program copes with rows that the older one wrote after the step, because the step
+///   doesn't run again.
+///
+/// Never name a step that was released without it: the number may not go down.
+pub(super) const HARMLESS: &[HarmlessStep] = &[];
+
+pub(super) const CHAIN: MarkedChain<'static> = MarkedChain::new(MIGRATIONS, HARMLESS);

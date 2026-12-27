@@ -72,19 +72,17 @@ impl FedStore {
             .parent()
             .ok_or_else(|| StoreError::Backend("store path has no directory".into()))?
             .to_path_buf();
-        let outcome = store.migrate("fed", MIGRATIONS)?;
-        // The migrator skips versions it does not carry and reports rather than
-        // refuses, so a rollback binary can still open a newer store. This chain
-        // is not additive-only (v10 rebuilt a table with a changed primary key,
-        // and later versions add columns readers assume present), so a binary
-        // behind the store could serve a schema it cannot query. Refuse here,
-        // naming both versions: the repair is a newer binary, never a store edit.
-        if outcome.store_ahead() {
+        let outcome = store.migrate_marked("fed", CHAIN)?;
+        // A newer program may have added steps that this one can go on without, and the
+        // store says up to which one it can't. Refuse the rest, naming both versions: the
+        // repair is a newer binary, never a store edit.
+        if !outcome.can_serve() {
+            let needed = outcome.needed.unwrap_or(outcome.migrated.recorded);
             return Err(StoreError::Migration(format!(
                 "store schema v{} is ahead of this binary's chain (max v{}); \
                  refusing to serve a schema this build cannot query -- install \
-                 a binary at or above v{} rather than editing the store",
-                outcome.recorded, outcome.chain_max, outcome.recorded
+                 a binary at or above v{needed} rather than editing the store",
+                outcome.migrated.recorded, outcome.migrated.chain_max
             )));
         }
         // Refuse to boot if durable authority cannot be measured within its bounds.
