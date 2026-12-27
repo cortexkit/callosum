@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{prompt_name, Control, RemotePairHub};
-use crate::approval_public_key::{fingerprint, key_fingerprint, ApprovalKey, RSA_SPKI_LEN};
+use crate::approval_public_key::{fingerprint, ApprovalKey, KeyKind, RSA_SPKI_LEN};
 use crate::blocking::run_blocking;
 use crate::kept_yes::{self, AppRoute, Step};
 use crate::roster::{DeviceClass, LocalTrust, Provenance};
@@ -209,7 +209,7 @@ where
         Ok(target) => target,
         Err(outcome) => return outcome,
     };
-    if key.is_rsa() && !control.rsa_approval_key {
+    if key.kind() == KeyKind::Rsa2048 && !control.rsa_approval_key {
         return unsupported_key_type();
     }
     if let Some(request) = &kept {
@@ -241,7 +241,7 @@ where
         device.to_hex(),
         control.key.to_hex(),
         control.generation,
-        key_fingerprint(key.as_bytes()),
+        key.fingerprint(),
     ])
     .to_string();
     let summary = remote_approval_question(&name);
@@ -472,7 +472,11 @@ impl RemotePairHub {
                 let rsa_approval_key = control.rsa_approval_key;
                 let vouch = move |store: &FedStore| {
                     let key = decode_key(&approval_key);
-                    if key.as_ref().is_some_and(ApprovalKey::is_rsa) && !rsa_approval_key {
+                    if key
+                        .as_ref()
+                        .is_some_and(|key| key.kind() == KeyKind::Rsa2048)
+                        && !rsa_approval_key
+                    {
                         return Ok(None);
                     }
                     store.approval_key_vouch(

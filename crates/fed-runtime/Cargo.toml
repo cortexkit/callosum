@@ -27,6 +27,7 @@ subc-client-rs = { workspace = true, features = ["key-list"] }
 subc-control = { workspace = true }
 subc-jsonc = "=0.1.7"
 rand = { workspace = true }
+cortexkit-approval-statement = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-doctor = "=0.7.7"
@@ -46,11 +47,6 @@ sha2 = { workspace = true }
 blake3 = { workspace = true }
 uuid = { workspace = true }
 hex = { workspace = true }
-# Config-change approvals from a phone: the phone signs an RFC 8785 (JCS)
-# canonical statement with a hardware-backed P-256 key, and callosum checks
-# both the canonical bytes and the ECDSA signature. Both crates are already in
-# the lock (fed-core uses p256; the role-tool crates use serde_jcs).
-p256 = { workspace = true }
 aws-lc-rs = { version = "1.19", default-features = false }
 serde_jcs = "0.2"
 async-trait = "0.1"
@@ -85,6 +81,7 @@ netlink-packet-route = "0.17.1"
 winnet = { path = "../winnet" }
 
 [dev-dependencies]
+p256 = { workspace = true }
 cortexkit-log-manifest = "=0.3.5"
 cortexkit-fleet-records = { version = "=0.2.7", features = ["test-vectors"] }
 subc-config = "0.2"

@@ -617,6 +617,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "cortexkit-approval-statement"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adb24892abb4c7d4082150aab9ad57290c1a9433e8eac13584e7dc4e7225ecce"
+dependencies = [
+ "p256",
+ "ring",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "cortexkit-bus-client"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1239,6 +1252,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
+ "cortexkit-approval-statement",
  "cortexkit-doctor",
  "cortexkit-fed-core",
  "cortexkit-fleet-records",
@@ -1320,6 +1334,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "cortexkit-approval-statement",
  "cortexkit-bus-client",
  "cortexkit-causes",
  "cortexkit-claustrum-client",

@@ -235,7 +235,7 @@ pub(crate) fn statement_from_notice(notice: &Value, answer: Answer) -> String {
         request_id: notice["request_id"].as_str().unwrap(),
         digest: digest.as_str().unwrap(),
     };
-    binding.canonical_statement(answer)
+    String::from_utf8(binding.asked().statement(answer)).expect("canonical JSON is UTF-8")
 }
 
 pub(crate) fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
@@ -417,11 +417,11 @@ async fn the_second_key_confirms_nothing() {
             request_id: &request_id,
             digest: &digest,
         };
-        let statement = binding.canonical_statement(Answer::Approve);
+        let statement = binding.asked().statement(Answer::Approve);
         let verdict = |signer| {
-            let signature = crate::tap_key::fixture::sign(signer, statement.as_bytes());
+            let signature = crate::tap_key::fixture::sign(signer, &statement);
             crate::presence_statement::verify(
-                statement.as_bytes(),
+                &statement,
                 Some(&signature),
                 device.key.as_ref(),
                 &binding,
@@ -430,6 +430,14 @@ async fn the_second_key_confirms_nothing() {
         };
         assert!(matches!(verdict(0x5a), Ok(Answer::Approve)));
         assert_eq!(verdict(TAP).err().as_deref(), Some("Signature"));
+
+        let signature = crate::tap_key::fixture::sign(0x5a, &statement);
+        let malformed = &statement[..statement.len() - 1];
+        let verify =
+            |bytes, key| crate::presence_statement::verify(bytes, Some(&signature), key, &binding);
+        assert_eq!(verify(malformed, device.key.as_ref()), Err(Check::Members));
+        assert_eq!(verify(malformed, None), Err(Check::Signature));
+        assert_eq!(verify(&statement, None), Err(Check::Signature));
     }
 }
 
@@ -3126,6 +3134,16 @@ async fn presence_checks_every_signed_member_and_the_current_key() {
     )
     .into();
     assert_eq!(f.answer(duplicate).await["detail"]["reason"], "canonical");
+    let mut non_string_duplicate = valid.clone();
+    non_string_duplicate["statement"] = format!(
+        "{{\"answer\":0,{}",
+        &valid["statement"].as_str().unwrap()[1..]
+    )
+    .into();
+    assert_eq!(
+        f.answer(non_string_duplicate).await["detail"]["reason"],
+        "members"
+    );
     let mut not_der = valid.clone();
     not_der["signature"] = "AAAA".into();
     assert_eq!(f.answer(not_der).await["detail"]["reason"], "signature");

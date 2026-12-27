@@ -2,7 +2,7 @@ use super::*;
 
 use std::path::Path;
 
-use crate::runtime::qr_pairing_tests::Fixture;
+use crate::{approval_public_key::key_fingerprint, runtime::qr_pairing_tests::Fixture};
 
 fn point(seed: u8) -> Vec<u8> {
     p256::ecdsa::SigningKey::from_slice(&[seed; 32])

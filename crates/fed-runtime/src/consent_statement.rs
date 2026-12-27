@@ -23,52 +23,16 @@
 //! the signature: DER ECDSA P-256 or, for Desktop, 256-byte RSA-2048 PKCS#1 v1.5.
 //! Both sign those exact bytes with SHA-256.
 
-use std::collections::BTreeMap;
-
+use cortexkit_approval_statement::settings::{self, Asked, Refusal, Signer};
 use fed_core::identity::PublicKey;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
+use crate::approval_public_key::KeyKind;
 pub use crate::approval_public_key::{key_fingerprint, uncompressed_p256_key, ApprovalKey};
-
-/// The statement's `v` member.
-pub const STATEMENT_VERSION: &str = "ck-config-consent/v3";
-pub const LOCAL_STATEMENT_VERSION: &str = "ck-config-consent-local/v1";
-
-/// Clock skew allowed between the approving device and this computer on each side of the
-/// card's lifetime.
-pub const CLOCK_SKEW_MS: u64 = 30_000;
+pub use settings::PAIRED_VERSION as STATEMENT_VERSION;
+pub use settings::{CLOCK_SKEW_MS, LOCAL_VERSION as LOCAL_STATEMENT_VERSION};
 
 /// The card option a person picks to approve.
 pub const APPROVE_OPTION: &str = "approve";
-
-/// The statement, after the strict parse. Field order is irrelevant: the
-/// canonical form sorts members.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Statement {
-    pub v: String,
-    pub computer: String,
-    pub device_fingerprint: String,
-    pub pairing_id: String,
-    pub elicitation_id: String,
-    pub round: String,
-    pub plan_digest: String,
-    pub base_revision: String,
-    pub decision: String,
-    pub issued_at_ms: String,
-}
-
-const COMMON_MEMBERS: [&str; 8] = [
-    "v",
-    "computer",
-    "elicitation_id",
-    "round",
-    "plan_digest",
-    "base_revision",
-    "decision",
-    "issued_at_ms",
-];
 
 /// Answering route reported by Approvals on the requester record.
 pub enum AnsweringSurface {
@@ -140,6 +104,22 @@ impl Check {
     }
 }
 
+impl From<Refusal> for Check {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Computer => Self::Computer,
+            Refusal::Plan => Self::Binding,
+            Refusal::Round => Self::Round,
+            Refusal::Key => Self::Key,
+            Refusal::Signature => Self::Signature,
+            Refusal::Time => Self::Time,
+            Refusal::Declined => Self::Decision,
+            Refusal::Form => Self::Parse,
+            _ => Self::Parse,
+        }
+    }
+}
+
 /// What callosum filed on the card, which an approval must match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardBinding {
@@ -204,6 +184,8 @@ fn unreadable(error: cortexkit_store::StoreError) -> Check {
 /// Run every check in order on one answer. `computer_hex` is this computer's
 /// static public key as 64 lowercase hex; `chosen_option` is the card option
 /// the person picked. Returns the first check that failed.
+/// A decision other than `approved` or `declined` fails the parse before the
+/// binding and signature checks.
 pub fn verify(
     statement: &[u8],
     signature: Option<&[u8]>,
@@ -213,44 +195,36 @@ pub fn verify(
     card: &CardBinding,
     directory: &dyn PhoneDirectory,
 ) -> Result<(), Check> {
-    let (parsed, issued_at_ms) = parse_members(statement).ok_or(Check::Parse)?;
-    // The strict parser guarantees that the common members and the members
-    // specific to the indicated version exist and are strings.
-    let field = |name: &str| parsed[name].as_str();
-    if field("computer") != computer_hex {
-        return Err(Check::Computer);
-    }
-    if field("elicitation_id") != card.elicitation_id
-        || field("plan_digest") != card.plan_digest
-        || field("base_revision") != card.base_revision
-    {
-        return Err(Check::Binding);
-    }
-    if decimal_u64(field("round")) != Some(card.round) {
-        return Err(Check::Round);
-    }
-    let key = match (field("v"), answering) {
-        (STATEMENT_VERSION, Some(AnsweringSurface::Paired(fingerprint)))
-            if fingerprint == field("device_fingerprint") =>
-        {
-            paired_key(directory, &fingerprint, field("pairing_id"))?
-        }
-        (LOCAL_STATEMENT_VERSION, Some(AnsweringSurface::LocalDesktop)) => directory
-            .local_approval_key()
-            .map_err(unreadable)?
-            .filter(|key| key_fingerprint(key.as_bytes()) == field("local_key_fingerprint"))
-            .ok_or(Check::Key)?,
-        _ => return Err(Check::Device),
+    let asked = Asked {
+        computer: computer_hex,
+        plan_digest: &card.plan_digest,
+        base_revision: &card.base_revision,
+        card: Some((&card.elicitation_id, card.round)),
+        issued_ms: card.filed_at_ms..=card.expires_at_ms,
     };
-    if !key.verify(statement, signature) {
-        return Err(Check::Signature);
-    }
-    let earliest = card.filed_at_ms.saturating_sub(CLOCK_SKEW_MS);
-    let latest = card.expires_at_ms.saturating_add(CLOCK_SKEW_MS);
-    if !(earliest..=latest).contains(&issued_at_ms) {
-        return Err(Check::Time);
-    }
-    if field("decision") != "approved" || chosen_option != APPROVE_OPTION {
+    // Neither supported algorithm accepts an empty signature, so a missing
+    // signature still fails after the statement and key checks.
+    settings::verify_approval(
+        statement,
+        signature.unwrap_or_default(),
+        &asked,
+        |signer| match (signer, answering) {
+            (
+                Signer::Paired {
+                    device_fingerprint,
+                    pairing_id,
+                },
+                Some(AnsweringSurface::Paired(fingerprint)),
+            ) if fingerprint == *device_fingerprint => {
+                paired_key(directory, device_fingerprint, pairing_id)
+            }
+            (Signer::Local { .. }, Some(AnsweringSurface::LocalDesktop)) => {
+                directory.local_approval_key().map_err(unreadable)
+            }
+            _ => Err(Check::Device),
+        },
+    )?;
+    if chosen_option != APPROVE_OPTION {
         return Err(Check::Decision);
     }
     if card.decline_only {
@@ -263,7 +237,7 @@ fn paired_key(
     directory: &dyn PhoneDirectory,
     fingerprint: &str,
     pairing_id: &str,
-) -> Result<ApprovalKey, Check> {
+) -> Result<Option<ApprovalKey>, Check> {
     let (device, is_phone) =
         if let Some(phone) = directory.current_phone(fingerprint).map_err(unreadable)? {
             (phone, true)
@@ -279,68 +253,10 @@ fn paired_key(
     if device.pairing_id != pairing_id {
         return Err(Check::Device);
     }
-    directory
+    let key = directory
         .approval_key(device.peer, &device.pairing_id)
-        .map_err(unreadable)?
-        .filter(|key| !is_phone || !key.is_rsa())
-        .ok_or(Check::Key)
-}
-
-/// Parse a paired-device statement. The verifier also accepts the independently
-/// bound local Desktop version.
-pub fn parse(bytes: &[u8]) -> Option<(Statement, u64)> {
-    let (members, issued_at_ms) = parse_members(bytes)?;
-    let statement = serde_json::from_value(serde_json::to_value(members).ok()?).ok()?;
-    Some((statement, issued_at_ms))
-}
-
-/// The strict parse: a JSON object with exactly the statement's members, each
-/// a string, whose bytes are already its JCS canonical form. Re-serializing
-/// the parsed members and comparing bytes also refuses duplicate members,
-/// whitespace and any other encoding of the same values.
-fn parse_members(bytes: &[u8]) -> Option<(BTreeMap<String, String>, u64)> {
-    let members: BTreeMap<String, String> = serde_json::from_slice(bytes).ok()?;
-    let identity: &[&str] = match members.get("v")?.as_str() {
-        STATEMENT_VERSION => &["device_fingerprint", "pairing_id"],
-        LOCAL_STATEMENT_VERSION => &["local_key_fingerprint"],
-        _ => return None,
-    };
-    if members.len() != COMMON_MEMBERS.len() + identity.len()
-        || !COMMON_MEMBERS
-            .iter()
-            .chain(identity)
-            .all(|name| members.contains_key(*name))
-        || !serde_jcs::to_vec(&members).is_ok_and(|canonical| canonical == bytes)
-    {
-        return None;
-    }
-    let issued_at_ms = decimal_u64(&members["issued_at_ms"])?;
-    decimal_u64(&members["round"])?;
-    Some((members, issued_at_ms))
-}
-
-pub(crate) fn string_members(bytes: &[u8], names: &[&str]) -> Option<BTreeMap<String, Value>> {
-    let members: BTreeMap<String, Value> = serde_json::from_slice(bytes).ok()?;
-    (members.len() == names.len()
-        && names.iter().all(|name| members.contains_key(*name))
-        && members.values().all(Value::is_string))
-    .then_some(members)
-}
-
-pub(crate) fn is_canonical(bytes: &[u8], members: &BTreeMap<String, Value>) -> bool {
-    serde_jcs::to_vec(members).is_ok_and(|canonical| canonical == bytes)
-}
-
-/// A canonical unsigned decimal: digits only, no leading zero except `0`
-/// itself, within `u64`.
-fn decimal_u64(text: &str) -> Option<u64> {
-    if text.is_empty()
-        || !text.bytes().all(|byte| byte.is_ascii_digit())
-        || (text.len() > 1 && text.starts_with('0'))
-    {
-        return None;
-    }
-    text.parse().ok()
+        .map_err(unreadable)?;
+    Ok(key.filter(|key| !is_phone || key.kind() == KeyKind::P256))
 }
 
 #[cfg(test)]

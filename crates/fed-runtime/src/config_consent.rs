@@ -46,7 +46,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
+use crate::approval_public_key::{ApprovalKey, KeyKind, RSA_SIGNATURE_LEN};
 use crate::consent_statement::{
     verify, AnsweringSurface, CardBinding, Check, CurrentPhone, PhoneDirectory,
 };
@@ -1752,7 +1752,7 @@ impl PhoneDirectory for StoreDirectory {
             if (is_phone || is_app)
                 && self
                     .approval_key(peer, &pairing)?
-                    .is_some_and(|key| !is_phone || !key.is_rsa())
+                    .is_some_and(|key| !is_phone || key.kind() == KeyKind::P256)
             {
                 return Ok(true);
             }

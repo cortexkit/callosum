@@ -14,7 +14,7 @@ use subc_client_rs::HandlerOutcome;
 use subc_protocol::Principal;
 
 use crate::{
-    approval_public_key::{key_fingerprint, ApprovalKey},
+    approval_public_key::ApprovalKey,
     blocking::run_blocking,
     local_approval_key::{second_key, status},
     sharing::error,
@@ -137,7 +137,7 @@ fn exists(row: &LocalApprovalKey) -> HandlerOutcome {
     HandlerOutcome::ErrorWithDetail {
         code: "fed_approval_key_exists".into(),
         message: "this computer already has another approval key".into(),
-        detail: json!({"fingerprint": key_fingerprint(row.key.as_bytes())}),
+        detail: json!({"fingerprint": row.key.fingerprint()}),
     }
 }
 

@@ -1260,9 +1260,7 @@ impl FedStore {
             }
             if let Some(only) = only {
                 let current = read_local_key(&tx)?;
-                if !current.is_some_and(|row| {
-                    crate::approval_public_key::key_fingerprint(row.key.as_bytes()) == only
-                }) {
+                if !current.is_some_and(|row| row.key.fingerprint() == only) {
                     return Ok(Some(false));
                 }
             }

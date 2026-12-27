@@ -1,5 +1,5 @@
 use crate::{
-    approval_public_key::ApprovalKey,
+    approval_public_key::{ApprovalKey, KeyKind},
     runtime::RendezvousRuntime,
     store::{AttestedBy, FedStore},
     PAIRED_DEVICES_READ_OPERATION, PAIRED_DEVICES_WATCH_OPERATION,
@@ -70,7 +70,7 @@ impl PairedApprovalKey {
     fn new(identity: crate::store::ApprovalKeyIdentity, include_public_key: bool) -> Self {
         let bytes = identity.key.as_bytes();
         Self {
-            approval_key_fingerprint: crate::approval_public_key::key_fingerprint(bytes),
+            approval_key_fingerprint: identity.key.fingerprint(),
             approval_key_source: identity.source,
             fleet: identity.fleet,
             public_key: include_public_key.then(|| PairedApprovalPublicKey {
@@ -82,7 +82,7 @@ impl PairedApprovalKey {
 }
 
 fn approval_key_form(key: &ApprovalKey) -> &'static str {
-    if key.is_rsa() {
+    if key.kind() == KeyKind::Rsa2048 {
         "rsa2048_spki"
     } else {
         "p256_sec1"

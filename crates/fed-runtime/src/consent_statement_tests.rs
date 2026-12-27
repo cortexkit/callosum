@@ -1,7 +1,9 @@
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_approval_statement::settings::Statement;
 use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// A fixed, publicly known test key. Never a real phone's key.
@@ -44,21 +46,18 @@ fn card() -> CardBinding {
 
 fn statement() -> Statement {
     Statement {
-        v: STATEMENT_VERSION.into(),
         computer: COMPUTER_HEX.into(),
-        device_fingerprint: phone().fingerprint(),
-        pairing_id: PAIRING.into(),
+        signer: settings::Signer::Paired {
+            device_fingerprint: phone().fingerprint(),
+            pairing_id: PAIRING.into(),
+        },
         elicitation_id: ELICITATION_ID.into(),
-        round: "0".into(),
+        round: 0,
         plan_digest: PLAN_DIGEST.into(),
         base_revision: "7".into(),
-        decision: "approved".into(),
-        issued_at_ms: (FILED_AT_MS + 4_000).to_string(),
+        approved: true,
+        issued_at_ms: FILED_AT_MS + 4_000,
     }
-}
-
-fn canonical(statement: &Statement) -> Vec<u8> {
-    serde_jcs::to_vec(statement).unwrap()
 }
 
 fn sign(key: &SigningKey, bytes: &[u8]) -> Vec<u8> {
@@ -133,16 +132,7 @@ impl Case {
     fn signed(name: &'static str, note: &'static str, change: impl FnOnce(&mut Statement)) -> Self {
         let mut statement = statement();
         change(&mut statement);
-        let bytes = canonical(&statement);
-        Self {
-            name,
-            note,
-            signature: Some(sign(&signing_key(), &bytes)),
-            bytes,
-            chosen: APPROVE_OPTION,
-            directory: Directory::new(),
-            round: 0,
-        }
+        Self::raw(name, note, statement.to_bytes())
     }
 
     /// Exact bytes, signed by the registered key.
@@ -175,6 +165,13 @@ impl Case {
     }
 }
 
+fn with_member(name: &str, value: Value) -> Vec<u8> {
+    let mut members: BTreeMap<String, Value> =
+        serde_json::from_slice(&statement().to_bytes()).unwrap();
+    members.insert(name.into(), value);
+    serde_jcs::to_vec(&members).unwrap()
+}
+
 fn valid() -> Case {
     Case::signed("valid_approval", "A valid approval; accepted.", |_| {})
 }
@@ -182,9 +179,23 @@ fn valid() -> Case {
 /// Every refusal, each changing exactly one fact of the valid approval, with
 /// the check it must fail.
 fn refusals() -> Vec<(Case, Check)> {
-    let valid_bytes = canonical(&statement());
-    let mut pretty = serde_json::to_vec_pretty(&statement()).unwrap();
-    pretty.push(b'\n');
+    let valid_bytes = statement().to_bytes();
+    let members: BTreeMap<String, Value> = serde_json::from_slice(&valid_bytes).unwrap();
+    // Keep the member order of `parse_not_canonical` in config-consent-v3.
+    let pretty_fields = [
+        "v",
+        "computer",
+        "device_fingerprint",
+        "pairing_id",
+        "elicitation_id",
+        "round",
+        "plan_digest",
+        "base_revision",
+        "decision",
+        "issued_at_ms",
+    ]
+    .map(|name| format!("  {name:?}: {}", members[name]));
+    let pretty = format!("{{\n{}\n}}\n", pretty_fields.join(",\n")).into_bytes();
     let mut extra: BTreeMap<String, Value> = serde_json::from_slice(&valid_bytes).unwrap();
     extra.insert("note".into(), json!("extra"));
     let mut number: BTreeMap<String, Value> = serde_json::from_slice(&valid_bytes).unwrap();
@@ -278,10 +289,10 @@ fn refusals() -> Vec<(Case, Check)> {
             Check::Parse,
         ),
         (
-            Case::signed(
+            Case::raw(
                 "parse_wrong_version",
                 "v is not ck-config-consent/v3.",
-                |s| s.v = "ck-config-consent/v1".into(),
+                with_member("v", json!("ck-config-consent/v1")),
             ),
             Check::Parse,
         ),
@@ -294,10 +305,13 @@ fn refusals() -> Vec<(Case, Check)> {
             Check::Parse,
         ),
         (
-            Case::signed(
+            Case::raw(
                 "parse_time_not_decimal",
                 "issued_at_ms has a leading zero.",
-                |s| s.issued_at_ms = format!("0{}", s.issued_at_ms),
+                with_member(
+                    "issued_at_ms",
+                    json!(format!("0{}", statement().issued_at_ms)),
+                ),
             ),
             Check::Parse,
         ),
@@ -345,7 +359,7 @@ fn refusals() -> Vec<(Case, Check)> {
             Case::signed(
                 "time_stale",
                 "Issued more than 30 s before the card was filed.",
-                |s| s.issued_at_ms = (FILED_AT_MS - CLOCK_SKEW_MS - 1).to_string(),
+                |s| s.issued_at_ms = FILED_AT_MS - CLOCK_SKEW_MS - 1,
             ),
             Check::Time,
         ),
@@ -353,7 +367,7 @@ fn refusals() -> Vec<(Case, Check)> {
             Case::signed(
                 "time_future",
                 "Issued more than 30 s after the card expired.",
-                |s| s.issued_at_ms = (FILED_AT_MS + LIFETIME_MS + CLOCK_SKEW_MS + 1).to_string(),
+                |s| s.issued_at_ms = FILED_AT_MS + LIFETIME_MS + CLOCK_SKEW_MS + 1,
             ),
             Check::Time,
         ),
@@ -361,7 +375,7 @@ fn refusals() -> Vec<(Case, Check)> {
             Case::signed(
                 "decision_declined",
                 "The statement declines although the person chose approve.",
-                |s| s.decision = "declined".into(),
+                |s| s.approved = false,
             ),
             Check::Decision,
         ),
@@ -370,23 +384,23 @@ fn refusals() -> Vec<(Case, Check)> {
             Case::signed(
                 "round_mismatch",
                 "The statement names another card round.",
-                |s| s.round = "1".into(),
+                |s| s.round = 1,
             ),
             Check::Round,
         ),
         (
-            Case::signed(
+            Case::raw(
                 "parse_v2_statement",
                 "A v2 statement cannot bind the card round.",
-                |s| s.v = "ck-config-consent/v2".into(),
+                with_member("v", json!("ck-config-consent/v2")),
             ),
             Check::Parse,
         ),
         (
-            Case::signed(
+            Case::raw(
                 "parse_round_not_decimal",
                 "round has a leading zero.",
-                |s| s.round = "00".into(),
+                with_member("round", json!("00")),
             ),
             Check::Parse,
         ),
@@ -404,7 +418,7 @@ fn issued_at_may_sit_exactly_on_either_skew_bound() {
         FILED_AT_MS - CLOCK_SKEW_MS,
         FILED_AT_MS + LIFETIME_MS + CLOCK_SKEW_MS,
     ] {
-        let case = Case::signed("bound", "", |s| s.issued_at_ms = issued.to_string());
+        let case = Case::signed("bound", "", |s| s.issued_at_ms = issued);
         assert_eq!(case.verdict(), Ok(()), "issued_at_ms {issued}");
     }
 }
@@ -424,6 +438,13 @@ fn assert_refusals(check: Check) {
 #[test]
 fn refuses_a_statement_that_fails_the_strict_parse() {
     assert_refusals(Check::Parse);
+    let unknown = Case::raw(
+        "parse_unknown_decision",
+        "",
+        with_member("decision", json!("other")),
+    );
+    assert_eq!(valid().verdict(), Ok(()));
+    assert_eq!(unknown.verdict(), Err(Check::Parse));
 }
 
 #[test]
@@ -450,7 +471,7 @@ fn round_two() -> Case {
     let mut case = Case::signed(
         "round_two_approval",
         "An approval after two reopenings; accepted.",
-        |s| s.round = "2".into(),
+        |s| s.round = 2,
     );
     case.round = 2;
     case

@@ -1,52 +1,9 @@
 //! Verification of a device's signed answer to a single presence request.
 
+pub(crate) use cortexkit_approval_statement::presence::Answer;
+use cortexkit_approval_statement::presence::{self, Asked, Question, Refusal, Scope};
+
 use crate::approval_public_key::ApprovalKey;
-use crate::consent_statement::{is_canonical, string_members};
-
-const MEMBERS: [&str; 8] = [
-    "answer",
-    "computer",
-    "device_fingerprint",
-    "expires_at_ms",
-    "pairing_id",
-    "request_id",
-    "summary_sha256",
-    "v",
-];
-const REVIEW_MEMBERS: [&str; 9] = [
-    "answer",
-    "computer",
-    "device_fingerprint",
-    "expires_at_ms",
-    "pairing_id",
-    "request_id",
-    "review_digest",
-    "scope",
-    "v",
-];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Answer {
-    Approve,
-    Decline,
-}
-
-impl Answer {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "approve" => Some(Self::Approve),
-            "decline" => Some(Self::Decline),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Approve => "approve",
-            Self::Decline => "decline",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Check {
@@ -81,32 +38,6 @@ pub(crate) enum ReviewScope {
     Device,
 }
 
-impl ReviewScope {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Any => "any",
-            Self::Device => "device",
-        }
-    }
-}
-
-impl Purpose {
-    fn version(self) -> &'static str {
-        match self {
-            Self::Device => "cortexkit-operator-presence-v1",
-            Self::AnyDevice => "cortexkit-operator-presence-any-v1",
-            Self::Review(_) => "cortexkit-operator-presence-review-v1",
-        }
-    }
-
-    fn members(self) -> &'static [&'static str] {
-        match self {
-            Self::Review(_) => &REVIEW_MEMBERS,
-            _ => &MEMBERS,
-        }
-    }
-}
-
 pub(crate) struct Binding<'a> {
     pub purpose: Purpose,
     pub computer: &'a str,
@@ -117,63 +48,50 @@ pub(crate) struct Binding<'a> {
     pub digest: &'a str,
 }
 
-impl Binding<'_> {
-    fn entries<'b>(
-        &'b self,
-        answer: Answer,
-        expires_at_ms: &'b str,
-    ) -> impl Iterator<Item = (&'static str, &'b str)> {
-        let version = self.purpose.version();
-        let (scope_or_version, review_version) = match self.purpose {
-            Purpose::Review(scope) => (scope.as_str(), version),
-            _ => (version, ""),
+impl<'a> Binding<'a> {
+    pub(crate) fn asked(&self) -> Asked<'a> {
+        let question = match self.purpose {
+            Purpose::Device => Question::Device {
+                summary_sha256: self.digest,
+            },
+            Purpose::AnyDevice => Question::AnyDevice {
+                summary_sha256: self.digest,
+            },
+            Purpose::Review(scope) => Question::Review {
+                scope: match scope {
+                    ReviewScope::Any => Scope::Any,
+                    ReviewScope::Device => Scope::Device,
+                },
+                review_digest: self.digest,
+            },
         };
-        self.purpose.members().iter().copied().zip([
-            answer.as_str(),
-            self.computer,
-            self.device_fingerprint,
-            expires_at_ms,
-            self.pairing_id,
-            self.request_id,
-            self.digest,
-            scope_or_version,
-            review_version,
-        ])
-    }
-
-    #[cfg(test)]
-    pub(crate) fn canonical_statement(&self, answer: Answer) -> String {
-        let expires_at_ms = self.expires_at_ms.to_string();
-        let members: std::collections::BTreeMap<_, _> =
-            self.entries(answer, &expires_at_ms).collect();
-        String::from_utf8(serde_jcs::to_vec(&members).expect("serialize presence statement"))
-            .expect("canonical JSON is UTF-8")
+        Asked {
+            question,
+            computer: self.computer,
+            device_fingerprint: self.device_fingerprint,
+            expires_at_ms: self.expires_at_ms,
+            pairing_id: self.pairing_id,
+            request_id: self.request_id,
+        }
     }
 }
 
+/// Verify a signed answer against the request; with no registered key it fails
+/// with `Signature` before the statement checks because verification needs a key.
 pub(crate) fn verify(
     bytes: &[u8],
     signature: Option<&[u8]>,
     key: Option<&ApprovalKey>,
     binding: &Binding<'_>,
 ) -> Result<Answer, Check> {
-    let members = string_members(bytes, binding.purpose.members()).ok_or(Check::Members)?;
-    let answer = members["answer"]
-        .as_str()
-        .and_then(Answer::parse)
-        .ok_or(Check::Value)?;
-    let expires_at_ms = binding.expires_at_ms.to_string();
-    if binding
-        .entries(answer, &expires_at_ms)
-        .any(|(name, value)| members[name].as_str() != Some(value))
-    {
-        return Err(Check::Value);
-    }
-    if !is_canonical(bytes, &members) {
-        return Err(Check::Canonical);
-    }
-    if !key.is_some_and(|key| key.verify(bytes, signature)) {
-        return Err(Check::Signature);
-    }
-    Ok(answer)
+    let key = key.ok_or(Check::Signature)?;
+    presence::verify(bytes, signature.unwrap_or_default(), key, &binding.asked()).map_err(
+        |refusal| match refusal {
+            Refusal::Members => Check::Members,
+            Refusal::Value => Check::Value,
+            Refusal::Canonical => Check::Canonical,
+            Refusal::Signature => Check::Signature,
+            _ => Check::Signature,
+        },
+    )
 }

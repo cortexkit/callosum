@@ -96,17 +96,17 @@ impl SignedTapKey {
 
     /// Whether the statement is about this first key.
     pub fn names(&self, first: &ApprovalKey) -> bool {
-        key_fingerprint(first.as_bytes()) == self.approval_key_fingerprint
+        first.fingerprint() == self.approval_key_fingerprint
     }
 
     pub fn signed_by(&self, first: &ApprovalKey) -> bool {
-        first.verify(&self.statement, Some(&self.signature))
+        first.verifies(&self.statement, &self.signature)
     }
 
     /// Whether the second key itself signed the statement that names it.
     pub fn signed_by_itself(&self) -> bool {
         ApprovalKey::parse(&self.public_key)
-            .is_some_and(|key| key.verify(&self.statement, Some(&self.tap_key_signature)))
+            .is_some_and(|key| key.verifies(&self.statement, &self.tap_key_signature))
     }
 
     pub fn fingerprint(&self) -> String {

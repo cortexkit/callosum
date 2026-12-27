@@ -128,8 +128,8 @@ impl Approvals {
             let round = card.record["round"].as_u64().unwrap_or(0);
             statement(&card.filing, |statement| {
                 statement.elicitation_id = card.id.clone();
-                statement.issued_at_ms = issued_at_ms.to_string();
-                statement.round = round.to_string();
+                statement.issued_at_ms = issued_at_ms;
+                statement.round = round;
             })
         };
         self.answer(card, answered(1, "approve", Some(signed)));
