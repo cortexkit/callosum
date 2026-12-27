@@ -778,7 +778,7 @@ async fn backend_case(
                     summary.ends_with("join your account?")
                         || summary.ends_with("from your account?")
                         || summary.ends_with("connect to your other devices?")
-                        || summary == "Keep \"Old computer\" (linux) in your account? Somebody asked to remove it.",
+                        || summary == "Keep \"Old computer\" (Linux) in your account? Somebody asked to remove it.",
                     "{summary}"
                 );
                 assert!(!summary.contains('\u{200b}'));

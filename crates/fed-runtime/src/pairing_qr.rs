@@ -2212,7 +2212,7 @@ mod tests {
                         Some(&Principal::Direct),
                         &json!({"params":{"window_id":id,"words":WORDS}}),
                         |prompt| async move {
-                            assert!(prompt.contains("actions its modules declare"), "{prompt}");
+                            assert!(prompt.contains("as a phone with standard access?"), "{prompt}");
                             Ok(())
                         },
                     )

@@ -1932,7 +1932,7 @@ fn legacy_removal_cancel_checks_code_confirmation_and_the_current_sign_in() {
                     assert_ne!(typed, "000000000000", "wrong code must not prompt");
                     assert_eq!(
                         summary.english(),
-                        "Keep \"laptop\" (macos) in your account? Somebody asked to remove it."
+                        "Keep \"laptop\" (macOS) in your account? Somebody asked to remove it."
                     );
                     if verdict.is_ok() {
                         assert!(owner.secrets.renew_token(token, renewed.into()).unwrap());

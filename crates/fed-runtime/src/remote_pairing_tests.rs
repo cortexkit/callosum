@@ -331,7 +331,7 @@ fn questions_name_the_device_and_only_what_is_new() {
     for (question, suffix) in [
         (
             permission_question(Some(&long), key, none, may(true, true, true)),
-            "s…\" (80b4 6baa) ",
+            "s…\" (key 80b4 6baa) ",
         ),
         (
             permission_question(Some(&long), key, none, may(false, true, true)),
