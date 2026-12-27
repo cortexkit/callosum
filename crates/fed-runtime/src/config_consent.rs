@@ -91,6 +91,7 @@ const LOCAL_CONFIG_PLAN_CAPABILITY: &str = "config-plan-local/v1";
 const CONFIG_PLAN_FILES_CAPABILITY: &str = "config-plan-files/v1";
 const CONFIG_PLAN_TEXTS_CAPABILITY: &str = "config-plan-texts/v1";
 const CONFIG_PLAN_AUTHORS_CAPABILITY: &str = "config-plan-authors/v1";
+const CONFIG_PLAN_DECLINE_CAPABILITY: &str = "config-plan-decline-does/v1";
 const CONFIG_PLAN_NO_EXPIRY_CAPABILITY: &str = "config-plan-no-expiry/v1";
 const GET_BY_KEY_CAPABILITY: &str = "consent-get-by-key/v1";
 
@@ -203,6 +204,8 @@ pub struct ConfigPlanSupport {
     pub texts: bool,
     /// It accepts `changed_by` and `answer_words` beside the plan.
     pub authors: bool,
+    /// It accepts `decline_does` beside the plan.
+    pub decline_does: bool,
     /// It accepts a card without `expires_in_ms`.
     pub no_expiry: bool,
     /// Its `consent.get` finds a card by the `dedup_key` it was filed under.
@@ -288,12 +291,13 @@ impl ModuleService for ManagementService {
         if self.catalog.is_none() {
             return Some(ConfigPlanSupport::default());
         }
-        let [local_answers, files, texts, authors, no_expiry, get_by_key] = self
+        let [local_answers, files, texts, authors, decline_does, no_expiry, get_by_key] = self
             .provides([
                 LOCAL_CONFIG_PLAN_CAPABILITY,
                 CONFIG_PLAN_FILES_CAPABILITY,
                 CONFIG_PLAN_TEXTS_CAPABILITY,
                 CONFIG_PLAN_AUTHORS_CAPABILITY,
+                CONFIG_PLAN_DECLINE_CAPABILITY,
                 CONFIG_PLAN_NO_EXPIRY_CAPABILITY,
                 GET_BY_KEY_CAPABILITY,
             ])
@@ -303,6 +307,7 @@ impl ModuleService for ManagementService {
             files,
             texts,
             authors,
+            decline_does,
             no_expiry,
             get_by_key,
         })

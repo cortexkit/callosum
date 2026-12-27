@@ -58,8 +58,11 @@ const TEXT_MEMBERS: [&str; 2] = ["field_texts", "field_directions"];
 /// for the two answers.
 const AUTHOR_MEMBERS: [&str; 2] = ["changed_by", "answer_words"];
 
+/// The word in a filing for what a "no" does with the settings file.
+const DECLINE_DOES: &str = "decline_does";
+
 /// Everything that [`RequestExtras`] takes out of a request.
-const EXTRA_MEMBERS: [&str; 8] = [
+const EXTRA_MEMBERS: [&str; 9] = [
     "waits",
     "replaces",
     TEXT_MEMBERS[0],
@@ -68,6 +71,7 @@ const EXTRA_MEMBERS: [&str; 8] = [
     "field_authors",
     "answers",
     "note",
+    "note_code",
 ];
 
 /// The members of a `consent/v1` request that stand beside the plan. They are read
@@ -85,6 +89,7 @@ pub(super) struct RequestExtras {
     field_authors: Vec<ConfigAuthorRow>,
     answers: Vec<ConsentAnswer>,
     note: Option<String>,
+    note_code: Option<String>,
 }
 
 impl RequestExtras {
@@ -126,12 +131,16 @@ impl RequestExtras {
             field_authors: known(body, "field_authors"),
             answers: known(body, "answers"),
             note: known(body, "note"),
+            note_code: known::<Option<String>>(body, "note_code").filter(|word| is_word(word)),
         })
     }
 
     /// Whether something here goes on the card only if Approvals takes it.
     pub(super) fn need_support(&self) -> bool {
-        !self.texts.is_empty() || !self.field_authors.is_empty() || !self.answers.is_empty()
+        !self.texts.is_empty()
+            || !self.field_authors.is_empty()
+            || !self.answers.is_empty()
+            || self.note_code.is_some()
     }
 
     /// Put what helps to read the card beside the plan, as far as this Approvals
@@ -147,6 +156,9 @@ impl RequestExtras {
         };
         if support.texts {
             self.add_texts(filing, &changes);
+        }
+        if let Some(word) = self.note_code.as_ref().filter(|_| support.decline_does) {
+            filing[DECLINE_DOES] = json!(word);
         }
         if support.authors {
             let rows = self.changed_by(&changes);
@@ -226,6 +238,15 @@ impl RequestExtras {
     }
 }
 
+/// A word of the service that Approvals takes: other text would cost the card.
+/// Words that Connected Devices doesn't know pass as well.
+fn is_word(text: &str) -> bool {
+    (1..=32).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// One author as the card has it: `None` for a way of changing that it has no word for.
 fn author_row(author: &ConfigPlanAuthor) -> Option<Value> {
     let by = author.by.as_str();
@@ -266,7 +287,9 @@ pub(super) fn remove_display(filing: &mut Value) -> bool {
     };
     let before = members.len();
     members.retain(|member, _| {
-        !TEXT_MEMBERS.contains(&member.as_str()) && !AUTHOR_MEMBERS.contains(&member.as_str())
+        !TEXT_MEMBERS.contains(&member.as_str())
+            && !AUTHOR_MEMBERS.contains(&member.as_str())
+            && member != DECLINE_DOES
     });
     members.len() != before
 }

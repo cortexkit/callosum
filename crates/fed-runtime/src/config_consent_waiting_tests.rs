@@ -1433,6 +1433,33 @@ async fn the_card_says_who_changed_a_setting_and_has_the_services_words() {
 }
 
 #[tokio::test]
+async fn the_card_says_what_a_no_does_if_approvals_takes_it() {
+    for (word, supported, filed) in [
+        (json!("leaves_the_file"), true, true),
+        (json!("leaves_the_file"), false, false),
+        (json!("a_later_word_2"), true, true),
+        (json!("Not a word"), true, false),
+        (json!("x".repeat(33)), true, false),
+        (json!(7), true, false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.approvals.support.lock().unwrap().decline_does = supported;
+        let mut body = serde_json::to_value(request()).unwrap();
+        body["note_code"] = word.clone();
+        let asked = fixture.start().serve(body, &CancellationToken::new());
+        fixture.approvals.called("consent.await", 1).await;
+        let filing = &fixture.approvals.calls("consent.request")[0];
+        assert_eq!(
+            filing.get("decline_does"),
+            Some(&word).filter(|_| filed),
+            "{word}"
+        );
+        fixture.approvals.decline(0);
+        assert_eq!(outcome(asked).await, "declined");
+    }
+}
+
+#[tokio::test]
 async fn texts_that_approvals_refuses_do_not_cost_the_card() {
     let setting = serde_json::to_value(&request().plan.changeset.fields[0]).unwrap();
     for waits in [false, true] {
