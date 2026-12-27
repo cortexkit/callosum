@@ -679,10 +679,12 @@ async fn partition_retains_the_computer_reexport_as_away() {
     assert_eq!(error.header.ty, FrameType::Error);
     let error: Value = serde_json::from_slice(&error.body).unwrap();
     assert_eq!(error["code"], "fed_peer_away");
-    assert_eq!(
-        error["detail"],
-        json!({"machine": "serving", "away_since_ms": away_since})
-    );
+    assert_eq!(error["detail"]["machine"], "serving");
+    assert_eq!(error["detail"]["away_since_ms"], away_since);
+    let cause = &error["detail"]["causes"][0];
+    assert_eq!(cause["code"], "computer_away");
+    assert_eq!(cause["started"], "no");
+    assert_eq!(cause["values"]["since"], away_since);
     assert!(!error["message"].as_str().unwrap().contains("[effect:"));
 }
 

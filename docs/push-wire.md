@@ -2309,7 +2309,7 @@ The fixed automatic set for `prefrontal/alfonso-coordination` is the read-only
 Fonsos (long-lived agents) that prefrontal runs on a paired computer read board
 items, waits and workspace information here, to coordinate work without changing
 it.
-See [fleet-share relay samples](../test-vectors/fleet-share-relay-v1/README.md)
+See [fleet-share relay samples](../test-vectors/fleet-share-relay-v2/README.md)
 for the caller stamp, relayed bodies, refusals and catalog filtering.
 The fixed automatic set for `astrocyte/spending-figures` is just the read-only
 `spend.share.read`. It lets Spending Tracker Analytics include figures from

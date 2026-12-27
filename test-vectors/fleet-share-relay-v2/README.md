@@ -14,12 +14,16 @@ the relay between two real daemons with test providers standing in for Prefronta
   `prefrontal` for the origin on A). `request` is the body the provider on B
   receives, and `reply` is the body A's Prefrontal receives back. The recorder
   embeds these JSON bodies without reserializing them.
+The refusals of Connected Devices carry `error.detail.causes`
+([Causes](../../docs/push-wire.md#causes)); that is all that version 2 adds.
+
 - `held_for_review` and `share_off`: B returns `fed_not_exposed` for an added
   declaration outside the fixed approval and for a normally approved query
   after the switch is turned Off.
 - `peer_away_after_grace`: A returns `fed_peer_away` once B has been away beyond
   the reconnect grace. The recorder checks `error.detail.away_since_ms` against
-  A's stored timestamp and substitutes `1700000000000` for reproducibility.
+  A's stored timestamp and substitutes `1700000000000` for reproducibility, there and
+  in the cause's `since`.
 - `prefrontal_not_running`: B has no Prefrontal process. A has applied B's catalog
   (an unrelated provider is re-exported), but has no remote Prefrontal route.
   A's daemon returns `unknown_module` at `route.open`; no call crosses the relay.

@@ -418,12 +418,22 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
         expect_operator_result(&events, prompts, "approved").await;
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&result).unwrap(),
-            json!({"result":if grant {"granted"} else {"mismatch"}})
+            if grant {
+                json!({"result": "granted"})
+            } else {
+                json!({"result": "mismatch", "causes": [{"code": "words_wrong", "group": "input"}]})
+            }
         );
         let terminal = management_notice(&mut watch).await;
         assert_eq!(
             terminal,
-            json!({"state":if grant {"granted"} else {"declined"}})
+            if grant {
+                json!({"state": "granted"})
+            } else {
+                json!({"state": "declined", "causes": [
+                    {"code": "pairing_declined", "group": "permission", "values": {"where": "unknown"}}
+                ]})
+            }
         );
         all_notices.push(terminal);
         assert!(matches!(

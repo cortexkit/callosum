@@ -352,6 +352,9 @@ impl Rig {
         assert_eq!(error["detail"]["away_since_ms"], away_since);
         assert_eq!(error["detail"]["machine"], "sample-b");
         error["detail"]["away_since_ms"] = json!(SAMPLE_AWAY_MS);
+        let cause = &mut error["detail"]["causes"][0]["values"]["since"];
+        assert_eq!(*cause, away_since);
+        *cause = json!(SAMPLE_AWAY_MS);
         error
     }
 
@@ -586,7 +589,7 @@ async fn fleet_share_relay_vectors() {
 
     let generated = format!("{{\"cases\":[\n  {}\n]}}\n", cases.join(",\n  "));
     let published = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/fleet-share-relay-v1/cases.json");
+        .join("../../test-vectors/fleet-share-relay-v2/cases.json");
     if let Some(output) = std::env::var_os(UPDATE) {
         std::fs::write(
             if output == "1" {
