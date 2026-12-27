@@ -73,7 +73,7 @@ async fn key_book_removed_vectors_match_production() {
         (1, "key-book-removed-v1", "WRITE_KEY_BOOK_REMOVED_VECTORS"),
         (
             2,
-            "key-book-removed-v2-pretag",
+            "key-book-removed-v2",
             "WRITE_KEY_BOOK_REMOVED_V2_VECTORS",
         ),
     ] {

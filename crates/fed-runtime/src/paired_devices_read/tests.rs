@@ -2982,9 +2982,8 @@ fn check_approval_key_vectors(cases: &[Value], version: u8) -> bool {
         std::fs::write(output, generated).unwrap();
         true
     } else {
-        let suffix = if version == 10 { "-pretag" } else { "" };
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../test-vectors/paired-devices-v{version}{suffix}/cases.json"
+            "../../test-vectors/paired-devices-v{version}/cases.json"
         ));
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
         false

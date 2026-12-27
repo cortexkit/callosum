@@ -5419,7 +5419,7 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v10-pretag/cases.json`, including the ck-bus view,
+in `test-vectors/paired-devices-v10/cases.json`, including the ck-bus view,
 approval key registration, vouch, replacement and removal notices for desktops
 and a paired phone, phones with each kind of proof, this computer's removal
 from its account and its membership change, and the return of a removed computer.
@@ -5802,7 +5802,7 @@ While the computer stands outside:
   `fleet.records_caught_up`.
 
 Both watches send the change when it begins and when it ends. Samples of the key book
-are in [`key-book-removed-v2-pretag`](../test-vectors/key-book-removed-v2-pretag/README.md).
+are in [`key-book-removed-v2`](../test-vectors/key-book-removed-v2/README.md).
 
 #### Noticing a removal while you were stopped
 
@@ -6406,7 +6406,7 @@ the test-vector set that publishes them.
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
 | `fleet-record-shown-v1`, `fleet-guard-shown/v1` | Opt-in `fleet.record_shown` gives the guard display-only grants with an unknown signer and a checked result from a paired computer named by the grant ([contract](#records-that-this-computer-cant-check), [samples](../test-vectors/fleet-record-shown-v1-pretag/README.md)). Without the capability, calls are unchanged. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
-| `paired-devices-v10-pretag` and `key-book-removed-v2-pretag` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
+| `paired-devices-v10` and `key-book-removed-v2` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
