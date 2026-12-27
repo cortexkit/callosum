@@ -329,11 +329,7 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> Question {
 
 fn pairing_question(row: &QrWindow, fingerprint: &str) -> Question {
     use crate::android_attest::Refusal;
-    let device = if row.class == "app" {
-        "an app".to_owned()
-    } else {
-        format!("a {}", row.class)
-    };
+    let device = confirmation::a_device(&row.class);
     let may_approve = row.may_approve();
     let also = if may_approve { MAY_APPROVE } else { "" };
     let proof = if let Some(proof) = row.android_proof.as_ref().filter(|_| row.class == "phone") {
@@ -1746,7 +1742,7 @@ mod tests {
             ("phone", Some("mobile"), "as a phone with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
             ("phone", None, "as a phone with the actions its modules declare? It can then use sign-ins and keys and confirm things here."),
             ("app", Some("mobile"), "as an app with \"mobile\" access? It can then use sign-ins and keys and confirm things here."),
-            ("sim", Some("mobile"), "as a sim with \"mobile\" access?"),
+            ("sim", Some("mobile"), "as a simulated phone with \"mobile\" access?"),
         ] {
             let f = Fixture::new();
             let service = setup(&f);
@@ -2084,9 +2080,10 @@ mod tests {
             }
             let fingerprint = f.phone.fingerprint();
             let expected = format!(
-                "Pair \"Test phone\" (key {} {}) as a {class} with \"mobile\" access{suffix}",
+                "Pair \"Test phone\" (key {} {}) as {} with \"mobile\" access{suffix}",
                 &fingerprint[..4],
-                &fingerprint[4..8]
+                &fingerprint[4..8],
+                confirmation::a_device(class)
             );
             let result = service
                 .confirm_with(

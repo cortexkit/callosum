@@ -126,7 +126,7 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
     assert_eq!([batch.english(), single.english()], [
         format!("Give phone \"{d_fp}\" (key {d_fp}) standard access to: \"{t_fp}\"? Each still has to confirm sign-ins and keys."),
-        format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? To use sign-ins and keys, it needs a confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
+        format!("Pair \"{d_fp}\" (ios, key {d_fp}) with \"{t_fp}\"? Only if it shows {}. It gets standard phone access there. To use sign-ins and keys, it needs a confirmation there.", wire::code(&proof.transcript_hash).render()),
     ]);
 }
 

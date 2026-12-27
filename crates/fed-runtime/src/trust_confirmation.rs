@@ -69,6 +69,17 @@ impl fmt::Debug for Question {
         self.english.fmt(out)
     }
 }
+/// A device class as a question names it.
+pub(crate) fn a_device(class: &str) -> &str {
+    match class {
+        "phone" => "a phone",
+        "sim" => "a simulated phone",
+        "app" => "an app",
+        "computer" => "a computer",
+        other => other,
+    }
+}
+
 /// The daemon refuses an operator prompt longer than this, in Unicode
 /// scalars.
 pub(crate) const MAX_PROMPT_CHARS: usize = 200;

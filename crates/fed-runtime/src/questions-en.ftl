@@ -53,17 +53,17 @@ choose_computer_hub = { $choice ->
     [set] Make "{ $target }" the hub for all your computers?
    *[clear] Stop using a hub for your computers?
     }
-confirm_pairing_with_other_computer = Does "{ $device }" ({ $platform ->
+confirm_pairing_with_other_computer = Pair "{ $device }" ({ $platform ->
     [ios] ios
     [android] android
     [macos] macos
     [windows] windows
     [linux] linux
    *[unknown] unknown platform
-    }, key { $key }) show { $digits }? Pair it with "{ $target }" with { $target }'s { $class ->
-    [phone] standard phone access? To use sign-ins and keys, it needs a confirmation on
-   *[app] standard desktop app access? To use sign-ins and keys, it may need a confirmation on
-    } "{ $target }".
+    }, key { $key }) with "{ $target }"? Only if it shows { $digits }. It gets { $class ->
+    [phone] standard phone access there. To use sign-ins and keys, it needs a confirmation there.
+   *[app] standard desktop app access there. To use sign-ins and keys, it may need a confirmation there.
+    }
 give_device_more_operations = Give "{ $device }" access to { $count } more { $count ->
     [one] operation
    *[other] operations
@@ -139,7 +139,7 @@ pair_introduced_computer = Pair { $here ->
     } with "{ $target }" ({ $key })? "{ $introducer }" vouches for it. It shares like a computer you pair by hand.
 pair_qr_device = Pair "{ $device }" (key { $key }) as { $class ->
     [app] an app
-    [sim] a sim
+    [sim] a simulated phone
    *[phone] a phone
     } { $access ->
     [group] with "{ $group }" access
@@ -180,11 +180,11 @@ review_pair_device_with_computers = Give { $class ->
     [phone] Each still has to confirm sign-ins and keys.
    *[app] Each may still have to confirm sign-ins and keys.
     }
-set_device_class = Set "{ $device }" as a { $class ->
-    [phone] phone
-    [sim] sim
-    [app] app
-   *[computer] computer
+set_device_class = Set "{ $device }" as { $class ->
+    [phone] a phone
+    [sim] a simulated phone
+    [app] an app
+   *[computer] a computer
     }?
 set_local_approval_key = { $change ->
     [replace] Replace the approval key Alfonso uses to approve requests from this computer?

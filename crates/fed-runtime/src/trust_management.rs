@@ -109,7 +109,7 @@ fn class_question(name: &str, class: DeviceClass) -> Question {
         let class = class.as_str();
         Question::new(
             "set_device_class",
-            format!("Set \"{name}\" as a {class}?"),
+            format!("Set \"{name}\" as {}?", confirmation::a_device(class)),
             [("device", Word::name(name)), ("class", Word::choice(class))],
         )
     })

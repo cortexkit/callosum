@@ -65,20 +65,17 @@ fn pairing_question(
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
     let (category, vault) = match class {
-        Class::Phone => (
-            "standard phone access",
-            "To use sign-ins and keys, it needs a confirmation on",
-        ),
+        Class::Phone => ("standard phone access", "it needs a confirmation there"),
         Class::App => (
             // The target may already have allowed sign-ins and keys for this app.
             "standard desktop app access",
-            "To use sign-ins and keys, it may need a confirmation on",
+            "it may need a confirmation there",
         ),
     };
     crate::trust_confirmation::fit_prompt(&[device, target], |names| {
         let (device, target) = (&names[0], &names[1]);
         crate::trust_confirmation::Question::new("confirm_pairing_with_other_computer",
-            format!("Does \"{device}\" ({platform}, key {key}) show {code}? Pair it with \"{target}\" with {target}'s {category}? {vault} \"{target}\"."), [
+            format!("Pair \"{device}\" ({platform}, key {key}) with \"{target}\"? Only if it shows {code}. It gets {category} there. To use sign-ins and keys, {vault}."), [
                 ("device", Word::name(device)), ("target", Word::name(target)),
                 ("platform", Word::choice(if platform == "unknown platform" { "unknown" } else { platform })),
                 ("key", Word::name(key)), ("digits", Word::name(code)), ("class", Word::choice(class.as_str())),

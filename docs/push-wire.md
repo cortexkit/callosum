@@ -2848,7 +2848,7 @@ federated, even if a permission group lists them.
   `tool` or `operation`. Returns `devices: [{name, verified}]`. When adding to
   a group used for future remote pairings, it also returns `used_for_future_devices: true`.
 
-Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
+Setting a class is NULL-only and asks `Set "<name>" as a phone?` (`a simulated phone`, `an app`, `a computer`). Moving a
 device with a verified pairing to a group that adds operations asks `Give "<name>" access to
 <n> more operations?` (or `1 more operation?`). Assigning a group for future remote pairings asks when
 it adds operations compared with the previous group. Exposure and sharing are
