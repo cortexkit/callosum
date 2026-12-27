@@ -144,6 +144,20 @@ fn display_safe_strips_invisible_format_and_separator_characters() {
 }
 
 #[test]
+fn display_escaped_shows_hidden_characters_and_keeps_different_texts_apart() {
+    use super::qr::display_escaped;
+    assert_eq!(
+        display_escaped("rm\u{202e}x\u{200b}\ny"),
+        "rm\\u{202e}x\\u{200b}\\u{a}y"
+    );
+    // A text that only looks escaped doesn't pass for the hidden character.
+    assert_eq!(display_escaped("rm\\u{202e}x"), "rm\\u{5c}u{202e}x");
+    for plain in ["C:\\users\\new", "Alex's computer é 😀", "{\"a\": 1}"] {
+        assert_eq!(display_escaped(plain), plain);
+    }
+}
+
+#[test]
 fn psk_and_three_output_hkdf_vectors() {
     for case in parse(HANDSHAKES)["positive_cases"].as_array().unwrap() {
         let derivation = &case["psk_derivation"];

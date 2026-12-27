@@ -170,6 +170,7 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
     let (ok, reply) = fixture.call(status(), &notices).await;
     assert!(ok);
     let card = CardBinding {
+        decline_only: false,
         elicitation_id: "el_round_trip".into(),
         round: 0,
         plan_digest: format!("sha256:{}", "ab".repeat(32)),

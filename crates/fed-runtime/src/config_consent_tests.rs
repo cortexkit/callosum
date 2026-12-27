@@ -80,7 +80,7 @@ pub(super) fn request() -> ConsentRequest {
         "apply": "live",
         "reasons": [],
     }]);
-    golden["plan"]["changeset"]["policy_changes"] = json!([{"example": true}]);
+    golden["plan"]["changeset"]["policy_changes"] = json!([]);
     golden["plan"]["changeset"]["apply_plan"] = json!({
         "operation": "change", "rollback_to": null, "review": null, "module_transitions": {}
     });
@@ -781,6 +781,7 @@ fn desktop_request() -> ConsentRequest {
 
 fn desktop_card(request: &ConsentRequest) -> CardBinding {
     CardBinding {
+        decline_only: false,
         elicitation_id: "el_1".into(),
         round: 0,
         plan_digest: request.plan_digest.as_str().into(),
@@ -2520,7 +2521,10 @@ fn the_daemons_goldens_decode_through_the_shared_types() {
 #[test]
 fn the_filing_matches_cingulates_closed_config_plan_shape() {
     let sample = vector("config-plan-v2/filing.json");
-    let filing = filing_params(&request(), &"a".repeat(32), 300_000, false).unwrap();
+    let request = changed_request(|plan| {
+        plan["changeset"]["policy_changes"] = json!([{"example": true}]);
+    });
+    let filing = filing_params(&request, &"a".repeat(32), 300_000, false).unwrap();
     let keys = |value: &Value| {
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
@@ -4606,4 +4610,34 @@ async fn a_repeated_filing_asks_only_for_the_time_that_is_left() {
     let [first, second] = assert_filed_twice(&cingulate);
     assert_eq!(first["expires_in_ms"], 300_000);
     assert_eq!(second["expires_in_ms"], 290_000);
+}
+
+#[test]
+fn hidden_characters_are_spelled_out_everywhere_on_the_card() {
+    let request = changed_request(|plan| {
+        let changeset = &mut plan["changeset"];
+        changeset["fields"][0]["path"] = json!("/settings/na\u{200b}me");
+        changeset["fields"][0]["new"] =
+            json!({"kind": "value", "value": {"run\u{202e}": ["one\ntwo", "rm\\u{202e}"]}});
+        changeset["policy_changes"] = json!([
+            // The two sides look the same, but aren't.
+            {"path": "subc.jsonc", "old": {"a": "x"}, "new": {"a": "x\u{2060}"}},
+            {"example": "\u{feff}"},
+        ]);
+    });
+    let filing = filing_params(&request, "correlation", 300_000, true).unwrap();
+    let card = &filing["config_plan"];
+    assert_eq!(
+        card["changes"][0]["path"], "/settings/na\\u{200b}me",
+        "{card}"
+    );
+    assert_eq!(
+        card["changes"][0]["new"],
+        json!({"run\\u{202e}": ["one\\u{a}two", "rm\\u{5c}u{202e}"]})
+    );
+    assert_eq!(card["policy_changes"][0]["new"], json!({"a": "x\\u{2060}"}));
+    assert_eq!(
+        card["other_sections"]["policy_changes"],
+        json!([{"example": "\\u{feff}"}])
+    );
 }

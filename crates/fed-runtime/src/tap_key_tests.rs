@@ -616,6 +616,7 @@ async fn the_second_key_approves_no_settings_change() {
     let (ok, reply) = call(&fixture, fixture.phone, by_p256(1, TAP)).await;
     assert!(ok);
     let card = CardBinding {
+        decline_only: false,
         elicitation_id: "el_tap".into(),
         round: 0,
         plan_digest: format!("sha256:{}", "ab".repeat(32)),

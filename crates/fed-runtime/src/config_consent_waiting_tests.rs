@@ -599,6 +599,36 @@ async fn a_card_that_asks_again_takes_the_next_answer() {
     }
 }
 
+/// An app that offers Approve for content the card can't explain gets it refused, also
+/// when the card was filed by an earlier process.
+#[tokio::test]
+async fn nobody_can_approve_what_the_card_cannot_explain() {
+    for restarted in [false, true] {
+        let mut plan = request().plan;
+        plan.changeset.policy_changes = vec![json!({"example": true})];
+        let request = ConsentRequest::new(plan).unwrap();
+        let fixture = Fixture::new();
+        let mut asked = fixture.start().ask(&request);
+        fixture.approvals.called("consent.await", 1).await;
+        if restarted {
+            asked.abort();
+            asked = fixture.start().ask(&request);
+            fixture.approvals.called("consent.await", 2).await;
+        }
+        fixture.approvals.approve(0, NOW_MS);
+        fixture
+            .approvals
+            .called("consent.report_unverified", 1)
+            .await;
+        assert_eq!(
+            fixture.approvals.calls("consent.report_unverified")[0]["code"],
+            "decision"
+        );
+        fixture.approvals.decline(0);
+        assert_eq!(outcome(asked).await, "declined");
+    }
+}
+
 /// Every way in which an open waiting card can end, with what the daemon hears.
 /// Only the person's own Decline is `declined`.
 #[tokio::test]
@@ -949,6 +979,39 @@ async fn an_answer_is_repeated_once_by_the_next_process_and_then_asked_anew() {
         assert!(fixture.row(&request()).unwrap().settled_ms.is_none());
         asked.abort();
     }
+}
+
+#[tokio::test]
+async fn an_old_answer_does_not_count_again_after_a_restart() {
+    let fixture = Fixture::new();
+    let asked = fixture.start().ask(&request());
+    fixture.approvals.called("consent.await", 1).await;
+    fixture.approvals.approve(0, NOW_MS);
+    assert_eq!(outcome(asked).await, "approved");
+
+    let asked = fixture.start_with(true, later).ask(&request());
+    eventually(|| fixture.approvals.states() == ["answered", "pending"]).await;
+    fixture.approvals.decline(1);
+    assert_eq!(outcome(asked).await, "declined");
+}
+
+#[tokio::test]
+async fn an_answer_does_not_count_again_after_another_card_was_answered() {
+    let fixture = Fixture::new();
+    let process = fixture.start();
+    let (approved, declined) = (plan(1), plan(2));
+    let asked = process.ask(&approved);
+    fixture.approvals.called("consent.await", 1).await;
+    fixture.approvals.approve(0, NOW_MS);
+    assert_eq!(outcome(asked).await, "approved");
+    let asked = process.ask(&declined);
+    fixture.approvals.called("consent.await", 2).await;
+    fixture.approvals.decline(1);
+    assert_eq!(outcome(asked).await, "declined");
+
+    let asked = fixture.start().ask(&approved);
+    eventually(|| fixture.approvals.states() == ["answered", "answered", "pending"]).await;
+    asked.abort();
 }
 
 #[tokio::test]
