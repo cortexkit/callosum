@@ -497,7 +497,7 @@ async fn sign_out_writes_row_and_sign_out_together_and_kept_survives() {
     let health = Arc::new(HealthState::default());
     health.attach_audit_store(&store);
     health.set_rendezvous(RendezvousHealth::DeviceRemoved);
-    let (status, summary, metrics) = health.report_async().await;
+    let (status, summary, metrics, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         summary.as_deref(),
@@ -509,7 +509,7 @@ async fn sign_out_writes_row_and_sign_out_together_and_kept_survives() {
         "0.0.0.0:7841",
         &std::io::Error::from(std::io::ErrorKind::AddrInUse),
     );
-    let (faulty, fault, _) = health.report_async().await;
+    let (faulty, fault, _, _) = health.report_async().await;
     assert_ne!(faulty, subc_protocol::session::HealthStatus::Ok);
     assert_ne!(fault, summary);
 

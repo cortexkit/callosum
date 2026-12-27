@@ -201,7 +201,7 @@ async fn bus_unreachable_no_hub_is_reported_only_as_a_metric() {
         .await
         .is_err());
     tokio::time::advance(Duration::from_secs(75)).await;
-    let (status, summary, metrics) = health.report_async().await;
+    let (status, summary, metrics, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(summary, None);
     assert!(metrics["bus_unreachable"].is_null());
@@ -211,17 +211,17 @@ async fn bus_unreachable_no_hub_is_reported_only_as_a_metric() {
     assert!(drain(&store, &mut noting(FailingBus, &health))
         .await
         .is_err());
-    let (status, _, metrics) = health.report_async().await;
+    let (status, _, metrics, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert!(metrics["bus"].is_null());
     tokio::time::advance(Duration::from_secs(60)).await;
-    let (status, _, _) = health.report_async().await;
+    let (status, _, _, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
 
     assert!(drain(&store, &mut noting(HubNotSetUp, &health))
         .await
         .is_err());
-    let (status, summary, _) = health.report_async().await;
+    let (status, summary, _, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(summary, None);
     drop(store);
@@ -238,7 +238,7 @@ async fn bus_unreachable_unknown_module_degrades_after_sixty_seconds() {
     tokio::time::advance(Duration::from_secs(59)).await;
     assert_eq!(health.status(), (false, false));
     tokio::time::advance(Duration::from_secs(1)).await;
-    let (status, summary, metrics) = health.report_async().await;
+    let (status, summary, metrics, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
     assert_eq!(
         summary.as_deref(),

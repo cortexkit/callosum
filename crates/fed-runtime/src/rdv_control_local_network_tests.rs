@@ -465,7 +465,7 @@ async fn a_taken_port_moves_to_the_next_free_one() {
     assert_eq!(listener.local_addr(), free);
     assert_eq!(startup.bound.borrow().address(), Some(&*addresses[2]));
     assert!(!health.listen_failed(), "a spare port is no fault");
-    let (status, summary, _) = health.report_async().await;
+    let (status, summary, _, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         summary.unwrap(),
@@ -481,7 +481,7 @@ async fn a_taken_port_moves_to_the_next_free_one() {
     // With every port taken, health names the configured address.
     let startup = hold_first_free(&addresses[0], &addresses, &health).unwrap();
     assert!(startup.listener.is_none() && health.listen_failed());
-    let (_, summary, _) = health.report_async().await;
+    let (_, summary, _, _) = health.report_async().await;
     assert!(summary.unwrap().contains(&addresses[0]));
 }
 

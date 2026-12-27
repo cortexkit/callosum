@@ -70,7 +70,7 @@ async fn one_warning_an_hour_gets_through() {
 }
 
 async fn summary(computer: &Computer) -> Option<String> {
-    let (status, summary, _) = computer.fixture.carrier.health.report_async().await;
+    let (status, summary, _, _) = computer.fixture.carrier.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     summary
 }

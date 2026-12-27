@@ -208,7 +208,7 @@ async fn control_waits_until_an_unreadable_request_is_cancelled() {
             .is_err(),
         "control must not dial while the saved request can't be read"
     );
-    let (_, summary, metrics) = shared.health.report_async().await;
+    let (_, summary, metrics, _) = shared.health.report_async().await;
     assert_eq!(
         summary.as_deref(),
         Some("This computer's saved request to join an account can't be read; run ck callosum join cancel")
@@ -222,7 +222,7 @@ async fn control_waits_until_an_unreadable_request_is_cancelled() {
             .unwrap()
             .unwrap(),
     );
-    let (_, summary, _) = shared.health.report_async().await;
+    let (_, summary, _, _) = shared.health.report_async().await;
     assert!(!summary.unwrap_or_default().contains("can't be read"));
     shared.shutdown.cancel();
     task.await.unwrap();
@@ -676,7 +676,7 @@ async fn unenrolled_control_parks_without_refusals() {
 async fn unenrolled_control_reports_healthy_with_account_state() {
     let (listener, root, shared, renewal, task) =
         start_unenrolled_control("unenrolled-health").await;
-    let (status, summary, metrics) = shared.health.report_async().await;
+    let (status, summary, metrics, _) = shared.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(summary, None);
     assert_eq!(metrics["account"], "not_enrolled");
@@ -791,7 +791,7 @@ fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
     shared
         .health
         .set_rendezvous(crate::runtime::RendezvousHealth::Refused);
-    let (_, summary, _) = tokio::runtime::Builder::new_current_thread()
+    let (_, summary, _, _) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
@@ -888,7 +888,7 @@ async fn account_deletion_signs_out_parks_and_wakes_on_new_join() {
     assert!(record["deleted_at_ms"].as_u64().unwrap() > 0);
     assert_eq!(shared.store.device_configuration().unwrap(), pairings);
     assert_eq!(shared.store.roster_entry(peer).unwrap(), Some(roster));
-    let (status, summary, _) = shared.health.report_async().await;
+    let (status, summary, _, _) = shared.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         summary.as_deref(),
@@ -1078,7 +1078,7 @@ async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sig
     assert_eq!(record["account_id"], REMOVED_ACCOUNT);
     let outside = || control.shared.store.outside_shared_permissions().unwrap();
     assert!(outside(), "another device removed this computer");
-    let (status, summary, metrics) = control.shared.health.report_async().await;
+    let (status, summary, metrics, _) = control.shared.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(metrics["account"], "device_removed");
     assert_eq!(
@@ -1156,7 +1156,7 @@ async fn a_replaced_computer_signs_out_stores_the_row_and_reports_healthy() {
     assert_eq!(row.by.as_deref(), Some("Studio"));
     assert_eq!(row.at_ms, 1_798_286_400_000);
     assert_eq!(row.state, crate::store::ReplacementState::Replaced);
-    let (status, summary, metrics) = control.shared.health.report_async().await;
+    let (status, summary, metrics, _) = control.shared.health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
     assert_eq!(
         summary.as_deref(),

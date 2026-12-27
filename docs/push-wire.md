@@ -6108,7 +6108,10 @@ can explain what happened in the person's language. The outer error code, Englis
   list is `causes` alongside the state. A QR confirmation reply that reports a
   mismatch also puts `causes` alongside its result.
 - The health report will put `causes` beside `summary` once its protocol supports
-  that member; it is not sent by the current health report.
+  that member; it is not sent by the current health report. Health causes follow
+  the order of the summary, including settings refusals or approvals still
+  needed. The list keeps up to eight causes even if fitting the summary takes
+  fewer words. A startup summary has no causes for the health line it replaced.
 
 These lists follow the [causes contract](https://github.com/cortexkit/commons/blob/HEAD/crates/cortexkit-causes/CONTRACT.md).
 Readers skip unknown members; they must not require `causes`. The catalog is
@@ -6119,10 +6122,14 @@ already paired computer, use its bound machine ID when known and its fingerprint
 otherwise. `target.name` is the saved name when known.
 On a call, `started: "no"` means it definitely did not run. `started: "unknown"`
 means a change or an operation with a cost lost its answer or broke off: check
-what happened before trying again. An uncertain read and a pairing or health
-state leave `started` out.
+what happened before trying again. `started: "yes"` can say a change ran but its
+answer was left out. An uncertain read and a pairing or health state leave
+`started` out. If a target part reports it is restoring, warming up, or
+reloading, the cause says so rather than just saying it isn't answering.
 Federation between devices adds no causes to its own errors; a client library
-can explain those errors using the existing wire codes.
+can explain those errors using the existing wire codes and refusal hints. Apps
+give the library a `CauseTarget` with a machine ID or a fingerprint and an
+optional display name; it does not need the paired computer's connection data.
 
 ## Appendix: Revision history
 

@@ -728,7 +728,7 @@ async fn a_start_waits_until_this_computers_own_identity_is_back() {
         // Long enough for several looks.
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         assert!(!start.is_finished(), "{code}");
-        let (status, summary, metrics) = health.report_async().await;
+        let (status, summary, metrics, _) = health.report_async().await;
         assert_eq!(status, subc_protocol::session::HealthStatus::Failing);
         assert_eq!(summary.as_deref(), Some(sentence));
         assert_eq!(metrics["identity_error"], code);
@@ -789,7 +789,7 @@ async fn vault_old_unknown_method_creates_nothing_and_reports_upgrade() {
         !start.is_finished(),
         "the serving runtime must not start without an identity from the vault"
     );
-    let (status, summary, _) = health.report_async().await;
+    let (status, summary, _, _) = health.report_async().await;
     assert_eq!(status, subc_protocol::session::HealthStatus::Failing);
     assert_eq!(
         summary.as_deref(),

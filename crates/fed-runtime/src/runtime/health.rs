@@ -521,12 +521,10 @@ impl HealthIssues {
         &'a self,
         identity_waiting: Option<&'a HealthReason>,
     ) -> impl Iterator<Item = &'a HealthReason> {
-        self.identity_blocker.iter().chain(
-            self.failing
-                .iter()
-                .chain(identity_waiting)
-                .chain(self.degraded.iter().flatten()),
-        )
+        self.failing
+            .iter()
+            .chain(identity_waiting)
+            .chain(self.degraded.iter().flatten())
     }
 
     /// Lead with the sign-in fix: restoring the sign-in may clear the reasons
@@ -566,17 +564,15 @@ impl HealthIssues {
         })
     }
 
-    /// Reports reasons before notes, without dropping any just to fit the
+    /// Uses the summary's order without dropping causes just to fit the
     /// English summary's character budget.
-    #[allow(
-        dead_code,
-        reason = "the published health report does not yet carry causes"
-    )]
     fn causes(&self, identity_ready: bool) -> Option<Causes> {
         let waiting = Self::waiting_for_identity(identity_ready || self.identity_blocker.is_some());
         let causes = self
-            .reasons(waiting.as_ref())
+            .identity_blocker
+            .iter()
             .chain(self.sign_in_again.iter())
+            .chain(self.reasons(waiting.as_ref()))
             .chain(self.notes.iter().flatten())
             .chain(self.fallback_note.iter())
             .filter_map(|reason| reason.cause.as_ref())
@@ -1265,7 +1261,12 @@ impl HealthState {
 
     pub async fn report_async(
         self: &Arc<Self>,
-    ) -> (HealthStatus, Option<String>, serde_json::Value) {
+    ) -> (
+        HealthStatus,
+        Option<String>,
+        serde_json::Value,
+        Option<Causes>,
+    ) {
         // The snapshot takes several std mutexes; keep it off async workers.
         let health = Arc::clone(self);
         let (mut issues, metrics) = run_blocking("health snapshot", move || {
@@ -1307,7 +1308,12 @@ impl HealthState {
         } else {
             HealthStatus::Ok
         };
-        (status, issues.summary(identity_ready), metrics)
+        (
+            status,
+            issues.summary(identity_ready),
+            metrics,
+            issues.causes(identity_ready),
+        )
     }
 
     /// Whether this computer is connected to the account service now, so that
@@ -2102,7 +2108,12 @@ impl HealthState {
         };
         let devices_unavailable = (down > 0 && failing.is_none()).then(|| {
             let sentence = match paired_down {
-                0 => return HealthReason::sentence_only("a device is unavailable"),
+                0 => {
+                    return HealthReason::new(
+                        "a device is unavailable",
+                        causes::unpaired_device_fault(),
+                    )
+                }
                 1 => format!("1 of {paired} paired devices is unavailable"),
                 _ => format!("{paired_down} of {paired} paired devices are unavailable"),
             };
@@ -2142,8 +2153,12 @@ impl HealthState {
             failing,
             degraded: [
                 // First, because only the person can end it.
-                self.saved_request_unreadable()
-                    .then(|| HealthReason::sentence_only(crate::rdv_pending::UNREADABLE_REQUEST)),
+                self.saved_request_unreadable().then(|| {
+                    HealthReason::new(
+                        crate::rdv_pending::UNREADABLE_REQUEST,
+                        causes::saved_request_unreadable(),
+                    )
+                }),
                 // Before what follows from it, such as devices that come and go.
                 self.identity_in_use_elsewhere().then(|| {
                     HealthReason::new(IDENTITY_IN_USE_ELSEWHERE, causes::identity_in_two_places())
