@@ -407,10 +407,12 @@ pub async fn open(
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::OwnKey))) => {
             error("fed_bad_request", "a computer cannot pair with itself")
         }
-        Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotEnrolled))) => error(
-            "fed_bad_request",
-            "computer pairing needs the account's signed device list; enroll and let Connected Devices read it",
-        ),
+        Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotEnrolled))) => {
+            error("fed_bad_request", crate::store::NOT_IN_ACCOUNT)
+        }
+        Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NoDeviceList))) => {
+            error("fed_not_ready", crate::store::NO_DEVICE_LIST)
+        }
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotAvailable))) => not_available(),
         Ok(Err(CpairOpenError::NotReady)) => {
             error("fed_not_ready", "computer pairing is not ready yet")
@@ -422,9 +424,15 @@ pub async fn open(
         Ok(Err(CpairOpenError::Store(failure))) => {
             tracing::warn!(target: "callosum", error = %failure,
                 "could not open a computer pairing window");
-            error("fed_target_unavailable", "could not open a computer pairing window")
+            error(
+                "fed_target_unavailable",
+                "could not open a computer pairing window",
+            )
         }
-        Err(_) => error("fed_target_unavailable", "could not open a computer pairing window"),
+        Err(_) => error(
+            "fed_target_unavailable",
+            "could not open a computer pairing window",
+        ),
     }
 }
 

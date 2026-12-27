@@ -1575,7 +1575,13 @@ fn cmd_pair(args: &[OsString]) -> Result<(), CliError> {
     }
     let reason = match args.first() {
         Some(arg) => unexpected_argument(arg).message,
-        None => "missing required option --qr or --computer".to_owned(),
+        None => {
+            return Err(CliError::usage(
+                "say what to pair.\n\
+                 A phone: ck callosum pair --qr --class phone\n\
+                 Another computer: ck callosum pair --computer <name>",
+            ))
+        }
     };
     Err(CliError::usage(format!(
         "{reason}; use pair --qr --class <phone|sim|app> or pair --computer <name or fingerprint>"

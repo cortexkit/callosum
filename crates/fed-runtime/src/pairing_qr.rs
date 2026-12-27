@@ -151,7 +151,14 @@ fn watch_id(caller: Option<&Principal>, value: &Value) -> Result<i64, HandlerOut
 }
 
 fn failure(error: impl std::fmt::Display) -> CliError {
-    CliError::new(1, format!("QR pairing: {error}"))
+    CliError::new(1, error.to_string())
+}
+
+fn store_failure(error: crate::store::StoreError) -> CliError {
+    match crate::store::qr_refusal_sentence(&error) {
+        Some(sentence) => failure(sentence),
+        None => failure(error),
+    }
 }
 
 fn open_managed(
@@ -199,7 +206,7 @@ fn open_managed(
         attest,
         now,
     )
-    .map_err(failure)?;
+    .map_err(store_failure)?;
     Ok(OpenedWindow {
         window_id,
         qr_payload: payload,
@@ -2001,6 +2008,33 @@ mod tests {
             ),
             json!({"result":"granted"})
         );
+    }
+
+    /// A person reads these, so nothing of the store's own words stands in them.
+    #[tokio::test]
+    async fn without_an_account_or_its_device_list_the_refusal_says_what_to_do() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let request =
+            json!({"method":crate::PAIRING_QR_OPEN_OPERATION, "params":{"class":"phone"}});
+        for (forgotten, sentence) in [
+            ("qr_account_snapshot", crate::store::NO_DEVICE_LIST),
+            ("qr_credential_selector", crate::store::NOT_IN_ACCOUNT),
+        ] {
+            rusqlite::Connection::open(&f.path)
+                .unwrap()
+                .execute(&format!("DELETE FROM {forgotten}"), [])
+                .unwrap();
+            let HandlerOutcome::Error { code, message } =
+                service.open(Some(&Principal::Direct), &request).await
+            else {
+                panic!("a code was made without {forgotten}");
+            };
+            assert_eq!(
+                (code.as_str(), message.as_str()),
+                ("fed_target_unavailable", sentence)
+            );
+        }
     }
 
     #[tokio::test]

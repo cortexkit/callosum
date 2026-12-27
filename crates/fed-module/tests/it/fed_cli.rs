@@ -530,7 +530,7 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
         (&["login", "--bogus"], "--bogus", " login"),
         (
             &["pair"],
-            "use pair --qr --class <phone|sim|app> or pair --computer <name or fingerprint>",
+            "A phone: ck callosum pair --qr --class phone\nAnother computer: ck callosum pair --computer <name>",
             " pair",
         ),
         (&["pair", "--computer"], "--computer", " pair"),

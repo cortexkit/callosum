@@ -280,40 +280,47 @@ pub struct QrClaimOutcome {
     pub device_name: Option<String>,
 }
 
-/// A QR pairing failure in the pairer's own words, carrying a guidance line
-/// for the operator when one helps. It converts to the store's error with the
-/// pairing domain attached, so a caller can recognise it as a refusal rather
-/// than a storage failure without reading the text.
+/// Why no pairing can start on a computer that has no account.
+pub const NOT_IN_ACCOUNT: &str =
+    "this computer isn't in your CortexKit account yet; add it first with ck account login --pair";
+
+/// Why no pairing can start before the account's signed device list is here.
+pub const NO_DEVICE_LIST: &str = "Connected Devices hasn't read your account's device list yet; \
+     check the internet connection and try again in a moment";
+
+/// A refusal of QR pairing, as a sentence for the person. It converts to the
+/// store's error with the pairing domain attached; [`qr_refusal_sentence`]
+/// gets the sentence back.
 #[derive(Debug)]
 struct QrPairingError {
     message: String,
-    guidance: Option<&'static str>,
 }
 
 impl QrPairingError {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            guidance: None,
-        }
-    }
-
-    fn with_guidance(message: impl Into<String>, guidance: &'static str) -> Self {
-        Self {
-            message: message.into(),
-            guidance: Some(guidance),
         }
     }
 }
 
 impl fmt::Display for QrPairingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)?;
-        if let Some(guidance) = self.guidance {
-            write!(f, "; {guidance}")?;
-        }
-        Ok(())
+        f.write_str(&self.message)
     }
+}
+
+/// The sentence of a refused QR pairing without the store's own words around
+/// it, or `None` if the store itself failed.
+pub fn qr_refusal_sentence(error: &StoreError) -> Option<&str> {
+    let StoreError::Backend(text) = error else {
+        return None;
+    };
+    // `sql_error` wraps the sentence in this variant, whose text this is.
+    let (_, wrapped) = text.split_once("Invalid parameter name: ")?;
+    wrapped
+        .strip_prefix(StoreDomain::Pairing.label())?
+        .strip_prefix(": ")
 }
 
 /// Wrap a rusqlite failure from a QR statement as the pairing domain.
@@ -784,11 +791,13 @@ fn open_window_row(
             select_credential(&tx, Some(credential_path), now)?;
         }
         if !bound(&tx)? {
+            let refusal = if selected_binding(&tx)?.is_some() {
+                NO_DEVICE_LIST
+            } else {
+                NOT_IN_ACCOUNT
+            };
             tx.commit()?;
-            return Err(sql_error(QrPairingError::with_guidance(
-                "QR pairing needs the account's signed device list",
-                "enroll and let Connected Devices read the device list",
-            )));
+            return Err(sql_error(QrPairingError::new(refusal)));
         }
         let (class, group, target) = kind(&tx)?;
         expire(&tx, now, true)?;

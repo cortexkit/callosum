@@ -135,8 +135,10 @@ impl CpairWindow {
 /// Why a window could not be opened. Nothing changed in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpairOpenRefusal {
-    /// This computer has no signed account device list.
+    /// This computer isn't in an account.
     NotEnrolled,
+    /// It is, but the account's signed device list isn't here yet.
+    NoDeviceList,
     /// The key is this computer's own.
     OwnKey,
     /// The key isn't an `available` computer in the account's device list:
@@ -604,7 +606,11 @@ impl FedStore {
         with_write_transaction(self, |tx| {
             sweep(tx, now)?;
             if !pairing::bound(tx)? {
-                return Ok(Err(CpairOpenRefusal::NotEnrolled));
+                return Ok(Err(if pairing::selected_binding(tx)?.is_some() {
+                    CpairOpenRefusal::NoDeviceList
+                } else {
+                    CpairOpenRefusal::NotEnrolled
+                }));
             }
             let Some(name) = available_target(tx, target)? else {
                 return Ok(Err(CpairOpenRefusal::NotAvailable));

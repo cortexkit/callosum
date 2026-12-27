@@ -162,7 +162,9 @@ pub(crate) async fn pair_computer(
         .map_err(ops_error)?;
     if candidates["registry"] == "waiting" {
         return Err(CliError::usage(
-            "waiting for your account's device list; enroll and let Connected Devices read the list first",
+            "Connected Devices doesn't have your account's device list yet. If this computer isn't in \
+             your CortexKit account, add it first: ck account login --pair. Otherwise check the \
+             internet connection and try again in a moment.",
         ));
     }
     let here = if named(&candidates, wanted).is_empty() {
