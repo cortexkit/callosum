@@ -34,8 +34,9 @@ async fn management_watch_pool_leaves_room_for_a_query() {
 
     let root = temp_dir("watch-pool");
     let handler = test_handler();
-    *handler.state.store.lock().unwrap() =
-        Some(Arc::new(FedStore::open(&descriptor(&root)).unwrap()));
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let open_store = Arc::downgrade(&store);
+    *handler.state.store.lock().unwrap() = Some(store);
     assert!(handler
         .state
         .restore_service
@@ -91,6 +92,16 @@ async fn management_watch_pool_leaves_room_for_a_query() {
         serde_json::from_slice::<Value>(&reply.body).unwrap(),
         json!({"recent": []})
     );
+    module.shutdown().await;
     drop(module);
+    // The cancelled watches let go of the store a moment later, and Windows
+    // doesn't delete a file that is still open.
+    timeout(HANG_GUARD, async {
+        while open_store.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ended watches still hold the store");
     std::fs::remove_dir_all(root).unwrap();
 }
