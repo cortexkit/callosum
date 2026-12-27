@@ -1,0 +1,976 @@
+[
+  {
+    "case": "computers-0",
+    "request": {
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "wait",
+      "facts": [
+        {
+          "label": "This computer",
+          "value": "Studio, back in your account since 26 December"
+        },
+        {
+          "label": "What can happen",
+          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "effect": "grant",
+          "id": "use",
+          "label": "Use them now"
+        },
+        {
+          "detail": "Fonsos on Studio ask you each time until then",
+          "effect": "decline",
+          "id": "wait",
+          "label": "Wait for the others"
+        }
+      ],
+      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "require_presence": true,
+      "scope": {
+        "operation": "shared_permissions.use"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Studio"
+      },
+      "title": "Use the permissions for all your computers again?",
+      "urgency": "normal",
+      "words": {
+        "facts": [
+          {
+            "label": {
+              "code": "this_computer"
+            },
+            "value": {
+              "code": "back_in_account",
+              "values": {
+                "since": 1798275600000,
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "what_can_happen"
+            },
+            "value": {
+              "code": "removed_allowed_again",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          }
+        ],
+        "no_answer": {
+          "code": "go_on_asking",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "options": {
+          "use": {
+            "detail": {
+              "code": "stop_asking",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "use_them_now"
+            }
+          },
+          "wait": {
+            "detail": {
+              "code": "ask_until_then",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "wait_for_others"
+            }
+          }
+        },
+        "prompt": {
+          "code": "use_permissions_here",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "target": {
+          "label": "as_written"
+        },
+        "title": {
+          "code": "use_permissions_again"
+        }
+      }
+    }
+  },
+  {
+    "case": "computers-1",
+    "request": {
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "wait",
+      "facts": [
+        {
+          "label": "This computer",
+          "value": "Studio, back in your account since 26 December"
+        },
+        {
+          "label": "Couldn't reach",
+          "value": "Laptop"
+        },
+        {
+          "label": "What can happen",
+          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "effect": "grant",
+          "id": "use",
+          "label": "Use them now"
+        },
+        {
+          "detail": "Fonsos on Studio ask you each time until then",
+          "effect": "decline",
+          "id": "wait",
+          "label": "Wait for the others"
+        }
+      ],
+      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "require_presence": true,
+      "scope": {
+        "operation": "shared_permissions.use"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Studio"
+      },
+      "title": "Use the permissions for all your computers again?",
+      "urgency": "normal",
+      "words": {
+        "facts": [
+          {
+            "label": {
+              "code": "this_computer"
+            },
+            "value": {
+              "code": "back_in_account",
+              "values": {
+                "since": 1798275600000,
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "could_not_reach"
+            },
+            "value": {
+              "code": "unreached_computers",
+              "values": {
+                "computers": {
+                  "names": [
+                    "Laptop"
+                  ],
+                  "total": 1
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "what_can_happen"
+            },
+            "value": {
+              "code": "removed_allowed_again",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          }
+        ],
+        "no_answer": {
+          "code": "go_on_asking",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "options": {
+          "use": {
+            "detail": {
+              "code": "stop_asking",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "use_them_now"
+            }
+          },
+          "wait": {
+            "detail": {
+              "code": "ask_until_then",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "wait_for_others"
+            }
+          }
+        },
+        "prompt": {
+          "code": "use_permissions_here",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "target": {
+          "label": "as_written"
+        },
+        "title": {
+          "code": "use_permissions_again"
+        }
+      }
+    }
+  },
+  {
+    "case": "computers-3",
+    "request": {
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "wait",
+      "facts": [
+        {
+          "label": "This computer",
+          "value": "Studio, back in your account since 26 December"
+        },
+        {
+          "label": "Couldn't reach",
+          "value": "Laptop, Server, Studio Two"
+        },
+        {
+          "label": "What can happen",
+          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "effect": "grant",
+          "id": "use",
+          "label": "Use them now"
+        },
+        {
+          "detail": "Fonsos on Studio ask you each time until then",
+          "effect": "decline",
+          "id": "wait",
+          "label": "Wait for the others"
+        }
+      ],
+      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "require_presence": true,
+      "scope": {
+        "operation": "shared_permissions.use"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Studio"
+      },
+      "title": "Use the permissions for all your computers again?",
+      "urgency": "normal",
+      "words": {
+        "facts": [
+          {
+            "label": {
+              "code": "this_computer"
+            },
+            "value": {
+              "code": "back_in_account",
+              "values": {
+                "since": 1798275600000,
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "could_not_reach"
+            },
+            "value": {
+              "code": "unreached_computers",
+              "values": {
+                "computers": {
+                  "names": [
+                    "Laptop",
+                    "Server",
+                    "Studio Two"
+                  ],
+                  "total": 3
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "what_can_happen"
+            },
+            "value": {
+              "code": "removed_allowed_again",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          }
+        ],
+        "no_answer": {
+          "code": "go_on_asking",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "options": {
+          "use": {
+            "detail": {
+              "code": "stop_asking",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "use_them_now"
+            }
+          },
+          "wait": {
+            "detail": {
+              "code": "ask_until_then",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "wait_for_others"
+            }
+          }
+        },
+        "prompt": {
+          "code": "use_permissions_here",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "target": {
+          "label": "as_written"
+        },
+        "title": {
+          "code": "use_permissions_again"
+        }
+      }
+    }
+  },
+  {
+    "case": "computers-5",
+    "request": {
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "wait",
+      "facts": [
+        {
+          "label": "This computer",
+          "value": "Studio, back in your account since 26 December"
+        },
+        {
+          "label": "Couldn't reach",
+          "value": "Laptop, Server, Studio Two and 2 more"
+        },
+        {
+          "label": "What can happen",
+          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "effect": "grant",
+          "id": "use",
+          "label": "Use them now"
+        },
+        {
+          "detail": "Fonsos on Studio ask you each time until then",
+          "effect": "decline",
+          "id": "wait",
+          "label": "Wait for the others"
+        }
+      ],
+      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "require_presence": true,
+      "scope": {
+        "operation": "shared_permissions.use"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Studio"
+      },
+      "title": "Use the permissions for all your computers again?",
+      "urgency": "normal",
+      "words": {
+        "facts": [
+          {
+            "label": {
+              "code": "this_computer"
+            },
+            "value": {
+              "code": "back_in_account",
+              "values": {
+                "since": 1798275600000,
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "could_not_reach"
+            },
+            "value": {
+              "code": "unreached_computers",
+              "values": {
+                "computers": {
+                  "names": [
+                    "Laptop",
+                    "Server",
+                    "Studio Two"
+                  ],
+                  "total": 5
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "what_can_happen"
+            },
+            "value": {
+              "code": "removed_allowed_again",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          }
+        ],
+        "no_answer": {
+          "code": "go_on_asking",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "options": {
+          "use": {
+            "detail": {
+              "code": "stop_asking",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "use_them_now"
+            }
+          },
+          "wait": {
+            "detail": {
+              "code": "ask_until_then",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "wait_for_others"
+            }
+          }
+        },
+        "prompt": {
+          "code": "use_permissions_here",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "target": {
+          "label": "as_written"
+        },
+        "title": {
+          "code": "use_permissions_again"
+        }
+      }
+    }
+  },
+  {
+    "case": "no-words",
+    "request": {
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "wait",
+      "facts": [
+        {
+          "label": "This computer",
+          "value": "Studio, back in your account since 26 December"
+        },
+        {
+          "label": "Couldn't reach",
+          "value": "Laptop"
+        },
+        {
+          "label": "What can happen",
+          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "effect": "grant",
+          "id": "use",
+          "label": "Use them now"
+        },
+        {
+          "detail": "Fonsos on Studio ask you each time until then",
+          "effect": "decline",
+          "id": "wait",
+          "label": "Wait for the others"
+        }
+      ],
+      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "require_presence": true,
+      "scope": {
+        "operation": "shared_permissions.use"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Studio"
+      },
+      "title": "Use the permissions for all your computers again?",
+      "urgency": "normal"
+    }
+  },
+  {
+    "case": "cleaned-names",
+    "request": {
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "dedup_key": "0123456789abcdef0123456789abcdef",
+      "default": "wait",
+      "facts": [
+        {
+          "label": "This computer",
+          "value": "Studio, back in your account since 26 December"
+        },
+        {
+          "label": "Couldn't reach",
+          "value": "Laptop"
+        },
+        {
+          "label": "What can happen",
+          "value": "What you took away on another computer meanwhile is allowed on Studio again until that computer is on"
+        }
+      ],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "no_answer": "Fonsos on Studio go on asking you each time until another of your computers is on.",
+      "on_expiry": "deny",
+      "options": [
+        {
+          "detail": "Fonsos on Studio stop asking for what you allowed on all your computers",
+          "effect": "grant",
+          "id": "use",
+          "label": "Use them now"
+        },
+        {
+          "detail": "Fonsos on Studio ask you each time until then",
+          "effect": "decline",
+          "id": "wait",
+          "label": "Wait for the others"
+        }
+      ],
+      "prompt": "Let Fonsos on Studio use what you allowed on all your computers?",
+      "require_presence": true,
+      "scope": {
+        "operation": "shared_permissions.use"
+      },
+      "target": {
+        "kind": "computer",
+        "label": "Studio"
+      },
+      "title": "Use the permissions for all your computers again?",
+      "urgency": "normal",
+      "words": {
+        "facts": [
+          {
+            "label": {
+              "code": "this_computer"
+            },
+            "value": {
+              "code": "back_in_account",
+              "values": {
+                "since": 1798275600000,
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "could_not_reach"
+            },
+            "value": {
+              "code": "unreached_computers",
+              "values": {
+                "computers": {
+                  "names": [
+                    "Laptop"
+                  ],
+                  "total": 1
+                }
+              }
+            }
+          },
+          {
+            "label": {
+              "code": "what_can_happen"
+            },
+            "value": {
+              "code": "removed_allowed_again",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            }
+          }
+        ],
+        "no_answer": {
+          "code": "go_on_asking",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "options": {
+          "use": {
+            "detail": {
+              "code": "stop_asking",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "use_them_now"
+            }
+          },
+          "wait": {
+            "detail": {
+              "code": "ask_until_then",
+              "values": {
+                "target": {
+                  "id": "fedcba9876543210fedcba9876543210",
+                  "name": "Studio"
+                }
+              }
+            },
+            "label": {
+              "code": "wait_for_others"
+            }
+          }
+        },
+        "prompt": {
+          "code": "use_permissions_here",
+          "values": {
+            "target": {
+              "id": "fedcba9876543210fedcba9876543210",
+              "name": "Studio"
+            }
+          }
+        },
+        "target": {
+          "label": "as_written"
+        },
+        "title": {
+          "code": "use_permissions_again"
+        }
+      }
+    }
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "answered"
+    },
+    "case": "checked-yes",
+    "decision": "use"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "state": "answered"
+    },
+    "case": "no-presence",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "wait",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "state": "answered"
+    },
+    "case": "declined",
+    "decision": "declined"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "pending"
+    },
+    "case": "pending",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "expired"
+    },
+    "case": "expired",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "withdrawn"
+    },
+    "case": "withdrawn",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "refused"
+    },
+    "case": "refused",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "unrecognized"
+    },
+    "case": "unrecognized",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "fedcba9876543210fedcba9876543210",
+        "request": "00000000000000000000000000000000"
+      },
+      "presence": "verified",
+      "state": "answered"
+    },
+    "case": "wrong-return",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "answered_choice_id": "use",
+      "answered_device": "42424242424242424242424242424242",
+      "binding": {
+        "computer": "00000000000000000000000000000000",
+        "request": "0123456789abcdef0123456789abcdef"
+      },
+      "presence": "verified",
+      "state": "answered"
+    },
+    "case": "wrong-computer",
+    "decision": "unchanged"
+  },
+  {
+    "answer": {
+      "code": "elicitation_not_found"
+    },
+    "case": "not-found",
+    "decision": "unchanged"
+  }
+]

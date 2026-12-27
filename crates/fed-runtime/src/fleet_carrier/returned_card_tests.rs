@@ -2,6 +2,116 @@ use super::*;
 
 const MACHINE: &str = "fedcba9876543210fedcba9876543210";
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
+/// 26 December 2026, 09:00 UTC.
+const SINCE_MS: u64 = 1_798_275_600_000;
+
+fn card(computer: &str, others: &[String], translated: bool) -> Value {
+    let returned = Return {
+        computer,
+        since_ms: SINCE_MS,
+        since: (26, 12),
+        others,
+        nonce: NONCE,
+    };
+    filing(&returned, MACHINE, translated).unwrap()
+}
+
+/// The English of a phrase on this card, made from its values alone.
+fn english(text: &Value) -> String {
+    let text = Text::from_json(text).unwrap();
+    let Text::Phrase(phrase) = &text else {
+        panic!("not a phrase: {text:?}");
+    };
+    let list = fed_core::causes::CAUSES.to_list_with_phrases(fed_core::phrases::PHRASES);
+    assert_eq!(list.allows_text(&text), Ok(0));
+    let target = || match &phrase.values["target"] {
+        Word::Thing { id, name } if id == MACHINE => name.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    match phrase.code.as_str() {
+        "use_permissions_again" => "Use the permissions for all your computers again?".into(),
+        "use_permissions_here" => format!(
+            "Let Fonsos on {} use what you allowed on all your computers?",
+            target()
+        ),
+        "this_computer" => "This computer".into(),
+        "back_in_account" => {
+            assert_eq!(phrase.values["since"], Word::time(SINCE_MS));
+            format!("{}, back in your account since 26 December", target())
+        }
+        "could_not_reach" => "Couldn't reach".into(),
+        "unreached_computers" => {
+            let names = phrase.values["computers"].to_json();
+            let shown = names["names"].as_array().unwrap();
+            let joined = shown
+                .iter()
+                .map(|name| name.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(", ");
+            match names["total"].as_u64().unwrap() - shown.len() as u64 {
+                0 => joined,
+                more => format!("{joined} and {more} more"),
+            }
+        }
+        "what_can_happen" => "What can happen".into(),
+        "removed_allowed_again" => format!(
+            "What you took away on another computer meanwhile is allowed on {} again until that computer is on",
+            target()
+        ),
+        "use_them_now" => "Use them now".into(),
+        "stop_asking" => format!(
+            "Fonsos on {} stop asking for what you allowed on all your computers",
+            target()
+        ),
+        "wait_for_others" => "Wait for the others".into(),
+        "ask_until_then" => format!("Fonsos on {} ask you each time until then", target()),
+        "go_on_asking" => format!(
+            "Fonsos on {} go on asking you each time until another of your computers is on.",
+            target()
+        ),
+        code => panic!("no English for {code}"),
+    }
+}
+
+/// Approvals refuses `words` that lack a text of the card or have one more.
+fn assert_words_say_the_card(card: &Value) {
+    let words = &card["words"];
+    let options = |body: &Value| {
+        body["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| {
+                let texts = json!({"label":option["label"], "detail":option["detail"]});
+                (option["id"].as_str().unwrap().to_owned(), texts)
+            })
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let label =
+        |fact: &Value| json!({"label":english(&fact["label"]), "value":english(&fact["value"])});
+    let said = json!({
+        "title": english(&words["title"]),
+        "prompt": english(&words["prompt"]),
+        "no_answer": english(&words["no_answer"]),
+        "facts": words["facts"].as_array().unwrap().iter().map(label).collect::<Vec<_>>(),
+        "options": words["options"].as_object().unwrap().iter().map(|(id, option)| {
+            (id.clone(), json!({"label":english(&option["label"]), "detail":english(&option["detail"])}))
+        }).collect::<serde_json::Map<_, _>>(),
+    });
+    assert_eq!(
+        said,
+        json!({"title":card["title"], "prompt":card["prompt"], "no_answer":card["no_answer"],
+            "facts":card["facts"], "options":options(card)})
+    );
+    assert_eq!(words["target"], json!({"label":"as_written"}));
+    assert_eq!(words.as_object().unwrap().len(), 6);
+}
+
+#[test]
+fn a_card_keeps_only_its_english_if_a_name_does_not_fit_a_phrase() {
+    let card = card("", &[], true);
+    assert!(card.get("words").is_none());
+}
 
 fn classify(card: &Value) -> &str {
     match decision(card, MACHINE, NONCE) {
@@ -54,14 +164,7 @@ fn returned_computer_card_replays_the_approvals_recording() {
         serde_json::from_slice::<Value>(&std::fs::read(directory.join(name)).unwrap()).unwrap()
     };
     assert_eq!(
-        filing(
-            "Studio",
-            (26, 12),
-            &["Laptop".into(), "Server".into()],
-            MACHINE,
-            NONCE
-        )
-        .unwrap(),
+        card("Studio", &["Laptop".into(), "Server".into()], false),
         fixture("filing.json")
     );
     for (name, expected) in [
@@ -124,7 +227,7 @@ fn returned_computer_card_replays_the_approvals_recording() {
 
 fn vector_file(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/returned-computer-card-v1")
+        .join("../../test-vectors/returned-computer-card-v2")
         .join(name)
 }
 
@@ -140,7 +243,8 @@ fn returned_computer_card_samples() {
         (3, Some("Laptop, Server, Studio Two")),
         (5, Some("Laptop, Server, Studio Two and 2 more")),
     ] {
-        let body = filing("Studio", (26, 12), &others[..count], MACHINE, NONCE).unwrap();
+        let body = card("Studio", &others[..count], true);
+        assert_words_say_the_card(&body);
         assert_eq!(
             body["facts"][0]["value"],
             "Studio, back in your account since 26 December"
@@ -162,14 +266,12 @@ fn returned_computer_card_samples() {
         assert_eq!(body["dedup_key"], NONCE);
         cases.push(json!({"case":format!("computers-{count}"), "request":body}));
     }
-    let cleaned = filing(
-        "Stu\ndio\u{202e}",
-        (26, 12),
-        &["Lap\ttop\0".into()],
-        MACHINE,
-        NONCE,
-    )
-    .unwrap();
+    // An Approvals without `card-words/v1`.
+    let plain = card("Studio", &others[..1], false);
+    assert!(plain.get("words").is_none());
+    cases.push(json!({"case":"no-words", "request":plain}));
+    let cleaned = card("Stu\ndio\u{202e}", &["Lap\ttop\0".into()], true);
+    assert_words_say_the_card(&cleaned);
     assert_eq!(cleaned["target"]["label"], "Studio");
     assert_eq!(cleaned["facts"][1]["value"], "Laptop");
     cases.push(json!({"case":"cleaned-names", "request":cleaned}));

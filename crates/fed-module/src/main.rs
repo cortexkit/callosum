@@ -161,7 +161,12 @@ fn main() -> ExitCode {
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
     if is_probe("--causes") {
-        print!("{}", fed_core::causes::CAUSES.to_list().to_json());
+        print!(
+            "{}",
+            fed_core::causes::CAUSES
+                .to_list_with_phrases(fed_core::phrases::PHRASES)
+                .to_json()
+        );
         return ExitCode::SUCCESS;
     }
     if is_probe("--manifest") {

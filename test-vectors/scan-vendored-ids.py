@@ -204,19 +204,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/returned-computer-card-v1/{name}": {
+        f"test-vectors/returned-computer-card-v2/{name}": {
             "sha256": sha256,
-            "source_repo": "callosum (production-generated returned-computer-card-v1 vectors)",
+            "source_repo": "callosum (production-generated returned-computer-card-v2 vectors)",
             "source_path": (
-                f"test-vectors/returned-computer-card-v1/{name}"
+                f"test-vectors/returned-computer-card-v2/{name}"
                 if name in ("README.md", "SHA256SUMS")
                 else "crates/fed-runtime/src/fleet_carrier/returned_card_tests.rs"
             ),
         }
         for name, sha256 in {
-            "README.md": "ee134dae9b61dcde882c5bf7f5aa15a6caaeb9c26d148e052c0fdef03b4510b5",
-            "SHA256SUMS": "1fe89bfc10772f4ae719dce57e41278ad36ac6f89c0ba171defa22631bc0328f",
-            "cases.json": "ada62b1533368c3c29a2740aea30de02967a5b0c94cc9e717120c4385965c7ba",
+            "README.md": "f10a72a64875ed58201c2efb224a3a3653473e995bcafa96ff2f2f2541925592",
+            "SHA256SUMS": "6a2b89e958c1252642897fe113b54dad374383c4b83aef2ba0c16ddbf05efb0f",
+            "cases.json": "118a83e1437e91ac864ab8476bb1dc0e604d70337261371b20ef6fb614901bed",
         }.items()
     },
     **{

@@ -801,5 +801,124 @@
       "group": "input",
       "about": "The device isn't of the kind that was chosen, for example a computer and not a phone."
     }
+  ],
+  "phrases": [
+    {
+      "code": "ask_until_then",
+      "as": "sentence",
+      "about": "What the answer to wait for the other computers means: until one of them is on, Fonsos on this computer ask each time. A line below the button, without a full stop.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "back_in_account",
+      "as": "value",
+      "about": "Which computer it is, and the day since which it's in the person's account again.",
+      "values": [
+        {
+          "name": "since",
+          "type": "time"
+        },
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "could_not_reach",
+      "as": "label",
+      "about": "Stands before the names of the person's other computers that couldn't be reached."
+    },
+    {
+      "code": "go_on_asking",
+      "as": "sentence",
+      "about": "What happens without an answer: until another of the person's computers is on, Fonsos on this computer go on asking each time.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "removed_allowed_again",
+      "as": "value",
+      "about": "The risk: what the person took away on another computer, while this one was out of the account, is allowed on this one again until that computer is on.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "stop_asking",
+      "as": "sentence",
+      "about": "What the yes means: Fonsos on this computer stop asking for what the person allowed on all computers. A line below the button, without a full stop.",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "this_computer",
+      "as": "label",
+      "about": "Stands before the name of the computer that asks."
+    },
+    {
+      "code": "unreached_computers",
+      "as": "value",
+      "about": "The names of the computers that couldn't be reached.",
+      "values": [
+        {
+          "name": "computers",
+          "type": "names"
+        }
+      ]
+    },
+    {
+      "code": "use_permissions_again",
+      "as": "title",
+      "about": "The question of the card: may this computer use the permissions for all the person's computers again, before it has heard from the others?"
+    },
+    {
+      "code": "use_permissions_here",
+      "as": "sentence",
+      "about": "The question with the computer's name: may Fonsos on it use what the person allowed on all computers?",
+      "values": [
+        {
+          "name": "target",
+          "type": "thing",
+          "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "use_them_now",
+      "as": "button",
+      "about": "The yes. \"Them\" are the permissions for all the person's computers."
+    },
+    {
+      "code": "wait_for_others",
+      "as": "button",
+      "about": "The no: wait until one of the person's other computers is on."
+    },
+    {
+      "code": "what_can_happen",
+      "as": "label",
+      "about": "Stands before the risk of the yes."
+    }
   ]
 }

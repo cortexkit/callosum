@@ -423,8 +423,8 @@ mod tests {
 
     #[test]
     fn published_list_matches_checked_static_list() {
-        let list = CAUSES.to_list();
-        list.check().expect("valid Callosum causes");
+        let list = CAUSES.to_list_with_phrases(crate::phrases::PHRASES);
+        list.check().expect("valid Callosum causes and phrases");
         let published = include_str!("../causes-callosum.json");
         assert_eq!(list.to_json(), published);
     }

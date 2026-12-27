@@ -23,6 +23,7 @@ pub mod frame;
 pub mod identity;
 pub mod introduce;
 pub mod pairing;
+pub mod phrases;
 pub mod profile;
 pub mod rdv;
 pub mod remote_pair;

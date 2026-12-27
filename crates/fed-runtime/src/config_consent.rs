@@ -218,6 +218,11 @@ pub trait ModuleService: Send + Sync {
         false
     }
 
+    /// Whether this Approvals registration takes `words` beside the English texts of a card.
+    async fn card_words(&self) -> bool {
+        false
+    }
+
     /// What this Approvals registration supports on a `config_plan` card.
     async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {
         Some(ConfigPlanSupport::default())
@@ -273,6 +278,10 @@ impl ModuleService for ManagementService {
         self.provides(["card-requester-callosum/v1", "consent-no-expiry/v1"])
             .await
             == Some([true, true])
+    }
+
+    async fn card_words(&self) -> bool {
+        self.provides(["card-words/v1"]).await == Some([true])
     }
 
     async fn config_plan_support(&self) -> Option<ConfigPlanSupport> {

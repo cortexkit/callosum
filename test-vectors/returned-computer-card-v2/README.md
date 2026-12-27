@@ -3,7 +3,10 @@
 `cases.json` contains the exact `consent.request` parameters Connected Devices sends to
 Approvals, and which recorded answers allow permissions for all computers to count again.
 It shows the question with no other computer named, with one, three and five, and with
-hidden characters removed from names. The answer cases include a checked yes, a decline,
+hidden characters removed from names. `words` says each text of the card again as a phrase
+with its values, so that an app can show the card in the person's language; the phrases are
+listed in `ck-callosum --causes`. It is sent when Approvals has `card-words/v1`, and
+`no-words` is the same card for an Approvals without it. The answer cases include a checked yes, a decline,
 and records that do not change anything. All names, ids and devices are invented.
 
 The test compares the checked-in files with output from the production filing and answer

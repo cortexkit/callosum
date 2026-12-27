@@ -5701,7 +5701,8 @@ reading, or, without the hub, grants from this fleet that it has already seen. A
 revoke known here ends a grant for this check; only its guard can judge expiry and other removals in its own
 permission data. This check decides whether to ask, not which permissions count.
 
-The [filing](../test-vectors/returned-computer-card-v1/README.md) has no expiry. Its two choices
+The [filing](../test-vectors/returned-computer-card-v2/README.md) has no expiry. If Approvals
+has `card-words/v1`, `words` says each text of the card again as a phrase. Its two choices
 are `use` and `wait`; `wait` is the default and needs no check. The return's nonce is the
 `dedup_key` and `binding.request`, and `binding.computer` is this computer's machine id. Only
 an `answered` record from Approvals with `answered_choice_id: "use"`, `presence: "verified"`,
@@ -6123,7 +6124,9 @@ can explain what happened in the person's language. The outer error code, Englis
 
 These lists follow the [causes contract](https://github.com/cortexkit/commons/blob/HEAD/crates/cortexkit-causes/CONTRACT.md).
 Readers skip unknown members; they must not require `causes`. The catalog is
-available as `ck-callosum --causes` and as the release file `causes-callosum.json`.
+available as `ck-callosum --causes` and as the release file `causes-callosum.json`. Beside
+`causes` it has `phrases`, the texts that report no fault. So far those are the texts of the
+[card of a returned computer](#use-the-permissions-without-waiting-for-the-others).
 In a pairing operation or watch, `target.id` is the other computer's fingerprint:
 its machine ID is still a claim and might belong to another computer. For an
 already paired computer, use its bound machine ID when known and its fingerprint
@@ -6226,6 +6229,7 @@ the test-vector set that publishes them.
 | Leaf bridge dialing | Updated the dial order for `callosum.leaf_bridge_open` to let a hub with a direct route dial back, even without an account connection. The operation's request, reply and refusal bodies are unchanged. |
 | Named `callosum.fleet_resync` | `callosum.fleet_resync` takes an optional `request`, and the `fleet.records_caught_up` that answers it carries the same one. Without it both keep their bytes. Announced as `fleet-resync-request/v1`. |
 | Catching up after a return | `fleet.records_caught_up` isn't sent while a computer is outside its account. After its return it's sent again, and only when the other computers' records were read ([When "caught up" comes after a removal](#when-caught-up-comes-after-a-removal)). Its form is unchanged. The bucket `fleet-record-results` has the new keys `catch-up.<box id>` and `catch-up-<box id>.<box id>`, which readers of results pass over. Every Connected Devices keeps its group's revokes, denies and lifts and puts them on a hub that lacks them. |
+| `returned-computer-card-v2` | The card of a returned computer has `words` beside its English texts if Approvals has `card-words/v1`. Everything else is as in `returned-computer-card-v1`. |
 | `returned-computer-card-v1` | A returned computer can [ask to use the permissions anyway](#use-the-permissions-without-waiting-for-the-others), or a direct caller can make the same checked decision with `callosum.shared_permissions_use`. After a yes the form of `fleet.records_caught_up` is unchanged; it can also be sent without a hub. |
 | Records for other computers | A guard with `fleet-guard-others/v1` in its manifest also gets the grants and revokes in its name that don't name this computer ([Records for other computers](#records-for-other-computers)). Every other guard gets the same calls as before. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |

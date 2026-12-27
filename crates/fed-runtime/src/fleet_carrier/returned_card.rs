@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use cortexkit_causes::{Phrase, Text, Value as Word};
 use cortexkit_fleet_records::{result::State, Cancel, Computers, Record};
 use serde_json::{json, Value};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
@@ -129,13 +130,29 @@ fn bound_to(card: &Value, computer: &str, nonce: &str) -> bool {
         && card["binding"]["request"] == nonce
 }
 
-fn filing(
-    computer: &str,
-    (day, month): (u8, u8),
-    others: &[String],
-    machine: &str,
-    nonce: &str,
-) -> Option<Value> {
+/// A text of the card: its English, and the same as a phrase that an app can translate.
+struct Said(String, Text);
+
+fn said<const N: usize>(code: &str, english: impl Into<String>, values: [(&str, Word); N]) -> Said {
+    let phrase = values
+        .into_iter()
+        .fold(Phrase::new(code), |phrase, (name, value)| {
+            phrase.with_value(name, value)
+        });
+    Said(english.into(), Text::Phrase(phrase))
+}
+
+struct Return<'a> {
+    computer: &'a str,
+    since_ms: u64,
+    /// The day and month of `since_ms` on this computer's clock.
+    since: (u8, u8),
+    others: &'a [String],
+    nonce: &'a str,
+}
+
+/// `translated`: Approvals takes the phrases beside the English.
+fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Value> {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -150,6 +167,9 @@ fn filing(
         "November",
         "December",
     ];
+    /// The names on the card. A count stands for the others.
+    const NAMES: usize = 3;
+    let (day, month) = returned.since;
     let month = MONTHS.get(usize::from(month.checked_sub(1)?))?;
     let clean = |name| {
         fed_core::pairing::display_safe(name)
@@ -158,45 +178,120 @@ fn filing(
             .take(64)
             .collect::<String>()
     };
-    let computer = clean(computer);
-    let others: Vec<_> = others
+    let computer = clean(returned.computer);
+    let others: Vec<_> = returned
+        .others
         .iter()
         .map(|name| clean(name))
         .filter(|name| !name.is_empty())
         .collect();
-    let mut facts = vec![
-        json!({"label":"This computer", "value": format!("{computer}, back in your account since {day} {month}")}),
-    ];
+    let target = || ("target", Word::thing_named(machine, &computer));
+
+    let title = said(
+        "use_permissions_again",
+        "Use the permissions for all your computers again?",
+        [],
+    );
+    let prompt = said(
+        "use_permissions_here",
+        format!("Let Fonsos on {computer} use what you allowed on all your computers?"),
+        [target()],
+    );
+    let mut facts = vec![(
+        said("this_computer", "This computer", []),
+        said(
+            "back_in_account",
+            format!("{computer}, back in your account since {day} {month}"),
+            [target(), ("since", Word::time(returned.since_ms))],
+        ),
+    )];
     if !others.is_empty() {
-        let mut names = others
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        if others.len() > 3 {
-            names.push_str(&format!(" and {} more", others.len() - 3));
+        let shown = &others[..others.len().min(NAMES)];
+        let mut names = shown.join(", ");
+        if others.len() > NAMES {
+            names.push_str(&format!(" and {} more", others.len() - NAMES));
         }
-        facts.push(json!({"label":"Couldn't reach", "value": names}));
+        facts.push((
+            said("could_not_reach", "Couldn't reach", []),
+            said(
+                "unreached_computers",
+                names,
+                [("computers", Word::names(shown, others.len() as u64))],
+            ),
+        ));
     }
-    facts.push(json!({"label":"What can happen", "value":format!("What you took away on another computer meanwhile is allowed on {computer} again until that computer is on")}));
-    Some(json!({
+    facts.push((
+        said("what_can_happen", "What can happen", []),
+        said(
+            "removed_allowed_again",
+            format!("What you took away on another computer meanwhile is allowed on {computer} again until that computer is on"),
+            [target()],
+        ),
+    ));
+    let yes = said("use_them_now", "Use them now", []);
+    let yes_detail = said(
+        "stop_asking",
+        format!("Fonsos on {computer} stop asking for what you allowed on all your computers"),
+        [target()],
+    );
+    let no = said("wait_for_others", "Wait for the others", []);
+    let no_detail = said(
+        "ask_until_then",
+        format!("Fonsos on {computer} ask you each time until then"),
+        [target()],
+    );
+    let no_answer = said(
+        "go_on_asking",
+        format!("Fonsos on {computer} go on asking you each time until another of your computers is on."),
+        [target()],
+    );
+
+    let mut card = json!({
         "kind": "consent",
-        "title": "Use the permissions for all your computers again?",
-        "prompt": format!("Let Fonsos on {computer} use what you allowed on all your computers?"),
-        "facts": facts,
+        "title": title.0,
+        "prompt": prompt.0,
+        "facts": facts.iter().map(|(label, value)| json!({"label":label.0, "value":value.0})).collect::<Vec<_>>(),
         "options": [
-            {"id":"use", "label":"Use them now", "effect":"grant", "detail":format!("Fonsos on {computer} stop asking for what you allowed on all your computers")},
-            {"id":"wait", "label":"Wait for the others", "effect":"decline", "detail":format!("Fonsos on {computer} ask you each time until then")}
+            {"id":"use", "label":yes.0, "effect":"grant", "detail":yes_detail.0},
+            {"id":"wait", "label":no.0, "effect":"decline", "detail":no_detail.0}
         ],
         "default": "wait", "on_expiry": "deny", "late_execution": "execute",
-        "no_answer": format!("Fonsos on {computer} go on asking you each time until another of your computers is on."),
+        "no_answer": no_answer.0,
         "require_presence": true, "material_damage": true, "urgency": "normal",
         "scope": {"operation":"shared_permissions.use"},
         "target": {"kind":"computer", "label":computer},
-        "dedup_key": nonce,
-        "binding": {"computer":machine, "request":nonce}
-    }))
+        "dedup_key": returned.nonce,
+        "binding": {"computer":machine, "request":returned.nonce}
+    });
+    let texts = [
+        &title,
+        &prompt,
+        &yes,
+        &yes_detail,
+        &no,
+        &no_detail,
+        &no_answer,
+    ];
+    // A card has all its phrases or none.
+    if translated
+        && texts
+            .into_iter()
+            .chain(facts.iter().flat_map(|(label, value)| [label, value]))
+            .all(|text| text.1.check().is_ok())
+    {
+        card["words"] = json!({
+            "title": title.1,
+            "prompt": prompt.1,
+            "facts": facts.iter().map(|(label, value)| json!({"label":label.1, "value":value.1})).collect::<Vec<_>>(),
+            "options": {
+                "use": {"label":yes.1, "detail":yes_detail.1},
+                "wait": {"label":no.1, "detail":no_detail.1}
+            },
+            "no_answer": no_answer.1,
+            "target": {"label":Text::AsWritten}
+        });
+    }
+    Some(card)
 }
 
 impl FleetCarrier {
@@ -345,11 +440,15 @@ impl FleetCarrier {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(crate::pairing_qr::computer_name);
         let Some(params) = filing(
-            &name,
-            details.returned_on,
-            &details.others,
+            &Return {
+                computer: &name,
+                since_ms,
+                since: details.returned_on,
+                others: &details.others,
+                nonce,
+            },
             &self.machine,
-            nonce,
+            service.card_words().await,
         ) else {
             return Ok(());
         };
