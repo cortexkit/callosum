@@ -871,11 +871,15 @@ mod tests {
                     check(child, &format!("{path}/{name}"));
                 }
             }
-            if value.get("x-ck-safety").is_some() {
+            if let Some(mark) = value.get("x-ck-safety") {
                 assert_eq!(
                     path, "/remote_tools/enabled",
                     "only /remote_tools/enabled carries a safety mark"
                 );
+                // A computer on which nobody chose a level uses the values of Balanced.
+                assert!(mark
+                    .get("balanced")
+                    .is_none_or(|balanced| balanced["value"] == value["default"]));
             }
         }
         check(&document, "");
