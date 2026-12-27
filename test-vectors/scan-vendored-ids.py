@@ -204,6 +204,30 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/device-copy-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "cortexkit-cloud (account service, device-copy pre-tag)",
+            "source_path": f"test-vectors/device-copy-pretag/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "892b1d64ea0b96dacff9c5cfff11907daa8137e417ce24cac14383aaf0a19e14",
+            "SHA256SUMS": "0378d8797486b8e04192083515debf56aa91919dfe000834fde72ce2d77b1f2c",
+            "device-copy.json": "262f9b3a6617b13024a010779ab8b9d1de3d8b8491a9275def4ffde8c49c0871",
+        }.items()
+    },
+    **{
+        f"test-vectors/join-copy-v1-pretag/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (join copy command samples)",
+            "source_path": f"test-vectors/join-copy-v1-pretag/{name}",
+        }
+        for name, sha256 in {
+            "README.md": "731e3b2189bc2d763481f765b0e158cc204a0d0939e05f349ffcd2e21c06fefa",
+            "SHA256SUMS": "188da3e550405149ba6bd2156c5288b51852afabfdd97c0cbfaabf7907c27789",
+            "cases.json": "33c1621a18b854e6f7ab54d822816e6859c5bb0f0b203a2aca6646549cf505fc",
+        }.items()
+    },
+    **{
         f"test-vectors/returned-computer-card-v2/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated returned-computer-card-v2 vectors)",

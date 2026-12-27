@@ -195,6 +195,7 @@ const FLEET_REVOKE_REFUSED_SCHEMA: u32 = 115;
 const UNPAIRED_COMPUTERS_SCHEMA: u32 = 116;
 const REPLACEMENT_SCHEMA: u32 = 117;
 const FIRST_MARKED_SCHEMA: u32 = 118;
+const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 

@@ -67,6 +67,7 @@ pub const PROOFS: &str = "callosum.join_proofs";
 pub const ADOPT: &str = "callosum.join_adopt";
 pub const ENROLL: &str = "callosum.join_enroll";
 pub const STATUS: &str = "callosum.join_status";
+pub const COPY: &str = "callosum.join_copy";
 pub const CANCEL: &str = "callosum.join_cancel";
 pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
 
@@ -131,7 +132,7 @@ pub const REFUSED: &str = "fed_join_refused";
 pub fn is_operation(operation: &str) -> bool {
     matches!(
         operation,
-        MATERIAL | PROOFS | ADOPT | ENROLL | STATUS | CANCEL
+        MATERIAL | PROOFS | ADOPT | ENROLL | STATUS | COPY | CANCEL
     )
 }
 
@@ -321,6 +322,10 @@ pub(crate) async fn handle(
             Ok(_) => status(context).await,
             Err(refusal) => Err(refusal),
         },
+        COPY => decode::<NoParams>(params).map(|_| match context.secrets.device_copy_header() {
+            Some(header) => json!({"device_copy": header}),
+            None => json!({}),
+        }),
         CANCEL => match decode::<CancelParams>(params) {
             Ok(params) => cancel(context, params.enrollment_id.as_deref()).await,
             Err(refusal) => Err(refusal),
@@ -555,9 +560,18 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
     if !credential_present(context)? {
         return Ok(());
     }
-    let (credential, reason) = match context.credential_standing().await {
-        CredentialStanding::Removed(credential) => (credential, SignedOut::DeviceRemoved),
-        CredentialStanding::AccountDeleted(credential) => (credential, SignedOut::AccountDeleted),
+    match context.credential_standing().await {
+        CredentialStanding::Removed(credential) => {
+            context.sign_out(credential, SignedOut::DeviceRemoved).await
+        }
+        CredentialStanding::SameKeyReplaced(credential, by) => {
+            context.sign_out_copy(credential, by).await
+        }
+        CredentialStanding::AccountDeleted(credential) => {
+            context
+                .sign_out(credential, SignedOut::AccountDeleted)
+                .await
+        }
         CredentialStanding::Unanswered => {
             return Err(unavailable(
                 "the cloud did not answer whether this computer is still in its account",
@@ -566,11 +580,8 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
         // Any other refusal, such as a replaced token, doesn't prove that the account no
         // longer has this computer.
         _ => return Err(already_joined(context)),
-    };
-    context
-        .sign_out(credential, reason)
-        .await
-        .map_err(unavailable)?;
+    }
+    .map_err(unavailable)?;
     if credential_present(context)? {
         return Err(already_joined(context));
     }

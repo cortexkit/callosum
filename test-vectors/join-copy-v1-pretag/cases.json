@@ -1,0 +1,20 @@
+[
+  {
+    "name": "with_facts",
+    "exit": 0,
+    "stdout": "{\"device_copy\":\"v1 5fe2c0cc4b013abf7e4901c328829eb1 1800000060000\"}\n",
+    "stderr": ""
+  },
+  {
+    "name": "without_facts",
+    "exit": 0,
+    "stdout": "{}\n",
+    "stderr": ""
+  },
+  {
+    "name": "older_version",
+    "exit": 1,
+    "stdout": "",
+    "stderr": "ck-callosum: unknown join step 'copy'\n"
+  }
+]

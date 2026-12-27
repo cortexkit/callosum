@@ -46,6 +46,10 @@ impl Error for StoreError {
 /// it with a different account or key. Accept unbound legacy records until the
 /// next bearer write upgrades them.
 pub trait CredentialStore: Send + Sync + 'static {
+    /// An exchange with copy information and a completed key proof succeeded.
+    /// The host may use this to report that the account heard its copy number.
+    fn account_contact_succeeded(&self) {}
+
     /// Whether a staged enrollment suppresses renewal for this identity.
     fn renewal_blocked(&self) -> Result<bool, StoreError> {
         Ok(false)

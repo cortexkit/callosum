@@ -10,7 +10,9 @@ pub use cortexkit_fed_client::renewal::Renewal;
 
 /// Build renewal over the daemon's existing vault and loaded device keys.
 pub fn production(secrets: Arc<SecretSource>, control_url: &str) -> Renewal {
+    let copy = secrets.device_copy();
     Renewal::production(secrets.clone(), secrets.clone(), secrets, control_url)
+        .with_device_copy(copy)
 }
 
 #[cfg(test)]
@@ -74,6 +76,173 @@ pub(crate) mod tests {
     }
 
     use probes::isolated as isolated_renewal;
+
+    #[tokio::test]
+    async fn device_copy_pretag_renewal_requests_and_outcomes() {
+        use cortexkit_fed_client::{
+            device_copy::DeviceCopy,
+            renewal::{CredentialStanding, TerminalReason},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn exchange(
+            listener: &tokio::net::TcpListener,
+            path: &str,
+            header: Option<&str>,
+            bearer: &str,
+            status: u64,
+            body: &[u8],
+        ) {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), format!("POST {path} HTTP/1.1"));
+            let mut headers = Vec::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+            }
+            let get = |name| {
+                headers
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(get("ck-device-copy"), header);
+            assert_eq!(
+                get("authorization"),
+                Some(format!("Bearer {bearer}").as_str())
+            );
+            let mut request = vec![0; get("content-length").map_or(0, |n| n.parse().unwrap())];
+            reader.read_exact(&mut request).await.unwrap();
+            if path.ends_with("/challenge") {
+                assert!(request.is_empty());
+            } else {
+                let proof: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(proof["challenge_id"], CHALLENGE_ID);
+                assert_eq!(proof["ed25519_sig_hex"].as_str().unwrap().len(), 128);
+            }
+            reader.write_all(format!("HTTP/1.1 {status} Vector\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+            reader.write_all(body).await.unwrap();
+        }
+
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../test-vectors/device-copy-pretag/device-copy.json"
+        ))
+        .unwrap();
+        let older_client = serde_json::json!({"name":"older-client", "request":{"path":"/v1/device/token/renew"}, "reply":{"status":200}});
+        let mut exercised = Vec::new();
+        // The test-vector sequence continues after a refusal, but a replaced Callosum would
+        // already be silent, so each request starts with fresh local state.
+        for case in vectors.into_iter().chain(std::iter::once(older_client)) {
+            let path = case["request"]["path"].as_str().unwrap();
+            if !path.starts_with("/v1/device/token/renew") {
+                continue;
+            }
+            let name = case["name"].as_str().unwrap();
+            exercised.push(name.to_owned());
+            let h = Harness::new(-1);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
+            let header = case["request"]["ck-device-copy"].as_str();
+            let renewal = crate::rdv_renew::production(h.secrets.clone(), &address)
+                .with_device_copy(header.map(|value| DeviceCopy::from_header(value).unwrap()));
+            let status = case["reply"]["status"].as_u64().unwrap();
+            let renew = path == "/v1/device/token/renew";
+            let bearer = if case["request"]["token"] == "older" {
+                let mut credential = h.original.clone();
+                credential.device_token = credential.device_token.replace(".seal", ".stale");
+                h.secrets.replace_for_test(credential.clone()).unwrap();
+                credential.device_token
+            } else {
+                h.original.device_token.clone()
+            };
+            let extended = token(&h.keypair, NOW + 90 * DAY_MS);
+            let ok_renew = serde_json::to_vec(&serde_json::json!({"device_token": extended, "token_expires_at_ms": (NOW + 90 * DAY_MS).to_string()})).unwrap();
+            let ok_challenge = challenge().body;
+            let body = case["reply"]["body"]
+                .as_str()
+                .map(str::as_bytes)
+                .unwrap_or(if renew { &ok_renew } else { &ok_challenge });
+            let server = async {
+                if renew {
+                    exchange(
+                        &listener,
+                        "/v1/device/token/renew/challenge",
+                        header,
+                        &bearer,
+                        200,
+                        &ok_challenge,
+                    )
+                    .await;
+                }
+                exchange(&listener, path, header, &bearer, status, body).await;
+            };
+            let run = async {
+                if renew {
+                    match name {
+                        "fourth_takes_over_with_its_renewal" | "older-client" => {
+                            assert_eq!(renewal.check(true).await, CheckOutcome::Usable);
+                            assert_eq!(h.secrets.token().unwrap(), extended);
+                        }
+                        "old_renews" => {
+                            assert_eq!(renewal.check(true).await, CheckOutcome::Terminal);
+                            assert_eq!(
+                                renewal.terminal_reason(),
+                                Some(TerminalReason::DeviceRemoved)
+                            );
+                        }
+                        _ => panic!("unexpected renew vector {name}"),
+                    }
+                } else {
+                    let standing = renewal.standing().await;
+                    match name {
+                        "another_copy_with_the_same_number"
+                        | "no_header"
+                        | "a_later_form_of_the_header" => {
+                            assert_eq!(standing, CredentialStanding::Accepted)
+                        }
+                        "no_header_with_an_older_token" => {
+                            assert_eq!(standing, CredentialStanding::Refused)
+                        }
+                        "old_after_the_removal" => assert!(
+                            matches!(standing, CredentialStanding::Removed(old) if old.replaced_by.is_none())
+                        ),
+                        _ => {
+                            let expected = match name {
+                                "old_asks_for_a_challenge" | "old_with_an_older_token" => {
+                                    1_800_000_060_000
+                                }
+                                "new_was_replaced_as_well" => 1_800_001_200_000,
+                                "third_was_replaced" => 1_800_001_800_000,
+                                _ => panic!("unexpected challenge vector {name}"),
+                            };
+                            assert!(
+                                matches!(standing, CredentialStanding::SameKeyReplaced(old, by) if old.device_token == bearer && by.at_ms == expected),
+                                "{name}"
+                            );
+                        }
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::join!(server, run);
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            exercised.len(),
+            12,
+            "all renewal rows and an older client without a header"
+        );
+    }
 
     fn with_client<E>(
         secrets: Arc<SecretSource>,

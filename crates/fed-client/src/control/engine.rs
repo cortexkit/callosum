@@ -228,6 +228,24 @@ pub trait ControlHooks: Send + Sync {
         self.device_removed(account, bearer).await
     }
 
+    /// Another copy used this device's own key to take over its account entry.
+    async fn device_copy_replaced(
+        &self,
+        account: &str,
+        bearer: &str,
+        by: crate::device_copy::SameKeyReplacement,
+    ) -> bool {
+        self.device_replaced(
+            account,
+            bearer,
+            &crate::renewal::ReplacedBy {
+                name: None,
+                at_ms: by.at_ms,
+            },
+        )
+        .await
+    }
+
     /// Read pending device-joined acknowledgments in publication order.
     async fn ack_outbox(&self) -> Result<Vec<String>, ControlError> {
         Ok(Vec::new())
@@ -296,6 +314,7 @@ pub struct ControlClient<'a, H> {
     credentials: Arc<dyn ControlCredentials>,
     host: &'a H,
     shutdown: &'a CancellationToken,
+    device_copy: Option<crate::device_copy::DeviceCopy>,
     /// Always true except on Android, so tests replace it.
     pub(crate) proxy_setting_known: fn() -> bool,
 }
@@ -317,8 +336,15 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             credentials,
             host,
             shutdown,
+            device_copy: None,
             proxy_setting_known: cortexkit_tls::proxy::setting_known,
         }
+    }
+
+    /// Attach an optional copy header to each WebSocket upgrade request.
+    pub fn with_device_copy(mut self, copy: Option<crate::device_copy::DeviceCopy>) -> Self {
+        self.device_copy = copy;
+        self
     }
 
     /// Run until cancellation, a pinned account-key mismatch if the credentials
@@ -346,6 +372,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             let client = ControlClient {
                 shutdown: &stop,
                 credentials: Arc::clone(&self.credentials),
+                device_copy: self.device_copy.clone(),
                 ..*self
             };
             let (renewal_enabled, enabled) = watch::channel(false);
@@ -376,14 +403,15 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         // loop and its backoff exactly as they are.
                         let left = match withdrawal {
                             Withdrawal::SignedOut => true,
-                            Withdrawal::Removed(credential) => {
+                            Withdrawal::Removed(credential, same_key) => {
                                 let account = &credential.account_id;
                                 let bearer = &credential.device_token;
-                                match &credential.replaced_by {
-                                    Some(by) => {
+                                match (same_key, &credential.replaced_by) {
+                                    (Some(by), _) => self.host.device_copy_replaced(account, bearer, by).await,
+                                    (None, Some(by)) => {
                                         self.host.device_replaced(account, bearer, by).await
                                     }
-                                    None => self.host.device_removed(account, bearer).await,
+                                    (None, None) => self.host.device_removed(account, bearer).await,
                                 }
                             }
                         };
@@ -759,8 +787,14 @@ impl<H: ControlHooks> ControlClient<'_, H> {
                 ControlError::Protocol(format!("bad websocket protocol header: {e}"))
             })?,
         );
+        if let Some(copy) = &self.device_copy {
+            request
+                .headers_mut()
+                .insert(crate::device_copy::HEADER, copy.value());
+        }
 
         let connect_deadline = Instant::now() + CONTROL_CONNECT_TIMEOUT;
+        let mut same_key = None;
         let connected = tokio::time::timeout_at(
             connect_deadline,
             connect_websocket(request, None, connect_deadline),
@@ -769,7 +803,23 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         .map_err(|_| ControlError::Protocol("connect timeout".to_string()))
         .and_then(|result| {
             result.map_err(|error| match error {
-                WebSocketConnectError::Handshake(error) => control_connect_error(*error),
+                WebSocketConnectError::Handshake(error) => {
+                    if let tokio_tungstenite::tungstenite::Error::Http(response) = error.as_ref() {
+                        if response.status().as_u16() == 401 {
+                            same_key = response
+                                .body()
+                                .as_deref()
+                                .and_then(|bytes| fed_core::strict_json::parse(bytes).ok())
+                                .filter(|body| body["error"] == "device_removed")
+                                .and_then(|body| {
+                                    crate::device_copy::SameKeyReplacement::from_replaced_by(
+                                        &body["replaced_by"],
+                                    )
+                                });
+                        }
+                    }
+                    control_connect_error(*error)
+                }
                 WebSocketConnectError::Transport(error) if error.proxy().is_some() => {
                     ControlError::Proxy(error)
                 }
@@ -782,6 +832,12 @@ impl<H: ControlHooks> ControlClient<'_, H> {
         // takes longer or ultimately fails for another reason.
         if progress.reported_proxy_fault && !matches!(connected, Err(ControlError::Proxy(_))) {
             self.host.status(ControlStatus::Unreachable);
+        }
+        if let Some(by) = same_key {
+            *progress.credential_replaced = self
+                .host
+                .device_copy_replaced(&claims.account_id, &credential.device_token, by)
+                .await;
         }
         let (mut ws, response) = connected?;
         if !negotiated_rdv_subprotocol(response.headers().get(SEC_WEBSOCKET_PROTOCOL)) {

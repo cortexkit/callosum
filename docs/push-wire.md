@@ -1543,13 +1543,13 @@ the account's signing key comes from CortexKit (rdv-wire §3.3), it has
 answer was saved, and the same call can be made again. A local failure to complete the
 operation returns `fed_target_unavailable`.
 
-## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_enroll`, `join_status`, `join_cancel`, `join_accept_new_key`
+## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_enroll`, `join_status`, `join_copy`, `join_cancel`, `join_accept_new_key`
 
 These give `ck account` this computer's half when it adds the whole computer to an
 account with one sign-in and one approval (a "computer pair" in CortexKit Account
 device approval). `ck account` holds the account machine key and drives the cloud
 requests; this computer's keys stay in callosum. The terminal form is `ck callosum
-join material|proofs|adopt|enroll|status|cancel`, with JSON in on standard input
+join material|proofs|adopt|enroll|status|copy|cancel`, with JSON in on standard input
 (material, proofs, adopt, enroll) and one JSON object out. Its exit status is 0 on
 success, 3 when the step is refused, and 4 when the daemon, vault or cloud did not
 answer, so the same call may pass later; on 3 and 4 it prints
@@ -1654,8 +1654,9 @@ another sign-in over the join.
   refuses the sign-in, the call is refused with `ended`, and `detail` also has
   `cloud_code` (or `null`) and `http_status`. A cloud that is busy or doesn't answer is
   `fed_target_unavailable`. If the answer got lost, the same call goes on with the same
-  request. Versions without this operation answer the command with a usage error (exit
-  status 2). Samples are in `test-vectors/join-enroll-v2/`.
+  request. Versions without this operation answer with exit status 1, empty standard
+  output, and `ck-callosum: unknown join step 'enroll'` on standard error. Samples
+  are in `test-vectors/join-enroll-v2/`.
 - `callosum.join_status` takes `{}` and runs one status round of the saved join,
   collecting and installing the credential once its view is `active`. A pair's
   view reports `access_ready` only once both halves are in, so this half does not
@@ -1672,6 +1673,14 @@ another sign-in over the join.
   else polls a saved join, so `ck account` calls this each time it checks its own
   half. While the daemon is running, a call before the saved join's poll delay
   elapses answers `pending` without another cloud request.
+- `callosum.join_copy {}` is read-only and has the same callers as `join_status`.
+  `ck callosum join copy` reads no input and exits 0 with `{"device_copy":"v1 <copy> <counts_since_ms>"}`,
+  or `{}` when the local service did not supply the copy information.
+  `ck account` copies the text unchanged into `CK-Device-Copy` on
+  `POST /v1/device/pair/challenge` only; `/v1/device/pair` does not read it.
+  Versions without `join copy` exit 1, with empty standard output and
+  `ck-callosum: unknown join step 'copy'` on standard error. See
+  [samples](../test-vectors/join-copy-v1-pretag/README.md).
 - `callosum.join_cancel` takes `{}` or `{"enrollment_id"}` and stops the join.
   With `enrollment_id` it stops only the join that is saved under this id. If
   another request waits, of whatever kind, or one that can't be read, the call is
@@ -3357,7 +3366,8 @@ or:
   store read also ends with `fed_not_ready` and sends no `null` for it.
 - `at_ms` is a JSON number, the account service's time. `state` is `"replaced"`
   or `"kept"`. `by` is the display-filtered name of the other computer, omitted
-  when the account has no name for it.
+  when the account has no name for it. `same_key` appears only as `true`, when
+  the other computer took over with a copy of the same key. `by` is absent then.
 - `id` is 32 lowercase hex characters. Readers treat `id` as opaque (Connected
   Devices derives it so the same replacement has the same `id` even after a
   lost or restored store). For one `id`, `by` and `at_ms` never change; `state`
@@ -3377,6 +3387,9 @@ Row rules:
   and never turns `kept` back into `replaced`; an older `at_ms` is ignored. A
   newer `at_ms` is a new replacement with a new `id` and `state: "replaced"`, also
   after `kept`.
+
+Starting with the version that supplies the copy information, the local CortexKit
+service holds the modules of a replaced computer until the person answers there.
 
 Operations:
 
@@ -4262,6 +4275,7 @@ it.
 | `callosum.join_proofs` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_adopt` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_enroll` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_copy` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_status` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_cancel` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_accept_new_key` | Direct caller (`ck` commands) | Never federated |
@@ -6239,5 +6253,6 @@ the test-vector set that publishes them.
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
 | `fleet-status-for-guards-v1`, `fleet-record-status-guards/v1` | A nonce-verified `fleet-guard/v1` module may call `callosum.fleet_record_status` and `callosum.fleet_record_status_watch` for records it issued ([Status for clients](#status-for-clients), [samples](../test-vectors/fleet-status-for-guards-v1/README.md)). Another issuer's record, or one whose issuer can't be determined, is `{id, digest, known: false}` and causes no watch notice. Approvals and direct callers keep their replies byte for byte. Both operations stay never federated. |
 | `replacement/v1` | Added `callosum.replacement_read`, `callosum.replacement_watch` and `callosum.replacement_keep` ([Whether this computer was replaced](#whether-this-computer-was-replaced), [samples](../test-vectors/replacement-v1/README.md)): a removed computer that learned it was replaced by another of its computers serves and keeps that state locally, never federated. |
+| `join-copy/v1` | Added read-only `callosum.join_copy` and optional `same_key` on replacement rows. |
 | `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |

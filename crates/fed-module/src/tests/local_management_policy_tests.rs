@@ -121,6 +121,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.join_adopt", "direct caller"),
         ("callosum.join_enroll", "direct caller"),
         ("callosum.join_status", "direct caller"),
+        ("callosum.join_copy", "direct caller"),
         ("callosum.join_cancel", "direct caller"),
         ("callosum.join_accept_new_key", "direct caller"),
         ("callosum.devices_read", "direct caller"),
@@ -368,6 +369,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "pair_join::ADOPT" => "callosum.join_adopt",
                 "pair_join::ENROLL" => "callosum.join_enroll",
                 "pair_join::STATUS" => "callosum.join_status",
+                "pair_join::COPY" => "callosum.join_copy",
                 "pair_join::CANCEL" => "callosum.join_cancel",
                 "pair_join::ACCEPT_NEW_KEY" => "callosum.join_accept_new_key",
 

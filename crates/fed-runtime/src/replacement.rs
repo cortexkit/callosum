@@ -17,6 +17,91 @@ use crate::{
 
 pub const REPLACEMENT_CAPABILITY: &str = "replacement/v1";
 
+/// Facts from the local service about this installation, read once at startup.
+pub struct DeviceCopyFacts {
+    pub system_id_hash: String,
+    pub counts_since_ms: Option<u64>,
+}
+
+impl DeviceCopyFacts {
+    pub fn header(&self, own_key: fed_core::identity::PublicKey) -> String {
+        use sha2::{Digest, Sha256};
+        let input = format!(
+            "ck-account-copy|v1|{}|{}",
+            own_key.to_hex(),
+            self.system_id_hash.to_ascii_lowercase()
+        );
+        let hash = hex::encode(Sha256::digest(input.as_bytes()));
+        format!("v1 {} {}", &hash[..32], self.counts_since_ms.unwrap_or(0))
+    }
+}
+
+/// Reports account answers to the local service that owns machine-copy choices.
+#[async_trait::async_trait]
+pub trait CopyService: Send + Sync {
+    async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), String>;
+    async fn account_told(&self, counts_since_ms: u64) -> Result<(), String>;
+}
+
+/// Report a replacement already present at start, and each later replacement.
+/// The service may already have the row if a previous reply was lost.
+pub async fn report_copy_to_service(
+    secrets: Arc<crate::secret_source::SecretSource>,
+    service: &dyn CopyService,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let Some((counts_since_ms, mut account_told)) = secrets.copy_notification() else {
+        return;
+    };
+    let store = secrets.store();
+    let account = async {
+        if counts_since_ms > 0 && account_told.wait_for(|told| *told).await.is_ok() {
+            if let Err(error) = service.account_told(counts_since_ms).await {
+                tracing::debug!(target: "replacement", %error, "could not report the first successful account contact");
+            }
+        }
+    };
+    let replacements = async {
+        let mut changes = store.management_signals.subscribe_replacement();
+        let mut acknowledged = None;
+        loop {
+            let mut retry = false;
+            changes.borrow_and_update();
+            let store = store.clone();
+            match crate::blocking::run_blocking("replacement notification read", move || {
+                store.replacement()
+            })
+            .await
+            {
+                Ok(Ok(Some(row)))
+                    if row.state == ReplacementState::Replaced
+                        && acknowledged != Some(row.at_ms) =>
+                {
+                    match service.replaced(row.at_ms, row.same_key).await {
+                        Ok(()) => acknowledged = Some(row.at_ms),
+                        Err(error) => {
+                            tracing::debug!(target: "replacement", %error, "could not report that this computer was replaced");
+                            retry = true;
+                        }
+                    }
+                }
+                Ok(Ok(_)) => {}
+                _ => retry = true,
+            }
+            if retry {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            } else if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {},
+        _ = async { tokio::join!(account, replacements) } => {},
+    }
+}
+
 fn error(code: &str, message: &str) -> HandlerOutcome {
     HandlerOutcome::Error {
         code: code.to_owned(),

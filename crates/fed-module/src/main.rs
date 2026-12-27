@@ -646,6 +646,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: pair_join::COPY.to_string(),
+                    description: Some("Reads the optional device-copy header for this computer's account join; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: pair_join::CANCEL.to_string(),
                     description: Some("Stops this computer's join and discards its staged key; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
@@ -2972,6 +2977,7 @@ impl ModuleHandler for FedModuleHandler {
             | pair_join::ADOPT
             | pair_join::ENROLL
             | pair_join::STATUS
+            | pair_join::COPY
             | pair_join::CANCEL => {
                 secret_ops::handle(
                     self.state.secret_commands.get().cloned(),

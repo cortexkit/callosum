@@ -954,6 +954,180 @@ const REMOVED_ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const FIRST_SIGN_IN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const SECOND_SIGN_IN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
 
+#[tokio::test]
+async fn device_copy_pretag_control_requests_and_outcomes() {
+    use cortexkit_fed_client::device_copy::DeviceCopy;
+
+    let vectors: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../test-vectors/device-copy-pretag/device-copy.json"
+    ))
+    .unwrap();
+    let no_copy = serde_json::json!({"name":"previous-client", "request":{"by":"old", "path":"/v1/ws"}, "reply":{"status":101}});
+    let mut exercised = 0;
+    for (index, case) in vectors.iter().chain(std::iter::once(&no_copy)).enumerate() {
+        if case["request"]["path"] != "/v1/ws" {
+            continue;
+        }
+        exercised += 1;
+        let by = &case["request"]["by"];
+        let closed_by = vectors
+            .get(index + 1..)
+            .unwrap_or_default()
+            .iter()
+            .find(|later| {
+                later["ends_connection_of"]["by"] == *by
+                    || (later["request"]["path"] == "/v1/ws" && later["request"]["by"] == *by)
+            });
+        let close = closed_by
+            .map(|later| &later["ends_connection_of"])
+            .filter(|close| close["by"] == *by);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (root, shared, runtime) =
+            test_runtime_with_control("copy-upgrade-vector", listener.local_addr().unwrap());
+        let key = AccountSigningKeyPair::from_seed("copy-test", [61; 32]);
+        let secrets = shared.secrets().unwrap();
+        let token = device_token(&shared.keypair, REMOVED_ACCOUNT, FIRST_SIGN_IN);
+        secrets.publish_sign_in(token.clone(), key.pin()).unwrap();
+        let config = shared.profile.rendezvous.as_ref().unwrap();
+        let host = CallosumControl {
+            shared: &shared,
+            runtime: &runtime,
+        };
+        let clock = &shared.shutdown;
+        let header = case["request"]["ck-device-copy"].as_str();
+        let client = ControlClient::new(
+            config,
+            shared.keypair.as_ref(),
+            shared.keypair.as_ref(),
+            Arc::new(CallosumCredentials(shared.clone())),
+            &host,
+            clock,
+        )
+        .with_device_copy(header.map(|value| DeviceCopy::from_header(value).unwrap()));
+        let (_relay, mut requests) = crate::rdv_relay::relay_control_channel();
+        let (_sender, mut updates) = watch::channel(CandidateSet::empty());
+        let status = case["reply"]["status"].as_u64().unwrap();
+        let (marker, snapshot) = registry_barrier_with_marker(&key, shared.keypair.public());
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            // The WebSocket library fixes the response type of this callback.
+            #[allow(clippy::result_large_err)]
+            let check_request = |request: &Request, response: Response| {
+                assert_eq!(request.uri().path(), "/v1/ws");
+                assert_eq!(
+                    request
+                        .headers()
+                        .get("ck-device-copy")
+                        .map(|value| value.to_str().unwrap()),
+                    header
+                );
+                assert_eq!(
+                    request.headers()["authorization"],
+                    format!("Bearer {token}")
+                );
+                if status == 401 {
+                    let mut refused = ErrorResponse::new(Some(
+                        case["reply"]["body"].as_str().unwrap().to_owned(),
+                    ));
+                    *refused.status_mut() =
+                        tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
+                    return Err(refused);
+                }
+                negotiate_rdv_subprotocol(request, response)
+            };
+            let ws = accept_hdr_async(socket, check_request).await;
+            if status == 401 {
+                assert!(ws.is_err());
+                return;
+            }
+            let mut ws = ws.unwrap();
+            ws.send(hello_challenge_frame()).await.unwrap();
+            assert!(ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .contains("\"hello\""));
+            ws.send(snapshot).await.unwrap();
+            wait_for_registry_marker(&shared, marker).await;
+            let frame = close.map(|close| CloseFrame {
+                code: CloseCode::from(u16::try_from(close["code"].as_u64().unwrap()).unwrap()),
+                reason: close["reason"].as_str().unwrap().into(),
+            });
+            ws.send(Message::Close(frame)).await.unwrap();
+        };
+        let (_, outcome) = timeout(Duration::from_secs(30), async {
+            tokio::join!(server, client.run_once(&mut requests, Some(&mut updates)))
+        })
+        .await
+        .unwrap();
+        if status == 401 {
+            assert!(matches!(outcome, Err(ControlError::ServerRefused(_))));
+            let row = shared.store.replacement().unwrap().unwrap();
+            assert!(row.same_key);
+            assert_eq!(row.at_ms, 1_800_000_060_000);
+            assert!(secrets.token().is_err());
+        } else {
+            assert!(shared
+                .store
+                .rdv_registry_platform(marker)
+                .unwrap()
+                .is_some());
+            assert!(shared.store.replacement().unwrap().is_none());
+            assert!(secrets.token().is_ok());
+            if close.is_some_and(|close| close["code"] == 4001) {
+                assert!(matches!(outcome, Err(ControlError::ServerRefused(_))));
+            }
+        }
+        shared.shutdown.cancel();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        exercised, 8,
+        "seven recorded upgrades and an unchanged client without a header"
+    );
+
+    let control = start_signed_in_control_with_facts(
+        "copy-close-without-body",
+        Some(crate::replacement::DeviceCopyFacts {
+            system_id_hash: "f1".repeat(32),
+            counts_since_ms: Some(5),
+        }),
+    )
+    .await;
+    let secrets = control.shared.secrets().unwrap();
+    let response: Value = serde_json::from_str(
+        vectors
+            .iter()
+            .find(|row| row["name"] == "old_asks_for_a_challenge")
+            .unwrap()["reply"]["body"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    control
+        .http
+        .push(Ok(crate::rdv_renew::tests::reply(401, response)));
+    SignedInControl::close_revoked(control.accept().await).await;
+    timeout(Duration::from_secs(30), async {
+        while control.shared.health.snapshot()["rendezvous"] != "device_removed" {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a refusal on the standing check must sign out the replaced copy");
+    assert_eq!(control.http.count(), 1);
+    let row = control.shared.store.replacement().unwrap().unwrap();
+    assert!(row.same_key);
+    assert!(secrets
+        .optional_authentication_credential()
+        .unwrap()
+        .is_none());
+    control.stop().await;
+}
+
 struct SignedInControl {
     listener: TcpListener,
     root: PathBuf,
@@ -966,11 +1140,21 @@ struct SignedInControl {
 
 /// Control running with a sign-in; the test plays the service.
 async fn start_signed_in_control(tag: &str) -> SignedInControl {
+    start_signed_in_control_with_facts(tag, None).await
+}
+
+async fn start_signed_in_control_with_facts(
+    tag: &str,
+    facts: Option<crate::replacement::DeviceCopyFacts>,
+) -> SignedInControl {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (root, shared, runtime) = test_runtime_with_control(tag, listener.local_addr().unwrap());
     let pin = AccountSigningKeyPair::from_seed("removal-test", [24; 32]).pin();
     let token = device_token(&shared.keypair, REMOVED_ACCOUNT, FIRST_SIGN_IN);
     let secrets = shared.secrets().unwrap();
+    if let Some(facts) = facts {
+        secrets.install_device_copy_facts(facts).unwrap();
+    }
     secrets.publish_sign_in(token.clone(), pin.clone()).unwrap();
     let http = Arc::new(crate::rdv_renew::tests::FakeHttp::new());
     let renewal = Arc::new(crate::rdv_renew::with_transport(

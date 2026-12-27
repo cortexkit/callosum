@@ -30,6 +30,7 @@ impl Help {
                 | "join adopt"
                 | "join enroll"
                 | "join status"
+                | "join copy"
                 | "join cancel"
                 | "join accept-new-key"
                 | "rename"
@@ -139,6 +140,7 @@ website.
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
         ("join", "enroll") => ("join enroll", "\n\nRead {\"account_token\", \"signin_context\"} as JSON on standard input and enroll only\nConnected Devices, on a computer whose account key works already. Both values are secret\nand appear nowhere else. Prints {\"state\": \"active\"}, or {\"state\": \"pending\"} with the\n12-digit code to compare. join status goes on from there, and join cancel stops it."),
         ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3."),
+        ("join", "copy") => ("join copy", "\n\nPrint the optional device-copy header for ck account as a JSON object. Reads no standard input."),
         ("join", "cancel") => ("join cancel", " [--enrollment <id>]
 
 Stop this computer's join. Before it is saved, forget it and discard its staged key;
@@ -160,6 +162,7 @@ Commands:
   adopt         Save this computer's half of a registered join.
   enroll        Join only Connected Devices, if the account key works already.
   status        Check the join and collect its credential once approved.
+   copy          Print the optional device-copy header for ck account.
   cancel        Stop the join and discard its staged key.
   accept-new-key
                 Accept another signing key of your account. Only if support tells you to."),

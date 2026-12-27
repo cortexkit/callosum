@@ -1,4 +1,4 @@
-//! `ck callosum join material|proofs|adopt|enroll|status|cancel`: the joining computer's half when
+//! `ck callosum join material|proofs|adopt|enroll|status|copy|cancel`: the joining computer's half when
 //! `ck account` adds it to an account in one step (`crate::pair_join` holds the operations).
 //! `ck callosum join accept-new-key` is the one step that a person runs.
 //!
@@ -16,7 +16,7 @@ use serde_json::json;
 
 use super::*;
 use crate::pair_join::{
-    refusal_detail, RefusalReason, ACCEPT_NEW_KEY, ADOPT, CANCEL, ENROLL, MATERIAL, PROOFS,
+    refusal_detail, RefusalReason, ACCEPT_NEW_KEY, ADOPT, CANCEL, COPY, ENROLL, MATERIAL, PROOFS,
     REFUSED, STATUS,
 };
 
@@ -37,6 +37,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         "adopt" => (ADOPT, true),
         "enroll" => (ENROLL, true),
         "status" => (STATUS, false),
+        "copy" => (COPY, false),
         "cancel" => {
             let reply = request_management(CANCEL, cancel_params(rest)?);
             return finish(reply, &mut std::io::stdout().lock());
@@ -224,6 +225,21 @@ mod tests {
         let mut output = Vec::new();
         finish(Ok(json!({"state": "none"})), &mut output).unwrap();
         assert_eq!(output, b"{\"state\":\"none\"}\n");
+    }
+
+    #[test]
+    fn join_copy_samples_match_stdout() {
+        let samples: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../test-vectors/join-copy-v1-pretag/cases.json"
+        ))
+        .unwrap();
+        for sample in samples.iter().filter(|sample| sample["exit"] == 0) {
+            let stdout = sample["stdout"].as_str().unwrap();
+            let mut output = Vec::new();
+            finish(Ok(serde_json::from_str(stdout).unwrap()), &mut output).unwrap();
+            assert_eq!(output, stdout.as_bytes());
+            assert_eq!(sample["stderr"], "");
+        }
     }
 
     #[test]
