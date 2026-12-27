@@ -654,7 +654,7 @@ async fn desktop_approval_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(
-            crate::local_approval_key::tests::published_with_current_app_name(
+            crate::local_approval_key::tests::published_with_todays_questions(
                 "desktop-approver-v1.1"
             ),
             generated

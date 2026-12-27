@@ -269,14 +269,12 @@ fn permission_question(
     let phones = after.phone && !before.phone;
     let desktops = after.app && !before.app;
     let computers = after.computer && !before.computer;
-    // The question for all three kinds retains its published wording.
-    let all = phones && desktops && computers;
     let Some(name) = name else {
         return unnamed_permission_question(&fingerprint[..8], before, after);
     };
     let new: Vec<_> = [
         (phones, "phones"),
-        (desktops, if all { "desktops" } else { "desktop apps" }),
+        (desktops, "desktop apps"),
         (computers, "computers"),
     ]
     .into_iter()
@@ -288,7 +286,7 @@ fn permission_question(
     };
     // With computers in the same question, "they" would say it of those, too.
     let devices = match (phones, desktops) {
-        (true, true) => "Phones and desktops",
+        (true, true) => "Phones and desktop apps",
         (true, false) => "Phones",
         (false, _) => "Desktop apps",
     };
@@ -309,16 +307,9 @@ fn permission_question(
         (false, false, _) => "computers",
     };
     device_question(name, fingerprint, |computer, key| {
-        let key_label = if all {
-            String::from(key)
-        } else {
-            format!("key {key}")
-        };
         crate::trust_confirmation::Question::new(
             "allow_named_computer_to_add_devices",
-            format!(
-                "May \"{computer}\" ({key_label}) add new {classes} to this computer?{follows}"
-            ),
+            format!("May \"{computer}\" (key {key}) add new {classes} to this computer?{follows}"),
             [
                 ("target", Word::name(computer)),
                 ("key", Word::name(key)),

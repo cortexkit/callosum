@@ -319,7 +319,7 @@ fn questions_name_the_device_and_only_what_is_new() {
     }
     assert_eq!(
         permission_question(Some("server"), key, none, may(true, true, true)).english(),
-        "May \"server\" (80b4 6baa) add new phones, desktops and computers to this computer? Phones and desktops can then confirm things here, and computers share like ones you pair by hand."
+        "May \"server\" (key 80b4 6baa) add new phones, desktop apps and computers to this computer? Phones and desktop apps can then confirm things here, and computers share like ones you pair by hand."
     );
     assert_eq!(
         vault_hold_question(Some("Studio"), key).english(),

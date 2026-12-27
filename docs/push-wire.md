@@ -3801,8 +3801,6 @@ new device's side of the ceremony.
   any of them requires local enrollment confirmation; disabling alone does not. The
   question names what is newly allowed, and then what follows from it:
   `May "<name>" (key <4 hex> <4 hex>) add new desktop apps and computers to this computer? Desktop apps can then confirm things here, and computers share like ones you pair by hand.`
-  The all-kinds question keeps its published wording:
-  `May "<name>" (<4 hex> <4 hex>) add new phones, desktops and computers to this computer? Phones and desktops can then confirm things here, and computers share like ones you pair by hand.`
   Beside computers, the second sentence names only the kinds of device that are new.
   Without new computers it is `They can then confirm things here.`, and with new
   computers alone `Computers then share like ones you pair by hand.` A long name is shortened with an ellipsis. For a computer without a name the

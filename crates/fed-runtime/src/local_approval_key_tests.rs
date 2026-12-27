@@ -75,7 +75,7 @@ async fn local_approval_key_vectors_match_production() {
             "register",
             &register_new,
             100,
-            Some("Let Alfonso use this key to approve requests from this computer?"),
+            Some("Let Alfonso use a new approval key to approve requests from this computer?"),
             p256.clone(),
         ),
         ("register_same", &register_new, 200, None, p256),
@@ -150,16 +150,15 @@ async fn local_approval_key_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(
-            published_with_current_app_name("local-approval-key-v1"),
+            published_with_todays_questions("local-approval-key-v1"),
             generated
         );
     }
 }
 
-/// The published samples in `test-vectors/<set>/cases.json`, with the name that
-/// today's prompts give the desktop app. It was "Alfonso Desktop" when the sets
-/// were published, and a published set never changes.
-pub(crate) fn published_with_current_app_name(set: &str) -> String {
+/// The published samples in `test-vectors/<set>/cases.json` with today's wording
+/// of the questions. A published set never changes, so it keeps the older one.
+pub(crate) fn published_with_todays_questions(set: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors")
         .join(set)
@@ -168,6 +167,10 @@ pub(crate) fn published_with_current_app_name(set: &str) -> String {
         .unwrap()
         .replace("Let Alfonso Desktop ", "Let Alfonso ")
         .replace("approval key Alfonso Desktop ", "approval key Alfonso ")
+        .replace(
+            "use this key to approve",
+            "use a new approval key to approve",
+        )
 }
 
 /// The status also names this computer, with and without a registered key.
@@ -193,7 +196,8 @@ async fn local_approval_key_status_vectors_match_production() {
         ),
     ] {
         if registered {
-            let prompt = "Let Alfonso use this key to approve requests from this computer?";
+            let prompt =
+                "Let Alfonso use a new approval key to approve requests from this computer?";
             let app = Some(CancellationToken::new());
             let key = registration(&p256());
             let reply = call(&fixture.store, app, &key, 100, Some(prompt)).await;
@@ -417,7 +421,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             "register",
             &register_new,
             100,
-            Some("Let Alfonso use this key to approve requests from this computer?"),
+            Some("Let Alfonso use a new approval key to approve requests from this computer?"),
             p256_expected.clone(),
         ),
         ("register_same", &register_new, 200, None, p256_expected),
@@ -466,7 +470,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     assert_eq!(code, "fed_operator_app_only");
     cases.push(json!({"name":"unstamped_direct","caller":"direct without desktop stamp","request":register_new,"reply":{"code":code,"message":message}}));
     let fixed_confirm = "00".repeat(16);
-    let summary = "Let Alfonso use this key to approve requests from this computer?";
+    let summary = "Let Alfonso use a new approval key to approve requests from this computer?";
     let challenge_request = registration(&p256());
     let challenge = serve(
         std::sync::Arc::clone(&fixture.store),
@@ -676,7 +680,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(
-            published_with_current_app_name("local-approval-key-v1.3"),
+            published_with_todays_questions("local-approval-key-v1.3"),
             generated
         );
     }

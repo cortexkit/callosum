@@ -222,7 +222,7 @@ pub(crate) fn approval_key_question(replace: bool) -> trust_confirmation::Questi
     } else {
         (
             "register",
-            "Let Alfonso use this key to approve requests from this computer?",
+            "Let Alfonso use a new approval key to approve requests from this computer?",
         )
     };
     trust_confirmation::Question::new(

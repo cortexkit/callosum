@@ -16,11 +16,8 @@ allow_device_sign_ins_and_keys = Allow { $identity ->
     [named] "{ $device }" (key { $key })
    *[key_only] the device with key { $key }
     } to use sign-ins and keys here?
-allow_named_computer_to_add_devices = May "{ $target }" ({ $kinds ->
-    [all] { $key }
-   *[computers] key { $key }
-    }) add new { $kinds ->
-    [all] phones, desktops and computers
+allow_named_computer_to_add_devices = May "{ $target }" (key { $key }) add new { $kinds ->
+    [all] phones, desktop apps and computers
     [phones_and_desktops] phones and desktop apps
     [phones_and_computers] phones and computers
     [desktops_and_computers] desktop apps and computers
@@ -28,7 +25,7 @@ allow_named_computer_to_add_devices = May "{ $target }" ({ $kinds ->
     [desktops] desktop apps
    *[computers] computers
     } to this computer? { $kinds ->
-    [all] Phones and desktops can then confirm things here, and computers share like ones you pair by hand.
+    [all] Phones and desktop apps can then confirm things here, and computers share like ones you pair by hand.
     [phones_and_computers] Phones can then confirm things here, and computers share like ones you pair by hand.
     [desktops_and_computers] Desktop apps can then confirm things here, and computers share like ones you pair by hand.
     [computers] Computers then share like ones you pair by hand.
@@ -191,6 +188,6 @@ set_device_class = Set "{ $device }" as { $class ->
     }?
 set_local_approval_key = { $change ->
     [replace] Replace the approval key Alfonso uses to approve requests from this computer?
-   *[register] Let Alfonso use this key to approve requests from this computer?
+   *[register] Let Alfonso use a new approval key to approve requests from this computer?
     }
 use_shared_permissions_before_sync = Use the permissions for all your computers here again? What you took away on another computer meanwhile would be allowed here again until that computer is on.

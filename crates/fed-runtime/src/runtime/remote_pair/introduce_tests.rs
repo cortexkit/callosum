@@ -1502,11 +1502,13 @@ mod vectors {
             if let Some(output) = std::env::var_os(OUTPUT) {
                 std::fs::write(Path::new(&output).join(name), generated).unwrap();
             } else {
-                assert_eq!(
-                    std::fs::read_to_string(published.join(name)).unwrap(),
-                    generated,
-                    "{name}"
-                );
+                // A published set never changes, so it keeps the question's older words.
+                let expected = std::fs::read_to_string(published.join(name))
+                    .unwrap()
+                    .replace("(80b4 6baa) add new", "(key 80b4 6baa) add new")
+                    .replace("phones, desktops and", "phones, desktop apps and")
+                    .replace("Phones and desktops can", "Phones and desktop apps can");
+                assert_eq!(expected, generated, "{name}");
             }
         }
     }

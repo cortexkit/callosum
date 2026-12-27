@@ -322,12 +322,7 @@ pub(crate) fn keep_removal_summary(view: &RemovalView) -> Question {
 }
 
 fn keep_device_question(name: &str, platform: &str, replace_sign_in: bool) -> Question {
-    // The membership question retains the platform text in the published wording.
-    let platform = if replace_sign_in {
-        crate::trust_confirmation::known_platform_name(platform).unwrap_or(platform)
-    } else {
-        platform
-    };
+    let platform = crate::trust_confirmation::known_platform_name(platform).unwrap_or(platform);
     crate::trust_confirmation::fit_prompt(&[name, platform], |names| {
         let (device, platform) = (&names[0], &names[1]);
         let (kind, english) = if replace_sign_in {
@@ -391,10 +386,8 @@ pub(crate) fn question_samples(long: &str) -> Vec<Question> {
         ("unknown", "unknown system"),
         ("Another OS", "Another OS"),
     ] {
-        let membership = keep_device_question(long, platform, false);
-        assert!(membership.english().contains(&format!("({platform})")));
-        cases.push(membership);
         let questions = [
+            keep_device_question(long, platform, false),
             keep_device_question(long, platform, true),
             account_device_question(long, platform, AccountChange::PairComputer),
             account_device_question(long, platform, AccountChange::Join),

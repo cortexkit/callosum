@@ -130,7 +130,7 @@ pub static PHRASES: &[Phrase] = &[
         "Asked when approving a device's request to join the account. Yes lets it join. Device is its name and platform is the operating system text as displayed, with known systems shown by their usual names.")
         .with_values(&[Spec::new("device", ValueType::Name), Spec::new("platform", ValueType::Name)]),
     Phrase::new("keep_account_device", "sentence",
-        "Asked when rejecting a request to remove a device or replace its sign-in. Yes keeps the device or its current sign-in, according to request. Device is its displayed name and platform is the operating system text as displayed. The sign-in question shows known systems by their usual names.")
+        "Asked when rejecting a request to remove a device or replace its sign-in. Yes keeps the device or its current sign-in, according to request. Device is its name and platform is the operating system text as displayed, with known systems shown by their usual names.")
         .with_values(&[Spec::new("device", ValueType::Name), Spec::new("platform", ValueType::Name), Spec::choice("request", &["membership", "sign_in"])]),
     Phrase::new("keep_replaced_computer", "sentence",
         "Asked on a computer that another computer took over. Yes keeps this one as a new computer, without bringing its Fonsos or sign-ins back. Identity says whether target, the name of the other computer, is available.")

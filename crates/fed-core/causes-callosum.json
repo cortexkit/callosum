@@ -1207,7 +1207,7 @@
     {
       "code": "keep_account_device",
       "as": "sentence",
-      "about": "Asked when rejecting a request to remove a device or replace its sign-in. Yes keeps the device or its current sign-in, according to request. Device is its displayed name and platform is the operating system text as displayed. The sign-in question shows known systems by their usual names.",
+      "about": "Asked when rejecting a request to remove a device or replace its sign-in. Yes keeps the device or its current sign-in, according to request. Device is its name and platform is the operating system text as displayed, with known systems shown by their usual names.",
       "values": [
         {
           "name": "device",
