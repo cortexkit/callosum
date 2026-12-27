@@ -2,6 +2,7 @@ use super::{
     device_configuration::{StoredPolicyReport, StoredPolicyStatus},
     *,
 };
+use fed_core::causes::{self, Cause, Causes, MAX_CAUSES};
 use std::borrow::Cow;
 use subc_protocol::session::HealthStatus;
 
@@ -26,18 +27,21 @@ impl IdentityBoot {
 
     /// What the person has to do before Connected Devices can start. `None` while waiting may
     /// be enough. Nothing else that health could say matters until then.
-    fn needs_the_person(self) -> Option<&'static str> {
+    fn needs_the_person(self) -> Option<HealthReason> {
         match self {
             Self::Waiting | Self::Unavailable => None,
-            Self::UpgradeRequired => Some(
+            Self::UpgradeRequired => Some(HealthReason::new(
                 "Update the Credential Vault: Connected Devices needs a newer version to start",
-            ),
-            Self::Missing => Some(
+                causes::vault_too_old(),
+            )),
+            Self::Missing => Some(HealthReason::new(
                 "This computer's identity isn't in the Credential Vault any more, so no device can connect. Put the vault's data from before back.",
-            ),
-            Self::OfAnotherComputer => Some(
+                causes::identity_missing(),
+            )),
+            Self::OfAnotherComputer => Some(HealthReason::new(
                 "The Credential Vault holds another computer's identity, so no device can connect. Put this computer's own vault data back.",
-            ),
+                causes::identity_of_another_computer(),
+            )),
         }
     }
 }
@@ -323,15 +327,39 @@ impl BusPublishHealth {
 
 #[derive(Default)]
 pub(super) struct HealthIssues {
-    failing: Option<&'static str>,
-    pub(super) degraded: [Option<Cow<'static, str>>; 16],
-    sign_in_again: bool,
+    identity_blocker: Option<HealthReason>,
+    failing: Option<HealthReason>,
+    degraded: [Option<HealthReason>; 16],
+    sign_in_again: Option<HealthReason>,
     /// What the person should know although everything works, or although only they
     /// can go on. It leaves the status alone, because `ck upgrade` judges an update by
     /// the status: it takes the update back if a module that was `ok` before stays
     /// `degraded` after it. A sentence that an older version didn't have would
     /// otherwise undo every update that brings it.
-    notes: [Option<Cow<'static, str>>; 7],
+    notes: [Option<HealthReason>; 7],
+    fallback_note: Option<HealthReason>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HealthReason {
+    sentence: Cow<'static, str>,
+    cause: Option<Cause>,
+}
+
+impl HealthReason {
+    fn new(sentence: impl Into<Cow<'static, str>>, cause: Cause) -> Self {
+        Self {
+            sentence: sentence.into(),
+            cause: Some(cause),
+        }
+    }
+
+    fn sentence_only(sentence: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            sentence: sentence.into(),
+            cause: None,
+        }
+    }
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -409,7 +437,7 @@ const REMOVAL_UNREAD: &str =
 pub(super) struct ListenFailure {
     address: String,
     error: String,
-    reason: String,
+    reason: HealthReason,
 }
 
 /// The health reason when the listen address cannot be opened: one plain
@@ -468,27 +496,52 @@ pub(super) fn listen_failure_reason(address: &str, error: &std::io::Error) -> St
 }
 
 impl HealthIssues {
+    #[cfg(test)]
+    pub(super) fn degraded_reasons(&self) -> impl Iterator<Item = &str> {
+        self.degraded
+            .iter()
+            .flatten()
+            .map(|reason| reason.sentence.as_ref())
+    }
+
     fn is_degraded(&self) -> bool {
         self.failing.is_some() || self.degraded.iter().any(Option::is_some)
     }
 
+    fn waiting_for_identity(identity_ready: bool) -> Option<HealthReason> {
+        (!identity_ready).then(|| {
+            HealthReason::new(
+                "waiting for the vault to load this computer's identity",
+                causes::identity_waiting(),
+            )
+        })
+    }
+
+    fn reasons<'a>(
+        &'a self,
+        identity_waiting: Option<&'a HealthReason>,
+    ) -> impl Iterator<Item = &'a HealthReason> {
+        self.identity_blocker.iter().chain(
+            self.failing
+                .iter()
+                .chain(identity_waiting)
+                .chain(self.degraded.iter().flatten()),
+        )
+    }
+
     /// Lead with the sign-in fix: restoring the sign-in may clear the reasons
     /// that follow it. Other notes come after the reasons if space permits.
-    fn summary(self, identity_ready: bool) -> Option<String> {
-        let reasons = self
-            .failing
-            .map(Cow::Borrowed)
-            .into_iter()
-            .chain((!identity_ready).then_some(Cow::Borrowed(
-                "waiting for the vault to load this computer's identity",
-            )))
-            .chain(self.degraded.into_iter().flatten());
+    fn summary(&self, identity_ready: bool) -> Option<String> {
+        if let Some(reason) = &self.identity_blocker {
+            return Some(reason.sentence.to_string());
+        }
+        let waiting = Self::waiting_for_identity(identity_ready);
         let parts = self
             .sign_in_again
-            .then_some(Cow::Borrowed(SIGN_IN_AGAIN))
-            .into_iter()
-            .chain(reasons.take(2))
-            .chain(self.notes.into_iter().flatten());
+            .iter()
+            .chain(self.reasons(waiting.as_ref()).take(2))
+            .chain(self.notes.iter().flatten())
+            .map(|reason| &reason.sentence);
         let mut line = String::new();
         let mut remaining = subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS;
         for part in parts {
@@ -500,13 +553,38 @@ impl HealthIssues {
             if separator != 0 {
                 line.push_str("; ");
             }
-            line.push_str(&part);
+            line.push_str(part);
             remaining -= len;
         }
         if let Some(first_letter) = line.get_mut(..1) {
             first_letter.make_ascii_uppercase();
         }
-        (!line.is_empty()).then_some(line)
+        (!line.is_empty()).then_some(line).or_else(|| {
+            self.fallback_note
+                .as_ref()
+                .map(|note| note.sentence.to_string())
+        })
+    }
+
+    /// Reports reasons before notes, without dropping any just to fit the
+    /// English summary's character budget.
+    #[allow(
+        dead_code,
+        reason = "the published health report does not yet carry causes"
+    )]
+    fn causes(&self, identity_ready: bool) -> Option<Causes> {
+        let waiting = Self::waiting_for_identity(identity_ready || self.identity_blocker.is_some());
+        let causes = self
+            .reasons(waiting.as_ref())
+            .chain(self.sign_in_again.iter())
+            .chain(self.notes.iter().flatten())
+            .chain(self.fallback_note.iter())
+            .filter_map(|reason| reason.cause.as_ref())
+            .filter(|cause| cause.check().is_ok())
+            .take(MAX_CAUSES)
+            .cloned()
+            .collect();
+        Causes::new(causes).ok()
     }
 }
 
@@ -1190,50 +1268,46 @@ impl HealthState {
     ) -> (HealthStatus, Option<String>, serde_json::Value) {
         // The snapshot takes several std mutexes; keep it off async workers.
         let health = Arc::clone(self);
-        let (issues, signed_out, metrics, replacement) =
-            run_blocking("health snapshot", move || {
-                let rendezvous = *crate::lock_poison::lock(&health.rendezvous);
-                let replacement = health
-                    .audit_store()
-                    .and_then(|store| store.replacement().ok().flatten())
-                    .and_then(|row| crate::replacement::health_summary(&row));
-                (
-                    health.issues(),
-                    rendezvous.signed_out_summary(),
-                    health.snapshot(),
-                    replacement,
-                )
-            })
-            .await
-            .unwrap_or_else(|error| {
-                let mut issues = HealthIssues::default();
-                issues.degraded[0] = Some(CHECK_FAILED.into());
-                (
-                    issues,
-                    None,
-                    serde_json::json!({"error": error.to_string()}),
-                    None,
-                )
+        let (mut issues, metrics) = run_blocking("health snapshot", move || {
+            let rendezvous = *crate::lock_poison::lock(&health.rendezvous);
+            let replacement = health
+                .audit_store()
+                .and_then(|store| store.replacement().ok().flatten())
+                .and_then(|row| {
+                    crate::replacement::health_summary(&row).map(|sentence| {
+                        HealthReason::new(sentence, causes::computer_replaced(row.at_ms))
+                    })
+                });
+            let mut issues = health.issues();
+            // A replaced computer is signed out too; describe the replacement first.
+            issues.fallback_note = replacement.or_else(|| {
+                let sentence = rendezvous.signed_out_summary()?;
+                let cause = match rendezvous {
+                    RendezvousHealth::DeviceRemoved => causes::computer_removed(),
+                    RendezvousHealth::AccountDeleted => causes::account_deleted(),
+                    _ => return Some(HealthReason::sentence_only(sentence)),
+                };
+                Some(HealthReason::new(sentence, cause))
             });
+            (issues, health.snapshot())
+        })
+        .await
+        .unwrap_or_else(|error| {
+            let mut issues = HealthIssues::default();
+            issues.degraded[0] = Some(HealthReason::new(CHECK_FAILED, causes::check_failed()));
+            (issues, serde_json::json!({"error": error.to_string()}))
+        });
         let identity = *crate::lock_poison::lock(&self.identity_error);
-        if let Some(sentence) = identity.and_then(IdentityBoot::needs_the_person) {
-            return (HealthStatus::Failing, Some(sentence.into()), metrics);
-        }
-        let identity_ready = self.identity_ready();
-        let status = if issues.failing.is_some() {
+        issues.identity_blocker = identity.and_then(IdentityBoot::needs_the_person);
+        let identity_ready = issues.identity_blocker.is_none() && self.identity_ready();
+        let status = if issues.identity_blocker.is_some() || issues.failing.is_some() {
             HealthStatus::Failing
         } else if issues.is_degraded() || !identity_ready {
             HealthStatus::Degraded
         } else {
             HealthStatus::Ok
         };
-        // Neither being replaced nor being signed out is a fault, so a fault comes
-        // first. A replaced computer is signed out too: say why.
-        let summary = issues
-            .summary(identity_ready)
-            .or(replacement)
-            .or_else(|| signed_out.map(str::to_owned));
-        (status, summary, metrics)
+        (status, issues.summary(identity_ready), metrics)
     }
 
     /// Whether this computer is connected to the account service now, so that
@@ -1291,23 +1365,31 @@ impl HealthState {
         }
     }
 
-    fn account_unreachable_note(&self) -> Option<String> {
+    fn account_unreachable_note(&self) -> Option<HealthReason> {
         let outage = (*crate::lock_poison::lock(&self.account_unreachable_since))?;
         (outage.observed >= Duration::from_secs(86_400)).then(|| {
-            format!(
-                "your CortexKit account couldn't be reached since {}",
-                fed_core::time::card_time_utc(&outage.wall_ms.to_string())
+            HealthReason::new(
+                format!(
+                    "your CortexKit account couldn't be reached since {}",
+                    fed_core::time::card_time_utc(&outage.wall_ms.to_string())
+                ),
+                causes::account_unreachable(Some(outage.wall_ms)),
             )
         })
     }
 
-    fn failed_renewal_note(expiry: Option<u64>, now: u64) -> Option<String> {
+    fn failed_renewal_note(expiry: Option<u64>, now: u64) -> Option<HealthReason> {
         let expiry = expiry?;
         let remaining = expiry.checked_sub(now)?;
         (remaining > 0 && remaining < 14 * 86_400_000).then(|| {
             let date = fed_core::time::card_time_utc(&expiry.to_string());
             let date = date.split(' ').next().unwrap_or(&date);
-            format!("the sign-in to your CortexKit account couldn't be renewed and ends on {date}")
+            HealthReason::new(
+                format!(
+                    "the sign-in to your CortexKit account couldn't be renewed and ends on {date}"
+                ),
+                causes::sign_in_ending(expiry),
+            )
         })
     }
 
@@ -1378,10 +1460,22 @@ impl HealthState {
     /// Record that the listen address could not be opened, so health stays
     /// degraded and names the address until a restart.
     pub fn set_listen_failed(&self, address: &str, error: &std::io::Error) {
+        let why = match error.kind() {
+            std::io::ErrorKind::AddrInUse => "in_use",
+            std::io::ErrorKind::PermissionDenied => "not_allowed",
+            std::io::ErrorKind::AddrNotAvailable => "not_here",
+            _ => "other",
+        };
+        let sentence = listen_failure_reason(address, error);
+        let reason = if address.parse::<std::net::SocketAddr>().is_ok() {
+            HealthReason::new(sentence, causes::address_unusable(address, why))
+        } else {
+            HealthReason::sentence_only(sentence)
+        };
         *crate::lock_poison::lock(&self.listen_failure) = Some(ListenFailure {
             address: address.to_owned(),
             error: error.to_string(),
-            reason: listen_failure_reason(address, error),
+            reason,
         });
     }
 
@@ -1948,9 +2042,11 @@ impl HealthState {
             .audit_store()
             .is_some_and(|store| store.audit_rows_unrecorded());
         let store = self.audit_store();
-        let unpaired_again = store
-            .as_ref()
-            .and_then(|store| unpaired_again_note(store.unpaired_again().len()));
+        let unpaired_again = store.as_ref().and_then(|store| {
+            let count = store.unpaired_again().len();
+            unpaired_again_note(count)
+                .map(|note| HealthReason::new(note, causes::unpaired_again(count as u64)))
+        });
         let devices_wait = store
             .as_ref()
             .is_some_and(|store| store.devices_wait_for_retirement_journal());
@@ -1967,7 +2063,9 @@ impl HealthState {
         let rendezvous_down = matches!(rendezvous, RendezvousHealth::Refused) && !sign_in_again;
         let rendezvous_failure = total == 0 && rendezvous_down;
         let rendezvous_reason = match rendezvous {
-            RendezvousHealth::Refused if rendezvous_down && !rendezvous_failure => Some(refused),
+            RendezvousHealth::Refused if rendezvous_down && !rendezvous_failure => Some(
+                HealthReason::new(refused, causes::account_refused_computer()),
+            ),
             RendezvousHealth::ProxyFault(fault) => {
                 use cortexkit_fed_client::internet::Fault;
                 match fault {
@@ -1976,94 +2074,152 @@ impl HealthState {
                     Fault::ProxyWantsSignIn => Some("can't reach your CortexKit account: the network's proxy wants a sign-in"),
                     Fault::Other => Some("can't reach your CortexKit account: the proxy set on this computer can't be used"),
                     _ => None,
-                }
+                }.map(HealthReason::sentence_only)
             }
             _ => None,
         };
         let failing = if rendezvous == RendezvousHealth::AccountKeyMismatch {
-            Some("the account signing key does not match the saved key")
+            Some(HealthReason::new(
+                "the account signing key does not match the saved key",
+                causes::account_key_changed(),
+            ))
         } else if !available && down > 0 {
-            Some(if paired_down > 0 {
-                "no paired device can be reached"
-            } else {
-                "no device connection is available"
-            })
+            Some(HealthReason::new(
+                if paired_down > 0 {
+                    "no paired device can be reached"
+                } else {
+                    "no device connection is available"
+                },
+                causes::devices_cannot_connect(),
+            ))
         } else if rendezvous_failure {
-            Some(refused)
+            Some(HealthReason::new(
+                refused,
+                causes::account_refused_computer(),
+            ))
         } else {
             None
         };
-        let devices_unavailable = (down > 0 && failing.is_none()).then(|| match paired_down {
-            0 => Cow::Borrowed("a device is unavailable"),
-            1 => Cow::Owned(format!("1 of {paired} paired devices is unavailable")),
-            _ => Cow::Owned(format!(
-                "{paired_down} of {paired} paired devices are unavailable"
-            )),
+        let devices_unavailable = (down > 0 && failing.is_none()).then(|| {
+            let sentence = match paired_down {
+                0 => return HealthReason::sentence_only("a device is unavailable"),
+                1 => format!("1 of {paired} paired devices is unavailable"),
+                _ => format!("{paired_down} of {paired} paired devices are unavailable"),
+            };
+            HealthReason::new(
+                sentence,
+                causes::some_devices_cannot_connect(paired_down as u64, paired as u64),
+            )
         });
         let listen_failure = crate::lock_poison::lock(&self.listen_failure)
             .as_ref()
-            .map(|failure| Cow::Owned(failure.reason.clone()));
-        let spare_port = crate::lock_poison::lock(&self.spare_port)
-            .map(|(taken, used)| spare_port_note(taken, used));
-        let records_unread =
-            crate::lock_poison::lock(&self.records_unread_since).map(records_unread_note);
+            .map(|failure| failure.reason.clone());
+        let spare_port = crate::lock_poison::lock(&self.spare_port).map(|(taken, used)| {
+            HealthReason::new(
+                spare_port_note(taken, used),
+                causes::port_moved(&taken.to_string(), &used.to_string()),
+            )
+        });
+        let records_unread = crate::lock_poison::lock(&self.records_unread_since).map(|since| {
+            HealthReason::new(
+                records_unread_note(since),
+                causes::permissions_unread(since),
+            )
+        });
         let removal_unread = self.removal_unread.load(Ordering::Relaxed);
         let bus_unreachable = self.bus_unreachable_duration().map(|elapsed| {
             let minutes = elapsed.as_secs() / 60;
             let unit = if minutes == 1 { "minute" } else { "minutes" };
-            Cow::Owned(format!("message bus unreachable for {minutes} {unit}"))
+            HealthReason::new(
+                format!("message bus unreachable for {minutes} {unit}"),
+                causes::bus_unreachable(elapsed.as_millis() as u64),
+            )
         });
         // A module-wide problem can affect every device, so put it ahead of
         // individual connection symptoms when only two reasons fit.
         HealthIssues {
+            identity_blocker: None,
             failing,
             degraded: [
                 // First, because only the person can end it.
                 self.saved_request_unreadable()
-                    .then_some(Cow::Borrowed(crate::rdv_pending::UNREADABLE_REQUEST)),
+                    .then(|| HealthReason::sentence_only(crate::rdv_pending::UNREADABLE_REQUEST)),
                 // Before what follows from it, such as devices that come and go.
-                self.identity_in_use_elsewhere()
-                    .then_some(Cow::Borrowed(IDENTITY_IN_USE_ELSEWHERE)),
-                devices_wait.then_some(Cow::Borrowed(DEVICES_WAIT_FOR_RETIREMENTS)),
-                audit_broken.then_some(Cow::Borrowed(
-                    "device activity history could not be verified",
-                )),
-                audit_unrecorded.then_some(Cow::Borrowed(AUDIT_ROWS_UNRECORDED)),
-                key_record_echoed.then_some(Cow::Borrowed(
-                    "a paired device last saw newer keys for this computer",
-                )),
+                self.identity_in_use_elsewhere().then(|| {
+                    HealthReason::new(IDENTITY_IN_USE_ELSEWHERE, causes::identity_in_two_places())
+                }),
+                devices_wait.then(|| {
+                    HealthReason::new(DEVICES_WAIT_FOR_RETIREMENTS, causes::devices_held())
+                }),
+                audit_broken.then(|| {
+                    HealthReason::new(
+                        "device activity history could not be verified",
+                        causes::history_unverified(),
+                    )
+                }),
+                audit_unrecorded
+                    .then(|| HealthReason::new(AUDIT_ROWS_UNRECORDED, causes::history_not_kept())),
+                key_record_echoed.then(|| {
+                    HealthReason::new(
+                        "a paired device last saw newer keys for this computer",
+                        causes::older_data_here(),
+                    )
+                }),
                 bus_unreachable,
-                rendezvous_reason.map(Cow::Borrowed),
-                policy_down.then_some(Cow::Borrowed(
-                    "could not read or apply saved device sharing settings",
-                )),
+                rendezvous_reason,
+                policy_down.then(|| {
+                    HealthReason::new(
+                        "could not read or apply saved device sharing settings",
+                        causes::device_settings_unread(),
+                    )
+                }),
                 listen_failure,
                 devices_unavailable,
-                candidate_publication_down.then_some(Cow::Borrowed(
-                    "could not find network addresses to share with paired devices",
-                )),
-                wan_port_mapping_down.then_some(Cow::Borrowed(
-                    "the network route for incoming device connections was lost",
-                )),
-                changes_refused.then_some(Cow::Borrowed(
-                    "a paired device can't change anything here; its change record is full",
-                )),
-                transport_fault.then_some(Cow::Borrowed("a connection to a paired device failed")),
-                catalog_refused.then_some(Cow::Borrowed(
-                    "could not exchange shared feature lists with a paired device",
-                )),
+                candidate_publication_down.then(|| {
+                    HealthReason::new(
+                        "could not find network addresses to share with paired devices",
+                        causes::no_network_address(),
+                    )
+                }),
+                wan_port_mapping_down.then(|| {
+                    HealthReason::new(
+                        "the network route for incoming device connections was lost",
+                        causes::router_port_lost(),
+                    )
+                }),
+                changes_refused.then(|| {
+                    HealthReason::new(
+                        "a paired device can't change anything here; its change record is full",
+                        causes::changes_full(),
+                    )
+                }),
+                transport_fault.then(|| {
+                    HealthReason::new(
+                        "a connection to a paired device failed",
+                        causes::device_link_failed(),
+                    )
+                }),
+                catalog_refused.then(|| {
+                    HealthReason::new(
+                        "could not exchange shared feature lists with a paired device",
+                        causes::computer_lists_failed(),
+                    )
+                }),
             ],
-            sign_in_again,
+            sign_in_again: sign_in_again
+                .then(|| HealthReason::new(SIGN_IN_AGAIN, causes::sign_in_needed())),
             notes: [
-                unpaired_again.map(Cow::Owned),
-                retirements_unreadable.then_some(Cow::Borrowed(RETIREMENTS_UNREADABLE)),
-                spare_port.map(Cow::Owned),
-                removal_unread.then_some(Cow::Borrowed(REMOVAL_UNREAD)),
-                records_unread.map(Cow::Owned),
+                unpaired_again,
+                retirements_unreadable.then(|| {
+                    HealthReason::new(RETIREMENTS_UNREADABLE, causes::unpaired_record_unreadable())
+                }),
+                spare_port,
+                removal_unread
+                    .then(|| HealthReason::new(REMOVAL_UNREAD, causes::removal_too_new())),
+                records_unread,
                 (established && !sign_in_again && !self.saved_request_unreadable())
                     .then(|| self.account_unreachable_note())
-                    .flatten()
-                    .map(Cow::Owned),
+                    .flatten(),
                 rendezvous
                     .signed_in()
                     .then(|| {
@@ -2075,9 +2231,9 @@ impl HealthState {
                             fed_core::time::now_ms(),
                         )
                     })
-                    .flatten()
-                    .map(Cow::Owned),
+                    .flatten(),
             ],
+            fallback_note: None,
         }
     }
 }

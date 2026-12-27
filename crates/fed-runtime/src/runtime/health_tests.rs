@@ -84,7 +84,9 @@ fn a_failed_renewal_note_uses_the_real_expiry_and_only_warns_within_two_weeks() 
     );
     assert_eq!(HealthState::failed_renewal_note(Some(expiry), expiry), None);
     assert_eq!(
-        HealthState::failed_renewal_note(Some(expiry), expiry - two_weeks + 1).as_deref(),
+        HealthState::failed_renewal_note(Some(expiry), expiry - two_weeks + 1)
+            .map(|note| note.sentence)
+            .as_deref(),
         Some("the sign-in to your CortexKit account couldn't be renewed and ends on 2027-01-15")
     );
 }
@@ -565,6 +567,16 @@ async fn health_notes_fit_around_the_reasons_without_changing_status() {
         HealthStatus::Degraded,
         &format!("{SIGN_IN}; device activity history could not be verified"),
     );
+    let cause_list = health.issues().causes(true).unwrap();
+    let actual = cause_list.as_slice();
+    assert_eq!(actual[0], causes::history_unverified());
+    assert_eq!(actual[1], causes::sign_in_needed());
+    assert_eq!(actual[2], causes::port_moved("7841", "7842"));
+    assert_eq!(
+        actual.len(),
+        3,
+        "the cause survives when its note doesn't fit"
+    );
     health.set_sign_in_again(false);
     health.set_rendezvous(RendezvousHealth::Disabled);
     assert_health_summary(
@@ -572,6 +584,33 @@ async fn health_notes_fit_around_the_reasons_without_changing_status() {
         HealthStatus::Degraded,
         &format!("Device activity history could not be verified; {PORT}"),
     );
+}
+
+#[test]
+fn health_causes_keep_reasons_before_notes_up_to_the_wire_limit() {
+    let mut issues = HealthIssues {
+        failing: Some(HealthReason::new(
+            "history check failed",
+            causes::history_unverified(),
+        )),
+        ..HealthIssues::default()
+    };
+    for (index, reason) in issues.degraded.iter_mut().take(7).enumerate() {
+        *reason = Some(HealthReason::new(
+            "bus unreachable",
+            causes::bus_unreachable(index as u64),
+        ));
+    }
+    issues.notes[0] = Some(HealthReason::new(
+        "port taken",
+        causes::port_moved("7841", "7842"),
+    ));
+    let list = issues.causes(false).unwrap();
+    let actual = list.as_slice();
+    assert_eq!(actual.len(), 8);
+    assert_eq!(actual[0], causes::history_unverified());
+    assert_eq!(actual[1], causes::identity_waiting());
+    assert_eq!(actual[7], causes::bus_unreachable(5));
 }
 
 #[tokio::test]
