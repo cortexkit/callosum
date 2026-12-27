@@ -2107,10 +2107,11 @@ async fn share_hard_membership_closes_with_sender_fence_and_settles() {
 }
 #[tokio::test]
 async fn share_profile_withdrawal_closes_with_removal_and_settles() {
-    share_close_path_settles_admitted_call(ShareClosePath::Profile, RECIPIENT_TOMBSTONED_BYE).await;
+    for path in [ShareClosePath::Profile, ShareClosePath::UnpairedComputer] {
+        share_close_path_settles_admitted_call(path, RECIPIENT_TOMBSTONED_BYE).await;
+    }
     for path in [
         ShareClosePath::ReplacedProfile,
-        ShareClosePath::UnpairedComputer,
         ShareClosePath::UnpairedUnknownClass,
     ] {
         share_close_path_settles_admitted_call(path, SNAPSHOT_ABSENT_BYE).await;

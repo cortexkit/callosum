@@ -212,6 +212,18 @@ impl Waiting {
         self.asks_nothing(Duration::from_secs(1)).await;
     }
 
+    /// The peer is off. The paused clock can jump while the news is stored, so the dialer may
+    /// have asked once more before it heard of it. That request doesn't count.
+    async fn goes_offline(&mut self) {
+        self.change(RegistryChange::Offline, false).await;
+        sleep(Duration::from_millis(50)).await;
+        while let Ok(request) = self.requests.try_recv() {
+            if !request.response.is_closed() {
+                Self::refuse(request);
+            }
+        }
+    }
+
     async fn asks_nothing(&mut self, time: Duration) {
         assert!(
             tokio::time::timeout(time, self.requests.recv())
@@ -443,7 +455,7 @@ async fn a_peer_that_comes_online_is_dialed_without_waiting_out_the_pause() {
         waiting.asks_nothing(two_minutes).await;
         waiting.change(change, true).await;
         waiting.starts_over(&format!("{change:?}")).await;
-        waiting.change(RegistryChange::Offline, false).await;
+        waiting.goes_offline().await;
     }
     // The other computer came back while this one had no connection to the
     // service, so its next device list says it.

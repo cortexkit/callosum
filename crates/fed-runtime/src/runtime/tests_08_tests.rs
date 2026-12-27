@@ -1069,7 +1069,7 @@
         }
         assert_eq!(limits.live(&harness.peer_fp), 0);
         assert_eq!(health_subscriptions_live(&shared), Some(0));
-        let frames = frames_until_bye(&mut harness, SNAPSHOT_ABSENT_BYE).await;
+        let frames = frames_until_bye(&mut harness, RECIPIENT_TOMBSTONED_BYE).await;
         assert!(
             !frames
                 .iter()

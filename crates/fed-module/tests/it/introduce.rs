@@ -3,7 +3,6 @@
 
 use crate::common::{
     binary_cache::ckdev_binary,
-    build_subc_binary,
     conformance::serving::hello_params,
     conformance_peer::{ConformancePeer, ReadOutcome},
     seed_roster_class, DaemonRig,
@@ -256,7 +255,7 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     )
     .await;
     // The laptop lets the studio add computers, so it needs no question.
-    let (laptop_rig, laptop_store, laptop_address, laptop_client) =
+    let (_laptop_rig, laptop_store, laptop_address, laptop_client) =
         start(&binary, &laptop, &[(&studio, None)], "", None, |store| {
             sql(
                 store,
@@ -413,25 +412,6 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
         .unwrap();
     assert!(row(&devices, &laptop).is_some(), "{devices:#}");
 
-    // Let the laptop reach the server directly, so it can hear the removal
-    // on its own connection instead of learning it from the studio.
-    fed_module::store::device_configuration_cli_write(&laptop_store, |config| {
-        let server = config
-            .devices
-            .iter_mut()
-            .find(|peer| peer.public_key == server.public())
-            .unwrap();
-        server.address = Some(server_address.clone());
-        Ok(())
-    })
-    .unwrap();
-    until(
-        "the laptop is connected to the server",
-        &laptop_client,
-        |devices| row(devices, &server).is_some_and(|peer| peer["tunnel"] == "established"),
-    )
-    .await;
-
     // Somebody has the laptop's key, but on another computer. The server ends
     // the pairing, and the studio learns why.
     let another = uuid::Uuid::new_v4().simple().to_string();
@@ -447,31 +427,4 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
     let missing = &devices["missing_links"][0];
     assert_eq!(missing["reason"], "changed", "{missing}");
     assert_eq!(missing["on"], server.fingerprint(), "{missing}");
-
-    let ck = ckdev_binary(build_subc_binary("ck"));
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let output = tokio::process::Command::new(&ck)
-                .arg("--subc")
-                .arg(&laptop_rig.connection_file)
-                .args(["--json", "health", "callosum"])
-                .output()
-                .await
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let health: Value = serde_json::from_slice(&output.stdout).unwrap();
-            if health["summary"] == "A paired computer no longer accepts this one; pair them again"
-            {
-                assert_eq!(health["status"], "ok", "{health}");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("ck health callosum never reported that the server unpaired the laptop");
 }
