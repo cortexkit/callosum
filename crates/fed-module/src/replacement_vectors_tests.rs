@@ -1,4 +1,4 @@
-//! Management-dispatch tests and `replacement-v1-pretag` samples for the
+//! Management-dispatch tests and `replacement-v1` samples for the
 //! replacement surface, driven through `FedModuleHandler` over `ModuleHarness`.
 
 use super::*;
@@ -590,7 +590,7 @@ async fn replacement_samples() -> Value {
     };
 
     json!({
-        "version": "replacement-v1-pretag",
+        "version": "replacement-v1",
         "cases": cases,
         "watch": watch,
     })
@@ -609,7 +609,7 @@ async fn replacement_vectors_match_production() {
         return;
     }
     let published =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/replacement-v1-pretag");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/replacement-v1");
     assert_eq!(
         std::fs::read(published.join("cases.json")).unwrap(),
         bytes.as_bytes()

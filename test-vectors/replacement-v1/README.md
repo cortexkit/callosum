@@ -1,7 +1,4 @@
-# Whether this computer was replaced (`replacement/v1`), pre-tag samples
-
-Pre-tag means: recorded from production code before the release tag of the
-feature is cut.
+# Whether this computer was replaced (`replacement/v1`)
 
 `cases.json` records replies, refusals and watch notices of `callosum.replacement_read`,
 `callosum.replacement_watch` and `callosum.replacement_keep`, driven through the
@@ -10,7 +7,7 @@ connection with a real SQLite store and scripted `operator.confirm` answers from
 the CortexKit service. The rules are in
 [Whether this computer was replaced](../../docs/push-wire.md#whether-this-computer-was-replaced).
 
-- `version` is `replacement-v1-pretag`.
+- `version` is `replacement-v1`.
 - Each entry of `cases` has a `name`, a `caller` label, the `request` body
   (`{"method": ..., "params": ...}`), and the bare `reply` or `error` body of the
   SUBC frame. `name` and the `caller` label are not on the wire; the `request` is.

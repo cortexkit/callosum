@@ -160,7 +160,7 @@
       }
     }
   ],
-  "version": "replacement-v1-pretag",
+  "version": "replacement-v1",
   "watch": {
     "caller": "reserved:engram",
     "notices": [

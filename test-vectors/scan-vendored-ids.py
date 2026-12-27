@@ -156,19 +156,19 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
-        f"test-vectors/replacement-v1-pretag/{name}": {
+        f"test-vectors/replacement-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated replacement-v1 samples)",
             "source_path": (
-                f"test-vectors/replacement-v1-pretag/{name}"
+                f"test-vectors/replacement-v1/{name}"
                 if name in ("README.md", "SHA256SUMS")
                 else "crates/fed-module/src/replacement_vectors_tests.rs"
             ),
         }
         for name, sha256 in {
-            "README.md": "5484f24cf8c1e7a5c996e028d11aec467e0251645f7f1a423b1661307470f698",
-            "SHA256SUMS": "4da0ec269a3963da9eeb52a6b00e739734fdcff77be03d89e2843c43f4c883d9",
-            "cases.json": "3b27f6bf00e35f53c47fab77e498a80133ed74ccf7b5a275f6c5bb49c544947f",
+            "README.md": "40e0642cdcea59ce01bab9211d5cac2d3bc637a3ba4569e5bc662f99074a4c6e",
+            "SHA256SUMS": "d7f8175e4846be2c100fcd3940192ce264eb2be94779fadf2ee8989c7aee2655",
+            "cases.json": "0b3170707e8260fad733fd76d0fdb2d4164c47703e2b5473ed349d8362331af9",
         }.items()
     },
     **{
