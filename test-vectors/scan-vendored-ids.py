@@ -1386,17 +1386,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_marks_vectors_match_production",
     },
     "test-vectors/presence-words-v1-pretag/README.md": {
-        "sha256": "b4d6c1a776b3df5734343f21a1b5c87c5d3cefe5cc8e37c90d17b79f4b48a3c6",
+        "sha256": "d10d837ea739389b00ce560fd60835eb900478c33d16d219ebb27fc670539fee",
         "source_repo": "callosum (presence-words-v1-pretag vectors)",
         "source_path": "test-vectors/presence-words-v1-pretag/README.md",
     },
     "test-vectors/presence-words-v1-pretag/SHA256SUMS": {
-        "sha256": "31dcb0be7c22ceb7077519d6044cb9b4bf205f835a82bd3e794f7762064c30f7",
+        "sha256": "c6b64b020278b3329bb4ec1f4f18e08a5f7d995f062511191e0e6733085a4486",
         "source_repo": "callosum (presence-words-v1-pretag vectors)",
         "source_path": "test-vectors/presence-words-v1-pretag/SHA256SUMS",
     },
     "test-vectors/presence-words-v1-pretag/cases.json": {
-        "sha256": "0c8ed3f52ae0bf6166e4fcc17dfe9b16f2c7c451042edfd544ea0ae1da1c4eb0",
+        "sha256": "a34dcbbe4c72ea69c0c1ed55a85844ee4c55a880eedaf5a5a90876de25c4ccea",
         "source_repo": "callosum (production-generated presence-words-v1-pretag vectors)",
         "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_words_vectors_match_production",
     },

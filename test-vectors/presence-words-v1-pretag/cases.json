@@ -12,8 +12,8 @@
         "expires_at_ms": 1796687990000,
         "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
         "request_id": "00000000000000000000000000000001",
-        "summary": "Confirm this action ✓",
-        "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        "summary": "Let Alfonso on this computer answer approvals from \"Studio\"?",
+        "summary_sha256": "sha256:aa6e9df393f92a7a040f86f4fa7e1f4d00988afece5bc68504406fba1092582a"
       },
       {
         "any_device": true,
@@ -69,6 +69,16 @@
         "request_id": "00000000000000000000000000000005",
         "summary": "Confirm this action ✓",
         "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+      },
+      {
+        "asked_by": "example-module",
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "expires_at_ms": 1796687990000,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "00000000000000000000000000000006",
+        "summary": "Use the permissions for all your computers here again? What you took away on another computer meanwhile would be allowed here again until that computer is on.",
+        "summary_sha256": "sha256:93ea2a59393cfa82dd5b371e05b2e75f97367bd2b1a92f228a56ed1cbeaf5cb3"
       }
     ],
     "request": {
@@ -93,12 +103,14 @@
         "expires_at_ms": 1796687990000,
         "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
         "request_id": "00000000000000000000000000000001",
-        "summary": "Confirm this action ✓",
-        "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf",
+        "summary": "Let Alfonso on this computer answer approvals from \"Studio\"?",
+        "summary_sha256": "sha256:aa6e9df393f92a7a040f86f4fa7e1f4d00988afece5bc68504406fba1092582a",
         "words": {
-          "code": "example_verify_action",
+          "code": "allow_alfonso_to_answer_approvals",
           "module": "callosum",
-          "values": {}
+          "values": {
+            "target": "Studio"
+          }
         }
       },
       {
@@ -176,6 +188,20 @@
         "request_id": "00000000000000000000000000000005",
         "summary": "Confirm this action ✓",
         "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+      },
+      {
+        "asked_by": "example-module",
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "expires_at_ms": 1796687990000,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "00000000000000000000000000000006",
+        "summary": "Use the permissions for all your computers here again? What you took away on another computer meanwhile would be allowed here again until that computer is on.",
+        "summary_sha256": "sha256:93ea2a59393cfa82dd5b371e05b2e75f97367bd2b1a92f228a56ed1cbeaf5cb3",
+        "words": {
+          "code": "use_shared_permissions_before_sync",
+          "module": "callosum"
+        }
       }
     ],
     "request": {

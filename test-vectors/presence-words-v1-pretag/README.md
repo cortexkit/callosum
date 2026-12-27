@@ -6,11 +6,16 @@ the feature yet. The frames, device keys, names, and times are test data.
 
 - `words_watch` opts in to display words, any-device requests, and full reviews.
   Its notices are listed by request ID: a targeted request, an any-device
-  request, a targeted full review, an any-device full review, and a targeted
-  request whose malformed phrase is recorded in `malformed_words`. The
-  any-device request carries a phrase owned by `prefrontal`; the other valid
-  phrases are owned by `callosum`. The live notices and replays match in this
-  example. The end of the targeted request does not carry a phrase.
+  request, a targeted full review, an any-device full review, a targeted
+  request whose malformed phrase is recorded in `malformed_words`, and one more
+  targeted request. The any-device request carries a phrase owned by
+  `prefrontal`; the other valid phrases are owned by `callosum`. The live
+  notices and replays match in this example. The end of the targeted request
+  does not carry a phrase.
+- The first and the last of these requests carry real questions of Connected
+  Devices, one with the name of a computer and one without values: their
+  `summary` is the English of their phrase, letter for letter. The other codes
+  are made up, so an app shows `summary` for them.
 - `plain_watch` shows the same requests on a watch that did not opt in to
   `words`. The optional phrase changes neither `summary` nor any signed input.
 

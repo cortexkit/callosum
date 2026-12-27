@@ -4436,7 +4436,16 @@ async fn presence_words_vectors_match_production() {
     let mut localized = open(&with_words, REVIEW_TEST_CAP).await.unwrap();
     let mut plain = open(&without_words, REVIEW_TEST_CAP).await.unwrap();
 
-    let verify = json!({"code":"example_verify_action", "module":"callosum", "values":{}});
+    // Two real questions, so that an app can also test the case where it knows the phrase. The
+    // service adds the asking module to each phrase.
+    let named = crate::remote_pair_runtime::approval_key::remote_approval_question("Studio");
+    let unnamed = crate::fleet_carrier::command_question();
+    let asked = |question: &crate::trust_confirmation::Question| {
+        let mut words = serde_json::to_value(question.words().unwrap()).unwrap();
+        words["module"] = json!("callosum");
+        words
+    };
+    let (verify, no_values) = (asked(&named), asked(&unnamed));
     let shared_words = json!({"code":"example_confirm_workspace_action", "module":"prefrontal", "values":{"workspace":"Sample Workspace"}});
     let review = json!({"code":"example_enable_settings", "module":"callosum", "values":{"setting":"Sample setting"}});
     let malformed = json!({"code":"example_verify_action"});
@@ -4450,15 +4459,16 @@ async fn presence_words_vectors_match_production() {
                 .await
         })
     };
-    let device_request = |id| {
+    let device_request = |id, summary: &str| {
         let mut req = g.f.req(id);
+        req.summary = summary.into();
         req.expires_at_ms = REVIEW_TEST_EXPIRES;
         Request::Device(req)
     };
     let mut shared = g.daemon_request(2, "Example Computer");
     shared.summary = "Confirm this action in Sample Workspace".into();
     shared.expires_at_ms = REVIEW_TEST_EXPIRES;
-    let targeted = start(device_request(1), verify.clone());
+    let targeted = start(device_request(1, named.english()), verify.clone());
     let shared = start(Request::AnyDevice(shared), shared_words.clone());
     let device_review = start(
         Request::from_review(review_request(3, Some(g.f.phone.fingerprint()), None)).unwrap(),
@@ -4468,12 +4478,16 @@ async fn presence_words_vectors_match_production() {
         Request::from_review(review_request(4, None, None)).unwrap(),
         review.clone(),
     );
-    let bad_words = start(device_request(5), malformed.clone());
+    let bad_words = start(
+        device_request(5, "Confirm this action ✓"),
+        malformed.clone(),
+    );
+    let real = start(device_request(6, unnamed.english()), no_values.clone());
 
-    let localized_notices = sorted_notices(&mut *localized, 5).await;
-    let plain_notices = sorted_notices(&mut *plain, 5).await;
+    let localized_notices = sorted_notices(&mut *localized, 6).await;
+    let plain_notices = sorted_notices(&mut *plain, 6).await;
     let mut replay = open(&with_words, REVIEW_TEST_CAP).await.unwrap();
-    assert_eq!(sorted_notices(&mut *replay, 5).await, localized_notices);
+    assert_eq!(sorted_notices(&mut *replay, 6).await, localized_notices);
     for (i, ((shown, plain), words)) in localized_notices
         .iter()
         .zip(&plain_notices)
@@ -4483,6 +4497,7 @@ async fn presence_words_vectors_match_production() {
             Some(&review),
             Some(&review),
             None,
+            Some(&no_values),
         ])
         .enumerate()
     {
@@ -4495,7 +4510,7 @@ async fn presence_words_vectors_match_production() {
 
     let plain_review_len = serde_json::to_vec(&plain_notices[2]).unwrap().len() as u64;
     let mut tight = open(&with_words, plain_review_len).await.unwrap();
-    let replayed = sorted_notices(&mut *tight, 4).await;
+    let replayed = sorted_notices(&mut *tight, 5).await;
     assert_eq!(
         replayed[2], plain_notices[2],
         "optional words do not crowd out a review"
@@ -4512,7 +4527,7 @@ async fn presence_words_vectors_match_production() {
     assert_eq!(ended["ended"], "answered");
     assert!(ended.get("words").is_none());
     cancel.cancel();
-    for task in [shared, device_review, any_review, bad_words] {
+    for task in [shared, device_review, any_review, bad_words, real] {
         assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
     }
 
