@@ -241,6 +241,18 @@ async fn offline_phone_hears_unpair_before_hello_and_after_module_restart() {
     instance.control.refresh_roster_from_store().await;
     assert!(!store.unpaired_device_candidates().contains(&phone.public()));
     assert_eq!(phone_status(&instance, &phone).await, LinkStatus::Connected);
+
+    // The list in memory can be older than the new pairing. The store decides.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO unpaired_devices (peer_pubkey_hex, unpaired_at_ms) VALUES (?1, ?2)",
+            rusqlite::params![phone.public().to_hex(), unix_now_ms() as i64],
+        )
+        .unwrap();
+    store.refresh_unpaired_devices(unix_now_ms()).unwrap();
+    assert!(store.unpaired_device_candidates().contains(&phone.public()));
+    assert_eq!(phone_status(&instance, &phone).await, LinkStatus::Connected);
     instance.stop(&[]).await;
     drop(store);
     std::fs::remove_dir_all(root).unwrap();

@@ -705,8 +705,8 @@ pub(crate) async fn accept_direct<S: AsyncRead + AsyncWrite + Unpin>(
     {
         let key = handshake.initiator_static;
         let pinned = pins.contains(&key);
-        // A sender can outlive the pairing that installed it. A remembered
-        // key is at most eligible for a goodbye, even if it is still pinned.
+        // A sender can outlive the pairing that installed it, so a remembered
+        // key goes to the caller's look into the store before its pin counts.
         if unpaired.is_some_and(|keys| keys.contains(&key)) {
             return Ok(DirectAccepted::Unpaired(Box::new(handshake)));
         }

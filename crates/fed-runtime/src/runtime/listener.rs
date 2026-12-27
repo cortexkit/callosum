@@ -86,8 +86,25 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         {
             Ok(crate::qr_pairing::DirectAccepted::Session(session)) => session,
             Ok(crate::qr_pairing::DirectAccepted::Unpaired(handshake)) => {
-                send_unpaired_goodbye(&mut stream, *handshake, router).await;
-                return Err(ListenerHandshakeError::Unpaired);
+                match say_unpaired(&mut stream, *handshake, router).await {
+                    // Paired again since the list was read, so this is an
+                    // ordinary connection.
+                    Some(handshake) if pins.contains(&handshake.initiator_static) => {
+                        let noise = handshake
+                            .finish()
+                            .map_err(ListenerHandshakeError::Transport)?
+                            .send_message2(&mut stream)
+                            .await
+                            .map_err(ListenerHandshakeError::Transport)?;
+                        crate::qr_pairing::Accepted {
+                            noise,
+                            pending: None,
+                            cpair: None,
+                            remote_pairing: None,
+                        }
+                    }
+                    _ => return Err(ListenerHandshakeError::Unpaired),
+                }
             }
             Err(crate::qr_pairing::AcceptError::Refused { counter }) => {
                 // Closing the socket precedes even scheduling the durable
@@ -121,11 +138,13 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Some((stream, session)))
 }
 
-async fn send_unpaired_goodbye<S: AsyncRead + AsyncWrite + Unpin>(
+/// Tell a remembered device that its pairing ended. Gives the handshake back,
+/// with nothing written, if the store says that the device must not hear that.
+async fn say_unpaired<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     handshake: fed_core::pairing::ResponderHandshake,
     router: &AcceptRouter,
-) {
+) -> Option<fed_core::pairing::ResponderHandshake> {
     let peer = handshake.initiator_static;
     let store = router.inner.store.clone();
     let eligible = crate::blocking::run_blocking("unpaired device goodbye", move || {
@@ -133,14 +152,9 @@ async fn send_unpaired_goodbye<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .await;
     if !matches!(eligible, Ok(Ok(true))) || router.transiently_tombstoned(peer) {
-        return;
+        return Some(handshake);
     }
-    let Ok(completed) = handshake.finish() else {
-        return;
-    };
-    let Ok(mut noise) = completed.send_message2(stream).await else {
-        return;
-    };
+    let mut noise = handshake.finish().ok()?.send_message2(stream).await.ok()?;
     if send_bye_bounded(stream, &mut noise, RECIPIENT_TOMBSTONED_BYE, "")
         .await
         .is_ok()
@@ -149,6 +163,7 @@ async fn send_unpaired_goodbye<S: AsyncRead + AsyncWrite + Unpin>(
         tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
             "told a disconnected device that its pairing ended");
     }
+    None
 }
 
 impl AcceptRouter {

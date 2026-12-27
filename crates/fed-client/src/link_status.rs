@@ -585,7 +585,9 @@ pub(crate) fn opening_failure(error: &LeafSessionError) -> Finding {
         LeafSessionError::Hello(HelloError::VersionUnsupported { older, .. }) => {
             AwayReason::NoCommonVersion(*older)
         }
-        LeafSessionError::Hello(HelloError::PeerBye { code }) if code == "fed_tombstoned" => {
+        LeafSessionError::Hello(HelloError::PeerBye { code })
+            if code == fed_core::session::RECIPIENT_TOMBSTONED_BYE =>
+        {
             AwayReason::RemovedByComputer
         }
         _ => AwayReason::Failed,
