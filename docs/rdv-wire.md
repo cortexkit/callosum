@@ -1310,10 +1310,14 @@ challenge after the refused upgrade is sufficient.
     highest number assigned, written before that message is sent; whether
     anything is waiting to be sent, written in the same synchronous step that
     decides it; and the revision of the account's device list that the client
-    was last told. A service that wakes up without its memory MUST close a
+    was last told. That revision counts joins, removals, re-enrollments and
+    changes of a name, a key or a capability. `online` and `offline` don't raise
+    it: nobody trusts a device because of them. A service that wakes up without its memory MUST close a
     control session with `1012` if a message was assigned and may not have been
     sent, if anything was waiting, or if the device list has moved on since. It
-    never resumes such a queue and never guesses. The client treats `1012` like
+    never resumes such a queue and never guesses. An update that the service has
+    stored and will still send, such as held-back addresses, isn't a reason to
+    close. The client treats `1012` like
     a lost connection, and the next session's snapshot has everything. An idle
     session with nothing owed stays open through a hibernation.
   - **Numbers between sessions.** The counter's durable value is an upper
