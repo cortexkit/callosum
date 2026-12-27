@@ -19,7 +19,8 @@ The refusals of Connected Devices carry `error.detail.causes`
 
 - `held_for_review` and `share_off`: B returns `fed_not_exposed` for an added
   declaration outside the fixed approval and for a normally approved query
-  after the switch is turned Off.
+  after the switch is turned Off. `device` in the cause is A; its system name is replaced
+  by `sample-a`.
 - `peer_away_after_grace`: A returns `fed_peer_away` once B has been away beyond
   the reconnect grace. The recorder checks `error.detail.away_since_ms` against
   A's stored timestamp and substitutes `1700000000000` for reproducibility, there and

@@ -278,6 +278,10 @@
               "group": "limit",
               "started": "no",
               "values": {
+                "device": {
+                  "id": "55555555555555555555555555555555",
+                  "name": "Studio"
+                },
                 "target": {
                   "id": "11111111111111111111111111111111",
                   "name": "peer"
@@ -370,6 +374,10 @@
               "group": "permission",
               "started": "no",
               "values": {
+                "device": {
+                  "id": "55555555555555555555555555555555",
+                  "name": "Studio"
+                },
                 "target": {
                   "id": "11111111111111111111111111111111",
                   "name": "peer"

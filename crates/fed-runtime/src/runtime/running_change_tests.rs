@@ -122,6 +122,7 @@ impl Origin {
             peer_name: "peer".to_string(),
             outbound: Arc::clone(&manager.link.outbound),
             store: Arc::clone(&store),
+            this_computer: fed_core::causes::target(&"5".repeat(32), Some("Studio")),
             peer_fp: manager.peer().public_key.fingerprint(),
             remote_module: "remote".to_string(),
             route_surfaces: Arc::default(),

@@ -589,7 +589,7 @@ async fn health_notes_fit_around_the_reasons_without_changing_status() {
     );
     let actual = cause_list.as_slice();
     assert_eq!(actual[0], causes::sign_in_needed());
-    assert_eq!(actual[1], causes::history_unverified());
+    assert_eq!(actual[1], causes::history_broken());
     assert_eq!(actual[2], causes::port_moved("7841", "7842"));
     assert_eq!(
         actual.len(),
@@ -616,7 +616,7 @@ fn health_causes_keep_reasons_before_notes_up_to_the_wire_limit() {
     let mut issues = HealthIssues {
         failing: Some(HealthReason::new(
             "history check failed",
-            causes::history_unverified(),
+            causes::history_broken(),
         )),
         ..HealthIssues::default()
     };
@@ -633,7 +633,7 @@ fn health_causes_keep_reasons_before_notes_up_to_the_wire_limit() {
     let list = issues.causes(false).unwrap();
     let actual = list.as_slice();
     assert_eq!(actual.len(), 8);
-    assert_eq!(actual[0], causes::history_unverified());
+    assert_eq!(actual[0], causes::history_broken());
     assert_eq!(actual[1], causes::identity_waiting());
     assert_eq!(actual[7], causes::bus_unreachable(5));
 }

@@ -383,12 +383,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/local-caller-outcomes-v2/README.md",
     },
     "test-vectors/local-caller-outcomes-v2/SHA256SUMS": {
-        "sha256": "a16679196ad21fed167c2fa960c36a605618a6feb6bb3e06bf587a3446fc7154",
+        "sha256": "7a43faa06ef5a78b4a2eda12bb13aae7875e09b46c456bc892efdcfdcf682ab8",
         "source_repo": "callosum (local-caller-outcomes-v2 vectors)",
         "source_path": "test-vectors/local-caller-outcomes-v2/SHA256SUMS",
     },
     "test-vectors/local-caller-outcomes-v2/cases.json": {
-        "sha256": "73fc7cad0348ec920e2ec4f1d9fcec260b48148b3fd8e08d2d3703d46467c36d",
+        "sha256": "d14c72c61324869d4e87f1fad6b8b0d59b5a4c806d5c3a391341a7ce882be06b",
         "source_repo": "callosum (production-generated local-caller-outcomes-v2 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/local_caller_outcomes_tests.rs",
     },
@@ -572,17 +572,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-runtime/src/fleet_carrier/status_vectors_tests.rs",
     },
     "test-vectors/fleet-share-relay-v2/README.md": {
-        "sha256": "b5aa566c79618482a5d5158f408fd2cf58b87f591f73c02f260449b096e78c56",
+        "sha256": "4f31e0b7acf6df6b58dfa7bd29088311acc30588b673c22e94a72e3f4dac5634",
         "source_repo": "callosum (fleet-share-relay-v2 vectors)",
         "source_path": "test-vectors/fleet-share-relay-v2/README.md",
     },
     "test-vectors/fleet-share-relay-v2/SHA256SUMS": {
-        "sha256": "efbb5654c4a3b2dfa22f79656c05a9034e3342ee63bf0696d71a83690c31eaa2",
+        "sha256": "45165b697eb1caa82270887f367d845417db978afa4f05034370c4a246950d09",
         "source_repo": "callosum (fleet-share-relay-v2 vectors)",
         "source_path": "test-vectors/fleet-share-relay-v2/SHA256SUMS",
     },
     "test-vectors/fleet-share-relay-v2/cases.json": {
-        "sha256": "cb3b702b990de8ef98ca37e5ec0276132f9b5e214a0c9e3f7aad21b8c61b4292",
+        "sha256": "abfdcccb9daa1a20320e525316575a03e10dd56fb215498b7f46e70cc488711a",
         "source_repo": "callosum (daemon-recorded fleet-share-relay-v2 vectors)",
         "source_path": "crates/fed-module/tests/it/fleet_share_relay.rs",
     },
@@ -1936,12 +1936,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/fed-reexport-watch-v2/README.md",
     },
     "test-vectors/fed-reexport-watch-v2/SHA256SUMS": {
-        "sha256": "f5c9d04dde53d3ac7cf5592b8e53f99f2d643605f926b590a5d0f0a167055357",
+        "sha256": "70c776d7b087ff991238d366a16cdc785f847b8fb00386ee4dcdaf3276bcc8c0",
         "source_repo": "callosum (fed-reexport-watch-v2)",
         "source_path": "test-vectors/fed-reexport-watch-v2/SHA256SUMS",
     },
     "test-vectors/fed-reexport-watch-v2/local.json": {
-        "sha256": "4225e4b0b10db84dc76168a95af185ae9687bae1ce09a262273a015e4d8e8718",
+        "sha256": "09cf795a9e153af18853b56520e6e05fbd9cc8b1a365d5e0b050be2bec4d20d1",
         "source_repo": "callosum (fed-reexport-watch-v2)",
         "source_path": "crates/fed-runtime/src/runtime/origin_watch_tests.rs",
     },

@@ -453,7 +453,12 @@ impl Caller {
             error["code"], expected,
             "refusal from Connected Devices: {observed}"
         );
-        error.clone()
+        let mut error = error.clone();
+        if let Some(device) = error.pointer_mut("/detail/causes/0/values/device") {
+            // The name of the computer that runs the test.
+            device["name"] = json!("sample-a");
+        }
+        error
     }
 }
 

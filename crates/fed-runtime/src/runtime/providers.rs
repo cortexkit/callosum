@@ -1190,6 +1190,10 @@ impl ProviderSet {
             outbound: Arc::clone(&self.outbound),
             store: Arc::clone(&self.shared.store),
             peer_fp: self.fingerprint.clone(),
+            this_computer: fed_core::causes::target(
+                &self.shared.keypair.public().fingerprint(),
+                crate::pairing_qr::system_computer_name().as_deref(),
+            ),
             remote_module: remote_id.to_string(),
             route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
             route_claims: StdMutex::default(),

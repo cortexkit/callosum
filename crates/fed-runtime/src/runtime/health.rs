@@ -2169,7 +2169,7 @@ impl HealthState {
                 audit_broken.then(|| {
                     HealthReason::new(
                         "device activity history could not be verified",
-                        causes::history_unverified(),
+                        causes::history_broken(),
                     )
                 }),
                 audit_unrecorded
@@ -2226,7 +2226,7 @@ impl HealthState {
             notes: [
                 unpaired_again,
                 retirements_unreadable.then(|| {
-                    HealthReason::new(RETIREMENTS_UNREADABLE, causes::unpaired_record_unreadable())
+                    HealthReason::new(RETIREMENTS_UNREADABLE, causes::unpaired_record_damaged())
                 }),
                 spare_port,
                 removal_unread

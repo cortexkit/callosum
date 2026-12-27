@@ -6125,6 +6125,9 @@ In a pairing operation or watch, `target.id` is the other computer's fingerprint
 its machine ID is still a claim and might belong to another computer. For an
 already paired computer, use its bound machine ID when known and its fingerprint
 otherwise. `target.name` is the saved name when known.
+Where a sentence says "this device", it means the one that shows it. A phone can also
+get such a cause from a computer that asked another one. Then `device` is the one that
+asked, with its fingerprint as the `id`: "studio isn't allowed to do that on laptop".
 On a call, `started: "no"` means it definitely did not run. `started: "unknown"`
 means a change or an operation with a cost lost its answer or broke off: check
 what happened before trying again. `started: "yes"` can say a change ran but its

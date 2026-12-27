@@ -58,7 +58,7 @@
     {
       "code": "backup_list_old",
       "group": "disk",
-      "about": "The file that tells Backup and Restore what to save of Connected Devices is missing or old. A restart writes it anew."
+      "about": "The file that tells Backup and Restore what to save of Connected Devices is missing or old, so backups made since then may lack the paired devices. A restart writes it anew."
     },
     {
       "code": "bus_unreachable",
@@ -270,14 +270,9 @@
       "about": "What devices do here isn't being recorded at the moment. The devices work."
     },
     {
-      "code": "history_unverified",
-      "group": "disk",
-      "about": "The record of what devices did here failed its check: something in it was changed or lost."
-    },
-    {
       "code": "identity_in_two_places",
       "group": "settings",
-      "about": "Another computer runs with the same identity, usually after a home folder was copied. Stop CortexKit on one of the two."
+      "about": "Another computer runs with the same identity, usually after a home folder was copied. Devices reach now one, now the other. Stop CortexKit on one of the two."
     },
     {
       "code": "identity_missing",
@@ -334,8 +329,14 @@
     {
       "code": "not_allowed_there",
       "group": "permission",
-      "about": "The computer doesn't allow this device to do that.",
+      "about": "The computer doesn't allow this device to do that. With `device`, that's the computer that asked and passes the answer on.",
       "values": [
+        {
+          "name": "device",
+          "type": "thing",
+          "of": "computer",
+          "optional": true
+        },
         {
           "name": "target",
           "type": "thing",
@@ -380,7 +381,7 @@
     {
       "code": "older_data_here",
       "group": "other",
-      "about": "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back."
+      "about": "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again."
     },
     {
       "code": "outcome_forgotten",
@@ -598,7 +599,7 @@
     {
       "code": "removal_too_new",
       "group": "update",
-      "about": "A shared permission was taken away in a form that this version can't read."
+      "about": "A shared permission was taken away in a form that this version can't read, so it may still count here until CortexKit is updated."
     },
     {
       "code": "removed_by_computer",
@@ -729,8 +730,14 @@
     {
       "code": "too_many_unconfirmed",
       "group": "limit",
-      "about": "The computer takes no more changes from this device, because too many earlier ones are unconfirmed. Nothing was done.",
+      "about": "The computer takes no more changes from this device, because too many earlier ones are unconfirmed. Nothing was done. With `device`, that's the computer that asked and passes the answer on.",
       "values": [
+        {
+          "name": "device",
+          "type": "thing",
+          "of": "computer",
+          "optional": true
+        },
         {
           "name": "target",
           "type": "thing",
@@ -769,12 +776,7 @@
     {
       "code": "unpaired_record_damaged",
       "group": "disk",
-      "about": "The record of unpaired devices is damaged. Paired devices can't be brought back from a trust backup until it's repaired."
-    },
-    {
-      "code": "unpaired_record_unreadable",
-      "group": "disk",
-      "about": "The record of unpaired devices can't be read. It's needed only if an older device list is ever put back."
+      "about": "The record of unpaired devices is damaged or can't be read. Everything else works, but paired devices can't be brought back from a trust backup until it's repaired."
     },
     {
       "code": "vault_too_old",

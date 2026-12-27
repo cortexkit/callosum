@@ -400,6 +400,7 @@ impl ReexportHandler {
             Some(&self.remote_module),
             None,
         )
+        .map(|cause| causes::asked_by(cause, self.this_computer.clone()))
     }
 
     async fn explain_paired_refusal(

@@ -2579,6 +2579,8 @@ struct ReexportHandler {
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     store: Arc<FedStore>,
     peer_fp: String,
+    /// Names the asker in a refusal that a local program may pass on to a phone.
+    this_computer: fed_core::causes::Value,
     remote_module: String,
     /// Surface kind keyed by the loopback route channel selected by the local daemon.
     route_surfaces: Arc<StdMutex<HashMap<u16, CallSurfaceKind>>>,

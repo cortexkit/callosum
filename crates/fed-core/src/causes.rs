@@ -53,7 +53,7 @@ define_causes! {
     app_proof_missing() => PERMISSION,
         "No valid proof came that the phone runs a released version of Alfonso.";
     backup_list_old() => DISK,
-        "The file that tells Backup and Restore what to save of Connected Devices is missing or old. A restart writes it anew.";
+        "The file that tells Backup and Restore what to save of Connected Devices is missing or old, so backups made since then may lack the paired devices. A restart writes it anew.";
     bus_unreachable(duration_ms: u64) => CONNECTION,
         "The message bus on this computer doesn't answer Connected Devices, so other parts don't hear about removed devices.",
         [
@@ -156,10 +156,8 @@ define_causes! {
         "The record of what devices did here was changed or lost a part. Nothing can be repaired by the person; a report helps.";
     history_not_kept() => DISK,
         "What devices do here isn't being recorded at the moment. The devices work.";
-    history_unverified() => DISK,
-        "The record of what devices did here failed its check: something in it was changed or lost.";
     identity_in_two_places() => SETTINGS,
-        "Another computer runs with the same identity, usually after a home folder was copied. Stop CortexKit on one of the two.";
+        "Another computer runs with the same identity, usually after a home folder was copied. Devices reach now one, now the other. Stop CortexKit on one of the two.";
     identity_missing() => NOT_FOUND,
         "The vault doesn't have this computer's key any more, so no paired device can connect. Put the vault's earlier data back.";
     identity_of_another_computer() => SETTINGS,
@@ -184,9 +182,10 @@ define_causes! {
     nobody_can_connect() => CONNECTION,
         "A phone couldn't reach this computer: no address accepts connections, and the account isn't connected.";
     not_allowed_there(target: Value) => PERMISSION,
-        "The computer doesn't allow this device to do that.",
+        "The computer doesn't allow this device to do that. With `device`, that's the computer that asked and passes the answer on.",
         [
             StaticValueSpec::thing("target", "computer"),
+            StaticValueSpec::thing("device", "computer").optional(),
         ], |cause| {
             cause.with_value("target", target)
         };
@@ -209,7 +208,7 @@ define_causes! {
             cause.with_value("target", target)
         };
     older_data_here() => OTHER,
-        "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back.";
+        "A paired device knows a newer key of this computer than the computer itself, usually after an older backup was put back. That device doesn't get this computer's key until the two are paired again.";
     outcome_forgotten(target: Value) => OTHER,
         "The computer no longer knows how an earlier change ended.",
         [
@@ -310,7 +309,7 @@ define_causes! {
     remote_tools_off() => SETTINGS,
         "The person switched off tools of other computers in the settings of this computer. Nothing was done.";
     removal_too_new() => UPDATE,
-        "A shared permission was taken away in a form that this version can't read.";
+        "A shared permission was taken away in a form that this version can't read, so it may still count here until CortexKit is updated.";
     removed_by_computer(target: Value) => PERMISSION,
         "The computer proved that it no longer accepts this device. Pair it again.",
         [
@@ -379,9 +378,10 @@ define_causes! {
             with_optional(cause, "most", most.map(Value::size))
         };
     too_many_unconfirmed(target: Value) => LIMIT,
-        "The computer takes no more changes from this device, because too many earlier ones are unconfirmed. Nothing was done.",
+        "The computer takes no more changes from this device, because too many earlier ones are unconfirmed. Nothing was done. With `device`, that's the computer that asked and passes the answer on.",
         [
             StaticValueSpec::thing("target", "computer"),
+            StaticValueSpec::thing("device", "computer").optional(),
         ], |cause| {
             cause.with_value("target", target)
         };
@@ -402,9 +402,7 @@ define_causes! {
     unpaired_device_fault() => CONNECTION,
         "A device that isn't paired yet can't be used until something changes. The paired ones are fine.";
     unpaired_record_damaged() => DISK,
-        "The record of unpaired devices is damaged. Paired devices can't be brought back from a trust backup until it's repaired.";
-    unpaired_record_unreadable() => DISK,
-        "The record of unpaired devices can't be read. It's needed only if an older device list is ever put back.";
+        "The record of unpaired devices is damaged or can't be read. Everything else works, but paired devices can't be brought back from a trust backup until it's repaired.";
     vault_too_old() => UPDATE,
         "The vault is too old for this version of Connected Devices, so no device can connect. Update the vault.";
     words_wrong() => INPUT,
@@ -567,6 +565,14 @@ mod tests {
             assert_eq!(ended.code, expected, "{reason}");
             assert!(ended.started.is_none());
         }
+        for definition in &CAUSES.to_list().causes {
+            let takes_device = definition.values.iter().any(|value| value.name == "device");
+            let named = asked_by(
+                Cause::new(definition.code.clone(), definition.group.clone()),
+                target("studio", None),
+            );
+            assert_eq!(named.values.contains_key("device"), takes_device);
+        }
         let disabled = for_wire_code(
             "fed_remote_tools_off",
             None,
@@ -707,6 +713,16 @@ pub fn for_wire_code(
     };
     cause.check().ok()?;
     Some(cause)
+}
+
+/// Names the computer that isn't allowed to do something. The reasons speak of "this device", and
+/// that's the one that shows them only if it asked itself. A phone can also get the reason from
+/// a computer that asked another one.
+pub fn asked_by(cause: Cause, device: Value) -> Cause {
+    match cause.code.as_str() {
+        "not_allowed_there" | "too_many_unconfirmed" => cause.with_value("device", device),
+        _ => cause,
+    }
 }
 
 /// Use the fingerprint while pairing: the machine ID is still the other

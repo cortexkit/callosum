@@ -1204,15 +1204,15 @@ them only if there is no other reason. The sentences are:
   don't want to keep. It keeps your settings and data. The reason clears an hour after
   the last time. See "Move to a new computer".
 - **The account signing key does not match the saved key** (failing). Your account
-  presents another key than the one this computer knows. If you didn't reset the
-  account, stop and ask for help. If you did, run `ck callosum join accept-new-key`,
-  then `ck account login --pair`. If the first command says that this computer is
-  still signed in, run `ck account login --pair` first. It ends with a message about
-  the changed key, and then both commands work in this order.
+  presents another key than the one this computer knows. An account's key never changes
+  by itself, so somebody may be in between. Don't sign in on this computer, and ask for
+  help at [cortexkit.io/support](https://cortexkit.io/support). Run
+  `ck callosum join accept-new-key` only if you're told to there.
 - **A paired device last saw newer keys for this computer.** A paired device
   has seen a newer key for this computer than the one it has now. This usually
-  means the computer was restored from an older backup. Until it's resolved,
-  this computer doesn't send the older key to that device.
+  means the computer was restored from an older backup. Until then this computer
+  doesn't send its older key to that device, so what is sealed for this computer may
+  not arrive from there. Unpair the two, then pair them again.
 - **Message bus unreachable for N minutes.** Connected Devices couldn't publish
   device removals to Message Bus for at least a minute. Check that Message Bus
   is running. The reason clears after the next successful publish.
