@@ -673,6 +673,9 @@ fn retire_roster_entry(
                     super::introduce::mark_tx(&transaction, peer_pubkey_hex, now_unix_ms())
                         .map_err(store_error)?;
                 }
+                let now = now_unix_ms();
+                super::unpaired_devices::remember_tx(&transaction, peer_pubkey_hex, now, now)
+                    .map_err(store_error)?;
                 delete_roster_row_tx(&transaction, Some(&mut journal), peer_pubkey_hex, expected)?;
                 RosterRetirementOutcome::Retired
             }
@@ -1002,6 +1005,7 @@ impl FedStore {
                     // take back a denied shared permission, and no other computer would.
                     let now = now_unix_ms();
                     let retired_ms = line["retired_at_ms"].as_u64().unwrap_or(now).min(now);
+                    super::unpaired_devices::remember_tx(tx, hex, retired_ms, now)?;
                     super::consent_key::delete_peer_keys(tx, hex, None, sql_integer(retired_ms)?)?;
                     delete_roster_row_tx(tx, None, hex, entry.roster_version).map_err(sql)?;
                     forget_ledgers_tx(tx, hex).map_err(sql)?;
@@ -1426,6 +1430,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
+        super::unpaired_devices::forget_tx(transaction, peer_pubkey_hex)
+            .map_err(|error| StoreError::Backend(format!("forget the prior unpairing: {error}")))?;
         // The person paired this device again, so a restore no longer holds it.
         release_repaired_device_tx(transaction, peer_pubkey_hex).map_err(|error| {
             StoreError::Backend(format!("release a re-paired restored device: {error}"))

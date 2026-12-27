@@ -196,6 +196,56 @@ async fn reload_devices(instance: &Instance) {
     .unwrap();
 }
 
+async fn phone_status(instance: &Instance, phone: &Arc<DeviceKeypair>) -> LinkStatus {
+    let computer = instance.shared.keypair.public();
+    let store = Arc::new(MemoryStore::new());
+    store.pin_peer(computer).unwrap();
+    let library = Arc::new(ClientCoordinator::new(store));
+    let mut config = LeafDialConfig::new(phone.clone(), "phone".into(), computer);
+    config.direct = vec![instance.address.to_string()].into();
+    let link = library.reconnect_leaf(config).unwrap();
+    let status = next(&link, &LinkStatus::Connecting).await;
+    link.shutdown().await;
+    status
+}
+
+#[tokio::test]
+async fn offline_phone_hears_unpair_before_hello_and_after_module_restart() {
+    let root = temp_dir("offline-phone-unpair");
+    let path = root.join("store.db");
+    let computer = Arc::new(DeviceKeypair::generate().unwrap());
+    let phone = Arc::new(DeviceKeypair::generate().unwrap());
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    pair_device(&path, computer.public(), phone.public(), DeviceClass::Phone);
+    let start = |store: Arc<FedStore>| {
+        let profile = configured(&store, computer.public());
+        Instance::managed(Shared::for_test(computer.clone(), profile, store, &root))
+    };
+    let instance = start(store.clone()).await;
+    assert_eq!(phone_status(&instance, &phone).await, LinkStatus::Connected);
+
+    // phone_status has stopped the phone's connection before the operator runs unpair.
+    unpair(&instance, &path, phone.public()).await;
+    let removed = LinkStatus::Away(AwayReason::RemovedByComputer);
+    assert_eq!(phone_status(&instance, &phone).await, removed);
+    instance.stop(&[]).await;
+    drop(store);
+
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    assert!(store.unpaired_device_candidates().is_empty());
+    let instance = start(store.clone()).await;
+    assert_eq!(phone_status(&instance, &phone).await, removed);
+
+    pair_device(&path, computer.public(), phone.public(), DeviceClass::Phone);
+    reload_devices(&instance).await;
+    instance.control.refresh_roster_from_store().await;
+    assert!(!store.unpaired_device_candidates().contains(&phone.public()));
+    assert_eq!(phone_status(&instance, &phone).await, LinkStatus::Connected);
+    instance.stop(&[]).await;
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn a_managed_startup_computer_gets_no_message_two_after_unpairing() {
     let root = temp_dir("computer-unpair-pin");

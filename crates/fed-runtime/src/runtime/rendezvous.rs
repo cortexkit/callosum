@@ -307,6 +307,7 @@ impl AcceptRouter {
                 grant_publisher,
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::default(),
+                unpaired_goodbye_logs: StdMutex::default(),
                 transient_tombstones: StdMutex::new(HashMap::new()),
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
@@ -4249,6 +4250,13 @@ impl RendezvousRuntime {
         #[cfg(test)]
         Self::roster_refresh_passes(1);
         let refreshed = run_supervised_blocking(&self.shared, "roster batch refresh", move || {
+            if let Err(error) = runtime
+                .shared
+                .store
+                .refresh_unpaired_devices(unix_now_ms())
+            {
+                tracing::debug!(target: "runtime", %error, "could not refresh the unpaired device list with the roster");
+            }
             let loaded = runtime.shared.roster.entries();
             let entries = runtime.shared.store.roster_entries()?;
             let durable_pubkeys = entries

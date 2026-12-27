@@ -40,7 +40,11 @@ fn replacement_id_is_pinned_and_opaque_shaped() {
 fn replacement_copy_start_uses_local_counts_and_seeds_an_older_row() {
     let dir = TestDir::new("replacement-copy");
     let descriptor = trust_store_descriptor(&dir.join("store.db"));
-    let old = MarkedChain::new(&MIGRATIONS[..MIGRATIONS.len() - 1], &[]);
+    let before = MIGRATIONS
+        .iter()
+        .position(|step| step.version == SAME_KEY_REPLACEMENT_SCHEMA)
+        .unwrap();
+    let old = MarkedChain::new(&MIGRATIONS[..before], &[]);
     let sqlite = open_sqlite(&descriptor).unwrap();
     sqlite.migrate_marked("fed", old).unwrap();
     sqlite.with_conn(|conn| conn.execute(

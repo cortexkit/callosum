@@ -71,6 +71,28 @@ async fn dial(rig: &Rig) -> Result<OriginSession, LeafSessionError> {
     rig.client.dial_leaf(&rig.config).await
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_routed_goodbye_before_hello_reports_removal_by_the_computer() {
+    let mut rig = rig(&[(ROUTED[0], Site::Computer)]);
+    let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    let (mut stream, mut noise) = rig.authenticate().await;
+    fed_core::session::send_bye_bounded(
+        &mut stream,
+        &mut noise,
+        fed_core::session::RECIPIENT_TOMBSTONED_BYE,
+        "",
+    )
+    .await
+    .unwrap();
+    drop(stream);
+    assert_eq!(
+        timeout(GUARD, link.wait_for_status_change(&LinkStatus::Connecting))
+            .await
+            .unwrap(),
+        LinkStatus::Away(AwayReason::RemovedByComputer),
+    );
+}
+
 /// Refuse the next relay request, and return how long after `start` it came.
 async fn refuse_relay(requests: &mut RelayControlReceiver, start: Instant) -> u128 {
     let request = timeout(GUARD, requests.recv()).await.unwrap().unwrap();

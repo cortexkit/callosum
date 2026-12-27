@@ -136,6 +136,8 @@ pub use shared_permissions::CATCHING_UP_AFTER_RETURN;
 pub use shared_permissions::{ConnectedHub, HubOwner, ReturnDecision, SharedStanding};
 pub(crate) use shared_permissions::{DEVICE_LIST_IS_WHOLE, OUTSIDE_SHARED_PERMISSIONS};
 
+#[path = "store/unpaired_devices.rs"]
+mod unpaired_devices;
 #[path = "store/waiting_notices.rs"]
 mod waiting_notices;
 
@@ -196,6 +198,7 @@ const UNPAIRED_COMPUTERS_SCHEMA: u32 = 116;
 const REPLACEMENT_SCHEMA: u32 = 117;
 const FIRST_MARKED_SCHEMA: u32 = 118;
 const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
+const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -622,6 +625,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "rdv_device_notice_seen",
     "rdv_pairing_windows",
     "rdv_pairing_ceremonies",
+    // A goodbye at the next dial belongs only to the computer that unpaired it.
+    "unpaired_devices",
     "rdv_relay_attempts",
     "wan_reachability_verdicts",
     // These local key IDs describe vault contents, not exported trust.
@@ -1808,6 +1813,7 @@ pub struct FedStore {
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,
     pub management_signals: crate::management_watch::Signals,
+    unpaired_devices: unpaired_devices::Snapshot,
     vault_group: shared_permissions::VaultGroup,
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
     share: ShareStoreState,
