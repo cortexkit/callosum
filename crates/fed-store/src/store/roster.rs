@@ -46,20 +46,19 @@ pub enum StoredPairingProof {
     Accepted(PairingProof),
 }
 
-fn pairing_roster_identity(
+pub(super) fn pairing_roster_identity(
     conn: &rusqlite::Connection,
     key: PublicKey,
 ) -> rusqlite::Result<(u64, Option<String>)> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT ceremony_counter, peer_machine_id FROM roster WHERE peer_pubkey_hex = ?1",
-        [key.to_hex()],
-        |row| {
-            Ok((
-                nonnegative_i64(row.get(0)?, "ceremony_counter")?,
-                row.get(1)?,
-            ))
-        },
-    )
+    )?
+    .query_row([key.to_hex()], |row| {
+        Ok((
+            nonnegative_i64(row.get(0)?, "ceremony_counter")?,
+            row.get(1)?,
+        ))
+    })
 }
 
 fn account_fact(read: rusqlite::Result<bool>) -> Option<bool> {

@@ -1,0 +1,178 @@
+{
+  "cases": [
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "could not read the account device list"
+      },
+      "id": "store_unavailable",
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ck",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "callosum.account_devices_read requires a direct caller"
+      },
+      "id": "caller_checked_before_params",
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {
+          "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "callosum.account_devices_read requires empty object params"
+      },
+      "id": "bad_params",
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {
+          "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAW"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_ready",
+        "detail": {
+          "reason": "not_in_account"
+        },
+        "message": "this computer isn't in your CortexKit account yet; add it first with ck account login --pair"
+      },
+      "id": "not_signed_in",
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_ready",
+        "detail": {
+          "reason": "no_device_list"
+        },
+        "message": "Connected Devices hasn't read your account's device list yet; check the internet connection and try again in a moment"
+      },
+      "id": "no_verified_list",
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cached_list",
+      "reply": {
+        "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "devices": [
+          {
+            "account_device": "2424242424242424242424242424242424242424242424242424242424242424",
+            "kind": "computer",
+            "machine_id": "44444444444444444444444444444444",
+            "name": "Studio",
+            "platform": "macos",
+            "this_computer": false
+          },
+          {
+            "account_device": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254",
+            "kind": "computer",
+            "machine_id": "33333333333333333333333333333333",
+            "name": "Spare",
+            "platform": "linux",
+            "this_computer": true
+          },
+          {
+            "account_device": "4242424242424242424242424242424242424242424242424242424242424242",
+            "kind": "other",
+            "this_computer": false
+          },
+          {
+            "account_device": "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f",
+            "kind": "other",
+            "name": "Pocket",
+            "platform": "ios",
+            "this_computer": false
+          }
+        ],
+        "live": false
+      },
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "live_list",
+      "reply": {
+        "account_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "as_of_ms": 1798330000000,
+        "devices": [
+          {
+            "account_device": "2424242424242424242424242424242424242424242424242424242424242424",
+            "kind": "computer",
+            "last_seen_ms": 1798000000000,
+            "machine_id": "44444444444444444444444444444444",
+            "name": "Studio",
+            "online": false,
+            "platform": "macos",
+            "this_computer": false
+          },
+          {
+            "account_device": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254",
+            "kind": "computer",
+            "machine_id": "33333333333333333333333333333333",
+            "name": "Spare",
+            "platform": "linux",
+            "this_computer": true
+          },
+          {
+            "account_device": "4242424242424242424242424242424242424242424242424242424242424242",
+            "kind": "other",
+            "this_computer": false
+          },
+          {
+            "account_device": "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f",
+            "kind": "other",
+            "name": "Pocket",
+            "online": true,
+            "platform": "ios",
+            "this_computer": false
+          }
+        ],
+        "live": true
+      },
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "error": {
+        "code": "fed_not_ready",
+        "detail": {
+          "reason": "no_device_list"
+        },
+        "message": "Connected Devices hasn't read your account's device list yet; check the internet connection and try again in a moment"
+      },
+      "id": "previous_accounts_list",
+      "request": {
+        "method": "callosum.account_devices_read",
+        "params": {}
+      }
+    }
+  ],
+  "version": "account-devices-v1"
+}

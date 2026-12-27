@@ -25,6 +25,8 @@ fn read_account_devices(
         return Ok(crate::store::RegistryAccountDeviceList {
             signed_in: false,
             synced: false,
+            binding: None,
+            account_id: None,
             devices: Vec::new(),
         });
     };

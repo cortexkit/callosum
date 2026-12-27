@@ -9,6 +9,9 @@ pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
 
 /// Local management operation that reads the enrolled CortexKit account id.
 pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
+/// Local management query reading the current account's signed device list.
+pub const ACCOUNT_DEVICES_READ_OPERATION: &str = "callosum.account_devices_read";
+pub mod account_devices_read;
 /// Local management operation that changes this computer's registry name.
 pub const RENAME_OPERATION: &str = "callosum.rename";
 pub const ACCOUNT_PIN_READ_OPERATION: &str = "callosum.account_pin_read";

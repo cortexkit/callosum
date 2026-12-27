@@ -123,6 +123,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::runtime::device_access::RESET,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
+    crate::ACCOUNT_DEVICES_READ_OPERATION,
     crate::computers_read::OPERATION,
     crate::fleet_carrier::KEYBOOK_READ,
     crate::fleet_carrier::KEYBOOK_WATCH,

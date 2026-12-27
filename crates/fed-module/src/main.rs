@@ -507,6 +507,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: fed_module::ACCOUNT_DEVICES_READ_OPERATION.into(),
+                    description: Some("Reads the current account's signed device list; direct caller only, local only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: ACCOUNT_PIN_READ_OPERATION.to_string(),
                     description: Some("Reads this computer's enrollment pins; reserved:ckbus only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -2110,15 +2115,28 @@ impl ModuleHandler for FedModuleHandler {
             .store
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .filter(|_| self.state.health.identity_ready());
-        let Some(store) = store else {
-            // The store is not ready, so no operation runs; still name the
-            // attempted operation when the body decodes, so the log shows
-            // what the caller tried to reach.
-            let operation = LocalManagementRequest::decode(&body)
-                .map(|request| request.method)
-                .unwrap_or_else(|_| "unknown".into());
+            .clone();
+        let Some(store) = store.clone().filter(|_| self.state.health.identity_ready()) else {
+            // The account inventory only needs the store, not a running identity
+            // or pairing runtime. Its caller and params are checked even before
+            // the store opens. Other calls still report their attempted operation.
+            let operation = match LocalManagementRequest::decode(&body) {
+                Ok(request) if request.method == fed_module::ACCOUNT_DEVICES_READ_OPERATION => {
+                    finish!(
+                        request.method,
+                        fed_module::account_devices_read::handle_value(
+                            store,
+                            &self.state.health,
+                            caller.as_ref(),
+                            &request.value,
+                            fed_module::pairing_qr::system_computer_name,
+                        )
+                        .await
+                    );
+                }
+                Ok(request) => request.method,
+                Err(_) => "unknown".into(),
+            };
             finish!(
                 operation,
                 HandlerOutcome::Error {
@@ -2300,6 +2318,16 @@ impl ModuleHandler for FedModuleHandler {
                     .await
             }
             "fed.effect_status" => local_effect_status(store, request.value).await,
+            fed_module::ACCOUNT_DEVICES_READ_OPERATION => {
+                fed_module::account_devices_read::handle_value(
+                    Some(store),
+                    &self.state.health,
+                    caller.as_ref(),
+                    &request.value,
+                    fed_module::pairing_qr::system_computer_name,
+                )
+                .await
+            }
             IDENTITY_READ_OPERATION => {
                 let keypair = self
                     .state
@@ -3783,6 +3811,9 @@ mod serve_supervision;
 #[cfg(test)]
 #[path = "replacement_vectors_tests.rs"]
 mod replacement_vectors_tests;
+
+#[cfg(test)]
+mod account_devices_vectors_tests;
 
 #[cfg(test)]
 mod tests {
