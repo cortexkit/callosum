@@ -1577,7 +1577,7 @@ except for these management operations for roster phones and apps:
 `connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
 `manage.set_plan`, `manage.set_charge_basis`, `manage.clear_condition`,
 `manage.revoke_grant`, `manage.sync_resolve`, `manage.set_this_computer_only`,
-`manage.secret_set_this_computer_only`, and `push.secrets_read`. Phones
+`manage.secret_set_this_computer_only`, `manage.secret_edit` and `push.secrets_read`. Phones
 deposit sealed secrets and post signed approvals straight to the vault, ask any
 vault which computer holds the account's secrets, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
@@ -1585,11 +1585,11 @@ seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add
 a key typed on the phone (add only: never read, replace or delete), and, from
 the Sign-ins and keys page, list a computer's sign-ins and keys and change one
-there. An app does the same, except for the three operations below. With `push.secrets_read` a phone reads its own secrets for opening alerts
+there. An app does the same, except for the four operations below. With `push.secrets_read` a phone reads its own secrets for opening alerts
 (push-wire §7.3). It is refused with `fed_link_not_quantum_safe`, before the vault
 sees it, on a session whose hellos didn't carry the second key exchange (§3.11).
-`connect.describe`, `key.deposit` and `push.secrets_read` are for phones only; apps
-never get them. The vault itself refuses a phone's `manage.*` change unless the
+`connect.describe`, `key.deposit`, `manage.secret_edit` and `push.secrets_read` are for
+phones only; apps never get them. The vault itself refuses a phone's `manage.*` change unless the
 route carries `build_class: production` (release-build proof, §3.6.1). An app has no
 such proof. A vault that offers `manage-desktop/v1` instead has the person verify it's
 them on that desktop for each `manage.*` change; an older one refuses.

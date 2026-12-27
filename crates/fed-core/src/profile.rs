@@ -98,14 +98,20 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "manage.sync_resolve",
     "manage.set_this_computer_only",
     "manage.secret_set_this_computer_only",
+    "manage.secret_edit",
     "push.secrets_read",
 ];
 
 /// The part of [`PHONE_VAULT_OPERATIONS`] that phones may call but desktop apps
-/// may not: the package review happens on a phone, and the secrets are those that
-/// a phone opens its own alerts with.
-pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] =
-    &["connect.describe", "key.deposit", "push.secrets_read"];
+/// may not: the package review happens on a phone, a saved key is edited on its own
+/// computer or on a phone, and the secrets are those that a phone opens its own
+/// alerts with.
+pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &[
+    "connect.describe",
+    "key.deposit",
+    "manage.secret_edit",
+    "push.secrets_read",
+];
 
 /// The vault operation whose reply must stay closed to somebody who records the
 /// session and breaks X25519 later. It is refused with
@@ -2104,6 +2110,7 @@ mod tests {
                 "manage.sync_resolve",
                 "manage.set_this_computer_only",
                 "manage.secret_set_this_computer_only",
+                "manage.secret_edit",
                 "push.secrets_read",
             ]
         );
