@@ -2850,7 +2850,7 @@ federated, even if a permission group lists them.
 
 Setting a class is NULL-only and asks `Set "<name>" as a <class>?`. Moving a
 device with a verified pairing to a group that adds operations asks `Give "<name>" access to
-<n> more operations?`. Assigning a group for future remote pairings asks when
+<n> more operations?` (or `1 more operation?`). Assigning a group for future remote pairings asks when
 it adds operations compared with the previous group. Exposure and sharing are
 counted separately. Adding an entry to a group used by devices with verified pairings or
 selected for future remote pairings asks `Give the "<group>" group 1 more

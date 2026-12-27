@@ -115,12 +115,21 @@ fn class_question(name: &str, class: DeviceClass) -> Question {
     })
 }
 
+fn operations(count: usize) -> &'static str {
+    if count == 1 {
+        "operation"
+    } else {
+        "operations"
+    }
+}
+
 fn profile_question(name: &str, count: usize) -> Question {
+    let operations = operations(count);
     confirmation::fit_prompt(&[name], |names| {
         let name = &names[0];
         Question::new(
             "give_device_more_operations",
-            format!("Give \"{name}\" access to {count} more operations?"),
+            format!("Give \"{name}\" access to {count} more {operations}?"),
             [
                 ("device", Word::name(name)),
                 ("count", Word::count(count as u64)),
@@ -130,15 +139,11 @@ fn profile_question(name: &str, count: usize) -> Question {
 }
 
 fn future_profile_question(group: &str, class: &str, devices: &str, count: usize) -> Question {
-    let operation = if count == 1 {
-        "operation"
-    } else {
-        "operations"
-    };
+    let operations = operations(count);
     confirmation::fit_prompt(&[group], |names| {
         let group = &names[0];
         Question::new("give_future_devices_more_operations",
-            format!("Give {devices} that another computer adds {count} more {operation} with the \"{group}\" group?"), [
+            format!("Give {devices} that another computer adds {count} more {operations} with the \"{group}\" group?"), [
                 ("class", Word::choice(class)), ("count", Word::count(count as u64)), ("group", Word::name(group)),
             ])
     })

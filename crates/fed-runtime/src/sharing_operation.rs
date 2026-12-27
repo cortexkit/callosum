@@ -200,10 +200,15 @@ pub(crate) fn sharing_question(
     count: usize,
 ) -> crate::trust_confirmation::Question {
     use cortexkit_causes::Value as Word;
+    let operations = if count == 1 {
+        "operation"
+    } else {
+        "operations"
+    };
     crate::trust_confirmation::fit_prompt(&[name, label], |names| {
         let (computer, label) = (&names[0], &names[1]);
         crate::trust_confirmation::Question::new("allow_sharing_switch",
-            format!("Allow \"{computer}\" ({fingerprint}) on this computer: {label} ({count} operations)?"), [
+            format!("Allow \"{computer}\" ({fingerprint}) on this computer: {label} ({count} {operations})?"), [
                 ("target", Word::name(computer)), ("key", Word::name(fingerprint)),
                 ("switch", Word::name(label)), ("count", Word::count(count as u64)),
             ])

@@ -31,7 +31,10 @@ allow_named_computer_to_add_devices = May "{ $target }" ({ $key }) add new { $ki
     [computers] Computers then share like ones you pair by hand.
    *[phones] They can then confirm things here.
     }
-allow_sharing_switch = Allow "{ $target }" ({ $key }) on this computer: { $switch } ({ $count } operations)?
+allow_sharing_switch = Allow "{ $target }" ({ $key }) on this computer: { $switch } ({ $count } { $count ->
+        [one] operation
+       *[other] operations
+    })?
 allow_unnamed_computer_to_add_devices = May the computer with key { $key } { $devices ->
     [none] add other computers here?{ $computers ->
         [yes] { " " }They share like one you pair by hand.
@@ -61,7 +64,10 @@ confirm_pairing_with_other_computer = Does "{ $device }" ({ $platform ->
     [phone] standard phone access? To use sign-ins and keys, it needs a confirmation on
    *[app] standard desktop app access? To use sign-ins and keys, it may need a confirmation on
     } "{ $target }".
-give_device_more_operations = Give "{ $device }" access to { $count } more operations?
+give_device_more_operations = Give "{ $device }" access to { $count } more { $count ->
+    [one] operation
+   *[other] operations
+    }?
 give_future_devices_more_operations = Give { $class ->
     [phone] phones
    *[app] desktop apps
