@@ -442,16 +442,21 @@ async fn qr_grant_records_the_operator_declared_app_class() {
 #[tokio::test]
 async fn remembered_direct_goodbyes_obey_the_first_message_budget_and_tombstones() {
     let fixture = Fixture::new();
-    let phone = Arc::new(DeviceKeypair::generate().unwrap());
+    let computer = Arc::new(DeviceKeypair::generate().unwrap());
     let never_paired = Arc::new(DeviceKeypair::generate().unwrap());
-    rdv_cli_begin_pairing_ceremony(&fixture.path, phone.public(), now_ms() + 60_000).unwrap();
+    rdv_cli_begin_pairing_ceremony(&fixture.path, computer.public(), now_ms() + 60_000).unwrap();
     assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(&fixture.path, phone.public(), None, "phone")
-            .unwrap(),
+        rdv_cli_confirm_pairing_ceremony_for_device(
+            &fixture.path,
+            computer.public(),
+            None,
+            "computer"
+        )
+        .unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
     assert_eq!(
-        rdv_cli_unpair_device(&fixture.path, phone.public()).unwrap(),
+        rdv_cli_unpair_device(&fixture.path, computer.public()).unwrap(),
         RosterRetirementOutcome::Retired
     );
 
@@ -478,7 +483,7 @@ async fn remembered_direct_goodbyes_obey_the_first_message_budget_and_tombstones
     };
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
     for _ in 0..MSG1_RATE_BURST {
-        let (mut socket, result) = dial(addr, phone.clone()).await;
+        let (mut socket, result) = dial(addr, computer.clone()).await;
         let mut noise = result.unwrap();
         let mut plain = Vec::new();
         timeout(
@@ -504,25 +509,25 @@ async fn remembered_direct_goodbyes_obey_the_first_message_budget_and_tombstones
             0
         );
     }
-    no_message_two(dial(addr, phone.clone()).await.1);
+    no_message_two(dial(addr, computer.clone()).await.1);
     shutdown.cancel();
     task.await.unwrap();
 
     // A fresh listener has its full message budget, so neither of these failures is rate limiting.
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
-    assert!(dial(addr, phone.clone()).await.1.is_ok());
+    assert!(dial(addr, computer.clone()).await.1.is_ok());
     no_message_two(dial(addr, never_paired).await.1);
     fixture
         .store
         .rdv_append_tombstone(&LocalTombstoneRecord {
-            x25519_pubkey_hex: phone.public().to_hex(),
+            x25519_pubkey_hex: computer.public().to_hex(),
             enrollment_id: "old".into(),
             generation: DecimalString::from(1),
             supersession_generation: None,
             issued_at_ms: DecimalString::from(1),
         })
         .unwrap();
-    no_message_two(dial(addr, phone).await.1);
+    no_message_two(dial(addr, computer).await.1);
     shutdown.cancel();
     task.await.unwrap();
 }

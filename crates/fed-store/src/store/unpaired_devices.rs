@@ -38,7 +38,7 @@ pub(super) fn remember_tx(
     conn.execute(
         "INSERT OR REPLACE INTO unpaired_devices (peer_pubkey_hex, unpaired_at_ms)
          SELECT peer_pubkey_hex, ?2 FROM roster WHERE peer_pubkey_hex = ?1
-           AND device_class IN ('phone', 'sim', 'app') AND provenance = ?3
+           AND device_class IN ('computer', 'phone', 'sim', 'app') AND provenance = ?3
            AND NOT EXISTS (SELECT 1 FROM rdv_tombstones WHERE x25519_pubkey_hex = ?1)",
         rusqlite::params![peer_hex, sql_integer(retired_at)?, paired_here()],
     )?;
@@ -101,7 +101,7 @@ impl FedStore {
                     "SELECT peer_pubkey_hex FROM unpaired_devices
                  UNION
                  SELECT peer_pubkey_hex FROM roster WHERE gone_from_account = 1
-                   AND device_class IN ('phone', 'sim', 'app') AND provenance = ?1",
+                    AND device_class IN ('computer', 'phone', 'sim', 'app') AND provenance = ?1",
                 )?
                 .query_map([paired_here()], |row| {
                     PublicKey::from_hex(&row.get::<_, String>(0)?)
@@ -130,7 +130,7 @@ impl FedStore {
                   AND NOT EXISTS (SELECT 1 FROM remote_pair_windows WHERE device = ?1
                       AND dead = 0 AND consumed = 0 AND deadline_ms > ?3)
                   AND (EXISTS (SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1
-                          AND gone_from_account = 1 AND device_class IN ('phone', 'sim', 'app')
+                           AND gone_from_account = 1 AND device_class IN ('computer', 'phone', 'sim', 'app')
                           AND provenance = ?5)
                        OR (EXISTS (SELECT 1 FROM unpaired_devices WHERE peer_pubkey_hex = ?1
                                       AND unpaired_at_ms >= ?2)

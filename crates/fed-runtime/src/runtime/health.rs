@@ -281,6 +281,7 @@ impl PeerHealthEntry {
         Self {
             computer: false,
             transport_fault: None,
+            unpaired_there: false,
             away_since_ms: None,
             name: name.to_owned(),
             registry_renamed: false,
@@ -648,20 +649,40 @@ impl HealthState {
         self.note_session_end_for_peer(peer, reason);
     }
 
-    /// Remember that the device's session ended in a fault. It stays until the
-    /// next good session, because a later attempt that only waits proves
-    /// nothing. An ordinary end changes nothing, and neither does the end of a
-    /// session with a device that no longer counts as paired.
+    /// Remember a refusal of our pairing separately from a broken connection.
+    /// A later dial cannot say that the other computer accepts us again.
     pub(super) fn note_session_end_for_peer(&self, peer: PublicKey, reason: &CloseReason) {
         if !session_end_is_fault(reason) {
             return;
         }
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer) {
-            if !entry.tunnel.forgets_faults() {
+            if entry.computer
+                && matches!(reason, CloseReason::PeerBye { code } if code == RECIPIENT_TOMBSTONED_BYE)
+                && !matches!(entry.tunnel, TunnelState::Unpaired)
+                && entry.tunnel.standing() != Standing::Removed
+            {
+                if !std::mem::replace(&mut entry.unpaired_there, true) {
+                    tracing::info!(target: "runtime", peer_id = %peer.fingerprint(), name = %entry.name,
+                        "a paired computer no longer accepts this one; pair them again");
+                }
+                entry.transport_fault = None;
+            } else if !entry.unpaired_there && !entry.tunnel.forgets_faults() {
                 entry.transport_fault = Some(session_end_label(reason));
             }
         }
+    }
+
+    pub(super) fn unpaired_there(&self, peer: PublicKey) -> bool {
+        crate::lock_poison::lock(&self.peers)
+            .get(&peer)
+            .is_some_and(|entry| entry.unpaired_there)
+    }
+
+    pub(super) fn clear_unpaired_there(&self, peer: PublicKey) -> bool {
+        crate::lock_poison::lock(&self.peers)
+            .get_mut(&peer)
+            .is_some_and(|entry| std::mem::take(&mut entry.unpaired_there))
     }
 
     pub(super) fn set_computer_for_peer(&self, peer: PublicKey, name: &str, computer: bool) {
@@ -844,6 +865,10 @@ impl HealthState {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let mut tunnel = TunnelState::from_label(tunnel.into());
         let computer = peers.get(&peer_key).is_some_and(|entry| entry.computer);
+        let unpaired_there = !matches!(tunnel, TunnelState::Established | TunnelState::Unpaired)
+            && peers
+                .get(&peer_key)
+                .is_some_and(|entry| entry.unpaired_there);
         let transport_fault = if tunnel.forgets_faults() {
             None
         } else {
@@ -928,6 +953,7 @@ impl HealthState {
             PeerHealthEntry {
                 computer,
                 transport_fault,
+                unpaired_there,
                 away_since_ms,
                 name,
                 registry_renamed,
@@ -2023,14 +2049,19 @@ impl HealthState {
         let mut down = 0;
         let mut paired = 0;
         let mut paired_down = 0;
-        let unpaired_label = session_end_label(&CloseReason::PeerBye {
-            code: RECIPIENT_TOMBSTONED_BYE.into(),
-        });
         let mut transport_fault = false;
         let mut unpaired_there = Vec::new();
         let mut catalog_refused = false;
         let mut changes_refused = false;
         for (key, peer) in peers.iter() {
+            if peer.unpaired_there {
+                // This pairing is still saved here, but retrying it is not a
+                // connection fault, regardless of what the latest dial saw.
+                total += 1;
+                paired += 1;
+                unpaired_there.push((key.fingerprint(), peer.name.clone()));
+                continue;
+            }
             let standing = peer.tunnel.standing();
             if standing == Standing::Removed {
                 continue;
@@ -2052,12 +2083,7 @@ impl HealthState {
                 paired += 1;
                 paired_down += usize::from(peer_down);
             }
-            // A person ended that pairing, or this computer left the account. Nothing is broken.
-            if peer.computer && peer.transport_fault.as_ref() == Some(&unpaired_label) {
-                unpaired_there.push((key.fingerprint(), peer.name.clone()));
-            } else {
-                transport_fault |= peer.transport_fault.is_some();
-            }
+            transport_fault |= peer.transport_fault.is_some();
             catalog_refused |= peer.catalog_refusal_reason.is_some();
             changes_refused |= peer
                 .ledger_capacity

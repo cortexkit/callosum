@@ -99,6 +99,11 @@ impl DialLegs {
             })) if code == "rate_limited" => {
                 return (Ok(None), Some(Duration::from_millis(retry_after_ms)));
             }
+            Err(error) if self.admission.unpaired_there() => {
+                tracing::debug!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
+                    name = %peer_name, %error, "could not get a relay grant for a peer");
+                return (Ok(None), None);
+            }
             Err(error) => {
                 tracing::warn!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
                     name = %peer_name, %error,
@@ -2001,7 +2006,8 @@ impl ConnectionManager {
                         }
                         // Failed outbound hellos exhaust their endpoint, not the
                         // entire sweep. Back off only when no candidate remains.
-                        return if outbound && self.dialable_candidates(set).is_empty() {
+                        return if outbound && (self.runtime.admission.unpaired_there()
+                            || self.dialable_candidates(set).is_empty()) {
                             DialAttempt::Backoff
                         } else {
                             DialAttempt::Retry
@@ -2185,7 +2191,10 @@ impl ConnectionManager {
             &mut self.relay_limit_logged,
             sweep.relay_retry_after.is_some(),
         );
-        if let Some(retry_after) = sweep.relay_retry_after.filter(|_| !logged) {
+        if let Some(retry_after) = sweep
+            .relay_retry_after
+            .filter(|_| !logged && !self.runtime.admission.unpaired_there())
+        {
             tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
                 name = %self.peer().name, retry_after_ms = retry_after.as_millis(),
                 "the rendezvous allows no more relays for now; the dialer waits as long as it says");
@@ -2248,7 +2257,10 @@ impl ConnectionManager {
         loop {
             let have_more_direct = !next_direct.is_empty();
             if direct.is_empty() && !have_more_direct && !relay_pending {
-                if relay_candidate.is_some() && relay_target.is_none() {
+                if relay_candidate.is_some()
+                    && relay_target.is_none()
+                    && !legs.admission.unpaired_there()
+                {
                     tracing::warn!(target: "runtime", peer_id = %legs.peer_key.fingerprint(),
                         name = %legs.peer_name,
                         "relay candidate of a peer cannot dial without rendezvous control");
@@ -2443,9 +2455,15 @@ impl ConnectionManager {
             }
             Err(error) => {
                 diagnostics.finish(Some(relay_attempt_failure(&error)));
-                tracing::warn!(target: "runtime", peer_id = %peer_key.fingerprint(),
-                    pipe_id = %ticket.grant().pipe_id, %error,
-                    "relay websocket dial to a peer failed");
+                if admission.is_some_and(|admission| admission.unpaired_there()) {
+                    tracing::debug!(target: "runtime", peer_id = %peer_key.fingerprint(),
+                        pipe_id = %ticket.grant().pipe_id, %error,
+                        "relay websocket dial to a peer failed");
+                } else {
+                    tracing::warn!(target: "runtime", peer_id = %peer_key.fingerprint(),
+                        pipe_id = %ticket.grant().pipe_id, %error,
+                        "relay websocket dial to a peer failed");
+                }
                 None
             }
         }
@@ -3504,6 +3522,13 @@ impl ConnectionManager {
                     self.note_came_online();
                 }
             }
+            PeerControl::PairingGranted => {
+                self.attempted_dial_endpoints.clear();
+                self.backoff = DIAL_BACKOFF_INITIAL;
+                self.refused_for_now.store(false, Ordering::Relaxed);
+                self.lost_in_activation.store(false, Ordering::Relaxed);
+                self.relay_retry_after = None;
+            }
             PeerControl::Woke => match active {
                 Some(session) => session.close_if_silent(),
                 None => self.note_came_online(),
@@ -3877,7 +3902,8 @@ impl ConnectionManager {
     /// not, it worked, and the next refusal starts with the shortest pause again.
     fn note_end_of_open_session(&self, ended: &CloseReason) {
         if matches!(ended, CloseReason::PeerBye { code }
-            if code == MACHINE_UNPROVEN_BYE || code == RECOVERY_INCOMPLETE_BYE)
+            if code == MACHINE_UNPROVEN_BYE || code == RECOVERY_INCOMPLETE_BYE
+                || (code == RECIPIENT_TOMBSTONED_BYE && self.link.admission.is_computer()))
         {
             self.pause_before_next_dial();
         } else {
@@ -3970,6 +3996,14 @@ impl ConnectionManager {
             .iter()
             .any(|(kind, _)| *kind == DirectCandidateKind::StaticProfile);
         self.attempted_dial_endpoints.clear();
+        if self.runtime.admission.unpaired_there() {
+            return self
+                .relay_retry_after
+                .take()
+                .map_or(TOMBSTONED_BACKOFF, |wait| {
+                    wait.clamp(TOMBSTONED_BACKOFF, RELAY_RETRY_AFTER_CAP)
+                });
+        }
         if let Some(retry_after) = self.relay_retry_after.take() {
             // The refusal says nothing about the peer, so its own pause doesn't
             // grow.

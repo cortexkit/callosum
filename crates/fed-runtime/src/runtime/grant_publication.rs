@@ -65,8 +65,9 @@ impl GrantPublisher {
         // The wait can overlap unpairing. Do not let a stale live grant, or
         // a publication timeout, turn a withdrawn grant into a wire success.
         let store = Arc::clone(store);
+        let current_runtime = runtime.clone();
         let verified = crate::blocking::run_blocking("check current pairing grant", move || {
-            if runtime.is_some_and(|runtime| runtime.router.transiently_tombstoned(peer))
+            if current_runtime.is_some_and(|runtime| runtime.router.transiently_tombstoned(peer))
                 || store.rdv_is_tombstoned(peer)?
             {
                 return Ok(false);
@@ -89,6 +90,16 @@ impl GrantPublisher {
                 tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), %error,
                     "a pairing is saved, but could not be read again; its device can use it once the store answers");
                 return GrantPublication::TimedOut;
+            }
+        }
+        if let Some(runtime) = runtime {
+            if runtime.shared.health.clear_unpaired_there(peer) {
+                let control = crate::lock_poison::lock(&runtime.peers)
+                    .get(&peer)
+                    .map(|entry| entry.control.clone());
+                if let Some(control) = control {
+                    control.send_terminal(PeerControl::PairingGranted);
+                }
             }
         }
         if published {

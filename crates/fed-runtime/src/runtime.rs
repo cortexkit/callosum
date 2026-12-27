@@ -744,6 +744,8 @@ pub struct PeerHealthEntry {
     computer: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     transport_fault: Option<String>,
+    #[serde(skip)]
+    unpaired_there: bool,
     pub away_since_ms: Option<u64>,
     /// The peer's display name; identity is carried by the public-key map key.
     pub name: String,
@@ -898,6 +900,8 @@ enum PeerControl {
     /// it had before. Ends a pause between two failed dials and resets the
     /// backoff. A running dial goes on; if it fails, no pause follows it.
     CameOnline,
+    /// A new pairing ends the retry pause for an earlier removal.
+    PairingGranted,
     /// This computer woke up. Closes a session whose peer was silent for too
     /// long, and otherwise acts like [`Self::CameOnline`].
     Woke,

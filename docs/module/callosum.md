@@ -1267,7 +1267,7 @@ them only if there is no other reason. The sentences are:
 - **A paired computer no longer accepts this one; pair them again** (`ok`). Somebody
   unpaired the two on the other computer, or this computer was removed from your account
   and has joined again. Nothing is broken, and it doesn't come back by itself. Pair them
-  again, or unpair the other computer here, too. `ck callosum devices` shows which one it is.
+  again, or unpair the other computer here, too. The Connected Devices log names the computer.
 - **Could not exchange shared feature lists with a paired device.** The lists
   of modules that two paired computers offer each other couldn't be exchanged,
   so some of that computer's modules may be missing here. The health details

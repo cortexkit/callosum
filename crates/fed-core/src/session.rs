@@ -1268,7 +1268,7 @@ pub async fn exchange_hello_announcing<S: AsyncRead + AsyncWrite + Unpin>(
         noise,
         ours,
         encode_hello(ours, announce),
-        PeerRequirement::Nothing,
+        PeerRequirement::Ordinary,
     )
     .await
 }
@@ -1300,7 +1300,7 @@ pub async fn exchange_leaf_bridge_hello<S: AsyncRead + AsyncWrite + Unpin>(
         noise,
         ours,
         encode_leaf_bridge_hello(ours, bridge_id),
-        PeerRequirement::Nothing,
+        PeerRequirement::LeafBridge,
     )
     .await
 }
