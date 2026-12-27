@@ -172,7 +172,10 @@ impl Laptop {
             &json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION, "params": params}),
             route.map(|ended| AppRoute::new(ROUTE, ended)),
             |question| {
-                self.questions.lock().unwrap().push(question);
+                self.questions
+                    .lock()
+                    .unwrap()
+                    .push(question.english().to_owned());
                 ready(yes)
             },
             pending(),

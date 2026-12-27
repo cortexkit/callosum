@@ -166,7 +166,7 @@ pub async fn handle(
                         return Err(OperatorConfirmError::OperationInvalid);
                     };
                     handle
-                        .confirm_enrollment(&summary, &ctx.route_handle())
+                        .confirm_enrollment(summary.english(), &ctx.route_handle())
                         .await
                 },
                 handle.map(|handle| (handle, ctx.route_handle())),
@@ -249,7 +249,7 @@ pub(crate) async fn open<F, Fut>(
     ended: impl std::future::Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
     let route_ended = app_route.as_ref().map(|route| route.ended().clone());
@@ -304,7 +304,7 @@ where
     let review = if kept.is_some() {
         // Nobody is asked, so no text has to fit.
         None
-    } else if summary.chars().count() > MAX_PROMPT_CHARS {
+    } else if summary.english().chars().count() > MAX_PROMPT_CHARS {
         let too_long = || crate::sharing::error("fed_prompt_too_long", PROMPT_TOO_LONG_MESSAGE);
         let Some((handle, route)) =
             reviewer.filter(|(handle, _)| handle.supports_operator_review())
@@ -411,11 +411,15 @@ async fn finish_prompt(
 async fn confirm_review(
     handle: &ModuleHandle,
     route: &RouteHandle,
-    review: OperatorReview,
+    (title, sections): (
+        trust_confirmation::Question,
+        Vec<subc_protocol::operator_review::OperatorReviewSection>,
+    ),
 ) -> Result<(), OperatorConfirmError> {
     // No operation name: the daemon then applies the rules it has for pairing.
     // It always asks the person, and at the Locked safety level it refuses a
     // request that didn't come from the Alfonso app.
+    let review = OperatorReview::new(title.english(), sections);
     match handle.confirm_operator_review(review, route, None).await {
         Ok(_) => Ok(()),
         Err(OperatorReviewError::Refused { code, .. }) => {

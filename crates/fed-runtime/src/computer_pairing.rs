@@ -566,19 +566,20 @@ enum AlsoAllows {
 /// The other computer is also introduced to this computer's `others`. The
 /// question says how many they are if there's room for it beside everything
 /// above and the whole name.
-fn question(name: &str, fingerprint: &str, code: &str, also: AlsoAllows, others: usize) -> String {
-    let comes_along = match others {
-        0 => String::new(),
-        1 => "It's then also paired with your other computer. ".to_owned(),
-        others => format!("It's then also paired with your {others} other computers. "),
-    };
-    let whole = question_text(name, fingerprint, code, also, &comes_along);
-    if whole.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS {
+fn question(
+    name: &str,
+    fingerprint: &str,
+    code: &str,
+    also: AlsoAllows,
+    others: usize,
+) -> crate::trust_confirmation::Question {
+    let whole = question_text(name, fingerprint, code, also, others);
+    if whole.english().chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS {
         return whole;
     }
     // Only the name is shortened if the text would exceed the daemon's limit.
     crate::trust_confirmation::fit_prompt(&[name], |names| {
-        question_text(&names[0], fingerprint, code, also, "")
+        question_text(&names[0], fingerprint, code, also, 0)
     })
 }
 
@@ -587,20 +588,23 @@ fn question_text(
     fingerprint: &str,
     code: &str,
     also: AlsoAllows,
-    comes_along: &str,
-) -> String {
-    let with = format!(
-        "with \"{name}\" (key {} {})?",
-        &fingerprint[..4],
-        &fingerprint[4..8],
-    );
+    others: usize,
+) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
+    let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+    let with = format!("with \"{name}\" (key {key})?");
+    let comes_along = match others {
+        0 => String::new(),
+        1 => "It's then also paired with your other computer. ".to_owned(),
+        others => format!("It's then also paired with your {others} other computers. "),
+    };
     let digits = format!("{comes_along}Only if both computers show the code {code}.");
     let short_digits = format!("{comes_along}Only if both show {code}.");
-    match also {
-        AlsoAllows::Nothing => format!("Pair this computer {with} {digits}"),
-        AlsoAllows::AddingDevices => format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. {short_digits}"),
-        AlsoAllows::AddingDevicesAndComputers => format!("Pair this computer {with} It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. {short_digits}"),
-        AlsoAllows::AddingComputers => format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. {short_digits}"),
+    let (kind, english) = match also {
+        AlsoAllows::Nothing => ("pair_only", format!("Pair this computer {with} {digits}")),
+        AlsoAllows::AddingDevices => ("add_devices", format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. {short_digits}")),
+        AlsoAllows::AddingDevicesAndComputers => ("add_devices_and_computers", format!("Pair this computer {with} It may then add phones, Alfonso and other computers, to use sign-ins and keys and confirm things here. {short_digits}")),
+        AlsoAllows::AddingComputers => ("add_computers", format!("Pair this computer {with} It may then add other computers here. They share like one you pair by hand. {short_digits}")),
         AlsoAllows::Alfonso {
             answers_confirmations,
             adds_computers,
@@ -611,12 +615,36 @@ fn question_text(
                 ""
             };
             if adds_computers {
-                format!("Pair this computer and Alfonso {with} Alfonso can use it{and_answer}. It may add other computers here that share like it. {short_digits}")
+                ("alfonso_and_add_computers", format!("Pair this computer and Alfonso {with} Alfonso can use it{and_answer}. It may add other computers here that share like it. {short_digits}"))
             } else {
-                format!("Pair this computer and Alfonso {with} Alfonso can then use it{and_answer}. {digits}")
+                ("alfonso", format!("Pair this computer and Alfonso {with} Alfonso can then use it{and_answer}. {digits}"))
             }
         }
+    };
+    let mut values = vec![
+        ("target", Word::name(name)),
+        ("key", Word::name(key)),
+        ("digits", Word::name(code)),
+        ("access", Word::choice(kind)),
+        (
+            "introduces",
+            Word::choice(if others == 0 { "none" } else { "some" }),
+        ),
+    ];
+    if others != 0 {
+        values.push(("others", Word::count(others as u64)));
     }
+    if let AlsoAllows::Alfonso {
+        answers_confirmations,
+        ..
+    } = also
+    {
+        values.push((
+            "answers",
+            Word::choice(if answers_confirmations { "yes" } else { "no" }),
+        ));
+    }
+    crate::trust_confirmation::Question::new("pair_computer", english, values)
 }
 
 fn no_answer_slot(refusal: AnswerSlotError) -> HandlerOutcome {
@@ -629,6 +657,53 @@ fn no_answer_slot(refusal: AnswerSlotError) -> HandlerOutcome {
             "the computer pairing window isn't waiting for an answer",
         ),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Question> {
+    use AlsoAllows::*;
+    [
+        ("Studio", Nothing, 0),
+        ("Studio", Nothing, 1),
+        ("Studio", Nothing, 3),
+        ("Studio", AddingDevices, 0),
+        (long, AddingDevicesAndComputers, 3),
+        ("Studio", AddingComputers, 1),
+        (
+            "Studio",
+            Alfonso {
+                answers_confirmations: false,
+                adds_computers: false,
+            },
+            0,
+        ),
+        (
+            "Studio",
+            Alfonso {
+                answers_confirmations: true,
+                adds_computers: false,
+            },
+            0,
+        ),
+        (
+            "Studio",
+            Alfonso {
+                answers_confirmations: false,
+                adds_computers: true,
+            },
+            0,
+        ),
+        (
+            long,
+            Alfonso {
+                answers_confirmations: true,
+                adds_computers: true,
+            },
+            0,
+        ),
+    ]
+    .map(|(name, access, others)| question(name, "ab12cd34ef56", "012 345", access, others))
+    .into()
 }
 
 /// What a request said about Alfonso, after [`check_alfonso`] accepted it.
@@ -701,7 +776,7 @@ pub async fn confirm<F, Fut>(
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     if let Err(refusal) = authorize(caller, PAIRING_COMPUTER_CONFIRM_OPERATION) {

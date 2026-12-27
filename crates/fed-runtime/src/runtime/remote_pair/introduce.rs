@@ -175,7 +175,7 @@ pub async fn handle_ask(
                 // The service asks at this computer and on the paired devices.
                 Some(handle) => {
                     handle
-                        .confirm_operation(&summary, &route, ASK_OPERATION)
+                        .confirm_operation(summary.english(), &route, ASK_OPERATION)
                         .await
                 }
                 None => Err(OperatorConfirmError::ConnectionLost),
@@ -194,7 +194,7 @@ pub(crate) async fn serve_ask<F, Fut>(
     ended: impl std::future::Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
     if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "callosum") {
@@ -237,7 +237,7 @@ where
             let _asked = hub
                 .presence
                 .get()
-                .map(|presence| presence.introduction_asked(&summary, at.introducer));
+                .map(|presence| presence.introduction_asked(summary.english(), at.introducer));
             tokio::select! {
                 biased;
                 () = ended => Asked::Later,
@@ -255,7 +255,11 @@ where
 
 /// The question names this computer, too, because it can appear on another
 /// device. It must fit the service's limit, so only the names are shortened.
-fn question_text(own: Option<&str>, question: &crate::store::IntroductionQuestion) -> String {
+fn question_text(
+    own: Option<&str>,
+    question: &crate::store::IntroductionQuestion,
+) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
     let own = own.map_or_else(|| "this computer".to_owned(), |name| format!("\"{name}\""));
     let fingerprint = question.device.fingerprint();
     let names = [
@@ -270,13 +274,25 @@ fn question_text(own: Option<&str>, question: &crate::store::IntroductionQuestio
         } else {
             names[0].clone()
         };
-        format!(
-            "Pair {own} with \"{}\" ({} {})? \"{}\" vouches for it. It shares like a computer you pair by hand.",
+        let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+        let english = format!(
+            "Pair {own} with \"{}\" ({key})? \"{}\" vouches for it. It shares like a computer you pair by hand.",
             names[1],
-            &fingerprint[..4],
-            &fingerprint[4..8],
             names[2],
-        )
+        );
+        let mut values = vec![
+            (
+                "here",
+                Word::choice(if quoted { "named" } else { "this_computer" }),
+            ),
+            ("target", Word::name(&names[1])),
+            ("introducer", Word::name(&names[2])),
+            ("key", Word::name(key)),
+        ];
+        if quoted {
+            values.push(("local_computer", Word::name(&names[0])));
+        }
+        crate::trust_confirmation::Question::new("pair_introduced_computer", english, values)
     })
 }
 
@@ -1122,6 +1138,38 @@ struct IntroduceParams {
     right: String,
 }
 
+fn introduce_question(left: &str, right: &str) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
+    crate::trust_confirmation::fit_prompt(&[left, right], |names| {
+        let (left, right) = (&names[0], &names[1]);
+        crate::trust_confirmation::Question::new("introduce_two_computers",
+            format!("Pair \"{left}\" and \"{right}\" with each other? This computer then vouches for each of them. They share like computers you pair by hand."),
+            [("left", Word::name(left)), ("right", Word::name(right))])
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Question> {
+    let mut introduction = crate::store::IntroductionQuestion {
+        device: fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public(),
+        device_name: "Studio".into(),
+        introducer: fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public(),
+        introducer_name: "Office".into(),
+    };
+    let unnamed = question_text(None, &introduction);
+    introduction.device_name = long.into();
+    vec![
+        unnamed,
+        question_text(Some(long), &introduction),
+        introduce_question("Studio", "Office"),
+        introduce_question("Studio", long),
+    ]
+}
+
 /// `callosum.introduce {left, right}`, after the caller was checked.
 pub(crate) async fn serve_introduce<F, Fut>(
     hub: &Arc<RemotePairHub>,
@@ -1131,7 +1179,7 @@ pub(crate) async fn serve_introduce<F, Fut>(
     ended: impl std::future::Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
     use crate::sharing::error;
@@ -1188,15 +1236,7 @@ where
     if !allow_widening {
         return crate::settings::app_only_refusal();
     }
-    let summary = crate::trust_confirmation::fit_prompt(
-        &[&computers[0].1, &computers[1].1],
-        |names| {
-            format!(
-                "Pair \"{}\" and \"{}\" with each other? This computer then vouches for each of them. They share like computers you pair by hand.",
-                names[0], names[1]
-            )
-        },
-    );
+    let summary = introduce_question(&computers[0].1, &computers[1].1);
     let answer = crate::sharing::direct_confirmation(tokio::select! {
         biased;
         () = ended => Err(OperatorConfirmError::OperationInvalid),

@@ -272,8 +272,10 @@ fn access_outcome(outcome: HandlerOutcome) -> Value {
     }
 }
 
-fn unexpected_prompt(summary: String) -> std::future::Ready<Result<(), OperatorConfirmError>> {
-    panic!("unexpected question: {summary}")
+fn unexpected_prompt(
+    summary: confirmation::Question,
+) -> std::future::Ready<Result<(), OperatorConfirmError>> {
+    panic!("unexpected question: {}", summary.english())
 }
 
 #[tokio::test]
@@ -322,7 +324,10 @@ async fn device_access_confirmation_vectors() {
         let request = enable(label);
         let reply = access_outcome(
             handle_with(Some(runtime), direct, &request, true, |summary| {
-                assert_eq!(summary, "Let \"phone\" do this again here: Publish notes?");
+                assert_eq!(
+                    summary.english(),
+                    "Let \"phone\" do this again here: Publish notes?"
+                );
                 std::future::ready(Err(refusal))
             })
             .await,
@@ -335,7 +340,10 @@ async fn device_access_confirmation_vectors() {
     let request = enable("declined");
     let approved = access_outcome(
         handle_with(Some(runtime), direct, &request, true, |summary| {
-            assert_eq!(summary, "Let \"phone\" do this again here: Publish notes?");
+            assert_eq!(
+                summary.english(),
+                "Let \"phone\" do this again here: Publish notes?"
+            );
             std::future::ready(Ok(()))
         })
         .await,
@@ -354,7 +362,7 @@ async fn device_access_confirmation_vectors() {
     let timed_out = access_outcome(
         handle_with(Some(runtime), direct, &reset, true, |summary| {
             assert_eq!(
-                summary,
+                summary.english(),
                 "Give \"phone\" back everything that was switched off here (1 action)?"
             );
             std::future::ready(Err(OperatorConfirmError::PresenceTimedOut))
@@ -368,7 +376,7 @@ async fn device_access_confirmation_vectors() {
     let approved = access_outcome(
         handle_with(Some(runtime), direct, &reset, true, |summary| {
             assert_eq!(
-                summary,
+                summary.english(),
                 "Give \"phone\" back everything that was switched off here (1 action)?"
             );
             std::future::ready(Ok(()))
@@ -467,7 +475,7 @@ async fn removing_the_last_off_choice_for_an_absent_module_asks_even_without_a_n
     let refused = access_outcome(
         handle_with(Some(runtime), direct, &future, true, |summary| {
             assert_eq!(
-                summary,
+                summary.english(),
                 "Let \"phone\" use these actions here when they become available?"
             );
             std::future::ready(Err(OperatorConfirmError::Declined))
@@ -505,7 +513,10 @@ async fn device_access_confirmation_cannot_widen_against_a_changed_catalog_or_re
     let direct = Some(&Principal::Direct);
     let reply = access_outcome(
         handle_with(Some(runtime), direct, &request, true, |summary| {
-            assert_eq!(summary, "Let \"phone\" do this again here: Publish notes?");
+            assert_eq!(
+                summary.english(),
+                "Let \"phone\" do this again here: Publish notes?"
+            );
             // Write notes has a new requirement. Enabling Publish notes now also
             // enables Read drafts, which this question never named.
             f.install(true);

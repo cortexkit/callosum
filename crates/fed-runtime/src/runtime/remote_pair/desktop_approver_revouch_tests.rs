@@ -79,7 +79,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
             (7, 3),
             |summary| {
                 assert_eq!(
-                    summary,
+                    summary.english(),
                     "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 first_flag.store(true, Ordering::SeqCst);
@@ -161,7 +161,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
             (7, 3),
             |summary| {
                 assert_eq!(
-                    summary,
+                    summary.english(),
                     "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 second_flag.store(true, Ordering::SeqCst);
@@ -201,7 +201,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
         |summary| {
             typed_flag.store(true, Ordering::SeqCst);
             assert_eq!(
-                summary,
+                summary.english(),
                 "Let Alfonso on this computer answer approvals from \"Test VM\"?"
             );
             std::future::ready(Err(

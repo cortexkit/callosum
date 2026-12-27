@@ -442,7 +442,13 @@ impl Widening {
             && (!actual.resets_restrictions || self.resets_restrictions)
     }
 
-    fn summary(&self, name: &str, fingerprint: &str, reset: bool) -> Option<String> {
+    fn summary(
+        &self,
+        name: &str,
+        fingerprint: &str,
+        reset: bool,
+    ) -> Option<confirmation::Question> {
+        use cortexkit_causes::Value as Word;
         if !self.asks() {
             return None;
         }
@@ -455,16 +461,29 @@ impl Widening {
                     "Give \"{}\" back everything that was switched off here",
                     names[0]
                 );
-                let count = match count {
+                let count_text = match count {
                     0 => String::new(),
                     1 => " (1 action)".to_owned(),
                     _ => format!(" ({count} actions)"),
                 };
-                if question.chars().count() + count.len() < confirmation::MAX_PROMPT_CHARS {
-                    format!("{question}{count}?")
-                } else {
-                    format!("{question}?")
+                let show_count = count != 0
+                    && question.chars().count() + count_text.len() < confirmation::MAX_PROMPT_CHARS;
+                let shown = if show_count { count_text.as_str() } else { "" };
+                let mut values = vec![
+                    ("device", Word::name(&names[0])),
+                    (
+                        "shows_count",
+                        Word::choice(if show_count { "yes" } else { "no" }),
+                    ),
+                ];
+                if show_count {
+                    values.push(("count", Word::count(count as u64)));
                 }
+                confirmation::Question::new(
+                    "restore_device_access",
+                    format!("{question}{shown}?"),
+                    values,
+                )
             }));
         }
         let future_only = self.enabled.is_empty();
@@ -478,20 +497,42 @@ impl Widening {
         };
         let mut names = vec![name];
         names.extend(titles.iter().take(2).copied());
-        let more = match titles.len().saturating_sub(2) {
+        let remaining = titles.len().saturating_sub(2);
+        let more = match remaining {
             0 => String::new(),
             count => format!(" and {count} more"),
         };
         Some(confirmation::fit_prompt(&names, |names| {
             let name = &names[0];
             let listed = names[1..].join(", ");
-            if future_only && listed.is_empty() {
-                format!("Let \"{name}\" use these actions here when they become available?")
+            let (kind, english) = if future_only && listed.is_empty() {
+                (
+                    "future_unlisted",
+                    format!("Let \"{name}\" use these actions here when they become available?"),
+                )
             } else if future_only {
-                format!("Let \"{name}\" use these actions here when they become available: {listed}{more}?")
+                ("future_listed", format!("Let \"{name}\" use these actions here when they become available: {listed}{more}?"))
             } else {
-                format!("Let \"{name}\" do this again here: {listed}{more}?")
+                (
+                    "available",
+                    format!("Let \"{name}\" do this again here: {listed}{more}?"),
+                )
+            };
+            let mut values = vec![
+                ("device", Word::name(name)),
+                ("availability", Word::choice(kind)),
+            ];
+            if kind != "future_unlisted" {
+                values.push(("actions", Word::name(listed)));
+                values.push((
+                    "has_more",
+                    Word::choice(if remaining == 0 { "no" } else { "yes" }),
+                ));
+                if remaining > 0 {
+                    values.push(("more", Word::count(remaining as u64)));
+                }
             }
+            confirmation::Question::new("allow_device_actions", english, values)
         }))
     }
 }
@@ -501,6 +542,39 @@ struct EditPlan {
     choices: Vec<model::Choice>,
     refused: Vec<model::Refusal>,
     widening: Widening,
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<confirmation::Question> {
+    let mut widening = Widening::default();
+    let action = |name: &str| Operation {
+        module: "notes".into(),
+        surface: Surface::Management,
+        name: name.into(),
+    };
+    widening.enabled.insert(action("read"), "Read notes".into());
+    let mut cases = vec![widening.summary("Phone", "ab12cd34", true).unwrap()];
+    widening.enabled.insert(action("list"), long.into());
+    widening
+        .enabled
+        .insert(action("write"), "Write notes".into());
+    cases.push(widening.summary("Phone", "ab12cd34", true).unwrap());
+    cases.push(widening.summary(long, "ab12cd34", true).unwrap());
+    cases.push(widening.summary(long, "ab12cd34", false).unwrap());
+    widening.enabled.clear();
+    widening.future.push((
+        model::Change::Operation(model::OperationChange {
+            module: "notes".into(),
+            surface: Surface::Management,
+            name: "edit".into(),
+            enabled: true,
+        }),
+        Some("Edit notes".into()),
+    ));
+    cases.push(widening.summary("Phone", "ab12cd34", false).unwrap());
+    widening.future[0].1 = None;
+    cases.push(widening.summary("Phone", "ab12cd34", false).unwrap());
+    cases
 }
 
 impl EditPlan {
@@ -598,7 +672,7 @@ enum Prepared {
     Change {
         pairing_id: String,
         widening: Widening,
-        summary: Option<String>,
+        summary: Option<confirmation::Question>,
     },
 }
 
@@ -902,7 +976,7 @@ pub async fn handle_value(
             tokio::select! {
                 biased;
                 _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-                answer = handle.confirm_enrollment(&summary, &route) => answer,
+                answer = handle.confirm_enrollment(summary.english(), &route) => answer,
             }
         },
     )
@@ -917,7 +991,7 @@ async fn handle_with<F, Fut>(
     operator: F,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     match unary(runtime, caller, value, allow_widening, operator).await {
@@ -944,7 +1018,7 @@ async fn unary<F, Fut>(
     operator: F,
 ) -> Result<Vec<u8>, HandlerOutcome>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     validate_caller(caller)?;
