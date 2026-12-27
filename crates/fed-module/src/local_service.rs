@@ -6,7 +6,7 @@ use fed_runtime::restore_status::{RestoreService, ServiceError, StatusStream};
 use serde_json::Value;
 use subc_client_rs::{ModuleHandle, ScopeCallError};
 
-/// What a service answers to an operation from after its time.
+/// The refusal of a service that is too old to know an operation.
 const UNKNOWN_CONTROL_OP: &str = "unknown_control_op";
 
 pub struct LocalService(pub ModuleHandle);

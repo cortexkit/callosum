@@ -1102,7 +1102,8 @@ async fn run_module(
         "Loading saved device configuration",
     )));
     let keypair = secrets.keypair();
-    // Before anything speaks to the account: every contact names this copy.
+    // The clients of the account service put these facts into a header of each
+    // request, so they have to be there before the first one is built.
     let copy_facts = handle
         .daemon_supports(subc_control::machine::CAPABILITY)
         .then(|| fed_module::replacement::DeviceCopyFacts {
