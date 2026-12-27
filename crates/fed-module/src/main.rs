@@ -71,6 +71,7 @@ use fed_module::{
     VAULT_HOLD_CLEAR_OPERATION,
 };
 use fed_runtime::restore_status;
+mod management_request_pools;
 mod push_submit;
 mod push_targets;
 mod settings_health;
@@ -297,6 +298,26 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
         }
     }
 }
+
+// Keep the manifest and the SDK request classifier on the same watch list.
+const MANAGEMENT_WATCHES: &[&str] = &[
+    HUB_WATCH_OPERATION,
+    fleet_carrier::KEYBOOK_WATCH,
+    fleet_carrier::STATUS_WATCH,
+    PAIRING_QR_WATCH_OPERATION,
+    DEVICES_WATCH_OPERATION,
+    PAIRING_CANDIDATES_WATCH_OPERATION,
+    device_approvals::WATCH,
+    device_access::WATCH,
+    restore_status::WATCH,
+    PAIRED_DEVICES_WATCH_OPERATION,
+    PEER_KEYS_WATCH_OPERATION,
+    REMOTE_PROVIDERS_WATCH_OPERATION,
+    PAIRING_COMPUTER_WATCH_OPERATION,
+    fed_module::remote_pairing_batch::BATCH_WATCH,
+    fed_module::remote_pairing_batch::OFFER_WATCH,
+    REPLACEMENT_WATCH_OPERATION,
+];
 
 /// The manifest this daemon registers under. Trust tier and bindings are
 /// optional on the wire and the daemon reads neither today, so each is present
@@ -832,24 +853,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         serde_json::from_value(serde_json::json!({"callosum": restore_status::declaration()}))
             .expect("restore operation declarations are valid"),
     );
-    for watch in [
-        HUB_WATCH_OPERATION,
-        fleet_carrier::KEYBOOK_WATCH,
-        fleet_carrier::STATUS_WATCH,
-        PAIRING_QR_WATCH_OPERATION,
-        DEVICES_WATCH_OPERATION,
-        PAIRING_CANDIDATES_WATCH_OPERATION,
-        device_approvals::WATCH,
-        device_access::WATCH,
-        restore_status::WATCH,
-        PAIRED_DEVICES_WATCH_OPERATION,
-        PEER_KEYS_WATCH_OPERATION,
-        REMOTE_PROVIDERS_WATCH_OPERATION,
-        PAIRING_COMPUTER_WATCH_OPERATION,
-        fed_module::remote_pairing_batch::BATCH_WATCH,
-        fed_module::remote_pairing_batch::OFFER_WATCH,
-        REPLACEMENT_WATCH_OPERATION,
-    ] {
+    for &watch in MANAGEMENT_WATCHES {
         manifest.operation_delivery.insert(
             watch.into(),
             subc_protocol::manifest::OperationDelivery::Watch,
@@ -2136,6 +2140,10 @@ impl FedModuleHandler {
 
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
+    fn request_pools(&self) -> subc_client_rs::RequestPools {
+        management_request_pools::for_watches(MANAGEMENT_WATCHES)
+    }
+
     fn control_ops(&self) -> Vec<String> {
         fed_module::config_consent::extra_control_ops(self.state.consent_served)
             .into_iter()
@@ -3888,6 +3896,8 @@ mod account_devices_vectors_tests;
 mod tests {
     #[path = "local_management_policy_tests.rs"]
     mod local_management_policy_tests;
+    #[path = "management_request_pools_tests.rs"]
+    mod management_request_pools_tests;
 
     #[tokio::test]
     async fn rotated_push_credential_is_loaded_on_the_next_request() {
