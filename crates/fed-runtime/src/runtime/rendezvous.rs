@@ -307,6 +307,7 @@ impl AcceptRouter {
                 grant_publisher,
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::default(),
+                unpaired_goodbye_logs: StdMutex::default(),
                 transient_tombstones: StdMutex::new(HashMap::new()),
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
@@ -1330,7 +1331,7 @@ impl RendezvousRuntime {
                 .filter(|entry| Arc::ptr_eq(&entry.admission, &admission))?
                 .withdrawing = true;
         }
-        admission.close_session_admission(SNAPSHOT_ABSENT_BYE);
+        admission.withdraw_profile(removed);
         // The task reads no commands while it waits for running calls to end
         // before it closes a refused session. That can take ten minutes.
         admission.runtime_withdrawn.cancel();
@@ -4186,7 +4187,7 @@ impl RendezvousRuntime {
                 .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
             if let Some((admission, control)) = target {
                 admission.notice_machine(&self.shared, &pubkey.fingerprint(), "unpaired");
-                admission.publish_roster_downgrade(withdrawal.clone());
+                admission.withdraw_roster_entry(withdrawal.clone());
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }
         }
@@ -4249,6 +4250,13 @@ impl RendezvousRuntime {
         #[cfg(test)]
         Self::roster_refresh_passes(1);
         let refreshed = run_supervised_blocking(&self.shared, "roster batch refresh", move || {
+            if let Err(error) = runtime
+                .shared
+                .store
+                .refresh_unpaired_devices(unix_now_ms())
+            {
+                tracing::debug!(target: "runtime", %error, "could not refresh the unpaired device list with the roster");
+            }
             let loaded = runtime.shared.roster.entries();
             let entries = runtime.shared.store.roster_entries()?;
             let durable_pubkeys = entries

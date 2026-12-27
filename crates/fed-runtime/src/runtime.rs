@@ -1087,6 +1087,7 @@ struct AcceptRouterInner {
     grant_publisher: Arc<GrantPublisher>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<InboundAcceptDropLogs>,
+    unpaired_goodbye_logs: StdMutex<HashMap<PublicKey, tokio::time::Instant>>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
@@ -1117,6 +1118,8 @@ pub(crate) enum ListenerHandshakeError {
     Preface(std::io::Error),
     /// The source has spent its msg1 tokens; the connection is closed unanswered.
     RateLimited,
+    /// The remembered-device path closed the socket without an ordinary session.
+    Unpaired,
     Transport(fed_core::transport::TransportError),
     Pairing(String),
 }
@@ -1597,6 +1600,8 @@ struct PeerAdmissionState {
     membership_latched: bool,
     membership_token: CancellationToken,
     roster_entry: Option<RosterEntry>,
+    roster_pairing_removed: bool,
+    profile_pairing_removed: bool,
     /// The result of the atomic org transport predicate, held until this
     /// generation reaches the final-install authority boundary.
     org_transport_gate: OrgTransportGate,
@@ -2865,9 +2870,9 @@ pub use leaf_bridge::{HubAway, LeafBridgeRefusal, LeafBridges};
 
 mod listener;
 pub(crate) use listener::inspect_listener_stream;
-pub use listener::run_listener;
 #[cfg(test)]
 use listener::*;
+pub use listener::{run_listener, run_managed_listener};
 
 mod own_computer;
 mod own_key;

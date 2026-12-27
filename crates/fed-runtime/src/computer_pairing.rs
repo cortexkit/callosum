@@ -244,6 +244,9 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
         let result = unpair(&pairing.store, &params.fingerprint);
         if result.is_ok() {
             if let Some(store) = &pairing.managed_store {
+                if let Err(error) = store.refresh_unpaired_devices(fed_core::time::now_ms()) {
+                    tracing::warn!(target: "callosum", %error, "could not refresh the unpaired device list; maintenance will retry");
+                }
                 store.management_signals.notify_device_configuration();
             }
         }

@@ -1858,6 +1858,12 @@ impl PeerSession {
                             code: "fed_admission_fenced".to_string(),
                         });
                     }
+                    // The connection manager owns the goodbye for a profile
+                    // withdrawal. A keepalive may observe its serving fence
+                    // before the manager gets the withdrawal command.
+                    if self.link.admission.pairing_removal_bye().is_some() {
+                        return None;
+                    }
                     // Otherwise a trust change fenced this session, or a close
                     // already under way has queued its own bye. Leave these
                     // confirmations unapplied, queue a bye, and keep the loop
@@ -2572,7 +2578,7 @@ impl PeerSession {
                             "peer membership is suspended",
                         )
                         .await;
-                    } else {
+                    } else if self.link.admission.pairing_removal_bye().is_none() {
                         self.close_with_bye("fed_admission_fenced").await;
                         return PeerSessionState::Closing;
                     }
@@ -2587,7 +2593,7 @@ impl PeerSession {
                             "peer membership is suspended",
                         )
                         .await;
-                    } else {
+                    } else if self.link.admission.pairing_removal_bye().is_none() {
                         self.close_with_bye("fed_admission_fenced").await;
                         return PeerSessionState::Closing;
                     }

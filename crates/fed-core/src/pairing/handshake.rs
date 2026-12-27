@@ -121,6 +121,16 @@ pub fn plain_ik_trial(
     plain_trial_with(message1, pinned, || build_trial(local, None))
 }
 
+/// Authenticate an ordinary listener message 1 without writing. This
+/// proves the initiator's key and nothing more: before the caller finishes the
+/// reply, it has to check whether that key is paired, or may only be told goodbye.
+pub fn authenticate_plain_message1(
+    message1: &[u8; 96],
+    local: Arc<dyn IdentityProvider>,
+) -> Result<Option<ResponderHandshake>, TransportError> {
+    read_first(build_trial(local, None)?, message1)
+}
+
 /// Continue after a failed plain-IK step from a fresh Noise state. A dummy-PSK
 /// success never returns a candidate when no usable window was supplied.
 pub fn pairing_trial(

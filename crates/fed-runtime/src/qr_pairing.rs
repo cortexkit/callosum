@@ -15,9 +15,9 @@ use fed_core::{
     },
     identity::{DeviceKeypair, PublicKey},
     pairing::{
-        confirmation_words, pairing_trial, plain_ik_trial, typed_words_audit_hash,
-        PairingAttestation, PendingFrames, PlainIkTrial, ProofChallenge, ReceivedProof,
-        ResponderHandshake,
+        authenticate_plain_message1, confirmation_words, pairing_trial, plain_ik_trial,
+        typed_words_audit_hash, PairingAttestation, PendingFrames, PlainIkTrial, ProofChallenge,
+        ReceivedProof, ResponderHandshake,
     },
     transport::{read_handshake_record, NoiseSession, RecordReader},
 };
@@ -285,6 +285,19 @@ pub(crate) struct Accepted {
     pub remote_pairing: Option<crate::remote_pair_runtime::Accepted>,
 }
 
+// Keep ordinary reconnects allocation-free; only the goodbye path boxes its proof.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum DirectAccepted {
+    Session(Accepted),
+    Unpaired(Box<ResponderHandshake>),
+}
+
+impl From<Accepted> for DirectAccepted {
+    fn from(session: Accepted) -> Self {
+        Self::Session(session)
+    }
+}
+
 pub(crate) struct Pending {
     pub id: i64,
     pub deadline: Instant,
@@ -414,6 +427,36 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         None,
     )
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // The test wrapper keeps the listener's pairing inputs explicit.
+pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: &Arc<DeviceKeypair>,
+    pins: &[PublicKey],
+    store: Arc<FedStore>,
+    source: SocketAddr,
+    limits: &TrialLimits,
+    cpair: Option<(&crate::cpair_runtime::CpairHub, Instant)>,
+    remote_pairing: Option<(&Arc<crate::remote_pair_runtime::RemotePairHub>, Instant)>,
+) -> Result<Accepted, AcceptError> {
+    match accept_direct(
+        stream,
+        local,
+        pins,
+        store,
+        source,
+        limits,
+        cpair,
+        remote_pairing,
+        None,
+    )
+    .await?
+    {
+        DirectAccepted::Session(session) => Ok(session),
+        DirectAccepted::Unpaired(_) => unreachable!("this test has no goodbye responder"),
+    }
 }
 
 /// One message 1 tried against the open window, before anything is claimed or
@@ -641,7 +684,7 @@ pub(crate) async fn accept_over_relay<S: AsyncRead + AsyncWrite + Unpin>(
 /// `cpair` carries the hub and the instant the connection was accepted,
 /// which starts the hold's 10 s deadline.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn accept_direct<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     local: &Arc<DeviceKeypair>,
     pins: &[PublicKey],
@@ -650,29 +693,39 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
     limits: &TrialLimits,
     cpair: Option<(&crate::cpair_runtime::CpairHub, Instant)>,
     remote_pairing: Option<(&Arc<crate::remote_pair_runtime::RemotePairHub>, Instant)>,
-) -> Result<Accepted, AcceptError> {
+    unpaired: Option<&std::collections::HashSet<PublicKey>>,
+) -> Result<DirectAccepted, AcceptError> {
     let message1 = read_handshake_record::<96>(stream)
         .await
         .map_err(|e| e.to_string())?;
     #[cfg(test)]
     limits.record_work(TrialWork::PlainIkTrial);
-    match plain_ik_trial(&message1, local.clone(), pins).map_err(|e| e.to_string())? {
-        PlainIkTrial::Pinned(handshake) => {
-            let noise = handshake
-                .finish()
-                .map_err(|e| e.to_string())?
-                .send_message2(stream)
-                .await
-                .map_err(|e| e.to_string())?;
-            return Ok(Accepted {
-                noise,
-                pending: None,
-                cpair: None,
-                remote_pairing: None,
-            });
+    if let Some(handshake) =
+        authenticate_plain_message1(&message1, local.clone()).map_err(|e| e.to_string())?
+    {
+        let key = handshake.initiator_static;
+        let pinned = pins.contains(&key);
+        // A pin can outlive its pairing for a moment. So for a key that was
+        // unpaired, the caller asks the store first whether it is paired again.
+        if unpaired.is_some_and(|keys| keys.contains(&key)) {
+            return Ok(DirectAccepted::Unpaired(Box::new(handshake)));
         }
-        PlainIkTrial::Unknown(key) => return Err(AcceptError::Unknown(key)),
-        PlainIkTrial::Failed => {}
+        if !pinned {
+            return Err(AcceptError::Unknown(key));
+        }
+        let noise = handshake
+            .finish()
+            .map_err(|e| e.to_string())?
+            .send_message2(stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(Accepted {
+            noise,
+            pending: None,
+            cpair: None,
+            remote_pairing: None,
+        }
+        .into());
     }
     let source = Source::Address(source);
     let (trial, handshake) =
@@ -686,7 +739,8 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             pending: Some(pending),
             cpair: None,
             remote_pairing: None,
-        });
+        }
+        .into());
     }
     // A message that computer or remote pairing takes, or that an account
     // computer sent before its window was open, was never a guess at the QR
@@ -713,7 +767,8 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                     pending: None,
                     cpair: Some(accepted),
                     remote_pairing: None,
-                });
+                }
+                .into());
             }
             crate::cpair_runtime::CpairTrial::RefusedAccountDevice => {
                 account_device = true;
@@ -740,7 +795,8 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                 pending: None,
                 cpair: None,
                 remote_pairing: Some(accepted),
-            });
+            }
+            .into());
         }
     }
     if account_device {

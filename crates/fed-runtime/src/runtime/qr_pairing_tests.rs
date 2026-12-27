@@ -1,3 +1,4 @@
+use super::listener::{by_handshake_deadline, ListenerPairing};
 use super::*;
 
 mod polling {
@@ -20,7 +21,7 @@ use std::sync::{
     Condvar,
 };
 use tokio::io::AsyncWriteExt;
-use tokio::time::Instant;
+use tokio::time::{timeout, Instant};
 
 impl Fixture {
     pub(crate) async fn listener(
@@ -411,8 +412,208 @@ async fn qr_grant_records_the_operator_declared_app_class() {
     let row = fixture.store.roster_entry(fixture.phone).unwrap().unwrap();
     assert!(row.effective_verified());
     assert_eq!(row.device_class, Some(crate::roster::DeviceClass::App));
+
+    assert_eq!(
+        rdv_cli_unpair_device(&fixture.path, fixture.phone).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    fixture.store.refresh_unpaired_devices(now_ms()).unwrap();
+    assert!(fixture
+        .store
+        .unpaired_device_candidates()
+        .contains(&fixture.phone));
+    let id = fixture.open();
+    let mut client = Phone::dial(&fixture, addr).await;
+    fixture.pending(id).await;
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, &client.words, now_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    client.result(&fed_core::pairing::granted_frame()).await;
+    fixture.store.refresh_unpaired_devices(now_ms()).unwrap();
+    assert!(!fixture
+        .store
+        .unpaired_device_candidates()
+        .contains(&fixture.phone));
     shutdown.cancel();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn remembered_direct_goodbyes_obey_the_first_message_budget_and_tombstones() {
+    let fixture = Fixture::new();
+    let phone = Arc::new(DeviceKeypair::generate().unwrap());
+    let never_paired = Arc::new(DeviceKeypair::generate().unwrap());
+    rdv_cli_begin_pairing_ceremony(&fixture.path, phone.public(), now_ms() + 60_000).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&fixture.path, phone.public(), None, "phone")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    assert_eq!(
+        rdv_cli_unpair_device(&fixture.path, phone.public()).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+
+    let dial = |addr, key: Arc<DeviceKeypair>| {
+        let computer = fixture.local.public();
+        async move {
+            let mut socket = TcpStream::connect(addr).await.unwrap();
+            let outcome = timeout(
+                Duration::from_secs(30),
+                fed_core::transport::initiate(&mut socket, key, computer),
+            )
+            .await
+            .expect("direct handshake finishes");
+            (socket, outcome)
+        }
+    };
+    let no_message_two = |outcome| {
+        assert!(
+            matches!(outcome, Err(fed_core::transport::TransportError::Io(error))
+            if matches!(error.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset))
+        );
+    };
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    for _ in 0..MSG1_RATE_BURST {
+        let (mut socket, result) = dial(addr, phone.clone()).await;
+        let mut noise = result.unwrap();
+        let mut plain = Vec::new();
+        timeout(
+            Duration::from_secs(30),
+            noise.recv_chunk(&mut socket, &mut plain),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            plain,
+            encode_frame(
+                &fed_core::session::bye_header(RECIPIENT_TOMBSTONED_BYE, ""),
+                &[]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(30), socket.read(&mut [0]))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+    }
+    no_message_two(dial(addr, phone.clone()).await.1);
+    shutdown.cancel();
+    task.await.unwrap();
+
+    // A fresh listener has its full message budget, so neither of these failures is rate limiting.
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    assert!(dial(addr, phone.clone()).await.1.is_ok());
+    no_message_two(dial(addr, never_paired).await.1);
+    fixture
+        .store
+        .rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: phone.public().to_hex(),
+            enrollment_id: "old".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: None,
+            issued_at_ms: DecimalString::from(1),
+        })
+        .unwrap();
+    no_message_two(dial(addr, phone).await.1);
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn remembered_direct_goodbye_cannot_hold_half_open_slots_past_the_handshake_deadline() {
+    let fixture = Fixture::new();
+    rdv_cli_begin_pairing_ceremony(&fixture.path, fixture.phone, now_ms() + 60_000).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&fixture.path, fixture.phone, None, "phone")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    assert_eq!(
+        rdv_cli_unpair_device(&fixture.path, fixture.phone).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    fixture.store.refresh_unpaired_devices(now_ms()).unwrap();
+
+    let private: [u8; 32] = std::array::from_fn(|i| i as u8);
+    let mut initiator = snow::Builder::new(fed_core::transport::NOISE_PATTERN.parse().unwrap())
+        .prologue(fed_core::transport::PROLOGUE)
+        .unwrap()
+        .local_private_key(&private)
+        .unwrap()
+        .remote_public_key(fixture.local.public().as_bytes())
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+    let mut msg1 = [0; 96];
+    assert_eq!(initiator.write_message(&[], &mut msg1).unwrap(), msg1.len());
+
+    // Unlike TCP's kernel buffers, this stream can force message 2 itself
+    // to wait for the other end to read. The goodbye write is bounded too.
+    let (server, mut client) = tokio::io::duplex(16);
+    let source = SocketAddr::from(([127, 0, 0, 1], 1234));
+    let limits = SourceLimits::new(
+        1,
+        MSG1_RATE_PER_MINUTE,
+        MSG1_RATE_BURST,
+        MSG1_SOURCE_TABLE_CAP,
+    );
+    let permits = Arc::new(Semaphore::new(1));
+    let (server, slot, permit) =
+        admit_inbound(server, source.ip(), &limits, &permits, Instant::now()).unwrap();
+    let accepted_at = Instant::now() - Duration::from_secs(5);
+    let deadline = accepted_at + HANDSHAKE_TIMEOUT;
+    let router = AcceptRouter::new(fixture.store.clone());
+    let key = fixture.local.clone();
+    let store = fixture.store.clone();
+    let handshake = tokio::spawn(async move {
+        let _permit = permit;
+        let result = by_handshake_deadline(
+            accepted_at,
+            inspect_listener_stream(
+                server,
+                &key,
+                &[],
+                &ProbeWatch::default(),
+                &slot,
+                Some(ListenerPairing {
+                    store,
+                    limits: &TrialLimits::default(),
+                    source,
+                    cpair: None,
+                    remote_pairing: None,
+                    router: &router,
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "message 2 should still be waiting for the dialer to read"
+        );
+    });
+    send_record(&mut client, &msg1).await;
+    let first_byte = timeout(Duration::from_secs(30), client.read_u8())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first_byte, 48,
+        "message 2 started before the dialer stopped reading"
+    );
+    assert_eq!(permits.available_permits(), 0);
+    assert!(admit_inbound((), source.ip(), &limits, &permits, Instant::now()).is_none());
+    tokio::time::pause();
+    tokio::time::timeout_at(deadline + Duration::from_millis(100), handshake)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(admit_inbound((), source.ip(), &limits, &permits, Instant::now()).is_some());
 }
 
 #[tokio::test]

@@ -204,6 +204,9 @@ impl RendezvousRuntime {
         if last == Some(revision) {
             return Ok(None);
         }
+        if let Err(error) = self.shared.store.refresh_unpaired_devices(unix_now_ms()) {
+            tracing::debug!(target: "runtime", %error, "could not refresh the unpaired device list with the device configuration");
+        }
         let policy = self
             .shared
             .store

@@ -9,8 +9,9 @@ mod verdict;
 
 pub use attestation::{PairingAttestation, PendingFrames, ReceivedProof};
 pub use handshake::{
-    computer_pairing_trial, pairing_trial, plain_ik_trial, remote_pairing_trial, responder_trial,
-    responder_trial_diagnosed, CompletedHandshake, PlainIkTrial, ResponderHandshake, TrialOutcome,
+    authenticate_plain_message1, computer_pairing_trial, pairing_trial, plain_ik_trial,
+    remote_pairing_trial, responder_trial, responder_trial_diagnosed, CompletedHandshake,
+    PlainIkTrial, ResponderHandshake, TrialOutcome,
 };
 pub(crate) use proof::{app_attest_pairing_header, decode_nonempty};
 pub use proof::{

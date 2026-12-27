@@ -78,9 +78,9 @@ pub enum AwayReason {
     /// [`Self::ClosedWithoutAnswer`].
     ///
     /// The library keeps trying. This reason stays until there is a connection
-    /// again, and only [`Self::NoNetwork`] shows in between. It isn't saved:
-    /// after a restart of the app, [`Self::ClosedWithoutAnswer`] is all that can
-    /// be known. The computer can say it only while it is connected.
+    /// again, and only [`Self::NoNetwork`] shows in between. The reason isn't
+    /// saved, but the computer can send it in an open session or during the
+    /// next direct connection, before hello.
     RemovedByComputer,
     /// This device itself doesn't have the pairing, or not any more: the
     /// computer isn't saved here, or the account removed it.
@@ -584,6 +584,11 @@ pub(crate) fn opening_failure(error: &LeafSessionError) -> Finding {
         LeafSessionError::NotAdmitted => AwayReason::NotPaired,
         LeafSessionError::Hello(HelloError::VersionUnsupported { older, .. }) => {
             AwayReason::NoCommonVersion(*older)
+        }
+        LeafSessionError::Hello(HelloError::PeerBye { code })
+            if code == fed_core::session::RECIPIENT_TOMBSTONED_BYE =>
+        {
+            AwayReason::RemovedByComputer
         }
         _ => AwayReason::Failed,
     })

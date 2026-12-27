@@ -1856,9 +1856,14 @@ enum ShareClosePath {
     Tombstone,
     HardRoster,
     Roster,
+    UnpairedRoster,
+    GoneFromAccount,
     SoftMembership,
     HardMembership,
     Profile,
+    UnpairedComputer,
+    UnpairedUnknownClass,
+    ReplacedProfile,
     Snapshot,
     Shutdown,
     MembershipToken,
@@ -1874,6 +1879,30 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
         accepted_tx: _accepted,
         control_tx: _control,
     } = dormant_relay_test_manager("share-close-path");
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = match path {
+        ShareClosePath::UnpairedComputer => Some(DeviceClass::Computer),
+        ShareClosePath::UnpairedUnknownClass => None,
+        _ => Some(DeviceClass::Phone),
+    };
+    let stored = shared
+        .store
+        .roster_commit(peer_key.public(), entry.clone())
+        .unwrap();
+    if let Some(class) = entry.device_class {
+        crate::store::roster_cli_set_class(
+            &root.join("store.db"),
+            peer_key.public(),
+            stored.roster_version,
+            None,
+            class.as_str(),
+        )
+        .unwrap();
+    }
+    manager
+        .runtime
+        .admission
+        .publish_roster_entry(entry.clone());
     let mut peer = (*manager.runtime.peer).clone();
     peer.expose = vec![operation("messages.send")];
     peer.share_operations = peer.expose.clone();
@@ -1889,20 +1918,25 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
         });
     let gate = shared.dispatch.gate_dispatches();
     let context = manager.preparation_context();
+    let local = sender_local_catalog(
+        1,
+        vec![sender_local_module(
+            "messages".into(),
+            vec![],
+            vec!["messages.send".into()],
+        )],
+    );
+    shared.sharing.install_access_catalog(&local);
+    shared
+        .sharing
+        .register(&shared.store, peer_key.public(), &context.admission)
+        .unwrap();
     context
         .shared
         .catalog_tx
-        .send_replace(Some(Ok(Arc::new(LocalCatalog {
-            outbound_projection_revision: None,
-            sharing: Default::default(),
-            phone_declarations: Default::default(),
-            operation_metadata: Default::default(),
-            drain_offers: None,
-            generation: 1,
-            modules: Vec::new(),
-        }))));
-    let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
-    phone.ready().await;
+        .send_replace(Some(Ok(Arc::new(local))));
+    let mut phone = Phone::open_with_library(&context, &peer_key).await;
+    assert_eq!(phone.next().await.header, FedHeader::ShareReady);
     let id = share_id(101);
     phone
         .send(
@@ -1931,13 +1965,42 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
                 .await;
         }
         ShareClosePath::Roster => {
+            let mut suspended = entry.clone();
+            suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
+            manager
+                .runtime
+                .admission
+                .publish_roster_downgrade(suspended.clone());
             manager
                 .apply_control(
-                    PeerControl::RosterChanged(RosterEntry::local(LocalTrust::Revoked, 2)),
+                    PeerControl::RosterChanged(suspended),
                     &mut active,
                     &mut dormant,
                 )
                 .await
+        }
+        ShareClosePath::UnpairedRoster | ShareClosePath::GoneFromAccount => {
+            let mut removed = entry;
+            if matches!(path, ShareClosePath::GoneFromAccount) {
+                removed.gone_from_account = true;
+                manager
+                    .runtime
+                    .admission
+                    .publish_roster_downgrade(removed.clone());
+            } else {
+                removed.provenance = Provenance::Local(LocalTrust::Revoked);
+                manager
+                    .runtime
+                    .admission
+                    .withdraw_roster_entry(removed.clone());
+            }
+            manager
+                .apply_control(
+                    PeerControl::RosterChanged(removed),
+                    &mut active,
+                    &mut dormant,
+                )
+                .await;
         }
         ShareClosePath::SoftMembership => {
             manager
@@ -1957,7 +2020,14 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
                 )
                 .await
         }
-        ShareClosePath::Profile => {
+        ShareClosePath::Profile
+        | ShareClosePath::UnpairedComputer
+        | ShareClosePath::UnpairedUnknownClass
+        | ShareClosePath::ReplacedProfile => {
+            manager
+                .runtime
+                .admission
+                .withdraw_profile(!matches!(path, ShareClosePath::ReplacedProfile));
             let (done, closed) = oneshot::channel();
             manager
                 .apply_control(
@@ -2012,6 +2082,16 @@ async fn share_hard_roster_closes_with_tombstoned_and_settles() {
 #[tokio::test]
 async fn share_roster_downgrade_closes_with_suspended_and_settles() {
     share_close_path_settles_admitted_call(ShareClosePath::Roster, FED_SUSPENDED_BYE).await;
+    share_close_path_settles_admitted_call(
+        ShareClosePath::UnpairedRoster,
+        RECIPIENT_TOMBSTONED_BYE,
+    )
+    .await;
+    share_close_path_settles_admitted_call(
+        ShareClosePath::GoneFromAccount,
+        RECIPIENT_TOMBSTONED_BYE,
+    )
+    .await;
 }
 #[tokio::test]
 async fn share_soft_membership_closes_with_suspended_and_settles() {
@@ -2027,7 +2107,14 @@ async fn share_hard_membership_closes_with_sender_fence_and_settles() {
 }
 #[tokio::test]
 async fn share_profile_withdrawal_closes_with_removal_and_settles() {
-    share_close_path_settles_admitted_call(ShareClosePath::Profile, SNAPSHOT_ABSENT_BYE).await;
+    share_close_path_settles_admitted_call(ShareClosePath::Profile, RECIPIENT_TOMBSTONED_BYE).await;
+    for path in [
+        ShareClosePath::ReplacedProfile,
+        ShareClosePath::UnpairedComputer,
+        ShareClosePath::UnpairedUnknownClass,
+    ] {
+        share_close_path_settles_admitted_call(path, SNAPSHOT_ABSENT_BYE).await;
+    }
 }
 #[tokio::test]
 async fn share_snapshot_withdrawal_closes_with_removal_and_settles() {

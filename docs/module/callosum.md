@@ -1047,7 +1047,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   and is required without a terminal. `--json` prints
   `{"fingerprint","name","added_devices"}` and still asks unless `--yes` is also
   given. It doesn't ask you to verify it's you, and the device stays in your
-  account. Phones, desktop apps and computers that an unpaired computer had added
+  account. If a phone, simulator or desktop app was offline, this computer can
+  tell it the pairing ended the next time it connects directly within 90 days.
+  Phones, desktop apps and computers that an unpaired computer had added
   stay paired; the command names them.
 - `ck callosum hub show`: shows the message hub and any conflict.
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.

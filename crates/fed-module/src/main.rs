@@ -43,7 +43,7 @@ use fed_module::runtime::device_access;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
-    build_runtimes_with_control, new_catalog_watch, run_listener, seed_catalog_hub,
+    build_runtimes_with_control, new_catalog_watch, run_managed_listener, seed_catalog_hub,
     spawn_audit_retention_task, spawn_catalog_hub, spawn_share_maintenance, AuthorityDomains,
     HealthState, RendezvousHealth, RendezvousRuntime, Shared,
 };
@@ -1505,7 +1505,6 @@ async fn run_module(
         let _ = handler_state.listen_addr.set(listen_addr);
         let network = local_network.clone();
         let keypair = Arc::clone(&keypair);
-        let pinned = shared.profile.peers.iter().map(|p| p.public_key).collect();
         let router = Arc::clone(&router);
         let accept_shutdown = shutdown.clone();
         let health = Arc::clone(&shared.health);
@@ -1514,10 +1513,9 @@ async fn run_module(
                 let Some(listener) = listener.opened(network, &accept_shutdown).await else {
                     return;
                 };
-                run_listener(
+                run_managed_listener(
                     listener,
                     keypair,
-                    pinned,
                     router,
                     probe_watch,
                     accept_shutdown,
