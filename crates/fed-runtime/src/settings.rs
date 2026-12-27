@@ -61,6 +61,13 @@ fn leaf(mut shape: Value, level: Level, title: &str, description: &str, apply: &
     shape
 }
 
+/// Whether "Verify it's you" guards a change of this setting. `false` is for a setting whose change
+/// can't let anything do more, reach more, spend more or send data somewhere else.
+fn guarded(mut shape: Value, guards: bool) -> Value {
+    shape["x-ck-guards"] = json!(guards);
+    shape
+}
+
 fn integer(
     level: Level,
     title: &str,
@@ -89,28 +96,29 @@ pub fn document() -> Value {
         "Connected Devices",
         json!({
             "network": group("Network", json!({
-                "listen_address": leaf(json!({"type":"string", "default":DEFAULT_LISTEN_ADDRESS}), Advanced, "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
-                "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), Simple, "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network. Needs a listen address.", "module_restart"),
-                "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), Advanced, "Router port mapping (UPnP)", "Ask the router through UPnP to forward the listen port to this computer, so devices outside this network can connect directly. Needs a listen address.", "live"),
+                "listen_address": guarded(leaf(json!({"type":"string", "default":DEFAULT_LISTEN_ADDRESS}), Advanced, "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"), true),
+                "announce_on_local_network": guarded(leaf(json!({"type":"boolean", "default":true}), Simple, "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network. Needs a listen address.", "module_restart"), true),
+                "router_port_mapping": guarded(leaf(json!({"type":"boolean", "default":true}), Advanced, "Router port mapping (UPnP)", "Ask the router through UPnP to forward the listen port to this computer, so devices outside this network can connect directly. Needs a listen address.", "live"), true),
             })),
             "cloud": group("Cloud", json!({
-                "service_url": leaf(json!({"type":"string", "default":SERVICE_URL}), Expert, "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"),
-                "relay_url": leaf(json!({"type":"string", "default":RELAY_URL}), Expert, "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"),
+                "service_url": guarded(leaf(json!({"type":"string", "default":SERVICE_URL}), Expert, "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"), true),
+                "relay_url": guarded(leaf(json!({"type":"string", "default":RELAY_URL}), Expert, "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"), true),
             })),
+            // Both guarded: records that are pruned sooner no longer show what a device did.
             "audit": group("Audit", json!({
-                "keep_days": integer(Advanced, "Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, 3_650, "live"),
-                "max_records": integer(Expert, "Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"),
+                "keep_days": guarded(integer(Advanced, "Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, 3_650, "live"), true),
+                "max_records": guarded(integer(Expert, "Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"), true),
             })),
             "devices": group("Devices", json!({
-                "calls_at_once": integer(Expert, "Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"),
-                "live_watches": integer(Expert, "Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"),
-                "max_message_mb": integer(Expert, "Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"),
-                "call_time_limit_minutes": integer(Advanced, "Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"),
-                "reconnect_grace_seconds": integer(Expert, "Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"),
-                "change_records_keep_hours": integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
-                "change_records_max": integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
-                "change_records_max_mb": integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
-                "quantum_safe_link": leaf(json!({"type":"boolean", "default":true}), Expert, "Quantum-safe connections", "Protect connections between your devices against recordings that a future quantum computer could open. Turn this off only if a device can't connect after an update.", "new_sessions"),
+                "calls_at_once": guarded(integer(Expert, "Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"), false),
+                "live_watches": guarded(integer(Expert, "Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"), false),
+                "max_message_mb": guarded(integer(Expert, "Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"), false),
+                "call_time_limit_minutes": guarded(integer(Advanced, "Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"), false),
+                "reconnect_grace_seconds": guarded(integer(Expert, "Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"), false),
+                "change_records_keep_hours": guarded(integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"), false),
+                "change_records_max": guarded(integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"), false),
+                "change_records_max_mb": guarded(integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"), false),
+                "quantum_safe_link": guarded(leaf(json!({"type":"boolean", "default":true}), Expert, "Quantum-safe connections", "Protect connections between your devices against recordings that a future quantum computer could open. Turn this off only if a device can't connect after an update.", "new_sessions"), true),
                 "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Simple, "Verify it's you to turn on sharing", "Ask you to verify it's you on this computer before a sharing switch turns on.", "live"),
                 "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Advanced, "Verify it's you to change the message hub", "Ask you to verify it's you on this computer before the message hub is chosen or cleared.", "live"),
                 "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), Simple, "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
@@ -883,6 +891,38 @@ mod tests {
             }
         }
         check(&document, "");
+    }
+
+    #[test]
+    fn every_setting_says_whether_a_change_of_it_is_guarded() {
+        let declared = Schema::new(document()).unwrap();
+        assert_eq!(
+            declared.settings_without_classification(),
+            Vec::<String>::new()
+        );
+        let document = document();
+        let mut unguarded = Vec::new();
+        for (group, node) in document["properties"].as_object().unwrap() {
+            for (key, leaf) in node["properties"].as_object().unwrap() {
+                if leaf["x-ck-guards"] == false {
+                    unguarded.push(format!("/{group}/{key}"));
+                }
+            }
+        }
+        assert_eq!(
+            unguarded,
+            [
+                "/devices/call_time_limit_minutes",
+                "/devices/calls_at_once",
+                "/devices/change_records_keep_hours",
+                "/devices/change_records_max",
+                "/devices/change_records_max_mb",
+                "/devices/live_watches",
+                "/devices/max_message_mb",
+                "/devices/reconnect_grace_seconds",
+            ],
+            "only limits and record keeping that no device gains anything from"
+        );
     }
 
     #[test]
