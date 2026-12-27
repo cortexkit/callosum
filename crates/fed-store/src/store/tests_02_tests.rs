@@ -189,7 +189,7 @@
         assert_eq!(first, second, "same database, same incarnation");
 
         // Recreate the database (store loss): a NEW incarnation must be minted.
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let store = FedStore::open(&desc).unwrap();
         assert_ne!(
@@ -489,7 +489,7 @@
             .unwrap()
             .is_empty());
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// Make the evidence folder unusable: a file where it belongs.
     #[cfg(test)]
@@ -531,7 +531,7 @@
             AuditChainState::BrokenAt { row_id: 2 }
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// Only an age pass writes the age base. A row-cap prune run while the
     /// clock reads 1970 (before the network time arrives) used to store its
@@ -564,7 +564,7 @@
         store.audit_age_cutoff_advance(2_000).unwrap();
         assert_eq!(stored(&store), Some(5_000), "the base never moves back");
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -604,7 +604,7 @@
             AuditChainState::Intact
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// The evidence lines after the header, as JSON.
     #[cfg(test)]
@@ -651,7 +651,7 @@
         );
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// A row at or below the seal should not exist. The prune delete would
     /// remove it unverified, so it is a break: it is preserved, exactly the
@@ -697,7 +697,7 @@
         assert_eq!(audit_checkpoint(&dir).unwrap().0, 3);
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// An existing evidence file is never replaced; the new one takes a
     /// suffixed name.
@@ -731,7 +731,7 @@
             Some((2, suffixed))
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// A damaged hash on the newest row does not stop the daemon from sealing
     /// past an earlier break: the marker row chains from the damaged value as
@@ -770,7 +770,7 @@
         assert!(outcome.break_preserved);
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// A break whose seal fails after its evidence file is written (here a
     /// trigger refuses the break record) leaves that file, and every retry
@@ -813,7 +813,7 @@
         assert_eq!(audit_evidence_rows(&dir, &name).len(), 2);
         assert_eq!(store.audit_unacknowledged_breaks().unwrap().newest, Some((2, name)));
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// Health gets the count of unacknowledged breaks and the newest one, and
     /// acknowledging returns every break it cleared with its file.
@@ -866,7 +866,7 @@
         );
         assert_eq!(store.audit_unacknowledged_breaks().unwrap().count, 0);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// The store creates its evidence folder when it opens, owner-only, so a
     /// backup always finds it.
@@ -886,7 +886,7 @@
             );
         }
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// Non-vacuous tamper check: mutate a middle row directly in sqlite and
     /// assert the verifier pinpoints it — a verifier that never fails would
@@ -2115,7 +2115,7 @@
         };
         assert_eq!(first, second, "same database, same ledger epoch");
 
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let store = FedStore::open(&desc).unwrap();
         assert_ne!(

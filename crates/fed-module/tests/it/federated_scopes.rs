@@ -502,7 +502,7 @@ async fn base_scope_sync_class_verification_rename_and_unpair() {
     wait_file(&journal.join(format!("scope-probe-tool-{}-gone", renamed.scope_epoch))).await;
     observer.abort();
     drop(rig);
-    std::fs::remove_dir_all(journal).unwrap();
+    std::fs::remove_dir_all(journal).ok();
 }
 
 #[tokio::test]
@@ -577,7 +577,7 @@ async fn scoped_framed_upload_binary_reply_and_watch_preserve_bytes_and_stamp() 
     wait_file(&journal.join(format!("scope-probe-management-{}-gone", base.scope_epoch))).await;
     observer.abort();
     drop(rig);
-    std::fs::remove_dir_all(journal).unwrap();
+    std::fs::remove_dir_all(journal).ok();
 }
 
 #[tokio::test]
@@ -616,7 +616,7 @@ async fn first_dispatch_installs_only_cingulate_carrier_target() {
     }
     observer.abort();
     drop(rig);
-    std::fs::remove_dir_all(journal).unwrap();
+    std::fs::remove_dir_all(journal).ok();
 }
 
 async fn send_claim(

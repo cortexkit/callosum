@@ -5946,7 +5946,7 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
@@ -8278,7 +8278,7 @@ mod tests {
         })
         .await
         .expect("all test store owners must release the directory");
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

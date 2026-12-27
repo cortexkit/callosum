@@ -691,7 +691,7 @@ mod tests {
             })
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -736,7 +736,7 @@ mod tests {
                 .is_err()
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -918,7 +918,7 @@ mod tests {
                 .is_err()
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     // The caps below are the literal numbers from docs/push-wire.md, not the
     // constants, so changing a constant alone fails these tests.
@@ -1005,7 +1005,7 @@ mod tests {
         let sent: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert_eq!(sent["sealed_payload_base64"], encoded);
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// The one refusal that a newer Callosum may not give, so it has a reason of
@@ -1077,7 +1077,7 @@ mod tests {
                 .is_err()
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[tokio::test]
     async fn push_submit_caller_restriction_before_network() {
@@ -1109,7 +1109,7 @@ mod tests {
                 .is_err()
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[tokio::test]
     async fn push_submit_worker_outcomes_and_exact_six_key_body() {
@@ -1149,7 +1149,7 @@ mod tests {
             assert_eq!(sent.as_object().unwrap().len(), 6);
             assert!(sent.get("title").is_none() && sent.get("body").is_none());
             drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
     #[tokio::test]
@@ -1186,7 +1186,7 @@ mod tests {
             );
         }
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[tokio::test]
     async fn push_submit_any_other_status_is_indeterminate() {
@@ -1201,7 +1201,7 @@ mod tests {
             );
             task.await.unwrap();
             drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
     /// A redirect is the original endpoint's answer, and that endpoint may
@@ -1228,7 +1228,7 @@ mod tests {
             );
             task.await.unwrap();
             drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
     async fn chunked_reply_stub(reply: &[u8]) -> (String, tokio::task::JoinHandle<()>) {
@@ -1295,7 +1295,7 @@ mod tests {
         );
         task.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[tokio::test]
     async fn push_submit_reply_spacing_and_cap_boundary_are_byte_identical() {
@@ -1313,7 +1313,7 @@ mod tests {
             }
             task.await.unwrap();
             drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
     /// The service here would take more requests on each connection, and the
@@ -1349,7 +1349,7 @@ mod tests {
             .expect("the second push went out on the first one's connection")
             .unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[tokio::test]
     async fn push_submit_post_send_timeout_is_indeterminate() {
@@ -1377,7 +1377,7 @@ mod tests {
         );
         task.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[test]
     fn push_submit_confirmation_v3_3_vectors_match_production() {

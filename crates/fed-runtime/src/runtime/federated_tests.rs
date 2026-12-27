@@ -149,7 +149,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
     drop(second);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 fn opted_in(principal: Principal) -> crate::subc::FederatedProviderRegistration {
@@ -238,7 +238,7 @@ fn epochs_persist_and_each_roster_fact_or_verification_transition_advances() {
     facts.pairing_id = "store:8".into();
     assert!(epoch(&store, peer, &facts, true) > raised);
     drop(store);
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[test]
@@ -694,7 +694,7 @@ async fn shutdown_eviction_test(
         );
         tokio::task::yield_now().await;
     }
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -723,7 +723,7 @@ async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
     );
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -818,7 +818,7 @@ async fn candidate_only_updates_do_not_read_scope_roster_but_renames_and_revocat
     assert!(!scopes.state.lock().unwrap().bases.contains_key(&key));
     drop((peer_runtime, runtime, shared, scopes));
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A registry row that changes a known peer's standing (a tombstone, a
@@ -894,7 +894,7 @@ async fn registry_rows_that_change_a_peers_standing_rescan_scopes_with_an_unchan
     );
     drop((peer_runtime, runtime, shared, scopes));
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -984,7 +984,7 @@ async fn provider_opt_in_change_after_placement_does_not_dispatch() {
     drop(shared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A call with neither an agent claim nor call-origin details is placed at dispatch, under the peer's base
@@ -1081,7 +1081,7 @@ async fn unattributed_call_waiting_for_its_window_rechecks_the_provider() {
     drop(shared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A call refused after its module window, before it bound a route, leaves
@@ -1189,7 +1189,7 @@ async fn call_refused_before_binding_leaves_no_build_class_record() {
     drop(shared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -1236,7 +1236,7 @@ async fn round_18_last_call_does_not_rebuild_the_warm_route_keys() {
     drop(shared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -1356,7 +1356,7 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
     );
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1430,7 +1430,7 @@ async fn slow_peer_dispatch_reports_held_window_and_keeps_fast_refusals_quiet() 
     drop(dispatch);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[derive(Clone)]
@@ -1488,7 +1488,7 @@ async fn scope_sync_retries_busy_at_the_same_generation() {
     assert_eq!(attempts, [attempts[0]; 2]);
     harness.shutdown().await;
     drop(scopes);
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -1516,7 +1516,7 @@ async fn scope_apply_retries_busy_but_not_other_refusals() {
     assert_eq!(control.apply_generations.lock().unwrap().len(), 3);
     harness.shutdown().await;
     drop(scopes);
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1713,7 +1713,7 @@ async fn a_scope_epoch_behind_the_services_is_raised_and_the_devices_calls_run()
         );
         drop((runtime, scopes));
         harness.shutdown().await;
-        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).ok();
     }
 }
 
@@ -1760,7 +1760,7 @@ async fn a_refused_scope_is_sent_again_only_if_its_epoch_was_the_reason() {
         assert!(warnings.contains(code), "{warnings}");
         drop((runtime, scopes));
         harness.shutdown().await;
-        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).ok();
     }
 }
 
@@ -1810,7 +1810,7 @@ async fn a_reconciliation_starts_over_once_if_a_claim_is_given_up_meanwhile() {
         }
         drop((runtime, scopes));
         harness.shutdown().await;
-        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(directory).ok();
     }
 }
 
@@ -1984,7 +1984,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
     assert_eq!(scopes.state.lock().unwrap().claims.len(), 2);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -2079,7 +2079,7 @@ async fn later_valid_display_names_update_the_same_claim() {
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -2161,7 +2161,7 @@ async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts(
     assert_eq!(scopes.state.lock().unwrap().claims.len(), 4);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[test]
@@ -2242,7 +2242,7 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
     drop(prepared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A call to a module that asks for the caller's scope reads the pairing from
@@ -2284,7 +2284,7 @@ async fn a_scoped_call_waits_for_no_write_and_is_refused_after_an_unpairing() {
     );
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -2348,7 +2348,7 @@ async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untrack
         )));
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -2417,7 +2417,7 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -2467,7 +2467,7 @@ async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap()
     drop(prepared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -2539,7 +2539,7 @@ async fn federated_claim_regression_route_cap_eviction_holds_then_reuses_credit(
         .any(|route| route.module == "new-module"));
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test]
@@ -2630,7 +2630,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
     drop(prepared);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -2708,7 +2708,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
     assert_eq!(scopes.state.lock().unwrap().routes.len(), 255);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// The dispatcher records each route's build class (release build or not),
@@ -2774,7 +2774,7 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -2871,7 +2871,7 @@ async fn expired_routes_forget_build_classes_without_ending_the_scope() {
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// Evicting one peer's idle claim waits out its route's close grace. That wait
@@ -2993,7 +2993,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -3260,7 +3260,7 @@ async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
     drop(lease);
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// Seeds a retained peer with an idle claim the budget fit will pick, plus
@@ -3374,7 +3374,7 @@ async fn a_claim_the_budget_fit_is_ending_takes_no_call_until_the_end_is_acknowl
     ));
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A budget-fit end whose reply is lost may have ended the scope. The claim
@@ -3431,7 +3431,7 @@ async fn a_budget_fit_end_with_an_unknown_outcome_keeps_the_claim_unusable_until
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// The same rule for an eviction a call starts to make room for its own
@@ -3520,7 +3520,7 @@ async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_
     );
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A scope manager with a scripted daemon, a disconnected local dispatch and
@@ -3865,7 +3865,7 @@ async fn every_claim_scope_kind_is_stamp_required() {
     }
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }
 
 /// A display label is never a reason to refuse or hold a call. A claim that
@@ -3943,5 +3943,5 @@ async fn label_refresh_never_holds_the_call_and_reapplies_after_an_unknown_outco
 
     drop(scopes);
     harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    std::fs::remove_dir_all(directory).ok();
 }

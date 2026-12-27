@@ -37,7 +37,7 @@ async fn panicked_active_peer_is_reported_and_retired() {
     shared.shutdown.cancel();
     registry.await_peer_shutdown(Duration::from_secs(2)).await;
     drop((registry, shared, admission));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -67,7 +67,7 @@ async fn startup_and_discovered_peers_are_joined_before_teardown_returns() {
     tokio::time::timeout(Duration::from_secs(30), joined).await.expect("peer teardown did not join its owners").unwrap();
     assert!(registry.peer_tasks.lock().unwrap().is_none());
     drop((registry, shared, admission));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -88,7 +88,7 @@ async fn stuck_peer_shutdown_is_bounded_and_aborted() {
         .await.expect("stuck peer shutdown must have a bound");
     assert!(gone.await.is_err(), "timed-out peer must be aborted, not detached");
     drop((registry, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -104,7 +104,7 @@ async fn failed_old_owner_cannot_retire_its_replacement() {
     assert!(Arc::ptr_eq(&registry.peers.lock().unwrap()[&peer].admission, &new.admission));
     shared.shutdown.cancel();
     drop((old, new, registry, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -128,5 +128,5 @@ async fn panicked_peer_aborts_its_compaction_worker() {
     shared.shutdown.cancel();
     registry.await_peer_shutdown(Duration::from_secs(2)).await;
     drop((registry, shared, admission));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }

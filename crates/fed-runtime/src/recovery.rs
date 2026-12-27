@@ -626,7 +626,7 @@ mod tests {
         assert_ne!(peer.effect_incarnation(), saved_incarnation);
         harness.cleanup();
         drop(peer);
-        std::fs::remove_dir_all(peer_root).unwrap();
+        std::fs::remove_dir_all(peer_root).ok();
     }
 
     /// A change refused because its session ended was never sent, but the

@@ -475,7 +475,7 @@ async fn relay_grant_for_previous_account_refuses_open_without_ending_control() 
 
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

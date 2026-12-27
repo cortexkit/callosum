@@ -363,7 +363,7 @@ impl Rig {
             assert!(self.device.answered > 0, "no call was answered");
         }
         drop(self.serving);
-        std::fs::remove_dir_all(self.journal).unwrap();
+        std::fs::remove_dir_all(self.journal).ok();
     }
 }
 

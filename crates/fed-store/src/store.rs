@@ -2381,7 +2381,7 @@ mod tests {
         }).unwrap();
         assert_eq!(store.ledger_quota_usage("peer").unwrap(), (2, 18));
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -2422,8 +2422,8 @@ mod tests {
         assert_ne!(restored.incarnation(), document.source_incarnation);
         assert_eq!(restored.store.with_conn(retired_schema_objects).unwrap(), 0);
         drop(restored);
-        std::fs::remove_dir_all(source).unwrap();
-        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(source).ok();
+        std::fs::remove_dir_all(target).ok();
     }
 
     #[test]
@@ -2470,7 +2470,7 @@ mod tests {
                 .unwrap();
             assert_eq!(joined, keys[..2]);
             drop(store);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
 }

@@ -150,7 +150,7 @@ fn a_failed_key_write_leaves_no_file_at_any_name() {
         Vec::<String>::new(),
         "a failed key write must remove the file it created"
     );
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 /// A device key appears at its final name only once it is fully written:
@@ -206,7 +206,7 @@ fn a_device_key_is_published_only_once_complete() {
         vec!["device.key".to_string()],
         "the temporary copy must be removed after publication"
     );
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn key_save_syncs_each_new_directory_entry_from_the_deepest_up() {
     check("push-replace", &|path| {
         PushSealKeypair::generate().replace(path)
     });
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[cfg(unix)]
@@ -251,7 +251,7 @@ fn key_file_mode_refusal_reports_special_bits() {
     assert_eq!(DeviceKeypair::load(&path).unwrap().public(), key.public());
     fs::set_permissions(&path, fs::Permissions::from_mode(0o1600)).unwrap();
     let result = DeviceKeypair::load(&path);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
     let error = result.unwrap_err();
     assert_eq!(error, IdentityError::KeyFilePermissions { mode: 0o1600 });
     assert!(error.to_string().contains("1600"));
@@ -286,5 +286,5 @@ fn a_symlinked_key_file_is_refused() {
 
     assert_refused_as_not_regular(DeviceKeypair::load(&device_link), "device key load");
     assert_refused_as_not_regular(PushSealKeypair::load(&push_link), "push key load");
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }

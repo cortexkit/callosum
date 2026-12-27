@@ -177,7 +177,7 @@ impl RunningListener {
             "a connection task kept the router for 30 s"
         );
         drop(self.router);
-        std::fs::remove_dir_all(&self.store_dir).unwrap();
+        std::fs::remove_dir_all(&self.store_dir).ok();
     }
 }
 

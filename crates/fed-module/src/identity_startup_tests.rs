@@ -271,7 +271,7 @@ async fn refused_settings_keep_the_start_waiting_until_good_ones_come() {
     assert_eq!(metrics["settings_first_delivery"], "failed");
     assert_eq!(metrics["settings_delivery"], "active");
     assert!(metrics.get("settings_error").is_none(), "{metrics}");
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

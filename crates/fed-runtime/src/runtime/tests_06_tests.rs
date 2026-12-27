@@ -1177,7 +1177,7 @@
         );
         shared.shutdown.cancel();
         drop((inventory, manager, _store, shared));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1200,7 +1200,7 @@
             "dropping runtime owners must close the store even while health is retained"
         );
         drop(health);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1273,7 +1273,7 @@
         drop(manager);
         drop(shared);
         drop(_store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1328,7 +1328,7 @@
         assert!(!closed.connected);
         assert_eq!(closed.last_seen_ms, seen.as_u64());
         drop((inventory, _store, shared));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

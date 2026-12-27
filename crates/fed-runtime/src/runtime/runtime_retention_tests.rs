@@ -43,7 +43,7 @@ async fn live_audit_cap_increase_stops_old_prune_between_batches() {
     ran.unwrap();
     assert_eq!(store.audit_len().unwrap(), initial_rows as u64 - AUDIT_PRUNE_BATCH_ROWS);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -113,7 +113,7 @@ async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {
     assert_eq!(health.snapshot()["audit"]["row_id"], 2);
     drop(conn);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A break whose rows were copied to an evidence file does not stop audit
@@ -181,7 +181,7 @@ async fn a_preserved_audit_break_keeps_pruning_and_is_reported_until_acknowledge
     assert!(health.snapshot()["audit"]["evidence_file"].is_null());
     assert!(evidence_path.is_file(), "acknowledging deletes nothing");
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -230,7 +230,7 @@ async fn cap_pruning_is_reported_and_gauge_handles_empty_and_future_rows() {
     *health.audit_oldest_retained_ms.lock().unwrap() = None;
     assert!(health.snapshot()["audit"]["effective_retention_ms"].is_null());
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A busy worker prunes on nearly every wake, so the line about it appears at

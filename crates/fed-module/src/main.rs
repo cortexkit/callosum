@@ -4016,7 +4016,7 @@ mod tests {
                     1 + usize::from(status.starts_with("401"))
                 );
                 drop(reader);
-                std::fs::remove_dir_all(root).unwrap();
+                std::fs::remove_dir_all(root).ok();
             }
         }
     }
@@ -6187,7 +6187,7 @@ mod tests {
         drop(listener);
         // SQLite handles must close before Windows can delete their files.
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// A listen port another program holds must not stop startup: it goes on
@@ -6226,7 +6226,7 @@ mod tests {
         assert_eq!(metrics["listen_error"]["address"], address);
         drop(taken);
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     fn request(effect: &EffectRef) -> Vec<u8> {
@@ -6422,7 +6422,7 @@ mod tests {
         ));
         assert_eq!(response, json!({"account_id": account_id}));
         assert_eq!(response.as_object().unwrap().len(), 1);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -6453,7 +6453,7 @@ mod tests {
             )),
             "not_enrolled"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -6476,7 +6476,7 @@ mod tests {
             if code == "account_deleted" && detail == json!({"account_id": account_id}))
         );
         drop(source);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -6505,7 +6505,7 @@ mod tests {
             )),
             "credential_invalid"
         );
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// Every answer that says something about the account, for readers in other programs.
@@ -6613,7 +6613,7 @@ mod tests {
             assert!(request.starts_with(&format!("GET /v1/push/device/{target} HTTP/1.1\r\n")));
             assert!(request.contains("authorization: Bearer test-device-bearer"));
             drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
 
@@ -6631,7 +6631,7 @@ mod tests {
         );
         request.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -6653,7 +6653,7 @@ mod tests {
             "malformed input must be rejected before contacting the cloud"
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -6669,7 +6669,7 @@ mod tests {
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
 
         let root = temp_dir("push-device-missing-credential");
         let reader = PushDeviceReader::from_control_url(
@@ -6681,7 +6681,7 @@ mod tests {
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
 
         let root = temp_dir("push-device-source-unavailable");
         let reader = test_push_device_reader("ws://127.0.0.1:9/v1/ws", &root);
@@ -6692,7 +6692,7 @@ mod tests {
             handle_local_push_device_read(&reader, &push_device_read_request(&target)).await,
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
 
         for status in ["401 Unauthorized", "403 Forbidden"] {
             let root = temp_dir("push-device-auth");
@@ -6704,7 +6704,7 @@ mod tests {
             );
             request.await.unwrap();
             drop(reader);
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
 
         let root = temp_dir("push-device-unparseable");
@@ -6715,7 +6715,7 @@ mod tests {
         );
         request.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
 
         let root = temp_dir("push-device-unknown-state");
         let (control_url, request) =
@@ -6726,7 +6726,7 @@ mod tests {
         );
         request.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// The HELLO_ACK machine id reaches `fed_identity`, a changed id replaces
@@ -6762,7 +6762,7 @@ mod tests {
         record_daemon_machine_id(&store, Some(&second)).unwrap();
         assert_eq!(store.machine_id().unwrap(), Some(second));
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -6989,7 +6989,7 @@ mod tests {
 
         // Store loss: recreate under the same descriptor. The new store mints
         // a fresh incarnation and the send-log row died with the old database.
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
         let store = FedStore::open(&desc).unwrap();
         assert_ne!(

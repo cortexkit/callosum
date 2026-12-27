@@ -125,7 +125,7 @@ fn retiring_one_same_named_peer_keeps_the_other_and_its_alerts() {
 
     shared.shutdown.cancel();
     drop((first, second, registry, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn clean_applied_facts_clear_stale_alerts_but_live_conflicts_remain() {
     );
 
     drop((admission, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]

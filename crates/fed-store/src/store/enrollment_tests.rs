@@ -24,7 +24,7 @@ fn enrollment_intents_track_challenge_across_restart_and_keep_legacy_uncertainty
         .mark_challenged_enrollment_submission("potential-retry", "challenge-c")
         .unwrap());
     drop(store);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn enrollment_sealing_key_ids_are_not_exported_as_trust() {
     assert!(!exported.contains(&previous));
     assert!(!exported.contains("fed_enrollment_seal_intent"));
     assert!(!exported.contains("fed_enrollment_previous_seal"));
-    fs::remove_dir_all(source).unwrap();
+    fs::remove_dir_all(source).ok();
 }
 
 #[test]
@@ -103,9 +103,9 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
         .unwrap()
         .is_none());
     drop(store);
-    fs::remove_dir_all(source).unwrap();
-    fs::remove_dir_all(restored).unwrap();
-    fs::remove_dir_all(old).unwrap();
+    fs::remove_dir_all(source).ok();
+    fs::remove_dir_all(restored).ok();
+    fs::remove_dir_all(old).ok();
 }
 
 #[test]

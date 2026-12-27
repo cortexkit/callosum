@@ -1257,7 +1257,7 @@
             LedgerAnswer::Recorded { .. }
         ));
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1288,7 +1288,7 @@
                 "CLI reader {name} must not create a missing store"
             );
         }
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1329,7 +1329,7 @@
             "retirement must remove exposure"
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1348,7 +1348,7 @@
         assert!(store.clear_tombstone(peer, 11, 2).unwrap());
         assert!(!store.rdv_is_tombstoned(peer).unwrap());
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1380,7 +1380,7 @@
             "real-enrollment"
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1412,7 +1412,7 @@
             expected
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1444,7 +1444,7 @@
             2
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1491,7 +1491,7 @@
         store.send_log_settle_state(&state, "not_sent").unwrap();
         assert_eq!(store.durable_transaction_commit_count(), before);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1509,7 +1509,7 @@
             "intent"
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// The epoch cache decides admission, so it is tier 2 in `lock_poison`: a
     /// poisoned cache refuses to change, reports every epoch as poisoned and
@@ -1544,7 +1544,7 @@
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         assert!(store.is_peer_epoch_poisoned("peer", "second"));
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1567,7 +1567,7 @@
             Some("macos")
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1590,7 +1590,7 @@
         store.roster_delete(phone).unwrap();
         assert!(store.rdv_registry_platform(phone).unwrap().is_none());
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// A later version may have stored an address of a kind that this one
     /// doesn't know.
@@ -1663,7 +1663,7 @@
         store.rdv_purge_candidates_absent_from(&[]).unwrap();
         assert!(store.rdv_candidates(peer).unwrap().is_empty());
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1707,7 +1707,7 @@
             LedgerAnswer::Expired
         ));
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1754,7 +1754,7 @@
         assert_eq!(fresh.session_assertion_anchor_ms, Some(200));
         assert!(!fresh.resync_required);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1771,7 +1771,7 @@
             "SQLite {version} is older than the WAL-reset fix in 3.51.3"
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// The backup planner declares the journal as a portable file, and an
@@ -1869,7 +1869,7 @@
             std::fs::read_to_string(&path).unwrap(),
             format!("older\n{}{}", line(1), line(2))
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1919,7 +1919,7 @@
             parse_roster_retirement_journal(std::fs::read_to_string(&archived).unwrap()).unwrap(),
             vec![retired, repaired]
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     /// Concurrent appenders must never tear a line. Each append is one
     /// O_APPEND write of the whole line, so writers interleave only BETWEEN

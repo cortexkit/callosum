@@ -94,7 +94,7 @@ async fn a_report_that_a_newer_decision_overtook_is_not_repeated() {
         .expect_err("the report goes on waiting for a new replacement");
     assert_eq!(service.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

@@ -330,7 +330,7 @@ async fn startup_watermark_waits_for_recovery_and_never_confirms_poisoned_epoch(
         manager.runtime.shared.shutdown.cancel();
         manager.close_active_for_shutdown(active, None).await;
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }
 
@@ -454,7 +454,7 @@ async fn an_outcome_that_no_longer_fits_does_not_keep_two_computers_apart() {
     manager.runtime.shared.shutdown.cancel();
     manager.close_active_for_shutdown(active, None).await;
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// Activation answers a failed final scan with `fed_recovery_incomplete`

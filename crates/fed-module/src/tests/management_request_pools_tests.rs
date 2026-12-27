@@ -103,5 +103,5 @@ async fn management_watch_pool_leaves_room_for_a_query() {
     })
     .await
     .expect("the ended watches still hold the store");
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }

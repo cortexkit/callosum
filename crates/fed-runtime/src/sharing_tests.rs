@@ -772,7 +772,7 @@ async fn sharing_unpair_and_retirement_journal_remove_approvals_from_old_backups
     assert!(store.roster_entry(peer).unwrap().is_none());
     assert!(store.sharing_approvals(peer).unwrap().is_empty());
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

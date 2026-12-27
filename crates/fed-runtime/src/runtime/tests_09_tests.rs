@@ -1705,7 +1705,7 @@
         for (path, code) in fed_client_sources_from(&root) {
             sites.extend(client_raw_write_sites(&code).iter().map(|site| format!("{path}: {site}")));
         }
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
         assert_eq!(
             sites,
             [

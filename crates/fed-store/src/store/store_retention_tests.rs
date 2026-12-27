@@ -34,7 +34,7 @@ fn roster_revision_tracks_commits_from_another_connection_and_grace_deadlines() 
     assert_eq!(store.roster_revision().unwrap(), initial + 3);
     assert_eq!(store.next_assertion_grace_ms().unwrap(), Some(0));
     drop((other, store));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -83,7 +83,7 @@ fn outbox_health_counts_pending_records_and_does_not_invent_legacy_age() {
         })
     );
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn idle_batch_avoids_target_selection_and_write_transaction() {
     );
     assert_eq!(store.audit_prune_target_selection_count(), 0);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn idle_pairing_diagnostics_retention_does_not_open_writer() {
         1
     );
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A QR window nobody claimed or watches is never retired by a session or a
@@ -209,7 +209,7 @@ fn pairing_retention_settles_an_expired_unwatched_qr_window() {
         .unwrap();
     assert_eq!(row(&store), None);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn append_notifications_are_batched_and_failed_appends_do_not_wake() {
         .is_err());
     assert_eq!(wakes.load(Ordering::SeqCst), 3);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn cached_relay_noop_does_not_wait_for_connection() {
         .unwrap();
     handle.join().unwrap();
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -308,7 +308,7 @@ fn cap_warning_signal_is_exact_and_checkpoint_is_read_once() {
         AuditChainState::CheckpointOnly
     );
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn pairing_retention_preserves_obligations_and_recent_diagnostics() {
         })
         .unwrap();
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// Pruned audit rows leave their pages in the file, which backups copy whole.
@@ -426,5 +426,5 @@ fn serving_open_returns_unused_pages_and_keeps_the_audit_chain() {
         AuditChainState::Intact
     ));
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }

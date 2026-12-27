@@ -80,7 +80,7 @@ fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
     assert!(rollback.store_ahead());
     assert_eq!((rollback.recorded, rollback.chain_max), (94, 93));
     drop(sqlite);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 fn key(byte: u8) -> [u8; 65] {
@@ -128,7 +128,7 @@ fn consent_key_source_migration_classifies_phone_and_app_without_changing_keys_o
         Ok(())
     }).unwrap();
     drop(sqlite);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 fn key_fingerprint(byte: u8) -> String {
@@ -193,7 +193,7 @@ fn consent_key_voucher_backfill_uses_the_latest_allowed_audit_for_each_device() 
         })
         .unwrap();
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// Record that `confirmer` added the app here.
@@ -275,7 +275,7 @@ fn a_computer_does_not_replace_the_key_of_another_ones_app() {
     assert_eq!(has(by_code), Some(key(3).to_vec()));
     assert_eq!(vouch(other, by_code, Some(4)), Ok(State::Replaced));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
         .unwrap()
         .is_some());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 fn pair_phone(path: &Path, phone: PublicKey) {
@@ -560,7 +560,7 @@ fn registration_is_per_pairing_and_reports_what_changed() {
         "a peer with no roster row has no pairing to register under"
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -646,7 +646,7 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
         .unwrap()
         .is_some());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -719,7 +719,7 @@ fn consent_key_source_change_restarts_registration_and_only_latest_explicit_remo
     );
     assert_eq!(removed(3), Some(when));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -787,8 +787,8 @@ fn trust_export_and_import_keep_removals_but_not_active_keys() {
         None
     );
     drop(imported);
-    std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(target).unwrap();
+    std::fs::remove_dir_all(source).ok();
+    std::fs::remove_dir_all(target).ok();
 }
 
 /// How a phone's approval key ends in the next test.
@@ -887,7 +887,7 @@ fn fleet_book_after(end: KeyEnd) {
     assert_eq!(check("grant_p256", &book), Err(Refusal::SignerRemoved));
     assert!(check("revoke_device", &book).is_ok());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The clock can be ahead when a phone is paired again, which records the old
@@ -927,7 +927,7 @@ fn consent_key_registered_again_after_a_clock_correction_counts_for_shared_permi
         registered.registered_at_ms
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// An app's key counts because a computer vouched for it. That computer staying
@@ -1020,7 +1020,7 @@ fn consent_key_of_an_app_that_left_approves_no_shared_permission() {
             still_counts.push(left);
         }
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
     assert!(
         still_counts.is_empty(),
@@ -1082,7 +1082,7 @@ fn a_repeated_unpairing_ends_the_keys_at_the_time_of_the_first() {
     let (removed_ms, _) = removals(&store)[&key_fingerprint(1)];
     assert_eq!(removed_ms, 5_000);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// Write a registration as it stands in the store, past every check.
@@ -1183,7 +1183,7 @@ fn a_late_account_removal_leaves_the_key_of_a_device_paired_again() {
         .unwrap();
     assert!(store.consent_key(phone, &pairing).unwrap().is_none());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// A device that was removed from the account and enrolled again loses its
@@ -1291,7 +1291,7 @@ fn a_reenrolled_devices_key_ends_with_its_pairing_in_every_order() {
                     wrong.push(case("the new pairing's key was touched"));
                 }
                 drop(store);
-                std::fs::remove_dir_all(dir).unwrap();
+                std::fs::remove_dir_all(dir).ok();
             }
         }
     }
@@ -1323,7 +1323,7 @@ fn a_suspended_organization_device_keeps_its_key() {
     assert!(removals(&store).is_empty());
     assert!(store.fleet_device_keys().unwrap()[&key_fingerprint(1)].registered_at_ms > 0);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// A removed computer takes back what it vouched for. If a key belongs to that
@@ -1372,7 +1372,7 @@ fn removing_a_voucher_with_a_key_of_its_own_records_each_key_once() {
     assert_eq!(registrations(&store, app), vec![]);
     assert!(removals(&store)[&key_fingerprint(1)].1);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// An app's key is judged by the computer that vouched for it. When that can't
@@ -1409,7 +1409,7 @@ fn a_damaged_voucher_never_blocks_the_removal_of_its_app() {
         assert_eq!(registrations(&store, app), vec![]);
         assert!(removals(&store)[&key_fingerprint(1)].1);
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -1500,7 +1500,7 @@ fn opening_a_store_deletes_the_keys_of_pairings_that_ended_earlier() {
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     assert_eq!(removals(&store), repaired, "a second start changes nothing");
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The watches of the paired devices, of the announced keys and of the fleet's
@@ -1541,7 +1541,7 @@ fn an_account_removal_tells_the_watches_about_the_changed_key_book() {
         assert_eq!(counts(), 0, "removal {index}");
     }
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -1561,7 +1561,7 @@ fn consent_key_fleet_book_does_not_retain_a_never_counted_vouch() {
         .is_some());
     assert!(store.fleet_device_keys().unwrap().is_empty());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 fn turn_off_operation(store: &FedStore, phone: PublicKey) -> DeviceAccessChoices {
@@ -1643,7 +1643,7 @@ fn device_access_choices_are_cleared_on_repair_and_unpair_but_revision_does_not_
             > before_unpair.revision
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -1677,8 +1677,8 @@ fn device_access_choices_survive_trust_restore_but_request_replays_do_not() {
         Ok(DeviceAccessWrite::Conflict)
     ));
     drop(restored);
-    std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(target).unwrap();
+    std::fs::remove_dir_all(source).ok();
+    std::fs::remove_dir_all(target).ok();
 }
 
 #[test]
@@ -1727,8 +1727,8 @@ fn device_access_migrates_old_off_rows_and_imports_old_trust_documents() {
         migrated.choices
     );
     drop(restored);
-    std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(target).unwrap();
+    std::fs::remove_dir_all(source).ok();
+    std::fs::remove_dir_all(target).ok();
 }
 
 #[test]
@@ -1765,7 +1765,7 @@ fn device_access_replays_expire_and_keep_only_the_last_64() {
         matches!(write("64", 24 * 60 * 60 * 1_000 + 2, b"new"), DeviceAccessWrite::Saved { body, .. } if body == b"new")
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The second keys of devices as a reader of the key book gets them, by
@@ -1982,7 +1982,7 @@ fn a_second_key_ends_with_its_first_key_on_every_way() {
             "{name}"
         );
         drop(rig.store);
-        std::fs::remove_dir_all(rig.dir).unwrap();
+        std::fs::remove_dir_all(rig.dir).ok();
     }
 }
 
@@ -2016,7 +2016,7 @@ fn the_store_clears_a_second_key_when_the_first_one_changes() {
         .unwrap();
     assert_eq!(tap_rows(&store), 0);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// A first key can stop counting and count again under the same registration.
@@ -2090,7 +2090,7 @@ fn a_second_key_counts_only_while_its_first_key_does() {
         .unwrap();
     assert_eq!(taps(&store)[&id], (late + 1, Some(late)));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// A second key whose first key never counted here can't be used for anything,
@@ -2126,7 +2126,7 @@ fn a_second_key_that_never_counted_is_not_retained() {
         .unwrap();
     assert!(!kept);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// A restore keeps the ends of second keys, as those of first keys, and a
@@ -2167,7 +2167,7 @@ fn a_restore_keeps_the_ends_of_second_keys() {
         assert_eq!(taps(&restored), expected.into_iter().collect());
         assert_eq!(tap_rows(&restored), 0);
         drop(restored);
-        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(target).ok();
     }
-    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(source).ok();
 }

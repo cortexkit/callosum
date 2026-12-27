@@ -768,7 +768,7 @@ mod tests {
             })
         );
         assert_eq!(response.as_object().unwrap().len(), 3);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]

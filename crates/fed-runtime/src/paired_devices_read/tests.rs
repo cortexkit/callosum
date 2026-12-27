@@ -2138,7 +2138,7 @@ fn pairing_id_changes_across_trust_import_even_when_counter_repeats() {
         "a repeated counter after import must not revive an approval"
     );
     drop(imported);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

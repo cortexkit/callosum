@@ -35,7 +35,7 @@ async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
     );
     task.await.unwrap();
     drop(reader);
-    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&root).ok();
 
     let root = temp_dir("push-device-reply-cap-boundary");
     let mut at_limit = br#"{"state":"no_route"}"#.to_vec();
@@ -45,7 +45,7 @@ async fn push_device_reply_rejects_body_over_64_kib_and_accepts_the_limit() {
     assert_eq!(reader.read(&target).await.unwrap(), at_limit);
     task.await.unwrap();
     drop(reader);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]

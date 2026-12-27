@@ -1538,7 +1538,7 @@ mod lifecycle_tests {
             let subc = report.find("subc.2026-01-01.log").unwrap();
             assert!(callosum < subc, "callosum's log prints first:\n{report}");
             assert!(rig.exists(), "a failing rig must be kept");
-            std::fs::remove_dir_all(&rig).unwrap();
+            std::fs::remove_dir_all(&rig).ok();
         }
     }
 
@@ -1621,6 +1621,6 @@ while True: signal.pause()
              (shutdown took {shutdown_took:?}; a time near the {budget:?} budget \
              means TERM did not end the group and shutdown escalated to KILL)"
         );
-        std::fs::remove_dir_all(retained).unwrap();
+        std::fs::remove_dir_all(retained).ok();
     }
 }

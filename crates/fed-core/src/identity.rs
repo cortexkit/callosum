@@ -1150,7 +1150,7 @@ mod tests {
                 );
             }
         }
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1173,7 +1173,7 @@ mod tests {
             matches!(PushSealKeypair::load(&path), Err(IdentityError::KeyFileIo(message)) if message == "owner protection denied"),
             "push-seal load must fail on protection denial before parsing invalid bytes"
         );
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1187,7 +1187,7 @@ mod tests {
             ("device load", DeviceKeypair::load(&path).unwrap_err()),
             ("push seal load", PushSealKeypair::load(&path).unwrap_err()),
         ];
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
 
         let leaked_by: Vec<_> = errors
             .into_iter()
@@ -1347,7 +1347,7 @@ mod tests {
                 "refused identity must not be rewritten"
             );
         }
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -1389,7 +1389,7 @@ mod tests {
             1,
             "temporary keys must be removed"
         );
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     // Windows uses a different handle type supplied by the shared helper.
@@ -1403,7 +1403,7 @@ mod tests {
 
         sync_parent_directory(&target).expect("read-only directory handle is syncable");
 
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     #[cfg(unix)]
@@ -1420,7 +1420,7 @@ mod tests {
         let error = finish_directory_sync(Err(error)).expect_err("EISDIR must propagate");
         assert_eq!(error.kind(), ErrorKind::IsADirectory);
 
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -1102,9 +1102,9 @@ async fn scripted_origin_store_recreation_remigrates_peer() {
     let second = read_origin_store(&second_path.join("data"));
     assert_ne!(first.incarnation, second.incarnation);
     assert!(second.roster_keys.contains(&origin.peer_pub));
-    std::fs::remove_dir_all(second_path).unwrap();
-    std::fs::remove_dir_all(origin.key_dir).unwrap();
-    std::fs::remove_dir_all(keys).unwrap();
+    std::fs::remove_dir_all(second_path).ok();
+    std::fs::remove_dir_all(origin.key_dir).ok();
+    std::fs::remove_dir_all(keys).ok();
 }
 
 #[cfg(unix)]

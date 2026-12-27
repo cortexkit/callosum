@@ -54,7 +54,7 @@ fn an_approval_at_this_computer_answers_only_that_join() {
     arrives("5", other, "");
     assert_eq!(unanswered_joins(&dir), ["3", "4", "5"]);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -102,5 +102,5 @@ fn the_first_start_answers_once_for_the_devices_that_are_paired_already() {
         ["3", "4", "5"],
         "only the first start"
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }

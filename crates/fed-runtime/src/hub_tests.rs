@@ -531,7 +531,7 @@ fn hub_is_learned_state_and_is_not_restored_by_trust_import() {
         .effective_verified());
     assert!(store.hub_read().unwrap().is_none());
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]

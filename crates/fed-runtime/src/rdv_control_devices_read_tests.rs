@@ -123,7 +123,7 @@ async fn request_snapshot_uses_published_addresses_without_enumeration() {
     assert_eq!(reply["self"]["lan_addrs"], serde_json::json!(expected));
     shared.shutdown.cancel();
     drop((runtime, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -166,5 +166,5 @@ async fn route_only_changes_refresh_inventory_without_republishing_candidates() 
     assert_eq!(mdns.advertisements.len(), 1);
     shared.shutdown.cancel();
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }

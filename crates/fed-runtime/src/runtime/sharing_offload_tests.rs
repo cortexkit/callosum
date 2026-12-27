@@ -101,7 +101,7 @@ async fn sharing_catalog_install_keeps_the_async_worker_free_and_precedes_public
     }
     shared.shutdown.cancel();
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -157,7 +157,7 @@ async fn unchanged_catalog_does_not_block_an_async_worker_on_an_access_transacti
     };
     writer.await.unwrap().unwrap();
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
     assert!(
         progressed,
         "catalog publication blocked the async worker during a store transaction"
@@ -191,7 +191,7 @@ async fn sharing_registration_stays_on_the_peer_creation_blocking_worker() {
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

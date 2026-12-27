@@ -2266,7 +2266,7 @@ mod claims_tests {
             LedgerAdmitDecision::Fenced
         );
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -2342,7 +2342,7 @@ mod claims_tests {
         ));
         drop(admission);
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }
 
@@ -2371,7 +2371,7 @@ mod canonical_claim_metadata_tests {
                 LedgerAdmitDecision::ReplayRecorded {body,..} if body==b"executed"));
         }
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }
 
@@ -2426,6 +2426,6 @@ mod pure_claim_settlement_regression_tests {
             }
         }
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }

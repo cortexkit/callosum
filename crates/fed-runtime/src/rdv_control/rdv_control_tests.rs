@@ -1769,7 +1769,7 @@ fn write_credential_writes_expected_content() {
     write_credential(&path, &credential).expect("credential replacement");
 
     assert_eq!(fs::read(&path).unwrap(), expected);
-    fs::remove_dir_all(temp_dir).unwrap();
+    fs::remove_dir_all(temp_dir).ok();
 }
 
 /// Concurrent writers must each publish a whole credential, or fail.
@@ -1849,7 +1849,7 @@ fn concurrent_credential_writes_never_publish_a_blend() {
         "temp files left behind: {leftovers:?}"
     );
 
-    fs::remove_dir_all(temp_dir).unwrap();
+    fs::remove_dir_all(temp_dir).ok();
 }
 
 fn org_member(epoch: u64, resync_required: bool) -> RosterEntry {
@@ -4886,7 +4886,7 @@ async fn queued_relay_open_refuses_a_tombstoned_peer() {
     shared.shutdown.cancel();
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -4901,7 +4901,7 @@ async fn queued_relay_open_refuses_when_the_tombstone_lookup_fails() {
     shared.shutdown.cancel();
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -4914,7 +4914,7 @@ async fn queued_relay_open_refuses_when_the_local_key_sorts_higher() {
     shared.shutdown.cancel();
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -8062,7 +8062,7 @@ fn credential_protection_precedes_secret_write_and_replacement() {
     });
     assert_eq!(result.unwrap_err(), "injected protection failure");
     assert_eq!(fs::read(&path).unwrap(), b"previous credential");
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 fn lan_addresses(candidates: &[LanCandidate]) -> Vec<&str> {

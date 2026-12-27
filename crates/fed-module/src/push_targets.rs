@@ -376,7 +376,7 @@ mod tests {
         assert!(value["targets"][0].get("push").is_none());
         task.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -420,7 +420,7 @@ mod tests {
         assert!(bytes.windows(raw.len()).any(|window| window == raw));
         task.await.unwrap();
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -498,7 +498,7 @@ mod tests {
             expected
         );
         task.await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -542,7 +542,7 @@ mod tests {
         // `secrets` keeps the store open, and Windows refuses to delete an
         // open database file.
         drop(secrets);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -567,7 +567,7 @@ mod tests {
                 .is_err()
         );
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -594,7 +594,7 @@ mod tests {
         assert!(events.recv().await.is_some());
         assert!(events.recv().await.is_some());
         drop(reader);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -659,7 +659,7 @@ mod tests {
         assert_eq!(targets[0]["fingerprint"], paired.public_key.fingerprint());
         assert_eq!(value["complete"], second_complete);
         worker.await.unwrap();
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]

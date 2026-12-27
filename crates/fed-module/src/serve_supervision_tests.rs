@@ -133,7 +133,7 @@ async fn registration_hook_observes_flushed_teardown_logs_before_returning() {
         .expect("hook must return after the completed teardown's log writes")
         .unwrap();
     drop(dispatch);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

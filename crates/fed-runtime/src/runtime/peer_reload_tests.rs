@@ -209,7 +209,7 @@ async fn committed_device_configuration_wakes_peer_admission() {
     drop(admission);
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -325,7 +325,7 @@ async fn paired_registry_name_collision_keeps_both_peers_admitted_after_reload()
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// The lists answer with the devices of now, not with those of the start: a phone
@@ -401,7 +401,7 @@ async fn a_phone_paired_since_the_start_has_its_name_and_address_in_every_list()
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// Another process can unpair a device by writing the store. Until
@@ -647,7 +647,7 @@ async fn deferred_device_policy_reports_health_until_the_store_update_applies() 
     drop(admission);
     drop(runtime);
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A person who hears "declined" pairs again, so only a successful look into the store may

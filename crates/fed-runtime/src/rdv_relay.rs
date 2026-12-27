@@ -1326,7 +1326,7 @@ mod tests {
         .await
         .unwrap();
         drop((db, hub, store));
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     // Setup-stage stamps are written beside the dial, not in its way. Kept in

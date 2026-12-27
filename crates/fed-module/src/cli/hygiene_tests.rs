@@ -115,7 +115,7 @@ fn atomic_replace_writes_through_a_symbolic_link() {
         );
     }
     assert_eq!(fs::read(&real).unwrap(), b"new\n");
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 /// The trust export replaces the output file rather than rewriting it in
@@ -138,7 +138,7 @@ fn trust_export_replaces_the_output_file_instead_of_truncating_it() {
         b"earlier export\n",
         "the export rewrote the earlier file in place"
     );
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[cfg(unix)]
@@ -155,7 +155,7 @@ fn trust_export_replacement_is_owner_only() {
         fs::metadata(&output).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[cfg(windows)]
@@ -197,7 +197,7 @@ fn trust_export_replacement_preserves_owner_only_dacl() {
         protected(&output),
         "the replacement must disable inheritance"
     );
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 fn tombstone() -> LocalTombstoneRecord {
@@ -409,7 +409,7 @@ fn daemon_login_keeps_store_tombstones_and_replaces_the_token_and_pin() {
         })
     );
     drop(source);
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 /// A missing or legacy credential backend can be repaired by the daemon without
@@ -431,7 +431,7 @@ fn daemon_login_repairs_a_missing_or_legacy_credential() {
         assert!(current.tombstones.is_empty());
         fs::write(&path, "legacy-token\n").unwrap();
     }
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 /// A leading store flag does not change the `ack` action or its help path.
@@ -501,7 +501,7 @@ fn devices_reads_the_subcommand_after_flags_and_points_to_its_help() {
             error.message
         );
     }
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 fn join_notice(
@@ -595,7 +595,7 @@ fn the_commands_beside_a_new_device_are_accepted() {
         ["devices", "remove", &device.fingerprint()]
     );
     drop(store);
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 /// The old phone or computer is still paired when a person reads this advice.

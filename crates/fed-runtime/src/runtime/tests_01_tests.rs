@@ -759,7 +759,7 @@
         retry.await.unwrap();
         // Close every SQLite owner before deleting the fixture on Windows.
         drop((admission, store));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -869,7 +869,7 @@
         assert!(!link.provider_reconcile_retry.lock().unwrap().worker_active);
         // Both the manager and its link retain the SQLite store.
         drop((link, manager));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -945,7 +945,7 @@
         );
         // Close every SQLite owner before deleting the fixture on Windows.
         drop((authority, store));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1095,7 +1095,7 @@
                 .contains(&fixed.peer.public_key));
             shared.shutdown.cancel();
             drop((fixed, registry, shared));
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
     #[cfg(test)]
@@ -1176,7 +1176,7 @@
         .await
         .expect("SQLite owners did not drain during test teardown");
         drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1198,7 +1198,7 @@
         );
         shared.unregister_active_peer(&new);
         drop(shared);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test(start_paused = true)]
@@ -1317,7 +1317,7 @@
         assert!(dynamic.control_rx.try_recv().is_err());
         shared.shutdown.cancel();
         drop((dynamic, fixed, registry, shared));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     async fn unpolled_session() -> (SessionDriver<DuplexStream>, SessionHandle, DuplexStream) {
@@ -1412,7 +1412,7 @@
         drop(driver);
         // The pending send must drop before its manager, which owns SQLite.
         drop(manager);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1473,7 +1473,7 @@
             drop(driver);
             // The dormant state and manager both retain the SQLite store.
             drop((dormant, manager));
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
     #[cfg(test)]
@@ -1674,7 +1674,7 @@
         shared.shutdown.cancel();
         hub.await.unwrap();
         drop(shared);
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[test]
@@ -1918,7 +1918,7 @@
         }
         // The notification borrows authority; release it before closing SQLite.
         drop((authority, store));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     const DOMAIN_TEST_ORG: &str = "org";

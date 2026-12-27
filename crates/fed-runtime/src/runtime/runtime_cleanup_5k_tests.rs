@@ -68,7 +68,7 @@ fn epoch_push_refuses_unreadable_roster_without_rolling_back() {
                 );
                 shared.shutdown.cancel();
                 drop((runtime, shared));
-                std::fs::remove_dir_all(root).unwrap();
+                std::fs::remove_dir_all(root).ok();
             });
     });
 }
@@ -108,7 +108,7 @@ fn org_grant_refuses_unreadable_roster_before_publishing() {
                 assert!(output.contains(&peer.fingerprint()), "{output}");
                 shared.shutdown.cancel();
                 drop((runtime, shared));
-                std::fs::remove_dir_all(root).unwrap();
+                std::fs::remove_dir_all(root).ok();
             });
     });
 }
@@ -151,7 +151,7 @@ fn reenrollment_logs_failed_read_and_keeps_pending_downgrade() {
                 assert!(output.contains(&peer.fingerprint()), "{output}");
                 shared.shutdown.cancel();
                 drop((runtime, shared));
-                std::fs::remove_dir_all(root).unwrap();
+                std::fs::remove_dir_all(root).ok();
             });
     });
 }
@@ -235,5 +235,5 @@ async fn retiring_peer_stops_pending_exposure_retry_without_writing() {
     shared.shutdown.cancel();
     assert!(replacement.admission.exposure_retry_shutdown.is_cancelled());
     drop((replacement, peer_runtime, admission, runtime, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }

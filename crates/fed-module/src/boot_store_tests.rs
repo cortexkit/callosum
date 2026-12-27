@@ -51,7 +51,7 @@ async fn boot_store_open_leaves_the_async_worker_free() {
     assert!(root.join("engram-catalog.json").is_file());
     // SQLite handles must close before Windows can delete their files.
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// Whether `run_module` in `source` reaches the store only through

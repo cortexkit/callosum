@@ -63,7 +63,7 @@ fn restored_store_outbound_call_gets_its_own_result() {
     assert_eq!(offline.ledger_epoch(), epoch);
     drop((offline, peer));
     for path in [origin_dir, peer_dir] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -89,7 +89,7 @@ fn trust_export_omits_start_namespaces() {
     assert_ne!(restored.ledger_epoch(), ledger_epoch);
     drop(restored);
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -131,7 +131,7 @@ fn paired_device_configuration_trust_round_trip_and_cli_commit() {
     assert_eq!(restored.device_configuration().unwrap(), expected);
     drop(restored);
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -231,7 +231,7 @@ fn check_fixed_share_trust_restore(
     assert_restored(&backup);
 
     for dir in [source, target, roundtrip, backup] {
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -296,7 +296,7 @@ fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
     );
     drop(restored);
     for dir in [source, target, roundtrip] {
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 use std::{sync::mpsc, thread, time::Duration};
@@ -348,7 +348,7 @@ fn vault_default_trust_restore_preserves_on_off_and_rollout_marker() {
         .any(|row| row.get("name")
             == Some(&TrustSqlValue::Text("peer_sharing_vault_default_v1".into()))));
     for dir in [source, target] {
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -415,7 +415,7 @@ fn vault_default_pre67_trust_import_enables_verified_computers_once() {
     );
     drop(restored);
     for dir in [source, target] {
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 fn exported_empty_trust_document(tag: &str) -> (std::path::PathBuf, Vec<u8>) {
@@ -1103,7 +1103,7 @@ fn unpairing_a_device_with_no_roster_row_survives_a_trust_restore() {
     );
     drop(restored);
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1162,7 +1162,7 @@ fn a_torn_final_journal_line_is_dropped_and_cut_off_by_the_next_append() {
         "the next append cuts the torn bytes off before writing"
     );
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1210,7 +1210,7 @@ fn a_torn_tail_that_is_not_utf8_blocks_no_reader() {
         )
     );
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1270,7 +1270,7 @@ fn a_whole_final_entry_without_its_newline_is_kept() {
         )
     );
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1307,7 +1307,7 @@ fn a_torn_tail_longer_than_a_read_chunk_is_cut_at_the_last_newline() {
             peer.to_hex()
         )
     );
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// Give a source store an account enrollment, the state that makes an
@@ -1409,7 +1409,7 @@ fn restored_devices_wait_for_the_account_registry_or_a_new_pairing() {
     );
     drop(restored);
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1452,7 +1452,7 @@ fn an_import_without_account_enrollment_still_marks_every_device() {
         .is_empty());
     drop(restored);
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1495,7 +1495,7 @@ fn trust_export_and_import_keep_departed_computers_fleet_record_keys() {
     assert!(restored.fleet_record_keys_seen().unwrap().is_empty());
     drop(restored);
     for dir in [source, target, old_target] {
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -1641,7 +1641,7 @@ fn an_older_copy_of_the_store_holds_its_devices_until_the_account_lists_them() {
         let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
         assert_eq!(held(&store), [lost], "only one start holds them");
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -1702,7 +1702,7 @@ fn a_store_that_nobody_replaced_is_not_held() {
         .unwrap();
     drop(store);
     assert!(held_at_start().is_empty());
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// An import holds the restored devices itself. The start after it must not hold again what a
@@ -1736,7 +1736,7 @@ fn the_start_after_a_trust_import_adds_no_second_hold() {
     assert!(held(&store).is_empty());
     drop(store);
     for path in [source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }
 
@@ -1788,7 +1788,7 @@ fn an_older_copy_with_an_unreadable_journal_waits_for_the_journal() {
     assert!(store.roster_entry(unpaired).unwrap().is_none());
     assert_eq!(release(&store), [listed]);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// Whether a signed-out computer keeps the devices of an older copy depends on whether an account
@@ -1853,7 +1853,7 @@ fn a_signed_out_computer_keeps_an_older_copy_held_if_an_account_removed_a_device
             None
         );
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -1890,9 +1890,9 @@ fn a_signed_out_computer_keeps_imported_devices_held_if_an_account_removed_a_dev
                 .unwrap();
             assert_eq!(sorted(left), expected, "{file:?}, start {start}");
         }
-        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(target).ok();
     }
-    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(source).ok();
 }
 
 /// The note outlives a trust import, and an earlier version's store brings it along.
@@ -1927,6 +1927,6 @@ fn the_file_remembers_that_an_account_removed_a_device() {
     drop(FedStore::open_for_serving(&descriptor(&dir)).unwrap());
     assert!(noted(&dir));
     for path in [dir, source, target] {
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(path).ok();
     }
 }

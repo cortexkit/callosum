@@ -37,7 +37,7 @@
             1,
             "no temporary file is left behind"
         );
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
     #[test]

@@ -1762,7 +1762,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(peers.contains(&granted_key), "the grant's entry was lost");
         assert!(peers.contains(&cli_key), "the CLI's entry was lost");
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
     fn record_test_public_identity(path: &Path, identity: &DeviceKeypair) {
         let store = crate::store::FedStore::open(&cortexkit_store::StorageDescriptor {
@@ -1799,7 +1799,7 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("start Connected Devices once"));
         assert!(!missing_store.exists());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -1832,7 +1832,7 @@ mod tests {
             .unwrap()
             .devices
             .is_empty());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -1863,7 +1863,7 @@ mod tests {
             !store.exists(),
             "invalid configuration must never be published"
         );
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -1908,7 +1908,7 @@ mod tests {
         assert!(error
             .to_string()
             .contains("fingerprint [--store <store-path>]"));
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -1949,7 +1949,7 @@ mod tests {
         );
         let persisted = crate::store::device_configuration_cli_read(&store).unwrap();
         assert_eq!(persisted.devices.len(), 1);
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -2000,7 +2000,7 @@ mod tests {
         let error = load_own_public_key(Some(path.clone())).unwrap_err();
         assert!(error.to_string().contains("start Connected Devices once"));
         assert!(!path.exists());
-        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
@@ -2100,7 +2100,7 @@ mod tests {
         let error = read_account_file(&path).unwrap_err();
         assert!(error.message.contains("is empty"), "{}", error.message);
 
-        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -2152,7 +2152,7 @@ mod tests {
         assert_eq!(secrets.credential().unwrap().device_token, token);
         drop(client);
         drop(secrets);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 
     /// When the OS has no hostname the enrollment default refuses and names
@@ -2193,7 +2193,7 @@ mod tests {
         atomic_replace(&path, expected).expect("atomic replacement");
 
         assert_eq!(fs::read(&path).unwrap(), expected);
-        fs::remove_dir_all(temp_dir).unwrap();
+        fs::remove_dir_all(temp_dir).ok();
     }
     #[test]
     fn peer_add_is_not_an_alias_for_add_peer() {
@@ -2507,7 +2507,7 @@ mod tests {
                 .to_string()
                 .contains("zed"));
         }
-        fs::remove_dir_all(temp).unwrap();
+        fs::remove_dir_all(temp).ok();
     }
 }
 

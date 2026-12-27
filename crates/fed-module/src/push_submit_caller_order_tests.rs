@@ -91,7 +91,7 @@ async fn unauthorized_caller_is_refused_before_its_params_are_validated() {
         "a refused caller must never reach the worker"
     );
     drop(reader);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

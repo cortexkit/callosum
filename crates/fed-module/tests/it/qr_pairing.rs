@@ -185,7 +185,7 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     drop(conn);
     daemon.shutdown(Duration::from_secs(20)).await.unwrap();
     drop(daemon);
-    std::fs::remove_dir_all(keys).unwrap();
+    std::fs::remove_dir_all(keys).ok();
 }
 
 /// Exercise the real daemon's operator provider, route principal and SDK stream.
@@ -504,7 +504,7 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     consumer.close().await;
     daemon.shutdown(Duration::from_secs(20)).await.unwrap();
     drop(daemon);
-    std::fs::remove_dir_all(keys).unwrap();
+    std::fs::remove_dir_all(keys).ok();
 }
 
 async fn management_notice(watch: &mut subc_client_rs::Subscription) -> serde_json::Value {

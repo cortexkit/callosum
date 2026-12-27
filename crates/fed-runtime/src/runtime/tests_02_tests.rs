@@ -675,7 +675,7 @@ async fn catalog_hub_watch_generation_triggers_one_read_and_fans_out() {
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, first, second, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[cfg(test)]
@@ -717,7 +717,7 @@ async fn catalog_hub_watch_burst_queues_at_most_one_followup_read() {
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[cfg(test)]
@@ -791,7 +791,7 @@ async fn catalog_watch_does_not_delay_recovery_from_a_transient_choice_load_fail
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[cfg(test)]
@@ -825,7 +825,7 @@ async fn catalog_hub_watch_stays_idle_until_five_minute_backstop() {
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[cfg(test)]
@@ -856,7 +856,7 @@ async fn catalog_hub_watch_retries_a_failed_read_before_the_backstop() {
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[cfg(test)]
@@ -897,7 +897,7 @@ async fn catalog_hub_watch_refusal_keeps_keepalive_cadence() {
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[cfg(test)]
@@ -931,7 +931,7 @@ async fn catalog_hub_watch_resubscribes_after_close_and_refreshes_same_generatio
     shared.shutdown.cancel();
     hub.await.unwrap();
     drop((shared, daemon));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 #[cfg(test)]
 #[tokio::test(start_paused = true)]

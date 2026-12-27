@@ -41,5 +41,5 @@ fn failed_credential_write_removes_every_staging_file() {
         [std::ffi::OsString::from("blocked.json")],
         "a failed credential publication must remove every staging file holding bearer bytes"
     );
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }

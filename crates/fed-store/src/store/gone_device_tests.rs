@@ -110,7 +110,7 @@ fn only_a_device_that_the_account_itself_named_last_is_judged_by_its_list() {
         [(gone, None)]
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn a_single_change_of_the_list_takes_and_gives_back_trust() {
     assert!(!returned.standing.unwrap().gone_from_account);
     assert!(is_trusted(&store, peer));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 /// The list is deleted when this computer leaves the account, and a restart reads only the store.
@@ -176,7 +176,7 @@ fn the_answer_holds_without_the_account_and_without_its_list() {
     assert!(!committed.effective_verified());
     assert!(!is_trusted(&store, peer));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -212,9 +212,9 @@ fn a_restore_keeps_what_the_account_said_about_a_device() {
         list_devices(&restored, &home, &[listed], &[]);
         assert!(!is_trusted(&restored, gone));
         drop(restored);
-        std::fs::remove_dir_all(target).unwrap();
+        std::fs::remove_dir_all(target).ok();
     }
-    std::fs::remove_dir_all(source).unwrap();
+    std::fs::remove_dir_all(source).ok();
 }
 
 /// A key counts only while its device does. For an app, that is its own standing and that of the
@@ -281,7 +281,7 @@ fn a_device_that_the_account_dropped_approves_nothing_until_it_is_back() {
         assert_eq!(registrations(&store, device), kept, "{case}");
         assert!(store.remote_pair_permission(voucher).unwrap().is_some());
         drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -304,7 +304,7 @@ fn a_new_enrollment_ends_the_key_of_a_device_that_was_gone() {
     assert!(store.consent_key_owners().unwrap().is_empty());
     assert!(removals(&store)[&key_fingerprint(1)].1);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]

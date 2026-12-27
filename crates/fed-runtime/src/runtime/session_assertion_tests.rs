@@ -416,7 +416,7 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     drop(manager);
     drop(shared);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// The phone's recorded key is an App Attest key, so an Android signature earns
@@ -472,7 +472,7 @@ async fn an_android_session_proof_earns_nothing_for_an_app_attest_key() {
     drop(manager);
     drop(shared);
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A phone whose assertion verifies after its first catalog snapshot is woken

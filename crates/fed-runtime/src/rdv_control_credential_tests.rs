@@ -166,7 +166,7 @@ async fn control_waits_for_an_unreadable_pending_journal_before_dialing() {
     shared.shutdown.cancel();
     task.await.unwrap();
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A saved request that can't be read may own this computer's keys, so the account connection
@@ -227,7 +227,7 @@ async fn control_waits_until_an_unreadable_request_is_cancelled() {
     shared.shutdown.cancel();
     task.await.unwrap();
     drop((secrets, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -322,7 +322,7 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         .unwrap()
         .unwrap();
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -403,7 +403,7 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
         active.device_token
     );
     drop(shared);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -609,7 +609,7 @@ async fn relay_grant_credential_failures_remain_control_errors() {
 
     shared.shutdown.cancel();
     drop((runtime, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 async fn start_unenrolled_control(
@@ -669,7 +669,7 @@ async fn unenrolled_control_parks_without_refusals() {
         .unwrap()
         .unwrap();
     drop((listener, shared, renewal));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -686,7 +686,7 @@ async fn unenrolled_control_reports_healthy_with_account_state() {
         .unwrap()
         .unwrap();
     drop((listener, shared, renewal));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -730,7 +730,7 @@ async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
         .iter()
         .any(|record| { record.target == "rdv-renew" && record.message.contains(&device) }));
     drop((listener, shared, renewal));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -769,7 +769,7 @@ async fn unenrolled_control_wakes_on_managed_sign_in_without_waiting_for_retry()
         .unwrap()
         .unwrap();
     drop((context, listener, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -809,7 +809,7 @@ fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
     );
     assert_counts_towards_refused(&error, "previously enrolled device with no token");
     drop((runtime, secrets));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -935,7 +935,7 @@ async fn account_deletion_signs_out_parks_and_wakes_on_new_join() {
         .unwrap()
         .unwrap();
     drop((listener, shared, renewal, secrets));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 fn device_token(device: &DeviceKeypair, account: &str, token_id: &str) -> String {
@@ -1681,7 +1681,7 @@ fn failed_credential_write_leaves_no_temporary_file() {
         Vec::<String>::new(),
         "a temporary file holding the bearer token must not survive a failed write"
     );
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[test]

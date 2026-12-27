@@ -22,7 +22,7 @@ async fn sweep_hello_read_panic_returns_error() {
     fixture.shared.shutdown.cancel();
     let root = fixture.root.clone();
     drop((preparation, fixture));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -79,7 +79,7 @@ async fn sweep_roster_commit_panic_fences_peer() {
     assert!(!detached.admission.new_session_allowed());
     shared.shutdown.cancel();
     drop((detached, runtime, registry, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -93,7 +93,7 @@ async fn sweep_grace_scan_panic_requests_shutdown() {
     assert_eq!(fault::pending("grace sweep read"), 0);
     assert!(shared.shutdown.is_cancelled());
     drop((registry, shared));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// The peer manager's admission reads refuse when their task panics: the

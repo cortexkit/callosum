@@ -56,7 +56,7 @@ fn an_app_version_is_written_when_it_changes_and_at_most_once_an_hour_otherwise(
     assert!(record("1.2", "554", start - HOUR_MS));
     assert_eq!(seen().2, start - HOUR_MS);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -87,7 +87,7 @@ fn only_a_paired_phone_or_app_gets_its_version_stored() {
         .unwrap());
     assert_eq!(seen_version(&store, phone).unwrap().0, "1.1");
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -137,5 +137,5 @@ fn an_app_version_goes_with_the_pairing_whatever_ends_it() {
         assert!(!name_version(&store, peer, HOUR_MS));
     }
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }

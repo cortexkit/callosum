@@ -301,8 +301,8 @@ async fn origin_14c_1_epoch_honesty() {
     let db = store(&path);
     assert_eq!(row(&db, &effect), ("ambiguous".into(), rig.epoch));
     assert_eq!(poison(&db, &rig.peer_fp, &fresh), 0);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(rig.keys).unwrap();
+    std::fs::remove_dir_all(path).ok();
+    std::fs::remove_dir_all(rig.keys).ok();
 }
 
 /// MUTATION: in runtime.rs, settle a fed_cancelled terminal instead of handing
@@ -372,8 +372,8 @@ async fn advisory(omitted: bool) {
         row(&store(&path), &effect).0.as_str(),
         "intent" | "sent"
     ));
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(rig.keys).unwrap();
+    std::fs::remove_dir_all(path).ok();
+    std::fs::remove_dir_all(rig.keys).ok();
 }
 
 /// MUTATION: in recovery.rs, skip poison_peer_epoch after a same-epoch
@@ -413,8 +413,8 @@ async fn origin_14c_7_regression_tripwire() {
     assert!(has_hello(&rig.peer.log(), restarted));
     let path = stop(rig.daemon).await;
     assert_eq!(poison(&store(&path), &rig.peer_fp, &rig.epoch), 1);
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(rig.keys).unwrap();
+    std::fs::remove_dir_all(path).ok();
+    std::fs::remove_dir_all(rig.keys).ok();
 }
 
 /// MUTATION: in runtime.rs, classify a peer-sent fed_busy as Ambiguous;
@@ -461,6 +461,6 @@ async fn origin_14c_15_busy_settles_not_sent() {
     );
     let path = stop(rig.daemon).await;
     assert_eq!(row(&store(&path), &effect).0, "not_sent");
-    std::fs::remove_dir_all(path).unwrap();
-    std::fs::remove_dir_all(rig.keys).unwrap();
+    std::fs::remove_dir_all(path).ok();
+    std::fs::remove_dir_all(rig.keys).ok();
 }

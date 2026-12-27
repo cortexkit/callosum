@@ -1496,7 +1496,7 @@ mod daemon_version_tests {
             assert_eq!(client.daemon_version().as_deref(), Some(version));
             drop(stream);
             task.await.unwrap();
-            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(root).ok();
         }
     }
 }

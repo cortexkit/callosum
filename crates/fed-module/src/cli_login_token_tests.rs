@@ -43,5 +43,5 @@ fn login_token_file_refuses_group_or_other_readable_permissions() {
         "the CLI never writes the daemon's credential backend"
     );
 
-    fs::remove_dir_all(&root).unwrap();
+    fs::remove_dir_all(&root).ok();
 }

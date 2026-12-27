@@ -520,7 +520,7 @@
         assert_eq!(meta(&finished).reachable_time_ms, 0);
         assert_eq!(meta(&unfinished).reachable_time_ms, 15);
         drop(store);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(test)]
     #[test]

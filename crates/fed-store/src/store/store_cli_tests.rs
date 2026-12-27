@@ -402,7 +402,7 @@ fn trust_probe_releases_lease_while_a_child_keeps_a_duplicate_descriptor() {
     drop(child.stdin.take());
     child.wait().unwrap();
     drop(reopened.expect("trust probe must unlock even while a child retains its descriptor"));
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]

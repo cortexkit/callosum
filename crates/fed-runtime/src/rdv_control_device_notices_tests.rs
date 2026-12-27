@@ -63,7 +63,7 @@ async fn all_six_device_notices_participate_in_the_signed_cursor() {
     assert_eq!(acks.len(), 6);
     assert_eq!(shared.store.rdv_ack_outbox().unwrap().len(), 0);
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -112,7 +112,7 @@ async fn a_join_that_was_approved_here_is_answered_when_its_notice_arrives() {
     assert_eq!(answered, ["join-approved"]);
     assert_eq!(shared.store.rdv_join_notices().unwrap().len(), 2);
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 struct NoticeSink {
@@ -224,7 +224,7 @@ async fn receipt_follows_durable_notice_processing() {
     assert!(sink.observed_seen.is_empty());
     drop(conn);
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -293,7 +293,7 @@ async fn commit_failure_after_warning_sends_no_ack_and_replay_warns_again() {
     );
     drop(conn);
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -344,7 +344,7 @@ async fn replay_after_record_before_ack_is_reacked_but_logged_once() {
     assert_eq!(logs[0], "a new device is waiting for approval; review it with `ck callosum devices list` name=\"notice-reconnect computer\"");
     assert!(!logs[0].contains('\n'));
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -397,7 +397,7 @@ async fn active_then_cancelled_logs_each_higher_version_and_acks_stale_state() {
         vec![("2".into(), true), ("10".into(), true)]
     );
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -425,7 +425,7 @@ async fn removal_and_merge_logs_use_utc_times_without_implying_an_action() {
     assert!(logs.iter().any(|line| line
         == "an account merge is waiting merge_id=01ARZ3NDEKTSV4RRFFQ69G5FB5 time=\"1970-01-03 00:00 UTC\""));
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 fn mark_context(version: &str, resolved: bool) -> NoticeContext<'_> {
@@ -474,7 +474,7 @@ fn resolved_drops_pending_marks_atomically_and_keeps_resolved_replay_mark() {
     );
     drop(conn);
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[test]
@@ -506,7 +506,7 @@ fn local_seven_day_pruning_is_strict_at_the_receipt_time_boundary() {
         "a backwards clock doesn't change operation state"
     );
     drop((runtime, shared));
-    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]

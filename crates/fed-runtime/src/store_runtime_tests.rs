@@ -389,7 +389,7 @@ fn secret_source_first_start(existing: bool) {
     drop(again);
     drop(source);
     drop(store);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -419,7 +419,7 @@ fn secret_source_renewal_uses_memory_and_retries_failed_persistence() {
     );
     drop(source);
     drop(store);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn secret_source_first_start_replays_extra_tombstone_beside_existing_history() {
     );
     drop(source);
     drop(store);
-    fs::remove_dir_all(dir).unwrap();
+    fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -527,7 +527,7 @@ fn secret_source_bad_token_still_imports_readable_revocations() {
         assert!(source.account_id().is_err());
         drop(source);
         drop(store);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -562,7 +562,7 @@ fn secret_source_missing_and_plain_token_files_start_and_allow_login_repair() {
         );
         drop(source);
         drop(store);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 }
 
@@ -596,6 +596,6 @@ fn secret_source_malformed_structured_json_refuses_startup_with_recovery() {
         assert!(store.enrollment_tombstones().unwrap().is_empty());
         drop(source);
         drop(store);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir).ok();
     }
 }

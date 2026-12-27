@@ -75,7 +75,7 @@ async fn a_device_that_does_not_answer_does_not_hold_up_the_others() {
     runtime.shared.shutdown.cancel();
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop((leaving, discovered, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// The person takes a permission away from a phone while the task of an unpaired
@@ -114,7 +114,7 @@ async fn a_narrowed_permission_counts_while_an_unpaired_computer_is_still_busy()
     assert_eq!(apply.await.unwrap(), Ok(()));
     runtime.shared.shutdown.cancel();
     drop((computer, phone, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// The unpairing reaches a computer's task twice: as a change of its trust, which
@@ -148,7 +148,7 @@ async fn a_withdrawal_ends_the_wait_for_running_calls_of_an_unpaired_computer() 
     runtime.shared.shutdown.cancel();
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop((admission, control, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A device was unpaired and paired again before its old task had ended. The old
@@ -185,7 +185,7 @@ async fn a_device_paired_again_during_its_withdrawal_gets_a_new_runtime() {
     runtime.shared.shutdown.cancel();
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop((device, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -211,7 +211,7 @@ async fn devices_that_do_not_answer_share_one_wait() {
     );
     runtime.shared.shutdown.cancel();
     drop((first, second, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -250,7 +250,7 @@ async fn failed_withdrawal_restores_accept_sender() {
         assert!(runtime.peers.lock().unwrap()[&key].withdrawing);
         runtime.shared.shutdown.cancel();
         drop((peer, runtime));
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
 }
 
@@ -271,7 +271,7 @@ async fn full_control_queue_is_bounded_by_withdrawal_deadline() {
     assert!(runtime.peer_lifecycle.try_lock().is_ok());
     runtime.shared.shutdown.cancel();
     drop((peer, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test(start_paused = true)]
@@ -299,7 +299,7 @@ async fn control_enqueue_time_counts_toward_ack_deadline() {
     );
     runtime.shared.shutdown.cancel();
     drop((peer, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A task that has had its 30 s in one pass isn't given them again by the next
@@ -330,7 +330,7 @@ async fn a_silent_device_is_told_once_and_waited_for_only_briefly_after_that() {
     assert!(!runtime.peers.lock().unwrap().contains_key(&key));
     runtime.shared.shutdown.cancel();
     drop((control, peer, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// The person changes something else while a device that leaves is waited for. The
@@ -359,7 +359,7 @@ async fn another_change_of_the_policy_ends_the_wait_for_a_silent_device() {
     );
     runtime.shared.shutdown.cancel();
     drop((peer, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 /// A device was paired again while its old task was still busy, and the pass didn't
@@ -452,5 +452,5 @@ async fn a_replaced_device_starts_as_soon_as_its_old_task_has_ended() {
     watcher.await.unwrap();
     runtime.await_peer_shutdown(Duration::from_secs(30)).await;
     drop((old, store, runtime));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }

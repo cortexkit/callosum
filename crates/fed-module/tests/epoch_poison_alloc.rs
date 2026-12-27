@@ -105,5 +105,5 @@ fn epoch_poison_lookup_borrows_keys_without_allocating() {
     assert!(reopened.is_peer_epoch_poisoned("peer-a", "epoch-2"));
     assert!(!reopened.is_peer_epoch_poisoned("peer-b", "epoch-1"));
     drop(reopened);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }

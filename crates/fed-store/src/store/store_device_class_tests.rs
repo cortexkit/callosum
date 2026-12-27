@@ -105,7 +105,7 @@ fn check_fixed_share_migration(version: u32, module: &str, share: &str, operatio
         .unwrap()
         .contains_key(&key));
     drop(reopened);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn hub_move_status_backfill_runs_once_for_verified_computers_and_preserves_off()
     );
     assert!(store.sharing_approvals(later).unwrap().is_empty());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -263,7 +263,7 @@ fn hub_default_backfill_runs_once_and_only_for_verified_computers() {
     );
     assert!(!store.sharing_approvals(later).unwrap().contains_key(&hub));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -332,7 +332,7 @@ fn automatic_shares_legacy_pair_and_repair_but_not_phone_sim_app_or_reclass() {
         Some(&expected_spending_figures)
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn vault_default_backfill_runs_once_and_preserves_explicit_off() {
         Ok(())
     }).unwrap();
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn vault_default_legacy_computer_pair_and_repair_but_not_phone_or_reclass() {
         crate::sharing::Approval::AllDeclared
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 // The device class for a paired computer was stored as `mac` up to schema 47
@@ -630,7 +630,7 @@ fn app_device_class_upgrade_preserves_roster_and_qr_state() {
     }).unwrap();
     assert_eq!(stored_class(&store, app), Some(DeviceClass::App));
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -654,8 +654,8 @@ fn app_device_class_survives_trust_export_and_import() {
     let restored = FedStore::open(&descriptor(&target)).unwrap();
     assert_eq!(stored_class(&restored, peer), Some(DeviceClass::App));
     drop(restored);
-    std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(target).unwrap();
+    std::fs::remove_dir_all(source).ok();
+    std::fs::remove_dir_all(target).ok();
 }
 
 #[test]
@@ -700,14 +700,14 @@ fn fleet_record_keys_seen_migration_copies_paired_computers_valid_keys() {
         BTreeMap::from([(machine(1), keys.clone()), (machine(2), keys)])
     );
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 
     let dir = temp_dir("fleet-record-keys-seen-empty");
     drop(store_at_schema(&dir, FLEET_RECORD_KEYS_SEEN_SCHEMA - 1));
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     assert!(store.fleet_record_keys_seen().unwrap().is_empty());
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -775,7 +775,7 @@ fn the_send_queue_can_note_a_refused_revoke_and_keeps_its_rows() {
         .unwrap());
     assert_eq!(refused("r", "digest-r"), None);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
 
 #[test]
@@ -820,5 +820,5 @@ fn fleet_deny_migration_keeps_what_waits_to_be_published() {
     };
     assert_eq!(rows, [row("revoke", "r", 1), row("answer", "a", 2)]);
     drop(store);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir).ok();
 }
