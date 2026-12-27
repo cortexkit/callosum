@@ -367,12 +367,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/local-caller-outcomes-v2/README.md",
     },
     "test-vectors/local-caller-outcomes-v2/SHA256SUMS": {
-        "sha256": "998d90cdadf11d9861ef356ce9fddc9e792615e1c86d739fbf8d7905bae7d2bf",
+        "sha256": "4c32091ddc73c9d046a81f86d1dde8b060022afefdc7723eb61a1f1c296d45fe",
         "source_repo": "callosum (local-caller-outcomes-v2 vectors)",
         "source_path": "test-vectors/local-caller-outcomes-v2/SHA256SUMS",
     },
     "test-vectors/local-caller-outcomes-v2/cases.json": {
-        "sha256": "fa33c61adf6ea7aa71db38ff970766b4b6e50c551151ad588e6406f555a54dbb",
+        "sha256": "c31850e4de402c6f741cfd965eab32b23eae45da385b2e900bae9e30dc8807a6",
         "source_repo": "callosum (production-generated local-caller-outcomes-v2 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/local_caller_outcomes_tests.rs",
     },

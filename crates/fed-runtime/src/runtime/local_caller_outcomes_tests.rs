@@ -49,6 +49,20 @@ fn local_error(outcome: HandlerOutcome) -> Value {
     }
 }
 
+fn recording_error(outcome: HandlerOutcome, peer: &str) -> Value {
+    let mut error = local_error(outcome);
+    if let Some(target) = error
+        .pointer_mut("/detail/causes/0/values/target")
+        .and_then(Value::as_object_mut)
+    {
+        // The harness makes a fresh key for each link. Check that the actual
+        // cause uses that peer, then give the recorded example a stable ID.
+        assert_eq!(target["id"], peer);
+        target.insert("id".into(), json!("11111111111111111111111111111111"));
+    }
+    error
+}
+
 fn error_body(code: &str, message: &str) -> Value {
     serde_json::to_value(subc_protocol::ErrorBody::new(
         code.to_owned(),
@@ -210,8 +224,12 @@ async fn local_admission_examples() -> Vec<(&'static str, &'static str, Value)> 
         .handle_request(CancellationToken::new(), call_body("mutate"))
         .await;
 
-    let explained =
-        |outcome| local_error(handler.explain_refusal(outcome, CallSource::UnaryTerminal));
+    let explained = |outcome| {
+        recording_error(
+            handler.explain_refusal(outcome, CallSource::UnaryTerminal),
+            &handler.peer_fp,
+        )
+    };
 
     assert!(harness.outbound.lock().await.is_empty());
     assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
@@ -258,7 +276,10 @@ async fn local_watch_examples() -> Vec<(&'static str, &'static str, Value)> {
         examples.push((
             code,
             NEVER_SENT,
-            local_error(handler.explain_refusal(outcome, CallSource::Watch)),
+            recording_error(
+                handler.explain_refusal(outcome, CallSource::Watch),
+                &handler.peer_fp,
+            ),
         ));
     }
     examples
