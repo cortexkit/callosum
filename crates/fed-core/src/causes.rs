@@ -52,6 +52,8 @@ define_causes! {
         };
     app_proof_missing() => PERMISSION,
         "No valid proof came that the phone runs a released version of Alfonso.";
+    backup_list_old() => DISK,
+        "The file that tells Backup and Restore what to save of Connected Devices is missing or old. A restart writes it anew.";
     bus_unreachable(duration_ms: u64) => CONNECTION,
         "The message bus on this computer doesn't answer Connected Devices, so other parts don't hear about removed devices.",
         [
@@ -63,6 +65,8 @@ define_causes! {
         "A paired device has so many unconfirmed changes here that this computer takes no more from it.";
     check_failed() => DEFECT,
         "Connected Devices couldn't check its own state, so nothing is known about it.";
+    check_unfinished() => OTHER,
+        "A check of Connected Devices' data couldn't be done this time. Nothing is known to be wrong.";
     code_expired() => INPUT,
         "The pairing code is too old, or a newer one has replaced it.";
     code_not_from_account() => NOT_FOUND,
@@ -148,6 +152,8 @@ define_causes! {
         "No device is connected, and at least one can't be used until something changes. A device that sleeps or is off never causes this.";
     devices_held() => DISK,
         "An older device list was put back, and nobody can tell which of its devices were unpaired since, so none may connect.";
+    history_broken() => DEFECT,
+        "The record of what devices did here was changed or lost a part. Nothing can be repaired by the person; a report helps.";
     history_not_kept() => DISK,
         "What devices do here isn't being recorded at the moment. The devices work.";
     history_unverified() => DISK,
@@ -354,6 +360,10 @@ define_causes! {
         ], |cause| {
             cause.with_value("target", target)
         };
+    store_damaged() => DISK,
+        "The database of Connected Devices with the paired devices and their permissions is damaged or can't be read. A backup doesn't bring it back: the person starts with an empty one and pairs the devices again.";
+    store_log_large() => LIMIT,
+        "The log of recent changes beside the database has grown over 256 MiB. A restart of Connected Devices shrinks it.";
     target_left_account(target: Value) => NOT_FOUND,
         "The computer was removed from the account. Nothing was done.",
         [
@@ -391,6 +401,8 @@ define_causes! {
         };
     unpaired_device_fault() => CONNECTION,
         "A device that isn't paired yet can't be used until something changes. The paired ones are fine.";
+    unpaired_record_damaged() => DISK,
+        "The record of unpaired devices is damaged. Paired devices can't be brought back from a trust backup until it's repaired.";
     unpaired_record_unreadable() => DISK,
         "The record of unpaired devices can't be read. It's needed only if an older device list is ever put back.";
     vault_too_old() => UPDATE,

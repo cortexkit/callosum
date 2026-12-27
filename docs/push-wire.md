@@ -6107,6 +6107,10 @@ can explain what happened in the person's language. The outer error code, Englis
 - In `pairing_computer_watch`, `pairing_qr_watch`, and `remote_pairing_watch`, the
   list is `causes` alongside the state. A QR confirmation reply that reports a
   mismatch also puts `causes` alongside its result.
+- A finding of `ck-callosum doctor` has its cause beside its `summary`, for a caller
+  that names `causes/v1` in `CORTEXKIT_DOCTOR_READS`. The database being too new and
+  a store that wasn't checked are causes of the shared libraries, with their owner in
+  `module`.
 - The health report will put `causes` beside `summary` once its protocol supports
   that member; it is not sent by the current health report. Health causes follow
   the order of the summary, including settings refusals or approvals still

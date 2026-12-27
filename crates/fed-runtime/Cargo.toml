@@ -29,7 +29,7 @@ subc-jsonc = "=0.1.7"
 rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
-cortexkit-doctor = "=0.7.5"
+cortexkit-doctor = "=0.7.7"
 cortexkit-lease = { workspace = true }
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }

@@ -59,10 +59,33 @@ fn finding<'a>(findings: &'a [Finding], id: &str) -> &'a Finding {
     matches[0]
 }
 
+/// The ids of `findings`, each of which has to explain itself to an app, too.
 fn ids(findings: &[Finding]) -> Vec<&str> {
     findings
         .iter()
-        .map(|finding| finding.id().as_str())
+        .map(|finding| {
+            let id = finding.id().as_str();
+            let [cause] = finding.causes() else {
+                panic!("one cause for {id}: {finding:?}");
+            };
+            let expected = match id {
+                "store.wal_large" => "store_log_large",
+                "store.unreadable" | "store.corrupt" => "store_damaged",
+                "store.newer_than_program" => "database_newer",
+                "store.integrity_unchecked" | "audit.chain_unchecked" => "check_unfinished",
+                "audit.chain_broken" => "history_broken",
+                "retirements.journal_unreadable" => "unpaired_record_damaged",
+                ENGRAM_CATALOG_ID => "backup_list_old",
+                // The doctor library finds these and brings its own causes.
+                "store.not_checked" | "store.in_use" => {
+                    assert!(cause.code.starts_with("not_checked_"), "{cause:?}");
+                    return id;
+                }
+                _ => panic!("no cause is known for {id}"),
+            };
+            assert_eq!(cause.code, expected, "{id}");
+            id
+        })
         .collect()
 }
 

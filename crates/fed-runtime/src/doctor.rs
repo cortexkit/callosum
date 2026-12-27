@@ -17,6 +17,7 @@ use cortexkit_doctor::{
     store::{Store, READ_PRAGMAS},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, Severity,
 };
+use fed_core::causes::{self, Cause};
 use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
@@ -130,6 +131,7 @@ fn check_at(data_home: &Path, mode: Mode) -> Vec<Finding> {
             Severity::Warning,
             STORE_WAL_LARGE_SUMMARY,
             numeric_evidence("wal_bytes", EvidenceValue::Bytes(wal_bytes)),
+            causes::store_log_large(),
         ));
     }
 
@@ -179,6 +181,7 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
                     EvidenceValue::Version(STORE_SCHEMA_VERSION.to_string()),
                 ),
             ],
+            cortexkit_store::causes::database_newer("callosum"),
         ));
     }
 
@@ -200,6 +203,7 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
                         Severity::Error,
                         AUDIT_CHAIN_BROKEN_SUMMARY,
                         audit_evidence,
+                        causes::history_broken(),
                     ));
                 }
                 Ok(_) => {}
@@ -208,6 +212,7 @@ fn read_store(uri: &str, store_path: &Path, mode: Mode) -> (Vec<Finding>, Vec<Fi
                     Severity::Warning,
                     AUDIT_CHECK_UNAVAILABLE,
                     Vec::new(),
+                    causes::check_unfinished(),
                 )),
             }
         }
@@ -223,6 +228,7 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
             Severity::Error,
             RETIREMENTS_UNREADABLE_SUMMARY,
             Vec::new(),
+            causes::unpaired_record_damaged(),
         )),
         Ok(_) => match fs::read(&paths.retirements) {
             Ok(raw) => {
@@ -236,6 +242,7 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
                         Severity::Error,
                         RETIREMENTS_UNREADABLE_SUMMARY,
                         evidence,
+                        causes::unpaired_record_damaged(),
                     ));
                 }
             }
@@ -244,6 +251,7 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
                 Severity::Error,
                 RETIREMENTS_UNREADABLE_SUMMARY,
                 Vec::new(),
+                causes::unpaired_record_damaged(),
             )),
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -252,6 +260,7 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
             Severity::Error,
             RETIREMENTS_UNREADABLE_SUMMARY,
             Vec::new(),
+            causes::unpaired_record_damaged(),
         )),
     }
 
@@ -261,6 +270,7 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
             Severity::Warning,
             ENGRAM_CATALOG_STALE_SUMMARY,
             Vec::new(),
+            causes::backup_list_old(),
         ));
     }
 }
@@ -290,6 +300,7 @@ fn store_unreadable_finding() -> Finding {
         Severity::Error,
         STORE_UNREADABLE_SUMMARY,
         Vec::new(),
+        causes::store_damaged(),
     )
 }
 
@@ -348,16 +359,22 @@ fn integrity_rows_failed(connection: &Connection) -> rusqlite::Result<bool> {
 }
 
 fn integrity_finding(result: rusqlite::Result<bool>) -> Option<Finding> {
-    let (id, severity, summary) = match result {
+    let (id, severity, summary, cause) = match result {
         Ok(false) => return None,
-        Ok(true) => ("store.corrupt", Severity::Error, STORE_CORRUPT_SUMMARY),
+        Ok(true) => (
+            "store.corrupt",
+            Severity::Error,
+            STORE_CORRUPT_SUMMARY,
+            causes::store_damaged(),
+        ),
         Err(_) => (
             "store.integrity_unchecked",
             Severity::Warning,
             STORE_CHECK_UNAVAILABLE,
+            causes::check_unfinished(),
         ),
     };
-    Some(no_fix_finding(id, severity, summary, Vec::new()))
+    Some(no_fix_finding(id, severity, summary, Vec::new(), cause))
 }
 
 fn finding_id(id: &str) -> FindingId {
@@ -374,7 +391,14 @@ fn numeric_evidence(name: &str, value: EvidenceValue) -> Vec<Evidence> {
     Evidence::new(name, value).ok().into_iter().collect()
 }
 
-fn no_fix_finding(id: &str, severity: Severity, summary: &str, evidence: Vec<Evidence>) -> Finding {
+/// `cause` says the same as `summary`, for an app that speaks the person's language.
+fn no_fix_finding(
+    id: &str,
+    severity: Severity,
+    summary: &str,
+    evidence: Vec<Evidence>,
+    cause: Cause,
+) -> Finding {
     Finding::new(
         finding_id(id),
         severity,
@@ -382,6 +406,7 @@ fn no_fix_finding(id: &str, severity: Severity, summary: &str, evidence: Vec<Evi
         evidence,
         Fix::none(false),
     )
+    .and_then(|finding| finding.with_causes(vec![cause]))
     .expect("the static finding is valid")
 }
 

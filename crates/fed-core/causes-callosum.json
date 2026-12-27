@@ -56,6 +56,11 @@
       "about": "No valid proof came that the phone runs a released version of Alfonso."
     },
     {
+      "code": "backup_list_old",
+      "group": "disk",
+      "about": "The file that tells Backup and Restore what to save of Connected Devices is missing or old. A restart writes it anew."
+    },
+    {
       "code": "bus_unreachable",
       "group": "connection",
       "about": "The message bus on this computer doesn't answer Connected Devices, so other parts don't hear about removed devices.",
@@ -75,6 +80,11 @@
       "code": "check_failed",
       "group": "defect",
       "about": "Connected Devices couldn't check its own state, so nothing is known about it."
+    },
+    {
+      "code": "check_unfinished",
+      "group": "other",
+      "about": "A check of Connected Devices' data couldn't be done this time. Nothing is known to be wrong."
     },
     {
       "code": "code_expired",
@@ -248,6 +258,11 @@
       "code": "devices_held",
       "group": "disk",
       "about": "An older device list was put back, and nobody can tell which of its devices were unpaired since, so none may connect."
+    },
+    {
+      "code": "history_broken",
+      "group": "defect",
+      "about": "The record of what devices did here was changed or lost a part. Nothing can be repaired by the person; a report helps."
     },
     {
       "code": "history_not_kept",
@@ -678,6 +693,16 @@
       ]
     },
     {
+      "code": "store_damaged",
+      "group": "disk",
+      "about": "The database of Connected Devices with the paired devices and their permissions is damaged or can't be read. A backup doesn't bring it back: the person starts with an empty one and pairs the devices again."
+    },
+    {
+      "code": "store_log_large",
+      "group": "limit",
+      "about": "The log of recent changes beside the database has grown over 256 MiB. A restart of Connected Devices shrinks it."
+    },
+    {
       "code": "target_left_account",
       "group": "not_found",
       "about": "The computer was removed from the account. Nothing was done.",
@@ -740,6 +765,11 @@
       "code": "unpaired_device_fault",
       "group": "connection",
       "about": "A device that isn't paired yet can't be used until something changes. The paired ones are fine."
+    },
+    {
+      "code": "unpaired_record_damaged",
+      "group": "disk",
+      "about": "The record of unpaired devices is damaged. Paired devices can't be brought back from a trust backup until it's repaired."
     },
     {
       "code": "unpaired_record_unreadable",
