@@ -222,6 +222,8 @@ impl PeerAdmission {
                 membership_latched: true,
                 membership_token: CancellationToken::new(),
                 roster_entry: None,
+                roster_pairing_removed: false,
+                profile_pairing_removed: false,
                 org_transport_gate: OrgTransportGate::new(),
                 gate: MutationGateState::Closed("no active session".into()),
                 gate_generation: 0,
@@ -1896,6 +1898,15 @@ impl PeerAdmission {
         self.publish_gate_state(state);
     }
 
+    pub(super) fn withdraw_profile(&self, removed: bool) {
+        let mut state = self.lock_state();
+        // This runtime is being retired, even if a new pairing has
+        // already started replacing it. The next runtime starts fresh.
+        state.profile_pairing_removed |= removed;
+        Self::close_session_admission_locked(&mut state, SNAPSHOT_ABSENT_BYE);
+        self.publish_gate_state(state);
+    }
+
     fn bump_authority_generation_or_close(state: &mut PeerAdmissionState) -> bool {
         let Some(next) =
             Self::checked_generation_increment(state.authority_generation, "authority_generation")
@@ -1927,6 +1938,7 @@ impl PeerAdmission {
             return false;
         }
         state.roster_entry = Some(entry.clone());
+        state.roster_pairing_removed = false;
         state
             .org_transport_gate
             .set_required(matches!(entry.provenance, Provenance::OrgGrant(_)));
@@ -1943,6 +1955,14 @@ impl PeerAdmission {
     /// authority, and close signal all move together so no reader can admit a
     /// mutation after the downgrade becomes observable.
     pub(super) fn publish_roster_downgrade(&self, entry: RosterEntry) -> bool {
+        self.publish_roster_refusal(entry, false)
+    }
+
+    pub(super) fn withdraw_roster_entry(&self, entry: RosterEntry) -> bool {
+        self.publish_roster_refusal(entry, true)
+    }
+
+    fn publish_roster_refusal(&self, entry: RosterEntry, row_withdrawn: bool) -> bool {
         if let Some((health, peer, name)) = &self.health {
             health.set_computer_for_peer(*peer, name, false);
         }
@@ -1963,6 +1983,7 @@ impl PeerAdmission {
         state
             .org_transport_gate
             .set_required(matches!(entry.provenance, Provenance::OrgGrant(_)));
+        state.roster_pairing_removed = row_withdrawn || entry.gone_from_account;
         state.roster_entry = Some(entry);
         state.membership_latched = true;
         for provider in state.providers.values_mut() {
@@ -2306,6 +2327,30 @@ impl PeerAdmission {
         self.lock_state().roster_entry.clone()
     }
 
+    /// What an already admitted connection should hear, not a local fence.
+    /// A missing roster row is handled separately from a suspension: retiring
+    /// an org-granted row publishes a synthetic suspension for local callers.
+    pub(super) fn pairing_removal_bye(&self) -> Option<&'static str> {
+        let state = self.lock_state();
+        let class = state
+            .roster_entry
+            .as_ref()
+            .and_then(|entry| entry.device_class);
+        ((state.profile_pairing_removed || state.roster_pairing_removed)
+            && matches!(
+                class,
+                Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App)
+            ))
+        .then_some(RECIPIENT_TOMBSTONED_BYE)
+    }
+
+    fn note_roster_pairing_removed(&self, observed: Option<&RosterEntry>) {
+        let mut state = self.lock_state();
+        if observed.is_some() && state.roster_entry.as_ref() == observed {
+            state.roster_pairing_removed = true;
+        }
+    }
+
     pub(super) fn roster_version(&self) -> u64 {
         self.lock_state()
             .roster_entry
@@ -2349,12 +2394,21 @@ impl PeerAdmission {
                 ) {
                     PeerMembershipStatus::Unpaired
                 } else if entry.gone_from_account {
+                    // This turn may close the session before the roster refresh
+                    // publishes the same removal to the connection manager.
+                    admission.note_roster_pairing_removed(admission_entry.as_ref());
                     PeerMembershipStatus::Removed
                 } else {
                     PeerMembershipStatus::Refused
                 }
             }
             Ok(None) => {
+                if admission_entry
+                    .as_ref()
+                    .is_some_and(RosterEntry::effective_verified)
+                {
+                    admission.note_roster_pairing_removed(admission_entry.as_ref());
+                }
                 if is_unpaired_discovered_peer(origin, None, admission_entry.as_ref()) {
                     PeerMembershipStatus::Unpaired
                 } else {

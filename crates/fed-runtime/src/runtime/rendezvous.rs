@@ -1330,7 +1330,7 @@ impl RendezvousRuntime {
                 .filter(|entry| Arc::ptr_eq(&entry.admission, &admission))?
                 .withdrawing = true;
         }
-        admission.close_session_admission(SNAPSHOT_ABSENT_BYE);
+        admission.withdraw_profile(removed);
         // The task reads no commands while it waits for running calls to end
         // before it closes a refused session. That can take ten minutes.
         admission.runtime_withdrawn.cancel();
@@ -4186,7 +4186,7 @@ impl RendezvousRuntime {
                 .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
             if let Some((admission, control)) = target {
                 admission.notice_machine(&self.shared, &pubkey.fingerprint(), "unpaired");
-                admission.publish_roster_downgrade(withdrawal.clone());
+                admission.withdraw_roster_entry(withdrawal.clone());
                 control.try_send(PeerControl::RosterChanged(withdrawal.clone()));
             }
         }

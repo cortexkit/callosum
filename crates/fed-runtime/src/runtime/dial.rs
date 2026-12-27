@@ -537,6 +537,17 @@ fn log_interrupted_drain(peer: &Peer) {
         "roster drain of a peer interrupted by shutdown; fencing without cancelling ledgered work");
 }
 
+fn local_bye_reason(mut reason: CloseReason, wire_code: &str, local_code: &str) -> CloseReason {
+    // The device learns that its pairing ended; local health still sees the
+    // reason for the authority change, not the device's recovery instruction.
+    if let CloseReason::LocalBye { code } | CloseReason::LocalClose { code } = &mut reason {
+        if wire_code != local_code && code == wire_code {
+            *code = local_code.to_owned();
+        }
+    }
+    reason
+}
+
 impl ConnectionManager {
     pub(super) fn preparation_context(&self) -> SessionPreparation {
         SessionPreparation {
@@ -2505,6 +2516,8 @@ impl ConnectionManager {
         .await
         {
             Some((RECIPIENT_TOMBSTONED_BYE, "recipient is tombstoned"))
+        } else if let Some(code) = self.runtime.admission.pairing_removal_bye() {
+            Some((code, "recipient is tombstoned"))
         } else if !self.runtime.admission.new_session_allowed() {
             Some((
                 FED_SUSPENDED_BYE,
@@ -2644,15 +2657,16 @@ impl ConnectionManager {
 
     /// Tell the peer that its older session stays and `prepared` doesn't.
     async fn refuse_duplicate(&self, prepared: &mut PreparedSession) {
-        log_undelivered_bye(
-            &self.peer().name,
-            send_bye_bounded(
-                &mut prepared.stream,
-                &mut prepared.noise,
+        let (code, message) = self.link.admission.pairing_removal_bye().map_or(
+            (
                 DUPLICATE_SESSION_BYE,
                 "duplicate session lost deterministic arbitration",
-            )
-            .await,
+            ),
+            |code| (code, "recipient is tombstoned"),
+        );
+        log_undelivered_bye(
+            &self.peer().name,
+            send_bye_bounded(&mut prepared.stream, &mut prepared.noise, code, message).await,
         );
     }
 
@@ -2783,7 +2797,7 @@ impl ConnectionManager {
     /// the recovery; it then waits among the preparations.
     pub(super) async fn activate_prepared_with_recovery(
         &mut self,
-        prepared: PreparedSession,
+        mut prepared: PreparedSession,
         recovery: ActivationRecovery,
         activation_deadline: Option<Instant>,
     ) -> Option<ActivePeerSession> {
@@ -2804,6 +2818,13 @@ impl ConnectionManager {
         let carrier = prepared.carrier;
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
+        if let Some(code) = self.link.admission.pairing_removal_bye() {
+            log_undelivered_bye(
+                &peer.name,
+                send_bye_bounded(&mut prepared.stream, &mut prepared.noise, code, code).await,
+            );
+            return None;
+        }
         if !self.link.admission.transport_gate_ready() {
             self.pause_before_next_dial();
             tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
@@ -2845,6 +2866,11 @@ impl ConnectionManager {
             .admission
             .bind_session(handle.clone(), &negotiated, poisoned)
         else {
+            if let Some(code) = self.link.admission.pairing_removal_bye() {
+                let _ = handle.bye(code).await;
+                let _ =
+                    tokio::time::timeout(fed_core::session::BYE_WRITE_TIMEOUT, driver.run()).await;
+            }
             self.pause_before_next_dial();
             return None;
         };
@@ -3214,8 +3240,11 @@ impl ConnectionManager {
         // tells the peer why activation failed. Wait for the driver's close
         // event before fencing the transport, or the queued BYE could be lost
         // and buffered callers would see EOF without an explicit refusal.
-        let _ = handle.bye(code).await;
-        let ended = task.await;
+        let wire_code = self.link.admission.pairing_removal_bye().unwrap_or(code);
+        let _ = handle.bye(wire_code).await;
+        let ended = task
+            .await
+            .map(|ended| local_bye_reason(ended, wire_code, code));
         if ended.as_ref().is_ok_and(connection_lost) {
             // Neither side turned the session down, so the next one can work as
             // soon as there is a connection.
@@ -3594,13 +3623,9 @@ impl ConnectionManager {
             .close_session_admission(SNAPSHOT_ABSENT_BYE);
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;
-            let _ = active.handle.bye(SNAPSHOT_ABSENT_BYE).await;
-            let reason = active
-                .task
-                .await
-                .unwrap_or_else(|e| CloseReason::Transport {
-                    what: format!("session task failed: {e}"),
-                });
+            let reason = self
+                .end_active_after_withdrawal(active, SNAPSHOT_ABSENT_BYE)
+                .await;
             self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
                 .await;
         }
@@ -3655,19 +3680,30 @@ impl ConnectionManager {
             let carrier = active.carrier;
             // Put the terminal bye on the wire before fencing the session task;
             // the fence is the authority safeguard, not the user-visible code.
-            let _ = active.handle.bye(FED_SUSPENDED_BYE).await;
-            let reason = active
-                .task
-                .await
-                .unwrap_or_else(|e| CloseReason::Transport {
-                    what: format!("session task failed: {e}"),
-                });
+            let reason = self
+                .end_active_after_withdrawal(active, FED_SUSPENDED_BYE)
+                .await;
             self.link.admission.fence_session(FED_SUSPENDED_BYE);
             self.after_session_close_with_mode(&reason, carrier, ProviderStopMode::Abort)
                 .await;
         } else {
             self.link.admission.fence_session(FED_SUSPENDED_BYE);
         }
+    }
+
+    async fn end_active_after_withdrawal(
+        &self,
+        active: ActivePeerSession,
+        code: &'static str,
+    ) -> CloseReason {
+        let wire_code = self.link.admission.pairing_removal_bye().unwrap_or(code);
+        let _ = active.handle.bye(wire_code).await;
+        active.task.await.map_or_else(
+            |e| CloseReason::Transport {
+                what: format!("session task failed: {e}"),
+            },
+            |reason| local_bye_reason(reason, wire_code, code),
+        )
     }
 
     pub(super) async fn close_active_for_tombstone(

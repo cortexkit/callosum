@@ -2589,7 +2589,7 @@ and claim scopes share the same limits, eviction, and carrier rules (§8.11).
 
   Callosum sends it to devices of every class when the core service's first drain notice to it gave the reason `restart` or `reload`. After any other reason, or without a notice, nobody knows when the computer is back, so the member is absent. A computer that receives it does nothing with it.
 - Terminal revocation codes identify their subject and MUST NOT be conflated:
-  - `fed_tombstoned` means the **recipient** peer was revoked/tombstoned. The sender emits it when that remote peer's tombstone becomes authoritative, after synchronously closing new origin and serving admission.
+  - `fed_tombstoned` means the **recipient** peer was removed. The sender emits it when that remote peer's tombstone becomes authoritative, after synchronously closing new origin and serving admission. Callosum also sends it to a phone, simulator or app when the computer unpairs it or the account stops listing it. It applies to ordinary and share sessions, including post-hello refusals. Setup that is cancelled before a refusal can be sent can still end without a `bye`; a later ordinary dial by an unpaired device gets no bytes (§3.3). For a paired computer or a peer of unknown class, local unpairing and loss of account standing keep their previous `fed_suspended` or `fed_rdv_snapshot_absent` codes. A suspension or profile replacement is not a removal.
   - `fed_local_membership_fenced` means the **sender's** own organization membership was hard-fenced (for example, because it was compromised). The recipient is healthy; the sender emits this code after synchronously closing new origin and serving admission.
 
 ## 10. Limits and DoS posture (consolidated)
@@ -3022,3 +3022,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | `app-version-v1` | Added the optional hello member `app_version` (§6), with which a phone or an app names its own version for display. A malformed one is ignored and never closes the session. Receivers without this change ignore the member. |
 | `catalog-provides-v1` | Added the optional catalog module member `provides` (§7.1) for phone, sim and app peers ([samples](../test-vectors/catalog-provides-v1/README.md)). A computer's catalog bytes are unchanged. |
 | `restoring` | Added the host reason `restoring` to the hint on `fed_target_unavailable` (§8.5), and said that a sender may keep a change that never ran for as long as that word comes. No frame changes. |
+| Goodbye after unpairing | A phone, simulator or app hears `fed_tombstoned` after local unpairing or removal from the account list (§9). Computers keep their previous codes. No frame changes. |

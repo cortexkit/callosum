@@ -1597,6 +1597,8 @@ struct PeerAdmissionState {
     membership_latched: bool,
     membership_token: CancellationToken,
     roster_entry: Option<RosterEntry>,
+    roster_pairing_removed: bool,
+    profile_pairing_removed: bool,
     /// The result of the atomic org transport predicate, held until this
     /// generation reaches the final-install authority boundary.
     org_transport_gate: OrgTransportGate,

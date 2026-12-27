@@ -409,7 +409,9 @@ pub(super) async fn prepare(
     negotiated: NegotiatedSession,
     ours: HelloParams,
 ) {
-    let refusal = if raw.carrier == CarrierKind::RelayWs {
+    let refusal = if let Some(code) = context.admission.pairing_removal_bye() {
+        Some(code)
+    } else if raw.carrier == CarrierKind::RelayWs {
         Some(BYE_SHARE_UNSUPPORTED_TRANSPORT)
     } else if !context.shared.store.share_ready()
         || !ours
@@ -429,6 +431,12 @@ pub(super) async fn prepare(
         return;
     }
     let replaced = context.share_slot.replace();
+    // Removal can race the check above and close the previous slot just
+    // before this one is registered. Check again once this session is visible.
+    if let Some(code) = context.admission.pairing_removal_bye() {
+        let _ = send_bye_bounded(&mut raw.stream, &mut raw.noise, code, code).await;
+        return;
+    }
     let remote = raw.remote_endpoint;
     let v2 = fed_core::session::share_v2_negotiated(&ours.features, &negotiated.peer_features);
     let quantum_safe = negotiated.quantum_safe;
@@ -559,7 +567,13 @@ async fn serve_until_close(
             _ = replaced.changed() => {
                 let code = *replaced.borrow();
                 let code = if code.is_empty() { SHUTDOWN_BYE } else { code };
-                let _ = handle.bye(code).await;
+                let wire_code = match code {
+                    SNAPSHOT_ABSENT_BYE | FED_SUSPENDED_BYE => {
+                        admission.pairing_removal_bye().unwrap_or(code)
+                    }
+                    _ => code,
+                };
+                let _ = handle.bye(wire_code).await;
                 return if code == BYE_SHARE_REPLACED {
                     format!("replaced by a newer share session ({code})")
                 } else if code == SHUTDOWN_BYE {
