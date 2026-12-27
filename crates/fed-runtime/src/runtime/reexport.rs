@@ -1,4 +1,5 @@
 use super::*;
+use fed_core::causes::{self, CallSource};
 
 pub(super) struct SharedProviderHandler(pub Arc<ReexportHandler>);
 
@@ -277,6 +278,7 @@ impl ReexportHandler {
             body,
             |_| async { false },
             &AtomicBool::new(false),
+            &mut CallSource::Unspecified,
         )
         .await
     }
@@ -290,6 +292,7 @@ impl ReexportHandler {
         body: Vec<u8>,
         emit: E,
         binary_reply: &AtomicBool,
+        source: &mut CallSource,
     ) -> subc_client_rs::HandlerOutcome
     where
         E: FnMut(Vec<u8>) -> EF,
@@ -346,10 +349,12 @@ impl ReexportHandler {
                 })
                 == Some(true)
         {
+            *source = CallSource::Watch;
             return self
                 .handle_origin_watch(cancellation, body, attribution.claim, emit, &offer)
                 .await;
         }
+        *source = CallSource::UnaryTerminal;
         self.handle_provider_request_claim(
             cancellation,
             surface,
@@ -357,8 +362,82 @@ impl ReexportHandler {
             attribution,
             binary_reply,
             &offer,
+            source,
         )
         .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn explain_refusal(
+        &self,
+        outcome: subc_client_rs::HandlerOutcome,
+        source: CallSource,
+    ) -> subc_client_rs::HandlerOutcome {
+        crate::cause_reply::attach(outcome, |code, detail| {
+            self.refusal_cause(code, detail, source)
+        })
+    }
+
+    fn refusal_cause(
+        &self,
+        code: &str,
+        detail: Option<&serde_json::Value>,
+        source: CallSource,
+    ) -> Option<causes::Cause> {
+        // Only Callosum errors can use the reserved fed_ codes. Replies
+        // from other modules (including executor_error) are left alone.
+        let away_name = (code == "fed_peer_away")
+            .then(|| detail?.get("machine")?.as_str())
+            .flatten();
+        causes::for_wire_code(
+            code,
+            detail,
+            source,
+            Some(causes::target(
+                &self.peer_fp,
+                away_name.or(Some(&self.peer_name)),
+            )),
+            Some(&self.remote_module),
+            None,
+        )
+    }
+
+    async fn explain_paired_refusal(
+        &self,
+        outcome: subc_client_rs::HandlerOutcome,
+        source: CallSource,
+    ) -> subc_client_rs::HandlerOutcome {
+        use subc_client_rs::HandlerOutcome;
+        let mut cause = match &outcome {
+            HandlerOutcome::Error { code, .. } => self.refusal_cause(code, None, source),
+            HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if detail.is_object() && detail.get("causes").is_none() =>
+            {
+                self.refusal_cause(code, Some(detail), source)
+            }
+            _ => return outcome,
+        };
+        if let (Some((peer, _)), Some(causes::Value::Thing { id, .. })) = (
+            self.admission.reconnect_authority.as_ref(),
+            cause
+                .as_mut()
+                .and_then(|cause| cause.values.get_mut("target")),
+        ) {
+            let (store, peer) = (Arc::clone(&self.store), *peer);
+            if let Ok(Some(machine)) = run_blocking("call refusal target", move || {
+                store
+                    .paired_device_snapshot(peer)
+                    .ok()
+                    .flatten()
+                    .filter(|row| row.entry.effective_verified() && !row.tombstoned)
+                    .and_then(|row| row.machine_id)
+            })
+            .await
+            {
+                *id = machine;
+            }
+        }
+        crate::cause_reply::attach(outcome, |_, _| cause)
     }
 
     pub(super) fn bind_surface(
@@ -410,6 +489,7 @@ impl ReexportHandler {
             crate::claims::Attribution::default(),
             &AtomicBool::new(false),
             &offer,
+            &mut CallSource::UnaryTerminal,
         )
         .await
     }
@@ -426,6 +506,7 @@ impl ReexportHandler {
         attribution: crate::claims::Attribution,
         binary_reply: &AtomicBool,
         offer: &ModuleOffer,
+        source: &mut CallSource,
     ) -> subc_client_rs::HandlerOutcome {
         // A call has two limits of the same length, one after the other. This is
         // the first: how long it may wait here for its turn or for a connection.
@@ -433,6 +514,9 @@ impl ReexportHandler {
         let wait_until =
             tokio::time::Instant::now() + Duration::from_millis(self.connection_deadline_ms());
         let (call_name, mutating) = self.origin_call_mutability(offer, surface_kind, &body);
+        if mutating {
+            *source = CallSource::ChangeTerminal;
+        }
         let mut mutation = if mutating {
             self.session.notify_demand();
             let turn = self.admission.begin_mutation(
@@ -895,10 +979,12 @@ impl ReexportHandler {
             crate::claims::Attribution::default(),
             &AtomicBool::new(false),
             &self.offer.get(),
+            &mut CallSource::UnaryTerminal,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_provider_request_claim(
         &self,
         cancellation: CancellationToken,
@@ -907,6 +993,7 @@ impl ReexportHandler {
         attribution: crate::claims::Attribution,
         binary_reply: &AtomicBool,
         offer: &ModuleOffer,
+        source: &mut CallSource,
     ) -> subc_client_rs::HandlerOutcome {
         if surface_kind == CallSurfaceKind::Tool
             && !crate::settings::AccessSettings::from_live(self.settings.as_ref())
@@ -973,6 +1060,7 @@ impl ReexportHandler {
                     attribution,
                     binary_reply,
                     offer,
+                    source,
                 ).await
             } => outcome,
         }
@@ -1389,6 +1477,7 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
         let binary_reply = AtomicBool::new(false);
+        let mut source = CallSource::Unspecified;
         let outcome = self
             .handle_attested_request_emitting(
                 ctx.route_handle(),
@@ -1396,6 +1485,7 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
                 body,
                 |notice| async { ctx.emit(notice).await.is_ok() },
                 &binary_reply,
+                &mut source,
             )
             .await;
         // The caller must not take raw bytes for JSON. The library sets the mark
@@ -1403,7 +1493,7 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
         if binary_reply.load(Ordering::Relaxed) {
             ctx.mark_binary_reply();
         }
-        outcome
+        self.explain_paired_refusal(outcome, source).await
     }
 
     async fn on_bind(

@@ -89,6 +89,9 @@ pub enum CliErrorKind {
     InvalidAppExposeProfile,
     AccountKeyMismatch,
     AccountKeyUnproven,
+    RemovalDeviceListMissing,
+    RemovalDeviceGone,
+    RemovalKeyUnusable,
     /// A signed decision about a device may have counted.
     Unconfirmed,
 }

@@ -477,7 +477,11 @@ impl RendezvousRuntime {
                     && entry.device_class == Some(DeviceClass::Computer)
             })
             .ok_or_else(|| {
-                crate::sharing::error("fed_not_paired", "hub must be a paired computer")
+                crate::cause_reply::refused(
+                    "fed_not_paired",
+                    "hub must be a paired computer",
+                    fed_core::causes::not_paired(fed_core::causes::target(&fingerprint, None)),
+                )
             })?;
         if self.router.transiently_tombstoned(key)
             || self.shared.store.rdv_is_tombstoned(key).map_err(|_| {
@@ -487,9 +491,10 @@ impl RendezvousRuntime {
                 )
             })?
         {
-            return Err(crate::sharing::error(
+            return Err(crate::cause_reply::refused(
                 "fed_not_paired",
                 "hub must be a paired computer",
+                fed_core::causes::not_paired(fed_core::causes::target(&fingerprint, None)),
             ));
         }
         let started_with = || {
@@ -538,9 +543,10 @@ impl RendezvousRuntime {
             if target.peer.as_ref().is_some_and(|(peer, entry)| {
                 runtime.shared.roster.entry(*peer).as_ref() != Some(entry)
             }) {
-                return crate::sharing::error(
+                return crate::cause_reply::refused(
                     "fed_not_paired",
                     "pairing changed during confirmation",
+                    fed_core::causes::device_changed(),
                 );
             }
             match write(&runtime.shared.store, &runtime.own_fingerprint(), peer) {

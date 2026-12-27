@@ -752,7 +752,10 @@ pub(crate) fn validate_daemon_removal(
         }
         device
             .require_cloud_signing_key()
-            .map_err(cli_error)?
+            .map_err(|error| CliError {
+                kind: crate::cli::CliErrorKind::RemovalKeyUnusable,
+                ..cli_error(error)
+            })?
             .public_key_hex()
     } else {
         if params.account_token.as_deref().is_none_or(str::is_empty) {
@@ -762,12 +765,16 @@ pub(crate) fn validate_daemon_removal(
         tests::park_removal_store_lookup(&context.store_path);
         let binding = crate::store::enrollment_cli_account_binding(&context.store_path)
             .map_err(cli_error)?
-            .ok_or_else(|| {
-                cli_error("let Connected Devices read the account's device list first")
+            .ok_or_else(|| CliError {
+                kind: crate::cli::CliErrorKind::RemovalDeviceListMissing,
+                ..cli_error("let Connected Devices read the account's device list first")
             })?;
         crate::store::rdv_cli_registry_removal_card(&context.store_path, public, &binding)
             .map_err(cli_error)?
-            .ok_or_else(|| cli_error("target is no longer in the account device list"))?
+            .ok_or_else(|| CliError {
+                kind: crate::cli::CliErrorKind::RemovalDeviceGone,
+                ..cli_error("target is no longer in the account device list")
+            })?
             .ed25519_pubkey_hex
     };
     let (fingerprint, expected) =

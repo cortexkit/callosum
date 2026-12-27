@@ -1,5 +1,7 @@
 # Pairing QR watch events v3
 
+pairing-qr-watch-v4 has the cases of pairing-qr-watch-v3, with `causes` added.
+
 `events.json` keeps every case of [`pairing-qr-watch-v2`](../pairing-qr-watch-v2)
 unchanged and adds one:
 

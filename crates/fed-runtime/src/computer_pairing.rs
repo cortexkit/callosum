@@ -21,7 +21,7 @@ use crate::{
     PAIRING_COMPUTER_WATCH_OPERATION, UNPAIR_OPERATION,
 };
 use cortexkit_store::StoreError;
-use fed_core::{identity::PublicKey, pairing::display_safe};
+use fed_core::{causes, identity::PublicKey, pairing::display_safe};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, future::Future, path::PathBuf, sync::Arc};
@@ -87,6 +87,9 @@ struct UnpairParams {
 }
 
 fn error(code: &str, message: &str) -> HandlerOutcome {
+    if code == "fed_not_authorized" {
+        return crate::cause_reply::refused(code, message, causes::not_from_this_program());
+    }
     HandlerOutcome::Error {
         code: code.into(),
         message: message.into(),
@@ -233,6 +236,7 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
     let guard = pairing.profile_writes.clone().lock_owned().await;
+    let target = causes::target(&params.fingerprint, None);
     // The blocking work keeps the profile lock until it really ends, even if
     // this request is dropped while it runs.
     let outcome = crate::blocking::run_blocking("computer unpair", move || {
@@ -252,20 +256,26 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
         // an app's forget screen can treat "already gone" as done instead of
         // as a malformed request. callosum.unpair is never federated, so this
         // `fed_` code only ever reaches a local caller.
-        Ok(Err(UnpairError::UnknownPeer)) => error(
+        Ok(Err(UnpairError::UnknownPeer)) => crate::cause_reply::refused(
             "fed_not_paired",
             "no device with that fingerprint is paired or on the roster",
+            causes::not_paired(target),
         ),
         Ok(Err(UnpairError::Storage(message))) => {
             tracing::warn!(target: "callosum", error = %message, "could not unpair a device");
-            error("fed_target_unavailable", &message)
+            crate::cause_reply::refused(
+                "fed_target_unavailable",
+                &message,
+                causes::internal_fault(),
+            )
         }
         Err(failure) => {
             tracing::warn!(target: "callosum", error = %failure,
                 "the task that unpairs a device failed");
-            error(
+            crate::cause_reply::refused(
                 "fed_target_unavailable",
                 "unpair stopped before it finished; read the devices and unpair again",
+                causes::internal_fault(),
             )
         }
     }
@@ -408,10 +418,18 @@ pub async fn open(
             error("fed_bad_request", "a computer cannot pair with itself")
         }
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotEnrolled))) => {
-            error("fed_bad_request", crate::store::NOT_IN_ACCOUNT)
+            crate::cause_reply::refused(
+                "fed_bad_request",
+                crate::store::NOT_IN_ACCOUNT,
+                causes::not_in_account(),
+            )
         }
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NoDeviceList))) => {
-            error("fed_not_ready", crate::store::NO_DEVICE_LIST)
+            crate::cause_reply::refused(
+                "fed_not_ready",
+                crate::store::NO_DEVICE_LIST,
+                causes::device_list_missing(),
+            )
         }
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotAvailable))) => not_available(),
         Ok(Err(CpairOpenError::NotReady)) => {
@@ -487,7 +505,7 @@ where
     loop {
         let state = receiver.borrow_and_update().clone();
         if last.as_ref() != Some(&state) {
-            if !emit(state.to_bytes()).await {
+            if !emit(hub.watch_notice(id, &state).await).await {
                 return HandlerOutcome::Streamed;
             }
             if state.is_terminal() {
@@ -499,13 +517,14 @@ where
             // The live window went away without a terminal state on this
             // channel (it never does in practice): report what the store
             // says once, and end.
-            let hub = Arc::clone(&hub);
+            let rewatch = Arc::clone(&hub);
             if let Ok(Ok(Some(receiver))) =
-                crate::blocking::run_blocking("pairing window rewatch", move || hub.watch(id)).await
+                crate::blocking::run_blocking("pairing window rewatch", move || rewatch.watch(id))
+                    .await
             {
                 let state = receiver.borrow().clone();
                 if last.as_ref() != Some(&state) {
-                    emit(state.to_bytes()).await;
+                    emit(hub.watch_notice(id, &state).await).await;
                 }
             }
             return HandlerOutcome::Streamed;

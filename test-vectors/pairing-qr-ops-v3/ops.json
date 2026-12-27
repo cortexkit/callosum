@@ -128,6 +128,14 @@
       "outcome": {
         "error": {
           "code": "fed_not_authorized",
+          "detail": {
+            "causes": [
+              {
+                "code": "not_from_this_program",
+                "group": "permission"
+              }
+            ]
+          },
           "message": "QR pairing requires a direct caller"
         }
       },

@@ -1,5 +1,7 @@
 # Hub choice samples, version 3
 
+hub-set-v4 has the cases of hub-set-v3, with `causes` added.
+
 Compared with [`hub-set-v2`](../hub-set-v2/README.md), there are four new cases for
 `after_pairing`, which chooses the hub between two computers right after a person
 confirmed their pairing, without a second question:

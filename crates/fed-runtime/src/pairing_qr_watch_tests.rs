@@ -208,7 +208,13 @@ async fn inconsistent_pending_claim_expires_and_ends_stream() {
         .await
         .unwrap();
         assert!(matches!(outcome, HandlerOutcome::Streamed));
-        assert_eq!(bytes, vec![br#"{"state":"expired"}"#.to_vec()]);
+        assert_eq!(
+            bytes,
+            vec![
+                br#"{"state":"expired","causes":[{"code":"pairing_failed","group":"defect"}]}"#
+                    .to_vec()
+            ]
+        );
     }
 }
 
@@ -226,7 +232,7 @@ fn pending_claim_is_revalidated_after_first_notice() {
         } else {
             row.source = None;
         }
-        assert_eq!(notices.update(&row, vec![]), vec![Notice::Expired]);
+        assert_eq!(notices.update(&row, vec![]), vec![Notice::Inconsistent]);
         assert!(notices.ended);
         assert!(notices.update(&row, vec![]).is_empty());
     }
@@ -236,8 +242,14 @@ fn pending_claim_is_revalidated_after_first_notice() {
 fn terminal_notices_end_once() {
     for (state, bytes) in [
         ("granted", r#"{"state":"granted"}"#),
-        ("declined", r#"{"state":"declined"}"#),
-        ("expired", r#"{"state":"expired"}"#),
+        (
+            "declined",
+            r#"{"state":"declined","causes":[{"code":"pairing_failed","group":"defect"}]}"#,
+        ),
+        (
+            "expired",
+            r#"{"state":"expired","causes":[{"code":"code_expired","group":"input"}]}"#,
+        ),
     ] {
         let mut row = window();
         row.state = state.into();
@@ -270,9 +282,12 @@ fn vectors(version: u8) -> String {
     let mut add = |id: &str, row: &QrWindow, sources: Vec<String>| {
         let notices = Notices::default().update(row, sources);
         assert_eq!(notices.len(), 1, "one notice per vector");
-        cases.push(
-            json!({"id": id, "event_json": String::from_utf8(notices[0].to_bytes()).unwrap()}),
-        );
+        let bytes = if version >= 4 {
+            notices[0].to_bytes()
+        } else {
+            serde_json::to_vec(&notices[0]).unwrap()
+        };
+        cases.push(json!({"id": id, "event_json": String::from_utf8(bytes).unwrap()}));
     };
     let mut row = window();
     for state in ["open", "granted", "declined", "expired"] {
@@ -350,19 +365,27 @@ fn v2_vectors_match_production_builder() {
 }
 
 #[test]
-fn v3_vectors_match_production_builder() {
-    check_later_vectors("pairing-qr-watch-v3", &vectors(3), "pairing-qr-watch-v2", 1);
+fn v4_vectors_match_production_builder() {
+    let generated = vectors(4);
+    if let Some(output) = std::env::var_os("PAIRING_QR_WATCH_VECTOR_OUTPUT") {
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(PathBuf::from(output).join("events.json"), generated).unwrap();
+    } else {
+        assert_eq!(committed("pairing-qr-watch-v4"), generated);
+    }
 }
 
 /// How `callosum.pairing_qr_confirm` ends for a new pairing: with a yes, with
 /// wrong words, and with right words that granted nothing.
 #[test]
-fn v3_confirmation_replies_match_production_builder() {
+fn v4_confirmation_replies_match_production_builder() {
     use crate::store::QrRefusal;
     let mut cases = Vec::new();
     let mut add = |id: &str, result, refusal: Option<QrRefusal>| {
         let reason = refusal.and_then(QrRefusal::reason);
-        let HandlerOutcome::Response(body) = result_response(result, None, reason) else {
+        let HandlerOutcome::Response(body) =
+            result_response(result, None, reason, refusal.map(confirmation_cause))
+        else {
             panic!("{id} is a reply");
         };
         cases.push(json!({"id": id, "reply_json": String::from_utf8(body).unwrap()}));
@@ -388,13 +411,17 @@ fn v3_confirmation_replies_match_production_builder() {
         return;
     }
     let committed =
-        std::fs::read_to_string(versioned_path("pairing-qr-watch-v3", "confirm.json")).unwrap();
+        std::fs::read_to_string(versioned_path("pairing-qr-watch-v4", "confirm.json")).unwrap();
     assert_eq!(committed.replace("\r\n", "\n"), generated);
 }
 
 #[test]
 fn vector_checksums() {
-    for version in ["pairing-qr-watch", "pairing-qr-watch-v2", "pairing-qr-watch-v3"] {
+    for version in [
+        "pairing-qr-watch",
+        "pairing-qr-watch-v2",
+        "pairing-qr-watch-v4",
+    ] {
         check_vector_checksums(version);
     }
 }

@@ -21,10 +21,12 @@ impl Terminal {
     /// Explains a federation-layer unary terminal without changing its body.
     /// `part` is the module the caller addressed. Use the module's own error
     /// detail for a terminal that originated in that module instead.
+    /// Set `may_have_effects` for changes or calls with a cost.
     pub fn cause(
         &self,
         target: Option<&crate::PairedComputer>,
         part: Option<&str>,
+        may_have_effects: bool,
     ) -> Option<Cause> {
         if self.kind != CallFrameKind::Error || self.binary {
             return None;
@@ -33,7 +35,11 @@ impl Terminal {
         causes::for_wire_code(
             &error.code,
             error.detail.as_ref(),
-            CallSource::UnaryTerminal,
+            if may_have_effects {
+                CallSource::ChangeTerminal
+            } else {
+                CallSource::UnaryTerminal
+            },
             target.map(crate::PairedComputer::cause_target),
             part,
             None,

@@ -386,7 +386,7 @@ mod tests {
 
     #[test]
     fn started_agrees_with_published_local_caller_classes() {
-        let file = include_str!("../../../test-vectors/local-caller-outcomes-v1/cases.json");
+        let file = include_str!("../../../test-vectors/local-caller-outcomes-v2/cases.json");
         let records: serde_json::Value = serde_json::from_str(file).unwrap();
         for case in records["cases"].as_array().unwrap() {
             let error = &case["error"];
@@ -404,24 +404,35 @@ mod tests {
             );
             if code == "fed_cancelled" {
                 assert!(cause.is_none());
+                assert_eq!(case["class"], "possibly forwarded");
                 continue;
             }
             let cause = cause.unwrap_or_else(|| panic!("missing explanation of {code}"));
             CAUSES.to_list().allows(&cause).unwrap();
             assert_eq!(
-                cause.started.as_ref().unwrap().as_str(),
-                if case["class"] == "never sent" {
-                    "no"
-                } else {
-                    "unknown"
-                },
+                cause.started.as_ref().map(Started::as_str),
+                (case["class"] == "never sent").then_some("no"),
                 "{code}"
             );
         }
-        for (code, expected) in [
-            ("fed_not_exposed", None),
-            ("fed_target_unavailable", Some("unknown")),
+        for (source, expected) in [
+            (CallSource::UnaryTerminal, None),
+            (CallSource::Watch, None),
+            (CallSource::Unspecified, None),
+            (CallSource::ChangeTerminal, Some("unknown")),
         ] {
+            let cause = for_wire_code(
+                "fed_partition",
+                None,
+                source,
+                Some(target("peer", None)),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(cause.started.as_ref().map(Started::as_str), expected);
+        }
+        for code in ["fed_not_exposed", "fed_target_unavailable"] {
             let explanation = |source| {
                 for_wire_code(
                     code,
@@ -438,7 +449,7 @@ mod tests {
                     .started
                     .as_ref()
                     .map(Started::as_str),
-                expected
+                None
             );
             assert_eq!(
                 explanation(CallSource::UnaryTerminal)
@@ -448,6 +459,17 @@ mod tests {
                 "no"
             );
         }
+        let payload = for_wire_code(
+            "fed_payload_too_large",
+            None,
+            CallSource::UnaryTerminal,
+            None,
+            None,
+            Some(4096),
+        )
+        .unwrap();
+        assert_eq!(payload.values["most"], Value::size(4096));
+        assert_eq!(payload.started.unwrap().as_str(), "no");
     }
 }
 
@@ -475,6 +497,8 @@ pub enum CallSource {
     /// The error answers a unary call. `docs/fed-wire.md` §8.5 gives some codes
     /// stronger guarantees here than they have on a watch.
     UnaryTerminal,
+    /// The caller asked to make a change, or the call could have a cost.
+    ChangeTerminal,
     Watch,
     /// The response doesn't establish that it came from a unary call.
     Unspecified,
@@ -534,16 +558,17 @@ pub fn for_wire_code(
         | "fed_internal" => internal_fault(),
         _ => return None,
     };
+    let unary = matches!(
+        source,
+        CallSource::UnaryTerminal | CallSource::ChangeTerminal
+    );
+    let changed = matches!(source, CallSource::ChangeTerminal);
     let started = match code {
         "fed_not_exposed" if matches!(source, CallSource::Watch) => {
             return cause.check().ok().map(|()| cause)
         }
-        "fed_not_exposed" | "fed_target_unavailable"
-            if !matches!(source, CallSource::UnaryTerminal) =>
-        {
-            Started::UNKNOWN
-        }
-        code if ledgered_refusal_proves_never_ran(code) => Started::NO,
+        "fed_not_exposed" | "fed_target_unavailable" if !unary => None,
+        code if ledgered_refusal_proves_never_ran(code) => Some(Started::NO),
         // These codes prove the request was refused before dispatch or the
         // origin later verified it did not dispatch. They aren't proofs drawn
         // from a peer's direct reply to a mutation.
@@ -559,20 +584,26 @@ pub fn for_wire_code(
         | "fed_not_authorized"
         | "fed_bad_route"
         | "fed_mutability_stale"
-        | "fed_not_deferrable" => Started::NO,
-        _ => Started::UNKNOWN,
+        | "fed_not_deferrable" => Some(Started::NO),
+        _ => changed.then_some(Started::UNKNOWN),
     };
-    let cause = cause.with_started(started);
+    let cause = match started {
+        Some(started) => cause.with_started(started),
+        None => cause,
+    };
     cause.check().ok()?;
     Some(cause)
 }
 
-/// A computer's saved name is optional, even when the caller has one: drop it
-/// if it cannot be represented as a value rather than losing the explanation.
+/// Use the fingerprint while pairing: the machine ID is still the other
+/// computer's claim, and it may already belong to a different computer. For
+/// a paired computer, pass its bound machine ID when available; otherwise
+/// pass the fingerprint. The saved name is optional and cannot be the ID.
 pub fn target(id: &str, name: Option<&str>) -> Value {
     match name {
         Some(name)
-            if !name.is_empty()
+            if name != id
+                && !name.is_empty()
                 && name.chars().count() <= cortexkit_causes::MAX_VALUE_TEXT_CHARS
                 && !name.chars().any(char::is_control) =>
         {

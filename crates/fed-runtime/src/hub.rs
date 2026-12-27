@@ -44,9 +44,10 @@ fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutc
     } {
         Ok(())
     } else {
-        Err(crate::sharing::error(
+        Err(crate::cause_reply::refused(
             "fed_not_authorized",
             "caller may not access the hub operation",
+            fed_core::causes::not_from_this_program(),
         ))
     }
 }
@@ -72,9 +73,10 @@ pub(crate) async fn read_reply(
         .ok_or_else(|| crate::sharing::error("fed_not_ready", "hub inventory is not ready"))?;
     match crate::blocking::run_blocking("hub read", move || runtime.hub_read()).await {
         Ok(Ok(body)) => Ok(body),
-        _ => Err(crate::sharing::error(
+        _ => Err(crate::cause_reply::refused(
             "fed_target_unavailable",
             "could not read hub inventory",
+            fed_core::causes::internal_fault(),
         )),
     }
 }
@@ -161,9 +163,10 @@ pub async fn account_pin_read(
     }
     let read = crate::blocking::run_blocking("account pin read", move || {
         let Some(source) = source else {
-            return Err(crate::sharing::error(
+            return Err(crate::cause_reply::refused(
                 "fed_not_ready",
                 "computer is not enrolled",
+                fed_core::causes::not_in_account(),
             ));
         };
         source
@@ -171,7 +174,13 @@ pub async fn account_pin_read(
             .map_err(|_| {
                 crate::sharing::error("fed_target_unavailable", "could not read enrollment")
             })?
-            .ok_or_else(|| crate::sharing::error("fed_not_ready", "computer is not enrolled"))
+            .ok_or_else(|| {
+                crate::cause_reply::refused(
+                    "fed_not_ready",
+                    "computer is not enrolled",
+                    fed_core::causes::not_in_account(),
+                )
+            })
     })
     .await;
     match read {

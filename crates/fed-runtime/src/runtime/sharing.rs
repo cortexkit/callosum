@@ -892,7 +892,11 @@ pub(crate) struct SharingTarget {
 }
 
 fn pairing_changed() -> subc_client_rs::HandlerOutcome {
-    crate::sharing::error("fed_not_paired", "pairing changed during confirmation")
+    crate::cause_reply::refused(
+        "fed_not_paired",
+        "pairing changed during confirmation",
+        fed_core::causes::device_changed(),
+    )
 }
 
 impl RendezvousRuntime {
@@ -917,7 +921,17 @@ impl RendezvousRuntime {
             .into_iter()
             .find(|(key, _)| key.fingerprint() == fingerprint)
             .filter(|(key, _)| *key != self.shared.keypair.public())
-            .ok_or_else(|| crate::sharing::error("fed_not_paired", "device is not paired"))?;
+            .ok_or_else(|| {
+                if fed_core::frame::valid_machine_id(fingerprint) {
+                    crate::cause_reply::refused(
+                        "fed_not_paired",
+                        "device is not paired",
+                        fed_core::causes::not_paired(fed_core::causes::target(fingerprint, None)),
+                    )
+                } else {
+                    crate::sharing::error("fed_not_paired", "device is not paired")
+                }
+            })?;
         let (_, ceremony_counter) = self
             .shared
             .store
@@ -1048,9 +1062,13 @@ impl RendezvousRuntime {
             crate::store::SharingWrite::Saved => {}
             crate::store::SharingWrite::PairingChanged => return Err(pairing_changed()),
             crate::store::SharingWrite::NoPeer => {
-                return Err(crate::sharing::error(
+                return Err(crate::cause_reply::refused(
                     "fed_not_paired",
                     "device is no longer paired",
+                    fed_core::causes::not_paired(fed_core::causes::target(
+                        &target.peer.fingerprint(),
+                        None,
+                    )),
                 ))
             }
         }

@@ -7,6 +7,7 @@ use crate::{
     trust_confirmation, *,
 };
 use fed_core::{
+    causes,
     identity::PublicKey,
     remote_pair::{Class, Decision},
 };
@@ -116,6 +117,10 @@ fn opened(attempt_id: String) -> HandlerOutcome {
 }
 
 fn error(code: &str) -> HandlerOutcome {
+    error_for_target(code, None)
+}
+
+fn error_for_target(code: &str, target: Option<causes::Value>) -> HandlerOutcome {
     let message = match code {
         "fed_not_authorized" => "remote pairing operations require a direct caller",
         "fed_bad_call" | "fed_bad_request" => "invalid remote pairing parameters",
@@ -134,6 +139,17 @@ fn error(code: &str) -> HandlerOutcome {
         "fed_not_allowed" => "the phone does not have a vault hold for its current pairing",
         _ => "remote pairing request refused",
     };
+    let cause = match code {
+        "fed_not_authorized" => Some(causes::not_from_this_program()),
+        "fed_pairing_busy" => Some(causes::pairing_busy(None)),
+        "fed_not_paired" => target.map(causes::not_paired),
+        "fed_class_not_allowed" => Some(causes::wrong_kind_of_device()),
+        "fed_target_unavailable" => Some(causes::pairing_failed()),
+        _ => None,
+    };
+    if let Some(cause) = cause {
+        return crate::cause_reply::refused(code, message, cause);
+    }
     HandlerOutcome::Error {
         code: code.into(),
         message: message.into(),
@@ -338,7 +354,7 @@ where
                 .await
             {
                 Ok(id) => opened(id),
-                Err(code) => error(code),
+                Err(code) => error_for_target(code, Some(causes::target(&params.target, None))),
             }
         }
         REMOTE_PAIRING_CONFIRM_OPERATION => {
@@ -494,7 +510,12 @@ where
             .await;
             let (key, generation, expected, name) = match current {
                 Ok(Ok(Some(current))) => current,
-                Ok(Ok(None)) => return error("fed_not_paired"),
+                Ok(Ok(None)) => {
+                    return error_for_target(
+                        "fed_not_paired",
+                        Some(causes::target(&params.fingerprint, None)),
+                    )
+                }
                 _ => return error("fed_not_ready"),
             };
             let permission = RemotePairPermission {
@@ -526,7 +547,10 @@ where
             .await
             {
                 Ok(Ok(true)) => response(json!({})),
-                Ok(Ok(false)) => error("fed_not_paired"),
+                Ok(Ok(false)) => error_for_target(
+                    "fed_not_paired",
+                    Some(causes::target(&params.fingerprint, name.as_deref())),
+                ),
                 _ => error("fed_not_ready"),
             }
         }

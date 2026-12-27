@@ -237,6 +237,8 @@ pub enum OriginCallError {
         effect: EffectRef,
         /// Why nobody knows the outcome, for the app to act on.
         cause: UnknownCause,
+        /// Whether the enqueued call was a change or had effects.
+        may_have_effects: bool,
         /// The same in words, for a log.
         reason: String,
     },
@@ -321,7 +323,19 @@ impl OriginCallError {
             Self::Ambiguous => causes::connection_lost(target()?),
             _ => causes::internal_fault(),
         };
-        Some(cause.with_started(Started::UNKNOWN))
+        Some(
+            if matches!(
+                self,
+                Self::OutcomeUnknown {
+                    may_have_effects: true,
+                    ..
+                }
+            ) {
+                cause.with_started(Started::UNKNOWN)
+            } else {
+                cause
+            },
+        )
     }
 
     /// Whether the change ran, when a mutating call ends with this error
@@ -1278,6 +1292,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(|error| OriginCallError::OutcomeUnknown {
             effect,
             cause: UnknownCause::of(&error),
+            may_have_effects: false,
             reason: error.to_string(),
         })
     }
@@ -1920,6 +1935,7 @@ fn unknown_mutation(
     OriginCallError::OutcomeUnknown {
         effect,
         cause,
+        may_have_effects: true,
         reason,
     }
 }

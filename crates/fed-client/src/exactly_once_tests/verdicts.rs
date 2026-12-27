@@ -36,6 +36,7 @@ async fn an_error_says_that_a_change_did_not_run_only_when_that_is_certain() {
             E::OutcomeUnknown {
                 effect,
                 cause: UnknownCause::ConnectionEnded,
+                may_have_effects: true,
                 reason: "lost".into(),
             },
             Unknown,

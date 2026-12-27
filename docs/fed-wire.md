@@ -2193,7 +2193,7 @@ from the human-readable message. The change ID, when included, is carried only
 in the message text; a structured proof that a call was never sent would be a
 later protocol addition.
 
-See [local caller outcome examples](../test-vectors/local-caller-outcomes-v1/)
+See [local caller outcome examples](../test-vectors/local-caller-outcomes-v2/)
 for sample local error bodies and their classes.
 
 ### 8.9 Subscriptions

@@ -2792,7 +2792,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
 
     let vectors =
-        json!({"version": "hub-set-v3", "operation": crate::HUB_SET_OPERATION, "cases": cases});
+        json!({"version": "hub-set-v4", "operation": crate::HUB_SET_OPERATION, "cases": cases});
     let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
     if let Some(output) = std::env::var_os("HUB_SET_VECTOR_OUTPUT") {
         let output = std::path::PathBuf::from(output);
@@ -2800,7 +2800,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
         std::fs::write(output.join("cases.json"), &bytes).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/hub-set-v3/cases.json");
+            .join("../../test-vectors/hub-set-v4/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }

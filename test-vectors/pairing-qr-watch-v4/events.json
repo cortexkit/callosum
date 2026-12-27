@@ -9,11 +9,11 @@
       "id": "granted"
     },
     {
-      "event_json": "{\"state\":\"declined\"}",
+      "event_json": "{\"state\":\"declined\",\"causes\":[{\"code\":\"pairing_failed\",\"group\":\"defect\"}]}",
       "id": "declined"
     },
     {
-      "event_json": "{\"state\":\"expired\"}",
+      "event_json": "{\"state\":\"expired\",\"causes\":[{\"code\":\"code_expired\",\"group\":\"input\"}]}",
       "id": "expired"
     },
     {
