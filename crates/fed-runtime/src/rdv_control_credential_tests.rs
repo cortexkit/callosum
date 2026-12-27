@@ -1226,7 +1226,7 @@ impl SignedInControl {
             .unwrap()
             .unwrap();
         drop((self.listener, self.shared));
-        std::fs::remove_dir_all(self.root).unwrap();
+        std::fs::remove_dir_all(self.root).ok();
     }
 }
 
