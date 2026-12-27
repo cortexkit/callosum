@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "fed-base"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "fed-module"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "fed-runtime"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "aws-lc-rs",
@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "fed-store"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3132,9 +3132,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.35"
+version = "0.52.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6d15d024ad8de4f1255bd3423d80866c3564622a2d633904a0cdf521313cddb"
+checksum = "a9695b9639ff1dd705a6509b2cf5604eecf01a8e38698b50853b9f9174da62e5"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3167,9 +3167,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.28"
+version = "0.52.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "093357a3c2c5b639c7823ef7b6a0ce1bc1c2d9c954f6fc732c45c27f230110a4"
+checksum = "ef3556b75f1518685f05275698952b6cd3907f2ef7e939c1eae5e5c220b9b941"
 dependencies = [
  "serde",
  "serde_json",
@@ -3188,9 +3188,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.95"
+version = "0.1.97"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "312423df1321446ba1cc4f99bf2803e52481b6422d455bfb10cbb23f2474f2d2"
+checksum = "46b4786a31052732aa1c58ce79cd4ec3f820757b90ec1151e2c405a5857cc19c"
 dependencies = [
  "libc",
  "plist",
@@ -3222,9 +3222,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.19"
+version = "0.40.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c18000b2b297c20f57c8701fc5faad654521be0f4058346f54307a99b0eec4b4"
+checksum = "09681c613f0c5afa6d0f9d51b7ad62ee4dff7773c40a508d7972e16c940ac9bb"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
