@@ -1,6 +1,6 @@
 [package]
 name = "cortexkit-fed-core"
-version = "0.18.0"
+version = "0.18.1"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
@@ -25,7 +25,7 @@ serde_json = { workspace = true, features = ["unbounded_depth"] }
 snow = { workspace = true }
 sha2 = { workspace = true }
 ciborium = { workspace = true }
-cortexkit-causes = "=0.1.1"
+cortexkit-causes = "0.1.2"
 cortexkit-lease = { workspace = true }
 der = { workspace = true }
 x509-cert = { workspace = true }
