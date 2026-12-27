@@ -4630,8 +4630,8 @@ under the daemon's names.
   file.
 
 `module_id` and `scope_id` are at most 128 bytes, `folder` and `file` 1,024, and
-`message` 512; none is empty. `folder`, `file` and `message` have no control or
-invisible characters, and `file` has no empty, `.` or `..` part. No two `files`
+`message` 512, counted with the hidden characters spelled out; none is empty. `file`
+has no empty, `.` or `..` part. No two `files`
 rows have the same `module_id`, `scope`, `scope_id`, `folder` and `file`. For a
 plan beyond one of these limits, Connected Devices files no card and returns
 `approval_surface_unavailable`. A card can have

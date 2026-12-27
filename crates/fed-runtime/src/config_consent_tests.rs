@@ -2568,6 +2568,7 @@ fn sample_request(name: &str) -> ConsentRequest {
         let c = &mut plan["changeset"];
         c["fields"][0]["path"] = json!("settings.enabled");
         if name == "filing" {
+            c["policy_changes"] = json!([{"example": true}]);
             return;
         }
         c["affected_projects"] = json!(["example-project"]);
@@ -3193,15 +3194,6 @@ async fn plan_facts_that_break_a_bound_file_no_card() {
         cases.push((path, "x".repeat(max + 1)));
         cases.push((path, String::new()));
     }
-    // A control character, a zero-width space, a direction override and the
-    // two Unicode separators.
-    for hidden in [
-        '\n', '\u{7f}', '\u{200b}', '\u{202e}', '\u{2028}', '\u{2029}',
-    ] {
-        for path in [ROOT, FILE, MESSAGE] {
-            cases.push((path, format!("a{hidden}b")));
-        }
-    }
     for file in [
         "..",
         "../a.jsonc",
@@ -3228,6 +3220,20 @@ async fn plan_facts_that_break_a_bound_file_no_card() {
             filing_params(&request, "c", 300_000, true).is_err(),
             "{path} {value:?}"
         );
+    }
+    // A control character, a zero-width space, a direction override and the
+    // two Unicode separators are shown, not refused.
+    for hidden in [
+        '\n', '\u{7f}', '\u{200b}', '\u{202e}', '\u{2028}', '\u{2029}',
+    ] {
+        for path in [ROOT, FILE, MESSAGE] {
+            let request = changed_plan_facts(|apply| {
+                *apply.pointer_mut(path).unwrap() = json!(format!("a{hidden}b"));
+            });
+            let filing = filing_params(&request, "c", 300_000, true).unwrap();
+            let shown = serde_json::to_string(&format!("a{}b", hidden.escape_unicode())).unwrap();
+            assert!(filing.to_string().contains(&shown), "{path} {hidden:?}");
+        }
     }
     // A name with dots in it isn't a step up.
     let dotted = changed_plan_facts(|apply| *apply.pointer_mut(FILE).unwrap() = json!("a..b/c"));
@@ -3366,7 +3372,8 @@ fn a_filing_that_approvals_refuses_is_never_made() {
         ("files-absolute-file", NoCard),
         ("files-drive-letter", NoCard),
         ("files-parent-segment", NoCard),
-        ("files-hidden-character", NoCard),
+        // The character is spelled out before.
+        ("files-hidden-character", Valid),
         ("safety-level-null", Unknown),
         ("safety-level-unknown", Unknown),
         ("safety-level-new-custom", Unknown),
@@ -3374,7 +3381,7 @@ fn a_filing_that_approvals_refuses_is_never_made() {
         ("safety-level-only", NoCard),
         ("replaces-unreadable-settings-null", Unknown),
         ("replaces-unreadable-settings-path-null", Unknown),
-        ("replaces-unreadable-settings-two-line-message", NoCard),
+        ("replaces-unreadable-settings-two-line-message", Valid),
         ("replaces-unreadable-settings-513-byte-message", NoCard),
         ("other-sections-not-shown", Valid),
     ];
