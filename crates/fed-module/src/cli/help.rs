@@ -162,7 +162,7 @@ Commands:
   adopt         Save this computer's half of a registered join.
   enroll        Join only Connected Devices, if the account key works already.
   status        Check the join and collect its credential once approved.
-   copy          Print the optional device-copy header for ck account.
+  copy          Print the optional device-copy header for ck account.
   cancel        Stop the join and discard its staged key.
   accept-new-key
                 Accept another signing key of your account. Only if support tells you to."),

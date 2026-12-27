@@ -23,12 +23,14 @@ each other's connection again and again (`4002 superseded`). CortexKit notices o
 copied and asks the person. After "This computer replaces the old one" the old one must hear it when it is on again.
 For that, a computer says which copy it is with an optional header:
 
-`CK-Device-Copy: v1 <copy, 32 lowercase hex> <counts_since_ms, decimal, at most 15 digits>`
+`CK-Device-Copy: v1 <copy, 32 lowercase hex> <counts_since_ms>`
 
 `copy` differs between the two computers. `counts_since_ms` is the time of the person's answer on that computer, or `0`
-where nobody was ever asked. The header is read on `GET /v1/ws`, on both steps of the
+where nobody was ever asked: decimal digits without a sign or leading zeros, at most 15. The service can't check
+either value. The header is read on `GET /v1/ws`, on both steps of the
 [token renewal](device-token-renewal-contract.md), on `POST /v1/device/enroll/challenge`, `POST /v1/device/enroll` and
-`POST /v1/device/pair/challenge`. Without it, or if it can't be read, everything is as if it didn't exist.
+`POST /v1/device/pair/challenge`, and nowhere else: `POST /v1/device/pair` ignores it. Without it, or if it can't be
+read, everything is as if it didn't exist.
 
 - **The copy with the greatest `counts_since_ms` counts.** The account keeps it with its number and the time at which
   it took over, and nothing before the first number above 0. A time ahead of the service's clock counts as the present.

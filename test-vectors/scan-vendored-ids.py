@@ -210,8 +210,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": f"test-vectors/device-copy-pretag/{name}",
         }
         for name, sha256 in {
-            "README.md": "892b1d64ea0b96dacff9c5cfff11907daa8137e417ce24cac14383aaf0a19e14",
-            "SHA256SUMS": "0378d8797486b8e04192083515debf56aa91919dfe000834fde72ce2d77b1f2c",
+            "README.md": "38adfe01e20a80830b3a81960fecb6bf2dbeb47e5c0a73a2f7c687852528612a",
+            "SHA256SUMS": "970ccd561b249dfee0727e1efb7616f980be20594db3d2e6bd5721bc081800da",
             "device-copy.json": "262f9b3a6617b13024a010779ab8b9d1de3d8b8491a9275def4ffde8c49c0871",
         }.items()
     },
@@ -222,9 +222,9 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "source_path": f"test-vectors/join-copy-v1-pretag/{name}",
         }
         for name, sha256 in {
-            "README.md": "731e3b2189bc2d763481f765b0e158cc204a0d0939e05f349ffcd2e21c06fefa",
-            "SHA256SUMS": "188da3e550405149ba6bd2156c5288b51852afabfdd97c0cbfaabf7907c27789",
-            "cases.json": "33c1621a18b854e6f7ab54d822816e6859c5bb0f0b203a2aca6646549cf505fc",
+            "README.md": "1b694db44927d278d047e63d7cf8965abcd13626e698c134836178f5a7d31698",
+            "SHA256SUMS": "a001450519c8bf93976cff23792e92ded416dda076bde1bcbb01b22d2b6de6c9",
+            "cases.json": "435d273236afabcd8933aba8c51f0d36d7276a8353d79942f383ad8c0175e5e4",
         }.items()
     },
     **{

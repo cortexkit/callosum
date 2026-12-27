@@ -1580,6 +1580,10 @@ fn a_person_reads_what_to_do_when_the_account_cannot_take_the_device() {
             "enrolled_elsewhere",
             "this device belongs to another account",
         ),
+        (
+            "device_replaced",
+            "this computer's data was copied to another computer",
+        ),
     ] {
         let refused = EnrollmentError::StartRefusal {
             stage: "enrollment",

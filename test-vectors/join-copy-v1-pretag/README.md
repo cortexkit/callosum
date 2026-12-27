@@ -3,7 +3,8 @@
 `cases.json` shows the process interface of `ck callosum join copy` (no
 standard input): success with copy facts, success without them, and the usage
 error from a version that does not know this step. `stdout` and `stderr`
-include their trailing newlines when present.
+include their trailing newlines when present. A reader recognizes the older
+version by exit status 1, an empty `stdout` and the first line of `stderr`.
 
 The named copy uses the test X25519 public key
 `a4e09292b651c278b9772c569f5fa9bb13d906b46ab68c9df9dc2b4409f8a209`,

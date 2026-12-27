@@ -15,6 +15,6 @@
     "name": "older_version",
     "exit": 1,
     "stdout": "",
-    "stderr": "ck-callosum: unknown join step 'copy'\n"
+    "stderr": "ck-callosum: unknown join step 'copy'\nRun 'ck callosum join --help' for usage.\n"
   }
 ]

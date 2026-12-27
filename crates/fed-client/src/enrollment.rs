@@ -406,6 +406,10 @@ impl std::fmt::Display for EnrollmentError {
                     "this device belongs to another account. Remove it from that account, \
                      then sign in again (enrolled_elsewhere)",
                 ),
+                (409, Some("device_replaced")) => f.write_str(
+                    "this computer's data was copied to another computer, and your account goes \
+                     on with that one (device_replaced)",
+                ),
                 (status, code) => write!(
                     f,
                     "enroll {stage} failed (HTTP {status}): {}",
