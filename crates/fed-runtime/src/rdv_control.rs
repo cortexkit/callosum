@@ -5,7 +5,7 @@ use std::{
     fmt,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, LazyLock},
+    sync::Arc,
     time::Duration,
 };
 
@@ -69,10 +69,22 @@ const COMPUTER_CAPABILITIES: [&str; 3] = [
 
 /// The advertiser and dialers share one observed interface view. An empty
 /// snapshot keeps LAN dialing closed until an enumeration succeeds.
+#[cfg(not(test))]
 pub(crate) fn own_private_subnets() -> &'static watch::Sender<Vec<PrivateSubnet>> {
-    static SUBNETS: LazyLock<watch::Sender<Vec<PrivateSubnet>>> =
-        LazyLock::new(|| watch::channel(Vec::new()).0);
+    static SUBNETS: std::sync::LazyLock<watch::Sender<Vec<PrivateSubnet>>> =
+        std::sync::LazyLock::new(|| watch::channel(Vec::new()).0);
     &SUBNETS
+}
+
+/// In unit tests each thread, and so each test, has a view of its own. A changed view ends the
+/// pause of every dialer that shares it, also of those in the tests that run beside this one.
+#[cfg(test)]
+pub(crate) fn own_private_subnets() -> &'static watch::Sender<Vec<PrivateSubnet>> {
+    thread_local! {
+        static SUBNETS: &'static watch::Sender<Vec<PrivateSubnet>> =
+            Box::leak(Box::new(watch::channel(Vec::new()).0));
+    }
+    SUBNETS.with(|subnets| *subnets)
 }
 // How often the control loop re-enumerates local interfaces to detect an address
 // change (e.g. DHCP reassignment). The cadence is deliberately short (tens of
