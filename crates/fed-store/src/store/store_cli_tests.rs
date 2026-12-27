@@ -453,3 +453,78 @@ fn release_manifest_names_the_store_and_its_schema() {
         path.display()
     );
 }
+
+#[test]
+fn unpaired_devices_migrate_from_an_older_store_and_prune_oldest() {
+    let dir = super::TestDir::new("unpaired-device-retention");
+    let desc = descriptor(&dir);
+    let path = dir.join("store.db");
+    let before = MIGRATIONS
+        .iter()
+        .position(|step| step.version == UNPAIRED_DEVICES_SCHEMA)
+        .unwrap();
+    let old = MarkedChain::new(&MIGRATIONS[..before], &HARMLESS[..HARMLESS.len() - 1]);
+    let sqlite = open_sqlite(&desc).unwrap();
+    sqlite.migrate_marked("fed", old).unwrap();
+    assert!(!table_exists(&raw(&path), "unpaired_devices").unwrap());
+    drop(sqlite);
+    let store = FedStore::open(&desc).unwrap();
+    let mut keys = Vec::new();
+    let conn = raw(&path);
+    let now = now_unix_ms();
+    for i in 0..65 {
+        let key = peer_key();
+        pair(&path, key, "phone");
+        assert_eq!(
+            rdv_cli_unpair_device(&path, key).unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+        // Use the same timestamp for the first 64 to test the insertion-order tiebreaker.
+        if i < 64 {
+            conn.execute(
+                "UPDATE unpaired_devices SET unpaired_at_ms = ?2 WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![key.to_hex(), sql_integer(now).unwrap()],
+            )
+            .unwrap();
+        }
+        keys.push(key);
+    }
+    store.refresh_unpaired_devices(now_unix_ms()).unwrap();
+    let candidates = store.unpaired_device_candidates();
+    assert_eq!(candidates.len(), 64);
+    assert!(!candidates.contains(&keys[0]));
+    assert!(keys[1..].iter().all(|key| candidates.contains(key)));
+
+    let expired = keys[1];
+    conn.execute(
+        "UPDATE unpaired_devices SET unpaired_at_ms = ?2 WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![
+            expired.to_hex(),
+            sql_integer(now - 91 * 24 * 60 * 60 * 1000).unwrap()
+        ],
+    )
+    .unwrap();
+    assert!(!store.may_send_unpaired_goodbye(expired, now).unwrap());
+    assert!(store.may_send_unpaired_goodbye(keys[2], now).unwrap());
+    store.refresh_unpaired_devices(now).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM unpaired_devices", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 63);
+    assert!(!store.unpaired_device_candidates().contains(&expired));
+    assert!(old.check(&conn, "fed").unwrap().can_serve());
+
+    let gone = peer_key();
+    pair(&path, gone, "phone");
+    assert!(!store.may_send_unpaired_goodbye(gone, now).unwrap());
+    conn.execute(
+        "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+        [gone.to_hex()],
+    )
+    .unwrap();
+    store.refresh_unpaired_devices(now).unwrap();
+    assert!(store.unpaired_device_candidates().contains(&gone));
+    assert!(store.may_send_unpaired_goodbye(gone, now).unwrap());
+}

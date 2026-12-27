@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use super::{
     link_kem::{self, LinkKemError},
-    HelloError, HelloParams, FEATURE_SHARE_V1,
+    HelloError, HelloParams, FEATURE_SHARE_V1, RECIPIENT_TOMBSTONED_BYE,
 };
 use crate::{
     frame::{checked_frame_lengths, encode_frame, FedHeader, FrameAssembler, HelloHeader},
@@ -82,15 +82,28 @@ async fn dial<S: AsyncRead + AsyncWrite + Unpin>(
     require: PeerRequirement,
     deadline: Instant,
 ) -> Result<ExchangedHellos, HelloError> {
-    let first = read_first_frame(stream, noise, false, deadline)
+    // An ordinary leaf may be hearing that its pairing ended while offline.
+    // The other session kinds still require a hello from the responder.
+    let may_hear_removal = require == PeerRequirement::SubscriptionCap;
+    let first = read_first_frame(stream, noise, may_hear_removal, deadline)
         .await
         .map_err(|error| match error {
             FirstFrameError::Transport(error) => HelloError::Transport(error),
             FirstFrameError::Unreadable(what) => HelloError::Protocol { what, deadline },
             FirstFrameError::Timeout => HelloError::Timeout,
         })?;
-    let FedHeader::Hello(mut theirs) = first.header else {
-        unreachable!("the assembler refuses every first frame but a hello");
+    let mut theirs = match first.header {
+        FedHeader::Hello(theirs) => theirs,
+        FedHeader::Bye { code, .. } if code == RECIPIENT_TOMBSTONED_BYE => {
+            return Err(HelloError::PeerBye { code });
+        }
+        FedHeader::Bye { .. } => {
+            return Err(HelloError::Protocol {
+                what: "unexpected goodbye in place of responder hello".into(),
+                deadline,
+            });
+        }
+        _ => unreachable!("the assembler refuses every other first frame"),
     };
     if require == PeerRequirement::ServesShares
         && !theirs.features.iter().any(|f| f == FEATURE_SHARE_V1)

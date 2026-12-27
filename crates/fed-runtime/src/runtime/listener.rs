@@ -67,9 +67,11 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
         source,
         cpair,
         remote_pairing,
+        router,
     }) = pairing
     {
-        match crate::qr_pairing::accept_with_computer_pairing(
+        let unpaired = router.inner.store.unpaired_device_candidates();
+        match crate::qr_pairing::accept_direct(
             &mut stream,
             keypair,
             pins,
@@ -78,10 +80,15 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
             limits,
             cpair,
             remote_pairing,
+            Some(&unpaired),
         )
         .await
         {
-            Ok(session) => session,
+            Ok(crate::qr_pairing::DirectAccepted::Session(session)) => session,
+            Ok(crate::qr_pairing::DirectAccepted::Unpaired(handshake)) => {
+                send_unpaired_goodbye(&mut stream, *handshake, router).await;
+                return Err(ListenerHandshakeError::Unpaired);
+            }
             Err(crate::qr_pairing::AcceptError::Refused { counter }) => {
                 // Closing the socket precedes even scheduling the durable
                 // counter, so a slow write cannot reveal an open window.
@@ -114,10 +121,58 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Some((stream, session)))
 }
 
+async fn send_unpaired_goodbye<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    handshake: fed_core::pairing::ResponderHandshake,
+    router: &AcceptRouter,
+) {
+    let peer = handshake.initiator_static;
+    let store = router.inner.store.clone();
+    let eligible = crate::blocking::run_blocking("unpaired device goodbye", move || {
+        store.may_send_unpaired_goodbye(peer, unix_now_ms())
+    })
+    .await;
+    if !matches!(eligible, Ok(Ok(true))) || router.transiently_tombstoned(peer) {
+        return;
+    }
+    let Ok(completed) = handshake.finish() else {
+        return;
+    };
+    let Ok(mut noise) = completed.send_message2(stream).await else {
+        return;
+    };
+    if send_bye_bounded(stream, &mut noise, RECIPIENT_TOMBSTONED_BYE, "")
+        .await
+        .is_ok()
+        && router.should_log_unpaired_goodbye(peer)
+    {
+        tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
+            "told a disconnected device that its pairing ended");
+    }
+}
+
+impl AcceptRouter {
+    fn should_log_unpaired_goodbye(&self, peer: PublicKey) -> bool {
+        const INTERVAL: Duration = Duration::from_secs(60 * 60);
+        const MAX_KEYS: usize = 256;
+        let now = tokio::time::Instant::now();
+        let mut logged = crate::lock_poison::lock(&self.inner.unpaired_goodbye_logs);
+        logged.retain(|_, at| now.duration_since(*at) < INTERVAL);
+        // A full log cache suppresses new lines rather than letting an
+        // evicted key log twice within the hour.
+        if logged.contains_key(&peer) || logged.len() >= MAX_KEYS {
+            return false;
+        }
+        logged.insert(peer, now);
+        true
+    }
+}
+
 /// What the listener needs for the pairing trials that follow a failed
 /// ordinary handshake: QR pairing (fed-wire §3.6) and computer pairing
 /// (§3.8).
 pub(crate) struct ListenerPairing<'a> {
+    pub(crate) router: &'a AcceptRouter,
     pub(crate) store: Arc<FedStore>,
     pub(crate) limits: &'a crate::qr_pairing::TrialLimits,
     pub(crate) source: SocketAddr,
@@ -162,7 +217,15 @@ where
     }
 }
 
-/// The WAN listener: accept → probe attribution → handshake (pinned keys) → route to peer.
+pub(super) fn by_handshake_deadline<F: std::future::Future>(
+    accepted_at: tokio::time::Instant,
+    handshake: F,
+) -> tokio::time::Timeout<F> {
+    tokio::time::timeout_at(accepted_at + HANDSHAKE_TIMEOUT, handshake)
+}
+
+/// The WAN listener: accept → probe attribution → handshake → route to a
+/// pinned peer, or say goodbye to a remembered ordinary device.
 ///
 /// Handshake failures and attributed probes close without sending a wire
 /// response, as required by the transport protocol. Each accept runs in its own
@@ -197,6 +260,28 @@ pub async fn run_listener(
     .await;
 }
 
+/// Listen with the managed router's live pins, including the peers installed
+/// at startup. Keeping a second startup list would outlive their withdrawal.
+pub async fn run_managed_listener(
+    listener: TcpListener,
+    keypair: Arc<DeviceKeypair>,
+    router: Arc<AcceptRouter>,
+    probe_watch: ProbeWatch,
+    shutdown: CancellationToken,
+    health: Arc<HealthState>,
+) {
+    run_listener(
+        listener,
+        keypair,
+        Vec::new(),
+        router,
+        probe_watch,
+        shutdown,
+        health,
+    )
+    .await;
+}
+
 #[allow(clippy::too_many_arguments)] // The accept loop's socket, keys, router, watches and limits stay explicit parameters.
 pub(super) async fn run_listener_with_pairing_limits(
     listener: TcpListener,
@@ -208,6 +293,15 @@ pub(super) async fn run_listener_with_pairing_limits(
     pairing_limits: Arc<crate::qr_pairing::TrialLimits>,
     health: Arc<HealthState>,
 ) {
+    let store = router.inner.store.clone();
+    if !matches!(
+        crate::blocking::run_blocking("load unpaired device list", move || store
+            .refresh_unpaired_devices(unix_now_ms()))
+        .await,
+        Ok(Ok(()))
+    ) {
+        tracing::warn!(target: "runtime", "could not load the unpaired device list; maintenance will retry");
+    }
     let half_open = Arc::new(tokio::sync::Semaphore::new(LISTENER_HALF_OPEN_CAP));
     let source_limits = SourceLimits::new(
         LISTENER_SOURCE_HALF_OPEN_CAP,
@@ -226,15 +320,12 @@ pub(super) async fn run_listener_with_pairing_limits(
         else {
             break;
         };
+        let accepted_at = tokio::time::Instant::now();
         // Over the source's or the process-wide half-open cap: the stream is
         // dropped unread and unanswered (fed-wire §3.4).
-        let Some((stream, source_slot, permit)) = admit_inbound(
-            stream,
-            addr.ip(),
-            &source_limits,
-            &half_open,
-            tokio::time::Instant::now(),
-        ) else {
+        let Some((stream, source_slot, permit)) =
+            admit_inbound(stream, addr.ip(), &source_limits, &half_open, accepted_at)
+        else {
             continue;
         };
         // Interactive data plane: never trade latency for coalescing.
@@ -244,7 +335,6 @@ pub(super) async fn run_listener_with_pairing_limits(
         let router = Arc::clone(&router);
         let probe_watch = probe_watch.clone();
         let pairing_limits = pairing_limits.clone();
-        let accepted_at = tokio::time::Instant::now();
         let handoff = Arc::clone(&handoff);
         handshakes.spawn(async move {
             // The process-wide permit and `source_slot` are both released when
@@ -258,8 +348,8 @@ pub(super) async fn run_listener_with_pairing_limits(
                     all_pins.push(key);
                 }
             }
-            let result = tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
+            let result = by_handshake_deadline(
+                accepted_at,
                 super::inspect_listener_stream(
                     stream,
                     &keypair,
@@ -267,6 +357,7 @@ pub(super) async fn run_listener_with_pairing_limits(
                     &probe_watch,
                     &source_slot,
                     Some(ListenerPairing {
+                        router: &router,
                         store: router.inner.store.clone(),
                         limits: &pairing_limits,
                         source: addr,
@@ -343,7 +434,7 @@ pub(super) async fn run_listener_with_pairing_limits(
                 }
                 // Silent like the half-open caps: a line per refusal would let
                 // a flooding source write to the log at its own rate.
-                Ok(Err(ListenerHandshakeError::RateLimited)) => {}
+                Ok(Err(ListenerHandshakeError::RateLimited | ListenerHandshakeError::Unpaired)) => {}
                 Err(_) => {
                     tracing::debug!(target: "runtime", address = %addr,
                         "inbound handshake timed out");
