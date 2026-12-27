@@ -136,6 +136,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.device_access_preview", "direct caller"),
         ("callosum.device_access_save", "direct caller"),
         ("callosum.device_access_reset", "direct caller"),
+        ("callosum.restore_read", "direct caller or eligible paired app on a callosum route"),
+        ("callosum.restore_watch", "direct caller or eligible paired app on a callosum route"),
+        ("callosum.restore_todo_set", "direct caller or eligible paired app on a callosum route"),
         ("callosum.own_declared_operations_read", "none"),
         ("callosum.own_declared_operations_watch", "none"),
         ("callosum.own_proof_read", "none"),
@@ -282,6 +285,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("trust_management::handle(")
                 || body.contains("device_access::handle_value(")
                 || body.contains("device_access::handle_watch(")
+                || body.contains("restore_status::handle(")
                 || body.contains("hub::read(")
                 || body.contains("hub::watch(")
                 || body.contains("hub::set(")
@@ -385,6 +389,9 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "device_access::PREVIEW" => "callosum.device_access_preview",
                 "device_access::SAVE" => "callosum.device_access_save",
                 "device_access::RESET" => "callosum.device_access_reset",
+                "restore_status::READ" => "callosum.restore_read",
+                "restore_status::WATCH" => "callosum.restore_watch",
+                "restore_status::TODO_SET" => "callosum.restore_todo_set",
                 "PAIRING_QR_OPEN_OPERATION" => "callosum.pairing_qr_open",
                 "PAIRING_QR_WATCH_OPERATION" => "callosum.pairing_qr_watch",
                 "PAIRING_QR_CONFIRM_OPERATION" => "callosum.pairing_qr_confirm",
@@ -493,6 +500,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "peers only:"
         } else if operation.starts_with("callosum.remote_pairing_offer_") {
             "owned phone/app peer session only"
+        } else if operation.starts_with("callosum.restore_") {
+            "by declaration only: release-proven phone or paired alfonso"
         } else {
             "never federated"
         };

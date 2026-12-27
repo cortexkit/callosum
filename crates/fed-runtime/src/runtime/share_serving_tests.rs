@@ -814,6 +814,40 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
         "fed_not_exposed",
         true,
     );
+    {
+        use crate::restore_status::{READ, TODO_SET, WATCH};
+        let control = "callosum.share_probe";
+        let entries: Arc<[ExposeEntry]> = [control, READ, WATCH, TODO_SET]
+            .map(|name| ExposeEntry::Operation {
+                module: "callosum".into(),
+                operation: name.into(),
+            })
+            .to_vec()
+            .into();
+        let mut state = h.admission.lock_state();
+        state.static_expose = entries.clone();
+        state.share_operations = entries;
+        drop(state);
+        let check = |method| {
+            h.admission.share_authorize(
+                &session.peer,
+                "callosum",
+                method,
+                &Default::default(),
+                None,
+            )
+        };
+        assert!(
+            check(control).is_ok(),
+            "the configured share list otherwise grants the call"
+        );
+        for method in [READ, WATCH, TODO_SET] {
+            assert!(
+                matches!(check(method), Err("fed_not_exposed")),
+                "restore operation {method} must not go through a share connection"
+            );
+        }
+    }
     h.admission.lock_state().static_expose = vec![operation("messages.send")].into();
     h.admission.lock_state().share_operations = vec![operation("messages.send")].into();
     let (entered, reached) = oneshot::channel();

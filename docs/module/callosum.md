@@ -422,6 +422,8 @@ Turning a switch on asks for your approval. Turning it off doesn't.
   to verify it's you, on this computer or on one of your paired devices. Turning
   them off doesn't ask. If another of your computers pairs the device again while
   it's still paired here, what you turned off stays off.
+  From that phone you can check how the computer's restore is going and tick off
+  what's left to do.
 - That phone's share sheet works by itself, too: sending a photo or a link into a
   chat needs no permission group. What counts is that the phone proved the
   genuine app when you paired it.

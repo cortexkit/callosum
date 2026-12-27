@@ -147,6 +147,7 @@ mod recovery;
 pub mod reexport;
 pub mod remote_providers;
 pub mod replacement;
+pub mod restore_status;
 pub mod roster;
 pub mod runtime;
 pub mod secret_ops;
