@@ -1082,7 +1082,7 @@ async fn device_copy_pretag_control_requests_and_outcomes() {
             }
         }
         shared.shutdown.cancel();
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).ok();
     }
     assert_eq!(
         exercised, 8,

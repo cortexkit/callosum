@@ -266,7 +266,7 @@ async fn offline_phone_hears_unpair_before_hello_and_after_module_restart() {
     assert_eq!(phone_status(&instance, &phone).await, LinkStatus::Connected);
     instance.stop(&[]).await;
     drop(store);
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
@@ -296,7 +296,7 @@ async fn a_managed_startup_computer_gets_no_message_two_after_unpairing() {
         if error.kind() == std::io::ErrorKind::UnexpectedEof)
     );
     instance.stop(&[]).await;
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 const REMOVED: LinkStatus = LinkStatus::Away(AwayReason::RemovedByComputer);
@@ -565,7 +565,7 @@ async fn phone_hears_removal(case: Removal) {
     running.stop(&[]).await;
     control.await_peer_shutdown(LIMIT).await;
     drop((control, store));
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(root).ok();
 }
 
 #[tokio::test]
