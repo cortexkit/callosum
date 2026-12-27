@@ -1047,7 +1047,7 @@ async fn run_module(
         .map_err(|e| format!("module registration failed: {e}"))?;
     let _ = handler_state.module_handle.set(handle.clone());
     let service = Arc::new(local_service::LocalService(handle.clone()));
-    let _ = handler_state.restore_service.set(service.clone());
+    let _ = handler_state.restore_service.set(service);
     let serve_task = tokio::spawn(serve_future);
 
     if let Err(end) = managed_settings.ready_at_start(&mut connection_end).await? {
@@ -1102,21 +1102,9 @@ async fn run_module(
         "Loading saved device configuration",
     )));
     let keypair = secrets.keypair();
-    // The clients of the account service put these facts into a header of each
-    // request, so they have to be there before the first one is built.
-    let copy_facts = handle
-        .daemon_supports(subc_control::machine::CAPABILITY)
-        .then(|| fed_module::replacement::DeviceCopyFacts {
-            system_id_hash: handle.system().map(str::to_owned),
-            counts_since_ms: handle.counts_since_ms(),
-        });
     let policy = {
         let store = Arc::clone(&store);
-        let secrets = Arc::clone(&secrets);
         run_blocking("load device configuration", move || {
-            if let Some(facts) = copy_facts {
-                secrets.install_device_copy_facts(facts)?;
-            }
             store.device_configuration()
         })
         .await
@@ -1553,12 +1541,6 @@ async fn run_module(
         rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
     let wake_checks = rendezvous_runtime.spawn_wake_checks(wakes);
-    let copy_report = tokio::spawn({
-        let (secrets, shutdown) = (Arc::clone(&secrets), shutdown.clone());
-        async move {
-            fed_module::replacement::report_copy_to_service(secrets, &*service, shutdown).await;
-        }
-    });
 
     // Publish readiness for dial-out-only setups as well as for a bound listener.
     handle
@@ -1636,7 +1618,6 @@ async fn run_module(
             ("hub pin refresh", hub_pin_refresh),
             ("device removal publisher", device_removed_publisher),
             ("wake checks", wake_checks),
-            ("copy report", copy_report),
         ],
     };
     let mut share_upkeep_stopped = false;
