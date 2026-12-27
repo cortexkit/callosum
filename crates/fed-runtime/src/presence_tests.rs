@@ -552,7 +552,7 @@ fn presence_any_watch_opt_in_is_exact() {
         let request = crate::subscription::module_request(WATCH, body).unwrap();
         let call: Value = serde_json::from_slice(&request).unwrap();
         assert_eq!(
-            watch_params(&call["params"], 131_072, false).any_device,
+            watch_params(&call["params"], 131_072, false, false).any_device,
             opt_in,
             "{body:?}"
         );
@@ -569,8 +569,7 @@ struct AnyFixture {
 fn any_options(any_device: bool) -> WatchOptions {
     WatchOptions {
         any_device,
-        review_cap: None,
-        marks: false,
+        ..WatchOptions::default()
     }
 }
 
@@ -584,10 +583,10 @@ fn presence_review_watch_opt_in_is_independent_when_advertised() {
         (json!({"reviews":true}), false),
         (json!({"reviews":true,"any_device":true}), true),
     ] {
-        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false, false);
+        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false, false, false);
         assert!(!disabled.any_device);
         assert_eq!(disabled.review_cap, None);
-        let enabled = watch_params(&params, REVIEW_TEST_CAP, false);
+        let enabled = watch_params(&params, REVIEW_TEST_CAP, false, false);
         assert_eq!(enabled.any_device, any_device);
         assert_eq!(enabled.review_cap, Some(REVIEW_TEST_CAP));
     }
@@ -597,7 +596,7 @@ fn presence_review_watch_opt_in_is_independent_when_advertised() {
         json!({"reviews":true,"extra":true}),
     ] {
         assert_eq!(
-            watch_params(&params, REVIEW_TEST_CAP, false).review_cap,
+            watch_params(&params, REVIEW_TEST_CAP, false, false).review_cap,
             None
         );
     }
@@ -686,7 +685,7 @@ async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn Modu
         .watch_opts(
             peer,
             Some(if peer == g.app { 2 } else { 1 }),
-            watch_params(&json!({"reviews":true}), cap, false),
+            watch_params(&json!({"reviews":true}), cap, false, false),
         )
         .await
         .unwrap()
@@ -1774,7 +1773,7 @@ async fn presence_alert_ends_once_when_hold_task_is_aborted() {
     let request = Arc::new(Request::AnyDevice(g.daemon_request(85, "Test computer")));
     let hold = tokio::spawn(async move {
         registry
-            .run_request(request, CancellationToken::new())
+            .run_request(request, None, CancellationToken::new())
             .await
     });
     let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
@@ -3692,6 +3691,7 @@ async fn presence_requests_during_a_drain_are_refused_without_an_alert() {
         &json!({"any_device": true, "reviews": true}),
         REVIEW_TEST_CAP,
         false,
+        false,
     );
     let watch = g.f.registry.watch_opts(g.f.phone, Some(1), options).await;
     drop(watch.unwrap());
@@ -4010,7 +4010,7 @@ async fn marks_watch(g: &AnyFixture, params: Value) -> Box<dyn ModuleWatch> {
         .watch_opts(
             g.f.phone,
             Some(1),
-            watch_params(&params, REVIEW_TEST_CAP, true),
+            watch_params(&params, REVIEW_TEST_CAP, true, false),
         )
         .await
         .unwrap()
@@ -4023,7 +4023,7 @@ fn replayed() -> Value {
 #[test]
 fn presence_marks_opt_in_counts_only_when_the_hello_listed_the_feature() {
     let read = |params: &Value, announced| {
-        let options = watch_params(params, REVIEW_TEST_CAP, announced);
+        let options = watch_params(params, REVIEW_TEST_CAP, announced, false);
         (options.any_device, options.review_cap, options.marks)
     };
     let cap = Some(REVIEW_TEST_CAP);
@@ -4124,7 +4124,7 @@ async fn presence_marks_request_started_during_the_replay_comes_exactly_once() {
     let phone = g.f.phone;
     let opening = tokio::spawn(async move {
         let params = json!({"any_device": true, "marks": true});
-        let options = watch_params(&params, REVIEW_TEST_CAP, true);
+        let options = watch_params(&params, REVIEW_TEST_CAP, true, false);
         registry.watch_opts(phone, Some(1), options).await
     });
     tokio::task::spawn_blocking(move || is_reached.recv_timeout(WAIT).unwrap())
@@ -4379,6 +4379,165 @@ async fn presence_marks_vectors_match_production() {
     } else {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/presence-marks-v1/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+    }
+}
+
+#[test]
+fn presence_words_require_one_bounded_phrase_with_a_module() {
+    let words =
+        json!({"code":"example_verify", "module":"example-module", "values":{"name":"Example"}});
+    assert_eq!(validate_words(&words), Ok(()));
+    for (bad, reason) in [
+        (json!({"code":"example_verify"}), "missing_module"),
+        (
+            json!({"code":"example_verify", "module":"bad module"}),
+            "invalid_phrase",
+        ),
+        (
+            json!({"code":"BAD CODE", "module":"example-module"}),
+            "invalid_phrase",
+        ),
+        (
+            json!({"code":"example_verify", "module":"example-module", "values":{"name":null}}),
+            "invalid_phrase",
+        ),
+        (json!("as_written"), "not_a_phrase"),
+        (
+            json!({"join":"and", "of":[words.clone(), words.clone()]}),
+            "not_a_phrase",
+        ),
+    ] {
+        assert_eq!(validate_words(&bad), Err(reason), "{bad}");
+    }
+
+    let mut bounded = words;
+    bounded["extra"] = json!("");
+    let padding = MAX_WORDS_BYTES - serde_json::to_string(&bounded).unwrap().len();
+    bounded["extra"] = json!("x".repeat(padding));
+    assert_eq!(validate_words(&bounded), Ok(()));
+    bounded["extra"] = json!("x".repeat(padding + 1));
+    assert_eq!(validate_words(&bounded), Err("too_large"));
+}
+
+#[tokio::test]
+async fn presence_words_vectors_match_production() {
+    let mut g = AnyFixture::new();
+    g.f.configure(|registry| {
+        registry.now_ms = || REVIEW_TEST_NOW;
+        registry.request_ref_key = [0x42; 32];
+    });
+    let with_words = json!({"any_device":true, "reviews":true, "words":true});
+    let without_words = json!({"any_device":true, "reviews":true});
+    let open = |params: &Value, cap| {
+        g.f.registry
+            .watch_opts(g.f.phone, Some(1), watch_params(params, cap, false, true))
+    };
+    let mut localized = open(&with_words, REVIEW_TEST_CAP).await.unwrap();
+    let mut plain = open(&without_words, REVIEW_TEST_CAP).await.unwrap();
+
+    let verify = json!({"code":"example_verify_action", "module":"callosum", "values":{}});
+    let shared_words = json!({"code":"example_confirm_workspace_action", "module":"prefrontal", "values":{"workspace":"Sample Workspace"}});
+    let review = json!({"code":"example_enable_settings", "module":"callosum", "values":{"setting":"Sample setting"}});
+    let malformed = json!({"code":"example_verify_action"});
+    let cancel = CancellationToken::new();
+    let start = |request, words| {
+        let registry = Arc::clone(&g.f.registry);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            registry
+                .request_with_words(request, Some(words), cancel)
+                .await
+        })
+    };
+    let device_request = |id| {
+        let mut req = g.f.req(id);
+        req.expires_at_ms = REVIEW_TEST_EXPIRES;
+        Request::Device(req)
+    };
+    let mut shared = g.daemon_request(2, "Example Computer");
+    shared.summary = "Confirm this action in Sample Workspace".into();
+    shared.expires_at_ms = REVIEW_TEST_EXPIRES;
+    let targeted = start(device_request(1), verify.clone());
+    let shared = start(Request::AnyDevice(shared), shared_words.clone());
+    let device_review = start(
+        Request::from_review(review_request(3, Some(g.f.phone.fingerprint()), None)).unwrap(),
+        review.clone(),
+    );
+    let any_review = start(
+        Request::from_review(review_request(4, None, None)).unwrap(),
+        review.clone(),
+    );
+    let bad_words = start(device_request(5), malformed.clone());
+
+    let localized_notices = sorted_notices(&mut *localized, 5).await;
+    let plain_notices = sorted_notices(&mut *plain, 5).await;
+    let mut replay = open(&with_words, REVIEW_TEST_CAP).await.unwrap();
+    assert_eq!(sorted_notices(&mut *replay, 5).await, localized_notices);
+    for (i, ((shown, plain), words)) in localized_notices
+        .iter()
+        .zip(&plain_notices)
+        .zip([
+            Some(&verify),
+            Some(&shared_words),
+            Some(&review),
+            Some(&review),
+            None,
+        ])
+        .enumerate()
+    {
+        assert_eq!(shown["request_id"], format!("{:032x}", i + 1));
+        assert_eq!(shown.get("words"), words, "{shown}");
+        let mut shown = shown.clone();
+        shown.as_object_mut().unwrap().remove("words");
+        assert_eq!(&shown, plain);
+    }
+
+    let plain_review_len = serde_json::to_vec(&plain_notices[2]).unwrap().len() as u64;
+    let mut tight = open(&with_words, plain_review_len).await.unwrap();
+    let replayed = sorted_notices(&mut *tight, 4).await;
+    assert_eq!(
+        replayed[2], plain_notices[2],
+        "optional words do not crowd out a review"
+    );
+    assert_eq!(replayed[0], localized_notices[0]);
+
+    let answer = signed(&plain_notices[0], Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(answer).await, json!({}));
+    assert_eq!(
+        any_reply(targeted).await.reply.outcome,
+        PresenceOutcome::Verified
+    );
+    let ended = notice(&mut *localized).await;
+    assert_eq!(ended["ended"], "answered");
+    assert!(ended.get("words").is_none());
+    cancel.cancel();
+    for task in [shared, device_review, any_review, bad_words] {
+        assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
+    }
+
+    let vectors = json!({
+        "version": "presence-words-v1-pretag",
+        "hello_feature": fed_core::session::FEATURE_PRESENCE_WORDS_V1,
+        "words_watch": {
+            "request": {"method": WATCH, "params": with_words},
+            "notices": localized_notices,
+            "ended": ended,
+        },
+        "plain_watch": {
+            "request": {"method": WATCH, "params": without_words},
+            "notices": plain_notices,
+        },
+        "malformed_words": malformed,
+    });
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os("PRESENCE_WORDS_VECTOR_OUTPUT") {
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/presence-words-v1-pretag/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }

@@ -635,6 +635,7 @@ pub(crate) struct PeerWatchRoutes {
     peer_max_body_bytes: u64,
     /// Whether our hello on this session listed `presence-marks-v1`.
     presence_marks: bool,
+    presence_words: bool,
     federated_peer: Option<fed_core::identity::PublicKey>,
     pairing_counter: Option<u64>,
     dispatch: Arc<ConsumerDispatchShared>,
@@ -684,6 +685,7 @@ impl PeerWatchRoutes {
             pairing_counter: None,
             peer_max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
             presence_marks: false,
+            presence_words: false,
             dispatch,
             identity,
             release_proof: None,
@@ -713,6 +715,11 @@ impl PeerWatchRoutes {
 
     pub(crate) fn with_presence_marks(mut self, announced: bool) -> Self {
         self.presence_marks = announced;
+        self
+    }
+
+    pub(crate) fn with_presence_words(mut self, announced: bool) -> Self {
+        self.presence_words = announced;
         self
     }
 
@@ -834,6 +841,7 @@ impl WatchRoutes for PeerWatchRoutes {
                 &call["params"],
                 self.peer_max_body_bytes,
                 self.presence_marks,
+                self.presence_words,
             );
             return presence
                 .watch_opts(peer, self.pairing_counter, options)

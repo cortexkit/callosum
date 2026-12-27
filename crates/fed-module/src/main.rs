@@ -432,6 +432,9 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     if fed_module::presence::REVIEWS_ADVERTISED {
         provided_capabilities.push(PRESENCE_REQUEST_REVIEW_CAPABILITY.into());
     }
+    if fed_module::presence::PRESENCE_WORDS_SERVED {
+        provided_capabilities.push("presence-request-words/v1".into());
+    }
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
     }
@@ -4349,6 +4352,9 @@ mod tests {
             "replacement/v1",
             "presence-request-review/v1",
         ];
+        if fed_module::presence::PRESENCE_WORDS_SERVED {
+            expected.push("presence-request-words/v1");
+        }
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
         }

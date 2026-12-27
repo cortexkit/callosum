@@ -4929,6 +4929,32 @@ so the watch opens as a plain one and clears the opt-ins named beside it. Check
 each new session's hello. See `test-vectors/presence-marks-v1/` for production
 samples.
 
+#### Displaying the question in the person's language
+
+When Connected Devices lists `presence-words-v1` in its authenticated fed-wire
+hello on the current ordinary session, a device can add `"words": true` to
+`callosum.presence_watch`. It can combine `words` with any of `marks`,
+`any_device`, and `reviews`. Like `marks`, `words` is never remembered and does
+not opt into more requests. If the hello omits `presence-words-v1`, leave
+`words` out: it is unknown and opens a plain watch, ignoring any other opt-ins
+in the request. Check each new session's hello. This feature is not announced yet.
+
+A watch that asks for `words` can receive one phrase in its request notices,
+including replays: a `cortexkit-causes` phrase with `code`, `module`, and any
+`values`. It is the phrase for `summary`, including for full reviews. The relay
+copies the phrase from the local service. It leaves out malformed phrases,
+phrases over 4096 bytes as compact JSON, and phrases that would make the notice
+exceed the peer's `max_body_bytes`. A watch without `words` gets unchanged
+notice bytes. An `ended` notice never carries `words`.
+
+`summary` remains required. The phrase is display only and is not included in
+the signed digest. An app shows a localized sentence only if its phrase
+library renders the English for `words` exactly as `summary`, letter for
+letter. Otherwise, including when the phrase is absent or unknown, the app
+shows `summary`. `presence-request-words/v1` is the local relay manifest
+capability that lets the service supply phrases; it is not a watch opt-in.
+See `test-vectors/presence-words-v1-pretag/` for production-path samples.
+
 #### Full operator reviews
 
 When Connected Devices lists `presence-review-v1` in its authenticated fed-wire
@@ -4949,7 +4975,8 @@ replay, so a connection whose cap is too small receives no notice for that
 review. A presence watch can queue up to 41 notices: 32 held, eight
 device-route, and the mark after the replay. A review watch can queue up to
 6,157,697 bytes to fit a full replay and its mark. Plain presence and other
-watches keep the 256 KiB relay queue byte limit.
+watches keep the 256 KiB relay queue byte limit. A watch that opts in to `words`
+reserves additional queue space for the optional phrase on each request notice.
 
 A review notice is a presence notice without `summary_sha256`, and with
 `review`, `review_digest`, `computer_name`, `opened_by`, `scope` and
@@ -6275,6 +6302,7 @@ the test-vector set that publishes them.
 | `computer-pairing-ops-v13` | A computer isn't paired with its own copy any more: `callosum.pairing_computer_watch` ends as `failed` with `machine_already_paired` and the new member `this_computer: true`. Before, the two were paired and one was missing from the list of computers. Readers ignore members that they don't know. |
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
+| `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. The hello feature is not announced yet. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |

@@ -146,9 +146,8 @@ impl ConsentPeer {
         }
     }
 
-    /// Serve subscriptions as on a session whose hello listed
-    /// `presence-marks-v1`.
-    fn announce_presence_marks(&mut self) {
+    /// Serve subscriptions using the features in our side's hello.
+    fn announce_presence_features(&mut self, features: &[&str]) {
         self.session.subscriptions = session_subscription_relay(
             &self.session.shared,
             &self.session.peer,
@@ -158,7 +157,10 @@ impl ConsentPeer {
             self.session.admission_generation,
             &self.session.release_build,
             self.session.pairing_counter,
-            &[fed_core::session::FEATURE_PRESENCE_MARKS_V1.to_owned()],
+            &features
+                .iter()
+                .map(|feature| (*feature).to_owned())
+                .collect::<Vec<_>>(),
         );
     }
 
@@ -1688,12 +1690,34 @@ async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admissi
 }
 
 #[tokio::test]
-async fn presence_marks_are_served_only_if_this_sessions_hello_listed_them() {
-    for announced in [false, true] {
+async fn presence_watch_marks_and_words_depend_on_this_sessions_hello() {
+    use fed_core::session::{FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_WORDS_V1};
+
+    for (features, params, marks) in [
+        (&[][..], br#"{"marks":true}"#.as_slice(), false),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1][..],
+            br#"{"marks":true}"#.as_slice(),
+            true,
+        ),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1][..],
+            br#"{"marks":true,"words":true}"#.as_slice(),
+            false,
+        ),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_WORDS_V1][..],
+            br#"{"marks":true,"words":true}"#.as_slice(),
+            true,
+        ),
+        (
+            &[FEATURE_PRESENCE_WORDS_V1][..],
+            br#"{"words":true}"#.as_slice(),
+            false,
+        ),
+    ] {
         let mut phone = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
-        if announced {
-            phone.announce_presence_marks();
-        }
+        phone.announce_presence_features(features);
         assert_eq!(phone.call(1, register()).await.kind, "response");
         phone
             .session
@@ -1702,12 +1726,12 @@ async fn presence_marks_are_served_only_if_this_sessions_hello_listed_them() {
                 1,
                 "callosum".into(),
                 presence::WATCH.into(),
-                br#"{"marks":true}"#.to_vec(),
+                params.to_vec(),
             )
             .await;
         let open = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
         assert_eq!(open.header, FedHeader::Open { id: 1 });
-        if announced {
+        if marks {
             let mark = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
             assert!(matches!(mark.header, FedHeader::Notice { id: 1, .. }));
             assert_eq!(mark.body, br#"{"replayed":true}"#);
@@ -1728,7 +1752,11 @@ async fn presence_marks_are_served_only_if_this_sessions_hello_listed_them() {
         let notice = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
         let shown: serde_json::Value = serde_json::from_slice(&notice.body).unwrap();
         assert_eq!(shown["request_id"], id);
-        assert_eq!(shown.get("remaining_ms").is_some(), announced, "{shown}");
+        assert_eq!(shown.get("remaining_ms").is_some(), marks, "{shown}");
+        assert!(
+            shown.get("words").is_none(),
+            "the current SDK supplied no words"
+        );
         cancel.cancel();
         assert_eq!(task.await.unwrap().reason.as_deref(), Some("withdrawn"));
         phone.cleanup();
