@@ -376,14 +376,14 @@ impl FleetCarrier {
         // vault that said "no fleet", and for a computer that was removed from
         // its account: there they don't count, whatever the vault says and also
         // before it has answered. Otherwise the member is missing without an answer.
-        if self
-            .store
-            .outside_shared_permissions()
-            .map_err(Error::backend)?
-        {
-            book["fleet_id"] = Value::Null;
-        } else if let Some(fleet) = &fence.answer {
-            book["fleet_id"] = json!(fleet);
+        match self.store.shared_membership().map_err(Error::backend)? {
+            None => book["fleet_id"] = Value::Null,
+            Some(membership) => {
+                book["membership"] = json!(membership);
+                if let Some(fleet) = &fence.answer {
+                    book["fleet_id"] = json!(fleet);
+                }
+            }
         }
         Ok(book)
     }

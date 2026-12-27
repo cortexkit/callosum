@@ -1,4 +1,4 @@
-use super::*;
+use super::{shared_permissions::with_membership_snapshot, *};
 
 /// Only an accepted release-build proof can earn a build class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -593,16 +593,15 @@ impl FedStore {
         &self,
         include_approvals: bool,
     ) -> Result<PairedDevicesSnapshot, StoreError> {
-        self.store.with_conn(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let devices = paired_devices_snapshot_conn(&tx)?
+        with_membership_snapshot(self, include_approvals, |tx, outside, membership| {
+            let devices = paired_devices_snapshot_conn(tx)?
                 .into_iter()
                 .map(|device| {
                     let approvals = if include_approvals
                         && device.entry.effective_verified()
                         && !device.tombstoned
                     {
-                        sharing::sharing_approvals_conn(&tx, device.key)?
+                        sharing::sharing_approvals_conn(tx, device.key)?
                     } else {
                         SharingApprovals::new()
                     };
@@ -616,14 +615,14 @@ impl FedStore {
                             )
                         ) {
                         let pairing = pairing_id(self.incarnation(), device.ceremony_counter);
-                        super::consent_key::read_key_identity(&tx, &device.key.to_hex(), &pairing)?
+                        super::consent_key::read_key_identity(tx, &device.key.to_hex(), &pairing)?
                     } else {
                         None
                     };
                     let attested_by = if include_approvals
                         && device.entry.device_class == Some(crate::roster::DeviceClass::Phone)
                     {
-                        Some(attested_by_conn(&tx, device.key)?)
+                        Some(attested_by_conn(tx, device.key)?)
                     } else {
                         None
                     };
@@ -631,7 +630,7 @@ impl FedStore {
                         && device.entry.effective_verified()
                         && !device.tombstoned
                     {
-                        rendezvous::ended_account_tombstone_conn(&tx, &device.key.to_hex())?
+                        rendezvous::ended_account_tombstone_conn(tx, &device.key.to_hex())?
                     } else {
                         None
                     };
@@ -644,15 +643,14 @@ impl FedStore {
                     })
                 })
                 .collect::<rusqlite::Result<_>>()?;
-            let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;
-            let local_approval_key = super::consent_key::local_approval_key_identity(&tx)?;
-            let outside_shared_permissions = super::shared_permissions::is_outside(&tx)?;
-            tx.commit()?;
+            let tombstones = rendezvous::current_account_tombstones_conn(tx)?;
+            let local_approval_key = super::consent_key::local_approval_key_identity(tx)?;
             Ok(PairedDevicesSnapshot {
                 devices,
                 tombstones,
                 local_approval_key,
-                outside_shared_permissions,
+                outside_shared_permissions: outside,
+                membership,
             })
         })
     }

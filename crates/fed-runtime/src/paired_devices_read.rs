@@ -48,6 +48,8 @@ pub(crate) struct PairedDevices {
     /// the permissions shared between a person's computers don't count here.
     #[serde(skip)]
     removed_from_account: bool,
+    #[serde(skip)]
+    membership: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -201,6 +203,9 @@ async fn read_reply(
     if snapshot.removed_from_account {
         reply["self"]["removed_from_account"] = true.into();
     }
+    if let Some(membership) = snapshot.membership {
+        reply["self"]["membership"] = membership.into();
+    }
     if let Err(reason) = validate_reply(&reply, module_id) {
         tracing::warn!(target: "callosum", reason, "paired device snapshot violates reply contract");
         return Err(HandlerOutcome::Error {
@@ -224,10 +229,21 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
     if !lowercase_hex(self_key, 64) {
         return Err("self_key_hex");
     }
-    match reply["self"].get("removed_from_account") {
+    let removed = reply["self"].get("removed_from_account");
+    match removed {
         None => {}
         Some(Value::Bool(true)) if module_id != "ckbus" => {}
         Some(_) => return Err("self_removed_from_account"),
+    }
+    if let Some(membership) = reply["self"].get("membership") {
+        if module_id == "ckbus"
+            || removed.is_some()
+            || !membership
+                .as_str()
+                .is_some_and(|text| lowercase_hex(text, 32))
+        {
+            return Err("self_membership");
+        }
     }
     if let Some(app) = reply.get("self_app") {
         if !app["approval_key_fingerprint"]
@@ -508,6 +524,7 @@ pub(crate) fn read_devices(
             .map(|key| PairedApprovalKey::new(key, include_sharing)),
         // Only the vault decides by it, so ck-bus doesn't get it.
         removed_from_account: include_sharing && snapshot.outside_shared_permissions,
+        membership: snapshot.membership,
     }))
 }
 

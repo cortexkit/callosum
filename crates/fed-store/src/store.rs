@@ -1872,6 +1872,7 @@ pub struct PairedDevicesSnapshot {
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
     pub local_approval_key: Option<ApprovalKeyIdentity>,
     pub outside_shared_permissions: bool,
+    pub membership: Option<String>,
 }
 
 /// What `callosum.computers_read` takes from the store, in one snapshot.

@@ -366,9 +366,24 @@ struct Fixture {
     keypair: Arc<DeviceKeypair>,
 }
 
+const SAMPLE_MEMBERSHIP: &str = "11111111111111111111111111111111";
+const RETURNED_MEMBERSHIP: &str = "22222222222222222222222222222222";
+
 impl Fixture {
     fn new() -> Self {
         Self::with_incarnation(None)
+    }
+
+    fn for_vectors() -> Self {
+        let fixture = Self::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+        fixture.set_membership(SAMPLE_MEMBERSHIP);
+        fixture
+    }
+
+    fn set_membership(&self, membership: &str) {
+        self.store
+            .set_shared_membership_for_test(membership)
+            .unwrap();
     }
 
     fn with_incarnation(incarnation: Option<&str>) -> Self {
@@ -1301,7 +1316,7 @@ async fn phone_approval_key_cases() -> [Value; 2] {
     use crate::store::ConsentKeyRegistration;
     use sha2::{Digest, Sha256};
 
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let fixture = Fixture::for_vectors();
     let phone = key(1);
     let no_key = key(2);
     for peer in [phone, no_key] {
@@ -1364,7 +1379,7 @@ async fn phone_proof_cases() -> [Value; 2] {
     };
     use fed_core::app_attest::{AttestedKey, Environment};
 
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let fixture = Fixture::for_vectors();
     let [iphone, android, no_key, no_proof] = [1, 2, 3, 4].map(key);
     for peer in [iphone, android, no_key, no_proof] {
         fixture.pair(peer, Some(DeviceClass::Phone));
@@ -1503,7 +1518,7 @@ async fn app_approval_key_watch_case() -> Value {
     use crate::approval_public_key::{fixture::SPKI, ApprovalKey};
     use fed_core::approval_key::{Outcome, State};
 
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let fixture = Fixture::for_vectors();
     let app = key(3);
     let computer = key(4);
     fixture.pair(app, Some(DeviceClass::App));
@@ -1760,6 +1775,7 @@ async fn missing_serving_identity_refuses_the_whole_reply() {
 #[tokio::test]
 async fn only_daemon_stamped_inventory_readers_are_allowed() {
     let fixture = Fixture::new();
+    fixture.set_membership(SAMPLE_MEMBERSHIP);
     let runtime = fixture.runtime();
     assert_eq!(
         response(
@@ -1771,7 +1787,7 @@ async fn only_daemon_stamped_inventory_readers_are_allowed() {
             )
             .await
         ),
-        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
+        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex(), "membership": SAMPLE_MEMBERSHIP}}),
     );
     for principal in [
         None,
@@ -1807,6 +1823,7 @@ async fn only_daemon_stamped_inventory_readers_are_allowed() {
 #[tokio::test]
 async fn daemon_stamped_claustrum_can_read_pairing_identities() {
     let fixture = Fixture::new();
+    fixture.set_membership(SAMPLE_MEMBERSHIP);
     let runtime = fixture.runtime();
     let principal = Principal::Reserved {
         module_id: "claustrum".into(),
@@ -1821,7 +1838,7 @@ async fn daemon_stamped_claustrum_can_read_pairing_identities() {
             )
             .await
         ),
-        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}})
+        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex(), "membership": SAMPLE_MEMBERSHIP}})
     );
 }
 
@@ -2168,7 +2185,7 @@ async fn each_read_observes_unpair_and_repair_without_a_roster_poll() {
             )
             .await
         ),
-        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex()}}),
+        json!({"devices": [], "tombstones": [], "self": {"static_public_key_hex": fixture.keypair.public().to_hex(), "membership": first["self"]["membership"]}}),
     );
     fixture.pair(peer, Some(DeviceClass::Computer));
     let second = response(
@@ -2405,13 +2422,13 @@ async fn vectors_match_production() {
             .unwrap()["reply"];
         let reply = response(outcome);
         assert_eq!(
-            serde_json::to_vec(&without_attested_by(reply.clone())).unwrap(),
+            serde_json::to_vec(&without_membership(without_attested_by(reply.clone()))).unwrap(),
             serde_json::to_vec(expected).unwrap(),
             "claustrum reply bytes changed: {name}"
         );
         reply
     }
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let fixture = Fixture::for_vectors();
     let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
     let mut cases = Vec::new();
     cases.push(json!({
@@ -2529,7 +2546,10 @@ async fn vectors_match_production() {
                 .find(|case| case["name"] == old["name"])
                 .unwrap();
             assert_eq!(
-                serde_json::to_vec(&without_attested_by(current["reply"].clone())).unwrap(),
+                serde_json::to_vec(&without_membership(without_attested_by(
+                    current["reply"].clone()
+                )))
+                .unwrap(),
                 serde_json::to_vec(&old["reply"]).unwrap(),
                 "claustrum success bytes must remain unchanged: {}",
                 old["name"]
@@ -2547,9 +2567,9 @@ async fn vectors_match_production() {
     );
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(&without_attested_by(
+        serde_json::to_string_pretty(&without_membership(without_attested_by(
             json!({"version":3, "caller":"reserved:claustrum", "cases":cases})
-        ))
+        )))
         .unwrap()
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2611,12 +2631,15 @@ async fn vectors_match_production() {
     }
 
     cases.extend(returned_cases().await);
-    check_approval_key_vectors(&cases, 9);
+    if check_approval_key_vectors(&cases, 9) {
+        return;
+    }
+    check_approval_key_vectors(&cases, 10);
 }
 
 /// A computer is removed from the account, joins it again, is paired again and removed again.
 async fn returned_cases() -> [Value; 3] {
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let fixture = Fixture::for_vectors();
     let (computer, other) = (key(1), key(2));
     for peer in [computer, other] {
         fixture.pair(peer, Some(DeviceClass::Computer));
@@ -2769,7 +2792,7 @@ async fn removed_from_account_cases() -> [Value; 3] {
             .set_sign_in_fields(&[("account_id", json!(account))])
             .unwrap();
     };
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let fixture = Fixture::for_vectors();
     fixture.pair(key(1), Some(DeviceClass::Computer));
     let ckbus = Principal::Reserved {
         module_id: "ckbus".into(),
@@ -2786,10 +2809,11 @@ async fn removed_from_account_cases() -> [Value; 3] {
         )
     };
     let ckbus_before = ckbus_view().await;
+    assert!(ckbus_before["self"].get("membership").is_none());
     let (mut received, ended, task) = watch_approval_keys(&fixture);
     let before = key_notice(&mut received, "starting the watch").await;
-    assert_eq!(before["self"].as_object().unwrap().len(), 1);
-    let mut outside = before.clone();
+    assert_eq!(before["self"]["membership"], SAMPLE_MEMBERSHIP);
+    let mut outside = without_membership(before.clone());
     outside["self"]["removed_from_account"] = json!(true);
 
     fixture.store.record_removed_computer(HOME, 1).unwrap();
@@ -2802,15 +2826,24 @@ async fn removed_from_account_cases() -> [Value; 3] {
     sign_in(&fixture, "01ARZ3NDEKTSV4RRFFQ69G5FB1");
     fixture.store.management_signals.pairing_changed();
     assert_eq!(fixture.read().await, outside);
+    fixture.set_membership(RETURNED_MEMBERSHIP);
     sign_in(&fixture, HOME);
     let back = key_notice(&mut received, "the same account's sign-in").await;
-    assert_eq!(back, before);
+    let mut expected = before.clone();
+    expected["self"]["membership"] = json!(RETURNED_MEMBERSHIP);
+    assert_eq!(back, expected);
+    assert_eq!(back, fixture.read().await);
+    assert_eq!(ckbus_view().await, ckbus_before);
 
     fixture.store.vault_answered_group(Some("group-1")).unwrap();
     fixture.store.record_removed_computer(HOME, 2).unwrap();
     assert_eq!(key_notice(&mut received, "the next removal").await, outside);
     fixture.store.vault_answered_group(Some("group-2")).unwrap();
-    assert_eq!(key_notice(&mut received, "another group").await, before);
+    let other_group = key_notice(&mut received, "another group").await;
+    let membership = other_group["self"]["membership"].as_str().unwrap();
+    assert_ne!(membership, RETURNED_MEMBERSHIP);
+    expected["self"]["membership"] = json!(membership);
+    assert_eq!(other_group, expected);
     ended.cancel();
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
     [
@@ -2837,6 +2870,62 @@ fn a_removal_from_the_account_is_true_or_absent_and_only_for_the_vault() {
             "{caller} {value}"
         );
     }
+}
+
+#[test]
+fn membership_is_lowercase_hex_and_only_for_a_vault_that_is_not_outside() {
+    let valid = json!(SAMPLE_MEMBERSHIP);
+    for (caller, removed, membership, result) in [
+        ("claustrum", false, valid.clone(), Ok(())),
+        ("claustrum", false, Value::Null, Err("self_membership")),
+        (
+            "claustrum",
+            false,
+            json!("a".repeat(31)),
+            Err("self_membership"),
+        ),
+        (
+            "claustrum",
+            false,
+            json!("A".repeat(32)),
+            Err("self_membership"),
+        ),
+        (
+            "claustrum",
+            false,
+            json!("g".repeat(32)),
+            Err("self_membership"),
+        ),
+        ("claustrum", true, valid.clone(), Err("self_membership")),
+        ("ckbus", false, valid, Err("self_membership")),
+    ] {
+        let mut reply = contract_reply();
+        reply["devices"] = json!([]);
+        if removed {
+            reply["self"]["removed_from_account"] = json!(true);
+        }
+        assert_eq!(validate_reply(&reply, caller), Ok(()));
+        reply["self"]["membership"] = membership;
+        assert_eq!(validate_reply(&reply, caller), result, "{caller}: {reply}");
+    }
+}
+
+/// Older samples and ck-bus's view don't carry `self.membership`.
+fn without_membership(mut value: Value) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(strip),
+            Value::Object(object) => {
+                if let Some(identity) = object.get_mut("self").and_then(Value::as_object_mut) {
+                    identity.remove("membership");
+                }
+                object.values_mut().for_each(strip);
+            }
+            _ => {}
+        }
+    }
+    strip(&mut value);
+    value
 }
 
 /// The published `test-vectors/paired-devices` sets before version 7 don't have
@@ -2885,13 +2974,17 @@ fn check_approval_key_vectors(cases: &[Value], version: u8) -> bool {
     if version < 6 {
         strip_public_key_for_legacy_vector(&mut vectors);
     }
+    if version < 10 {
+        vectors = without_membership(vectors);
+    }
     let generated = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
     if let Some(output) = std::env::var_os(format!("WRITE_PAIRED_DEVICES_V{version}_VECTORS")) {
         std::fs::write(output, generated).unwrap();
         true
     } else {
+        let suffix = if version == 10 { "-pretag" } else { "" };
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
-            "../../test-vectors/paired-devices-v{version}/cases.json"
+            "../../test-vectors/paired-devices-v{version}{suffix}/cases.json"
         ));
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
         false
@@ -2902,7 +2995,7 @@ async fn local_approval_key_cases() -> Vec<Value> {
     use crate::approval_public_key::{
         fixture::FINGERPRINT, fixture::SPKI, key_fingerprint, ApprovalKey,
     };
-    let fixture = Fixture::new();
+    let fixture = Fixture::for_vectors();
     let runtime = fixture.runtime();
     let (mut received, ended, task) = watch_approval_keys(&fixture);
     let initial = key_notice(&mut received, "starting the watch").await;
@@ -2941,7 +3034,7 @@ async fn local_approval_key_cases() -> Vec<Value> {
     };
     let ckbus_registered =
         watch_once(&fixture, Some(&runtime), Some(&ckbus), &watch_request()).await;
-    let mut expected_ckbus = registered.clone();
+    let mut expected_ckbus = without_membership(registered.clone());
     strip_public_key_for_legacy_vector(&mut expected_ckbus);
     assert_eq!(ckbus_registered["notices"], json!([expected_ckbus]));
 
