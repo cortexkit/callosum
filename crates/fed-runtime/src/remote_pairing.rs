@@ -192,7 +192,7 @@ pub async fn handle(
             let Some(handle) = handle else {
                 return Err(OperatorConfirmError::OperationInvalid);
             };
-            handle.confirm_enrollment(&summary, &route).await
+            handle.confirm_enrollment(summary.english(), &route).await
         },
         |body| async move { ctx.emit(body).await.is_ok() },
         ctx.cancelled(),
@@ -215,22 +215,44 @@ fn shown_name(
 
 /// A question that names a device with its key behind it. Only the name is
 /// shortened to make the question fit.
-fn device_question(name: &str, fingerprint: &str, question: impl Fn(&str) -> String) -> String {
-    let key = format!("({} {})", &fingerprint[..4], &fingerprint[4..8]);
-    crate::trust_confirmation::fit_prompt(&[name], |names| {
-        question(&format!("\"{}\" {key}", names[0]))
-    })
+fn device_question(
+    name: &str,
+    fingerprint: &str,
+    question: impl Fn(&str, &str) -> crate::trust_confirmation::Question,
+) -> crate::trust_confirmation::Question {
+    let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+    crate::trust_confirmation::fit_prompt(&[name], |names| question(&names[0], &key))
 }
 
-fn vault_hold_question(name: Option<&str>, fingerprint: &str) -> String {
+fn vault_hold_question(
+    name: Option<&str>,
+    fingerprint: &str,
+) -> crate::trust_confirmation::Question {
+    use crate::trust_confirmation::Question;
+    use cortexkit_causes::Value as Word;
     match name {
-        Some(name) => device_question(name, fingerprint, |device| {
-            format!("Allow {device} to use sign-ins and keys here?")
+        Some(name) => device_question(name, fingerprint, |device, key| {
+            Question::new(
+                "allow_device_sign_ins_and_keys",
+                format!("Allow \"{device}\" ({key}) to use sign-ins and keys here?"),
+                [
+                    ("identity", Word::choice("named")),
+                    ("device", Word::name(device)),
+                    ("key", Word::name(key)),
+                ],
+            )
         }),
-        None => format!(
-            "Allow the device with key {} to use sign-ins and keys here?",
-            &fingerprint[..8]
-        ),
+        None => {
+            let key = &fingerprint[..8];
+            Question::new(
+                "allow_device_sign_ins_and_keys",
+                format!("Allow the device with key {key} to use sign-ins and keys here?"),
+                [
+                    ("identity", Word::choice("key_only")),
+                    ("key", Word::name(key)),
+                ],
+            )
+        }
     }
 }
 
@@ -242,7 +264,8 @@ fn permission_question(
     fingerprint: &str,
     before: RemotePairPermission,
     after: RemotePairPermission,
-) -> String {
+) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
     let phones = after.phone && !before.phone;
     let desktops = after.app && !before.app;
     let computers = after.computer && !before.computer;
@@ -274,8 +297,25 @@ fn permission_question(
         (true, false) => " They can then confirm things here.".to_owned(),
         (false, _) => " Computers then share like ones you pair by hand.".to_owned(),
     };
-    device_question(name, fingerprint, |device| {
-        format!("May {device} add new {classes} to this computer?{follows}")
+    let kinds = match (phones, desktops, computers) {
+        (true, true, true) => "all",
+        (true, true, false) => "phones_and_desktops",
+        (true, false, true) => "phones_and_computers",
+        (false, true, true) => "desktops_and_computers",
+        (true, false, false) => "phones",
+        (false, true, false) => "desktops",
+        (false, false, _) => "computers",
+    };
+    device_question(name, fingerprint, |computer, key| {
+        crate::trust_confirmation::Question::new(
+            "allow_named_computer_to_add_devices",
+            format!("May \"{computer}\" ({key}) add new {classes} to this computer?{follows}"),
+            [
+                ("target", Word::name(computer)),
+                ("key", Word::name(key)),
+                ("kinds", Word::choice(kinds)),
+            ],
+        )
     })
 }
 
@@ -283,31 +323,74 @@ fn unnamed_permission_question(
     key: &str,
     before: RemotePairPermission,
     after: RemotePairPermission,
-) -> String {
+) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
     let adds_devices = (after.phone && !before.phone) || (after.app && !before.app);
+    let adds_computers = after.computer && !before.computer;
+    let (kind, classes) = match (after.phone, after.app) {
+        (true, true) => ("phones_and_desktops", "phones and desktops"),
+        (true, false) => ("phones", "phones"),
+        _ => ("desktops", "desktops"),
+    };
     let mut question = if adds_devices {
-        format!(
-            "May the computer with key {key} confirm new {} for this computer?",
-            match (after.phone, after.app) {
-                (true, true) => "phones and desktops",
-                (true, false) => "phones",
-                _ => "desktops",
-            }
-        )
+        format!("May the computer with key {key} confirm new {classes} for this computer?")
     } else {
         format!("May the computer with key {key} add other computers here?")
     };
     if adds_devices {
         question.push_str(" They can then confirm things here.");
     }
-    if after.computer && !before.computer {
+    if adds_computers {
         question.push_str(if adds_devices {
             " And add other computers? They share like one you pair by hand."
         } else {
             " They share like one you pair by hand."
         });
     }
-    question
+    crate::trust_confirmation::Question::new(
+        "allow_unnamed_computer_to_add_devices",
+        question,
+        [
+            ("key", Word::name(key)),
+            (
+                "devices",
+                Word::choice(if adds_devices { kind } else { "none" }),
+            ),
+            (
+                "computers",
+                Word::choice(if adds_computers { "yes" } else { "no" }),
+            ),
+        ],
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Question> {
+    let key = "ab12cd34ef56";
+    let before = RemotePairPermission {
+        phone: false,
+        app: false,
+        computer: false,
+    };
+    let mut cases = vec![
+        vault_hold_question(None, key),
+        vault_hold_question(Some(long), key),
+    ];
+    for mask in 1..8 {
+        let after = RemotePairPermission {
+            phone: mask & 1 != 0,
+            app: mask & 2 != 0,
+            computer: mask & 4 != 0,
+        };
+        cases.push(permission_question(
+            Some(if mask == 1 { "Studio" } else { long }),
+            key,
+            before,
+            after,
+        ));
+        cases.push(permission_question(None, key, before, after));
+    }
+    cases
 }
 
 pub(crate) async fn serve<F, Fut, E, EF>(
@@ -320,7 +403,7 @@ pub(crate) async fn serve<F, Fut, E, EF>(
     ended: impl Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
     E: FnMut(Vec<u8>) -> EF,
     EF: Future<Output = bool>,

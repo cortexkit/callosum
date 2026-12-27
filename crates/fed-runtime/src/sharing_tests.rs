@@ -248,6 +248,7 @@ async fn sharing_prompt_keeps_the_fingerprint_and_access_count_with_a_long_label
         &request(peer, true),
         true,
         |summary| async move {
+            let summary = summary.english();
             assert!(summary.chars().count() <= 200, "{summary}");
             assert!(
                 summary.contains(&peer.fingerprint())
@@ -276,6 +277,7 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
         &request(peer, true),
         true,
         |summary| async move {
+            let summary = summary.english();
             assert_eq!(
                 summary,
                 format!(

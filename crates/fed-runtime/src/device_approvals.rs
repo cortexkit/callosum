@@ -1,5 +1,7 @@
 //! Direct-only review and consent for cloud device approvals. Secrets stay in callosum.
 
+use crate::trust_confirmation::Question;
+use cortexkit_causes::Value as Word;
 use fed_core::{identity::DeviceKeypair, pairing::display_safe, rdv::approval_wire::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -305,37 +307,96 @@ pub async fn answer<F, Fut>(
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     answer_with(cloud, caller, value, operator, cancelled).await
 }
 
-pub(crate) fn keep_removal_summary(view: &RemovalView) -> String {
-    let name = display_safe(&view.device_name);
-    let platform = display_safe(&view.platform);
-    crate::trust_confirmation::fit_prompt(&[&name, &platform], |names| {
-        if view.kind == "rotate-token" {
-            return format!(
-                "Leave the sign-in of \"{}\" ({}) as it is? Somebody asked to replace it.",
-                names[0], names[1]
-            );
-        }
-        format!(
-            "Keep \"{}\" ({}) in your account? Somebody asked to remove it.",
-            names[0], names[1]
+pub(crate) fn keep_removal_summary(view: &RemovalView) -> Question {
+    keep_device_question(
+        &display_safe(&view.device_name),
+        &display_safe(&view.platform),
+        view.kind == "rotate-token",
+    )
+}
+
+fn keep_device_question(name: &str, platform: &str, replace_sign_in: bool) -> Question {
+    crate::trust_confirmation::fit_prompt(&[name, platform], |names| {
+        let (device, platform) = (&names[0], &names[1]);
+        let (kind, english) = if replace_sign_in {
+            ("sign_in", format!("Leave the sign-in of \"{device}\" ({platform}) as it is? Somebody asked to replace it."))
+        } else {
+            (
+                "membership",
+                format!(
+                    "Keep \"{device}\" ({platform}) in your account? Somebody asked to remove it."
+                ),
+            )
+        };
+        Question::new(
+            "keep_account_device",
+            english,
+            [
+                ("device", Word::name(device)),
+                ("platform", Word::name(platform)),
+                ("request", Word::choice(kind)),
+            ],
         )
     })
 }
 
+#[derive(Clone, Copy)]
+enum AccountChange {
+    PairComputer,
+    Join,
+    Remove,
+}
+
+fn account_device_question(name: &str, platform: &str, change: AccountChange) -> Question {
+    crate::trust_confirmation::fit_prompt(&[name], |names| {
+        let name = &names[0];
+        let (code, english) = match change {
+            AccountChange::PairComputer => ("join_computer_to_account", format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?")),
+            AccountChange::Join => ("join_device_to_account", format!("Let \"{name}\" ({platform}) join your account?")),
+            AccountChange::Remove => ("remove_account_device", format!("Remove \"{name}\" ({platform}) from your account?")),
+        };
+        Question::new(
+            code,
+            english,
+            [
+                ("device", Word::name(name)),
+                ("platform", Word::name(platform)),
+            ],
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<Question> {
+    let mut cases = vec![
+        keep_device_question("Phone", "ios", false),
+        keep_device_question(long, "macos", true),
+    ];
+    for change in [
+        AccountChange::PairComputer,
+        AccountChange::Join,
+        AccountChange::Remove,
+    ] {
+        cases.push(account_device_question("Studio", "linux", change));
+        cases.push(account_device_question(long, "windows", change));
+    }
+    cases
+}
+
 pub(crate) async fn confirm_answer<F, Fut>(
-    summary: String,
+    summary: Question,
     typed_code_can_stand_in: bool,
     operator: F,
     cancelled: impl Future<Output = ()>,
 ) -> Result<(), HandlerOutcome>
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     tokio::pin!(cancelled);
@@ -367,7 +428,7 @@ async fn answer_with<B: Backend, F, Fut>(
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     if let Err(e) = authorize(caller) {
@@ -472,14 +533,11 @@ where
         let platform = card["platform"].as_str().unwrap_or("");
         let summary = match &row {
             Pending::Removal(view) if !approve => keep_removal_summary(view),
-            _ => crate::trust_confirmation::fit_prompt(&[name], |names| {
-                let name = &names[0];
-                match &row {
-                    Pending::Join(v) if v.is_computer_pair() => format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?"),
-                    Pending::Join(_) => format!("Let \"{name}\" ({platform}) join your account?"),
-                    Pending::Removal(_) => format!("Remove \"{name}\" ({platform}) from your account?"),
-                }
-            }),
+            Pending::Join(v) if v.is_computer_pair() => {
+                account_device_question(name, platform, AccountChange::PairComputer)
+            }
+            Pending::Join(_) => account_device_question(name, platform, AccountChange::Join),
+            Pending::Removal(_) => account_device_question(name, platform, AccountChange::Remove),
         };
         // The directly typed code can stand in for the existing approval path
         // on unsupported platforms, not for a cancellation that keeps a device in.

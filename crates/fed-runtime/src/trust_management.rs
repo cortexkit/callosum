@@ -2,6 +2,7 @@
 
 use std::{future::Future, sync::Arc};
 
+use cortexkit_causes::Value as Word;
 use fed_core::{identity::PublicKey, pairing::display_safe, profile::ExposeEntry};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -13,7 +14,7 @@ use crate::{
     roster::{DeviceClass, LocalTrust, OrgMembership, Provenance, RosterEntry},
     sharing::error,
     store::{DeviceConfiguration, FedStore, PairedDevice},
-    trust_confirmation as confirmation,
+    trust_confirmation::{self as confirmation, Question},
 };
 
 pub const SET_CLASS: &str = "callosum.roster_set_class";
@@ -82,13 +83,126 @@ impl Request {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Change {
     revision: u64,
     subjects: Vec<(PublicKey, Option<RosterEntry>)>,
-    summary: Option<String>,
+    summary: Option<Question>,
     class: Option<(PublicKey, DeviceClass)>,
     reply: Value,
+}
+
+impl PartialEq for Change {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.subjects == other.subjects
+            && self.summary.as_ref().map(Question::english)
+                == other.summary.as_ref().map(Question::english)
+            && self.class == other.class
+            && self.reply == other.reply
+    }
+}
+
+fn class_question(name: &str, class: DeviceClass) -> Question {
+    confirmation::fit_prompt(&[name], |names| {
+        let name = &names[0];
+        let class = class.as_str();
+        Question::new(
+            "set_device_class",
+            format!("Set \"{name}\" as a {class}?"),
+            [("device", Word::name(name)), ("class", Word::choice(class))],
+        )
+    })
+}
+
+fn profile_question(name: &str, count: usize) -> Question {
+    confirmation::fit_prompt(&[name], |names| {
+        let name = &names[0];
+        Question::new(
+            "give_device_more_operations",
+            format!("Give \"{name}\" access to {count} more operations?"),
+            [
+                ("device", Word::name(name)),
+                ("count", Word::count(count as u64)),
+            ],
+        )
+    })
+}
+
+fn future_profile_question(group: &str, class: &str, devices: &str, count: usize) -> Question {
+    let operation = if count == 1 {
+        "operation"
+    } else {
+        "operations"
+    };
+    confirmation::fit_prompt(&[group], |names| {
+        let group = &names[0];
+        Question::new("give_future_devices_more_operations",
+            format!("Give {devices} that another computer adds {count} more {operation} with the \"{group}\" group?"), [
+                ("class", Word::choice(class)), ("count", Word::count(count as u64)), ("group", Word::name(group)),
+            ])
+    })
+}
+
+fn expose_question(group: &str, share: bool, affected: &[String], future: bool) -> Question {
+    let render = |group: &str, listed: &str, remaining: usize| {
+        let grant = if share {
+            "1 more share-sheet operation"
+        } else {
+            "1 more operation"
+        };
+        let others = if remaining == 0 {
+            String::new()
+        } else {
+            format!(" and {remaining} more")
+        };
+        let listed_with_others = format!("{listed}{others}");
+        let (use_kind, used_by) = match (listed_with_others.is_empty(), future) {
+            (true, _) => ("future", "devices that another computer adds".to_owned()),
+            (false, true) => (
+                "current_and_future",
+                format!("{listed_with_others} and devices that another computer adds"),
+            ),
+            (false, false) => ("current", listed_with_others),
+        };
+        let mut values = vec![
+            ("group", Word::name(group)),
+            (
+                "grant",
+                Word::choice(if share { "share_sheet" } else { "operation" }),
+            ),
+            ("used_by", Word::choice(use_kind)),
+        ];
+        if use_kind != "future" {
+            values.push(("devices", Word::name(listed)));
+            values.push((
+                "has_more",
+                Word::choice(if remaining == 0 { "no" } else { "yes" }),
+            ));
+            if remaining > 0 {
+                values.push(("more", Word::count(remaining as u64)));
+            }
+        }
+        Question::new(
+            "give_group_operation",
+            format!("Give the \"{group}\" group {grant} (used by {used_by})?"),
+            values,
+        )
+    };
+    let full = render(group, &affected.join(", "), 0);
+    if full.english().chars().count() <= confirmation::MAX_PROMPT_CHARS {
+        full
+    } else {
+        let mut names = vec![group];
+        names.extend(affected.iter().take(2).map(String::as_str));
+        confirmation::fit_prompt(&names, |names| {
+            render(
+                &names[0],
+                &names[1..].join(", "),
+                affected.len().saturating_sub(2),
+            )
+        })
+    }
 }
 
 fn bad_request(message: impl AsRef<str>) -> HandlerOutcome {
@@ -196,9 +310,7 @@ fn prepare(
                 .iter()
                 .find(|d| d.public_key == *key)
                 .map_or_else(|| fingerprint.clone(), name);
-            edit.summary = Some(confirmation::fit_prompt(&[&label], |names| {
-                format!("Set \"{}\" as a {}?", names[0], class.as_str())
-            }));
+            edit.summary = Some(class_question(&label, class));
             edit.subjects.push(subject(*key));
             edit.class = Some((*key, class));
             edit.reply =
@@ -230,9 +342,7 @@ fn prepare(
             // same operation. Count configured grants even while a module is down.
             let count = added_profile_entries(&current, before, after);
             if count > 0 && has_pairing(device.public_key) {
-                edit.summary = Some(confirmation::fit_prompt(&[&name(device)], |names| {
-                    format!("Give \"{}\" access to {count} more operations?", names[0])
-                }));
+                edit.summary = Some(profile_question(&name(device), count));
             }
             edit.subjects.push(subject(device.public_key));
             device.permission_group = Some(p.group.clone());
@@ -254,14 +364,7 @@ fn prepare(
                 let count = added_profile_entries(&current, before, after);
                 if count > 0 {
                     let label = display_safe(group);
-                    let operation = if count == 1 {
-                        "operation"
-                    } else {
-                        "operations"
-                    };
-                    edit.summary = Some(confirmation::fit_prompt(&[&label], |names| {
-                        format!("Give {devices} that another computer adds {count} more {operation} with the \"{}\" group?", names[0])
-                    }));
+                    edit.summary = Some(future_profile_question(&label, &p.class, devices, count));
                 }
                 state
                     .remote_pair_groups
@@ -362,41 +465,12 @@ fn prepare(
                 edit.reply["used_for_future_devices"] = json!(true);
             }
             if p.add && changed && (!affected.is_empty() || future_devices) {
-                let group = display_safe(&p.group);
-                let grant = if p.share {
-                    "1 more share-sheet operation"
-                } else {
-                    "1 more operation"
-                };
-                let uses = |listed: &str| match (listed.is_empty(), future_devices) {
-                    (true, _) => "devices that another computer adds".to_owned(),
-                    (false, true) => format!("{listed} and devices that another computer adds"),
-                    (false, false) => listed.to_owned(),
-                };
-                let full = format!(
-                    "Give the \"{group}\" group {grant} (used by {})?",
-                    uses(&affected.join(", "))
-                );
-                edit.summary = Some(if full.chars().count() <= confirmation::MAX_PROMPT_CHARS {
-                    full
-                } else {
-                    let mut names = vec![group.as_str()];
-                    names.extend(affected.iter().take(2).map(String::as_str));
-                    let remaining = affected.len().saturating_sub(2);
-                    confirmation::fit_prompt(&names, |names| {
-                        let listed = names[1..].join(", ");
-                        let others = if remaining == 0 {
-                            String::new()
-                        } else {
-                            format!(" and {remaining} more")
-                        };
-                        let used_by = uses(&format!("{listed}{others}"));
-                        format!(
-                            "Give the \"{}\" group {grant} (used by {used_by})?",
-                            names[0]
-                        )
-                    })
-                });
+                edit.summary = Some(expose_question(
+                    &display_safe(&p.group),
+                    p.share,
+                    &affected,
+                    future_devices,
+                ));
             }
         }
     }
@@ -430,7 +504,7 @@ pub async fn handle(
             tokio::select! {
                 biased;
                 _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-                answer = handle.confirm_enrollment(&summary, &route) => answer,
+                answer = handle.confirm_enrollment(summary.english(), &route) => answer,
             }
         },
     )
@@ -446,7 +520,7 @@ pub(crate) async fn handle_with<F, Fut>(
     operator: F,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     if !matches!(caller, Some(Principal::Direct)) {
@@ -547,9 +621,34 @@ where
     F: FnOnce(String) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
-    handle_with(store, own, caller, value, allow_widening, operator).await
+    handle_with(store, own, caller, value, allow_widening, |summary| {
+        operator(summary.english().to_owned())
+    })
+    .await
 }
 
 #[cfg(test)]
 #[path = "trust_management_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<Question> {
+    vec![
+        class_question("Studio", DeviceClass::Computer),
+        class_question(long, DeviceClass::Phone),
+        class_question("Simulator", DeviceClass::Sim),
+        class_question("Alfonso", DeviceClass::App),
+        profile_question("Phone", 1),
+        profile_question(long, 4),
+        future_profile_question("Briefing", "phone", "phones", 1),
+        future_profile_question(long, "app", "desktop apps", 5),
+        expose_question("Briefing", false, &[], true),
+        expose_question("Briefing", false, &["Phone".into(), "Studio".into()], false),
+        expose_question(
+            long,
+            true,
+            &[long.into(), "Studio".into(), "Phone".into()],
+            true,
+        ),
+    ]
+}

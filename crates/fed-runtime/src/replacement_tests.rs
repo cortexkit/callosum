@@ -213,15 +213,19 @@ fn response_json(outcome: HandlerOutcome) -> Value {
 #[test]
 fn question_and_health_summary_texts() {
     assert_eq!(
-        question(Some("Studio")),
+        question(Some("Studio")).english(),
         "Keep this computer as a new one? The Fonsos and sign-ins that Studio took over stay there."
     );
     assert_eq!(
-        question(None),
+        question(None).english(),
         "Keep this computer as a new one? The Fonsos and sign-ins that your other computer took over stay there."
     );
-    assert_eq!(question(Some("Stu\u{200b}dio")), question(Some("Studio")));
+    assert_eq!(
+        question(Some("Stu\u{200b}dio")).english(),
+        question(Some("Studio")).english()
+    );
     let long = question(Some(&"Very long computer name ".repeat(30)));
+    let long = long.english();
     assert!(long.chars().count() <= 200, "{long}");
     assert!(long.starts_with("Keep this computer as a new one? "));
     assert!(long.ends_with(" took over stay there."));
@@ -352,7 +356,7 @@ async fn keep_checks_caller_params_id_and_confirmation() {
             Some(&Principal::Direct),
             &value(&id),
             move |text| async move {
-                asked_in.lock().unwrap().push(text);
+                asked_in.lock().unwrap().push(text.english().to_owned());
                 Ok(())
             },
             std::future::pending(),
@@ -401,7 +405,7 @@ async fn keep_checks_caller_params_id_and_confirmation() {
         Some(&Principal::Direct),
         &value(&unnamed.id),
         move |q| async move {
-            *text_in.lock().unwrap() = q;
+            *text_in.lock().unwrap() = q.english().to_owned();
             Err(OperatorConfirmError::Declined)
         },
         std::future::pending(),

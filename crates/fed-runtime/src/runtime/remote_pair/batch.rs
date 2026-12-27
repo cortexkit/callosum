@@ -4,11 +4,13 @@ use super::*;
 use crate::{
     roster::{DeviceClass, LocalTrust, Provenance},
     runtime::wake::Deadline,
+    trust_confirmation::Question,
 };
 use b::TargetState;
+use cortexkit_causes::Value as Word;
 use fed_core::remote_pair_batch::{self as b, *};
 use std::{collections::HashSet, sync::atomic::Ordering};
-use subc_protocol::operator_review::{OperatorReview, OperatorReviewEntry, OperatorReviewSection};
+use subc_protocol::operator_review::{OperatorReviewEntry, OperatorReviewSection};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 #[path = "batch_ceremony.rs"]
@@ -80,13 +82,9 @@ impl Selection {
         })
     }
 
-    fn confirmation_device(&self) -> (&'static str, String, String) {
-        let kind = match self.class {
-            wire::Class::Phone => "phone",
-            wire::Class::App => "desktop app",
-        };
+    fn confirmation_device(&self) -> (String, String) {
         let name = prompt_name(&self.device.name, self.key);
-        (kind, name, self.key.fingerprint()[..8].to_owned())
+        (name, self.key.fingerprint()[..8].to_owned())
     }
 
     /// The first selected computer's pairing with this one.
@@ -99,19 +97,9 @@ impl Selection {
         self.targets.iter().map(|t| t.key).collect()
     }
 
-    /// What stays held back on the computers. A computer may have allowed its
-    /// sign-ins and keys for the first app when it paired with this one. It
-    /// doesn't say so here, so an app's text must be true in both cases.
-    fn vault_note(&self) -> &'static str {
-        match self.class {
-            wire::Class::Phone => "Each still has to confirm sign-ins and keys.",
-            wire::Class::App => "Each may still have to confirm sign-ins and keys.",
-        }
-    }
-
     /// The confirmation text. It names every computer, in few words, because
     /// a system prompt can't show a long list whole.
-    pub(crate) fn summary(&self) -> String {
+    pub(crate) fn summary(&self) -> Question {
         let targets: Vec<_> = self.confirmation_targets().collect();
         let listed: Vec<_> = targets
             .iter()
@@ -129,28 +117,20 @@ impl Selection {
                 }
             })
             .collect();
-        let (kind, name, key) = self.confirmation_device();
-        let give = format!("Give {kind} \"{name}\" (key {key}) standard access to");
-        if listed.is_empty() {
-            return format!("{give} no computers? None is available right now.");
-        }
-        let computers = listed.join(", ");
-        format!("{give}: {computers}? {}", self.vault_note())
+        let (name, key) = self.confirmation_device();
+        batch_question(self.class, &name, &key, &listed)
     }
 
-    pub(crate) fn review(&self) -> OperatorReview {
-        let (kind, name, key) = self.confirmation_device();
+    pub(crate) fn review(&self) -> (Question, Vec<OperatorReviewSection>) {
+        let (name, key) = self.confirmation_device();
         let count = self.targets.len();
-        let title = format!(
-            "Give {kind} \"{name}\" (key {key}) standard access to {count} computers? {}",
-            self.vault_note()
-        );
+        let title = review_question(self.class, &name, &key, count);
         // Review fields, unlike quoted names in the prompt, cannot have padding.
         let entry = |label: &str, detail: String| OperatorReviewEntry {
             label: label.to_owned(),
             detail: Some(detail),
         };
-        OperatorReview::new(
+        (
             title,
             vec![
                 OperatorReviewSection {
@@ -181,11 +161,79 @@ impl Selection {
             "remote_pairing_batch_open",
             identity(peer),
             self.class.as_str(),
-            self.summary(),
+            self.summary().english(),
             self.targets.iter().map(identity).collect::<Vec<_>>()
         ])
         .to_string()
     }
+}
+
+/// A computer may already have allowed sign-ins and keys for the app when it paired
+/// with this one. It doesn't tell us, so the app's question must fit both cases.
+fn device_kind_and_vault_note(class: wire::Class) -> (&'static str, &'static str) {
+    match class {
+        wire::Class::Phone => ("phone", "Each still has to confirm sign-ins and keys."),
+        wire::Class::App => (
+            "desktop app",
+            "Each may still have to confirm sign-ins and keys.",
+        ),
+    }
+}
+
+fn batch_question(class: wire::Class, name: &str, key: &str, listed: &[String]) -> Question {
+    let (kind, vault) = device_kind_and_vault_note(class);
+    let give = format!("Give {kind} \"{name}\" (key {key}) standard access to");
+    let mut values = vec![
+        ("class", Word::choice(class.as_str())),
+        ("device", Word::name(name)),
+        ("key", Word::name(key)),
+    ];
+    let english = if listed.is_empty() {
+        values.push(("targets", Word::choice("none")));
+        format!("{give} no computers? None is available right now.")
+    } else {
+        let computers = listed.join(", ");
+        let english = format!("{give}: {computers}? {vault}");
+        values.push(("targets", Word::choice("listed")));
+        values.push(("computers", Word::name(computers)));
+        english
+    };
+    Question::new("pair_device_with_computers", english, values)
+}
+
+fn review_question(class: wire::Class, name: &str, key: &str, count: usize) -> Question {
+    let (kind, vault) = device_kind_and_vault_note(class);
+    Question::new(
+        "review_pair_device_with_computers",
+        format!("Give {kind} \"{name}\" (key {key}) standard access to {count} computers? {vault}"),
+        [
+            ("class", Word::choice(class.as_str())),
+            ("device", Word::name(name)),
+            ("key", Word::name(key)),
+            ("count", Word::count(count as u64)),
+        ],
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples() -> Vec<Question> {
+    let long = "Studio with the longer name used in the account";
+    let duplicate = [
+        "\"Studio\" (key 01234567)".into(),
+        "\"Studio\" (key 76543210)".into(),
+    ];
+    vec![
+        batch_question(wire::Class::Phone, "Handset", "ab12cd34", &[]),
+        batch_question(
+            wire::Class::Phone,
+            "Handset",
+            "ab12cd34",
+            &["\"Studio\"".into()],
+        ),
+        batch_question(wire::Class::App, long, "ab12cd34", &duplicate),
+        review_question(wire::Class::Phone, "Handset", "ab12cd34", 1),
+        review_question(wire::Class::App, long, "ab12cd34", 16),
+    ]
 }
 
 #[derive(Default)]

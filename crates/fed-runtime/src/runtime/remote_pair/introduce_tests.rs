@@ -847,6 +847,7 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
         Some(&own),
         &params,
         |summary| {
+            let summary = summary.english().to_owned();
             // The devices that A added here are left out of exactly this question.
             assert_eq!(presence.introductions_asked(), [(summary.clone(), a.key())]);
             *shown.lock().unwrap() = summary;
@@ -896,6 +897,7 @@ fn the_question_fits_and_names_this_computer() {
         introducer_name: "studio".into(),
     };
     let text = question_text(Some("server"), &question);
+    let text = text.english();
     assert!(text.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS);
     assert!(text.starts_with("Pair \"server\" with \"l"), "{text}");
     assert!(text.contains("\"studio\" vouches for it."), "{text}");
@@ -938,7 +940,7 @@ async fn introduce_asks_once_and_names_both() {
                 params,
                 widening,
                 |summary| {
-                    asked = Some(summary);
+                    asked = Some(summary.english().to_owned());
                     std::future::ready(answer)
                 },
                 std::future::pending(),
@@ -1385,7 +1387,7 @@ mod vectors {
                 params.clone(),
                 true,
                 |summary| {
-                    question = json!(summary);
+                    question = json!(summary.english());
                     std::future::ready(answer)
                 },
                 std::future::pending(),
@@ -1422,7 +1424,7 @@ mod vectors {
                 &request,
                 true,
                 |summary| {
-                    question = json!(summary);
+                    question = json!(summary.english());
                     std::future::ready(Ok(()))
                 },
                 |_| std::future::ready(false),

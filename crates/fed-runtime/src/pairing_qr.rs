@@ -10,8 +10,9 @@ use crate::{
         qr_cli_check_words, qr_pending_approval, QrApproval, QrConfirmation, QrWindow,
         QrWindowWatch, QR_WINDOW_MS,
     },
-    trust_confirmation as confirmation,
+    trust_confirmation::{self as confirmation, Question},
 };
+use cortexkit_causes::Value as Word;
 use fed_core::{
     identity::PublicKey,
     pairing::{derive_psk, display_safe, QrPayload},
@@ -284,7 +285,7 @@ const MAY_APPROVE: &str = " It can then use sign-ins and keys and confirm things
 
 /// The operator's question for an attest-only window, which names the
 /// already-paired phone `key`. The computer's operator confirmation prompt shows it as is.
-pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
+pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> Question {
     let fingerprint = key.fingerprint();
     confirmation::fit_prompt(
         &[&safe_label(
@@ -295,24 +296,162 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
                 .android_proof
                 .as_ref()
                 .is_some_and(|proof| proof.state() == ProofState::Waiting);
-            format!(
-                "Record {} for \"{}\" (key {} {})?{}",
+            let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+            let name = &names[0];
+            let english = format!(
+                "Record {} for \"{name}\" (key {key})?{}",
                 if waiting {
                     "a release build"
                 } else {
                     "a verified release build"
                 },
-                names[0],
-                &fingerprint[..4],
-                &fingerprint[4..8],
                 if waiting {
                     " It can use sign-ins and keys and confirm things here once Google's list of withdrawn keys is loaded."
                 } else {
                     MAY_APPROVE
                 }
+            );
+            Question::new(
+                "record_phone_release_build",
+                english,
+                [
+                    ("phone", Word::name(name)),
+                    ("key", Word::name(key)),
+                    (
+                        "verification",
+                        Word::choice(if waiting { "waiting" } else { "verified" }),
+                    ),
+                ],
             )
         },
     )
+}
+
+fn pairing_question(row: &QrWindow, fingerprint: &str) -> Question {
+    use crate::android_attest::Refusal;
+    let device = if row.class == "app" {
+        "an app".to_owned()
+    } else {
+        format!("a {}", row.class)
+    };
+    let may_approve = row.may_approve();
+    let also = if may_approve { MAY_APPROVE } else { "" };
+    let proof = if let Some(proof) = row.android_proof.as_ref().filter(|_| row.class == "phone") {
+        match proof.state() {
+            ProofState::Accepted => "verified",
+            ProofState::Waiting => "waiting",
+            ProofState::Refused(Refusal::Unlocked) => "unlocked",
+            ProofState::Refused(Refusal::NotHardware) => "no_hardware",
+            ProofState::Refused(Refusal::OtherApp) => "other_app",
+            ProofState::Refused(Refusal::Revoked) | ProofState::Withdrawn => "withdrawn",
+            ProofState::Refused(Refusal::Invalid) | ProofState::WaitedTooLong => "not_proven",
+        }
+    } else if row.class == "phone" && row.attest_public_key.is_some() {
+        "verified"
+    } else {
+        "none"
+    };
+    let key = format!("{} {}", &fingerprint[..4], &fingerprint[4..8]);
+    // Only the two names can shrink; the key and what the device may do stay whole.
+    confirmation::fit_prompt(
+        &[
+            &display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
+            &display_safe(row.group.as_deref().unwrap_or_default()),
+        ],
+        |names| {
+            let (name, group) = (&names[0], &names[1]);
+            let (access_kind, access) = if row.group.is_some() {
+                ("group", format!("with \"{group}\" access"))
+            } else if row.class == "sim" {
+                ("none", "with no operations shared".to_owned())
+            } else {
+                (
+                    "declared",
+                    "with the actions its modules declare".to_owned(),
+                )
+            };
+            let mut values = vec![
+                ("device", Word::name(name)),
+                ("key", Word::name(&key)),
+                ("class", Word::choice(&row.class)),
+                ("access", Word::choice(access_kind)),
+                ("proof", Word::choice(proof)),
+                (
+                    "approves",
+                    Word::choice(if may_approve { "yes" } else { "no" }),
+                ),
+            ];
+            if row.group.is_some() {
+                values.push(("group", Word::name(group)));
+            }
+            Question::new(
+                "pair_qr_device",
+                format!(
+                    "Pair \"{name}\" (key {key}) as {device} {access}{}?{also}",
+                    row.release_build_suffix()
+                ),
+                values,
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<Question> {
+    use crate::android_attest::Refusal;
+    use crate::android_proof::fixture::{passed_as, refused};
+    let key = fed_core::identity::DeviceKeypair::generate()
+        .unwrap()
+        .public();
+    let fingerprint = key.fingerprint();
+    let mut row = QrWindow {
+        id: 1,
+        psk: [0; 32],
+        class: "phone".into(),
+        group: Some("Reading".into()),
+        expires_at_ms: 1000,
+        state: "pending".into(),
+        peer: Some(key),
+        source: None,
+        name: Some("Phone".into()),
+        claimed_at_ms: Some(0),
+        words_hash: None,
+        failed_trials: 0,
+        attest_public_key: None,
+        attest_target: None,
+        android_proof: None,
+        already_paired: false,
+    };
+    let mut cases = vec![pairing_question(&row, &fingerprint)];
+    row.name = Some(long.into());
+    row.group = Some(long.into());
+    for proof in [
+        passed_as(ProofState::Accepted, 1),
+        passed_as(ProofState::Waiting, 1),
+        refused(Refusal::Unlocked, 1),
+        refused(Refusal::NotHardware, 1),
+        refused(Refusal::OtherApp, 1),
+        refused(Refusal::Revoked, 1),
+        refused(Refusal::Invalid, 1),
+    ] {
+        row.android_proof = Some(proof);
+        cases.push(pairing_question(&row, &fingerprint));
+    }
+    row.attest_target = Some(key);
+    row.already_paired = true;
+    for state in [ProofState::Waiting, ProofState::Accepted] {
+        row.android_proof = Some(passed_as(state, 1));
+        cases.push(attest_prompt(&row, key));
+    }
+    row.attest_target = None;
+    row.already_paired = false;
+    row.android_proof = None;
+    row.group = None;
+    for class in ["sim", "app"] {
+        row.class = class.into();
+        cases.push(pairing_question(&row, &fingerprint));
+    }
+    cases
 }
 
 /// The name that the system has for this computer. A phone gets it with the code on the
@@ -656,7 +795,11 @@ impl PairingQr {
         self.confirm_cancellable_with(
             caller,
             value,
-            |summary| async move { handle.confirm_enrollment(&summary, caller_route).await },
+            |summary| async move {
+                handle
+                    .confirm_enrollment(summary.english(), caller_route)
+                    .await
+            },
             ctx.cancelled(),
         )
         .await
@@ -688,8 +831,13 @@ impl PairingQr {
         F: FnOnce(String) -> Fut,
         Fut: Future<Output = Result<(), OperatorConfirmError>>,
     {
-        self.confirm_cancellable_with(caller, value, operator, std::future::pending())
-            .await
+        self.confirm_cancellable_with(
+            caller,
+            value,
+            |summary| operator(summary.english().to_owned()),
+            std::future::pending(),
+        )
+        .await
     }
 
     async fn confirm_cancellable_with<F, Fut>(
@@ -700,7 +848,7 @@ impl PairingQr {
         cancelled: impl Future<Output = ()>,
     ) -> HandlerOutcome
     where
-        F: FnOnce(String) -> Fut,
+        F: FnOnce(Question) -> Fut,
         Fut: Future<Output = Result<(), OperatorConfirmError>>,
     {
         if let Err(refusal) = authorize(caller) {
@@ -789,39 +937,7 @@ impl PairingQr {
         let summary = if row.attest_target.is_some() {
             attest_prompt(&row, key)
         } else {
-            let device = if row.class == "app" {
-                "an app"
-            } else {
-                &format!("a {}", row.class)
-            };
-            // A yes allows this without any further question, whatever group
-            // the device gets.
-            let also = if row.may_approve() { MAY_APPROVE } else { "" };
-            // If the prompt would exceed the daemon's limit, the longer of the
-            // two names is shortened; the key and what the device may do stay
-            // whole.
-            confirmation::fit_prompt(
-                &[
-                    &display_safe(row.name.as_deref().unwrap_or("(no name from the registry)")),
-                    &display_safe(row.group.as_deref().unwrap_or_default()),
-                ],
-                |names| {
-                    let access = if row.group.is_some() {
-                        &format!("with \"{}\" access", names[1])
-                    } else if row.class == "sim" {
-                        "with no operations shared"
-                    } else {
-                        "with the actions its modules declare"
-                    };
-                    format!(
-                        "Pair \"{}\" (key {} {}) as {device} {access}{}?{also}",
-                        names[0],
-                        &fingerprint[..4],
-                        &fingerprint[4..8],
-                        row.release_build_suffix()
-                    )
-                },
-            )
+            pairing_question(&row, &fingerprint)
         };
         tokio::pin!(cancelled);
         // The prompt names this attempt, so it must not outlive it: when the

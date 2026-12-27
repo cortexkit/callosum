@@ -40,7 +40,7 @@ async fn call(
         CancellationToken::new(),
         value,
         |summary| {
-            assert_eq!(Some(summary.as_str()), expected_prompt);
+            assert_eq!(Some(summary.english()), expected_prompt);
             prompted = true;
             ready(Ok(()))
         },

@@ -804,6 +804,165 @@
   ],
   "phrases": [
     {
+      "code": "accept_new_account_key",
+      "as": "system_reason",
+      "about": "Asked when the CortexKit account presents another signing key. Yes trusts that key on this computer; the warning tells the person when it is safe to do so."
+    },
+    {
+      "code": "allow_alfonso_to_answer_approvals",
+      "as": "system_reason",
+      "about": "Asked before Alfonso can answer another computer's approval requests. Yes lets Alfonso on this computer answer them; target is the name of the computer that sends the requests.",
+      "values": [
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "allow_device_actions",
+      "as": "system_reason",
+      "about": "Asked when turning actions back on for a paired device. Yes lets device use the actions here. Availability distinguishes actions available now, future actions with titles, and future actions without titles. Actions is the ready comma-separated list of titles; has_more says whether more counts omitted titles.",
+      "values": [
+        {
+          "name": "actions",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "availability",
+          "type": "choice",
+          "options": [
+            "available",
+            "future_listed",
+            "future_unlisted"
+          ]
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "has_more",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ],
+          "optional": true
+        },
+        {
+          "name": "more",
+          "type": "count",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "allow_device_sign_ins_and_keys",
+      "as": "system_reason",
+      "about": "Asked before a paired device can use the computer's sign-ins and keys. Yes allows that use. Identity says whether device is supplied as a name or only key is shown; key is the displayed short key fingerprint.",
+      "values": [
+        {
+          "name": "device",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "identity",
+          "type": "choice",
+          "options": [
+            "named",
+            "key_only"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "allow_named_computer_to_add_devices",
+      "as": "system_reason",
+      "about": "Asked before a paired computer can add devices here. Yes lets the named target computer with the short fingerprint key add the kinds listed. New phones and desktops can confirm things here; new computers share as if paired by hand.",
+      "values": [
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "kinds",
+          "type": "choice",
+          "options": [
+            "all",
+            "phones_and_desktops",
+            "phones_and_computers",
+            "desktops_and_computers",
+            "phones",
+            "desktops",
+            "computers"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "allow_sharing_switch",
+      "as": "system_reason",
+      "about": "Asked before turning on a sharing switch for a paired computer. Yes lets the target computer, identified by its name and key fingerprint, use the actions under switch (its title). Count is the number of operations being shared.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "switch",
+          "type": "name"
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "allow_unnamed_computer_to_add_devices",
+      "as": "system_reason",
+      "about": "Asked before a paired computer without a name can add devices here. Yes lets the computer with the short fingerprint key add the selected devices (phones, desktops, both, or neither). Computers says whether it can also add other computers.",
+      "values": [
+        {
+          "name": "computers",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        },
+        {
+          "name": "devices",
+          "type": "choice",
+          "options": [
+            "phones",
+            "desktops",
+            "phones_and_desktops",
+            "none"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "ask_until_then",
       "as": "sentence",
       "about": "What the answer to wait for the other computers means: until one of them is on, Fonsos on this computer ask each time. A line below the button, without a full stop.",
@@ -832,9 +991,157 @@
       ]
     },
     {
+      "code": "choose_computer_hub",
+      "as": "system_reason",
+      "about": "Asked when changing the hub for a person's computers. Yes makes the named target computer the hub or stops using a hub, depending on choice.",
+      "values": [
+        {
+          "name": "choice",
+          "type": "choice",
+          "options": [
+            "set",
+            "clear"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "confirm_pairing_with_other_computer",
+      "as": "system_reason",
+      "about": "Asked while pairing a device to another computer. Yes pairs it if the displayed digits match. Device and target are names; platform is the device's operating system, key its short fingerprint. Class says whether the device is a phone or desktop app and how it can gain access to sign-ins and keys.",
+      "values": [
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "app"
+          ]
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "platform",
+          "type": "choice",
+          "options": [
+            "ios",
+            "android",
+            "macos",
+            "windows",
+            "linux",
+            "unknown"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "could_not_reach",
       "as": "label",
       "about": "Stands before the names of the person's other computers that couldn't be reached."
+    },
+    {
+      "code": "give_device_more_operations",
+      "as": "system_reason",
+      "about": "Asked when assigning a group that gives a paired device wider access. Yes gives the named device count additional operations.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "device",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "give_future_devices_more_operations",
+      "as": "system_reason",
+      "about": "Asked when widening the default permissions of devices added by another computer. Yes gives those devices count additional operations through the named group. Class says phones or desktop apps.",
+      "values": [
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "app"
+          ]
+        },
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "group",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "give_group_operation",
+      "as": "system_reason",
+      "about": "Asked before adding one operation to the named group. Yes allows the operation or adds it to the share sheet, according to grant. Used_by distinguishes current devices, future devices, or both. Devices is the ready comma-separated list; has_more says whether more counts omitted devices.",
+      "values": [
+        {
+          "name": "devices",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "grant",
+          "type": "choice",
+          "options": [
+            "operation",
+            "share_sheet"
+          ]
+        },
+        {
+          "name": "group",
+          "type": "name"
+        },
+        {
+          "name": "has_more",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ],
+          "optional": true
+        },
+        {
+          "name": "more",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "used_by",
+          "type": "choice",
+          "options": [
+            "current",
+            "current_and_future",
+            "future"
+          ]
+        }
+      ]
     },
     {
       "code": "go_on_asking",
@@ -849,6 +1156,313 @@
       ]
     },
     {
+      "code": "introduce_two_computers",
+      "as": "system_reason",
+      "about": "Asked when the person wants two already paired computers to pair with each other. Yes has this computer vouch for them both; left and right are their names.",
+      "values": [
+        {
+          "name": "left",
+          "type": "name"
+        },
+        {
+          "name": "right",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "join_computer_to_account",
+      "as": "system_reason",
+      "about": "Asked when approving a computer's request to join and connect to other devices. Yes gives it both kinds of access. Device is its name and platform is its displayed operating system.",
+      "values": [
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "platform",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "join_device_to_account",
+      "as": "system_reason",
+      "about": "Asked when approving a device's request to join the account. Yes lets it join. Device is its name and platform is its displayed operating system.",
+      "values": [
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "platform",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "keep_account_device",
+      "as": "system_reason",
+      "about": "Asked when rejecting a request to remove a device or replace its sign-in. Yes keeps the device or its current sign-in, according to request. Device and platform are its displayed name and operating system.",
+      "values": [
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "platform",
+          "type": "name"
+        },
+        {
+          "name": "request",
+          "type": "choice",
+          "options": [
+            "membership",
+            "sign_in"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "keep_replaced_computer",
+      "as": "system_reason",
+      "about": "Asked on a computer that another computer took over. Yes keeps this one as a new computer, without bringing its Fonsos or sign-ins back. Identity says whether target, the name of the other computer, is available.",
+      "values": [
+        {
+          "name": "identity",
+          "type": "choice",
+          "options": [
+            "named",
+            "unnamed"
+          ]
+        },
+        {
+          "name": "target",
+          "type": "name",
+          "optional": true
+        }
+      ]
+    },
+    {
+      "code": "pair_computer",
+      "as": "system_reason",
+      "about": "Asked before two computers pair. Yes pairs with the named target computer and short fingerprint key, only if the digits shown match. Access says what else the pairing allows; answers says whether Alfonso can answer confirmations there. Introduces says whether others, the number of the person's other computers paired along with this one, is shown.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "pair_only",
+            "add_devices",
+            "add_devices_and_computers",
+            "add_computers",
+            "alfonso",
+            "alfonso_and_add_computers"
+          ]
+        },
+        {
+          "name": "answers",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ],
+          "optional": true
+        },
+        {
+          "name": "digits",
+          "type": "name"
+        },
+        {
+          "name": "introduces",
+          "type": "choice",
+          "options": [
+            "none",
+            "some"
+          ]
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "others",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_device_with_computers",
+      "as": "system_reason",
+      "about": "Asked before pairing a phone or desktop app to multiple computers. Yes gives the named device standard access. Class says phone or desktop app, key is its short fingerprint, and targets says whether computers are listed. Computers is the ready comma-separated list with quotes and short keys to distinguish duplicate names.",
+      "values": [
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "app"
+          ]
+        },
+        {
+          "name": "computers",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "targets",
+          "type": "choice",
+          "options": [
+            "none",
+            "listed"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "pair_introduced_computer",
+      "as": "system_reason",
+      "about": "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose short fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.",
+      "values": [
+        {
+          "name": "here",
+          "type": "choice",
+          "options": [
+            "named",
+            "this_computer"
+          ]
+        },
+        {
+          "name": "introducer",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "local_computer",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "target",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "pair_qr_device",
+      "as": "system_reason",
+      "about": "Asked before pairing a device by QR code. Yes pairs device, its name, with the displayed short fingerprint key. Class says what kind of device it is; access says where its permissions come from, and group names that group when used. Proof describes the app's release verification; approves says whether the device can also use sign-ins and keys and confirm things here.",
+      "values": [
+        {
+          "name": "access",
+          "type": "choice",
+          "options": [
+            "group",
+            "none",
+            "declared"
+          ]
+        },
+        {
+          "name": "approves",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        },
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "app",
+            "sim"
+          ]
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "group",
+          "type": "name",
+          "optional": true
+        },
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "proof",
+          "type": "choice",
+          "options": [
+            "none",
+            "verified",
+            "waiting",
+            "unlocked",
+            "no_hardware",
+            "other_app",
+            "withdrawn",
+            "not_proven"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "record_phone_release_build",
+      "as": "system_reason",
+      "about": "Asked when checking the release build on an already paired phone. Yes records that proof and lets the phone use sign-ins and keys and confirm things here once verified. Phone is its name, key is its short fingerprint, and verification says whether Google's list is still needed.",
+      "values": [
+        {
+          "name": "key",
+          "type": "name"
+        },
+        {
+          "name": "phone",
+          "type": "name"
+        },
+        {
+          "name": "verification",
+          "type": "choice",
+          "options": [
+            "waiting",
+            "verified"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "remove_account_device",
+      "as": "system_reason",
+      "about": "Asked when approving an account device removal. Yes removes it. Device is its name and platform is its displayed operating system.",
+      "values": [
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "platform",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "removed_allowed_again",
       "as": "value",
       "about": "The risk: what the person took away on another computer, while this one was out of the account, would be allowed on this one again until that computer is on.",
@@ -857,6 +1471,93 @@
           "name": "target",
           "type": "thing",
           "of": "computer"
+        }
+      ]
+    },
+    {
+      "code": "restore_device_access",
+      "as": "system_reason",
+      "about": "Asked before resetting a paired device's access on this computer. Yes gives the named device back everything switched off here. Shows_count says whether count, the number of actions restored now, is shown.",
+      "values": [
+        {
+          "name": "count",
+          "type": "count",
+          "optional": true
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "shows_count",
+          "type": "choice",
+          "options": [
+            "no",
+            "yes"
+          ]
+        }
+      ]
+    },
+    {
+      "code": "review_pair_device_with_computers",
+      "as": "system_reason",
+      "about": "The question above the full list of computers when pairing to more than a short prompt can show. Yes gives the named device standard access to count computers. Key is its short fingerprint; class says phone or desktop app and how it can gain access to sign-ins and keys.",
+      "values": [
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "app"
+          ]
+        },
+        {
+          "name": "count",
+          "type": "count"
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "set_device_class",
+      "as": "system_reason",
+      "about": "Asked when declaring the kind of a paired device for the first time. Yes sets class, the kind, for the named device.",
+      "values": [
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "sim",
+            "app",
+            "computer"
+          ]
+        },
+        {
+          "name": "device",
+          "type": "name"
+        }
+      ]
+    },
+    {
+      "code": "set_local_approval_key",
+      "as": "system_reason",
+      "about": "Asked before Alfonso gains a key for answering approval requests from this computer. Yes authorizes that key. Change says whether this is the first key or a replacement for the existing key.",
+      "values": [
+        {
+          "name": "change",
+          "type": "choice",
+          "options": [
+            "register",
+            "replace"
+          ]
         }
       ]
     },
@@ -904,6 +1605,11 @@
           "of": "computer"
         }
       ]
+    },
+    {
+      "code": "use_shared_permissions_before_sync",
+      "as": "system_reason",
+      "about": "Asked before a returned computer uses shared permissions without hearing from the other computers. Yes starts using them here again; the warning says that permissions taken away meanwhile can count here temporarily."
     },
     {
       "code": "use_them_now",

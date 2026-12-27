@@ -116,7 +116,7 @@ pub async fn handle(
                 // Turning a switch on grants a paired computer authority here, so
                 // it asks with kind enrollment: the prompt a daemon never skips,
                 // the same one pairing uses.
-                answer = handle.confirm_enrollment(&summary, &route) => answer,
+                answer = handle.confirm_enrollment(summary.english(), &route) => answer,
             }
         },
     )
@@ -131,7 +131,7 @@ pub(crate) async fn set_with<F, Fut>(
     confirm: F,
 ) -> subc_client_rs::HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), subc_client_rs::OperatorConfirmError>>,
 {
     if !matches!(caller, Some(subc_protocol::Principal::Direct)) {
@@ -173,12 +173,7 @@ where
         let label = fed_core::pairing::display_safe(&target.share.label);
         let fingerprint = target.peer.fingerprint();
         let count = target.share.operations.len();
-        let summary = crate::trust_confirmation::fit_prompt(&[&name, &label], |names| {
-            format!(
-                "Allow \"{}\" ({fingerprint}) on this computer: {} ({count} operations)?",
-                names[0], names[1]
-            )
-        });
+        let summary = sharing_question(&name, &label, &fingerprint, count);
         // Only on a platform the daemon says has no operator prompt,
         // the direct caller's own "on" counts as the operator act, as for
         // computer pairing. Every other refusal fails closed.
@@ -196,6 +191,23 @@ where
             fed_core::causes::internal_fault(),
         ),
     }
+}
+
+pub(crate) fn sharing_question(
+    name: &str,
+    label: &str,
+    fingerprint: &str,
+    count: usize,
+) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
+    crate::trust_confirmation::fit_prompt(&[name, label], |names| {
+        let (computer, label) = (&names[0], &names[1]);
+        crate::trust_confirmation::Question::new("allow_sharing_switch",
+            format!("Allow \"{computer}\" ({fingerprint}) on this computer: {label} ({count} operations)?"), [
+                ("target", Word::name(computer)), ("key", Word::name(fingerprint)),
+                ("switch", Word::name(label)), ("count", Word::count(count as u64)),
+            ])
+    })
 }
 
 #[cfg(test)]

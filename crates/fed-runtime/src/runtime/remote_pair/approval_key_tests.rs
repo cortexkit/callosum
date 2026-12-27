@@ -153,7 +153,7 @@ async fn send_and_capture(
             |summary| {
                 assert!(!typed, "a valid typed retry does not prompt again");
                 assert_eq!(
-                    summary,
+                    summary.english(),
                     "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 ready(Ok(()))
@@ -686,7 +686,7 @@ impl ModuleHandler for RecordedConfirmation {
             |summary| {
                 assert!(self.app && request["params"].get("confirm").is_none());
                 assert_eq!(
-                    summary,
+                    summary.english(),
                     "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 ready(if self.typed {

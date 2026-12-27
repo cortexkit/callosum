@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use cortexkit_causes::{Phrase, Text, Value as Word};
+use cortexkit_causes::{Text, Value as Word};
 use cortexkit_fleet_records::{result::State, Cancel, Computers, Record};
 use serde_json::{json, Value};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
@@ -22,12 +22,17 @@ use crate::{
     blocking::run_blocking,
     config_consent::{ModuleService, ServiceError},
     store::ReturnDecision,
+    trust_confirmation::Question,
 };
 
 pub(super) const WAITS_WITH_CARD: &str = "This computer hasn't heard from your other computers. There's a question in Alfonso about using the permissions for all your computers again. You can also run ck callosum use-shared-permissions.";
 pub const COMMAND_WARNING: &str = "What you took away on another computer meanwhile is allowed on this computer again until that computer is on.";
 /// What "Verify it's you" asks before the command. The service shows at most 200 characters.
 const COMMAND_QUESTION: &str = "Use the permissions for all your computers here again? What you took away on another computer meanwhile would be allowed here again until that computer is on.";
+
+pub(crate) fn command_question() -> Question {
+    Question::new("use_shared_permissions_before_sync", COMMAND_QUESTION, [])
+}
 const STARTUP_WAIT: Duration = Duration::from_secs(120);
 /// How often to look while this computer waits for the others or a card may be open.
 const POLL: Duration = Duration::from_secs(5);
@@ -134,16 +139,12 @@ fn bound_to(card: &Value, computer: &str, nonce: &str) -> bool {
         && card["binding"]["request"] == nonce
 }
 
-/// A text of the card: its English, and the same as a phrase that an app can translate.
-struct Said(String, Text);
-
-fn said<const N: usize>(code: &str, english: impl Into<String>, values: [(&str, Word); N]) -> Said {
-    let phrase = values
-        .into_iter()
-        .fold(Phrase::new(code), |phrase, (name, value)| {
-            phrase.with_value(name, value)
-        });
-    Said(english.into(), Text::Phrase(phrase))
+fn said<const N: usize>(
+    code: &str,
+    english: impl Into<String>,
+    values: [(&'static str, Word); N],
+) -> Question {
+    Question::new(code, english, values)
 }
 
 struct Return<'a> {
@@ -244,15 +245,15 @@ fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Valu
 
     let mut card = json!({
         "kind": "consent",
-        "title": title.0,
-        "prompt": prompt.0,
-        "facts": facts.iter().map(|(label, value)| json!({"label":label.0, "value":value.0})).collect::<Vec<_>>(),
+        "title": title.english(),
+        "prompt": prompt.english(),
+        "facts": facts.iter().map(|(label, value)| json!({"label":label.english(), "value":value.english()})).collect::<Vec<_>>(),
         "options": [
-            {"id":"use", "label":yes.0, "effect":"grant", "detail":yes_detail.0},
-            {"id":"wait", "label":no.0, "effect":"decline", "detail":no_detail.0}
+            {"id":"use", "label":yes.english(), "effect":"grant", "detail":yes_detail.english()},
+            {"id":"wait", "label":no.english(), "effect":"decline", "detail":no_detail.english()}
         ],
         "default": "wait", "on_expiry": "deny", "late_execution": "execute",
-        "no_answer": no_answer.0,
+        "no_answer": no_answer.english(),
         "require_presence": true, "material_damage": true, "urgency": "normal",
         "scope": {"operation":"shared_permissions.use"},
         "target": {"kind":"computer", "label":computer},
@@ -273,17 +274,17 @@ fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Valu
         && texts
             .into_iter()
             .chain(facts.iter().flat_map(|(label, value)| [label, value]))
-            .all(|text| text.1.check().is_ok())
+            .all(|text| text.words().is_some())
     {
         card["words"] = json!({
-            "title": title.1,
-            "prompt": prompt.1,
-            "facts": facts.iter().map(|(label, value)| json!({"label":label.1, "value":value.1})).collect::<Vec<_>>(),
+            "title": title.words(),
+            "prompt": prompt.words(),
+            "facts": facts.iter().map(|(label, value)| json!({"label":label.words(), "value":value.words()})).collect::<Vec<_>>(),
             "options": {
-                "use": {"label":yes.1, "detail":yes_detail.1},
-                "wait": {"label":no.1, "detail":no_detail.1}
+                "use": {"label":yes.words(), "detail":yes_detail.words()},
+                "wait": {"label":no.words(), "detail":no_detail.words()}
             },
-            "no_answer": no_answer.1,
+            "no_answer": no_answer.words(),
             "target": {"label":Text::AsWritten}
         });
     }
@@ -606,9 +607,10 @@ pub async fn handle_shared_permissions_use(
         allow_widening,
         async {
             let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
+            let question = command_question();
             handle
                 .confirm_operation(
-                    COMMAND_QUESTION,
+                    question.english(),
                     &route,
                     crate::SHARED_PERMISSIONS_USE_OPERATION,
                 )

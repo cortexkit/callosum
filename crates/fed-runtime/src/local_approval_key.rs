@@ -62,7 +62,7 @@ pub async fn handle(
             let Some(handle) = handle else {
                 return Err(OperatorConfirmError::OperationInvalid);
             };
-            handle.confirm_enrollment(&summary, &route).await
+            handle.confirm_enrollment(summary.english(), &route).await
         },
         fed_core::time::now_ms,
     )
@@ -81,7 +81,7 @@ async fn serve<F, Fut>(
     now_ms: impl FnOnce() -> u64 + Send + 'static,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(trust_confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     let app = match trust_confirmation::trusted_desktop_route(app_route) {
@@ -133,7 +133,7 @@ async fn register<F, Fut>(
     now_ms: impl FnOnce() -> u64 + Send + 'static,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(trust_confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     if params
@@ -186,21 +186,17 @@ where
         status(current.as_ref())
     ])
     .to_string();
-    let summary = if current.is_some() {
-        "Replace the approval key Alfonso uses to approve requests from this computer?"
-    } else {
-        "Let Alfonso use this key to approve requests from this computer?"
-    };
+    let summary = approval_key_question(current.is_some());
     let answer = if typed.is_some() {
         Ok(())
     } else {
         tokio::select! { biased;
             () = route.app.cancelled() => return cancelled(),
             () = route.request.cancelled() => return cancelled(),
-            result = prompt(summary.into()) => result,
+            result = prompt(summary.clone()) => result,
         }
     };
-    if let Err(refusal) = trust_confirmation::authorize(answer, summary, binding, typed.as_ref()) {
+    if let Err(refusal) = trust_confirmation::authorize(answer, &summary, binding, typed.as_ref()) {
         return refusal;
     }
     let live = route.clone();
@@ -215,6 +211,25 @@ where
         Ok(Ok(LocalKeyRegistration::Stale)) => trust_confirmation::stale(),
         _ => unavailable(),
     }
+}
+
+pub(crate) fn approval_key_question(replace: bool) -> trust_confirmation::Question {
+    let (change, english) = if replace {
+        (
+            "replace",
+            "Replace the approval key Alfonso uses to approve requests from this computer?",
+        )
+    } else {
+        (
+            "register",
+            "Let Alfonso use this key to approve requests from this computer?",
+        )
+    };
+    trust_confirmation::Question::new(
+        "set_local_approval_key",
+        english,
+        [("change", cortexkit_causes::Value::choice(change))],
+    )
 }
 
 pub(crate) fn status(row: Option<&LocalApprovalKey>) -> Value {

@@ -1,0 +1,246 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::*;
+use crate::{remote_pair_runtime as remote, runtime};
+
+#[test]
+fn question_phrases_render_the_same_english() {
+    let messages = english_messages();
+    let codes: BTreeSet<_> = fed_core::phrases::PHRASES
+        .iter()
+        .filter(|definition| definition.r#as == "system_reason")
+        .map(|definition| {
+            // The translation host supplies its own name for the answering computer.
+            assert!(definition
+                .values
+                .iter()
+                .all(|value| value.name != "computer"));
+            definition.code
+        })
+        .collect();
+    assert_eq!(messages.keys().copied().collect::<BTreeSet<_>>(), codes);
+
+    let long = "Studio with the long name we gave it when setting up the office ".repeat(4);
+    let mut cases = vec![
+        crate::pair_join::accept_new_key_question(),
+        crate::fleet_carrier::command_question(),
+        crate::local_approval_key::approval_key_question(false),
+        crate::local_approval_key::approval_key_question(true),
+        crate::hub::hub_question(None),
+        crate::hub::hub_question(Some("Studio")),
+        crate::replacement::question(None),
+        crate::replacement::question(Some(&long)),
+        crate::sharing::sharing_question("Studio", "Share notes", "ab12cd34ef56", 1),
+        crate::sharing::sharing_question(&long, "Share notes", "ef56ab12cd34", 6),
+        remote::approval_key::remote_approval_question("Studio"),
+        remote::approval_key::remote_approval_question("Studio with the other name in the account"),
+    ];
+    cases.extend(crate::trust_management::question_samples(&long));
+    cases.extend(crate::computer_pairing::question_samples(&long));
+    cases.extend(crate::device_approvals::question_samples(&long));
+    cases.extend(crate::remote_pairing::question_samples(&long));
+    cases.extend(crate::pairing_qr::question_samples(&long));
+    cases.extend(remote::batch::question_samples());
+    cases.extend(remote::confirmer::question_samples(&long));
+    cases.extend(remote::introduce::question_samples(&long));
+    cases.extend(runtime::device_access::question_samples(&long));
+
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut shortened = BTreeSet::new();
+    for question in cases {
+        let Some(Text::Phrase(phrase)) = question.words() else {
+            panic!("expected a phrase for {question:?}");
+        };
+        let mut used = BTreeSet::new();
+        let rendered = render(&messages[phrase.code.as_str()], phrase, &mut used);
+        assert_eq!(
+            rendered,
+            question.english(),
+            "{}: {:?}",
+            phrase.code,
+            phrase.values
+        );
+        assert_eq!(
+            used.len(),
+            phrase.values.len(),
+            "unused value in {}",
+            phrase.code
+        );
+        *counts.entry(phrase.code.clone()).or_default() += 1;
+        if question.english().contains('…') {
+            shortened.insert(phrase.code.clone());
+        }
+    }
+    let fixed = [
+        "accept_new_account_key",
+        "use_shared_permissions_before_sync",
+    ];
+    for code in codes {
+        let minimum = if fixed.contains(&code) { 1 } else { 2 };
+        assert!(
+            counts.get(code).copied().unwrap_or_default() >= minimum,
+            "too few cases for {code}"
+        );
+    }
+    for code in [
+        "allow_device_actions",
+        "allow_device_sign_ins_and_keys",
+        "allow_named_computer_to_add_devices",
+        "allow_sharing_switch",
+        "confirm_pairing_with_other_computer",
+        "give_device_more_operations",
+        "give_future_devices_more_operations",
+        "give_group_operation",
+        "introduce_two_computers",
+        "join_computer_to_account",
+        "join_device_to_account",
+        "keep_account_device",
+        "keep_replaced_computer",
+        "pair_computer",
+        "pair_introduced_computer",
+        "pair_qr_device",
+        "record_phone_release_build",
+        "remove_account_device",
+        "restore_device_access",
+        "set_device_class",
+    ] {
+        assert!(shortened.contains(code), "no shortened name for {code}");
+    }
+
+    let valid = remote::approval_key::remote_approval_question("Studio");
+    let invalid = remote::approval_key::remote_approval_question("Stu\ndio");
+    assert!(valid.words().is_some());
+    assert!(invalid.words().is_none());
+    assert_eq!(
+        invalid.english(),
+        "Let Alfonso on this computer answer approvals from \"Stu\ndio\"?"
+    );
+}
+
+fn english_messages() -> BTreeMap<&'static str, String> {
+    let mut messages = BTreeMap::new();
+    let mut current = "";
+    for line in include_str!("questions-en.ftl").lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with(' ') {
+            let pattern: &mut String = messages
+                .get_mut(current)
+                .expect("message before continuation");
+            pattern.push('\n');
+            pattern.push_str(line);
+        } else {
+            let (code, pattern) = line.split_once(" = ").expect("Fluent message");
+            assert!(
+                messages.insert(code, pattern.to_owned()).is_none(),
+                "duplicate {code}"
+            );
+            current = code;
+        }
+    }
+    messages
+}
+
+/// A test-only reader for this file's subset of Fluent: text, string literals,
+/// variables, and selects on choices or English one/other. Branch indentation
+/// is syntax, not part of the rendered question.
+fn render(mut pattern: &str, phrase: &Phrase, used: &mut BTreeSet<String>) -> String {
+    let mut rendered = String::new();
+    while let Some((literal, rest)) = pattern.split_once('{') {
+        assert!(
+            !literal.contains(['}', '\n']),
+            "unsupported pattern: {literal:?}"
+        );
+        rendered.push_str(literal);
+        let close = closing_brace(rest);
+        let expression = rest[..close].trim();
+        if let Some(var) = expression.strip_prefix('$') {
+            let (name, select) = var
+                .split_once("->")
+                .map_or((var, None), |(name, variants)| (name, Some(variants)));
+            let name = name.trim();
+            used.insert(name.into());
+            let value = phrase
+                .values
+                .get(name)
+                .unwrap_or_else(|| panic!("{} has no ${name}", phrase.code));
+            match (value, select) {
+                (Value::String(value), None) => rendered.push_str(value),
+                (Value::Integer(value), None) => rendered.push_str(&value.to_string()),
+                (Value::String(key), Some(variants)) => {
+                    rendered.push_str(&render(variant(variants, key), phrase, used))
+                }
+                (Value::Integer(count), Some(variants)) => {
+                    let plural = if *count == 1 { "one" } else { "other" };
+                    rendered.push_str(&render(variant(variants, plural), phrase, used));
+                }
+                _ => panic!("unsupported value for ${name}"),
+            }
+        } else {
+            assert!(
+                matches!(expression, "\"\"" | "\" \""),
+                "unsupported placeable: {expression}"
+            );
+            rendered.push_str(&expression[1..expression.len() - 1]);
+        }
+        pattern = &rest[close + 1..];
+    }
+    assert!(
+        !pattern.contains(['}', '\n']),
+        "unsupported pattern: {pattern:?}"
+    );
+    rendered.push_str(pattern);
+    rendered
+}
+
+fn closing_brace(text: &str) -> usize {
+    let mut depth = 1;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return index;
+        }
+    }
+    panic!("unclosed placeable: {text:?}");
+}
+
+fn variant<'a>(variants: &'a str, wanted: &str) -> &'a str {
+    let mut headers = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    for line in variants.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if depth == 0 && !trimmed.is_empty() {
+            let (default, key_and_body) = trimmed
+                .strip_prefix('*')
+                .map_or((false, trimmed), |tail| (true, tail));
+            let (key, body) = key_and_body
+                .strip_prefix('[')
+                .and_then(|tail| tail.split_once(']'))
+                .expect("variant header");
+            headers.push((start, start + line.len() - body.len(), key, default));
+        }
+        for ch in line.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        start += line.len();
+    }
+    assert_eq!(depth, 0);
+    assert_eq!(headers.iter().filter(|header| header.3).count(), 1);
+    let i = headers
+        .iter()
+        .position(|header| header.2 == wanted)
+        .or_else(|| headers.iter().position(|header| header.3))
+        .unwrap();
+    let end = headers.get(i + 1).map_or(variants.len(), |header| header.0);
+    variants[headers[i].1..end].trim()
+}

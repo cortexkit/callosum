@@ -67,7 +67,7 @@ async fn call(
         Some(&Principal::Direct),
         request,
         true,
-        confirm,
+        |summary| confirm(summary.english().to_owned()),
     )
     .await
 }
@@ -145,7 +145,10 @@ async fn widening_for_a_device_missing_from_the_account_list_still_asks() {
         &profile,
     )
     .unwrap();
-    assert_eq!(edit.summary.as_deref(), Some(requests()[1].1));
+    assert_eq!(
+        edit.summary.as_ref().map(Question::english),
+        Some(requests()[1].1)
+    );
 }
 
 #[tokio::test]

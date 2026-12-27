@@ -1,9 +1,11 @@
 use std::{
     collections::HashMap,
+    fmt,
     sync::{LazyLock, Mutex},
     time::Duration,
 };
 
+use cortexkit_causes::{CauseList, Phrase, Text, Value};
 use serde_json::json;
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 use tokio_util::sync::CancellationToken;
@@ -16,6 +18,57 @@ use crate::{
 pub const TYPED_REQUIRED: &str = "fed_operator_typed_confirmation_required";
 pub const STALE: &str = "fed_operator_confirmation_stale";
 const MAX_PENDING: usize = 128;
+
+/// A question keeps its complete English even when a value cannot be translated.
+#[derive(Clone)]
+pub struct Question {
+    english: String,
+    words: Option<Text>,
+}
+
+impl Question {
+    pub(crate) fn new(
+        code: &str,
+        english: impl Into<String>,
+        values: impl IntoIterator<Item = (&'static str, Value)>,
+    ) -> Self {
+        static CATALOG: LazyLock<CauseList> = LazyLock::new(|| {
+            fed_core::causes::CAUSES.to_list_with_phrases(fed_core::phrases::PHRASES)
+        });
+        let phrase = values
+            .into_iter()
+            .fold(Phrase::new(code), |phrase, (name, value)| {
+                phrase.with_value(name, value)
+            });
+        let text = Text::Phrase(phrase);
+        Self {
+            english: english.into(),
+            words: CATALOG.allows_text(&text).is_ok().then_some(text),
+        }
+    }
+
+    pub fn english(&self) -> &str {
+        &self.english
+    }
+
+    pub fn words(&self) -> Option<&Text> {
+        self.words.as_ref()
+    }
+}
+
+impl AsRef<str> for Question {
+    fn as_ref(&self) -> &str {
+        self.english()
+    }
+}
+
+impl fmt::Debug for Question {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A typed retry compares the pending edit's debug form with the one
+        // already shown, so keep only the original English in that comparison.
+        self.english.fmt(out)
+    }
+}
 /// The daemon refuses an operator prompt longer than this, in Unicode
 /// scalars.
 pub(crate) const MAX_PROMPT_CHARS: usize = 200;
@@ -161,7 +214,7 @@ pub(crate) fn trusted_desktop_route(
 /// at a time. Only names shrink: the code, keys and the access described
 /// stay whole. A text that can't fit even with every name cut to one
 /// character is returned at that shortest.
-pub(crate) fn fit_prompt(names: &[&str], render: impl Fn(&[String]) -> String) -> String {
+pub(crate) fn fit_prompt<T: AsRef<str>>(names: &[&str], render: impl Fn(&[String]) -> T) -> T {
     let names: Vec<Vec<char>> = names.iter().map(|name| name.chars().collect()).collect();
     let mut kept: Vec<usize> = names.iter().map(Vec::len).collect();
     let shown = |kept: &[usize]| -> Vec<String> {
@@ -179,7 +232,7 @@ pub(crate) fn fit_prompt(names: &[&str], render: impl Fn(&[String]) -> String) -
     };
     loop {
         let text = render(&shown(&kept));
-        if text.chars().count() <= MAX_PROMPT_CHARS {
+        if text.as_ref().chars().count() <= MAX_PROMPT_CHARS {
             return text;
         }
         let longest = kept
@@ -228,7 +281,7 @@ pub(crate) fn claim(token: &str) -> Result<Ticket, HandlerOutcome> {
 
 pub(crate) fn authorize(
     result: Result<(), OperatorConfirmError>,
-    summary: &str,
+    summary: &Question,
     binding: String,
     typed: Option<&Ticket>,
 ) -> Result<(), HandlerOutcome> {
@@ -257,7 +310,7 @@ pub(crate) fn authorize(
             Err(HandlerOutcome::ErrorWithDetail {
                 code: TYPED_REQUIRED.into(),
                 message: "this platform requires typed operator confirmation".into(),
-                detail: json!({"summary": summary, "confirm": token}),
+                detail: json!({"summary": summary.english(), "confirm": token}),
             })
         }
         Err(refusal) => Err(refused(&refusal, NO_CHANGE)),
@@ -300,8 +353,19 @@ pub mod test_support {
 }
 
 #[cfg(test)]
+#[path = "question_translation_tests.rs"]
+mod translation_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn example_question() -> Question {
+        Question {
+            english: "Authorize?".into(),
+            words: None,
+        }
+    }
 
     /// Every variant of the SDK's error. It is non-exhaustive, so the
     /// compiler can't name one that a later SDK adds.
@@ -438,7 +502,8 @@ mod tests {
                 no_prompt,
                 "{refusal:?}"
             );
-            let offer = authorize(Err(refusal), "Authorize?", "binding".into(), None).unwrap_err();
+            let offer =
+                authorize(Err(refusal), &example_question(), "binding".into(), None).unwrap_err();
             assert_eq!(
                 test_support::refusal_code(&offer) == TYPED_REQUIRED,
                 no_prompt,
@@ -449,7 +514,13 @@ mod tests {
                 expires: Deadline::after(Duration::from_secs(120)),
             };
             assert_eq!(
-                authorize(Err(refusal), "Authorize?", "binding".into(), Some(&ticket)).is_ok(),
+                authorize(
+                    Err(refusal),
+                    &example_question(),
+                    "binding".into(),
+                    Some(&ticket)
+                )
+                .is_ok(),
                 no_prompt,
                 "{refusal:?}"
             );
@@ -487,14 +558,19 @@ mod tests {
         use OperatorConfirmError::PresenceUnsupportedPlatform as NoPrompt;
         let clock = crate::runtime::wake::TurnedClock::new();
         let issue = || {
-            let offer = authorize(Err(NoPrompt), "Authorize?", "binding".into(), None);
+            let offer = authorize(Err(NoPrompt), &example_question(), "binding".into(), None);
             let Err(HandlerOutcome::ErrorWithDetail { detail, .. }) = offer else {
                 panic!("expected a typed confirmation")
             };
             detail["confirm"].as_str().unwrap().to_owned()
         };
         let yes = |ticket: &Ticket| {
-            authorize(Err(NoPrompt), "Authorize?", "binding".into(), Some(ticket))
+            authorize(
+                Err(NoPrompt),
+                &example_question(),
+                "binding".into(),
+                Some(ticket),
+            )
         };
 
         let token = issue();
@@ -522,7 +598,7 @@ mod tests {
     fn app_only_refusal_reports_the_app_sentence() {
         match authorize(
             Err(OperatorConfirmError::PresenceAppOnly),
-            "Authorize?",
+            &example_question(),
             "binding".into(),
             None,
         ) {
@@ -539,7 +615,7 @@ mod tests {
             matches!(
                 authorize(
                     Err(OperatorConfirmError::Declined),
-                    "Authorize?",
+                    &example_question(),
                     "binding".into(),
                     None,
                 ),

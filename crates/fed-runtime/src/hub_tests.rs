@@ -1449,7 +1449,10 @@ async fn hub_ceremony_refuses_without_confirmation_and_increments_on_accept() {
         Some(&Principal::Direct),
         &request,
         |summary| async move {
-            assert_eq!(summary, "Make \"phone\" the hub for all your computers?");
+            assert_eq!(
+                summary.english(),
+                "Make \"phone\" the hub for all your computers?"
+            );
             Err(OperatorConfirmError::OperationInvalid)
         },
     )
@@ -1472,7 +1475,7 @@ async fn hub_ceremony_refuses_without_confirmation_and_increments_on_accept() {
         Some(&Principal::Direct),
         &json!({"params": {"clear": true}}),
         |summary| async move {
-            assert_eq!(summary, "Stop using a hub for your computers?");
+            assert_eq!(summary.english(), "Stop using a hub for your computers?");
             Ok(())
         },
     )
@@ -2608,7 +2611,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
             Some(&Principal::Direct),
             &request,
             |summary| {
-                prompt = Some(summary);
+                prompt = Some(summary.english().to_owned());
                 confirm()
             },
         )

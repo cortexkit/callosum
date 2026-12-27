@@ -541,7 +541,7 @@ pub async fn cancel_removal<F, Fut>(
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
 {
     use crate::cli::{device_approval, CliErrorKind};

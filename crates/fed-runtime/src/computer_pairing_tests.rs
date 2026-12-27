@@ -1428,7 +1428,7 @@ async fn alfonso_allows_introductions_case() -> Case {
             tokio_util::sync::CancellationToken::new(),
         )),
         |summary| {
-            shown = summary;
+            shown = summary.english().to_owned();
             std::future::ready(Ok(()))
         },
         std::future::pending(),
@@ -2410,7 +2410,8 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             &json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION,
                 "params": {"window_id": id, "match": true, "allow_remote_pairing": true}}),
             None,
-            |summary: String| {
+            |summary| {
+                let summary = summary.english().to_owned();
                 let fits = summary.chars().count() <= 200;
                 *shown.lock().unwrap() = Some(summary);
                 std::future::ready(if fits {
@@ -2501,8 +2502,11 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
 /// it beside the rest and the whole name.
 #[test]
 fn the_question_says_how_many_other_computers_come_along_if_it_fits() {
-    let ask =
-        |name: &str, also, others| question(name, "0123456789abcdef", "482 913", also, others);
+    let ask = |name: &str, also, others| {
+        question(name, "0123456789abcdef", "482 913", also, others)
+            .english()
+            .to_owned()
+    };
     assert_eq!(
         ask("studio", AlsoAllows::Nothing, 1),
         "Pair this computer with \"studio\" (key 0123 4567)? It's then also paired with your other computer. Only if both computers show the code 482 913."
@@ -2542,7 +2546,7 @@ async fn the_confirmation_counts_the_computers_that_come_along() {
             &confirm_request(id, true),
             None,
             |summary| {
-                shown = summary;
+                shown = summary.english().to_owned();
                 std::future::ready(Ok(()))
             },
             std::future::pending(),
@@ -2564,7 +2568,11 @@ async fn the_confirmation_counts_the_computers_that_come_along() {
 /// digits is the last thing that a person reads before answering.
 #[test]
 fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
-    let ask = |name: &str, also| question(name, "0123456789abcdef", "482 913", also, 0);
+    let ask = |name: &str, also| {
+        question(name, "0123456789abcdef", "482 913", also, 0)
+            .english()
+            .to_owned()
+    };
     for (also, text) in [
         (
             AlsoAllows::Nothing,

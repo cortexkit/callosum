@@ -1931,7 +1931,7 @@ fn legacy_removal_cancel_checks_code_confirmation_and_the_current_sign_in() {
                 |summary| {
                     assert_ne!(typed, "000000000000", "wrong code must not prompt");
                     assert_eq!(
-                        summary,
+                        summary.english(),
                         "Keep \"laptop\" (macos) in your account? Somebody asked to remove it."
                     );
                     if verdict.is_ok() {
@@ -4936,7 +4936,10 @@ mod join_flow {
                 &json!({ "params": params }),
                 |prompt| {
                     asked.set(true);
-                    assert!(prompt.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS);
+                    assert!(
+                        prompt.english().chars().count()
+                            <= crate::trust_confirmation::MAX_PROMPT_CHARS
+                    );
                     async move { answer }
                 },
             )
