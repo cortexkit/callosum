@@ -3,12 +3,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::*;
 use crate::{remote_pair_runtime as remote, runtime};
 
+/// The phrases of the card of a returned computer, which has tests of its own.
+const CARD: [&str; 13] = [
+    "ask_until_then",
+    "back_in_account",
+    "could_not_reach",
+    "go_on_asking",
+    "removed_allowed_again",
+    "stop_asking",
+    "this_computer",
+    "unreached_computers",
+    "use_permissions_again",
+    "use_permissions_here",
+    "use_them_now",
+    "wait_for_others",
+    "what_can_happen",
+];
+
 #[test]
 fn question_phrases_render_the_same_english() {
     let messages = english_messages();
     let codes: BTreeSet<_> = fed_core::phrases::PHRASES
         .iter()
-        .filter(|definition| definition.r#as == "system_reason")
+        .filter(|definition| !CARD.contains(&definition.code))
         .map(|definition| {
             // The translation host supplies its own name for the answering computer.
             assert!(definition
