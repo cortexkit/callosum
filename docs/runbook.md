@@ -256,9 +256,10 @@ account.
 
 `ck callosum pair --qr --attest <fingerprint>` takes the full fingerprint of an
 already paired, verified phone and cannot be combined with `--class` or
-`--group`. It records that the phone runs a verified release build:
-after the scan or paste, enter the four words and approve `Record a verified
-release build for ...?` through the daemon. Nothing else about the phone changes.
+`--group`. It records that the phone runs a verified release of Alfonso:
+after the scan or paste, enter the four words and approve
+`Count "<phone>" (key <short key>) as running a verified release of Alfonso?`
+through the daemon. Nothing else about the phone changes.
 
 ### Pair a phone or app with another computer
 

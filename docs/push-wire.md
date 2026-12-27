@@ -2851,10 +2851,12 @@ federated, even if a permission group lists them.
 Setting a class is NULL-only and asks `Set "<name>" as a phone?` (`a simulated phone`, `an app`, `a computer`). Moving a
 device with a verified pairing to a group that adds operations asks `Give "<name>" access to
 <n> more operations?` (or `1 more operation?`). Assigning a group for future remote pairings asks when
-it adds operations compared with the previous group. Exposure and sharing are
-counted separately. Adding an entry to a group used by devices with verified pairings or
-selected for future remote pairings asks `Give the "<group>" group 1 more
-operation (used by <devices>)?`. A verified pairing still counts for these
+it adds operations compared with the previous group: `Give <n> more operations to phones that another computer adds, with the "<group>" group?`
+(`1 more operation`, `desktop apps`). Exposure and sharing are counted separately.
+Adding an entry to a group used by devices with verified pairings or selected for
+future remote pairings asks `Give the "<group>" group 1 more operation: <module> <operation>? Used by <devices>.`
+The prompt says `1 more share-sheet operation` for a share-sheet entry and shows
+the tool instead of the operation for a tool entry. A verified pairing still counts for these
 checks and for the app-only setting if the device is missing from the account's
 list or temporarily suspended. Removing operations, clearing a group,
 changing groups without adding access, and configuring a group for an unpaired
@@ -3067,7 +3069,8 @@ The last sentence stands in every question about a `phone` or an `app`, because
 the yes allows this whatever group the device gets. It is missing for a `sim`,
 which gets neither, and for an Android phone whose proof was refused: there the
 question says why the phone can't approve. An attest-only window asks
-`Record a verified release build for "Phone" (key 4744 56dd)? It can then use sign-ins and keys and confirm things here.`
+`Count "Phone" (key 4744 56dd) as running a verified release of Alfonso? It can then use sign-ins and keys and confirm things here.`
+While the proof waits, the question is `Count "Phone" (key 4744 56dd) as running a release of Alfonso? It can use sign-ins and keys and confirm things here once Google's list of withdrawn keys is loaded.`
 The registry device name and the operator-chosen profile group pass through
 `fed_core::pairing::display_safe`, and the short key is the first eight
 fingerprint characters. If a prompt would exceed the daemon's 200-scalar limit,
@@ -3620,8 +3623,8 @@ with `app` may say `allow_introductions: true`, too, if the reply of
 
 The new computer is always introduced to this computer's other computers, whatever
 the person allows here. So the question also says
-`It's then also paired with your <n> other computers.` (or
-`It's then also paired with your other computer.`) before the condition with the
+`"<name>" is then also paired with your <n> other computers.` (or
+`"<name>" is then also paired with your other computer.`) before the condition with the
 digits. This sentence is left out when it doesn't fit into 200 Unicode scalars beside
 the rest and the whole name, so an app shows the names from `also_pairs` as well.
 
@@ -3669,7 +3672,7 @@ The question with an approval key is
 and without one
 `Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can then use it. Only if both computers show the code <NNN NNN>.`
 With `allow_introductions: true` it is
-`Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can use it and answer its confirmations. It may add other computers here that share like it. Only if both show <NNN NNN>.`
+`Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can use it and answer its confirmations. "<name>" may add computers here sharing like it. Only if both show <NNN NNN>.`
 and without an approval key `Alfonso can use it.` stands in the place of the longer
 sentence.
 Only the name is shortened to stay within 200 Unicode scalars. One question has
@@ -3775,7 +3778,10 @@ new device's side of the ceremony.
   `decline`. Confirm raises the local enrollment prompt. A prompt that would
   exceed the daemon's 200-scalar limit has its names shortened with an
   ellipsis, the longest first; its key, code and access description stay
-  whole. Typed confirmation
+  whole. For a phone, the question is
+  `Pair "<device>" (<platform>, key <8 hex>) with "<target>"? Only if "<device>" shows <NNN NNN>. It gets standard phone access. Sign-ins and keys need a confirmation there.`
+  For an app, the final two sentences are `It gets standard desktop app access. Sign-ins and keys may need a confirmation there.`
+  Typed confirmation
   uses the explicit `decision: "confirm"` only when the daemon reports that
   the platform does not support the prompt. Cancellation, timeout or
   loss of the prompt declines the attempt and replies
@@ -3794,15 +3800,17 @@ new device's side of the ceremony.
   `computer` leaves that one unchanged. Enabling
   any of them requires local enrollment confirmation; disabling alone does not. The
   question names what is newly allowed, and then what follows from it:
+  `May "<name>" (key <4 hex> <4 hex>) add new desktop apps and computers to this computer? Desktop apps can then confirm things here, and computers share like ones you pair by hand.`
+  The all-kinds question keeps its published wording:
   `May "<name>" (<4 hex> <4 hex>) add new phones, desktops and computers to this computer? Phones and desktops can then confirm things here, and computers share like ones you pair by hand.`
   Beside computers, the second sentence names only the kinds of device that are new.
   Without new computers it is `They can then confirm things here.`, and with new
   computers alone `Computers then share like ones you pair by hand.` A long name is shortened with an ellipsis. For a computer without a name the
   question is
-  `May the computer with key <8 hex> confirm new <phones and desktops|phones|desktops> for this computer?`,
-  followed by ` They can then confirm things here.`
-  and by ` And add other computers? They share like one you pair by hand.` when
-  `computer` is turned on too, or for `computer` alone
+  `May the computer with key <8 hex> confirm new <phones and desktop apps|phones|desktop apps> for this computer? They can then confirm things here.`
+  When `computer` is turned on too, it is
+  `May the computer with key <8 hex> confirm new <phones and desktop apps|phones|desktop apps> here? They can then confirm here. May it also add other computers? They share like one you pair by hand. One yes allows both.`
+  For `computer` alone, it is
   `May the computer with key <8 hex> add other computers here? They share like one you pair by hand.` A
   missing confirmation, here and for `callosum.vault_hold_clear`, is refused as in
   [Why a confirmation is missing](#why-a-confirmation-is-missing). A
@@ -3819,7 +3827,7 @@ new device's side of the ceremony.
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
   phone or app's hold and replies `{}`. The question is
-  `Allow "<name>" (<4 hex> <4 hex>) to use sign-ins and keys here?`, or for a device
+  `Allow "<name>" (key <4 hex> <4 hex>) to use sign-ins and keys here?`, or for a device
   without a name
   `Allow the device with key <8 hex> to use sign-ins and keys here?`. A Locked-level refusal
   (`operator_presence_unavailable` with reason `app_only`) is
@@ -3879,7 +3887,7 @@ by itself, without this operation.
 a computer to which another one was introduced. Only `reserved:callosum` may call it:
 the service asks questions only on behalf of a caller's route, so Callosum opens
 one to itself. Its params name the introduction, and the question is made from the
-store: `Pair "<this computer>" with "<name>" (<4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand.`
+store: `Pair "<this computer>" with "<name>" (key <4 hex> <4 hex>)? "<name>" vouches for it. It shares like a computer you pair by hand.`
 The service asks at this computer and on every paired device that may answer, except
 those that the introducing computer itself added here (`confirmed_devices` in
 `callosum.devices_read`) or for whose approval key it vouched: with a permission for apps
@@ -4136,6 +4144,7 @@ not admit a caller as D.
    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still has to confirm sign-ins and keys.`
    For a desktop app, the last sentence is `Each may still have to confirm sign-ins
    and keys.`, because a target may have allowed them when it paired with C.
+   With no targets, the question is `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access? None of your computers is available right now.`
    A target's name is followed by `(key <8 hex>)` only if another target has the
    same name, ignoring case. A name that isn't display-safe or contains a quote
    is replaced by the first 8 hex digits of its key. The text is for people and

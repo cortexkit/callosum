@@ -322,6 +322,12 @@ pub(crate) fn keep_removal_summary(view: &RemovalView) -> Question {
 }
 
 fn keep_device_question(name: &str, platform: &str, replace_sign_in: bool) -> Question {
+    // The membership question retains the platform text in the published wording.
+    let platform = if replace_sign_in {
+        crate::trust_confirmation::known_platform_name(platform).unwrap_or(platform)
+    } else {
+        platform
+    };
     crate::trust_confirmation::fit_prompt(&[name, platform], |names| {
         let (device, platform) = (&names[0], &names[1]);
         let (kind, english) = if replace_sign_in {
@@ -354,6 +360,7 @@ enum AccountChange {
 }
 
 fn account_device_question(name: &str, platform: &str, change: AccountChange) -> Question {
+    let platform = crate::trust_confirmation::known_platform_name(platform).unwrap_or(platform);
     crate::trust_confirmation::fit_prompt(&[name], |names| {
         let name = &names[0];
         let (code, english) = match change {
@@ -374,17 +381,29 @@ fn account_device_question(name: &str, platform: &str, change: AccountChange) ->
 
 #[cfg(test)]
 pub(crate) fn question_samples(long: &str) -> Vec<Question> {
-    let mut cases = vec![
-        keep_device_question("Phone", "ios", false),
-        keep_device_question(long, "macos", true),
-    ];
-    for change in [
-        AccountChange::PairComputer,
-        AccountChange::Join,
-        AccountChange::Remove,
+    let mut cases = Vec::new();
+    for (platform, shown) in [
+        ("ios", "iOS"),
+        ("android", "Android"),
+        ("macos", "macOS"),
+        ("windows", "Windows"),
+        ("linux", "Linux"),
+        ("unknown", "unknown system"),
+        ("Another OS", "Another OS"),
     ] {
-        cases.push(account_device_question("Studio", "linux", change));
-        cases.push(account_device_question(long, "windows", change));
+        let membership = keep_device_question(long, platform, false);
+        assert!(membership.english().contains(&format!("({platform})")));
+        cases.push(membership);
+        let questions = [
+            keep_device_question(long, platform, true),
+            account_device_question(long, platform, AccountChange::PairComputer),
+            account_device_question(long, platform, AccountChange::Join),
+            account_device_question(long, platform, AccountChange::Remove),
+        ];
+        for question in questions {
+            assert!(question.english().contains(&format!("({shown})")));
+            cases.push(question);
+        }
     }
     cases
 }

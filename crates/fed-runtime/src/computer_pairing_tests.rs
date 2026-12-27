@@ -1435,7 +1435,7 @@ async fn alfonso_allows_introductions_case() -> Case {
     )
     .await;
     assert!(
-        shown.contains("It may add other computers here that share like it."),
+        shown.contains("\" may add computers here sharing like it."),
         "{shown}"
     );
     assert_eq!(
@@ -2509,7 +2509,11 @@ fn the_question_says_how_many_other_computers_come_along_if_it_fits() {
     };
     assert_eq!(
         ask("studio", AlsoAllows::Nothing, 1),
-        "Pair this computer with \"studio\" (key 0123 4567)? It's then also paired with your other computer. Only if both computers show the code 482 913."
+        "Pair this computer with \"studio\" (key 0123 4567)? \"studio\" is then also paired with your other computer. Only if both computers show the code 482 913."
+    );
+    assert_eq!(
+        ask("studio", AlsoAllows::Nothing, 2),
+        "Pair this computer with \"studio\" (key 0123 4567)? \"studio\" is then also paired with your 2 other computers. Only if both computers show the code 482 913."
     );
     // The number gives way, and the name stays whole.
     let long = "n".repeat(70);
@@ -2557,7 +2561,7 @@ async fn the_confirmation_counts_the_computers_that_come_along() {
             "{outcome:?}"
         );
         assert_eq!(
-            shown.contains("It's then also paired with your other computer."),
+            shown.contains("\" is then also paired with your other computer."),
             says,
             "{shown}"
         );
@@ -2600,25 +2604,28 @@ fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
         ),
         (
             AlsoAllows::Alfonso { answers_confirmations: false, adds_computers: true },
-            "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can use it. It may add other computers here that share like it. Only if both show 482 913.",
+            "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can use it. \"NAME\" may add computers here sharing like it. Only if both show 482 913.",
         ),
         (
             AlsoAllows::Alfonso { answers_confirmations: true, adds_computers: true },
-            "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can use it and answer its confirmations. It may add other computers here that share like it. Only if both show 482 913.",
+            "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can use it and answer its confirmations. \"NAME\" may add computers here sharing like it. Only if both show 482 913.",
         ),
     ] {
         assert_eq!(ask("Ada", also), text.replace("NAME", "Ada"));
         // Every question keeps room for a name that a person recognises.
-        let room = 200 - text.chars().count() + "NAME".len();
+        let slots = text.matches("NAME").count();
+        let budget = 200 - text.replace("NAME", "").chars().count();
+        let room = budget / slots;
+        let filled = 200 - budget % slots;
         assert!(room >= 12, "{text}");
         let fits = "ä".repeat(room);
         assert_eq!(ask(&fits, also), text.replace("NAME", &fits));
-        assert_eq!(ask(&fits, also).chars().count(), 200);
+        assert_eq!(ask(&fits, also).chars().count(), filled);
         for longer in [room + 1, 10_000] {
             let shown = format!("{}…", "ä".repeat(room - 1));
             let asked = ask(&"ä".repeat(longer), also);
             assert_eq!(asked, text.replace("NAME", &shown));
-            assert_eq!(asked.chars().count(), 200);
+            assert_eq!(asked.chars().count(), filled);
         }
     }
 }

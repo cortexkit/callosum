@@ -38,33 +38,9 @@ fn question_phrases_render_the_same_english() {
     assert_eq!(messages.keys().copied().collect::<BTreeSet<_>>(), codes);
 
     let long = "Studio with the long name we gave it when setting up the office ".repeat(4);
-    let mut cases = vec![
-        crate::pair_join::accept_new_key_question(),
-        crate::fleet_carrier::command_question(),
-        crate::local_approval_key::approval_key_question(false),
-        crate::local_approval_key::approval_key_question(true),
-        crate::hub::hub_question(None),
-        crate::hub::hub_question(Some("Studio")),
-        crate::replacement::question(None),
-        crate::replacement::question(Some(&long)),
-        crate::sharing::sharing_question("Studio", "Share notes", "ab12cd34ef56", 1),
-        crate::sharing::sharing_question(&long, "Share notes", "ef56ab12cd34", 6),
-        remote::approval_key::remote_approval_question("Studio"),
-        remote::approval_key::remote_approval_question("Studio with the other name in the account"),
-    ];
-    cases.extend(crate::trust_management::question_samples(&long));
-    cases.extend(crate::computer_pairing::question_samples(&long));
-    cases.extend(crate::device_approvals::question_samples(&long));
-    cases.extend(crate::remote_pairing::question_samples(&long));
-    cases.extend(crate::pairing_qr::question_samples(&long));
-    cases.extend(remote::batch::question_samples());
-    cases.extend(remote::confirmer::question_samples(&long));
-    cases.extend(remote::introduce::question_samples(&long));
-    cases.extend(runtime::device_access::question_samples(&long));
-
     let mut counts = BTreeMap::<String, usize>::new();
     let mut shortened = BTreeSet::new();
-    for question in cases {
+    for question in question_samples(&long) {
         let Some(Text::Phrase(phrase)) = question.words() else {
             panic!("expected a phrase for {question:?}");
         };
@@ -114,6 +90,7 @@ fn question_phrases_render_the_same_english() {
         "keep_account_device",
         "keep_replaced_computer",
         "pair_computer",
+        "pair_device_with_computers",
         "pair_introduced_computer",
         "pair_qr_device",
         "record_phone_release_build",
@@ -132,6 +109,48 @@ fn question_phrases_render_the_same_english() {
         invalid.english(),
         "Let Alfonso on this computer answer approvals from \"Stu\ndio\"?"
     );
+}
+
+fn question_samples(name: &str) -> Vec<Question> {
+    let key = "0123456789abcdef0123456789abcdef";
+    let mut cases = vec![
+        crate::pair_join::accept_new_key_question(),
+        crate::fleet_carrier::command_question(),
+        crate::local_approval_key::approval_key_question(false),
+        crate::local_approval_key::approval_key_question(true),
+        crate::hub::hub_question(None),
+        crate::hub::hub_question(Some("Studio")),
+        crate::replacement::question(None),
+        crate::replacement::question(Some(name)),
+        crate::sharing::sharing_question("Studio", "Share notes", key, 1),
+        crate::sharing::sharing_question(
+            name,
+            name,
+            key,
+            cortexkit_causes::MAX_SAFE_INTEGER as usize,
+        ),
+        remote::approval_key::remote_approval_question("Studio"),
+        remote::approval_key::remote_approval_question("Studio with the other name in the account"),
+    ];
+    cases.extend(crate::trust_management::question_samples(name));
+    cases.extend(crate::computer_pairing::question_samples(name));
+    cases.extend(crate::device_approvals::question_samples(name));
+    cases.extend(crate::remote_pairing::question_samples(name));
+    cases.extend(crate::pairing_qr::question_samples(name));
+    cases.extend(remote::batch::question_samples(name));
+    cases.extend(remote::confirmer::question_samples(name));
+    cases.extend(remote::introduce::question_samples(name));
+    cases.extend(runtime::device_access::question_samples(name));
+    cases
+}
+
+#[test]
+fn verification_questions_leave_room_for_twelve_character_names() {
+    for question in question_samples(&"ä".repeat(12)) {
+        let text = question.english();
+        assert!(text.chars().count() <= MAX_PROMPT_CHARS, "{text}");
+        assert!(!text.contains('…'), "{text}");
+    }
 }
 
 fn english_messages() -> BTreeMap<&'static str, String> {

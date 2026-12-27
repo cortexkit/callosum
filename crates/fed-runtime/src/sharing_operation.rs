@@ -208,7 +208,7 @@ pub(crate) fn sharing_question(
     crate::trust_confirmation::fit_prompt(&[name, label], |names| {
         let (computer, label) = (&names[0], &names[1]);
         crate::trust_confirmation::Question::new("allow_sharing_switch",
-            format!("Allow \"{computer}\" ({fingerprint}) on this computer: {label} ({count} {operations})?"), [
+            format!("Allow \"{computer}\" (key {fingerprint}) on this computer: {label} ({count} {operations})?"), [
                 ("target", Word::name(computer)), ("key", Word::name(fingerprint)),
                 ("switch", Word::name(label)), ("count", Word::count(count as u64)),
             ])

@@ -182,23 +182,33 @@ fn device_kind_and_vault_note(class: wire::Class) -> (&'static str, &'static str
 
 fn batch_question(class: wire::Class, name: &str, key: &str, listed: &[String]) -> Question {
     let (kind, vault) = device_kind_and_vault_note(class);
-    let give = format!("Give {kind} \"{name}\" (key {key}) standard access to");
-    let mut values = vec![
-        ("class", Word::choice(class.as_str())),
-        ("device", Word::name(name)),
-        ("key", Word::name(key)),
-    ];
-    let english = if listed.is_empty() {
-        values.push(("targets", Word::choice("none")));
-        format!("{give} no computers? None is available right now.")
-    } else {
-        let computers = listed.join(", ");
-        let english = format!("{give}: {computers}? {vault}");
-        values.push(("targets", Word::choice("listed")));
-        values.push(("computers", Word::name(computers)));
-        english
-    };
-    Question::new("pair_device_with_computers", english, values)
+    if listed.is_empty() {
+        return crate::trust_confirmation::fit_prompt(&[name], |names| {
+            let name = &names[0];
+            Question::new(
+                "pair_device_with_computers",
+                format!("Give {kind} \"{name}\" (key {key}) standard access? None of your computers is available right now."),
+                [
+                    ("class", Word::choice(class.as_str())),
+                    ("device", Word::name(name)),
+                    ("key", Word::name(key)),
+                    ("targets", Word::choice("none")),
+                ],
+            )
+        });
+    }
+    let computers = listed.join(", ");
+    Question::new(
+        "pair_device_with_computers",
+        format!("Give {kind} \"{name}\" (key {key}) standard access to: {computers}? {vault}"),
+        [
+            ("class", Word::choice(class.as_str())),
+            ("device", Word::name(name)),
+            ("key", Word::name(key)),
+            ("targets", Word::choice("listed")),
+            ("computers", Word::name(computers)),
+        ],
+    )
 }
 
 fn review_question(class: wire::Class, name: &str, key: &str, count: usize) -> Question {
@@ -216,23 +226,23 @@ fn review_question(class: wire::Class, name: &str, key: &str, count: usize) -> Q
 }
 
 #[cfg(test)]
-pub(crate) fn question_samples() -> Vec<Question> {
-    let long = "Studio with the longer name used in the account";
+pub(crate) fn question_samples(long: &str) -> Vec<Question> {
     let duplicate = [
         "\"Studio\" (key 01234567)".into(),
         "\"Studio\" (key 76543210)".into(),
     ];
     vec![
-        batch_question(wire::Class::Phone, "Handset", "ab12cd34", &[]),
+        batch_question(wire::Class::Phone, long, "ab12cd34", &[]),
+        batch_question(wire::Class::App, long, "ab12cd34", &[]),
         batch_question(
             wire::Class::Phone,
             "Handset",
             "ab12cd34",
             &["\"Studio\"".into()],
         ),
-        batch_question(wire::Class::App, long, "ab12cd34", &duplicate),
+        batch_question(wire::Class::App, "Alfonso Test", "ab12cd34", &duplicate),
         review_question(wire::Class::Phone, "Handset", "ab12cd34", 1),
-        review_question(wire::Class::App, long, "ab12cd34", 16),
+        review_question(wire::Class::App, "Alfonso Test", "ab12cd34", 16),
     ]
 }
 

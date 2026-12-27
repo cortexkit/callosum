@@ -862,7 +862,7 @@ async fn only_this_module_may_raise_the_question_and_its_text_comes_from_the_sto
     assert_eq!(
         *shown.lock().unwrap(),
         format!(
-            "Pair this computer with \"computer {}\" ({} {})? \"computer {}\" vouches for it. It shares like a computer you pair by hand.",
+            "Pair this computer with \"computer {}\" (key {} {})? \"computer {}\" vouches for it. It shares like a computer you pair by hand.",
             &c.key().to_hex()[..2],
             &fingerprint[..4],
             &fingerprint[4..8],

@@ -867,7 +867,7 @@ fn prompt_platform(platform: &str) -> &'static str {
     ["ios", "android", "macos", "windows", "linux"]
         .into_iter()
         .find(|&known| known == platform)
-        .unwrap_or("unknown platform")
+        .unwrap_or("unknown")
 }
 
 fn prompt_name(name: &str, key: PublicKey) -> String {

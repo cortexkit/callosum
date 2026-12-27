@@ -595,8 +595,8 @@ fn question_text(
     let with = format!("with \"{name}\" (key {key})?");
     let comes_along = match others {
         0 => String::new(),
-        1 => "It's then also paired with your other computer. ".to_owned(),
-        others => format!("It's then also paired with your {others} other computers. "),
+        1 => format!("\"{name}\" is then also paired with your other computer. "),
+        others => format!("\"{name}\" is then also paired with your {others} other computers. "),
     };
     let digits = format!("{comes_along}Only if both computers show the code {code}.");
     let short_digits = format!("{comes_along}Only if both show {code}.");
@@ -615,7 +615,7 @@ fn question_text(
                 ""
             };
             if adds_computers {
-                ("alfonso_and_add_computers", format!("Pair this computer and Alfonso {with} Alfonso can use it{and_answer}. It may add other computers here that share like it. {short_digits}"))
+                ("alfonso_and_add_computers", format!("Pair this computer and Alfonso {with} Alfonso can use it{and_answer}. \"{name}\" may add computers here sharing like it. {short_digits}"))
             } else {
                 ("alfonso", format!("Pair this computer and Alfonso {with} Alfonso can then use it{and_answer}. {digits}"))
             }
