@@ -58,6 +58,7 @@ pub use coordinator::{
 pub use cortexkit_tls::proxy::{Provided as ProvidedProxy, ProxyError};
 pub use fed_core::app_version::{AppVersion, BadAppVersion};
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
+pub use fed_core::causes::Cause;
 pub use fed_core::cpair::MachineId;
 pub use fed_core::session::OlderSide;
 pub use internet::provide_proxy;
@@ -91,6 +92,31 @@ pub use terminal::{
     LedgeredTerminalDisposition, MutationVerdict, Terminal,
 };
 pub use watch::{Watch, WatchEnd, WatchError, WatchSession};
+
+/// A computer named in a cause. Use its machine ID if you have it, otherwise
+/// use its fingerprint. A display name is optional.
+#[derive(Clone, Debug)]
+pub struct CauseTarget<'a> {
+    id: std::borrow::Cow<'a, str>,
+    name: Option<&'a str>,
+}
+
+impl<'a> CauseTarget<'a> {
+    pub fn new(id: impl Into<std::borrow::Cow<'a, str>>, name: Option<&'a str>) -> Self {
+        Self {
+            id: id.into(),
+            name,
+        }
+    }
+
+    pub fn from_public_key(key: &fed_core::identity::PublicKey, name: Option<&'a str>) -> Self {
+        Self::new(key.fingerprint(), name)
+    }
+
+    fn value(&self) -> fed_core::causes::Value {
+        fed_core::causes::target(&self.id, self.name)
+    }
+}
 
 #[cfg(test)]
 extern crate self as cortexkit_fed_client;

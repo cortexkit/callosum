@@ -220,17 +220,32 @@ impl Context {
                 let context = Arc::clone(self);
                 crate::blocking::run_blocking("device removal preflight", move || {
                     crate::cli::device_approval::validate_daemon_removal(&context, &removal, false)
-                        .map_err(|refusal| refusal.to_string())
                 })
                 .await
             };
             match preflight {
                 Ok(Ok(())) => {}
-                Ok(Err(refusal)) => return error("fed_bad_request", &refusal),
+                Ok(Err(refusal)) => {
+                    use crate::cli::CliErrorKind;
+                    use fed_core::causes;
+                    let cause = match refusal.kind {
+                        CliErrorKind::RemovalDeviceListMissing => {
+                            Some(causes::device_list_missing())
+                        }
+                        CliErrorKind::RemovalDeviceGone => Some(causes::device_gone()),
+                        CliErrorKind::RemovalKeyUnusable => Some(causes::device_key_unusable()),
+                        _ => None,
+                    };
+                    return crate::cause_reply::attach(
+                        error("fed_bad_request", &refusal.to_string()),
+                        |_, _| cause,
+                    );
+                }
                 Err(_) => {
-                    return error(
+                    return crate::cause_reply::refused(
                         "fed_target_unavailable",
                         "local operation could not complete",
+                        fed_core::causes::internal_fault(),
                     )
                 }
             }
@@ -474,6 +489,11 @@ pub async fn handle(
     params: Value,
 ) -> HandlerOutcome {
     if let Err(refusal) = authorize_operation(operation, caller) {
+        if operation == REMOVE {
+            return crate::cause_reply::attach(refusal, |code, _| {
+                (code == "fed_not_authorized").then(fed_core::causes::not_from_this_program)
+            });
+        }
         return refusal;
     }
     let Some(context) = context else {
@@ -597,7 +617,18 @@ mod tests {
                 )
                 .await;
                 assert!(
-                    matches!(result, HandlerOutcome::Error { ref code, .. } if code == "fed_not_authorized"),
+                    match result {
+                        HandlerOutcome::Error { ref code, .. } if operation != REMOVE =>
+                            code == "fed_not_authorized",
+                        HandlerOutcome::ErrorWithDetail {
+                            ref code,
+                            ref detail,
+                            ..
+                        } if operation == REMOVE =>
+                            code == "fed_not_authorized"
+                                && detail["causes"][0]["code"] == "not_from_this_program",
+                        _ => false,
+                    },
                     "{operation}"
                 );
             }

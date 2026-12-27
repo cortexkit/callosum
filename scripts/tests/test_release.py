@@ -57,6 +57,9 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.module_page = self.root / "docs/module/callosum.md"
         self.module_page.parent.mkdir(parents=True)
         self.module_page.write_bytes(b"# Connected Devices\n")
+        self.causes_catalog = self.root / "crates/fed-core/causes-callosum.json"
+        self.causes_catalog.parent.mkdir(parents=True)
+        self.causes_catalog.write_bytes((ROOT / "crates/fed-core/causes-callosum.json").read_bytes())
 
     def archive(self, target):
         return self.built / f"ck-callosum-{target}.zip"
@@ -288,6 +291,11 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
         digest = hashlib.sha256(content).hexdigest()
         self.assertEqual((output / "module-callosum.md.sha256").read_bytes(),
                          f"{digest}  module-callosum.md\n".encode("ascii"))
+        catalog = self.causes_catalog.read_bytes()
+        self.assertEqual((output / "causes-callosum.json").read_bytes(), catalog)
+        digest = hashlib.sha256(catalog).hexdigest()
+        self.assertEqual((output / "causes-callosum.json.sha256").read_bytes(),
+                         f"{digest}  causes-callosum.json\n".encode("ascii"))
 
     def test_missing_module_page_prevents_assembly(self):
         self.make_inventory()
@@ -321,6 +329,7 @@ printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
                          {**manifest, "requires_core": "1.2.3"})
         expected = {f"ck-callosum-{target}.zip{suffix}" for target in TARGETS for suffix in ("", ".sha256")}
         expected.update({"module-callosum.md", "module-callosum.md.sha256", "release-manifest.json"})
+        expected.update({"causes-callosum.json", "causes-callosum.json.sha256"})
         self.assertEqual({path.name for path in public.iterdir()}, expected)
 
     def test_manifest_reports_what_a_verified_program_prints(self):

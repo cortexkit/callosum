@@ -476,12 +476,8 @@
         observer.observe_lasting_full();
         assert_eq!(refuses(&health), true);
         assert_eq!(health.status(), (false, true));
-        let reason = health
-            .issues()
-            .degraded
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+        let issues = health.issues();
+        let reason = issues.degraded_reasons().collect::<Vec<_>>();
         assert_eq!(reason, [REASON]);
 
         observer.observe_admitted();

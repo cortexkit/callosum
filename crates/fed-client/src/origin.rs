@@ -237,6 +237,8 @@ pub enum OriginCallError {
         effect: EffectRef,
         /// Why nobody knows the outcome, for the app to act on.
         cause: UnknownCause,
+        /// Whether the enqueued call was a change or had effects.
+        may_have_effects: bool,
         /// The same in words, for a log.
         reason: String,
     },
@@ -301,6 +303,42 @@ impl UnknownCause {
 }
 
 impl OriginCallError {
+    /// Explains a call that ended without a peer terminal. The dispatch proof
+    /// is the same one used when deciding whether a change is safe to retry.
+    /// `BodyOmitted` alone doesn't say whether the call was a change.
+    pub fn cause(&self, target: &crate::CauseTarget<'_>) -> Option<fed_core::causes::Cause> {
+        use fed_core::causes::{self, Started};
+        let target = || target.value();
+        if self.verdict() == MutationVerdict::DidNotRun {
+            return Some(causes::not_sent(target()).with_started(Started::NO));
+        }
+        let cause = match self {
+            Self::OutcomeUnknown { cause, .. } => match cause {
+                UnknownCause::DeadlinePassed => causes::no_answer_in_time(target()),
+                UnknownCause::ConnectionEnded => causes::connection_lost(target()),
+                UnknownCause::NobodyKnows => causes::outcome_forgotten(target()),
+                UnknownCause::AnswerLeftOut => causes::too_large(None),
+                UnknownCause::Stopped => return None,
+                UnknownCause::DeviceFailed => causes::internal_fault(),
+            },
+            Self::BodyOmitted => causes::too_large(None),
+            Self::Ambiguous => causes::connection_lost(target()),
+            _ => causes::internal_fault(),
+        };
+        Some(match self {
+            Self::OutcomeUnknown {
+                cause: UnknownCause::AnswerLeftOut,
+                may_have_effects: true,
+                ..
+            } => cause.with_started(Started::YES),
+            Self::OutcomeUnknown {
+                may_have_effects: true,
+                ..
+            } => cause.with_started(Started::UNKNOWN),
+            _ => cause,
+        })
+    }
+
     /// Whether the change ran, when a mutating call ends with this error
     /// instead of a terminal.
     ///
@@ -1255,6 +1293,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .map_err(|error| OriginCallError::OutcomeUnknown {
             effect,
             cause: UnknownCause::of(&error),
+            may_have_effects: false,
             reason: error.to_string(),
         })
     }
@@ -1897,6 +1936,7 @@ fn unknown_mutation(
     OriginCallError::OutcomeUnknown {
         effect,
         cause,
+        may_have_effects: true,
         reason,
     }
 }

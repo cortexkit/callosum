@@ -9,6 +9,13 @@ fn outcome(result: HandlerOutcome) -> Value {
         HandlerOutcome::Error { code, message } => {
             json!({"error": {"code": code, "message": message}})
         }
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => {
+            json!({"error": {"code": code, "message": message, "detail": detail}})
+        }
         other => panic!("unexpected outcome {other:?}"),
     }
 }
@@ -71,7 +78,10 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
             pending(),
         )
         .await;
-        assert!(matches!(&card, HandlerOutcome::Error {code, ..} if code == "fed_not_authorized"));
+        assert!(
+            matches!(&card, HandlerOutcome::ErrorWithDetail {code, detail, ..}
+            if code == "fed_not_authorized" && detail["causes"][0]["code"] == "not_from_this_program")
+        );
         cases.push(json!({"caller":"unstamped", "request":request,"outcome":outcome(card)}));
         let mut notices = Vec::new();
         let result = serve(
@@ -93,7 +103,8 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
             cases.push(json!({"caller":"direct","request":request,"notices":notices}));
         } else {
             if !expected.is_empty() {
-                assert!(matches!(&result, HandlerOutcome::Error {code, ..} if code == expected));
+                assert!(matches!(&result, HandlerOutcome::Error {code, ..}
+                    | HandlerOutcome::ErrorWithDetail {code, ..} if code == expected));
             }
             cases.push(json!({"caller":"direct", "request":request,"outcome":outcome(result)}));
         }
@@ -111,7 +122,7 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
         std::fs::write(path, bytes).unwrap();
         return;
     }
-    let committed = std::fs::read("../../test-vectors/remote-pairing-ops-v2/ops.json").unwrap();
+    let committed = std::fs::read("../../test-vectors/remote-pairing-ops-v3/ops.json").unwrap();
     assert_eq!(committed, bytes);
 }
 

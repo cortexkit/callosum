@@ -17,6 +17,7 @@ pub mod atomic_file;
 pub mod authority_digest;
 pub mod bridge;
 pub mod catalog;
+pub mod causes;
 pub mod cpair;
 pub mod frame;
 pub mod identity;

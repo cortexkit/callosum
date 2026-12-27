@@ -1,4 +1,5 @@
 use super::*;
+use fed_core::causes;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
@@ -117,15 +118,47 @@ impl Confirmer {
         let fields = code
             .map(|code| json!({"reason": code.as_str()}))
             .unwrap_or_default();
-        self.finish_with(attempt, state, fields);
+        self.finish_with(attempt, state, code, fields);
     }
 
-    fn finish_with(&self, attempt: &mut Outgoing, state: &str, fields: Value) {
+    fn finish_with(
+        &self,
+        attempt: &mut Outgoing,
+        state: &str,
+        code: Option<RefusalCode>,
+        fields: Value,
+    ) {
         attempt.finished = true;
         attempt.leases.take();
         attempt.prompt_ended.cancel();
         attempt.settled.cancel();
+        let target = || {
+            causes::target(
+                &attempt.target.key.fingerprint(),
+                Some(&attempt.target.name),
+            )
+        };
+        let cause = match code {
+            Some(RefusalCode::Declined) => Some(causes::pairing_declined("unknown")),
+            Some(RefusalCode::Expired) => Some(causes::pairing_over()),
+            Some(RefusalCode::Busy) => Some(causes::pairing_busy(
+                fields["retry_after_s"]
+                    .as_u64()
+                    .and_then(|seconds| seconds.checked_mul(1000)),
+            )),
+            Some(RefusalCode::TargetUnavailable) => Some(causes::computer_away(target(), None)),
+            Some(RefusalCode::NotPaired) => Some(causes::not_paired(target())),
+            Some(RefusalCode::NotAllowed) => Some(causes::computer_needs_permission(target())),
+            Some(RefusalCode::NotAccountDevice) => Some(causes::device_gone()),
+            Some(RefusalCode::ClassNotAllowed) => Some(causes::wrong_kind_of_device()),
+            None if state == "result_unknown" => Some(causes::pairing_interrupted()),
+            None => None,
+        };
         let state = Self::state(attempt, state, fields);
+        let state = match cause {
+            Some(cause) => causes::Causes::from(cause).add_to_object(Some(state)),
+            None => state,
+        };
         // Retain before publishing: a watcher woken by a newer attempt's
         // state must already find this one's result.
         if let Ok(mut retained) = self.retained.lock() {
@@ -213,7 +246,7 @@ impl Confirmer {
                                 self.finish(attempt, "failed", Some(code))
                             }
                             wire::OpenRefusal::HourlyLimit(retry) => {
-                                self.finish_with(attempt, "failed", json!({"reason": RefusalCode::Busy.as_str(), "retry_after_s": retry.seconds()}));
+                                self.finish_with(attempt, "failed", Some(RefusalCode::Busy), json!({"reason": RefusalCode::Busy.as_str(), "retry_after_s": retry.seconds()}));
                             }
                         }
                     }

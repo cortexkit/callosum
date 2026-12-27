@@ -160,7 +160,11 @@ fn main() -> ExitCode {
     // umbrella dispatch). `--subc` is exclusively the supervision flag — no CLI
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
-    if is_manifest_probe() {
+    if is_probe("--causes") {
+        print!("{}", fed_core::causes::CAUSES.to_list().to_json());
+        return ExitCode::SUCCESS;
+    }
+    if is_probe("--manifest") {
         return print_manifest_probe();
     }
     if parse_subc_arg().is_none() {
@@ -2014,6 +2018,106 @@ fn log_local_management_call(
         "a call from a local module ended");
 }
 
+impl FedModuleHandler {
+    async fn health_report_and_causes(
+        &self,
+    ) -> (
+        subc_protocol::session::HealthReport,
+        Option<fed_core::causes::Causes>,
+    ) {
+        let stage = *self
+            .state
+            .startup_stage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (mut status, mut summary, mut metrics, mut causes) =
+            self.state.health.report_async().await;
+        if let Some(carrier) = self.state.fleet_carrier.get() {
+            metrics["fleet_containers_dropped"] = serde_json::json!(carrier.dropped_containers());
+            // Not a fault, so the status stays as it is, and anything else to
+            // say about this module goes first.
+            if summary.is_none() {
+                if let Some(waiting) = carrier.waits_for_other_computers().await {
+                    summary = Some(waiting.into());
+                    causes = settings_health::prepend(
+                        Some(fed_core::causes::permissions_paused()),
+                        causes,
+                    );
+                }
+            }
+        }
+        if let Some((stage, message)) = stage {
+            metrics["startup_stage"] = serde_json::json!(stage);
+            // The daemon delays opening new routes until the module is ready.
+            // Waiting for the first vault attempt is normal. Once an attempt
+            // failed, keep its non-OK status until the vault answers.
+            if status != subc_protocol::session::HealthStatus::Failing
+                && !self.state.health.identity_attempt_failed()
+            {
+                status = subc_protocol::session::HealthStatus::Ok;
+                summary = Some(message.into());
+                causes = None;
+            }
+        }
+        let first = self
+            .state
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.active.first_delivery());
+        let latest = self
+            .state
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.active.delivery().borrow().clone());
+        let may_start = self
+            .state
+            .settings
+            .as_ref()
+            .is_some_and(|settings| settings.active.may_start());
+        let (summary, causes) = settings_health::compose(
+            &mut status,
+            (summary, causes),
+            &mut metrics,
+            first,
+            latest.as_ref(),
+            may_start,
+        );
+        metrics["listen_addr"] =
+            serde_json::json!(self.state.held_listen_addr().map(|addr| addr.to_string()));
+        // Read-summary rows the store could not commit, and how many reads a
+        // long store outage dropped from the audit summaries.
+        let store = self
+            .state
+            .store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(store) = store {
+            metrics["audit"]["read_summaries"] = serde_json::to_value(store.read_summary_health())
+                .expect("read summary health serializes");
+            if let Ok(Ok(outboxes)) = run_blocking("outbox backlog health", move || {
+                store.outbox_backlog_health(fed_core::time::now_ms())
+            })
+            .await
+            {
+                metrics["delivery_outboxes"] = outboxes;
+            }
+        }
+        if let Some(runtime) = self.state.peer_keys.lock().ok().and_then(|r| r.clone()) {
+            metrics["accept_drop_log_overflow"] = runtime.accept_drop_log_overflow().into();
+        }
+        (
+            subc_protocol::session::HealthReport {
+                status,
+                detail: None,
+                summary,
+                metrics: Some(metrics),
+            },
+            causes,
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl ModuleHandler for FedModuleHandler {
     fn control_ops(&self) -> Vec<String> {
@@ -3087,87 +3191,10 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn health(&self) -> subc_protocol::session::HealthReport {
-        let stage = *self
-            .state
-            .startup_stage
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
-        if let Some(carrier) = self.state.fleet_carrier.get() {
-            metrics["fleet_containers_dropped"] = serde_json::json!(carrier.dropped_containers());
-            // Not a fault, so the status stays as it is, and anything else to
-            // say about this module goes first.
-            if summary.is_none() {
-                summary = carrier.waits_for_other_computers().await.map(str::to_owned);
-            }
-        }
-        if let Some((stage, message)) = stage {
-            metrics["startup_stage"] = serde_json::json!(stage);
-            // The daemon delays opening new routes until the module is ready.
-            // Waiting for the first vault attempt is normal. Once an attempt
-            // failed, keep its non-OK status until the vault answers.
-            if status != subc_protocol::session::HealthStatus::Failing
-                && !self.state.health.identity_attempt_failed()
-            {
-                status = subc_protocol::session::HealthStatus::Ok;
-                summary = Some(message.into());
-            }
-        }
-        let first = self
-            .state
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.active.first_delivery());
-        let latest = self
-            .state
-            .settings
-            .as_ref()
-            .and_then(|settings| settings.active.delivery().borrow().clone());
-        let may_start = self
-            .state
-            .settings
-            .as_ref()
-            .is_some_and(|settings| settings.active.may_start());
-        let summary = settings_health::compose(
-            &mut status,
-            summary,
-            &mut metrics,
-            first,
-            latest.as_ref(),
-            may_start,
-        );
-        metrics["listen_addr"] =
-            serde_json::json!(self.state.held_listen_addr().map(|addr| addr.to_string()));
-        // Read-summary rows the store could not commit, and how many reads a
-        // long store outage dropped from the audit summaries.
-        let store = self
-            .state
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(store) = store {
-            metrics["audit"]["read_summaries"] = serde_json::to_value(store.read_summary_health())
-                .expect("read summary health serializes");
-            if let Ok(Ok(outboxes)) = run_blocking("outbox backlog health", move || {
-                store.outbox_backlog_health(fed_core::time::now_ms())
-            })
-            .await
-            {
-                metrics["delivery_outboxes"] = outboxes;
-            }
-        }
-        if let Some(runtime) = self.state.peer_keys.lock().ok().and_then(|r| r.clone()) {
-            metrics["accept_drop_log_overflow"] = runtime.accept_drop_log_overflow().into();
-        }
-        subc_protocol::session::HealthReport {
-            status,
-            detail: None,
-            summary,
-            metrics: Some(metrics),
-        }
+        let (report, _causes) = self.health_report_and_causes().await;
+        // Add the composed causes to the report once Subconscious can carry them.
+        report
     }
-
     /// The daemon is about to stop this module. Close serving admission so no
     /// new peer call starts; calls already admitted keep running, and the
     /// `ledgered_in_flight` gauge in `health` keeps the drain open until the
@@ -3756,14 +3783,10 @@ fn parse_local_effect_status_value(value: &Value) -> Result<EffectRef, String> {
     })
 }
 
-/// Whether this invocation is the offline manifest probe: exactly
-/// `ck-callosum --manifest` and nothing else. The daemon's lint runs each
-/// module program this way, with stdin closed, and reads the registration
-/// manifest from stdout. `--subc` still selects serve mode wherever it
-/// appears, so a probe never carries it and this check stays exact.
-fn is_manifest_probe() -> bool {
+/// A probe takes one flag, so `--subc` still selects serve mode wherever it appears.
+fn is_probe(flag: &str) -> bool {
     let mut args = std::env::args_os().skip(1);
-    matches!((args.next(), args.next()), (Some(only), None) if only == "--manifest")
+    matches!((args.next(), args.next()), (Some(only), None) if only == flag)
 }
 
 /// The exact bytes the `--manifest` probe prints: the registration manifest
@@ -5113,6 +5136,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn health_report_keeps_causes_until_startup_replaces_summary() {
+        let handler = test_handler();
+        handler.state.health.set_identity_waiting();
+        let (report, causes) = handler.health_report_and_causes().await;
+        assert_eq!(
+            report.summary.as_deref(),
+            Some("Waiting for the vault to load this computer's identity")
+        );
+        assert_eq!(
+            causes.unwrap().first(),
+            &fed_core::causes::identity_waiting()
+        );
+
+        *handler.state.startup_stage.lock().unwrap() = Some(("starting", "Opening the store"));
+        let (report, causes) = handler.health_report_and_causes().await;
+        assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+        assert_eq!(report.summary.as_deref(), Some("Opening the store"));
+        assert!(causes.is_none());
+    }
+
     /// The first answer comes before the store is open, and each new connection can be to another
     /// version of the service.
     #[tokio::test]
@@ -6009,7 +6053,7 @@ mod tests {
         assert_eq!(bound.address(), None);
         assert!(!bound.announces_on_local_network(true));
         assert_eq!(bound.port_to_map(), None);
-        let (status, summary, metrics) = health.report_async().await;
+        let (status, summary, metrics, _) = health.report_async().await;
         assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
         assert_eq!(
             summary.as_deref(),

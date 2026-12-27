@@ -167,7 +167,36 @@ impl WatchState {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        serde_json::to_vec(self).expect("watch state serializes")
+        self.bytes_with_target(None)
+    }
+
+    pub(crate) fn needs_cause_target(&self) -> bool {
+        matches!(self, Self::Failed { reason, .. }
+            if matches!(reason.as_str(), "machine_already_paired" | "peer_failed"))
+    }
+
+    pub(crate) fn bytes_with_target(&self, target: Option<fed_core::causes::Value>) -> Vec<u8> {
+        use fed_core::causes;
+        let cause = match self {
+            Self::Declined { by } => Some(causes::pairing_declined(match by.as_str() {
+                "here" => "here",
+                "peer" => "there",
+                _ => "unknown",
+            })),
+            Self::Expired { .. } => Some(causes::pairing_over()),
+            Self::Failed { reason, .. } => match reason.as_str() {
+                "confirm_failed" => None,
+                "device_changed" | "grant_withdrawn" => Some(causes::device_changed()),
+                "interrupted" => Some(causes::pairing_interrupted()),
+                "peer_failed" => {
+                    Some(target.map_or_else(causes::pairing_failed, causes::pairing_failed_there))
+                }
+                "machine_already_paired" => target.map(causes::same_computer_id),
+                _ => Some(causes::pairing_failed()),
+            },
+            _ => None,
+        };
+        crate::cause_reply::state_bytes(self, cause)
     }
 
     /// The terminal state an attempt ending as `state` with `detail` shows,
@@ -954,6 +983,24 @@ impl CpairHub {
             drop(sender);
             receiver
         }))
+    }
+
+    pub(crate) async fn watch_notice(self: &Arc<Self>, id: i64, state: &WatchState) -> Vec<u8> {
+        if !state.needs_cause_target() {
+            return state.to_bytes();
+        }
+        let store = Arc::clone(&self.store);
+        let target = crate::blocking::run_blocking("pairing watch target", move || {
+            let row = store.cpair_window(id, now_ms()).ok().flatten()?;
+            Some(fed_core::causes::target(
+                &row.target.fingerprint(),
+                row.target_name.as_deref(),
+            ))
+        })
+        .await
+        .ok()
+        .flatten();
+        state.bytes_with_target(target)
     }
 
     fn publish(&self, id: i64, state: WatchState) {

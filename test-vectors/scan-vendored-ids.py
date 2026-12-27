@@ -377,19 +377,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "subconscious (cbb95ed5)",
         "source_path": "vectors/catalog-state-v1/catalog-list.replaced.reply.json",
     },
-    "test-vectors/local-caller-outcomes-v1/README.md": {
-        "sha256": "143020d423d13e51a33a6b7b022f4e3c13ee1182c5f97351ba0ad46dc4d7e448",
-        "source_repo": "callosum (local-caller-outcomes-v1 vectors)",
-        "source_path": "test-vectors/local-caller-outcomes-v1/README.md",
+    "test-vectors/local-caller-outcomes-v2/README.md": {
+        "sha256": "38b1ea086ad6627995e75acbef67c54a1fca1c2e0bb6c47be42fd1ef51715737",
+        "source_repo": "callosum (local-caller-outcomes-v2 vectors)",
+        "source_path": "test-vectors/local-caller-outcomes-v2/README.md",
     },
-    "test-vectors/local-caller-outcomes-v1/SHA256SUMS": {
-        "sha256": "7cb17dd4226b217cafff383fc7a92c751b89d2d0a4f7ad5e5182390855c6906e",
-        "source_repo": "callosum (local-caller-outcomes-v1 vectors)",
-        "source_path": "test-vectors/local-caller-outcomes-v1/SHA256SUMS",
+    "test-vectors/local-caller-outcomes-v2/SHA256SUMS": {
+        "sha256": "4c32091ddc73c9d046a81f86d1dde8b060022afefdc7723eb61a1f1c296d45fe",
+        "source_repo": "callosum (local-caller-outcomes-v2 vectors)",
+        "source_path": "test-vectors/local-caller-outcomes-v2/SHA256SUMS",
     },
-    "test-vectors/local-caller-outcomes-v1/cases.json": {
-        "sha256": "88cbe3cfa45bc5f7568999024dce29e41caf466268e4fb00ef633cdb2526ed98",
-        "source_repo": "callosum (production-generated local-caller-outcomes-v1 vectors)",
+    "test-vectors/local-caller-outcomes-v2/cases.json": {
+        "sha256": "c31850e4de402c6f741cfd965eab32b23eae45da385b2e900bae9e30dc8807a6",
+        "source_repo": "callosum (production-generated local-caller-outcomes-v2 vectors)",
         "source_path": "crates/fed-runtime/src/runtime/local_caller_outcomes_tests.rs",
     },
     "test-vectors/provider-route-binds-v1/README.md": {
@@ -660,20 +660,20 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated pairing-qr-ops-v1 vectors)",
         "source_path": "test-vectors/pairing-qr-ops-v1/ops.json",
     },
-    "test-vectors/pairing-qr-ops-v2/README.md": {
-        "sha256": "f4e42d38e8d51a1cec8c04309091b97c9a07135468b11fefa3cfeb0126a6c1f2",
-        "source_repo": "callosum (production-generated pairing-qr-ops-v2 vectors)",
-        "source_path": "test-vectors/pairing-qr-ops-v2/README.md",
+    "test-vectors/pairing-qr-ops-v3/README.md": {
+        "sha256": "b35eabfdf6a07e59c66a258b848d1104426e7ef85ba3fa3f8f2f8bab97bb31ca",
+        "source_repo": "callosum (production-generated pairing-qr-ops-v3 vectors)",
+        "source_path": "test-vectors/pairing-qr-ops-v3/README.md",
     },
-    "test-vectors/pairing-qr-ops-v2/SHA256SUMS": {
-        "sha256": "ee6b73b235c26967d5742e78185462173e467ec1751eb0c9cf30bf83b19f20f9",
-        "source_repo": "callosum (production-generated pairing-qr-ops-v2 vectors)",
-        "source_path": "test-vectors/pairing-qr-ops-v2/SHA256SUMS",
+    "test-vectors/pairing-qr-ops-v3/SHA256SUMS": {
+        "sha256": "055644ddfcc4dd9b8ea1b5fed0d837a09a9794ccf80d86ff3d1bcd68758f4ca4",
+        "source_repo": "callosum (production-generated pairing-qr-ops-v3 vectors)",
+        "source_path": "test-vectors/pairing-qr-ops-v3/SHA256SUMS",
     },
-    "test-vectors/pairing-qr-ops-v2/ops.json": {
-        "sha256": "a809c161110748621b938ba889d8da88e869811ae8c248e2be0fe842b7146b55",
-        "source_repo": "callosum (production-generated pairing-qr-ops-v2 vectors)",
-        "source_path": "test-vectors/pairing-qr-ops-v2/ops.json",
+    "test-vectors/pairing-qr-ops-v3/ops.json": {
+        "sha256": "cee3be262206eab81e4aa77736ccf8a9d0172e8ec8d0e6b355d6c759d0d5f361",
+        "source_repo": "callosum (production-generated pairing-qr-ops-v3 vectors)",
+        "source_path": "test-vectors/pairing-qr-ops-v3/ops.json",
     },
     "test-vectors/pairing-qr-watch-v2/README.md": {
         "sha256": "e436e4e14ab047c3997bcf32f3c69a0fb379f5209963969f5c0168117c5907ec",
@@ -690,25 +690,25 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated pairing-qr-watch-v2 vectors)",
         "source_path": "test-vectors/pairing-qr-watch-v2/events.json",
     },
-    "test-vectors/pairing-qr-watch-v3/README.md": {
-        "sha256": "84fd684af24a92a603a9eba5b56a8c0c23b6aaeecc8313c0a35701c74f774655",
-        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
-        "source_path": "test-vectors/pairing-qr-watch-v3/README.md",
+    "test-vectors/pairing-qr-watch-v4/README.md": {
+        "sha256": "22dcbc24d618e45a86c94be64d80f60aca8294cc65f297a7c3f1e2cd7536bb0e",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v4 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v4/README.md",
     },
-    "test-vectors/pairing-qr-watch-v3/SHA256SUMS": {
-        "sha256": "388a735c5c9c1e36d4b2fbf407e276287ea8542f45adca647bd308e4d6cc3218",
-        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
-        "source_path": "test-vectors/pairing-qr-watch-v3/SHA256SUMS",
+    "test-vectors/pairing-qr-watch-v4/SHA256SUMS": {
+        "sha256": "88786afaf2431b5a765e1ec57adf7aee5edb284d26ec36f0786d6b025e6f5b2e",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v4 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v4/SHA256SUMS",
     },
-    "test-vectors/pairing-qr-watch-v3/confirm.json": {
-        "sha256": "fe42a123004e7b2b526a6be38269a03e02babf7fd9aede72ffb82cf992fb8c16",
-        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
-        "source_path": "test-vectors/pairing-qr-watch-v3/confirm.json",
+    "test-vectors/pairing-qr-watch-v4/confirm.json": {
+        "sha256": "06252d9510433c5310c7a34fb1fa9b3b9f80bac7d494b664dea8b760fb1d165d",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v4 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v4/confirm.json",
     },
-    "test-vectors/pairing-qr-watch-v3/events.json": {
-        "sha256": "1c81eb2f2785f81df5d7ab90cf003d557c6a5c343cec624db954e697ffd40155",
-        "source_repo": "callosum (production-generated pairing-qr-watch-v3 vectors)",
-        "source_path": "test-vectors/pairing-qr-watch-v3/events.json",
+    "test-vectors/pairing-qr-watch-v4/events.json": {
+        "sha256": "ba5ef312be6a92fbadbe9e4f1b633cb5a15bf192e82eb3282ded16e09305fa59",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v4 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v4/events.json",
     },
     "test-vectors/fed-pairing-relay-v1/README.md": {
         "sha256": "4ed2ab33f7d98234e5d53557eb9f2db474ef9f50bf40214e7811b59d12e7c9ed",
@@ -740,19 +740,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",
         "source_path": "test-vectors/remote-pairing-ops-v1/ops.json",
     },
-    "test-vectors/remote-pairing-ops-v2/README.md": {
-        "sha256": "a4f87bc047923f9b1c228638519945a32bcd54dcf4bfd6d8add39b79c532e7a2",
-        "source_repo": "callosum (remote-pairing-ops-v2 vectors)",
-        "source_path": "test-vectors/remote-pairing-ops-v2/README.md",
+    "test-vectors/remote-pairing-ops-v3/README.md": {
+        "sha256": "1996eae02adddb31d78ce2b8b1c37e930b359cda12d1daf74fa9eb4586627dcd",
+        "source_repo": "callosum (remote-pairing-ops-v3 vectors)",
+        "source_path": "test-vectors/remote-pairing-ops-v3/README.md",
     },
-    "test-vectors/remote-pairing-ops-v2/SHA256SUMS": {
-        "sha256": "699579c2a40423c1794170d597a31d1840c64b6e225e09dfe9cd7ab2be5bbbf6",
-        "source_repo": "callosum (remote-pairing-ops-v2 vectors)",
-        "source_path": "test-vectors/remote-pairing-ops-v2/SHA256SUMS",
+    "test-vectors/remote-pairing-ops-v3/SHA256SUMS": {
+        "sha256": "a7d76df36166e04184c6e1043b21b04f80a3dbeddc215a94c977dada12e912f0",
+        "source_repo": "callosum (remote-pairing-ops-v3 vectors)",
+        "source_path": "test-vectors/remote-pairing-ops-v3/SHA256SUMS",
     },
-    "test-vectors/remote-pairing-ops-v2/ops.json": {
-        "sha256": "6f3df048c42b7bbb14eb007fb5e219a7a6a7d4d921cfa3492784c97500820709",
-        "source_repo": "callosum (production-generated remote-pairing-ops-v2 vectors)",
+    "test-vectors/remote-pairing-ops-v3/ops.json": {
+        "sha256": "4acba0b001d5e896051b25e102d1b83cedb4437df70744b573b8130eda7c25a7",
+        "source_repo": "callosum (production-generated remote-pairing-ops-v3 vectors)",
         "source_path": "crates/fed-runtime/src/remote_pairing_tests.rs:remote_pairing_ops_vectors_are_built_by_the_handlers",
     },
     "test-vectors/remote-pairing-v1/README.md": {
@@ -1255,19 +1255,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated hub-set-v2 vectors)",
         "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
-    "test-vectors/hub-set-v3/README.md": {
-        "sha256": "9deae25aa8b5f4edfec364ea45d5cc123cbae63c3c4732e33575ea9b613f50d0",
-        "source_repo": "callosum (hub-set-v3 vectors)",
-        "source_path": "test-vectors/hub-set-v3/README.md",
+    "test-vectors/hub-set-v4/README.md": {
+        "sha256": "cf8779fd92210f815bd298cece3446362fa033f40f72d319d76424e773b737e4",
+        "source_repo": "callosum (hub-set-v4 vectors)",
+        "source_path": "test-vectors/hub-set-v4/README.md",
     },
-    "test-vectors/hub-set-v3/SHA256SUMS": {
-        "sha256": "d5292cad98f5ce5c248316d1fbfebde3d0003ab895803cfa75c770a05d0fbdae",
-        "source_repo": "callosum (hub-set-v3 vectors)",
-        "source_path": "test-vectors/hub-set-v3/SHA256SUMS",
+    "test-vectors/hub-set-v4/SHA256SUMS": {
+        "sha256": "41b039f02dcd6f761351d641294303d4fd2897b46f7abb7a38d9e1cae2c17953",
+        "source_repo": "callosum (hub-set-v4 vectors)",
+        "source_path": "test-vectors/hub-set-v4/SHA256SUMS",
     },
-    "test-vectors/hub-set-v3/cases.json": {
-        "sha256": "bb8a1f9b75f42f48fdb90d3d4db939379e1cebfdfe03396e6c19bc627d2fe27d",
-        "source_repo": "callosum (production-generated hub-set-v3 vectors)",
+    "test-vectors/hub-set-v4/cases.json": {
+        "sha256": "893632cf87c84714769cc0a2f22353b03a1db910746ea47fa48010bd7bb955a5",
+        "source_repo": "callosum (production-generated hub-set-v4 vectors)",
         "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
     "test-vectors/presence-v1/README.md": {
@@ -3486,8 +3486,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated devices-batch-left-out-v1 vectors)",
         "source_path": "crates/fed-runtime/src/devices_watch_tests.rs:devices_batch_left_out_vectors_match_production",
     },
-    "test-vectors/computer-pairing-ops-v14/cases.json": {
-        "sha256": "18b55d7bcd02015ad69dd2984d0f60895a38b033d1b1bf1c13998eb6c4a5bc28",
+    "test-vectors/computer-pairing-ops-v15/cases.json": {
+        "sha256": "c4e74a7726244e413c5f1545d197d955834c5f0079c2f8629fe6edaac3f35234",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-runtime/src/computer_pairing_tests.rs",
     },

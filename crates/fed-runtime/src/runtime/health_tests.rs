@@ -9,7 +9,12 @@ use std::net::{IpAddr, Ipv4Addr};
 
 #[track_caller]
 fn assert_health_summary(
-    report: (HealthStatus, Option<String>, serde_json::Value),
+    report: (
+        HealthStatus,
+        Option<String>,
+        serde_json::Value,
+        Option<Causes>,
+    ),
     status: HealthStatus,
     summary: &str,
 ) {
@@ -84,7 +89,9 @@ fn a_failed_renewal_note_uses_the_real_expiry_and_only_warns_within_two_weeks() 
     );
     assert_eq!(HealthState::failed_renewal_note(Some(expiry), expiry), None);
     assert_eq!(
-        HealthState::failed_renewal_note(Some(expiry), expiry - two_weeks + 1).as_deref(),
+        HealthState::failed_renewal_note(Some(expiry), expiry - two_weeks + 1)
+            .map(|note| note.sentence)
+            .as_deref(),
         Some("the sign-in to your CortexKit account couldn't be renewed and ends on 2027-01-15")
     );
 }
@@ -104,6 +111,19 @@ async fn health_summary_counts_only_down_paired_devices_as_unavailable() {
         HealthStatus::Degraded,
         "1 of 5 paired devices is unavailable",
     );
+
+    let health = Arc::new(HealthState::default());
+    let unpaired = DeviceKeypair::generate().unwrap().public();
+    health.set("connected", "established");
+    health.set_computer_for_peer(unpaired, "unpaired computer", true);
+    health.set_for_peer(unpaired, "unpaired computer", "unpaired");
+    health.set_poisoned_epoch_for_peer(unpaired, "unpaired computer", Some("epoch".into()));
+    let report = health.report_async().await;
+    assert_eq!(
+        report.3.as_ref().unwrap().first(),
+        &causes::unpaired_device_fault()
+    );
+    assert_health_summary(report, HealthStatus::Degraded, "A device is unavailable");
 }
 
 #[tokio::test]
@@ -560,10 +580,21 @@ async fn health_notes_fit_around_the_reasons_without_changing_status() {
         &format!("{SIGN_IN}; {PORT}"),
     );
     *health.audit_chain_broken.lock().unwrap() = Some(42);
+    let report = health.report_async().await;
+    let cause_list = report.3.clone().unwrap();
     assert_health_summary(
-        health.report_async().await,
+        report,
         HealthStatus::Degraded,
         &format!("{SIGN_IN}; device activity history could not be verified"),
+    );
+    let actual = cause_list.as_slice();
+    assert_eq!(actual[0], causes::sign_in_needed());
+    assert_eq!(actual[1], causes::history_unverified());
+    assert_eq!(actual[2], causes::port_moved("7841", "7842"));
+    assert_eq!(
+        actual.len(),
+        3,
+        "the cause survives when its note doesn't fit"
     );
     health.set_sign_in_again(false);
     health.set_rendezvous(RendezvousHealth::Disabled);
@@ -572,6 +603,39 @@ async fn health_notes_fit_around_the_reasons_without_changing_status() {
         HealthStatus::Degraded,
         &format!("Device activity history could not be verified; {PORT}"),
     );
+    health.set_saved_request_unreadable(true);
+    let report = health.report_async().await;
+    assert_eq!(
+        report.3.unwrap().first(),
+        &causes::saved_request_unreadable()
+    );
+}
+
+#[test]
+fn health_causes_keep_reasons_before_notes_up_to_the_wire_limit() {
+    let mut issues = HealthIssues {
+        failing: Some(HealthReason::new(
+            "history check failed",
+            causes::history_unverified(),
+        )),
+        ..HealthIssues::default()
+    };
+    for (index, reason) in issues.degraded.iter_mut().take(7).enumerate() {
+        *reason = Some(HealthReason::new(
+            "bus unreachable",
+            causes::bus_unreachable(index as u64),
+        ));
+    }
+    issues.notes[0] = Some(HealthReason::new(
+        "port taken",
+        causes::port_moved("7841", "7842"),
+    ));
+    let list = issues.causes(false).unwrap();
+    let actual = list.as_slice();
+    assert_eq!(actual.len(), 8);
+    assert_eq!(actual[0], causes::history_unverified());
+    assert_eq!(actual[1], causes::identity_waiting());
+    assert_eq!(actual[7], causes::bus_unreachable(5));
 }
 
 #[tokio::test]

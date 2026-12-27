@@ -1,5 +1,7 @@
 # QR pairing operations v2
 
+pairing-qr-ops-v3 has the cases of pairing-qr-ops-v2, with `causes` added.
+
 `ops.json` keeps every `callosum.pairing_qr_open` case from
 [`pairing-qr-ops-v1`](../pairing-qr-ops-v1) unchanged and adds
 `callosum.pairing_qr_cancel` requests and outcomes.

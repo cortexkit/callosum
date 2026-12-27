@@ -1,5 +1,5 @@
 {
-  "version": "computer-pairing-ops-v14",
+  "version": "computer-pairing-ops-v15",
   "cases": [
     {
       "id": "candidates_synced",
@@ -81,7 +81,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "callosum.pairing_candidates_read requires a direct caller"
+        "message": "callosum.pairing_candidates_read requires a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -135,7 +143,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "callosum.unpair requires a direct caller"
+        "message": "callosum.unpair requires a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -160,7 +176,20 @@
       },
       "error": {
         "code": "fed_not_paired",
-        "message": "no device with that fingerprint is paired or on the roster"
+        "message": "no device with that fingerprint is paired or on the roster",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_paired",
+              "group": "not_found",
+              "values": {
+                "target": {
+                  "id": "9f72ea0cf49536e3c66c787f705186df"
+                }
+              }
+            }
+          ]
+        }
       }
     },
     {
@@ -174,7 +203,15 @@
       },
       "error": {
         "code": "fed_target_unavailable",
-        "message": "could not unpair device: storage backend: injected fault after journal append and before commit"
+        "message": "could not unpair device: storage backend: injected fault after journal append and before commit",
+        "detail": {
+          "causes": [
+            {
+              "code": "internal_fault",
+              "group": "defect"
+            }
+          ]
+        }
       }
     },
     {
@@ -265,7 +302,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "callosum.pairing_computer_open requires a direct caller"
+        "message": "callosum.pairing_computer_open requires a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -294,7 +339,15 @@
       },
       "error": {
         "code": "fed_bad_request",
-        "message": "that fingerprint isn't an available computer on this account"
+        "message": "that fingerprint isn't an available computer on this account",
+        "detail": {
+          "causes": [
+            {
+              "code": "device_not_pairable",
+              "group": "not_found"
+            }
+          ]
+        }
       }
     },
     {
@@ -308,7 +361,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "callosum.pairing_computer_watch requires a direct caller"
+        "message": "callosum.pairing_computer_watch requires a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -338,7 +399,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "callosum.pairing_computer_confirm requires a direct caller"
+        "message": "callosum.pairing_computer_confirm requires a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -430,6 +499,15 @@
       "events": [
         {
           "by": "here",
+          "causes": [
+            {
+              "code": "pairing_declined",
+              "group": "permission",
+              "values": {
+                "where": "here"
+              }
+            }
+          ],
           "state": "declined"
         }
       ]
@@ -446,6 +524,15 @@
       "events": [
         {
           "by": "peer",
+          "causes": [
+            {
+              "code": "pairing_declined",
+              "group": "permission",
+              "values": {
+                "where": "there"
+              }
+            }
+          ],
           "state": "declined"
         }
       ]
@@ -462,6 +549,12 @@
       "events": [
         {
           "by": "here",
+          "causes": [
+            {
+              "code": "pairing_over",
+              "group": "other"
+            }
+          ],
           "state": "expired"
         }
       ]
@@ -478,6 +571,12 @@
       "events": [
         {
           "by": "peer",
+          "causes": [
+            {
+              "code": "pairing_over",
+              "group": "other"
+            }
+          ],
           "state": "expired"
         }
       ]
@@ -493,6 +592,12 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "pairing_failed",
+              "group": "defect"
+            }
+          ],
           "reason": "commit_mismatch",
           "state": "failed"
         }
@@ -509,6 +614,12 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "pairing_failed",
+              "group": "defect"
+            }
+          ],
           "reason": "protocol",
           "state": "failed"
         }
@@ -525,6 +636,12 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "device_changed",
+              "group": "other"
+            }
+          ],
           "reason": "device_changed",
           "state": "failed"
         }
@@ -557,6 +674,18 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "pairing_failed_there",
+              "group": "other",
+              "values": {
+                "target": {
+                  "id": "02d449a31fbb267c8f352e9968a79e3e",
+                  "name": "Build box"
+                }
+              }
+            }
+          ],
           "reason": "peer_failed",
           "state": "failed"
         }
@@ -573,6 +702,12 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "pairing_interrupted",
+              "group": "connection"
+            }
+          ],
           "reason": "interrupted",
           "state": "failed"
         }
@@ -589,7 +724,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "callosum.pairing_cancel requires a direct caller"
+        "message": "callosum.pairing_cancel requires a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -642,7 +785,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "sharing switches require a direct caller"
+        "message": "sharing switches require a direct caller",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -659,7 +810,20 @@
       },
       "error": {
         "code": "fed_not_paired",
-        "message": "device is not paired"
+        "message": "device is not paired",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_paired",
+              "group": "not_found",
+              "values": {
+                "target": {
+                  "id": "5bcd7f17c6d1d2636206ea55dfb2204a"
+                }
+              }
+            }
+          ]
+        }
       }
     },
     {
@@ -676,7 +840,15 @@
       },
       "error": {
         "code": "fed_bad_request",
-        "message": "share is not available for this device"
+        "message": "share is not available for this device",
+        "detail": {
+          "causes": [
+            {
+              "code": "sharing_switch_gone",
+              "group": "not_found"
+            }
+          ]
+        }
       }
     },
     {
@@ -1254,7 +1426,15 @@
       },
       "error": {
         "code": "fed_not_authorized",
-        "message": "app is accepted only from the installed Alfonso"
+        "message": "app is accepted only from the installed Alfonso",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_from_this_program",
+              "group": "permission"
+            }
+          ]
+        }
       }
     },
     {
@@ -1452,6 +1632,18 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "same_computer_id",
+              "group": "settings",
+              "values": {
+                "target": {
+                  "id": "02d449a31fbb267c8f352e9968a79e3e",
+                  "name": "Build box"
+                }
+              }
+            }
+          ],
           "old_device": {
             "fingerprint": "9f72ea0cf49536e3c66c787f705186df",
             "name": "Build box"
@@ -1472,6 +1664,18 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "same_computer_id",
+              "group": "settings",
+              "values": {
+                "target": {
+                  "id": "02d449a31fbb267c8f352e9968a79e3e",
+                  "name": "Build box"
+                }
+              }
+            }
+          ],
           "reason": "machine_already_paired",
           "state": "failed"
         }
@@ -1580,6 +1784,18 @@
       },
       "events": [
         {
+          "causes": [
+            {
+              "code": "same_computer_id",
+              "group": "settings",
+              "values": {
+                "target": {
+                  "id": "02d449a31fbb267c8f352e9968a79e3e",
+                  "name": "Build box"
+                }
+              }
+            }
+          ],
           "reason": "machine_already_paired",
           "state": "failed",
           "this_computer": true

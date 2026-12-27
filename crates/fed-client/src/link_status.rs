@@ -94,6 +94,26 @@ pub enum AwayReason {
     Failed,
 }
 
+impl AwayReason {
+    /// Explains the connection state using the information the dialer has.
+    pub fn cause(&self, target: &crate::CauseTarget<'_>) -> Option<fed_core::causes::Cause> {
+        use fed_core::causes;
+        let target = || target.value();
+        Some(match self {
+            Self::Restarting => causes::computer_restarting(target()),
+            Self::NoNetwork => causes::no_network(),
+            Self::NotAnswering => causes::computer_away(target(), None),
+            Self::AccountUnreachable => causes::account_unreachable(None),
+            Self::ClosedWithoutAnswer => causes::computer_hung_up(target()),
+            Self::RemovedByComputer => causes::removed_by_computer(target()),
+            Self::NotPaired => causes::not_paired(target()),
+            Self::NoCommonVersion(OlderSide::Us) => causes::device_needs_update(),
+            Self::NoCommonVersion(OlderSide::Them) => causes::computer_needs_update(target()),
+            Self::Failed => causes::internal_fault(),
+        })
+    }
+}
+
 /// The lowercase code for a problem report's `reason` field of an [`AwayReason`].
 fn away_reason_code(reason: AwayReason) -> &'static str {
     match reason {

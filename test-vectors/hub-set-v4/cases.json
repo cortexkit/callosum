@@ -143,6 +143,19 @@
     "not_paired": {
       "error": {
         "code": "fed_not_paired",
+        "detail": {
+          "causes": [
+            {
+              "code": "not_paired",
+              "group": "not_found",
+              "values": {
+                "target": {
+                  "id": "11111111111111111111111111111111"
+                }
+              }
+            }
+          ]
+        },
         "message": "hub must be a paired computer"
       },
       "params": {
@@ -161,6 +174,20 @@
     "pairing_changed_during_confirmation": {
       "error": {
         "code": "fed_not_paired",
+        "detail": {
+          "causes": [
+            {
+              "code": "pairing_changed_meanwhile",
+              "group": "other",
+              "values": {
+                "target": {
+                  "id": "425ed4e4a36b30ea21b90e21c712c649",
+                  "name": "Studio"
+                }
+              }
+            }
+          ]
+        },
         "message": "pairing changed during confirmation"
       },
       "params": {
@@ -197,5 +224,5 @@
     }
   },
   "operation": "callosum.hub_set",
-  "version": "hub-set-v3"
+  "version": "hub-set-v4"
 }

@@ -1,6 +1,9 @@
 //! Classification of authenticated live mutation terminals.
 
-use fed_core::frame::{CallFrameKind, EffectRef};
+use fed_core::{
+    causes::{self, CallSource, Cause},
+    frame::{ledgered_refusal_proves_never_ran, CallFrameKind, EffectRef},
+};
 use serde::Deserialize;
 
 /// A terminal as delivered to the caller, without interpreting its body.
@@ -12,6 +15,36 @@ pub struct Terminal {
     pub binary: bool,
     /// The exact body bytes.
     pub body: Vec<u8>,
+}
+
+impl Terminal {
+    /// Explains a federation-layer unary terminal without changing its body.
+    /// `part` is the module the caller addressed. Use the module's own error
+    /// detail for a terminal that originated in that module instead.
+    /// Set `may_have_effects` for changes or calls with a cost.
+    pub fn cause(
+        &self,
+        target: &crate::CauseTarget<'_>,
+        part: Option<&str>,
+        may_have_effects: bool,
+    ) -> Option<Cause> {
+        if self.kind != CallFrameKind::Error || self.binary {
+            return None;
+        }
+        let error = serde_json::from_slice::<WireError>(&self.body).ok()?;
+        causes::for_wire_code(
+            &error.code,
+            error.detail.as_ref(),
+            if may_have_effects {
+                CallSource::ChangeTerminal
+            } else {
+                CallSource::UnaryTerminal
+            },
+            Some(target.value()),
+            part,
+            None,
+        )
+    }
 }
 
 /// What a settled mutation terminal proves about dispatch.
@@ -40,8 +73,7 @@ pub enum LedgeredTerminalDisposition {
 struct WireError {
     code: String,
     message: String,
-    #[serde(rename = "detail")]
-    _detail: Option<serde_json::Value>,
+    detail: Option<serde_json::Value>,
 }
 
 /// Return the code and message of a live interruption that requires recovery
@@ -114,21 +146,7 @@ pub fn ledgered_terminal_disposition(
     };
     match error.code.as_str() {
         "fed_body_too_large" => Recorded,
-        // These codes prove the call never ran (docs/fed-wire.md §8.8 lists
-        // them). fed_target_unavailable counts only because the serving side
-        // records "never dispatched" in its ledger before sending it (§8.5).
-        // A generic fed_internal proves nothing, so it is not listed.
-        "fed_not_exposed"
-        | "fed_unknown_module"
-        | "fed_bad_call"
-        | "fed_claim_unsupported"
-        | "fed_payload_not_accepted"
-        | "fed_payload_too_large"
-        | "fed_busy"
-        | "fed_duplicate_effect"
-        | "fed_ledger_full"
-        | "fed_not_ready"
-        | "fed_target_unavailable" => NotSent,
+        code if ledgered_refusal_proves_never_ran(code) => NotSent,
         code if !code.starts_with("fed_") => Recorded,
         code => {
             tracing::warn!(target: "recovery", code = code, incarnation = %effect.incarnation, seq = effect.seq, "a peer terminal code cannot prove the outcome of a ledgered effect; settling ambiguous");

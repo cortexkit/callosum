@@ -135,9 +135,10 @@ where
     Fut: std::future::Future<Output = Result<(), subc_client_rs::OperatorConfirmError>>,
 {
     if !matches!(caller, Some(subc_protocol::Principal::Direct)) {
-        return error(
+        return crate::cause_reply::refused(
             "fed_not_authorized",
             "sharing switches require a direct caller",
+            fed_core::causes::not_from_this_program(),
         );
     }
     let Ok(params) = serde_json::from_value::<Params>(value["params"].clone()) else {
@@ -159,7 +160,13 @@ where
     {
         Ok(Ok(target)) => target,
         Ok(Err(refusal)) => return refusal,
-        Err(_) => return error("fed_target_unavailable", "could not read sharing switch"),
+        Err(_) => {
+            return crate::cause_reply::refused(
+                "fed_target_unavailable",
+                "could not read sharing switch",
+                fed_core::causes::internal_fault(),
+            )
+        }
     };
     if enabled && runtime.access_settings().confirm_sharing_on {
         let name = fed_core::pairing::display_safe(&target.name);
@@ -183,7 +190,11 @@ where
     match runtime.sharing_commit_async(target, enabled).await {
         Ok(Ok(())) => subc_client_rs::HandlerOutcome::Response(b"{}".to_vec()),
         Ok(Err(refusal)) => refusal,
-        Err(_) => error("fed_target_unavailable", "could not save sharing switch"),
+        Err(_) => crate::cause_reply::refused(
+            "fed_target_unavailable",
+            "could not save sharing switch",
+            fed_core::causes::internal_fault(),
+        ),
     }
 }
 

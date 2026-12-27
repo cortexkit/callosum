@@ -1,5 +1,7 @@
 # Remote pairing local operations, version 2
 
+remote-pairing-ops-v3 has the cases of remote-pairing-ops-v2, with `causes` added.
+
 `ops.json` records local management requests and representative outcomes from
 Callosum's production handlers, plus one refusal sent to a paired phone. It is
 separate from the peer protocol vectors in `remote-pairing-v1`. See the local

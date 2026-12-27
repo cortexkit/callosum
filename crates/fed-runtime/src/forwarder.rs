@@ -28,7 +28,9 @@ use std::time::Instant;
 use fed_core::time::now_ms as now_unix_ms;
 use fed_core::{
     catalog::{WireExecutionMode, WireOpKind},
-    frame::{CallSurface, EffectRef},
+    frame::{
+        ledgered_refusal_proves_never_ran as refusal_proves_never_ran, CallSurface, EffectRef,
+    },
     profile::{valid_operation_name, ExposeEntry, Peer},
 };
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
@@ -4773,26 +4775,6 @@ fn dispatch_outcome_to_frame(
         outcome_code,
         detail,
     }
-}
-
-/// Whether the calling machine settles a ledgered call refused with `code` as
-/// never run (`ledgered_terminal_disposition` in `cortexkit-fed-client`, which
-/// a test keeps this list equal to).
-fn refusal_proves_never_ran(code: &str) -> bool {
-    matches!(
-        code,
-        "fed_not_exposed"
-            | "fed_unknown_module"
-            | "fed_bad_call"
-            | "fed_claim_unsupported"
-            | FED_PAYLOAD_NOT_ACCEPTED
-            | FED_PAYLOAD_TOO_LARGE
-            | "fed_busy"
-            | "fed_duplicate_effect"
-            | "fed_ledger_full"
-            | FED_NOT_READY
-            | FED_TARGET_UNAVAILABLE
-    )
 }
 
 fn cap_compliant_terminal(

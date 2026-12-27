@@ -34,8 +34,9 @@ async fn an_error_says_that_a_change_did_not_run_only_when_that_is_certain() {
         (E::StateUnavailable, Unknown),
         (
             E::OutcomeUnknown {
-                effect,
+                effect: effect.clone(),
                 cause: UnknownCause::ConnectionEnded,
+                may_have_effects: true,
                 reason: "lost".into(),
             },
             Unknown,
@@ -70,4 +71,27 @@ async fn an_error_says_that_a_change_did_not_run_only_when_that_is_certain() {
     ] {
         assert_eq!(error.verdict(), expected, "{error:?}");
     }
+
+    let target = crate::CauseTarget::new("work", None);
+    for (may_have_effects, marker) in [(true, Some("yes")), (false, None)] {
+        let ended = |cause| E::OutcomeUnknown {
+            effect: effect.clone(),
+            cause,
+            may_have_effects,
+            reason: "irrelevant".into(),
+        };
+        let answer = ended(UnknownCause::AnswerLeftOut).cause(&target).unwrap();
+        assert_eq!(answer.code, "too_large");
+        assert_eq!(
+            answer
+                .started
+                .as_ref()
+                .map(fed_core::causes::Started::as_str),
+            marker
+        );
+        assert!(ended(UnknownCause::Stopped).cause(&target).is_none());
+    }
+    let omitted = E::BodyOmitted.cause(&target).unwrap();
+    assert_eq!(omitted.code, "too_large");
+    assert!(omitted.started.is_none());
 }

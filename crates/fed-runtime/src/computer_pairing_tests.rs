@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v14";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v15";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -1935,7 +1935,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v14",
+            version: "computer-pairing-ops-v15",
             cases,
         })
         .unwrap()
@@ -2046,6 +2046,25 @@ async fn vectors_match_production() {
     assert_eq!(cases.len(), v13.len() + 1);
     // Since version 14 of the samples, the reply of an opened window has one more member.
     let mut like_v13 = cases[..v13.len()].to_vec();
+    for case in &mut like_v13 {
+        // The current recording pins the explanations. Compare the earlier
+        // recording in the shape older readers saw before they were added.
+        if let Some(error) = case.get_mut("error").and_then(Value::as_object_mut) {
+            if let Some(detail) = error.get_mut("detail").and_then(Value::as_object_mut) {
+                detail.remove("causes");
+                if detail.is_empty() {
+                    error.remove("detail");
+                }
+            }
+        }
+        for field in ["notices", "events"] {
+            if let Some(events) = case.get_mut(field).and_then(Value::as_array_mut) {
+                for event in events.iter_mut().filter_map(Value::as_object_mut) {
+                    event.remove("causes");
+                }
+            }
+        }
+    }
     let opened = like_v13
         .iter_mut()
         .find(|case| case["id"] == "computer_open_success")
@@ -2125,7 +2144,7 @@ async fn vectors_match_production() {
 
 #[test]
 fn vector_checksums() {
-    for version in ["v10", "v11", "v12", "v13", "v14"] {
+    for version in ["v10", "v11", "v12", "v13", "v15"] {
         check_vector_checksums(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../test-vectors/computer-pairing-ops-{version}")),
@@ -2327,7 +2346,8 @@ async fn ceremony_operations_refuse_non_direct_callers() {
         ];
         for outcome in outcomes {
             assert!(
-                matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized"),
+                matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                    if code == "fed_not_authorized" && detail["causes"][0]["code"] == "not_from_this_program"),
                 "{caller:?}: {outcome:?}"
             );
         }
@@ -2471,7 +2491,8 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
     )
     .await;
     assert!(
-        matches!(refused, HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
+        matches!(&refused, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+            if code == "fed_bad_request" && detail["causes"][0]["code"] == "device_not_pairable"),
         "{refused:?}"
     );
 }

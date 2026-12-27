@@ -1,11 +1,12 @@
 use super::*;
+use fed_core::causes::CallSource;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use subc_client_rs::HandlerOutcome;
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../test-vectors/local-caller-outcomes-v1/cases.json"
+    "/../../test-vectors/local-caller-outcomes-v2/cases.json"
 );
 const NEVER_SENT: &str = "never sent";
 const POSSIBLY_FORWARDED: &str = "possibly forwarded";
@@ -48,6 +49,20 @@ fn local_error(outcome: HandlerOutcome) -> Value {
     }
 }
 
+fn recording_error(outcome: HandlerOutcome, peer: &str) -> Value {
+    let mut error = local_error(outcome);
+    if let Some(target) = error
+        .pointer_mut("/detail/causes/0/values/target")
+        .and_then(Value::as_object_mut)
+    {
+        // The harness makes a fresh key for each link. Check that the actual
+        // cause uses that peer, then give the recorded example a stable ID.
+        assert_eq!(target["id"], peer);
+        target.insert("id".into(), json!("11111111111111111111111111111111"));
+    }
+    error
+}
+
 fn error_body(code: &str, message: &str) -> Value {
     serde_json::to_value(subc_protocol::ErrorBody::new(
         code.to_owned(),
@@ -70,7 +85,9 @@ fn relay_error(body: Vec<u8>) -> Value {
 #[test]
 fn a_call_keeps_the_detail_of_an_error() {
     let refused = json!({"code": "tool_schema_changed", "message": "the tool has a new form",
-        "detail": {"tool": "write", "current": "b"}});
+    "detail": {"tool": "write", "current": "b", "causes": [
+        {"code": "schema_changed", "group": "input", "future_member": true}
+    ]}});
     let starting = json!({"code": "fed_target_unavailable", "message": "module unavailable",
         "detail": {"host_refusal": "module_warming"}});
     for body in [refused, starting] {
@@ -192,7 +209,8 @@ async fn local_admission_examples() -> Vec<(&'static str, &'static str, Value)> 
     let unauthorized = restricted
         .handle_attested_request(route, CancellationToken::new(), vec![])
         .await;
-    let mut public_unauthorized = local_error(unauthorized);
+    let mut public_unauthorized =
+        local_error(handler.explain_refusal(unauthorized, CallSource::Unspecified));
     // The live refusal names the caller's module identity; the published
     // restricted-route sample uses a generic message instead.
     public_unauthorized["message"] =
@@ -206,27 +224,34 @@ async fn local_admission_examples() -> Vec<(&'static str, &'static str, Value)> 
         .handle_request(CancellationToken::new(), call_body("mutate"))
         .await;
 
+    let explained = |outcome| {
+        recording_error(
+            handler.explain_refusal(outcome, CallSource::UnaryTerminal),
+            &handler.peer_fp,
+        )
+    };
+
     assert!(harness.outbound.lock().await.is_empty());
     assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
     harness.cleanup();
     vec![
-        ("fed_bad_route", NEVER_SENT, local_error(bad_route)),
+        ("fed_bad_route", NEVER_SENT, explained(bad_route)),
         (
             "fed_body_too_large",
             POSSIBLY_FORWARDED,
-            local_error(too_large),
+            explained(too_large),
         ),
-        ("fed_busy", NEVER_SENT, local_error(busy)),
-        ("fed_claim_unsupported", NEVER_SENT, local_error(unattested)),
+        ("fed_busy", NEVER_SENT, explained(busy)),
+        ("fed_claim_unsupported", NEVER_SENT, explained(unattested)),
         (
             "fed_effects_unsupported",
             NEVER_SENT,
-            local_error(unsupported),
+            explained(unsupported),
         ),
         ("fed_not_authorized", NEVER_SENT, public_unauthorized),
-        ("fed_partition", POSSIBLY_FORWARDED, local_error(inactive)),
-        ("fed_peer_away", NEVER_SENT, local_error(away)),
-        ("fed_tombstoned", NEVER_SENT, local_error(tombstoned)),
+        ("fed_partition", POSSIBLY_FORWARDED, explained(inactive)),
+        ("fed_peer_away", NEVER_SENT, explained(away)),
+        ("fed_tombstoned", NEVER_SENT, explained(tombstoned)),
     ]
 }
 
@@ -248,7 +273,14 @@ async fn local_watch_examples() -> Vec<(&'static str, &'static str, Value)> {
         assert!(harness.no_peer_frame_for(Duration::from_millis(50)).await);
         pump.abort();
         harness.cleanup();
-        examples.push((code, NEVER_SENT, local_error(outcome)));
+        examples.push((
+            code,
+            NEVER_SENT,
+            recording_error(
+                handler.explain_refusal(outcome, CallSource::Watch),
+                &handler.peer_fp,
+            ),
+        ));
     }
     examples
 }
@@ -355,8 +387,16 @@ fn wire_terminals_match_documented_local_outcomes() {
         .split_once("#[cfg(test)]")
         .unwrap()
         .0;
+    let shared_proof = include_str!("../../../fed-core/src/frame.rs")
+        .split_once("pub fn ledgered_refusal_proves_never_ran(")
+        .unwrap()
+        .1
+        .split_once("\n}\n")
+        .unwrap()
+        .0;
     for code in wire_classifier
         .lines()
+        .chain(shared_proof.lines())
         .flat_map(|line| line.split('"').skip(1).step_by(2))
         .filter(|part| part.starts_with("fed_") && *part != "fed_")
     {
@@ -435,8 +475,7 @@ async fn local_admission_and_examples_match_documented_local_outcomes() {
             .collect::<Vec<_>>(),
         rows.keys().copied().collect::<Vec<_>>()
     );
-    // The published v1 examples still include the old classifications. Keep
-    // their bytes pinned without treating the retired codes as current usage.
+    // Keep the retired examples without treating their codes as current usage.
     let cases: Vec<_> = examples
         .into_iter()
         .map(|(code, body)| {

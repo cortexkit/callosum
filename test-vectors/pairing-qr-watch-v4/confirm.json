@@ -1,0 +1,32 @@
+{
+  "cases": [
+    {
+      "id": "granted",
+      "reply_json": "{\"result\":\"granted\"}"
+    },
+    {
+      "id": "wrong_words",
+      "reply_json": "{\"causes\":[{\"code\":\"words_wrong\",\"group\":\"input\"}],\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "device_not_available",
+      "reply_json": "{\"causes\":[{\"code\":\"device_gone\",\"group\":\"not_found\"}],\"reason\":\"device_not_available\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "device_changed",
+      "reply_json": "{\"causes\":[{\"code\":\"device_changed\",\"group\":\"other\"}],\"reason\":\"device_changed\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "paired_otherwise",
+      "reply_json": "{\"causes\":[{\"code\":\"paired_otherwise\",\"group\":\"input\"}],\"reason\":\"paired_otherwise\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "not_a_verified_phone",
+      "reply_json": "{\"causes\":[{\"code\":\"phone_not_verified\",\"group\":\"permission\"}],\"reason\":\"not_a_verified_phone\",\"result\":\"mismatch\"}"
+    },
+    {
+      "id": "no_proof",
+      "reply_json": "{\"causes\":[{\"code\":\"app_proof_missing\",\"group\":\"permission\"}],\"reason\":\"no_proof\",\"result\":\"mismatch\"}"
+    }
+  ]
+}

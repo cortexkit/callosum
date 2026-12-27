@@ -1,5 +1,7 @@
 # Local federation caller outcomes, version 1
 
+local-caller-outcomes-v2 has the cases of local-caller-outcomes-v1, with `causes` added.
+
 These examples show JSON error bodies returned to a local tool or management
 caller of a `fed:<fingerprint>:<module>` provider. They are not peer wire frames
 and do not cover errors created by the local routing transport. The

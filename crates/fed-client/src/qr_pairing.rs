@@ -176,6 +176,34 @@ pub enum QrPairingFailure {
     Identity(ProviderError),
 }
 
+impl QrPairingResult {
+    /// Explains an unsuccessful QR pairing. Some replies deliberately don't
+    /// distinguish among causes; the target's watch can say more.
+    pub fn cause(
+        &self,
+        target: Option<&crate::CauseTarget<'_>>,
+    ) -> Option<fed_core::causes::Cause> {
+        use fed_core::causes;
+        Some(match self {
+            Self::Paired(_) | Self::Proved(_) => return None,
+            Self::NotConfirmed => causes::pairing_not_confirmed(),
+            Self::NotInAccount => causes::code_not_from_account(),
+            Self::NotReady => causes::device_list_missing(),
+            Self::Declined => causes::pairing_refused(),
+            Self::Expired => causes::code_expired(),
+            Self::NoAnswer => causes::pairing_unanswered(),
+            Self::ComputerOffline => target.map_or_else(causes::no_way_to_computer, |target| {
+                causes::computer_away(target.value(), None)
+            }),
+            Self::NoNetworkPath => causes::no_way_to_computer(),
+            Self::NotAPairingCode => causes::code_unknown(),
+            Self::NewerVersion => causes::code_too_new(),
+            Self::Failed(QrPairingFailure::Identity(_)) => causes::device_key_unusable(),
+            Self::Failed(_) => causes::pairing_failed(),
+        })
+    }
+}
+
 /// Pair with the computer whose code was scanned.
 ///
 /// A code proves nothing about who made it. A fake one leads to the faker's

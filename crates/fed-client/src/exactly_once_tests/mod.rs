@@ -1683,12 +1683,29 @@ async fn lost_written_pure_call_carries_effect_tag() {
     let unsent = unary_chunk(&client, &session).await.unwrap_err();
     assert!(matches!(unsent, OriginCallError::SessionClosed));
     assert_eq!(unknown_cause(&sent), UnknownCause::ConnectionEnded);
+    let target = cause_test_computer();
+    let cause = sent.cause(&target).unwrap();
+    assert_eq!(cause.code, "connection_lost");
+    assert!(cause.started.is_none());
+    assert_eq!(
+        unsent
+            .cause(&target)
+            .unwrap()
+            .started
+            .as_ref()
+            .map(fed_core::causes::Started::as_str),
+        Some("no")
+    );
     assert!(
         sent.to_string()
             .ends_with(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
         "{sent}"
     );
     client.shutdown().await;
+}
+
+fn cause_test_computer() -> crate::CauseTarget<'static> {
+    crate::CauseTarget::new("11111111111111111111111111111111", Some("Work computer"))
 }
 
 fn spawn_leaf_pure_call(
@@ -2046,6 +2063,15 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
     assert!(
         matches!(&error, OriginCallError::OutcomeUnknown { effect: actual, .. } if *actual == effect),
         "{error:?}"
+    );
+    assert_eq!(
+        error
+            .cause(&cause_test_computer())
+            .unwrap()
+            .started
+            .as_ref()
+            .map(fed_core::causes::Started::as_str),
+        Some("unknown")
     );
     assert!(
         error

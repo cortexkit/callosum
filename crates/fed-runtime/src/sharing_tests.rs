@@ -217,8 +217,10 @@ async fn sharing_set_refuses_an_external_repair_during_confirmation() {
     assert!(
         matches!(
             outcome,
-            HandlerOutcome::Error { ref code, ref message }
+            HandlerOutcome::ErrorWithDetail { ref code, ref message, ref detail }
                 if code == "fed_not_paired" && message == "pairing changed during confirmation"
+                    && detail["causes"][0]["code"] == "pairing_changed_meanwhile"
+                    && detail["causes"][0]["values"]["target"]["id"] == peer.fingerprint()
         ),
         "unexpected sharing_set outcome: {outcome:?}"
     );

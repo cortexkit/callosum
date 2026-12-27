@@ -2910,7 +2910,7 @@ do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
 
 See [`pairing-qr-ops-v1`](../test-vectors/pairing-qr-ops-v1) for generated open
-requests and outcomes with and without a group; [`pairing-qr-ops-v2`](../test-vectors/pairing-qr-ops-v2)
+requests and outcomes with and without a group; [`pairing-qr-ops-v3`](../test-vectors/pairing-qr-ops-v3)
 includes those cases plus generated `pairing_qr_cancel` requests and outcomes.
 
 For `pair --qr --attest`, pass `attest` (the fingerprint of a verified paired
@@ -2992,8 +2992,8 @@ command. Unsubscribe, route loss or connection loss cancels the handler and
 stops reading without a terminal notice or declining the window.
 
 `test-vectors/pairing-qr-watch/events.json`, `test-vectors/pairing-qr-watch-v2/events.json`
-with the two `relay` notices added, and `test-vectors/pairing-qr-watch-v3/events.json`
-with one `already_paired` notice more, pin exact serialized StreamData
+with the two `relay` notices added, and `test-vectors/pairing-qr-watch-v4/events.json`
+with one `already_paired` notice more and causes on terminal failures, pin exact serialized StreamData
 bodies generated from the production typed builder, including null and present
 device names. Field order is fixed: `state` first, then `source_addr` for
 `foreign_attempt`; for `claimed`, `device_name`, `source_addr`, `fingerprint`, `already_paired`.
@@ -3062,7 +3062,7 @@ declined, but the reply has one member more, `reason`:
 | `not_a_verified_phone` | An attest-only window whose phone isn't a verified phone here any more |
 | `no_proof` | An attest-only window to which no valid proof came. A refused Android proof has `proof` instead |
 
-`test-vectors/pairing-qr-watch-v3/confirm.json` has each of these replies. Without `reason`
+`test-vectors/pairing-qr-watch-v4/confirm.json` has each of these replies. Without `reason`
 and `proof`, the words were wrong or blank. Never call the words wrong when one of
 the two is there, and treat an unknown `reason` as "the device couldn't be paired".
 A pairing with a phone, a simulator or a desktop app that is still there is no
@@ -3175,7 +3175,7 @@ valid until expiry. When this call cancels the window the CLI prints that it
 cancelled and no device was paired; if the window had already ended the CLI
 reports `window already ended`.
 
-See [`pairing-qr-ops-v2`](../test-vectors/pairing-qr-ops-v2) for generated cancel
+See [`pairing-qr-ops-v3`](../test-vectors/pairing-qr-ops-v3) for generated cancel
 requests and outcomes alongside the v1 open cases.
 
 ### Scripted-operator daemon verification
@@ -3250,7 +3250,7 @@ Samples: [`account-devices-v1`](../test-vectors/account-devices-v1/README.md).
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v14/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v15/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state","online"?,"last_seen_ms"?}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -6095,6 +6095,42 @@ store upgrade (schema 78) deletes the queue with its receipts and outbox, a call
 provider is refused with `fed_peer_away` rather than queued, and callosum does
 not negotiate `deferred-v1` even when an older peer offers it.
 
+## Causes
+
+Connected Devices can include structured facts about its own refusals, so an app
+can explain what happened in the person's language. The outer error code, English
+`message`, and any `detail.reason` still mean what they did before.
+
+- For a local program's `fed:` call and for local management errors, the list is
+  `detail.causes` when Connected Devices can explain the refusal. Errors relayed
+  from other modules keep their own detail unchanged.
+- In `pairing_computer_watch`, `pairing_qr_watch`, and `remote_pairing_watch`, the
+  list is `causes` alongside the state. A QR confirmation reply that reports a
+  mismatch also puts `causes` alongside its result.
+- The health report will put `causes` beside `summary` once its protocol supports
+  that member; it is not sent by the current health report. Health causes follow
+  the order of the summary, including settings refusals or approvals still
+  needed. The list keeps up to eight causes even if fitting the summary takes
+  fewer words. A startup summary has no causes for the health line it replaced.
+
+These lists follow the [causes contract](https://github.com/cortexkit/commons/blob/HEAD/crates/cortexkit-causes/CONTRACT.md).
+Readers skip unknown members; they must not require `causes`. The catalog is
+available as `ck-callosum --causes` and as the release file `causes-callosum.json`.
+In a pairing operation or watch, `target.id` is the other computer's fingerprint:
+its machine ID is still a claim and might belong to another computer. For an
+already paired computer, use its bound machine ID when known and its fingerprint
+otherwise. `target.name` is the saved name when known.
+On a call, `started: "no"` means it definitely did not run. `started: "unknown"`
+means a change or an operation with a cost lost its answer or broke off: check
+what happened before trying again. `started: "yes"` can say a change ran but its
+answer was left out. An uncertain read and a pairing or health state leave
+`started` out. If a target part reports it is restoring, warming up, or
+reloading, the cause says so rather than just saying it isn't answering.
+Federation between devices adds no causes to its own errors; a client library
+can explain those errors using the existing wire codes and refusal hints. Apps
+give the library a `CauseTarget` with a machine ID or a fingerprint and an
+optional display name; it does not need the paired computer's connection data.
+
 ## Appendix: Revision history
 
 Revisions r1 to r16 cover the hosted push surface (§1 to §8) and the local
@@ -6157,7 +6193,7 @@ the test-vector set that publishes them.
 | `push-targets-v2` | Added `complete` beside `targets`. An unreadable removal state still withholds the phone and now makes the list incomplete, whether the read fails before or after the hosted lookups. |
 | `push-submit-vectors-v3.5`, `push-seal/v3` | Local submit accepts version 3 with the same size limits as version 2. The refusal of an unknown version has `detail.reason` `unknown_version`. Documented the AuthPSK frame, the phone's ack, the sender's seal choice and the `push-psk/v1` vault operations. The refusal of secret reads on other sessions comes with the quantum-safe link (§7.3). |
 | `fleet-deny-v1` | "Don't allow" counts on all computers ([samples](../test-vectors/fleet-deny-v1/README.md)): the bucket keys `deny.<id>` and `lift.<id>`, `callosum.fleet_deny_sign`, the reason `deny_unknown`, and the capability `fleet-deny/v1`. `fleet.record_deliver` and `fleet.records_held` carry both kinds for a guard that declares them, which needs `cortexkit-fleet-records` 0.2.3. `callosum.fleet_record_status` can say `refused` for a deny that the vault will never sign. Records and replies for the other kinds are unchanged. |
-| `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v3/README.md)). Requests without it are unchanged. |
+| `hub-set-v3`, `hub-set-after-pairing/v1` | Added the optional `after_pairing` of `callosum.hub_set`: right after a person confirmed a pairing, the hub between the two computers is chosen without a second question ([samples](../test-vectors/hub-set-v4/README.md)). Requests without it are unchanged. |
 | `device-approval-ops-v1.9` | Cancelling a removal (`callosum.device_approval_answer` with `kind: "removal"` and `decision: "cancel"`, and `callosum.device_removal_cancel`) asks the person to verify it's them, because it keeps a device in the account. An app that gave up after a few seconds needs the same patience as for an approval. No member changed. |
 | `device-access-v1.6` | Saving or resetting device access asks the person to verify it's them if it turns actions back on. Preview replies add `asks` so an app can say so before saving. Give save and reset at least 300 seconds, as for an approval: the question stays open that long. |
 | Sign-ins and keys on a desktop | An already paired Alfonso can list this computer's sign-ins and keys (`connectors.list`) with the existing Credential Vault, unless that access was switched off. The paired app can also call `manage.*` when the vault supports it ([fed-wire.md](fed-wire.md)). |
@@ -6188,3 +6224,4 @@ the test-vector set that publishes them.
 | `fleet-status-for-guards-v1`, `fleet-record-status-guards/v1` | A nonce-verified `fleet-guard/v1` module may call `callosum.fleet_record_status` and `callosum.fleet_record_status_watch` for records it issued ([Status for clients](#status-for-clients), [samples](../test-vectors/fleet-status-for-guards-v1/README.md)). Another issuer's record, or one whose issuer can't be determined, is `{id, digest, known: false}` and causes no watch notice. Approvals and direct callers keep their replies byte for byte. Both operations stay never federated. |
 | `replacement/v1` | Added `callosum.replacement_read`, `callosum.replacement_watch` and `callosum.replacement_keep` ([Whether this computer was replaced](#whether-this-computer-was-replaced), [samples](../test-vectors/replacement-v1/README.md)): a removed computer that learned it was replaced by another of its computers serves and keeps that state locally, never federated. |
 | `account-devices/v1` | Added the local direct-only `callosum.account_devices_read` query ([The account's devices](#the-accounts-devices-callosumaccount_devices_read), [samples](../test-vectors/account-devices-v1/README.md)). |
+| `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |

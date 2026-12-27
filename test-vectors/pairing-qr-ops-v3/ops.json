@@ -68,6 +68,14 @@
       "outcome": {
         "error": {
           "code": "fed_pairing_not_pending",
+          "detail": {
+            "causes": [
+              {
+                "code": "pairing_over",
+                "group": "other"
+              }
+            ]
+          },
           "message": "QR window has already ended"
         }
       },
@@ -97,6 +105,14 @@
       "outcome": {
         "error": {
           "code": "fed_pairing_not_found",
+          "detail": {
+            "causes": [
+              {
+                "code": "pairing_over",
+                "group": "other"
+              }
+            ]
+          },
           "message": "QR window not found"
         }
       },
@@ -128,6 +144,14 @@
       "outcome": {
         "error": {
           "code": "fed_not_authorized",
+          "detail": {
+            "causes": [
+              {
+                "code": "not_from_this_program",
+                "group": "permission"
+              }
+            ]
+          },
           "message": "QR pairing requires a direct caller"
         }
       },
