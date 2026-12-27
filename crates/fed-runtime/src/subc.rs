@@ -6842,10 +6842,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!(
             "fed-catalog-connect-timeout-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            rand::random::<u64>()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let connection_path = dir.join("connection.json");

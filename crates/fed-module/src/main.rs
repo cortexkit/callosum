@@ -5469,7 +5469,10 @@ mod tests {
         async fn handler_serves_vendored_consent_request() {
             let cingulate = Arc::new(Cingulate::default());
             let handler = handler(Arc::clone(&cingulate), true, true);
-            assert_eq!(handler.control_ops(), [CONSENT_V1, "consent.waits/v1"]);
+            assert_eq!(
+                handler.control_ops(),
+                [CONSENT_V1, "consent.waits/v1", "consent.strict/v1"]
+            );
             let request = request();
             assert!(request.is_consistent());
             let reply = handler
@@ -5495,7 +5498,10 @@ mod tests {
         #[tokio::test]
         async fn unadvertised_and_unknown_control_ops_are_refused() {
             let production = test_handler();
-            assert_eq!(production.control_ops(), [CONSENT_V1, "consent.waits/v1"]);
+            assert_eq!(
+                production.control_ops(),
+                [CONSENT_V1, "consent.waits/v1", "consent.strict/v1"]
+            );
             let cingulate = Arc::new(Cingulate::default());
             for served in [false, true] {
                 let handler = handler(Arc::clone(&cingulate), true, served);

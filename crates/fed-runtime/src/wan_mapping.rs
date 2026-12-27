@@ -4890,10 +4890,7 @@ mod tests {
     }
 
     fn temp_store(tag: &str) -> (std::path::PathBuf, Arc<FedStore>) {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let unique = rand::random::<u64>();
         let dir = std::env::temp_dir().join(format!(
             "fed-wan-mapping-{tag}-{}-{unique}",
             std::process::id()

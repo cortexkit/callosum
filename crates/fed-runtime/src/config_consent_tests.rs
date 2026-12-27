@@ -2485,7 +2485,7 @@ async fn open_requests_are_capped() {
 fn consent_v1_is_advertised_now_that_the_round_readers_shipped() {
     assert_eq!(
         extra_control_ops(CONSENT_V1_SERVED),
-        ["consent/v1", "consent.waits/v1"]
+        ["consent/v1", "consent.waits/v1", "consent.strict/v1"]
     );
     assert!(extra_control_ops(false).is_empty());
 }
