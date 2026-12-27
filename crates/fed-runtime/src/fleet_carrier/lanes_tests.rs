@@ -592,6 +592,8 @@ async fn a_guard_that_lists_them_gets_the_records_for_other_computers_after_its_
         delivered.iter().filter(|got| **got == id(record)).count()
     };
     until("the other computer's grant arrives", || count(&others) == 1).await;
+    let unknown_signers = &lanes.fixture.carrier.unknown_signers;
+    assert_eq!(unknown_signers.load(SeqCst), 1);
     until("the other guard is caught up", || {
         guarded.caught_up(OTHER_GUARD)
     })

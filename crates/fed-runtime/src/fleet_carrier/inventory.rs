@@ -47,6 +47,8 @@ struct Checked {
     removal: Option<bool>,
     /// A verified grant or revoke that names only other computers.
     for_others: bool,
+    /// Such a record whose signer's key this computer doesn't know, or not yet.
+    others_signer_unknown: bool,
     /// When a container from the future is worth checking again.
     recheck_at_ms: Option<u64>,
 }
@@ -325,6 +327,7 @@ impl FleetCarrier {
             .fleet_marks(&lease.id)
             .map_err(|error| error.to_string())?;
         let mut denies = BTreeMap::new();
+        let mut unknown_signers = 0;
         for (key, slots) in &inventory.slots {
             // A broken copy beside a genuine record hides nothing.
             if slots.iter().all(Slot::rejected) {
@@ -362,6 +365,9 @@ impl FleetCarrier {
                     continue;
                 }
                 let guard = guards.get(&record.issuer);
+                if checked.others_signer_unknown && guard.is_some_and(|guard| guard.takes_others) {
+                    unknown_signers += 1;
+                }
                 let ready = guard.filter(|guard| guard.ready && guard.kinds.contains(&record.kind));
                 let delivered =
                     |guard: &Guard| marks.delivered_to(&slot.hash) == Some(guard.token().as_str());
@@ -428,6 +434,7 @@ impl FleetCarrier {
         }
         sweep.deliveries.sort_by_key(Delivery::order);
         sweep.for_others.sort_by_key(Delivery::order);
+        self.note_unknown_signers(unknown_signers);
         Ok(sweep)
     }
 
@@ -460,6 +467,7 @@ impl FleetCarrier {
             wire: None,
             removal: None,
             for_others: false,
+            others_signer_unknown: false,
             recheck_at_ms: None,
         };
         let Some(record) = record else {
@@ -500,6 +508,7 @@ impl FleetCarrier {
             wire,
             removal,
             for_others: matches!(named, Some(Decision::Deliver(_))),
+            others_signer_unknown: matches!(named, Some(Decision::Hold(Refusal::SignerUnknown))),
             recheck_at_ms: (outcome == "issued_in_future"
                 || matches!(named, Some(Decision::Hold(Refusal::IssuedInFuture))))
             .then(|| meta.issued_at_ms.saturating_sub(CLOCK_SKEW_MS)),

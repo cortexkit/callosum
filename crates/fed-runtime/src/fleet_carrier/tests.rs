@@ -546,6 +546,7 @@ impl Fixture {
             health: Arc::default(),
             reading: Mutex::default(),
             unknown_kinds: Mutex::default(),
+            unknown_signers: Default::default(),
             outbox_unread: reading::HourlyWarning::default(),
         });
         carrier.set_fleet(Ok(Some(fleet.into())));

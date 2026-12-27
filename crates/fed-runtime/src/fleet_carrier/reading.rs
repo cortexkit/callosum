@@ -5,7 +5,7 @@
 //! lasting fault would stay hidden: the retries go on for ever and nobody sees them.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 
@@ -196,6 +196,14 @@ impl FleetCarrier {
             let id = key.split_once('.').map_or(key, |(_, id)| id);
             tracing::warn!(target: "runtime", record_id = %id,
                 "a shared permission was taken away in a form that this version can't read; no permission receiver hears that it has all changes until CortexKit is updated here");
+        }
+    }
+
+    /// Say how many permissions of other computers can't be shown here, when that changes.
+    pub(super) fn note_unknown_signers(&self, count: usize) {
+        if self.unknown_signers.swap(count, Ordering::Relaxed) != count {
+            tracing::info!(target: "runtime", count,
+                "permissions that name only other computers wait until this computer knows the key that signed them");
         }
     }
 

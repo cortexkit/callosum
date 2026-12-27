@@ -442,6 +442,8 @@ pub struct FleetCarrier {
     reading: Mutex<reading::Reading>,
     /// Kinds of records that this version doesn't know, as far as the log has named them.
     unknown_kinds: Mutex<std::collections::BTreeSet<String>>,
+    /// How many records for other computers waited for their signer's key at the last pass.
+    unknown_signers: std::sync::atomic::AtomicUsize,
     outbox_unread: reading::HourlyWarning,
     /// Passes over the records, and signature checks made in them.
     #[cfg(test)]
@@ -510,6 +512,7 @@ impl FleetCarrier {
             dropped: std::sync::atomic::AtomicU64::new(0),
             reading: Mutex::default(),
             unknown_kinds: Mutex::default(),
+            unknown_signers: Default::default(),
             outbox_unread: reading::HourlyWarning::default(),
             #[cfg(test)]
             sweeps: 0.into(),
