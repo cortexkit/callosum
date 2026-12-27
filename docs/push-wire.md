@@ -6055,6 +6055,27 @@ store upgrade (schema 78) deletes the queue with its receipts and outbox, a call
 provider is refused with `fed_peer_away` rather than queued, and callosum does
 not negotiate `deferred-v1` even when an older peer offers it.
 
+## Causes
+
+Connected Devices can include structured facts about its own refusals, so an app
+can explain what happened in the person's language. The outer error code, English
+`message`, and any `detail.reason` still mean what they did before.
+
+- For a local program's `fed:` call and for local management errors, the list is
+  `detail.causes` when Connected Devices can explain the refusal. Errors relayed
+  from other modules keep their own detail unchanged.
+- In `pairing_computer_watch`, `pairing_qr_watch`, and `remote_pairing_watch`, the
+  list is `causes` alongside the state. A QR confirmation reply that reports a
+  mismatch also puts `causes` alongside its result.
+- The health report will put `causes` beside `summary` once its protocol supports
+  that member; it is not sent by the current health report.
+
+These lists follow the [causes contract](https://github.com/cortexkit/commons/blob/HEAD/crates/cortexkit-causes/CONTRACT.md).
+Readers skip unknown members; they must not require `causes`. The catalog is
+available as `ck-callosum --causes` and as the release file `causes-callosum.json`.
+Federation between devices adds no causes to its own errors; a client library
+can explain those errors using the existing wire codes.
+
 ## Appendix: Revision history
 
 Revisions r1 to r16 cover the hosted push surface (§1 to §8) and the local
@@ -6147,3 +6168,4 @@ the test-vector set that publishes them.
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |
 | `fleet-status-for-guards-v1`, `fleet-record-status-guards/v1` | A nonce-verified `fleet-guard/v1` module may call `callosum.fleet_record_status` and `callosum.fleet_record_status_watch` for records it issued ([Status for clients](#status-for-clients), [samples](../test-vectors/fleet-status-for-guards-v1/README.md)). Another issuer's record, or one whose issuer can't be determined, is `{id, digest, known: false}` and causes no watch notice. Approvals and direct callers keep their replies byte for byte. Both operations stay never federated. |
 | `replacement/v1` | Added `callosum.replacement_read`, `callosum.replacement_watch` and `callosum.replacement_keep` ([Whether this computer was replaced](#whether-this-computer-was-replaced), [samples](../test-vectors/replacement-v1/README.md)): a removed computer that learned it was replaced by another of its computers serves and keeps that state locally, never federated. |
+| `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |
