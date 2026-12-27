@@ -179,18 +179,19 @@ fn body(row: Option<Replacement>) -> Value {
 /// The question "Verify it's you" asks before keeping this computer as a new
 /// one. The daemon refuses prompts over 200 characters, so a long name shrinks
 /// and the fixed words around it stay whole.
-pub fn question(by: Option<&str>) -> String {
+pub fn question(by: Option<&str>) -> crate::trust_confirmation::Question {
+    use crate::trust_confirmation::Question;
+    use cortexkit_causes::Value as Word;
     match by.map(fed_core::pairing::display_safe).map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
         Some(name) => fit_prompt(&[&name], |names| {
-            format!(
-                "Keep this computer as a new one? The Fonsos and sign-ins that {} took over stay there.",
-                names[0]
-            )
+            let name = &names[0];
+            Question::new("keep_replaced_computer",
+                format!("Keep this computer as a new one? The Fonsos and sign-ins that {name} took over stay there."),
+                [("identity", Word::choice("named")), ("target", Word::name(name))])
         }),
-        None => {
-            "Keep this computer as a new one? The Fonsos and sign-ins that your other computer took over stay there."
-                .to_owned()
-        }
+        None => Question::new("keep_replaced_computer",
+            "Keep this computer as a new one? The Fonsos and sign-ins that your other computer took over stay there.",
+            [("identity", Word::choice("unnamed"))]),
     }
 }
 
@@ -329,7 +330,11 @@ pub async fn handle_keep(
         |question| async move {
             let handle = handle.ok_or(OperatorConfirmError::PresenceUnavailable)?;
             handle
-                .confirm_operation(&question, &route, crate::REPLACEMENT_KEEP_OPERATION)
+                .confirm_operation(
+                    question.english(),
+                    &route,
+                    crate::REPLACEMENT_KEEP_OPERATION,
+                )
                 .await
         },
         ctx.cancelled(),
@@ -345,7 +350,7 @@ pub(crate) async fn serve_keep<F, Fut, C>(
     cancelled: C,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: Future<Output = Result<(), OperatorConfirmError>>,
     C: Future<Output = ()>,
 {

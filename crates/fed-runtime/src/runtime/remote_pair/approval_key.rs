@@ -112,6 +112,14 @@ fn unknown() -> HandlerOutcome {
     )
 }
 
+pub(crate) fn remote_approval_question(name: &str) -> trust_confirmation::Question {
+    trust_confirmation::Question::new(
+        "allow_alfonso_to_answer_approvals",
+        format!("Let Alfonso on this computer answer approvals from \"{name}\"?"),
+        [("target", cortexkit_causes::Value::name(name))],
+    )
+}
+
 pub async fn handle_approval_key_confirm(
     hub: Option<&Arc<RemotePairHub>>,
     app_route: Option<CancellationToken>,
@@ -130,7 +138,7 @@ pub async fn handle_approval_key_confirm(
                 return Err(OperatorConfirmError::OperationInvalid);
             };
             handle
-                .confirm_enrollment(&summary, &ctx.route_handle())
+                .confirm_enrollment(summary.english(), &ctx.route_handle())
                 .await
         },
         ctx.cancelled(),
@@ -147,7 +155,7 @@ pub(crate) async fn confirm<F, Fut>(
     ended: impl std::future::Future<Output = ()>,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
     let app_route = match trust_confirmation::trusted_desktop_route(app_route) {
@@ -236,7 +244,7 @@ where
         key_fingerprint(key.as_bytes()),
     ])
     .to_string();
-    let summary = format!("Let Alfonso on this computer answer approvals from \"{name}\"?");
+    let summary = remote_approval_question(&name);
     let started = Instant::now();
     let mut queued = false;
     let cancelled = |queued, message| {

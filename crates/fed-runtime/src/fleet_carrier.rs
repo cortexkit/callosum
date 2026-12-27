@@ -11,6 +11,8 @@ mod protocol;
 mod publish;
 mod reading;
 mod returned_card;
+#[cfg(test)]
+pub(crate) use returned_card::command_question;
 mod service_reads;
 mod settings;
 mod status;

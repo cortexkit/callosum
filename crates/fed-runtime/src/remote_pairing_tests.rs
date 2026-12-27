@@ -314,12 +314,12 @@ fn questions_name_the_device_and_only_what_is_new() {
         (may(true, false, true), may(true, true, true), "add new desktops to this computer? They can then confirm things here."),
     ] {
         assert_eq!(
-            permission_question(Some("server"), key, before, after),
+            permission_question(Some("server"), key, before, after).english(),
             format!("May \"server\" (80b4 6baa) {expected}")
         );
     }
     assert_eq!(
-        vault_hold_question(Some("Studio"), key),
+        vault_hold_question(Some("Studio"), key).english(),
         "Allow \"Studio\" (80b4 6baa) to use sign-ins and keys here?"
     );
 
@@ -329,6 +329,7 @@ fn questions_name_the_device_and_only_what_is_new() {
         permission_question(Some(&long), key, none, may(true, true, true)),
         vault_hold_question(Some(&long), key),
     ] {
+        let question = question.english();
         assert_eq!(
             question.chars().count(),
             crate::trust_confirmation::MAX_PROMPT_CHARS
@@ -337,11 +338,11 @@ fn questions_name_the_device_and_only_what_is_new() {
     }
 
     assert_eq!(
-        permission_question(None, key, none, may(true, true, true)),
+        permission_question(None, key, none, may(true, true, true)).english(),
         "May the computer with key 80b46baa confirm new phones and desktops for this computer? They can then confirm things here. And add other computers? They share like one you pair by hand."
     );
     assert_eq!(
-        vault_hold_question(None, key),
+        vault_hold_question(None, key).english(),
         "Allow the device with key 80b46baa to use sign-ins and keys here?"
     );
 }

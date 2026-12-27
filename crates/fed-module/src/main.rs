@@ -2782,7 +2782,7 @@ impl ModuleHandler for FedModuleHandler {
                     app_route.map(|ended| {
                         fed_module::kept_yes::AppRoute::new((route.channel, route.epoch), ended)
                     }),
-                    |summary| async move { handle.confirm_enrollment(&summary, &route).await },
+                    |summary| async move { handle.confirm_enrollment(summary.english(), &route).await },
                     ctx.cancelled(),
                 )
                 .await
@@ -3051,7 +3051,9 @@ impl ModuleHandler for FedModuleHandler {
                     &request.value,
                     |summary| async move {
                         match self.state.module_handle.get() {
-                            Some(handle) => handle.confirm_enrollment(&summary, &route).await,
+                            Some(handle) => {
+                                handle.confirm_enrollment(summary.english(), &route).await
+                            }
                             None => Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable),
                         }
                     },
@@ -3074,7 +3076,7 @@ impl ModuleHandler for FedModuleHandler {
                             _ = ctx.cancelled() => {
                                 Err(subc_client_rs::OperatorConfirmError::OperationInvalid)
                             }
-                            answer = handle.confirm_enrollment(&summary, &route) => answer,
+                            answer = handle.confirm_enrollment(summary.english(), &route) => answer,
                         }
                     },
                 )
@@ -3099,7 +3101,9 @@ impl ModuleHandler for FedModuleHandler {
                     &request.value,
                     |summary| async move {
                         match self.state.module_handle.get() {
-                            Some(handle) => handle.confirm_enrollment(&summary, &route).await,
+                            Some(handle) => {
+                                handle.confirm_enrollment(summary.english(), &route).await
+                            }
                             None => Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable),
                         }
                     },

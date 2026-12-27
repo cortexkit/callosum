@@ -52,7 +52,61 @@ struct Outgoing {
 
 pub(crate) struct Answer {
     pub ended: CancellationToken,
-    pub summary: String,
+    pub summary: crate::trust_confirmation::Question,
+}
+
+fn pairing_question(
+    class: Class,
+    device: &str,
+    target: &str,
+    platform: &str,
+    key: &str,
+    code: &str,
+) -> crate::trust_confirmation::Question {
+    use cortexkit_causes::Value as Word;
+    let (category, vault) = match class {
+        Class::Phone => (
+            "standard phone access",
+            "To use sign-ins and keys, it needs a confirmation on",
+        ),
+        Class::App => (
+            // The target may already have allowed sign-ins and keys for this app.
+            "standard desktop app access",
+            "To use sign-ins and keys, it may need a confirmation on",
+        ),
+    };
+    crate::trust_confirmation::fit_prompt(&[device, target], |names| {
+        let (device, target) = (&names[0], &names[1]);
+        crate::trust_confirmation::Question::new("confirm_pairing_with_other_computer",
+            format!("Does \"{device}\" ({platform}, key {key}) show {code}? Pair it with \"{target}\" with {target}'s {category}? {vault} \"{target}\"."), [
+                ("device", Word::name(device)), ("target", Word::name(target)),
+                ("platform", Word::choice(if platform == "unknown platform" { "unknown" } else { platform })),
+                ("key", Word::name(key)), ("digits", Word::name(code)), ("class", Word::choice(class.as_str())),
+            ])
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn question_samples(long: &str) -> Vec<crate::trust_confirmation::Question> {
+    [
+        "ios",
+        "android",
+        "macos",
+        "windows",
+        "linux",
+        "unknown platform",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, platform)| {
+        let (class, name) = if i < 2 {
+            (Class::Phone, "Handset")
+        } else {
+            (Class::App, long)
+        };
+        pairing_question(class, name, "Studio", platform, "ab12cd34", "012 345")
+    })
+    .collect()
 }
 
 impl Confirmer {
@@ -304,32 +358,13 @@ impl Confirmer {
             .filter(|_| !attempt.answering)
             .ok_or("fed_pairing_not_pending")?;
         attempt.answering = true;
-        let (category, vault) = match attempt.class {
-            Class::Phone => (
-                "standard phone access",
-                "To use sign-ins and keys, it needs a confirmation on",
-            ),
-            Class::App => (
-                // The target may have allowed its sign-ins and keys for this
-                // app when the two computers paired. It doesn't tell this
-                // computer, so the text must be true in both cases.
-                "standard desktop app access",
-                "To use sign-ins and keys, it may need a confirmation on",
-            ),
-        };
-        // The names are shortened if the prompt would exceed the daemon's
-        // limit; the key, code and access stay whole.
-        let (platform, key, code) = (
+        let summary = pairing_question(
+            attempt.class,
+            &attempt.device_name,
+            &attempt.target_name,
             attempt.device_platform,
             &attempt.device_key.fingerprint()[..8],
-            code.render(),
-        );
-        let summary = crate::trust_confirmation::fit_prompt(
-            &[&attempt.device_name, &attempt.target_name],
-            |names| {
-                let (device, target) = (&names[0], &names[1]);
-                format!("Does \"{device}\" ({platform}, key {key}) show {code}? Pair it with \"{target}\" with {target}'s {category}? {vault} \"{target}\".")
-            },
+            &code.render(),
         );
         Ok(Answer {
             ended: attempt.prompt_ended.clone(),

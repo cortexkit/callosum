@@ -204,7 +204,7 @@ pub async fn set(
         tokio::select! {
             biased;
             _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-            answer = handle.confirm_enrollment(&summary, &route) => answer,
+            answer = handle.confirm_enrollment(summary.english(), &route) => answer,
         }
     })
     .await
@@ -217,7 +217,7 @@ pub(crate) async fn set_with<F, Fut>(
     confirm: F,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(crate::trust_confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
     if let Err(refusal) = authorize(caller, true) {
@@ -314,19 +314,35 @@ where
     if !runtime.access_settings().confirm_hub_change {
         return runtime.hub_commit(target).await;
     }
-    let summary = if target.fingerprint.is_none() {
-        "Stop using a hub for your computers?".into()
-    } else {
-        format!(
-            "Make \"{}\" the hub for all your computers?",
-            fed_core::pairing::display_safe(&target.name)
-        )
-    };
+    let summary = hub_question(target.fingerprint.as_ref().map(|_| target.name.as_str()));
     let answer = crate::sharing::direct_confirmation(confirm(summary).await);
     if let Err(refusal) = answer {
         return crate::trust_confirmation::refused(&refusal, "The hub is unchanged.");
     }
     runtime.hub_commit(target).await
+}
+
+pub(crate) fn hub_question(name: Option<&str>) -> crate::trust_confirmation::Question {
+    use crate::trust_confirmation::Question;
+    use cortexkit_causes::Value as Word;
+    match name {
+        Some(name) => {
+            let name = fed_core::pairing::display_safe(name);
+            Question::new(
+                "choose_computer_hub",
+                format!("Make \"{name}\" the hub for all your computers?"),
+                [
+                    ("choice", Word::choice("set")),
+                    ("target", Word::name(name)),
+                ],
+            )
+        }
+        None => Question::new(
+            "choose_computer_hub",
+            "Stop using a hub for your computers?",
+            [("choice", Word::choice("clear"))],
+        ),
+    }
 }
 
 #[cfg(test)]

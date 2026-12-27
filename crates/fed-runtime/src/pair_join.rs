@@ -73,6 +73,10 @@ pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
 
 const ACCEPT_NEW_KEY_PROMPT: &str = "Accept the new signing key of your CortexKit account on this computer? Say yes only if CortexKit support asked you to. Otherwise somebody may be pretending to be the account service.";
 
+pub(crate) fn accept_new_key_question() -> confirmation::Question {
+    confirmation::Question::new("accept_new_account_key", ACCEPT_NEW_KEY_PROMPT, [])
+}
+
 /// The vault credentials holding an account machine key are named
 /// `signing:ck-account-machine:<n>`. `ck account login` mints the next number when the
 /// account replaces a computer's key and keeps the old one, so the caller names the current
@@ -1276,7 +1280,7 @@ pub async fn accept_new_key<F, Fut>(
     operator: F,
 ) -> HandlerOutcome
 where
-    F: FnOnce(String) -> Fut,
+    F: FnOnce(confirmation::Question) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
     if let Err(refusal) = crate::device_approvals::authorize(caller) {
@@ -1322,9 +1326,10 @@ where
         {
             return confirmation::stale();
         }
+        let summary = accept_new_key_question();
         if let Err(refusal) = confirmation::authorize(
-            operator(ACCEPT_NEW_KEY_PROMPT.into()).await,
-            ACCEPT_NEW_KEY_PROMPT,
+            operator(summary.clone()).await,
+            &summary,
             binding,
             ticket.as_ref(),
         ) {

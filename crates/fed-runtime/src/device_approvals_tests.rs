@@ -272,6 +272,7 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
             Some(&Principal::Direct),
             &request(&rows()[0], true),
             |summary| {
+                let summary = summary.english();
                 assert_eq!(
                     summary,
                     "Let \"Office computer\" (macos) join your account?"
@@ -321,6 +322,7 @@ async fn a_question_with_a_long_name_fits_the_prompt() {
             Some(&Principal::Direct),
             &pair_request(&row, true),
             |summary| {
+                let summary = summary.english();
                 assert!(
                     summary.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS,
                     "{summary}"
@@ -770,6 +772,7 @@ async fn backend_case(
             Some(caller),
             &value,
             |summary| {
+                let summary = summary.english();
                 prompts.fetch_add(1, Ordering::SeqCst);
                 assert!(
                     summary.ends_with("join your account?")
@@ -965,7 +968,7 @@ async fn removal_cancellation_confirmation_matches_current_vectors() {
         case["effects"] = json!({"cloud_reads":backend.reads.load(Ordering::SeqCst),
             "cloud_writes": writes.len(), "credential_renewals":backend.renewals.load(Ordering::SeqCst),
             "operator_prompts":usize::from(summary.is_some())});
-        case["summary"] = json!(summary);
+        case["summary"] = json!(summary.as_ref().map(Question::english));
         cases.push(case);
     }
     let expected: Value = serde_json::from_str(include_str!(
@@ -1185,7 +1188,7 @@ fn self_rotation_can_be_cancelled_but_not_approved_here() {
         unreachable!()
     };
     assert_eq!(
-        keep_removal_summary(view),
+        keep_removal_summary(view).english(),
         "Leave the sign-in of \"Old computer\" (linux) as it is? Somebody asked to replace it."
     );
     assert!(

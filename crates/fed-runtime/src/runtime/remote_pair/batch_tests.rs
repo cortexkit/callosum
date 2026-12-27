@@ -42,7 +42,7 @@ async fn remote_pair_batch_prompt_names_five_computers_within_the_limit() {
         params(&d),
         false,
         |summary| {
-            *shown.lock().unwrap() = summary;
+            *shown.lock().unwrap() = summary.english().to_owned();
             std::future::ready(Err(OperatorConfirmError::Declined))
         },
         None,
@@ -72,6 +72,7 @@ async fn remote_pair_batch_prompt_adds_keys_only_to_names_used_twice() {
         .await
         .unwrap()
         .summary();
+    let summary = summary.english();
     for t in &targets[..2] {
         let entry = format!(
             "\"{}\" (key {})",
@@ -123,7 +124,7 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let d_fp = d_key.fingerprint();
     let t_fp = t_key.fingerprint();
     let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
-    assert_eq!([batch, single], [
+    assert_eq!([batch.english(), single.english()], [
         format!("Give phone \"{d_fp}\" (key {d_fp}) standard access to: \"{t_fp}\"? Each still has to confirm sign-ins and keys."),
         format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? To use sign-ins and keys, it needs a confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
     ]);
@@ -1034,14 +1035,14 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let _t = t_peer(&rig, &rig.confirmer, "Test computer").await;
     let select = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
     let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still has to confirm sign-ins and keys.", &d.control.key.fingerprint()[..8]);
-    assert_eq!(select.summary(), phone_summary);
+    assert_eq!(select.summary().english(), phone_summary);
     let (typed_code, detail) = match crate::remote_pairing_batch::open(
         &rig.hub,
         None,
         params(&d),
         false,
         |summary| {
-            assert_eq!(summary, phone_summary);
+            assert_eq!(summary.english(), phone_summary);
             std::future::ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform))
         },
         None,
@@ -1109,7 +1110,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
         params,
         true,
         |text| {
-            assert_eq!(text, summary);
+            assert_eq!(text.english(), summary);
             std::future::ready(Ok(()))
         },
         None,
@@ -1141,7 +1142,7 @@ async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
         .await
         .unwrap()
         .summary();
-    let room_for_name = 201 - sample.chars().count();
+    let room_for_name = 201 - sample.english().chars().count();
     assert!((2..wire::CONFIRMER_NAME_MAX_CHARS).contains(&room_for_name));
     let mut at_limit = t_peer(&rig, &rig.confirmer, &"é".repeat(room_for_name)).await;
     drop(first);
@@ -1151,6 +1152,7 @@ async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
         params(&d),
         false,
         |summary| {
+            let summary = summary.english();
             assert_eq!(summary.chars().count(), 200);
             assert!(summary.len() > 200);
             std::future::ready(Err(OperatorConfirmError::Declined))
@@ -1168,6 +1170,7 @@ async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
             .await
             .unwrap()
             .summary()
+            .english()
             .chars()
             .count(),
         201
@@ -1223,8 +1226,9 @@ async fn remote_pair_batch_largest_review_passes_protocol_validation() {
         .select_batch(&params, Some(CancellationToken::new()), None)
         .await
         .unwrap();
-    assert!(selection.summary().chars().count() > 200);
-    let review = selection.review();
+    assert!(selection.summary().english().chars().count() > 200);
+    let (title, sections) = selection.review();
+    let review = subc_protocol::operator_review::OperatorReview::new(title.english(), sections);
     assert_eq!(review.title, format!("Give desktop app \"{name}\" (key {}) standard access to 16 computers? Each may still have to confirm sign-ins and keys.", &device_key.fingerprint()[..8]));
     assert_eq!(
         review.sections[0].entries[1].detail.as_deref(),
@@ -1822,7 +1826,8 @@ async fn remote_pair_single_prompt_fits_the_daemon_limit() {
             &json!({"method": crate::REMOTE_PAIRING_CONFIRM_OPERATION,
                 "params": {"attempt_id": id, "decision": "confirm"}}),
             false,
-            |summary: String| {
+            |summary| {
+                let summary = summary.english().to_owned();
                 let fits = summary.chars().count() <= 200;
                 *shown.lock().unwrap() = Some(summary);
                 std::future::ready(if fits {
