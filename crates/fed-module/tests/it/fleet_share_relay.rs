@@ -588,7 +588,9 @@ async fn fleet_share_relay_vectors() {
     );
     cases.push(
         json!({"case":"prefrontal_not_running","target":caller.target,
-        "request":serde_json::from_str::<Value>(request).unwrap(),"route_open_error":refusal})
+        "request":serde_json::from_str::<Value>(request).unwrap(),
+        // The service's own refusal. Newer services also say the cause in its detail.
+        "route_open_error":{"code":refusal["code"],"message":refusal["message"]}})
         .to_string(),
     );
 
