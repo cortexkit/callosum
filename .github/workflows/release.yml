@@ -30,7 +30,7 @@ concurrency:
 env:
   # The oldest core that can run this release. Older ones can't place a program that
   # comes as a macOS app.
-  CALLOSUM_REQUIRES_CORE: '0.25.37'
+  CALLOSUM_REQUIRES_CORE: '0.25.55'
 
 jobs:
   verify:

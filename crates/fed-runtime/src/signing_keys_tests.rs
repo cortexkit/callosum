@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::*;
+use cortexkit_fed_client::cortexkit_trust::Purpose;
 
 fn samples() -> Value {
     serde_json::from_str(include_str!(
@@ -15,7 +16,7 @@ fn samples() -> Value {
 
 fn sample_root(samples: &Value) -> TrustRoot {
     let member = |name: &str| samples["trust"][name].as_str().unwrap();
-    root(Some((member("key_id"), member("public_key")))).unwrap()
+    root((member("key_id"), member("public_key")))
 }
 
 /// The key list of the account service's samples, signed by the test root.
@@ -51,14 +52,34 @@ pub(crate) fn certify(reply: &mut Value, account: &str) {
     });
 }
 
-/// A malformed root would stop the program when it starts, and the test root
-/// has a private half that everybody knows.
+/// The first list, as cortexkit.io served it on 25 December 2026.
 #[test]
-fn the_built_in_root_is_usable_and_is_not_the_test_root() {
+fn the_built_in_root_signed_cortexkits_list_and_is_not_the_test_root() {
+    let built_in = root(CORTEXKIT_ROOT);
+    let list = verify(include_bytes!("signing_keys_first_list.json"), &built_in).unwrap();
+    assert!(list.for_new(&Purpose::AccountKey, "account-key-1").is_ok());
     let test = sample_root(&samples());
-    if let Some(built_in) = root(CORTEXKIT_ROOT) {
-        assert_ne!(built_in.public_key, test.public_key);
-        assert!(!built_in.key_id.contains("test"));
+    assert_ne!(built_in.public_key, test.public_key);
+    assert!(verify(include_bytes!("signing_keys_first_list.json"), &test).is_err());
+}
+
+#[test]
+fn only_cortexkits_own_service_has_to_prove_the_accounts_key() {
+    for url in [
+        crate::settings::SERVICE_URL,
+        "wss://RDV.cortexkit.io:443/v1/ws",
+        "wss://rdv.cortexkit.io./v1/ws",
+        // Without TLS it needs the proof even more.
+        "ws://rdv.cortexkit.io/v1/ws",
+    ] {
+        assert!(is_cortexkit(url), "{url}");
+    }
+    for url in [
+        "ws://127.0.0.1:8080/v1/ws",
+        "wss://rdv.example/v1/ws",
+        "wss://rdv.cortexkit.io.example/v1/ws",
+    ] {
+        assert!(!is_cortexkit(url), "{url}");
     }
 }
 

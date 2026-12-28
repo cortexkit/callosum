@@ -14,34 +14,45 @@ use subc_client_rs::{
 };
 
 /// The ID and the public half (64 lowercase hex characters) of CortexKit's
-/// production root key, or `None` as long as there is no such key.
-///
-/// While it is `None`, joining an account works without the proof. With a key
-/// here, no computer joins without it. So fill it in only when the account
-/// service sends the certificates and the CortexKit service of the same release
-/// answers `trust.keys_get`. A test root must never stand here.
-const CORTEXKIT_ROOT: Option<(&str, &str)> = None;
+/// production root key, the same one as in the CortexKit service. A test root
+/// must never stand here.
+const CORTEXKIT_ROOT: (&str, &str) = (
+    "fleet-root-1",
+    "b55bb510e0e1b51dd5d28d1e0d9b2770d59b35daea641fb52e3cd90cb39742db",
+);
 
 /// `detail.reason` when an account's signing key isn't proven.
 pub const UNPROVEN: &str = "account_key_unproven";
 /// What the person reads then.
 pub const UNPROVEN_MESSAGE: &str = "This device couldn't check that the answer really came from CortexKit. Nothing was saved. If you're in a company network, try again from another one.";
 
-/// The list that a join checks the account's key with, if this program has a root key.
-pub fn production(service: ModuleHandle) -> Option<Arc<dyn SigningKeyList>> {
-    let root = root(CORTEXKIT_ROOT)?;
-    Some(Arc::new(ServiceKeyList { service, root }))
+/// The list that a join checks the account's key with: no computer joins an account
+/// of CortexKit's own service without that proof. Another service, such as one for tests, can't
+/// have certificates under CortexKit's root key, so joining there works without it.
+pub fn production(service: ModuleHandle, control_url: &str) -> Option<Arc<dyn SigningKeyList>> {
+    is_cortexkit(control_url).then(|| {
+        Arc::new(ServiceKeyList {
+            service,
+            root: root(CORTEXKIT_ROOT),
+        }) as Arc<dyn SigningKeyList>
+    })
 }
 
-fn root(configured: Option<(&str, &str)>) -> Option<TrustRoot> {
-    configured.map(|(key_id, public_key)| {
-        let mut bytes = [0; 32];
-        hex::decode_to_slice(public_key, &mut bytes).expect("the root key is 64 hex characters");
-        TrustRoot {
-            key_id: key_id.into(),
-            public_key: VerifyingKey::from_bytes(&bytes).expect("the root key is a valid key"),
-        }
-    })
+fn is_cortexkit(control_url: &str) -> bool {
+    let host = |url| {
+        let url = reqwest::Url::parse(url).ok()?;
+        Some(url.host_str()?.trim_end_matches('.').to_owned())
+    };
+    host(control_url) == host(crate::settings::SERVICE_URL)
+}
+
+fn root((key_id, public_key): (&str, &str)) -> TrustRoot {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(public_key, &mut bytes).expect("the root key is 64 hex characters");
+    TrustRoot {
+        key_id: key_id.into(),
+        public_key: VerifyingKey::from_bytes(&bytes).expect("the root key is a valid key"),
+    }
 }
 
 #[async_trait]

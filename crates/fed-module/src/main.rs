@@ -1216,7 +1216,9 @@ async fn run_module(
                     .module_handle
                     .get()
                     .cloned()
-                    .and_then(fed_module::signing_keys::production),
+                    .and_then(|service| {
+                        fed_module::signing_keys::production(service, &config.control_url)
+                    }),
             );
             let _ = handler_state.secret_commands.set(Arc::new(context));
         }

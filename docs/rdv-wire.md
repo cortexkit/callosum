@@ -466,6 +466,12 @@ checks the certificate as well. Renewal carries no key and needs none.
 A program for a test service carries the root of the test service. Test and production
 roots, lists and certificates never mix.
 
+Connected Devices sends the header and checks the certificate from 0.1.10 on, whenever its
+service address is `rdv.cortexkit.io`. Its program has no root for any other service, so a
+`control_url` of another host joins without the proof. It gets the list from the CortexKit
+service of its computer (`trust.keys_get`, core 0.25.55 or newer), which brings a first list
+along, and checks the root's signature itself.
+
 A repair in which a person hands over the key by hand (`ck callosum login`) isn't a reply
 of the service and carries no certificate.
 
