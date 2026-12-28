@@ -181,6 +181,7 @@ impl EnrollmentClient {
             tracing::warn!(%reason, "refused an enrollment whose account key isn't proven");
             return Err(EnrollmentError::AccountKeyUnproven(reason));
         }
+        tracing::info!("the account's signing key is proven by CortexKit's certificate");
         Ok(reply.reply)
     }
 }
