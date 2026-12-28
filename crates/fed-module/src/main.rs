@@ -201,28 +201,35 @@ fn main() -> ExitCode {
     )) {
         Ok(Stop::Closed(end)) => {
             finish_registration_teardown(_log_handle, &registration_teardown);
+            runtime.shutdown_timeout(BLOCKING_WORK_AT_EXIT);
             match end {
                 ConnectionEnd::Goodbye | ConnectionEnd::Closed => ExitCode::SUCCESS,
                 _ => ExitCode::FAILURE,
             }
         }
         Ok(Stop::Signalled) => {
-            // The teardown has run and been logged. Drop the runtime and the
+            // The teardown has run and been logged. End the runtime and the
             // logger so everything is flushed, then die of SIGTERM the way
             // the process would have without a handler. The supervisor reads
             // a clean exit as a deliberate stop and does not respawn; a
             // signal death it treats as a crash and restarts. Exiting 0 here
             // turned an operator's `kill -TERM` into a module left stopped.
-            drop(runtime);
+            runtime.shutdown_timeout(BLOCKING_WORK_AT_EXIT);
             drop(_log_handle);
             die_of_sigterm()
         }
         Err(e) => {
             eprintln!("ck-callosum: {e}");
+            runtime.shutdown_timeout(BLOCKING_WORK_AT_EXIT);
             ExitCode::FAILURE
         }
     }
 }
+
+/// How long the process still waits for blocking work after the teardown. Dropping the runtime
+/// instead waits for it without a limit, and one call that hangs, such as a name lookup, then
+/// keeps the process alive until the supervisor kills it.
+const BLOCKING_WORK_AT_EXIT: Duration = Duration::from_secs(5);
 
 fn finish_registration_teardown(
     log_handle: Option<cortexkit_log::Handle>,
