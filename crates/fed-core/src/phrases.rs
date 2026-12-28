@@ -3,8 +3,8 @@
 
 use cortexkit_causes::{StaticPhraseDefinition as Phrase, StaticValueSpec as Spec, ValueType};
 
-/// A `names` value in English, as the apps' shared texts write it. `total` counts the names
-/// that aren't shown, too.
+/// Joins the shown names in English: "a, b and c", or "a, b and 3 more" if `total` is larger.
+/// The apps join them in the same way, and compare their English sentence with ours.
 pub fn english_names(shown: &[String], total: usize) -> String {
     match (shown, total.saturating_sub(shown.len())) {
         ([first @ .., last], 0) if !first.is_empty() => format!("{} and {last}", first.join(", ")),

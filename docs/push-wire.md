@@ -3298,14 +3298,15 @@ Samples: [`account-devices-v1`](../test-vectors/account-devices-v1/README.md).
 ### What the CortexKit service hears about them: `restore.computers_seen`
 
 A restore onto a new computer asks the person once, and that question can name the lost
-computer and remove it from the account. The plan behind it comes from `ck`, and any
-program of the same user can write one. So the CortexKit service takes neither the name
+computer and remove it from the account. The plan behind it comes from the `ck`
+program, and any other program of the same user can write one. So the CortexKit service takes neither the name
 nor the entry to remove from the plan alone: it compares both with what Connected Devices
 tells it over its own registered connection.
 
 - The report has the `account_id` and all computers of the account, each with
   `account_device`, `fingerprint` and `name`. A computer is an entry whose signed row
-  advertises `fed-serve`, and this one. `name` is absent if the account has none that can
+  advertises `fed-serve`, which a device does if others can connect to it (a phone
+  doesn't), and this one. `name` is absent if the account has none that can
   be shown. The entry whose key this computer holds now has `this_computer: true`; the
   service never removes that one, even if a lost data folder left a second entry of the
   same computer.

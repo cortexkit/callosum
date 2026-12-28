@@ -1,6 +1,7 @@
 //! Calls to the CortexKit service of this computer that need its registered
 //! module connection.
 
+use fed_module::replacement::{CopyService, CopyServiceError};
 use fed_runtime::restore_status::{RestoreService, ServiceError, StatusStream};
 use serde_json::Value;
 use subc_client_rs::{ModuleHandle, ScopeCallError};
@@ -54,6 +55,31 @@ impl RestoreService for LocalService {
     }
 }
 
+fn copy_error(error: ScopeCallError) -> CopyServiceError {
+    if error.code() == Some(subc_control::machine::MACHINE_STATE_CHANGED) {
+        CopyServiceError::Superseded
+    } else {
+        CopyServiceError::Unanswered(error.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl CopyService for LocalService {
+    async fn replaced(&self, at_ms: u64, same_key: bool) -> Result<(), CopyServiceError> {
+        self.0
+            .machine_replaced(at_ms, same_key)
+            .await
+            .map_err(copy_error)
+    }
+
+    async fn account_told(&self, counts_since_ms: u64) -> Result<(), CopyServiceError> {
+        self.0
+            .machine_account_told(counts_since_ms)
+            .await
+            .map_err(copy_error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -85,5 +111,16 @@ mod tests {
         };
         assert_eq!((code.as_str(), message.as_str()), ("run_unknown", "text"));
         assert_eq!(detail.unwrap()["reason"], "x");
+    }
+
+    #[test]
+    fn only_a_newer_decision_ends_the_report() {
+        assert!(matches!(
+            copy_error(refused(subc_control::machine::MACHINE_STATE_CHANGED)),
+            CopyServiceError::Superseded
+        ));
+        for error in [refused("machine_unavailable"), ScopeCallError::Timeout] {
+            assert!(matches!(copy_error(error), CopyServiceError::Unanswered(_)));
+        }
     }
 }
