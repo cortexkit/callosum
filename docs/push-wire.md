@@ -3302,6 +3302,7 @@ computer and remove it from the account. The plan behind it comes from the `ck`
 program, and any other program of the same user can write one. So the CortexKit service takes neither the name
 nor the entry to remove from the plan alone: it compares both with what Connected Devices
 tells it over its own registered connection.
+Connected Devices does so from 0.1.10 on, and the service listens from core 0.25.56 on.
 
 - The report has the `account_id` and all computers of the account, each with
   `account_device`, `fingerprint` and `name`. A computer is an entry whose signed row
