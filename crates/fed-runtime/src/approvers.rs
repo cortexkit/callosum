@@ -690,10 +690,18 @@ impl Approvers {
         let file = self.local.file();
         let mut file_changes = file.as_ref().map(|file| file.changes());
         let mut changes = self.local.changes();
+        let mut pairing_revision = *changes.borrow_and_update();
         let mut registrations = self.registrations.clone();
         let mut logged = None;
         loop {
-            changes.mark_unchanged();
+            // A pairing and its removal can both finish between reads. Only
+            // the service still knows it reserved the device's first key. Check the revision even
+            // when a concurrent offer or timer won the wake-up below.
+            let current = *changes.borrow_and_update();
+            if current != pairing_revision {
+                self.state.lock().await.view = None;
+                pairing_revision = current;
+            }
             registrations.mark_unchanged();
             if let Some(changes) = &mut file_changes {
                 changes.mark_unchanged();

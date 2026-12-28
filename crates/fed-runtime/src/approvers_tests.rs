@@ -516,17 +516,38 @@ async fn an_offer_takes_over_first_and_no_registration_offers_a_stored_key() {
     // The service lost its list, and only the store names the keys.
     rig.kept().keys.clear();
     let (_task, _, _) = rig.run();
-    for registration in 2..=3 {
+    for registration in [2, 4] {
         rig.reconnect();
         until("a take-over", || rig.service.take_overs() == registration).await;
         rig.store.change(|_| {});
-        a_while().await;
+        until("a fresh list", || {
+            rig.service.take_overs() == registration + 1
+        })
+        .await;
     }
     assert_eq!(rig.service.offers().len(), 3);
     assert_eq!(rig.service.ends(), []);
     // The device registers again, which is a live input.
     assert_eq!(rig.offer(&first).await, Ok(ListedState::Waits));
-    assert_eq!(rig.service.take_overs(), 3);
+    assert_eq!(rig.service.take_overs(), 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pairing_and_removal_between_reads_closes_the_unseen_place() {
+    let rig = Rig::new(Here::default());
+    let (_task, _, _) = rig.run();
+    until("initial list", || rig.service.take_overs() == 1).await;
+    let device = peer().to_hex();
+    rig.kept().open.push(device.clone());
+    rig.store.change(|_| {});
+    until("place closed", || rig.kept().open.is_empty()).await;
+    assert_eq!(rig.service.ends(), [EndWhat::DeviceKey(device)]);
+    tokio::time::sleep(BACKSTOP * 2).await;
+    assert_eq!(
+        rig.service.take_overs(),
+        2,
+        "the timer must not poll the service"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -597,7 +618,7 @@ async fn only_what_is_not_paired_any_more_is_ended() {
     for device in [waiting, pairing] {
         assert!(last.contains(&EndWhat::DeviceKey(device.to_hex())));
     }
-    assert_eq!(rig.service.take_overs(), 1);
+    assert_eq!(rig.service.take_overs(), 2);
     let mut open: Vec<_> = [repaired, again, computer].map(|p| p.to_hex()).into();
     open.sort();
     rig.kept().open.sort();
