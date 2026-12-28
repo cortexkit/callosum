@@ -58,6 +58,69 @@ pub(crate) fn attention_with_body(text: &str, key: String, body: &str) -> Value 
     params
 }
 
+/// The service keeps this receipt until we confirm an accepted post. A retry,
+/// even after a crash, must not ring again or revive a dismissed notice.
+pub async fn announce_approvers(
+    service: &dyn ModuleService,
+    receipt: &subc_protocol::approver::TakenOverNotice,
+) -> bool {
+    use sha2::{Digest, Sha256};
+    let count = receipt.names.len();
+    if !(1..=subc_protocol::approver::KEYS_MAX).contains(&count) || receipt.id.is_empty() {
+        return false;
+    }
+    let names: Vec<_> = receipt
+        .names
+        .iter()
+        .map(|name| {
+            let safe = fed_core::pairing::display_safe(name);
+            if safe.trim().is_empty() {
+                "Unnamed device".to_owned()
+            } else {
+                safe
+            }
+        })
+        .collect();
+    let title = format!(
+        "{} can approve settings on this computer.",
+        names.join(", ")
+    );
+    let id = format!(
+        "approvers-{}",
+        hex::encode(Sha256::digest(receipt.id.as_bytes()))
+    );
+    let mut params = json!({"severity":"attention", "client_id":id});
+    if title.chars().count() <= MAX_TITLE {
+        params["title"] = json!(title);
+    } else {
+        // Reserve one line per device, even when all 64 names are long.
+        let mut lengths: Vec<_> = names.iter().map(|name| name.chars().count()).collect();
+        let mut total = lengths.iter().sum::<usize>() + count - 1;
+        while total > 2_000 {
+            let longest = lengths.iter_mut().max().expect("nonempty device list");
+            *longest -= 1;
+            total -= 1;
+        }
+        let lines: Vec<_> = names
+            .into_iter()
+            .zip(lengths)
+            .map(|(name, limit)| {
+                if name.chars().count() > limit {
+                    name.chars().take(limit - 1).chain(['…']).collect()
+                } else {
+                    name
+                }
+            })
+            .collect();
+        params["title"] = json!("Devices that can approve settings on this computer");
+        params["body"] = json!(lines.join("\n"));
+    }
+    service
+        .call("notice.post", params, POST_TIMEOUT)
+        .await
+        .is_ok()
+}
+
 /// Wait after a failed post until another one may succeed: when Agent Coordination appears
 /// among the modules, else 30 seconds.
 pub(crate) async fn before_trying_again(registration: &mut Registration) {
@@ -208,6 +271,34 @@ mod tests {
             }
             self.taken.lock().unwrap().push(params);
             Ok(json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn takeover_names_every_device_and_repeats_the_same_post_only_until_accepted() {
+        let module = Module::default();
+        let receipt = subc_protocol::approver::TakenOverNotice::new(
+            "one".into(),
+            (0..64)
+                .map(|i| format!("{i}: {}", "ü".repeat(60)))
+                .collect(),
+        );
+        assert!(!announce_approvers(&module, &receipt).await);
+        module.up.store(true, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..2 {
+            assert!(announce_approvers(&module, &receipt).await);
+        }
+        let posts = module.taken.lock().unwrap();
+        assert_eq!(posts[0], posts[1]);
+        assert!(posts[0]["client_id"]
+            .as_str()
+            .unwrap()
+            .starts_with("approvers-"));
+        let body = posts[0]["body"].as_str().unwrap();
+        assert!(body.chars().count() <= 2_000);
+        assert_eq!(body.lines().count(), 64);
+        for (i, line) in body.lines().enumerate() {
+            assert!(line.starts_with(&format!("{i}: ")) && line.ends_with('…'));
         }
     }
 
