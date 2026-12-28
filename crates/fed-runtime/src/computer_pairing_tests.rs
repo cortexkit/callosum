@@ -1428,6 +1428,11 @@ async fn alfonso_allows_introductions_case() -> Case {
             tokio_util::sync::CancellationToken::new(),
         )),
         |summary| {
+            crate::trust_confirmation::test_support::assert_pairing_enrollment(
+                &summary,
+                available(),
+                &["computer"],
+            );
             shown = summary.english().to_owned();
             std::future::ready(Ok(()))
         },
@@ -2382,7 +2387,11 @@ async fn confirm_outcome_for(
 #[tokio::test]
 async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
     let longest = "n".repeat(256);
-    for name in ["Office MacBook Pro (Work)", longest.as_str()] {
+    for (name, introductions, may_add, also) in [
+        ("Office MacBook Pro (Work)", false, &["phone", "app"][..], "add your phones and Alfonso, to use sign-ins and keys and confirm things here"),
+        (longest.as_str(), false, &["phone", "app"][..], "add your phones and Alfonso, to use sign-ins and keys and confirm things here"),
+        (longest.as_str(), true, &["phone", "app", "computer"][..], "add computers that share like it, and phones and Alfonso to use sign-ins and keys and confirm things here"),
+    ] {
         let f = Fixture::new();
         let _pairing = synced_registry(&f);
         rusqlite::Connection::open(&f.path)
@@ -2408,9 +2417,13 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             Some(&hub),
             Some(&direct()),
             &json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION,
-                "params": {"window_id": id, "match": true, "allow_remote_pairing": true}}),
+                "params": {"window_id": id, "match": true, "allow_remote_pairing": true,
+                    "allow_introductions": introductions}}),
             None,
             |summary| {
+                crate::trust_confirmation::test_support::assert_pairing_enrollment(
+                    &summary, available(), may_add,
+                );
                 let summary = summary.english().to_owned();
                 let fits = summary.chars().count() <= 200;
                 *shown.lock().unwrap() = Some(summary);
@@ -2434,22 +2447,17 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             OperatorAnswer::Match {
                 allows: crate::store::PairingAllows {
                     remote_pairing: true,
-                    introductions: false,
+                    introductions: may_introduce,
                 },
                 ..
-            }
+            } if may_introduce == introductions
         ));
         assert!(summary.contains("082 917"), "{summary}");
         assert!(
             summary.contains(&available().fingerprint()[..4]),
             "{summary}"
         );
-        assert!(
-            summary.contains(
-                "add your phones and Alfonso, to use sign-ins and keys and confirm things here"
-            ),
-            "{summary}"
-        );
+        assert!(summary.contains(also), "{summary}");
         assert!(summary.contains(&name[..8]), "{summary}");
     }
 }
@@ -2550,6 +2558,11 @@ async fn the_confirmation_counts_the_computers_that_come_along() {
             &confirm_request(id, true),
             None,
             |summary| {
+                crate::trust_confirmation::test_support::assert_pairing_enrollment(
+                    &summary,
+                    new,
+                    &[],
+                );
                 shown = summary.english().to_owned();
                 std::future::ready(Ok(()))
             },

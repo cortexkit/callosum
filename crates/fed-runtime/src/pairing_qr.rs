@@ -931,7 +931,12 @@ impl PairingQr {
         let summary = if row.attest_target.is_some() {
             attest_prompt(&row, key)
         } else {
-            pairing_question(&row, &fingerprint)
+            let question = pairing_question(&row, &fingerprint);
+            if ticket.is_none() && matches!(row.class.as_str(), "phone" | "app") {
+                question.with_approver_pairing(key, Vec::new())
+            } else {
+                question
+            }
         };
         tokio::pin!(cancelled);
         // The prompt names this attempt, so it must not outlive it: when the
@@ -2053,6 +2058,7 @@ mod tests {
         for (class, proof, suffix) in [
             ("phone", false, "? It can then use sign-ins and keys and confirm things here."),
             ("phone", true, " (release build verified)? It can then use sign-ins and keys and confirm things here."),
+            ("app", false, "? It can then use sign-ins and keys and confirm things here."),
             ("sim", true, "?"),
         ] {
             let f = Fixture::new();
@@ -2084,13 +2090,24 @@ mod tests {
                 confirmation::a_device(class)
             );
             let result = service
-                .confirm_with(
+                .confirm_cancellable_with(
                     Some(&Principal::Direct),
                     &json!({"params":{"window_id":id, "words":WORDS}}),
                     |summary| async move {
-                        assert_eq!(summary, expected);
+                        assert_eq!(summary.english(), expected);
+                        if class == "sim" {
+                            confirmation::test_support::assert_enrollment_matches(
+                                &summary,
+                                std::convert::identity,
+                            );
+                        } else {
+                            confirmation::test_support::assert_pairing_enrollment(
+                                &summary, f.phone, &[],
+                            );
+                        }
                         Err(OperatorConfirmError::PresenceUnavailable)
                     },
+                    std::future::pending(),
                 )
                 .await;
             assert_eq!(code(result), "fed_operator_confirmation_refused");
@@ -2140,13 +2157,18 @@ mod tests {
         assert_eq!(
             code(
                 service
-                    .confirm_with(
+                    .confirm_cancellable_with(
                         Some(&Principal::Direct),
                         &json!({"params":{"window_id":id,"words":WORDS}}),
                         |summary| async move {
-                            assert_eq!(summary, expected);
+                            assert_eq!(summary.english(), expected);
+                            confirmation::test_support::assert_enrollment_matches(
+                                &summary,
+                                std::convert::identity,
+                            );
                             Err(OperatorConfirmError::Declined)
-                        }
+                        },
+                        std::future::pending(),
                     )
                     .await
             ),
@@ -2608,7 +2630,18 @@ mod tests {
         assert_eq!(
             reply(
                 service
-                    .confirm_with(Some(&Principal::Direct), &request, typed)
+                    .confirm_cancellable_with(
+                        Some(&Principal::Direct),
+                        &request,
+                        |summary| async move {
+                            confirmation::test_support::assert_enrollment_matches(
+                                &summary,
+                                std::convert::identity,
+                            );
+                            Err(OperatorConfirmError::PresenceUnsupportedPlatform)
+                        },
+                        std::future::pending(),
+                    )
                     .await
             ),
             json!({"result":"granted"})
@@ -2689,6 +2722,8 @@ mod tests {
         assert_eq!(requests.len(), 1, "exactly one operator prompt");
         assert_eq!(requests[0].kind, Some(OperatorConfirmKind::Enrollment));
         assert_eq!(requests[0].operation, None);
+        assert_eq!(requests[0].approver_pairing, None);
+        assert_eq!(requests[0].approver_key, None);
         assert_eq!((requests[0].route_channel, requests[0].route_epoch), (7, 3));
         module.shutdown().await;
         assert_eq!(f.row(id).state, "granted");

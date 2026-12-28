@@ -41,6 +41,12 @@ async fn call(
         value,
         |summary| {
             assert_eq!(Some(summary.english()), expected_prompt);
+            let bytes = URL_SAFE_NO_PAD
+                .decode(value["params"]["public_key_b64url"].as_str().unwrap())
+                .unwrap();
+            trust_confirmation::test_support::assert_enrollment_matches(&summary, |question| {
+                question.approver_key(key_fingerprint(&bytes))
+            });
             prompted = true;
             ready(Ok(()))
         },

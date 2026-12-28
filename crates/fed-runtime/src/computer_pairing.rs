@@ -856,7 +856,17 @@ where
             },
         },
         others,
-    );
+    )
+    .with_approver_pairing(slot.window.target, {
+        let mut may_add = Vec::new();
+        if allows.remote_pairing {
+            may_add.extend(["phone".into(), "app".into()]);
+        }
+        if allows.introductions {
+            may_add.push("computer".into());
+        }
+        may_add
+    });
     tokio::pin!(cancelled);
     // The prompt names this attempt, so it must not outlive it: when the
     // attempt ends first, the prompt request is dropped unanswered.
