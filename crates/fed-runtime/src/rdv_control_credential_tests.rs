@@ -757,18 +757,30 @@ async fn unenrolled_control_wakes_on_managed_sign_in_without_waiting_for_retry()
         )
         .await;
     assert_eq!(shared.secrets().unwrap().token().unwrap(), token);
-    // The paused-clock deadline is shorter than even the first reconnect backoff.
-    let (stream, _) = timeout(Duration::from_millis(500), listener.accept())
-        .await
-        .expect("sign-in must wake the parked control client without a retry timer")
-        .unwrap();
+    // Keep virtual time still while the OS completes a real loopback connect.
+    // Otherwise Tokio can jump to a timeout before the socket is readable.
+    // A client waiting for any retry timer cannot pass this check.
+    let wall = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
+    let accept = listener.accept();
+    tokio::pin!(accept);
+    let (stream, _) = loop {
+        tokio::select! {
+            result = &mut accept => break result.unwrap(),
+            () = tokio::task::yield_now() => assert!(
+                wall.elapsed() < Duration::from_secs(30),
+                "sign-in must wake the parked control client without a retry timer"
+            ),
+        }
+    };
+    assert_eq!(started.elapsed(), Duration::ZERO);
     drop(stream);
     shared.shutdown.cancel();
     timeout(Duration::from_secs(30), task)
         .await
         .unwrap()
         .unwrap();
-    drop((context, listener, shared));
+    drop((context, shared));
     std::fs::remove_dir_all(root).ok();
 }
 
