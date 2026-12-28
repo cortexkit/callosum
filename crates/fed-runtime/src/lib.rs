@@ -88,6 +88,7 @@ pub mod admission;
 mod cause_reply;
 use fed_base::android_attest;
 use fed_base::approval_public_key;
+pub mod approvers;
 use fed_base::backoff;
 pub use fed_base::blocking;
 pub use fed_store::android_proof;
@@ -189,6 +190,7 @@ mod logger_name_tests {
     /// logger name `callosum.<target>`; `main.rs` uses the module id itself,
     /// which the logger renders as the bare root `callosum`.
     const LOGGING_FILES: &[(&str, &str, &str)] = &[
+        ("approvers.rs", include_str!("approvers.rs"), "approvers"),
         (
             "blocking.rs",
             include_str!("../../fed-base/src/blocking.rs"),

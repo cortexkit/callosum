@@ -1150,6 +1150,8 @@ fn approver_snapshot_keeps_eligible_bindings_and_the_own_key() {
         ApproverSnapshot {
             devices: Vec::new(),
             own_key: None,
+            paired: Default::default(),
+            being_paired: Default::default(),
         }
     );
     drop(store);
@@ -1323,11 +1325,12 @@ fn approver_snapshot_does_not_limit_or_coalesce_bindings() {
 #[test]
 fn approver_snapshot_fails_only_on_rows_it_must_read() {
     let dir = temp_dir("approver-snapshot-corrupt");
-    let [valid, eligible, unverified, tombstoned, computer] = devices();
+    let [valid, eligible, unverified, tombstoned, computer, unlisted] = devices();
     let store = store_with(
         &dir,
         &[
             (valid, "phone"),
+            (unlisted, "phone"),
             (eligible, "phone"),
             (unverified, "phone"),
             (tombstoned, "phone"),
@@ -1353,8 +1356,32 @@ fn approver_snapshot_fails_only_on_rows_it_must_read() {
     assert!(store.rdv_is_tombstoned(tombstoned).unwrap());
     seed_key(&store, (valid, &current_pairing(&store, valid)), 1, None);
 
+    // A device that the account stopped listing keeps its pairing.
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+                [unlisted.to_hex()],
+            )?;
+            conn.execute(
+                "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms,
+                     expires_at_ms, state, peer_pubkey_hex)
+                 VALUES (zeroblob(32), 'phone', '', 1, 2, 'pending', ?1)",
+                [unverified.to_hex()],
+            )
+        })
+        .unwrap();
+
     let readable = store.approver_snapshot().unwrap();
     assert_eq!(readable.devices.len(), 2);
+    assert_eq!(
+        readable.paired,
+        [valid, eligible, computer, unlisted]
+            .map(|peer| (peer, current_pairing(&store, peer)))
+            .into()
+    );
+    assert_eq!(readable.being_paired, [unverified].into());
     assert!(readable
         .devices
         .iter()
