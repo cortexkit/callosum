@@ -193,6 +193,7 @@ impl From<ScopeCallError> for Failure {
 /// What the service has, as far as it answered in one registration.
 struct View {
     registration: u64,
+    pairing_revision: u64,
     keys: Vec<ListedKey>,
     /// The static keys of all devices that may have an open place there: those that the
     /// service named, and those that were paired, or about to be, since then.
@@ -422,7 +423,7 @@ impl Approvers {
                     .as_ref()
                     .is_some_and(|v| v.registration == registration)
             {
-                let Ok(local) = self.read().await else {
+                let Ok((local, _)) = self.read().await else {
                     return false;
                 };
                 state.initial = Some(wire_keys(&local).iter().map(binding).collect());
@@ -565,7 +566,7 @@ impl Approvers {
         }
         loop {
             // Read again after each end, so that none acts on a pairing of some time ago.
-            let local = self.read().await?;
+            let (local, _) = self.read().await?;
             let Some(mut view) = state.view.take() else {
                 return Err(Failure::Reconnected);
             };
@@ -583,7 +584,7 @@ impl Approvers {
 
     async fn take_over(&self, state: &mut State, registration: u64) -> Result<View, Failure> {
         state.view = None;
-        let local = self.read().await?;
+        let (local, pairing_revision) = self.read().await?;
         let keys = wire_keys(&local);
         let initial = state
             .initial
@@ -612,6 +613,7 @@ impl Approvers {
         self.notice.send_replace(reply.notice);
         let mut view = View {
             registration,
+            pairing_revision,
             keys: reply.keys,
             devices: reply.open_devices.into_iter().collect(),
         };
@@ -654,9 +656,10 @@ impl Approvers {
     }
 
     /// Read the devices, again if they change meanwhile.
-    async fn read(&self) -> Result<ApproverSnapshot, Failure> {
+    async fn read(&self) -> Result<(ApproverSnapshot, u64), Failure> {
         for _ in 0..ATTEMPTS {
             let changes = self.local.changes();
+            let revision = *changes.borrow();
             let local = Arc::clone(&self.local);
             let read = run_blocking("read the approval keys for the service", move || {
                 local.snapshot()
@@ -665,7 +668,7 @@ impl Approvers {
                 return Err(Failure::Unreadable);
             };
             if !changes.has_changed().unwrap_or(false) {
-                return Ok(snapshot);
+                return Ok((snapshot, revision));
             }
         }
         Err(Failure::Moving)
@@ -694,12 +697,20 @@ impl Approvers {
         let mut registrations = self.registrations.clone();
         let mut logged = None;
         loop {
-            // A pairing and its removal can both finish between reads. Only
-            // the service still knows it reserved the device's first key. Check the revision even
-            // when a concurrent offer or timer won the wake-up below.
+            // A pairing and its removal can both finish between reads. Ask
+            // the service which devices can still register an approval key
+            // without a prompt, so we can withdraw that right after removal.
+            // Registering a key may already have refreshed this revision.
             let current = *changes.borrow_and_update();
             if current != pairing_revision {
-                self.state.lock().await.view = None;
+                let mut state = self.state.lock().await;
+                if state
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.pairing_revision != current)
+                {
+                    state.view = None;
+                }
                 pairing_revision = current;
             }
             registrations.mark_unchanged();
