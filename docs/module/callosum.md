@@ -86,10 +86,13 @@ ck account login --pair
 
 You sign in once, in the browser, with GitHub, Google, Apple or a passkey. That adds
 the computer to your account and to Connected Devices. On a server without a screen,
-choose to show the link and open it on another device. Unless it's the first device in
-your account, the computer then shows a 12-digit code. You can approve it on one of
-your other devices (see "Approve a new device joining your account"). If nobody
-answers, it joins after 48 hours. Cancel it if you don't know it.
+choose to show the link and open it on another device.
+
+A new account doesn't ask for approval of further devices yet: whoever can sign in can add
+a computer or a phone. To use another computer, the new one still has to be paired with it,
+with a code that you compare on both. If your account does require approval, the new
+computer shows a 12-digit code instead, and you approve it on one of your other devices
+(see "Approve a new device joining your account").
 
 If the command stops halfway, run it again; it goes on with the same request.
 
@@ -463,8 +466,9 @@ a hub's data to another computer, use `ck hub move`.
 
 ### Approve a new device joining your account
 
-When your account requires approval, one of your existing devices can approve a
-new device. If nobody answers, it joins after 48 hours. Cancel it if you don't know it.
+New accounts don't require approval yet (see above). When yours does, one of your
+existing devices can approve a new device. If nobody answers, it joins after 48 hours.
+Cancel it if you don't know it.
 
 - In the desktop app, open **Computers**, then **Device approvals**. Pick the
   request and press **Approve**, or **Cancel request** if you didn't start it.

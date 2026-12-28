@@ -759,8 +759,12 @@ above, and a body with another or a missing member. Real exchanges are in
 ### 3.6 Approval before a new computer gets access
 
 **Lifecycle.** Clients that read the pending response ship before the service
-emits it. The first-ever enrollment on an account is active immediately; later
-enrollments go `pending → active | cancelled`. Losing every active device does
+emits it. Whether an account requires approval is a setting of the account at the
+service. It is off for a new account, and nothing switches it on by itself. While it
+is off, every enrollment, collection and computer pair is active immediately, so
+whoever can sign in can add a device; using another computer still needs the
+pairing with it. While it is on, the first-ever enrollment on an account is active
+immediately; later enrollments go `pending → active | cancelled`. Losing every active device does
 not reset this bootstrap. Pending means **no data-plane access**: no device
 token, registry row, join event, signed device record, offers, relay,
 worker token, permit or lease, and no authority to approve. A pending
