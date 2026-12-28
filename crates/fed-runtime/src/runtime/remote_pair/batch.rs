@@ -198,10 +198,7 @@ fn batch_question(class: wire::Class, name: &str, key: &str, listed: &[String]) 
         });
     }
     // A long list goes to a review, so no name is left out here.
-    let computers = match listed {
-        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
-        _ => listed.concat(),
-    };
+    let computers = fed_core::phrases::english_names(listed, listed.len());
     Question::new(
         "pair_device_with_listed_computers",
         format!("Give {kind} \"{name}\" (key {key}) standard access to: {computers}? {vault}"),

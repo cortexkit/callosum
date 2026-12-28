@@ -204,6 +204,9 @@ fn render(mut pattern: &str, phrase: &Phrase, used: &mut BTreeSet<String>) -> St
             match (value, select) {
                 (Value::String(value), None) => rendered.push_str(value),
                 (Value::Integer(value), None) => rendered.push_str(&value.to_string()),
+                (Value::Names { names, total }, None) => rendered.push_str(
+                    &fed_core::phrases::english_names(names, usize::try_from(*total).unwrap()),
+                ),
                 (Value::String(key), Some(variants)) => {
                     rendered.push_str(&render(variant(variants, key), phrase, used))
                 }

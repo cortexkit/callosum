@@ -201,13 +201,7 @@ fn filing(returned: &Return<'_>, machine: &str, translated: bool) -> Option<Valu
     )];
     if !others.is_empty() {
         let shown = &others[..others.len().min(NAMES)];
-        let names = match (shown, others.len() - shown.len()) {
-            ([first @ .., last], 0) if !first.is_empty() => {
-                format!("{} and {last}", first.join(", "))
-            }
-            (_, 0) => shown.concat(),
-            (_, more) => format!("{} and {more} more", shown.join(", ")),
-        };
+        let names = fed_core::phrases::english_names(shown, others.len());
         facts.push((
             said("could_not_reach", "Couldn't reach", []),
             said(

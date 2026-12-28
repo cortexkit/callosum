@@ -3,6 +3,16 @@
 
 use cortexkit_causes::{StaticPhraseDefinition as Phrase, StaticValueSpec as Spec, ValueType};
 
+/// A `names` value in English, as the apps' shared texts write it. `total` counts the names
+/// that aren't shown, too.
+pub fn english_names(shown: &[String], total: usize) -> String {
+    match (shown, total.saturating_sub(shown.len())) {
+        ([first @ .., last], 0) if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        (_, 0) => shown.concat(),
+        (_, more) => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
 /// Not `computer`: the translations have a value of that name already, the one that answers.
 const TARGET: &[Spec] = &[Spec::thing("target", "computer")];
 
