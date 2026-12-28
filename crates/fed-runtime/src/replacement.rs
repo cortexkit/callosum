@@ -76,10 +76,18 @@ pub async fn report_copy_to_service(
     };
     let store = secrets.store();
     let account = async {
-        if counts_since_ms > 0 && account_told.wait_for(|told| *told).await.is_ok() {
-            if let Err(error) = service.account_told(counts_since_ms).await {
-                tracing::debug!(target: "replacement", %error, "could not report the first successful account contact");
+        if counts_since_ms == 0 || account_told.wait_for(|told| *told).await.is_err() {
+            return;
+        }
+        // The service holds the other parts of this computer until it has this report.
+        let mut pause = std::time::Duration::from_secs(5);
+        while let Err(error) = service.account_told(counts_since_ms).await {
+            tracing::debug!(target: "replacement", %error, "could not report the first successful account contact");
+            if matches!(error, CopyServiceError::Superseded) {
+                return;
             }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_secs(300));
         }
     };
     let replacements = async {

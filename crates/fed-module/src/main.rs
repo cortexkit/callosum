@@ -1289,6 +1289,16 @@ async fn run_module(
     }
     let roster = fed_module::roster::RosterAuthority::new();
     roster.set_restore_unconfirmed(restore_unconfirmed);
+    let copy_store = store.clone();
+    if run_blocking("copy hold", move || copy_store.copy_not_told())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("read whether the account told the copy of this computer: {e}"))?
+    {
+        roster.set_held_for_copy(true);
+        tracing::warn!(target: "callosum",
+            "a copy of this computer took its place; no device can connect here before the account has let this computer in again; run ck account login --pair");
+    }
     let (relay_control, relay_requests) = relay_control_channel();
     let relay_control = if profile.rendezvous.is_some() {
         Some(relay_control)
@@ -1559,6 +1569,7 @@ async fn run_module(
         rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
     let wake_checks = rendezvous_runtime.spawn_wake_checks(wakes);
+    let copy_hold = rendezvous_runtime.spawn_copy_hold(&secrets);
     let copy_report = tokio::spawn({
         let (secrets, shutdown) = (Arc::clone(&secrets), shutdown.clone());
         async move {
@@ -1643,6 +1654,7 @@ async fn run_module(
             ("device removal publisher", device_removed_publisher),
             ("wake checks", wake_checks),
             ("copy report", copy_report),
+            ("copy hold", copy_hold),
         ],
     };
     let mut share_upkeep_stopped = false;

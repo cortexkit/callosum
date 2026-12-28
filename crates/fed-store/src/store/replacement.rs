@@ -45,6 +45,10 @@ pub struct NewReplacement {
     pub own_counts_since_ms: Option<u64>,
 }
 
+/// Kept in the enrollment state table from the moment a copy took over until the account has
+/// let this computer in again. A new sign-in alone doesn't clear it.
+pub(super) const COPY_NOT_TOLD: &str = "copy_not_told";
+
 /// What `keep_replacement` did with the row the caller named.
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeepReplacement {
@@ -132,10 +136,32 @@ pub(super) fn insert_replacement_tx(
             new.own_counts_since_ms.map(sql_integer).transpose()?,
         ],
     )?;
+    if new.same_key {
+        super::enrollment::write_fields(tx, &[(COPY_NOT_TOLD, serde_json::json!(new.at_ms))])?;
+    }
     Ok(true)
 }
 
 impl FedStore {
+    /// Whether a copy of this computer took over and the account hasn't heard from this one
+    /// since. Until it has, the copy goes on with the same device key.
+    pub fn copy_not_told(&self) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            super::enrollment::read_field(conn, COPY_NOT_TOLD).map(|field| field.is_some())
+        })
+    }
+
+    /// The account has let this computer in again, so it has told the copy.
+    pub fn copy_told(&self) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM fed_enrollment_state WHERE name = ?1",
+                [COPY_NOT_TOLD],
+            )
+            .map(drop)
+        })
+    }
+
     /// The newest replacement this computer knows, or `None` when it never
     /// learned one. Rows are ordered by the account service's `at_ms`.
     pub fn replacement(&self) -> Result<Option<Replacement>, StoreError> {
@@ -162,7 +188,15 @@ impl FedStore {
                    AND state = 'replaced' AND own_counts_since_ms < ?1",
                 [counts],
             )? != 0;
-            if !changed {
+            if changed {
+                // Version 0.1.9 wrote the row without this mark.
+                if latest_replacement(tx)?.is_some_and(|row| row.same_key) {
+                    super::enrollment::write_fields(
+                        tx,
+                        &[(COPY_NOT_TOLD, serde_json::json!(counts_since_ms))],
+                    )?;
+                }
+            } else {
                 tx.execute(
                     "UPDATE replacements SET own_counts_since_ms = ?1
                      WHERE id = (SELECT id FROM replacements ORDER BY at_ms DESC LIMIT 1)

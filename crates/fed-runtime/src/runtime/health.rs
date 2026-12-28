@@ -337,7 +337,7 @@ pub(super) struct HealthIssues {
     /// the status: it takes the update back if a module that was `ok` before stays
     /// `degraded` after it. A sentence that an older version didn't have would
     /// otherwise undo every update that brings it.
-    notes: [Option<HealthReason>; 8],
+    notes: [Option<HealthReason>; 9],
     fallback_note: Option<HealthReason>,
 }
 
@@ -378,6 +378,11 @@ const CHECK_FAILED: &str =
 /// else this computer is signed out then, which is a normal state.
 pub(super) const SIGN_IN_AGAIN: &str =
     "this computer has to sign in to your CortexKit account again; run ck account login --pair";
+
+/// The health note after the person chose this computer again, until the account knows it.
+pub(super) const COPY_NOT_TOLD: &str =
+    "one step is left before this computer works again: run ck account login --pair; until then \
+     your other computer goes on and no device can connect here";
 
 /// The health reason while another computer uses this computer's key.
 const IDENTITY_IN_USE_ELSEWHERE: &str =
@@ -2120,6 +2125,11 @@ impl HealthState {
             unpaired_again_note(count)
                 .map(|note| HealthReason::new(note, causes::unpaired_again(count as u64)))
         });
+        // While the copy still counts, the summary of the replacement says so.
+        let copy_not_told = store.as_ref().is_some_and(|store| {
+            store.copy_not_told().unwrap_or(false)
+                && matches!(store.replacement(), Ok(Some(row)) if row.state == crate::store::ReplacementState::Kept)
+        });
         let devices_wait = store
             .as_ref()
             .is_some_and(|store| store.devices_wait_for_retirement_journal());
@@ -2291,6 +2301,7 @@ impl HealthState {
             sign_in_again: sign_in_again
                 .then(|| HealthReason::new(SIGN_IN_AGAIN, causes::sign_in_needed())),
             notes: [
+                copy_not_told.then(|| HealthReason::new(COPY_NOT_TOLD, causes::sign_in_needed())),
                 unpaired_there,
                 unpaired_again,
                 retirements_unreadable.then(|| {

@@ -185,3 +185,58 @@ async fn a_device_whose_removal_cannot_be_read_at_the_start_is_not_marked() {
     drop((manager, registry));
     std::fs::remove_dir_all(root).ok();
 }
+
+/// A paired device knows this computer and its copy by the same key. As long as
+/// the copy goes on, the device must not change over to this one.
+#[tokio::test]
+async fn no_device_connects_until_the_account_has_told_the_copy() {
+    use crate::{roster::DeviceClass, secret_source::SecretSource, store::NewReplacement};
+
+    let (root, shared) = catalog_test_shared("copy-hold", Vec::new());
+    let router = AcceptRouter::new(Arc::clone(&shared.store));
+    let registry = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router));
+    let store = Arc::clone(&shared.store);
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Computer);
+    store.roster_commit(peer, entry.clone()).unwrap();
+    store
+        .record_replacement(&NewReplacement {
+            own_x25519_hex: shared.keypair.public().to_hex(),
+            by: None,
+            at_ms: 5,
+            same_key: true,
+            own_counts_since_ms: None,
+        })
+        .unwrap();
+    assert!(store.copy_not_told().unwrap());
+    shared.roster.set_held_for_copy(true);
+
+    let mut runtime =
+        registry.add_peer_runtime(peer_for_tombstone_test(peer), PeerOrigin::StaticProfile);
+    while runtime.control_rx.try_recv().is_ok() {}
+    let secrets = SecretSource::from_keypair(Arc::clone(&shared.keypair), Arc::clone(&store));
+    let hold = registry.spawn_copy_hold(&secrets);
+    let fresh = || {
+        shared
+            .roster
+            .org_session_admission_fresh(peer, &entry, fed_core::time::now_ms())
+    };
+    assert!(!fresh(), "a device came in while the copy still counts");
+
+    secrets.account_contact_succeeded();
+    timeout(Duration::from_secs(30), hold)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(fresh());
+    assert!(!store.copy_not_told().unwrap(), "the next start holds again");
+    assert!(
+        std::iter::from_fn(|| runtime.control_rx.try_recv().ok())
+            .any(|command| matches!(command, PeerControl::CandidatesRefreshed)),
+        "the dialer wasn't woken"
+    );
+    shared.shutdown.cancel();
+    drop((runtime, registry));
+    std::fs::remove_dir_all(root).ok();
+}

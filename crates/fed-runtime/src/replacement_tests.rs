@@ -110,6 +110,7 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
     struct Service {
         calls: tokio::sync::mpsc::UnboundedSender<Call>,
         fail_once: std::sync::atomic::AtomicBool,
+        fail_told_once: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
     impl CopyService for Service {
@@ -127,7 +128,14 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
 
         async fn account_told(&self, counts_since_ms: u64) -> Result<(), CopyServiceError> {
             self.calls.send(Call::Told(counts_since_ms)).unwrap();
-            Ok(())
+            if self
+                .fail_told_once
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(CopyServiceError::Unanswered("answer lost".into()))
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -140,6 +148,7 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
     let service = Service {
         calls,
         fail_once: true.into(),
+        fail_told_once: true.into(),
     };
     let next = |mut rx: tokio::sync::mpsc::UnboundedReceiver<Call>| async move {
         let call = timeout(Duration::from_secs(30), rx.recv())
@@ -174,7 +183,10 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
         secrets.account_contact_succeeded();
         let (rx, call) = next(rx).await;
         assert_eq!(call, Call::Told(5));
+        let (rx, call) = next(rx).await;
+        assert_eq!(call, Call::Told(5), "a lost reply is retried");
 
+        assert!(!store.copy_not_told().unwrap());
         let by = SameKeyReplacement { at_ms: AT_MS + 1 };
         let earlier_sign_out = store.enrollment_field("removed_from_account").unwrap();
         secrets.sign_in_refused_as_copy(by).unwrap();
@@ -185,6 +197,7 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
         );
         let (mut rx, call) = next(rx).await;
         assert_eq!(call, Call::Replaced(AT_MS + 1, true));
+        assert!(store.copy_not_told().unwrap());
         assert!(timeout(Duration::from_millis(100), rx.recv())
             .await
             .is_err());
@@ -217,6 +230,10 @@ async fn device_copy_reports_existing_and_new_rows_and_tells_account_once() {
                 AccountSigningKeyPair::from_seed("pin", [11; 32]).pin(),
             )
             .unwrap();
+        assert!(
+            store.copy_not_told().unwrap(),
+            "a sign-in alone tells nobody"
+        );
         let before = store.durable_transaction_commit_count();
         secrets
             .sign_in_refused_as_copy(SameKeyReplacement { at_ms: AT_MS + 2 })

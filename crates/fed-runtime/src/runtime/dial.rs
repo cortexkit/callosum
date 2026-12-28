@@ -965,7 +965,9 @@ impl ConnectionManager {
                     continue;
                 }
                 TurnGate::RestoreUnconfirmed => {
-                    if !std::mem::replace(&mut self.restore_hold_logged, true) {
+                    // The hold for a copy concerns every device and is logged once, at the start.
+                    let restored = !self.runtime.shared.roster.held_for_copy();
+                    if restored && !std::mem::replace(&mut self.restore_hold_logged, true) {
                         tracing::warn!(target: "runtime",
                             peer_id = %self.peer().public_key.fingerprint(),
                             "a peer came back with a trust backup or an older copy of the store and stays refused until the account's registry lists it or it is paired again");

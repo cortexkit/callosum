@@ -278,6 +278,9 @@ pub struct RosterAuthority {
     /// `trust_restore_unconfirmed` table.
     restore_unconfirmed: Mutex<HashSet<PublicKey>>,
     restore_poison_logged: AtomicBool,
+    /// Every device is refused as long as a copy of this computer goes on under the same key.
+    /// Otherwise the paired devices would change over to this one, while the copy still works.
+    held_for_copy: AtomicBool,
     trust_changes: tokio::sync::watch::Sender<u64>,
 }
 
@@ -474,9 +477,22 @@ impl RosterAuthority {
         released
     }
 
+    pub fn set_held_for_copy(&self, held: bool) {
+        self.held_for_copy.store(held, Ordering::SeqCst);
+    }
+
+    /// Whether all devices wait until the account has told the copy of this computer.
+    pub fn held_for_copy(&self) -> bool {
+        self.held_for_copy.load(Ordering::SeqCst)
+    }
+
     /// Whether `peer` was restored by a trust import and is still waiting for
-    /// the account registry to list it or for a new pairing.
+    /// the account registry to list it or for a new pairing, or all devices wait
+    /// ([`Self::held_for_copy`]).
     pub fn restore_unconfirmed(&self, peer: PublicKey) -> bool {
+        if self.held_for_copy() {
+            return true;
+        }
         let (held, poisoned) = self.lock_restore();
         poisoned || held.contains(&peer)
     }

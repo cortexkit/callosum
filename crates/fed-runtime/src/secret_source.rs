@@ -241,15 +241,13 @@ impl SecretSource {
     }
 
     pub(crate) fn account_contact_succeeded(&self) {
-        if self
-            .device_copy
-            .get()
-            .and_then(|facts| facts.counts_since_ms)
-            .is_some_and(|ms| ms > 0)
-        {
-            self.account_told
-                .send_if_modified(|told| !std::mem::replace(told, true));
-        }
+        self.account_told
+            .send_if_modified(|told| !std::mem::replace(told, true));
+    }
+
+    /// Whether the account has let this computer in since the start.
+    pub(crate) fn account_told(&self) -> watch::Receiver<bool> {
+        self.account_told.subscribe()
     }
 
     pub(crate) fn copy_notification(&self) -> Option<(u64, watch::Receiver<bool>)> {

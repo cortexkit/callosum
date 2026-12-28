@@ -2072,7 +2072,8 @@ never says anything about an earlier or later one. A roster-only peer without a 
 and zero subscriptions. `closed:restore_unconfirmed` means that this computer's
 store was restored and may not know that the device was removed or unpaired since. Its
 `trust` stays `verified`, but it is refused until the account's list names it or it is
-paired again. For another computer, that means to unpair this computer on it and then
+paired again. Every device shows it while a copy of this computer still counts for the
+account (see `replacement/v1`). For another computer, that means to unpair this computer on it and then
 to pair the two again. `since_unix_ms` is the live tunnel transition time, not a
 pairing date; the roster does not persist a per-peer pairing timestamp, so
 `paired_at_unix_ms` is not included. A ceremony counter is not a wall-clock
@@ -3502,6 +3503,15 @@ date is the day and month of `at_ms` in UTC. The sentence doesn't name the other
 computer, because a person can copy it into a public report. Any fault has its own
 status and summary, as on every other computer. When the row is `kept`, the
 sentence is gone.
+
+After a copy (`same_key: true`) took over and the person chose this computer
+again, both have the same device key, and the copy goes on until the account has
+told it. Until the account service has let this computer in again, Connected
+Devices therefore connects to no paired device and accepts none: each one shows
+the tunnel `closed:restore_unconfirmed`. Health stays `ok` and says that the
+sign-in with `ck account login --pair` is left. Afterwards Connected Devices
+reports `machine.account_told` to the CortexKit service, and repeats that until
+the service has answered.
 
 Command: `ck callosum keep-as-new` does the same in the terminal with no `id`
 to pass. It reads `replacement_read` and calls `replacement_keep` with the

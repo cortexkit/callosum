@@ -4335,16 +4335,51 @@ impl RendezvousRuntime {
             return;
         };
         let released = self.shared.roster.set_restore_unconfirmed(held);
-        let controls = {
+        self.wake_dialers(|key| released.contains(key));
+    }
+
+    fn wake_dialers(&self, wanted: impl Fn(&PublicKey) -> bool) {
+        let controls: Vec<_> = {
             let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-            released
+            peers
                 .iter()
-                .filter_map(|key| peers.get(key).map(|entry| entry.control.clone()))
-                .collect::<Vec<_>>()
+                .filter(|(key, _)| wanted(key))
+                .map(|(_, entry)| entry.control.clone())
+                .collect()
         };
         for control in controls {
             control.send_terminal(PeerControl::CandidatesRefreshed);
         }
+    }
+
+    /// Let the devices in as soon as the account has told the copy of this computer that this
+    /// one counts again. Ends at once if no copy took over.
+    pub fn spawn_copy_hold(
+        self: &Arc<Self>,
+        secrets: &crate::secret_source::SecretSource,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut told = secrets.account_told();
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            if !runtime.shared.roster.held_for_copy() {
+                return;
+            }
+            tokio::select! {
+                () = runtime.shared.shutdown.cancelled() => return,
+                told = told.wait_for(|told| *told) => if told.is_err() { return },
+            }
+            // If this fails, the next start holds the devices once more, until the account
+            // answers again.
+            let store = Arc::clone(&runtime.shared.store);
+            let cleared = run_blocking("copy told", move || store.copy_told()).await;
+            if !matches!(cleared, Ok(Ok(()))) {
+                tracing::warn!(target: "runtime", "could not save that the account told the copy of this computer");
+            }
+            runtime.shared.roster.set_held_for_copy(false);
+            tracing::info!(target: "runtime", "the account let this computer in again; its devices can connect");
+            runtime.wake_dialers(|_| true);
+            runtime.shared.store.management_signals.pairing_changed();
+        })
     }
 
     /// Enforce a rendezvous tombstone and try to store it durably.
