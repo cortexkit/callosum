@@ -472,6 +472,9 @@ service address is `rdv.cortexkit.io`. Its program has no root for any other ser
 service of its computer (`trust.keys_get`, core 0.25.55 or newer), which brings a first list
 along, and checks the root's signature itself.
 
+Alfonso for the iPhone does the same since TestFlight build 562 (27 December 2026), and
+Alfonso for Android from its first version on. Both carry the first list in the app.
+
 A repair in which a person hands over the key by hand (`ck callosum login`) isn't a reply
 of the service and carries no certificate.
 
