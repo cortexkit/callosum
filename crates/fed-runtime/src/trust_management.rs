@@ -526,7 +526,7 @@ pub async fn handle(
             tokio::select! {
                 biased;
                 _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-                answer = handle.confirm_enrollment(summary.english(), &route) => answer,
+                answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
             }
         },
     )

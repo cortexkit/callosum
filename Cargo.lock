@@ -868,6 +868,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-restore"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d005bdd05a1d7ce14ccafb5e9e015ca65281a635190e4b6cdd00c84b191d453"
+dependencies = [
+ "cortexkit-causes",
+ "serde",
+ "serde_jcs",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "tempfile",
+]
+
+[[package]]
 name = "cortexkit-store"
 version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3147,9 +3162,9 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "subc-client-rs"
-version = "0.52.39"
+version = "0.52.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "855779eb19a89a6e8b1fd08e4d9462886eb81a9597812bb4681ad615877d13bf"
+checksum = "abb6f093b318c22fc3c42eb0bbb3332e5a1dc75ad1ba9f431badfb53febe105c"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3182,9 +3197,9 @@ dependencies = [
 
 [[package]]
 name = "subc-control"
-version = "0.52.29"
+version = "0.52.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef3556b75f1518685f05275698952b6cd3907f2ef7e939c1eae5e5c220b9b941"
+checksum = "195a549d3c9f13305f71b66d55a31b03f7294f6091661cf817201b5f1b338a69"
 dependencies = [
  "serde",
  "serde_json",
@@ -3203,9 +3218,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.97"
+version = "0.1.98"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46b4786a31052732aa1c58ce79cd4ec3f820757b90ec1151e2c405a5857cc19c"
+checksum = "0b6dc4d6f8663dc3aa30638dc2f03814b6b92d0540f05269851256f621fadeb3"
 dependencies = [
  "libc",
  "plist",
@@ -3237,12 +3252,13 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.40.22"
+version = "0.40.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "134dec11d73232209a1ab8cf2871e4e6bd51a5014851c2f743bda551d731d121"
+checksum = "b1504bb64dd8a7db1dfd7582c63bd33e736c8ed179bca28307423e43c658daaf"
 dependencies = [
  "base64 0.22.1",
  "cortexkit-causes",
+ "cortexkit-restore",
  "serde",
  "serde_json",
  "sha2",

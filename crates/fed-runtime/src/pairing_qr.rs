@@ -790,8 +790,9 @@ impl PairingQr {
             value,
             |summary| async move {
                 handle
-                    .confirm_enrollment(summary.english(), caller_route)
+                    .ask_operator(summary.enrollment(), caller_route)
                     .await
+                    .map(drop)
             },
             ctx.cancelled(),
         )

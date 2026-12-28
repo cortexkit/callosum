@@ -116,7 +116,7 @@ pub async fn handle(
                 // Turning a switch on grants a paired computer authority here, so
                 // it asks with kind enrollment: the prompt a daemon never skips,
                 // the same one pairing uses.
-                answer = handle.confirm_enrollment(summary.english(), &route) => answer,
+                answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
             }
         },
     )

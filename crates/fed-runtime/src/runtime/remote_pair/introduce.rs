@@ -173,11 +173,10 @@ pub async fn handle_ask(
         |summary| async move {
             match handle {
                 // The service asks at this computer and on the paired devices.
-                Some(handle) => {
-                    handle
-                        .confirm_operation(summary.english(), &route, ASK_OPERATION)
-                        .await
-                }
+                Some(handle) => handle
+                    .ask_operator(summary.operation(ASK_OPERATION), &route)
+                    .await
+                    .map(drop),
                 None => Err(OperatorConfirmError::ConnectionLost),
             }
         },

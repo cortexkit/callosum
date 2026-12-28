@@ -2768,7 +2768,12 @@ impl ModuleHandler for FedModuleHandler {
                     app_route.map(|ended| {
                         fed_module::kept_yes::AppRoute::new((route.channel, route.epoch), ended)
                     }),
-                    |summary| async move { handle.confirm_enrollment(summary.english(), &route).await },
+                    |summary| async move {
+                        handle
+                            .ask_operator(summary.enrollment(), &route)
+                            .await
+                            .map(drop)
+                    },
                     ctx.cancelled(),
                 )
                 .await
@@ -3037,9 +3042,10 @@ impl ModuleHandler for FedModuleHandler {
                     &request.value,
                     |summary| async move {
                         match self.state.module_handle.get() {
-                            Some(handle) => {
-                                handle.confirm_enrollment(summary.english(), &route).await
-                            }
+                            Some(handle) => handle
+                                .ask_operator(summary.enrollment(), &route)
+                                .await
+                                .map(drop),
                             None => Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable),
                         }
                     },
@@ -3062,7 +3068,7 @@ impl ModuleHandler for FedModuleHandler {
                             _ = ctx.cancelled() => {
                                 Err(subc_client_rs::OperatorConfirmError::OperationInvalid)
                             }
-                            answer = handle.confirm_enrollment(summary.english(), &route) => answer,
+                            answer = handle.ask_operator(summary.enrollment(), &route) => answer.map(drop),
                         }
                     },
                 )
@@ -3087,9 +3093,10 @@ impl ModuleHandler for FedModuleHandler {
                     &request.value,
                     |summary| async move {
                         match self.state.module_handle.get() {
-                            Some(handle) => {
-                                handle.confirm_enrollment(summary.english(), &route).await
-                            }
+                            Some(handle) => handle
+                                .ask_operator(summary.enrollment(), &route)
+                                .await
+                                .map(drop),
                             None => Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable),
                         }
                     },

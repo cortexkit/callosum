@@ -330,12 +330,12 @@ pub async fn handle_keep(
         |question| async move {
             let handle = handle.ok_or(OperatorConfirmError::PresenceUnavailable)?;
             handle
-                .confirm_operation(
-                    question.english(),
+                .ask_operator(
+                    question.operation(crate::REPLACEMENT_KEEP_OPERATION),
                     &route,
-                    crate::REPLACEMENT_KEEP_OPERATION,
                 )
                 .await
+                .map(drop)
         },
         ctx.cancelled(),
     )

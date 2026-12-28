@@ -166,8 +166,9 @@ pub async fn handle(
                         return Err(OperatorConfirmError::OperationInvalid);
                     };
                     handle
-                        .confirm_enrollment(summary.english(), &ctx.route_handle())
+                        .ask_operator(summary.enrollment(), &ctx.route_handle())
                         .await
+                        .map(drop)
                 },
                 handle.map(|handle| (handle, ctx.route_handle())),
                 ctx.cancelled(),
@@ -420,7 +421,11 @@ async fn confirm_review(
     // It always asks the person, and at the Locked safety level it refuses a
     // request that didn't come from the Alfonso app.
     let review = OperatorReview::new(title.english(), sections);
-    match handle.confirm_operator_review(review, route, None).await {
+    let words = title.words_value();
+    match handle
+        .confirm_operator_review_in_words(review, words, route, None)
+        .await
+    {
         Ok(_) => Ok(()),
         Err(OperatorReviewError::Refused { code, .. }) => {
             tracing::debug!(code, "batch operator review refused");

@@ -44,6 +44,8 @@ fn question_phrases_render_the_same_english() {
         let Some(Text::Phrase(phrase)) = question.words() else {
             panic!("expected a phrase for {question:?}");
         };
+        let asked = format!("{:?}", question.enrollment());
+        assert!(asked.contains(&phrase.code), "{asked}");
         let mut used = BTreeSet::new();
         let rendered = render(&messages[phrase.code.as_str()], phrase, &mut used);
         assert_eq!(

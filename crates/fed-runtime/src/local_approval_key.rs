@@ -62,7 +62,10 @@ pub async fn handle(
             let Some(handle) = handle else {
                 return Err(OperatorConfirmError::OperationInvalid);
             };
-            handle.confirm_enrollment(summary.english(), &route).await
+            handle
+                .ask_operator(summary.enrollment(), &route)
+                .await
+                .map(drop)
         },
         fed_core::time::now_ms,
     )

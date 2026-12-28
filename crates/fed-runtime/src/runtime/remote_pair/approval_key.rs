@@ -138,8 +138,9 @@ pub async fn handle_approval_key_confirm(
                 return Err(OperatorConfirmError::OperationInvalid);
             };
             handle
-                .confirm_enrollment(summary.english(), &ctx.route_handle())
+                .ask_operator(summary.enrollment(), &ctx.route_handle())
                 .await
+                .map(drop)
         },
         ctx.cancelled(),
     )

@@ -603,12 +603,12 @@ pub async fn handle_shared_permissions_use(
             let handle = handle.ok_or(OperatorConfirmError::OperationInvalid)?;
             let question = command_question();
             handle
-                .confirm_operation(
-                    question.english(),
+                .ask_operator(
+                    question.operation(crate::SHARED_PERMISSIONS_USE_OPERATION),
                     &route,
-                    crate::SHARED_PERMISSIONS_USE_OPERATION,
                 )
                 .await
+                .map(drop)
         },
         ctx.cancelled(),
     )

@@ -192,7 +192,10 @@ pub async fn handle(
             let Some(handle) = handle else {
                 return Err(OperatorConfirmError::OperationInvalid);
             };
-            handle.confirm_enrollment(summary.english(), &route).await
+            handle
+                .ask_operator(summary.enrollment(), &route)
+                .await
+                .map(drop)
         },
         |body| async move { ctx.emit(body).await.is_ok() },
         ctx.cancelled(),

@@ -7,7 +7,7 @@ use std::{
 
 use cortexkit_causes::{CauseList, Phrase, Text, Value};
 use serde_json::json;
-use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use subc_client_rs::{HandlerOutcome, OperatorConfirmError, OperatorQuestion};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -53,6 +53,31 @@ impl Question {
 
     pub fn words(&self) -> Option<&Text> {
         self.words.as_ref()
+    }
+
+    pub(crate) fn words_value(&self) -> Option<serde_json::Value> {
+        self.words
+            .as_ref()
+            .and_then(|words| serde_json::to_value(words).ok())
+    }
+
+    /// The question for the service about pairing or a device's access, with its phrase for
+    /// the person's language.
+    pub fn enrollment(&self) -> OperatorQuestion {
+        self.asked().enrollment()
+    }
+
+    /// The question for the service about one named management operation.
+    pub fn operation(&self, operation: &str) -> OperatorQuestion {
+        self.asked().operation(operation)
+    }
+
+    fn asked(&self) -> OperatorQuestion {
+        let question = OperatorQuestion::new(self.english());
+        match self.words_value() {
+            Some(words) => question.words(words),
+            None => question,
+        }
     }
 }
 
