@@ -483,6 +483,11 @@ impl RemotePairHub {
                 {
                     return false;
                 }
+                if let Some(approvers) = self.approvers.get() {
+                    if !approvers.before_registration().await {
+                        return true;
+                    }
+                }
                 let wanted = key.clone();
                 let vouch = move |store: &FedStore| {
                     store.approval_key_vouch(

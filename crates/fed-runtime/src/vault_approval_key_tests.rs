@@ -41,7 +41,14 @@ async fn call_with_approvers(
     approvers: Option<&dyn LiveApproverOffers>,
 ) -> Value {
     let store = Arc::clone(&fixture.store);
-    match handle_with_approvers(store, Some(&reserved("claustrum")), request, approvers).await {
+    match handle(
+        store,
+        Some(&reserved("claustrum")),
+        request,
+        approvers.map(|sink| (sink, CancellationToken::new())),
+    )
+    .await
+    {
         HandlerOutcome::Response(body) => {
             let mut reply = serde_json::from_slice::<Value>(&body).unwrap();
             if let Some(at) = reply.get_mut("registered_at_ms") {
@@ -153,8 +160,13 @@ async fn vault_approval_key_is_taken_only_from_the_vault() {
     for caller in callers {
         for request in [registration(&point(42)), removal(&point(42)), json!({})] {
             let store = Arc::clone(&fixture.store);
-            let reply =
-                handle_with_approvers(store, caller.as_ref(), &request, Some(&offers)).await;
+            let reply = handle(
+                store,
+                caller.as_ref(),
+                &request,
+                Some((&offers, CancellationToken::new())),
+            )
+            .await;
             assert!(
                 matches!(&reply, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized"),
                 "{caller:?}: {reply:?}"
@@ -164,6 +176,16 @@ async fn vault_approval_key_is_taken_only_from_the_vault() {
     assert!(fixture.store.local_approval_key().unwrap().is_none());
     assert!(offers.take().is_empty());
     let request = registration(&point(42));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let _ = handle(
+        fixture.store.clone(),
+        Some(&reserved("claustrum")),
+        &request,
+        Some((&offers, cancelled)),
+    )
+    .await;
+    assert!(offers.take().is_empty());
     let accepted = call_with_approvers(&fixture, &request, Some(&offers)).await;
     assert_eq!(accepted["reply"]["registered"], true);
     assert_eq!(

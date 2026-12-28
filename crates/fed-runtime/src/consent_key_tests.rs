@@ -28,6 +28,9 @@ impl RecordingOffers {
 
 #[async_trait::async_trait]
 impl LiveApproverOffers for RecordingOffers {
+    async fn before_registration(&self) -> bool {
+        true
+    }
     async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync)) {
         assert!(live(), "a closed route cannot offer a key");
         self.0.lock().unwrap().push(device);

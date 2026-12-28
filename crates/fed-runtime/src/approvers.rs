@@ -358,8 +358,21 @@ fn current_digest(local: &ApproverSnapshot, offered: &ApproverKey) -> Result<Str
         .ok_or(Failure::NotCurrent)
 }
 
+type Binding = (String, Option<String>, Option<String>);
+
+fn binding((digest, key): &(String, ApproverKey)) -> Binding {
+    (
+        digest.clone(),
+        key.device_key.clone(),
+        key.pairing_id.clone(),
+    )
+}
+
 #[derive(Default)]
 struct State {
+    /// Until the first successful handover a retry may drop a removed key, but
+    /// never add one registered after the first complete read.
+    initial: Option<BTreeSet<Binding>>,
     /// `None` until the take-over of a registration was answered, and after every call whose
     /// effect isn't known. Each call takes it out first, so that this also holds if the
     /// caller goes away in the middle.
@@ -394,6 +407,31 @@ impl Drop for Offered<'_> {
 }
 
 impl Approvers {
+    /// Freeze the eligible set before a live registration can write a new key.
+    /// When the service already has its list, no extra store read is needed.
+    pub async fn before_registration(&self) -> bool {
+        if !self.service.supported() {
+            return true;
+        }
+        let prepare = async {
+            let mut state = self.state.lock().await;
+            let registration = *self.registrations.borrow();
+            if state.initial.is_none()
+                && !state
+                    .view
+                    .as_ref()
+                    .is_some_and(|v| v.registration == registration)
+            {
+                let Ok(local) = self.read().await else {
+                    return false;
+                };
+                state.initial = Some(wire_keys(&local).iter().map(binding).collect());
+            }
+            true
+        };
+        timeout(CALL_WAIT, prepare).await.unwrap_or(false)
+    }
+
     /// `computer` is this computer's static key. `registrations` counts the registrations
     /// with the service.
     pub fn new(
@@ -546,7 +584,15 @@ impl Approvers {
     async fn take_over(&self, state: &mut State, registration: u64) -> Result<View, Failure> {
         state.view = None;
         let local = self.read().await?;
-        let devices = wire_keys(&local).into_iter().map(|(_, key)| key).collect();
+        let keys = wire_keys(&local);
+        let initial = state
+            .initial
+            .get_or_insert_with(|| keys.iter().map(binding).collect());
+        let devices = keys
+            .into_iter()
+            .filter(|row| initial.contains(&binding(row)))
+            .map(|(_, key)| key)
+            .collect();
         let request = TakeOverRequest::new(self.computer.clone(), devices);
         match &state.refused {
             Some((when, refused, failure)) if *when == registration && *refused == request => {
@@ -562,6 +608,7 @@ impl Approvers {
             }
             reply => reply?,
         };
+        state.initial = None;
         self.notice.send_replace(reply.notice);
         let mut view = View {
             registration,

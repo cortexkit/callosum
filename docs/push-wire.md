@@ -3943,6 +3943,36 @@ itself paired by code with the introducer less than ten minutes before. It takes
 for the newer one if the introducer had the other computer already at that pairing and it
 joined the account after the other one. If it can't tell, it posts the notice.
 
+### How the CortexKit service checks a device's approval
+
+These are local control messages on the connection the service opened for
+Connected Devices, never operations a peer can call. The service advertises
+`approver.take_over`. Only then does Connected Devices send the following
+messages and extra fields. `approver.keys/v1` in Connected Devices' `control_ops`
+means that it can supply the proof of a yes. It does not say that the service
+has begun enforcing the check.
+
+On each registration, `approver.take_over` names this computer's static public
+key and the main approval keys of its paired devices and local app. A failed
+read sends nothing, not an empty list. The service accepts the initial list
+once. Its answer names the current keys and any unfilled places for new keys,
+so `approver.end` can catch up on removals. A pending notice names the devices
+taken over. Connected Devices posts it with the same client id on each retry
+and sends `approver.announced` after the post succeeds.
+
+A direct pairing confirmation names the static device key in `approver_pairing`;
+local app enrollment names the key digest in `approver_key`. A new key is
+offered with `approver.offer` during live registration or a live vouch, never
+by replaying a stored row. A tap key is never offered. The service can answer
+`waits`: a locally verified yes still goes to the service for its decision.
+
+For a settings approval, a device confirmation, an any-device confirmation
+or a full review, `proof` beside a yes contains `statement` and `signature`
+(the exact verified bytes, base64url without padding) and `key` (SHA-256 of
+the registered public key bytes, lowercase hex). A no carries no proof.
+When a service asks for `fresh_answer: true` after rejecting a settings proof,
+Connected Devices asks again instead of recovering the earlier answer.
+
 ### Confirming a desktop approval key
 
 `callosum.approval_key_confirm` is local only. An Alfonso Desktop instance D on

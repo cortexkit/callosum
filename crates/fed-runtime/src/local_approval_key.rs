@@ -67,18 +67,6 @@ pub async fn handle(
     value: &Value,
     handle: Option<&ModuleHandle>,
     ctx: &RequestCtx,
-) -> HandlerOutcome {
-    handle_with_approvers(store, computer, app_route, value, handle, ctx, None).await
-}
-
-/// Handle a trusted desktop call and accept live registrations for offering.
-pub async fn handle_with_approvers(
-    store: Arc<FedStore>,
-    computer: Option<PublicKey>,
-    app_route: Option<CancellationToken>,
-    value: &Value,
-    handle: Option<&ModuleHandle>,
-    ctx: &RequestCtx,
     approvers: Option<&dyn LiveApproverOffers>,
 ) -> HandlerOutcome {
     let route = ctx.route_handle();
@@ -238,6 +226,11 @@ where
         return refusal;
     }
     let live = route.clone();
+    if let Some(approvers) = approvers {
+        if !approvers.before_registration().await {
+            return unavailable();
+        }
+    }
     let wanted = key.clone();
     match run_blocking("local approval key register", move || {
         store.local_approval_key_write(current, wanted, now_ms, || live.is_live())

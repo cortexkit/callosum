@@ -157,10 +157,11 @@ pub(crate) fn add_management_operations(
     }
 }
 
-/// Accepts an offer from a live key registration or vouch, without waiting for
-/// a reply from the service. Check `live` before submitting the offer.
+/// A registration or vouch can end while the service is busy. Check `live`
+/// again immediately before submitting the offer.
 #[async_trait::async_trait]
 pub trait LiveApproverOffers: Send + Sync {
+    async fn before_registration(&self) -> bool;
     async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync));
 }
 
@@ -333,6 +334,11 @@ impl ConsentKeys {
                 }
             }
         };
+        if let Some(approvers) = &self.approvers {
+            if !approvers.before_registration().await {
+                return unavailable("could not read the current approval keys");
+            }
+        }
         let register = move |store: &FedStore| {
             store.phone_key_register(
                 peer,

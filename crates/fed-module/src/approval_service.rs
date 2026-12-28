@@ -1,0 +1,58 @@
+//! Only the service connection that requested the answer can receive its proof.
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fed_runtime::{
+    approvers::Approvers, consent_key::LiveApproverOffers, consent_statement::VerifiedProof,
+};
+use subc_protocol::approver::{ApprovalProof, ApproverKey};
+
+pub(super) struct Offers(pub std::sync::Arc<Approvers>);
+
+#[async_trait::async_trait]
+impl LiveApproverOffers for Offers {
+    async fn before_registration(&self) -> bool {
+        self.0.before_registration().await
+    }
+    async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync)) {
+        // The local registration already committed. A failed offer cannot undo it
+        // and must not be reconstructed from the stored key on a later connection.
+        if self.0.offer(device, live).await.is_err() && live() {
+            tracing::debug!(target: "consent", "the service did not accept the approval key offer");
+        }
+    }
+}
+
+pub(super) fn proof(supported: bool, verified: Option<VerifiedProof>) -> Option<ApprovalProof> {
+    if !supported {
+        return None;
+    }
+    let verified = verified?;
+    Some(ApprovalProof::new(
+        URL_SAFE_NO_PAD.encode(verified.statement),
+        URL_SAFE_NO_PAD.encode(verified.signature),
+        hex::encode(verified.key_sha256),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_matches_the_service_sample_only_on_supported_connections() {
+        // The service's approver-v1-v1.0 proof.json shows the encoding, not a valid signature.
+        let sample = || VerifiedProof {
+            statement: br#"{"v":"ck-config-consent/v3"}"#.to_vec(),
+            signature: vec![0x30, 0x45, 0x02, 0x21],
+            key_sha256: [0x3c; 32],
+        };
+        assert!(proof(false, Some(sample())).is_none());
+        assert!(proof(true, None).is_none());
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/approver-v1/proof.json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(proof(true, Some(sample())).unwrap()).unwrap(),
+            expected
+        );
+    }
+}

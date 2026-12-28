@@ -71,6 +71,7 @@ use fed_module::{
     VAULT_HOLD_CLEAR_OPERATION,
 };
 use fed_runtime::restore_status;
+mod approval_service;
 mod local_service;
 mod management_request_pools;
 mod push_submit;
@@ -1041,6 +1042,7 @@ async fn run_module(
         fleet_carrier: std::sync::OnceLock::new(),
         service_reads: Default::default(),
         registrations: Default::default(),
+        approver_offers: Default::default(),
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
@@ -1363,12 +1365,26 @@ async fn run_module(
     handler_state.set_startup_stage(Some(("listener", "Starting device connections")));
     // Phones' consent-key operations are answered by callosum itself, from
     // its own store, on the peer dispatch path.
-    shared
-        .dispatch
-        .install_consent_keys(Arc::new(fed_module::consent_key::ConsentKeys::new(
-            Arc::clone(&store),
-            keypair.public(),
-        )));
+    let approvers = fed_runtime::approvers::Approvers::new(
+        handle.clone(),
+        Arc::clone(&store),
+        keypair.public(),
+        handler_state.registrations.subscribe(),
+    );
+    let offers: Arc<dyn fed_runtime::consent_key::LiveApproverOffers> =
+        Arc::new(approval_service::Offers(Arc::clone(&approvers)));
+    let _ = handler_state.approver_offers.set(offers.clone());
+    shared.dispatch.install_consent_keys(Arc::new(
+        fed_module::consent_key::ConsentKeys::new(Arc::clone(&store), keypair.public())
+            .with_approvers(offers.clone()),
+    ));
+    let approver_report = tokio::spawn(approvers.run(
+        Arc::new(fed_module::config_consent::ManagementService::new(
+            shared.dispatch.clone(),
+            fed_module::notice::AGENT_COORDINATION,
+        )),
+        shutdown.clone(),
+    ));
     let consent_client: Arc<dyn fed_module::subc::LocalManagementCall> = shared.dispatch.clone();
     let approvals = Arc::new(fed_module::config_consent::ManagementService::cingulate(
         consent_client,
@@ -1476,6 +1492,7 @@ async fn run_module(
         .await?;
 
     let router = Arc::new(router);
+    router.remote_pairing().install_approvers(offers);
     let cpair = router.cpair();
     cpair.configure(fed_module::cpair_runtime::CpairConfig {
         keypair: Arc::clone(&keypair),
@@ -1679,6 +1696,7 @@ async fn run_module(
             ("copy report", copy_report),
             ("copy hold", copy_hold),
             ("report of the account's computers", computers_report),
+            ("approval key report", approver_report),
         ],
     };
     let mut share_upkeep_stopped = false;
@@ -1961,6 +1979,7 @@ struct FedModuleHandlerState {
     service_reads: tokio::sync::watch::Sender<Option<fleet_carrier::Reads>>,
     /// Counts the registrations with the daemon after the first one.
     registrations: tokio::sync::watch::Sender<u64>,
+    approver_offers: std::sync::OnceLock<Arc<dyn fed_runtime::consent_key::LiveApproverOffers>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
@@ -1977,6 +1996,12 @@ struct FedModuleHandlerState {
 }
 
 impl FedModuleHandlerState {
+    fn proofs_supported(&self) -> bool {
+        self.module_handle
+            .get()
+            .is_some_and(|handle| handle.supports_approver_keys())
+    }
+
     fn set_startup_stage(&self, stage: Option<(&'static str, &'static str)>) {
         *self
             .startup_stage
@@ -2217,6 +2242,7 @@ impl ModuleHandler for FedModuleHandler {
     fn control_ops(&self) -> Vec<String> {
         fed_module::config_consent::extra_control_ops(self.state.consent_served)
             .into_iter()
+            .chain([subc_protocol::approver::KEYS_V1])
             .map(str::to_owned)
             .collect()
     }
@@ -2240,10 +2266,15 @@ impl ModuleHandler for FedModuleHandler {
                 "the phone approval service is not ready yet",
             )
         })?;
-        consent
-            .serve_control_request(body, cancel)
+        let supported = self.state.proofs_supported();
+        let (mut reply, proof) = consent
+            .serve_control_request_with_proof(body, cancel)
             .await
-            .map_err(|(code, message)| subc_protocol::ErrorBody::new(code, message))
+            .map_err(|(code, message)| subc_protocol::ErrorBody::new(code, message))?;
+        if let Some(proof) = approval_service::proof(supported, proof) {
+            reply["proof"] = serde_json::json!(proof);
+        }
+        Ok(reply)
     }
 
     async fn presence_request(
@@ -2251,8 +2282,15 @@ impl ModuleHandler for FedModuleHandler {
         request: PresenceRequest,
         cancel: CancellationToken,
     ) -> PresenceReply {
-        fed_module::presence::handle_daemon_request(self.state.presence.get(), request, cancel)
-            .await
+        let supported = self.state.proofs_supported();
+        let (mut reply, proof) = fed_module::presence::handle_daemon_request_with_proof(
+            self.state.presence.get(),
+            request,
+            cancel,
+        )
+        .await;
+        reply.proof = approval_service::proof(supported, proof);
+        reply
     }
 
     async fn any_device_presence_request(
@@ -2260,21 +2298,33 @@ impl ModuleHandler for FedModuleHandler {
         request: AnyDevicePresenceRequest,
         cancel: CancellationToken,
     ) -> PresenceReply {
-        fed_module::presence::handle_daemon_request_any(self.state.presence.get(), request, cancel)
-            .await
-    }
-
-    async fn presence_review_request(
-        &self,
-        request: PresenceReviewRequest,
-        cancel: CancellationToken,
-    ) -> PresenceReviewOutcome {
-        fed_module::presence::handle_daemon_request_review(
+        let supported = self.state.proofs_supported();
+        let (mut reply, proof) = fed_module::presence::handle_daemon_request_any_with_proof(
             self.state.presence.get(),
             request,
             cancel,
         )
-        .await
+        .await;
+        reply.proof = approval_service::proof(supported, proof);
+        reply
+    }
+
+    async fn presence_review_request_with_proof(
+        &self,
+        request: PresenceReviewRequest,
+        cancel: CancellationToken,
+    ) -> (
+        PresenceReviewOutcome,
+        Option<subc_protocol::approver::ApprovalProof>,
+    ) {
+        let supported = self.state.proofs_supported();
+        let (reply, proof) = fed_module::presence::handle_daemon_request_review_with_proof(
+            self.state.presence.get(),
+            request,
+            cancel,
+        )
+        .await;
+        (reply, approval_service::proof(supported, proof))
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -2370,6 +2420,22 @@ impl ModuleHandler for FedModuleHandler {
             .map_or_else(Default::default, |settings| settings.active.access())
             .access_changes_from
             .allows_widening(app_route.is_some());
+        // A registration must not reach the store before the service's
+        // initial list can be separated from newly arriving keys.
+        if matches!(
+            request.method.as_str(),
+            fed_module::local_approval_key::REGISTER | fed_module::vault_approval_key::REGISTER
+        ) && self.state.proofs_supported()
+            && self.state.approver_offers.get().is_none()
+        {
+            finish!(
+                operation,
+                HandlerOutcome::Error {
+                    code: "fed_not_ready".into(),
+                    message: "Approval key registration is not ready yet.".into(),
+                }
+            );
+        }
         let outcome = match request.method.as_str() {
             HUB_READ_OPERATION | HUB_WATCH_OPERATION => {
                 let runtime = self
@@ -2907,11 +2973,21 @@ impl ModuleHandler for FedModuleHandler {
                     &request.value,
                     self.state.module_handle.get(),
                     &ctx,
+                    self.state.approver_offers.get().map(Arc::as_ref),
                 )
                 .await
             }
             fed_module::vault_approval_key::REGISTER | fed_module::vault_approval_key::REMOVE => {
-                fed_module::vault_approval_key::handle(store, caller.as_ref(), &request.value).await
+                fed_module::vault_approval_key::handle(
+                    store,
+                    caller.as_ref(),
+                    &request.value,
+                    self.state
+                        .approver_offers
+                        .get()
+                        .map(|sink| (sink.as_ref(), ctx.cancellation_token())),
+                )
+                .await
             }
             fed_module::tap_key::LOCAL_REGISTER | fed_module::tap_key::LOCAL_STATUS => {
                 fed_module::tap_key::handle(
@@ -4951,6 +5027,7 @@ mod tests {
             fleet_carrier: std::sync::OnceLock::new(),
             service_reads: Default::default(),
             registrations: Default::default(),
+            approver_offers: Default::default(),
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
@@ -5340,6 +5417,7 @@ mod tests {
                 fleet_carrier: std::sync::OnceLock::new(),
                 service_reads: Default::default(),
                 registrations: Default::default(),
+                approver_offers: Default::default(),
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),
@@ -5548,7 +5626,12 @@ mod tests {
             let handler = handler(Arc::clone(&cingulate), true, true);
             assert_eq!(
                 handler.control_ops(),
-                [CONSENT_V1, "consent.waits/v1", "consent.strict/v1"]
+                [
+                    CONSENT_V1,
+                    "consent.waits/v1",
+                    "consent.strict/v1",
+                    "approver.keys/v1"
+                ]
             );
             let request = request();
             assert!(request.is_consistent());
@@ -5577,12 +5660,23 @@ mod tests {
             let production = test_handler();
             assert_eq!(
                 production.control_ops(),
-                [CONSENT_V1, "consent.waits/v1", "consent.strict/v1"]
+                [
+                    CONSENT_V1,
+                    "consent.waits/v1",
+                    "consent.strict/v1",
+                    "approver.keys/v1"
+                ]
             );
             let cingulate = Arc::new(Cingulate::default());
             for served in [false, true] {
                 let handler = handler(Arc::clone(&cingulate), true, served);
-                assert_eq!(handler.control_ops().is_empty(), !served);
+                assert_eq!(
+                    handler.control_ops().contains(&CONSENT_V1.to_owned()),
+                    served
+                );
+                if !served {
+                    assert_eq!(handler.control_ops(), ["approver.keys/v1"]);
+                }
                 let ops = if served {
                     vec!["unknown/v1"]
                 } else {

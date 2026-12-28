@@ -540,7 +540,7 @@ async fn a_key_never_changes_between_first_and_second() {
             module_id: "claustrum".into(),
         };
         let store = Arc::clone(&fixture.store);
-        let answer = crate::vault_approval_key::handle(store, Some(&caller), &vault).await;
+        let answer = crate::vault_approval_key::handle(store, Some(&caller), &vault, None).await;
         assert!(
             matches!(&answer, HandlerOutcome::Error { code, .. } if code == "fed_bad_request"),
             "{answer:?}"

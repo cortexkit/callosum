@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::Principal;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     approval_public_key::ApprovalKey,
@@ -45,16 +46,7 @@ pub async fn handle(
     store: Arc<FedStore>,
     caller: Option<&Principal>,
     value: &Value,
-) -> HandlerOutcome {
-    handle_with_approvers(store, caller, value, None).await
-}
-
-/// Handle a vault call and accept live registrations for offering.
-pub async fn handle_with_approvers(
-    store: Arc<FedStore>,
-    caller: Option<&Principal>,
-    value: &Value,
-    approvers: Option<&dyn LiveApproverOffers>,
+    approvers: Option<(&dyn LiveApproverOffers, CancellationToken)>,
 ) -> HandlerOutcome {
     if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "claustrum") {
         return error(
@@ -82,7 +74,7 @@ fn params<T: DeserializeOwned>(value: &Value) -> Option<T> {
 async fn register(
     store: Arc<FedStore>,
     encoded: &str,
-    approvers: Option<&dyn LiveApproverOffers>,
+    approvers: Option<(&dyn LiveApproverOffers, CancellationToken)>,
 ) -> HandlerOutcome {
     let key = (encoded.len() == ENCODED_KEY_LEN)
         .then(|| URL_SAFE_NO_PAD.decode(encoded).ok())
@@ -91,6 +83,11 @@ async fn register(
     let Some(key) = key else {
         return bad_request("expected an uncompressed P-256 point in unpadded base64url");
     };
+    if let Some((approvers, _)) = &approvers {
+        if !approvers.before_registration().await {
+            return unavailable();
+        }
+    }
     let wanted = key.clone();
     let current = run_blocking(
         "vault approval key register",
@@ -114,7 +111,9 @@ async fn register(
     .await;
     match current {
         Ok(Ok(LocalKeyRegistration::Stored(row))) if row.key == key => {
-            if let Some(approvers) = approvers {
+            if let Some((approvers, request)) =
+                approvers.filter(|(_, request)| !request.is_cancelled())
+            {
                 approvers
                     .offer_live(
                         ApproverKey::own(
@@ -122,7 +121,7 @@ async fn register(
                             ApproverAlg::P256,
                             URL_SAFE_NO_PAD.encode(key.as_bytes()),
                         ),
-                        &|| true,
+                        &|| !request.is_cancelled(),
                     )
                     .await;
             }

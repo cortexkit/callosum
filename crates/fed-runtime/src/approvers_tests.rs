@@ -459,6 +459,44 @@ async fn a_take_over_is_sent_again_after_a_lost_answer_or_a_silent_service() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_registration_before_the_reporter_starts_is_not_historic() {
+    let phone = peer();
+    let rig = Rig::new(phones(&[(phone, "p:1", None)]));
+    rig.store.change(|here| here.unreadable = true);
+    assert!(!rig.approvers.before_registration().await);
+    assert!(rig.service.calls().is_empty());
+    rig.store.change(|here| here.unreadable = false);
+    assert!(rig.approvers.before_registration().await);
+    rig.store.change(|here| {
+        here.phones.insert(phone, ("p:1", Some(1)));
+    });
+    assert_eq!(
+        rig.offer(&phone_key(phone, "p:1", 1)).await,
+        Ok(ListedState::Waits)
+    );
+    assert!(
+        matches!(&rig.service.calls()[0], Call::TakeOver(request) if request.devices.is_empty())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retrying_the_first_takeover_cannot_adopt_a_new_registration() {
+    let phone = peer();
+    let rig = Rig::new(phones(&[(phone, "p:1", Some(1))]));
+    rig.kept().fault = Some(Fault::Refuses("busy"));
+    assert!(rig.approvers.compare_in_turn().await.is_err());
+    rig.store.change(|here| {
+        here.phones.insert(phone, ("p:1", Some(2)));
+    });
+    rig.approvers.compare_in_turn().await.unwrap();
+    assert!(rig.kept().keys.is_empty());
+    assert_eq!(
+        rig.offer(&phone_key(phone, "p:1", 2)).await,
+        Ok(ListedState::Waits)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_offer_takes_over_first_and_no_registration_offers_a_stored_key() {
     let (phone, other) = (peer(), peer());
     let rig = Rig::new(phones(&[(phone, "p:1", Some(1)), (other, "p:2", Some(2))]))
@@ -732,7 +770,7 @@ async fn a_refused_take_over_waits_for_what_can_change_the_answer() {
         assert!(error.contains(code), "{error}");
         assert_eq!(rig.service.calls().len(), 1, "{code}");
 
-        rig.store.change(|here| here.own = Some(5));
+        rig.store.change(|here| here.phones.clear());
         a_while().await;
         assert_eq!(rig.service.take_overs(), 1 + usize::from(changes_help));
         rig.reconnect();
@@ -740,6 +778,9 @@ async fn a_refused_take_over_waits_for_what_can_change_the_answer() {
             rig.service.take_overs() == 2 + usize::from(changes_help)
         })
         .await;
+        rig.store.change(|here| {
+            here.phones.insert(phone, ("p:1", Some(1)));
+        });
         rig.offer(&device).await.unwrap();
     }
 }
@@ -812,10 +853,7 @@ async fn the_end_of_the_program_waits_for_no_answer() {
 /// One name that the service can't take would fail the whole take-over.
 #[test]
 fn names_fit_what_the_service_takes() {
-    assert_eq!(
-        wire_name(" \n Ufuk's\tiPhone "),
-        Some("Ufuk'siPhone".into())
-    );
+    assert_eq!(wire_name(" \n Pat's\tphone "), Some("Pat'sphone".into()));
     assert_eq!(wire_name("\u{200B}\n "), None);
     let long = wire_name(&"名前".repeat(100)).unwrap();
     assert!((126..=approver::NAME_MAX_BYTES).contains(&long.len()));
