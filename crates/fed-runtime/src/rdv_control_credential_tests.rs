@@ -955,11 +955,11 @@ const FIRST_SIGN_IN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const SECOND_SIGN_IN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
 
 #[tokio::test]
-async fn device_copy_pretag_control_requests_and_outcomes() {
+async fn device_copy_control_requests_and_outcomes() {
     use cortexkit_fed_client::device_copy::DeviceCopy;
 
     let vectors: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../test-vectors/device-copy-pretag/device-copy.json"
+        "../../../test-vectors/device-copy-v1/device-copy.json"
     ))
     .unwrap();
     let no_copy = serde_json::json!({"name":"previous-client", "request":{"by":"old", "path":"/v1/ws"}, "reply":{"status":101}});

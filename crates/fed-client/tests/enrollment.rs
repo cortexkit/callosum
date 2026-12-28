@@ -500,11 +500,11 @@ fn start_params(control_url: String, account_id: &str) -> StartEnrollment {
 }
 
 #[tokio::test]
-async fn device_copy_pretag_enrollment_requests_and_outcomes() {
+async fn device_copy_enrollment_requests_and_outcomes() {
     use cortexkit_fed_client::device_copy::DeviceCopy;
 
     let vectors: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../test-vectors/device-copy-pretag/device-copy.json"
+        "../../../test-vectors/device-copy-v1/device-copy.json"
     ))
     .unwrap();
     let at = 1_800_000_060_000;

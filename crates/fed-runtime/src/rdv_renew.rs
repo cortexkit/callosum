@@ -78,7 +78,7 @@ pub(crate) mod tests {
     use probes::isolated as isolated_renewal;
 
     #[tokio::test]
-    async fn device_copy_pretag_renewal_requests_and_outcomes() {
+    async fn device_copy_renewal_requests_and_outcomes() {
         use cortexkit_fed_client::{
             device_copy::DeviceCopy,
             renewal::{CredentialStanding, TerminalReason},
@@ -133,7 +133,7 @@ pub(crate) mod tests {
         }
 
         let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../test-vectors/device-copy-pretag/device-copy.json"
+            "../../../test-vectors/device-copy-v1/device-copy.json"
         ))
         .unwrap();
         let older_client = serde_json::json!({"name":"older-client", "request":{"path":"/v1/device/token/renew"}, "reply":{"status":200}});
@@ -743,14 +743,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn device_replaces_pretag_removal_replies_replay_through_production() {
+    async fn device_replaces_removal_replies_replay_through_production() {
         use cortexkit_fed_client::renewal::{ReplacedBy, TerminalReason};
         use probes::Failure;
         use sha2::Digest;
 
         let json_bytes =
-            include_bytes!("../../../test-vectors/device-replaces-pretag/device-replaces.json");
-        let sums = include_str!("../../../test-vectors/device-replaces-pretag/SHA256SUMS");
+            include_bytes!("../../../test-vectors/device-replaces-v1/device-replaces.json");
+        let sums = include_str!("../../../test-vectors/device-replaces-v1/SHA256SUMS");
         assert_eq!(
             sums.trim(),
             format!(

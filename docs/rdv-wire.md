@@ -625,7 +625,7 @@ turn the present row to `kept` after confirming it is them. The local
 operations that expose and keep this state are in `push-wire.md` ("Whether
 this computer was replaced"). Recorded service replies with and without
 `replaced_by` are in
-[`device-replaces-pretag`](../test-vectors/device-replaces-pretag/README.md).
+[`device-replaces-v1`](../test-vectors/device-replaces-v1/README.md).
 
 **Copies of the same computer.** A computer that knows the local service's hash
 of its system ID sends `CK-Device-Copy: v1 <copy> <counts_since_ms>` on every
@@ -662,7 +662,7 @@ A client with the old copy signs out locally, never asks the account service to
 remove the shared entry, and records the replacement with `same_key: true`; if
 refused at sign-in while signed out, it writes only the replacement row. A close
 with no body still needs the ordinary renewal challenge to learn why it was
-closed. See [the recorded exchanges](../test-vectors/device-copy-pretag/README.md).
+closed. See [the recorded exchanges](../test-vectors/device-copy-v1/README.md).
 
 **Vectors.** The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs
 the client's production exchange, transcript and signature builder, HTTP

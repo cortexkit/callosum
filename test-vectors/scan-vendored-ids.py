@@ -188,26 +188,26 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/device-replaces-pretag/{name}": {
+        f"test-vectors/device-replaces-v1/{name}": {
             "sha256": sha256,
             "source_repo": (
                 "callosum (provenance README for account service samples)"
                 if name == "README.md"
-                else "cortexkit-cloud (account service, device-replaces pre-tag; replaced_by live not before 28 December)"
+                else "cortexkit-cloud (account service, tag device-replaces-v1)"
             ),
-            "source_path": f"test-vectors/device-replaces-pretag/{name}",
+            "source_path": f"test-vectors/device-replaces-v1/{name}",
         }
         for name, sha256 in {
-            "README.md": "a9609533a023a1148d24e32d1cba567e8a3b1310aef9a1b2f470510750c7d2ba",
+            "README.md": "55ccd21c3ef0f6a3493a86f46abb71ed3601fdf2efd2f6ce248a1b89dcd2056d",
             "SHA256SUMS": "a11509311850db347e52a5d9790d83b4184e3320f0a6497cc5f9278e5c86316f",
             "device-replaces.json": "a5764fc9018ed31ae2f6b8732969e0d5728966915e5bc5f03f78e751834137cd",
         }.items()
     },
     **{
-        f"test-vectors/device-copy-pretag/{name}": {
+        f"test-vectors/device-copy-v1/{name}": {
             "sha256": sha256,
-            "source_repo": "cortexkit-cloud (account service, device-copy pre-tag)",
-            "source_path": f"test-vectors/device-copy-pretag/{name}",
+            "source_repo": "cortexkit-cloud (account service, tag device-copy-v1)",
+            "source_path": f"test-vectors/device-copy-v1/{name}",
         }
         for name, sha256 in {
             "README.md": "38adfe01e20a80830b3a81960fecb6bf2dbeb47e5c0a73a2f7c687852528612a",
