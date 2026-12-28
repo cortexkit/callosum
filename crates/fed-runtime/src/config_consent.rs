@@ -553,7 +553,7 @@ impl ConsentHandler {
         let mut params =
             match filing_params(&request, &correlation, lifetime_ms(budget), support.files) {
                 Ok(params) => params,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
         // Approvals returns the pending card for a repeated key. The key is
         // separate from the correlation, which only the binding may carry.
@@ -900,9 +900,11 @@ pub fn filing_params(
     correlation: &str,
     expires_in_ms: u64,
     files_supported: bool,
-) -> Result<Value, ConsentReply> {
+) -> Result<Value, Box<ConsentReply>> {
     build_filing(request, correlation, Some(expires_in_ms), files_supported).map_err(|()| {
-        ConsentReply::unavailable("the plan exceeds or does not fit the approval card")
+        Box::new(ConsentReply::unavailable(
+            "the plan exceeds or does not fit the approval card",
+        ))
     })
 }
 

@@ -961,7 +961,7 @@ impl ConsentHandler {
                 .await
             {
                 Ok(opened) => opened,
-                Err(reply) => return reply,
+                Err(reply) => return *reply,
             };
             let binding = CardBinding {
                 decline_only,
@@ -1020,7 +1020,7 @@ impl ConsentHandler {
         request: &ConsentRequest,
         extras: &RequestExtras,
         card_unknown: bool,
-    ) -> Result<OpenedCard, ConsentReply> {
+    ) -> Result<OpenedCard, Box<ConsentReply>> {
         let _changing = cards.changing.lock().await;
         let plan_digest = turn.plan_digest.clone();
         let replaces: Option<String> = extras.replaces.clone().map(String::from);
@@ -1037,9 +1037,9 @@ impl ConsentHandler {
             })
             .await;
         let Some((row, replaced)) = rows else {
-            return Err(ConsentReply::unavailable(
+            return Err(Box::new(ConsentReply::unavailable(
                 "the record of waiting settings approvals could not be read",
-            ));
+            )));
         };
         let dedup_key = replaced
             .as_ref()
@@ -1076,15 +1076,15 @@ impl ConsentHandler {
             return Ok(earlier(card));
         }
         let Some(support) = self.cingulate.config_plan_support().await else {
-            return Err(ConsentReply::unavailable(
+            return Err(Box::new(ConsentReply::unavailable(
                 "couldn't check what Approvals supports",
-            ));
+            )));
         };
         if let Some(card) = known.as_mut().filter(|_| support.get_by_key) {
             let Ok(found) = cards.find(card).await else {
-                return Err(ConsentReply::unavailable(
+                return Err(Box::new(ConsentReply::unavailable(
                     "Approvals could not say whether the card is already there",
-                ));
+                )));
             };
             if let Some(found) = found {
                 card.elicitation_id = Some(found.elicitation_id);
@@ -1100,21 +1100,21 @@ impl ConsentHandler {
         })
         .await;
         let Ok(Ok(any_key)) = keys else {
-            return Err(super::approval_keys_unreadable());
+            return Err(Box::new(super::approval_keys_unreadable()));
         };
         if !any_key {
             tracing::info!(target: "consent",
                 "no available approval surface has an eligible key; the waiting request cannot be raised");
-            return Err(ConsentReply::unavailable(
+            return Err(Box::new(ConsentReply::unavailable(
                 "no available approval surface has an eligible key",
-            ));
+            )));
         }
         if !support.no_expiry {
             tracing::info!(target: "consent",
                 "Approvals can't be reached or takes no settings card without a deadline");
-            return Err(ConsentReply::unavailable(
+            return Err(Box::new(ConsentReply::unavailable(
                 "Approvals takes no settings card without a deadline",
-            ));
+            )));
         }
         let repeated = known.is_some();
         let mut card = known.unwrap_or_else(|| WaitingCard {
@@ -1140,9 +1140,9 @@ impl ConsentHandler {
         extras.add_display(&mut params, request, support);
         if !repeated {
             if !cards.save(&card).await {
-                return Err(ConsentReply::unavailable(
+                return Err(Box::new(ConsentReply::unavailable(
                     "the waiting settings approval could not be recorded",
-                ));
+                )));
             }
             // A new card asks the person again.
             cards.state().settled.remove(&turn.plan_digest);
