@@ -163,6 +163,21 @@ impl Case {
             &self.directory,
         )
     }
+
+    fn proof(&self, directory: &dyn PhoneDirectory) -> Result<VerifiedProof, Check> {
+        verify_with_proof(
+            &self.bytes,
+            self.signature.as_deref(),
+            self.chosen,
+            Some(AnsweringSurface::Paired(phone().fingerprint())),
+            COMPUTER_HEX,
+            &CardBinding {
+                round: self.round,
+                ..card()
+            },
+            directory,
+        )
+    }
 }
 
 fn with_member(name: &str, value: Value) -> Vec<u8> {
@@ -543,6 +558,18 @@ fn vectors_match_production() {
     let key = signing_key();
     let mut cases = Vec::new();
     let mut push = |case: &Case, verdict: Result<(), Check>| {
+        match (verdict, case.proof(&case.directory)) {
+            (Ok(()), Ok(proof)) => {
+                assert_eq!(proof.statement, case.bytes);
+                assert_eq!(Some(&proof.signature), case.signature.as_ref());
+                assert_eq!(
+                    hex::encode(proof.key_sha256),
+                    key_fingerprint(&public_key(&key))
+                );
+            }
+            (Err(expected), Err(actual)) => assert_eq!(actual, expected, "{}", case.name),
+            (verdict, proof) => panic!("{}: reply {verdict:?}, proof {proof:?}", case.name),
+        }
         let mut value = json!({
             "name": case.name,
             "note": case.note,
@@ -645,4 +672,49 @@ fn vectors_match_production() {
         std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
         expected_sums
     );
+}
+
+#[test]
+fn verified_proof_uses_the_one_key_lookup_and_redacts_debug() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct OneLookup(Directory, AtomicUsize);
+
+    impl PhoneDirectory for OneLookup {
+        fn current_phone(
+            &self,
+            fingerprint: &str,
+        ) -> Result<Option<CurrentPhone>, cortexkit_store::StoreError> {
+            self.0.current_phone(fingerprint)
+        }
+
+        fn approval_key(
+            &self,
+            peer: PublicKey,
+            pairing_id: &str,
+        ) -> Result<Option<ApprovalKey>, cortexkit_store::StoreError> {
+            if self.1.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Ok(Some(
+                    ApprovalKey::parse(&public_key(&SigningKey::from_slice(&[0x5b; 32]).unwrap()))
+                        .unwrap(),
+                ));
+            }
+            self.0.approval_key(peer, pairing_id)
+        }
+
+        fn any_current_key(&self, _: bool) -> Result<bool, cortexkit_store::StoreError> {
+            panic!("the answer check must not use a filing availability check")
+        }
+    }
+
+    let case = valid();
+    let directory = OneLookup(case.directory.clone(), AtomicUsize::new(0));
+    let proof = case.proof(&directory).unwrap();
+    assert_eq!(directory.1.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hex::encode(proof.key_sha256),
+        key_fingerprint(&public_key(&signing_key()))
+    );
+    assert_eq!(format!("{proof:?}"), "VerifiedProof { .. }");
+    assert_eq!(format!("{proof:#?}"), "VerifiedProof { .. }");
 }

@@ -48,7 +48,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::approval_public_key::{ApprovalKey, KeyKind, RSA_SIGNATURE_LEN};
 use crate::consent_statement::{
-    verify, AnsweringSurface, CardBinding, Check, CurrentPhone, PhoneDirectory,
+    verify_with_proof, AnsweringSurface, CardBinding, Check, CurrentPhone, PhoneDirectory,
+    VerifiedProof,
 };
 use crate::roster::DeviceClass;
 use crate::store::FedStore;
@@ -389,7 +390,7 @@ fn lifetime_ms(remaining: Duration) -> u64 {
 /// How a wait on the card ended.
 enum Settled {
     /// A person approved, and every check of the statement passed.
-    Approved,
+    Approved(VerifiedProof),
     /// A person pressed Decline. For a request that doesn't wait, `Unknown` and
     /// `Over` count as this too.
     Declined,
@@ -443,9 +444,20 @@ impl ConsentHandler {
     /// body, or the ERROR code and message.
     pub async fn serve_control_request(
         &self,
-        mut body: Value,
+        body: Value,
         cancel: CancellationToken,
     ) -> Result<Value, (&'static str, String)> {
+        self.serve_control_request_with_proof(body, cancel)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    /// Serve either kind of settings request, with proof beside an approved reply.
+    pub async fn serve_control_request_with_proof(
+        &self,
+        mut body: Value,
+        cancel: CancellationToken,
+    ) -> Result<(Value, Option<VerifiedProof>), (&'static str, String)> {
         let extras = RequestExtras::take(&mut body);
         let request: Option<ConsentRequest> = serde_json::from_value(body).ok();
         let (Some(request), Some(extras)) = (request, extras) else {
@@ -455,18 +467,20 @@ impl ConsentHandler {
                 "consent/v1 request could not be decoded".to_string(),
             ));
         };
-        let reply = if extras.waits {
+        let (reply, proof) = if extras.waits {
             self.handle_waiting(request, extras, cancel).await
         } else {
             self.handle_short(request, extras, MAX_BUDGET, cancel).await
         };
         match reply {
-            ConsentReply::Response(response) => serde_json::to_value(response).map_err(|_| {
-                (
-                    "internal",
-                    "consent/v1 response could not be encoded".to_string(),
-                )
-            }),
+            ConsentReply::Response(response) => serde_json::to_value(response)
+                .map(|body| (body, proof))
+                .map_err(|_| {
+                    (
+                        "internal",
+                        "consent/v1 response could not be encoded".to_string(),
+                    )
+                }),
             ConsentReply::Error { code, message } => Err((code, message)),
         }
     }
@@ -482,6 +496,16 @@ impl ConsentHandler {
         budget: Duration,
         cancel: CancellationToken,
     ) -> ConsentReply {
+        self.handle_with_proof(request, budget, cancel).await.0
+    }
+
+    /// Serve a short settings request, with proof beside an approved reply.
+    pub async fn handle_with_proof(
+        &self,
+        request: ConsentRequest,
+        budget: Duration,
+        cancel: CancellationToken,
+    ) -> (ConsentReply, Option<VerifiedProof>) {
         self.handle_short(request, RequestExtras::default(), budget, cancel)
             .await
     }
@@ -492,16 +516,22 @@ impl ConsentHandler {
         extras: RequestExtras,
         budget: Duration,
         cancel: CancellationToken,
-    ) -> ConsentReply {
+    ) -> (ConsentReply, Option<VerifiedProof>) {
         if !request.is_consistent() {
             tracing::warn!(target: "consent",
                 "refused a consent/v1 request whose binding does not describe its plan");
-            return ConsentReply::unavailable("the request binding does not describe its plan");
+            return (
+                ConsentReply::unavailable("the request binding does not describe its plan"),
+                None,
+            );
         }
         let Ok(_open) = Arc::clone(&self.open_requests).try_acquire_owned() else {
             tracing::warn!(target: "consent",
                 "too many open settings approval requests; this one cannot be raised");
-            return ConsentReply::unavailable("too many open settings approval requests");
+            return (
+                ConsentReply::unavailable("too many open settings approval requests"),
+                None,
+            );
         };
         let started = Instant::now();
         let budget = budget.min(MAX_BUDGET);
@@ -516,7 +546,7 @@ impl ConsentHandler {
         })
         .await;
         let Ok(Ok((paired_key, local_candidate))) = keys else {
-            return approval_keys_unreadable();
+            return (approval_keys_unreadable(), None);
         };
         // A live capability read is needed only for a local-only filing and for
         // a request with something that Approvals may not accept yet. One read
@@ -532,7 +562,12 @@ impl ConsentHandler {
                 // The basic filing still works with a known paired key. Leave
                 // out optional facts whose support could not be established.
                 None if paired_key => ConfigPlanSupport::default(),
-                None => return ConsentReply::unavailable("couldn't check what Approvals supports"),
+                None => {
+                    return (
+                        ConsentReply::unavailable("couldn't check what Approvals supports"),
+                        None,
+                    )
+                }
             };
             let directory = Arc::clone(&self.directory);
             let current = crate::blocking::run_blocking("consent key check", move || {
@@ -540,20 +575,23 @@ impl ConsentHandler {
             })
             .await;
             let Ok(Ok(current)) = current else {
-                return approval_keys_unreadable();
+                return (approval_keys_unreadable(), None);
             };
             any_key = current;
         }
         if !any_key {
             tracing::info!(target: "consent",
                 "no available approval surface has an eligible key; the request cannot be raised");
-            return ConsentReply::unavailable("no available approval surface has an eligible key");
+            return (
+                ConsentReply::unavailable("no available approval surface has an eligible key"),
+                None,
+            );
         }
         let correlation = hex::encode(rand::random::<[u8; 16]>());
         let mut params =
             match filing_params(&request, &correlation, lifetime_ms(budget), support.files) {
                 Ok(params) => params,
-                Err(reply) => return *reply,
+                Err(reply) => return (*reply, None),
             };
         // Approvals returns the pending card for a repeated key. The key is
         // separate from the correlation, which only the binding may carry.
@@ -577,7 +615,10 @@ impl ConsentHandler {
                     tracing::warn!(target: "consent",
                         "the approval card could not be confirmed; it may stay open until it expires");
                 }
-                return ConsentReply::unavailable("the approval card could not be filed");
+                return (
+                    ConsentReply::unavailable("the approval card could not be filed"),
+                    None,
+                );
             }
         };
         let elicitation_id = filed.elicitation_id;
@@ -596,21 +637,27 @@ impl ConsentHandler {
             () = tokio::time::sleep_until(deadline) => Settled::Expired,
             settled = self.follow_card(&elicitation_id, &card, Some(deadline)) => settled,
         };
-        if matches!(settled, Settled::Approved | Settled::Declined) {
+        if matches!(settled, Settled::Approved(_) | Settled::Declined) {
             if let Some(cards) = &self.waiting {
                 cards.forget_earlier_answers().await;
             }
         }
         match settled {
-            Settled::Approved if !cancel.is_cancelled() => {
+            Settled::Approved(proof) if !cancel.is_cancelled() => {
                 tracing::info!(target: "consent", "an eligible device approved the settings change");
-                ConsentReply::Response(ConsentResponse::new(&request, ConsentDecision::Approved))
+                (
+                    ConsentReply::Response(ConsentResponse::new(
+                        &request,
+                        ConsentDecision::Approved,
+                    )),
+                    Some(proof),
+                )
             }
-            Settled::Declined => ConsentReply::declined(&request),
-            Settled::Unknown | Settled::Over => ConsentReply::expired(&request),
-            Settled::Approved | Settled::Cancelled | Settled::Expired => {
+            Settled::Declined => (ConsentReply::declined(&request), None),
+            Settled::Unknown | Settled::Over => (ConsentReply::expired(&request), None),
+            Settled::Approved(_) | Settled::Cancelled | Settled::Expired => {
                 self.withdraw(&elicitation_id).await;
-                ConsentReply::expired(&request)
+                (ConsentReply::expired(&request), None)
             }
         }
     }
@@ -767,8 +814,9 @@ impl ConsentHandler {
                         // time until now.
                         card.expires_at_ms = (self.clock)();
                     }
-                    let Err(check) = self.check_answer(&record, &card).await else {
-                        return Settled::Approved;
+                    let check = match self.check_answer(&record, &card).await {
+                        Ok(proof) => return Settled::Approved(proof),
+                        Err(check) => check,
                     };
                     if check == Check::Unreadable {
                         tracing::debug!(target: "consent", "could not read the approval keys; checking the answer again");
@@ -816,7 +864,11 @@ impl ConsentHandler {
     }
 
     /// Run the statement checks on an answered record, off the async workers.
-    async fn check_answer(&self, record: &Value, card: &CardBinding) -> Result<(), Check> {
+    async fn check_answer(
+        &self,
+        record: &Value,
+        card: &CardBinding,
+    ) -> Result<VerifiedProof, Check> {
         let statement = record["statement"]
             .as_str()
             .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
@@ -858,7 +910,7 @@ impl ConsentHandler {
                 .ok()
         });
         crate::blocking::run_blocking("consent statement check", move || {
-            verify(
+            verify_with_proof(
                 &statement,
                 signature_len.map(|len| &signature_bytes[..len]),
                 &chosen,

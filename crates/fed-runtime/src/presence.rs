@@ -25,9 +25,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::approval_public_key::{ApprovalKey, KeyKind, RSA_SIGNATURE_LEN};
+use crate::approval_public_key::{fingerprint, ApprovalKey, KeyKind, RSA_SIGNATURE_LEN};
 use crate::config_consent::{reply_result, StoreDirectory};
-use crate::consent_statement::CurrentPhone;
+use crate::consent_statement::{CurrentPhone, VerifiedProof};
 use crate::forwarder::{DispatchOutcome, ServingDrain};
 use crate::lock_poison::lock_or_refuse;
 use crate::presence_statement::{self, Answer, Binding, Check, Purpose, ReviewScope};
@@ -325,6 +325,7 @@ impl Request {
 
 struct RequestResult {
     reply: PresenceReply,
+    proof: Option<VerifiedProof>,
     device: Option<PublicKey>,
     devices_reached: usize,
 }
@@ -333,6 +334,7 @@ impl RequestResult {
     fn unavailable(reason: &str) -> Self {
         Self {
             reply: unavailable(reason),
+            proof: None,
             device: None,
             devices_reached: 0,
         }
@@ -345,9 +347,25 @@ pub async fn handle_daemon_request(
     request: PresenceRequest,
     cancel: CancellationToken,
 ) -> PresenceReply {
+    handle_daemon_request_with_proof(registry, request, cancel)
+        .await
+        .0
+}
+
+/// Handle a device request, with proof beside a verified reply.
+pub async fn handle_daemon_request_with_proof(
+    registry: Option<&Arc<PresenceRegistry>>,
+    request: PresenceRequest,
+    cancel: CancellationToken,
+) -> (PresenceReply, Option<VerifiedProof>) {
     match registry {
-        Some(registry) => registry.request(request, cancel).await,
-        None => unavailable("not_ready"),
+        Some(registry) => {
+            let result = registry
+                .request_inner(Request::Device(request), cancel)
+                .await;
+            (result.reply, result.proof)
+        }
+        None => (unavailable("not_ready"), None),
     }
 }
 
@@ -357,20 +375,34 @@ pub async fn handle_daemon_request_any(
     request: AnyDevicePresenceRequest,
     cancel: CancellationToken,
 ) -> PresenceReply {
+    handle_daemon_request_any_with_proof(registry, request, cancel)
+        .await
+        .0
+}
+
+/// Handle an any-device request, with proof from the device that approved it.
+pub async fn handle_daemon_request_any_with_proof(
+    registry: Option<&Arc<PresenceRegistry>>,
+    request: AnyDevicePresenceRequest,
+    cancel: CancellationToken,
+) -> (PresenceReply, Option<VerifiedProof>) {
     let Some(registry) = registry else {
-        return unavailable(
-            if display_computer_name(&request.computer_name).is_empty() {
-                "bad_request"
-            } else {
-                "not_ready"
-            },
+        return (
+            unavailable(
+                if display_computer_name(&request.computer_name).is_empty() {
+                    "bad_request"
+                } else {
+                    "not_ready"
+                },
+            ),
+            None,
         );
     };
     let mut result = registry
         .request_inner(Request::AnyDevice(request), cancel)
         .await;
     result.reply.device = result.device.map(|peer| peer.fingerprint());
-    result.reply
+    (result.reply, result.proof)
 }
 
 /// Settle a review from the SDK; it binds the outcome to the original request.
@@ -379,11 +411,25 @@ pub async fn handle_daemon_request_review(
     request: PresenceReviewRequest,
     cancel: CancellationToken,
 ) -> PresenceReviewOutcome {
+    handle_daemon_request_review_with_proof(registry, request, cancel)
+        .await
+        .0
+}
+
+/// Settle either review scope, with proof beside a verified outcome.
+pub async fn handle_daemon_request_review_with_proof(
+    registry: Option<&Arc<PresenceRegistry>>,
+    request: PresenceReviewRequest,
+    cancel: CancellationToken,
+) -> (PresenceReviewOutcome, Option<VerifiedProof>) {
     match registry {
         Some(registry) => registry.request_review(request, cancel).await,
-        None => PresenceReviewOutcome::Unavailable {
-            reason: "not_ready".into(),
-        },
+        None => (
+            PresenceReviewOutcome::Unavailable {
+                reason: "not_ready".into(),
+            },
+            None,
+        ),
     }
 }
 
@@ -673,7 +719,7 @@ impl Ended {
             request_id: &self.request_id,
             digest: &self.digest,
         };
-        if check_answer(params, key, &binding)? == previous {
+        if check_answer(params, key, &binding)?.decision() == previous {
             Ok(())
         } else {
             Err(Refusal::AlreadyAnswered)
@@ -882,9 +928,18 @@ impl State {
         }
     }
 
-    fn finish(&mut self, request_id: &str, end: End, winner: Option<CurrentPhone>) {
+    fn finish(
+        &mut self,
+        request_id: &str,
+        end: End,
+        winner: Option<(CurrentPhone, Option<VerifiedProof>)>,
+    ) {
         let Some(pending) = self.pending.remove(request_id) else {
             return;
+        };
+        let (winner, proof) = match winner {
+            Some((owner, proof)) => (Some(owner), proof),
+            None => (None, None),
         };
         let purpose = pending.request.purpose();
         self.prune_ended();
@@ -931,6 +986,7 @@ impl State {
         };
         let reply = RequestResult {
             reply: end.reply(),
+            proof,
             device: winner.as_ref().map(|owner| owner.peer),
             devices_reached: seen_by
                 .iter()
@@ -1223,30 +1279,44 @@ impl PresenceRegistry {
         req: PresenceRequest,
         cancel: CancellationToken,
     ) -> PresenceReply {
-        self.request_inner(Request::Device(req), cancel).await.reply
+        handle_daemon_request_with_proof(Some(self), req, cancel)
+            .await
+            .0
     }
 
     async fn request_review(
         self: &Arc<Self>,
         request: PresenceReviewRequest,
         cancel: CancellationToken,
-    ) -> PresenceReviewOutcome {
+    ) -> (PresenceReviewOutcome, Option<VerifiedProof>) {
         let Some(req) = Request::from_review(request) else {
-            return PresenceReviewOutcome::Unavailable {
-                reason: "not_supported".into(),
-            };
+            return (
+                PresenceReviewOutcome::Unavailable {
+                    reason: "not_supported".into(),
+                },
+                None,
+            );
         };
         let result = self.request_inner(req, cancel).await;
         match (result.reply.outcome, result.device) {
-            (PresenceOutcome::Verified, Some(peer)) => PresenceReviewOutcome::Verified {
-                device: peer.fingerprint(),
-            },
-            (PresenceOutcome::Declined, Some(peer)) => PresenceReviewOutcome::Declined {
-                device: peer.fingerprint(),
-            },
-            _ => PresenceReviewOutcome::Unavailable {
-                reason: result.reply.reason.unwrap_or_else(|| "internal".into()),
-            },
+            (PresenceOutcome::Verified, Some(peer)) => (
+                PresenceReviewOutcome::Verified {
+                    device: peer.fingerprint(),
+                },
+                result.proof,
+            ),
+            (PresenceOutcome::Declined, Some(peer)) => (
+                PresenceReviewOutcome::Declined {
+                    device: peer.fingerprint(),
+                },
+                None,
+            ),
+            _ => (
+                PresenceReviewOutcome::Unavailable {
+                    reason: result.reply.reason.unwrap_or_else(|| "internal".into()),
+                },
+                None,
+            ),
         }
     }
 
@@ -2259,7 +2329,11 @@ impl PresenceRegistry {
             state.finish(id, end, None);
             return Err(Refusal::ended(end));
         }
-        state.finish(id, End::Answered(answer), Some(phone.clone()));
+        state.finish(
+            id,
+            End::Answered(answer.decision()),
+            Some((phone.clone(), answer.into_proof())),
+        );
         Ok(())
     }
 }
@@ -2327,15 +2401,48 @@ fn is_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn check_answer(
-    params: &Value,
-    key: Option<&ApprovalKey>,
+enum CheckedAnswer<'a> {
+    Approve {
+        statement: &'a [u8],
+        signature: Vec<u8>,
+        key: &'a ApprovalKey,
+    },
+    Decline,
+}
+
+impl CheckedAnswer<'_> {
+    fn decision(&self) -> Answer {
+        match self {
+            Self::Approve { .. } => Answer::Approve,
+            Self::Decline => Answer::Decline,
+        }
+    }
+
+    fn into_proof(self) -> Option<VerifiedProof> {
+        match self {
+            Self::Approve {
+                statement,
+                signature,
+                key,
+            } => Some(VerifiedProof {
+                statement: statement.to_vec(),
+                signature,
+                key_sha256: fingerprint(key.as_bytes()),
+            }),
+            Self::Decline => None,
+        }
+    }
+}
+
+fn check_answer<'a>(
+    params: &'a Value,
+    key: Option<&'a ApprovalKey>,
     binding: &Binding<'_>,
-) -> Result<Answer, Refusal> {
+) -> Result<CheckedAnswer<'a>, Refusal> {
     let fields = params.as_object().ok_or(Check::Members)?;
     if fields.len() == 2 && fields.contains_key("answer") {
         return match params["answer"].as_str() {
-            Some("decline") => Ok(Answer::Decline),
+            Some("decline") => Ok(CheckedAnswer::Decline),
             Some(_) => Err(Check::Value.into()),
             None => Err(Check::Members.into()),
         };
@@ -2344,7 +2451,10 @@ fn check_answer(
     {
         return Err(Check::Members.into());
     }
-    let statement = params["statement"].as_str().ok_or(Check::Members)?;
+    let statement = params["statement"]
+        .as_str()
+        .ok_or(Check::Members)?
+        .as_bytes();
     let max_encoded_len = if key.is_some_and(|key| key.kind() == KeyKind::Rsa2048) {
         RSA_SIGNATURE_LEN.div_ceil(3) * 4
     } else {
@@ -2354,12 +2464,14 @@ fn check_answer(
         .as_str()
         .filter(|text| text.len() <= max_encoded_len)
         .and_then(|text| STANDARD.decode(text).ok());
-    Ok(presence_statement::verify(
-        statement.as_bytes(),
-        signature.as_deref(),
-        key,
-        binding,
-    )?)
+    match presence_statement::verify(statement, signature.as_deref(), key, binding)? {
+        Answer::Approve => Ok(CheckedAnswer::Approve {
+            statement,
+            signature: signature.ok_or(Check::Signature)?,
+            key: key.ok_or(Check::Signature)?,
+        }),
+        Answer::Decline => Ok(CheckedAnswer::Decline),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

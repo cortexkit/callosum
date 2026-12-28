@@ -1,5 +1,7 @@
 use super::*;
-use crate::config_consent::tests::{answered, now, request, statement, vector, Directory, NOW_MS};
+use crate::config_consent::tests::{
+    answered, assert_proof, now, registered_key, request, statement, vector, Directory, NOW_MS,
+};
 use crate::consent_statement::CLOCK_SKEW_MS;
 use crate::store::TestDir;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -338,6 +340,8 @@ struct Fixture {
 }
 
 type Served = tokio::task::JoinHandle<Result<Value, (&'static str, String)>>;
+type ServedWithProof =
+    tokio::task::JoinHandle<Result<(Value, Option<VerifiedProof>), (&'static str, String)>>;
 
 /// One process of Callosum over the fixture's store.
 struct Process {
@@ -419,6 +423,11 @@ impl Process {
         self.serve(waiting(request), &CancellationToken::new())
     }
 
+    fn serve_with_proof(&self, body: Value, cancel: &CancellationToken) -> ServedWithProof {
+        let (handler, cancel) = (Arc::clone(&self.handler), cancel.clone());
+        tokio::spawn(async move { handler.serve_control_request_with_proof(body, cancel).await })
+    }
+
     fn sweep(&self) -> tokio::task::JoinHandle<()> {
         let (handler, early) = (Arc::clone(&self.handler), Arc::clone(&self.early));
         tokio::spawn(async move { handler.withdraw_unclaimed_cards(&early).await })
@@ -453,6 +462,23 @@ async fn outcome(served: Served) -> String {
     {
         Ok(reply) => reply["decision"].as_str().unwrap().to_owned(),
         Err((code, _)) => code.to_owned(),
+    }
+}
+
+async fn reply_with_proof(served: ServedWithProof) -> (Value, Option<VerifiedProof>) {
+    tokio::time::timeout(HANG_GUARD, served)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+fn assert_waiting_proof(proof: Option<VerifiedProof>, approvals: &Approvals, approve: bool) {
+    if approve {
+        let cards = approvals.cards.lock().unwrap();
+        assert_proof(proof, &cards[0].record, &registered_key());
+    } else {
+        assert!(proof.is_none());
     }
 }
 
@@ -588,7 +614,9 @@ async fn the_requests_are_those_that_approvals_recorded() {
 async fn a_card_that_asks_again_takes_the_next_answer() {
     for approve in [true, false] {
         let fixture = Fixture::new();
-        let asked = fixture.start_with(true, later).ask(&request());
+        let asked = fixture
+            .start_with(true, later)
+            .serve_with_proof(waiting(&request()), &CancellationToken::new());
         fixture.approvals.called("consent.await", 1).await;
         fixture.approvals.approve(0, LATER_MS - CLOCK_SKEW_MS - 1);
         fixture
@@ -602,7 +630,9 @@ async fn a_card_that_asks_again_takes_the_next_answer() {
             fixture.approvals.decline(0);
         }
         let expected = if approve { "approved" } else { "declined" };
-        assert_eq!(outcome(asked).await, expected);
+        let (reply, proof) = reply_with_proof(asked).await;
+        assert_eq!(reply["decision"], expected);
+        assert_waiting_proof(proof, &fixture.approvals, approve);
         assert_eq!(fixture.approvals.calls("consent.request").len(), 1);
     }
 }
@@ -616,11 +646,12 @@ async fn nobody_can_approve_what_the_card_cannot_explain() {
         plan.changeset.policy_changes = vec![json!({"example": true})];
         let request = ConsentRequest::new(plan).unwrap();
         let fixture = Fixture::new();
-        let mut asked = fixture.start().ask(&request);
+        let cancel = CancellationToken::new();
+        let mut asked = fixture.start().serve_with_proof(waiting(&request), &cancel);
         fixture.approvals.called("consent.await", 1).await;
         if restarted {
             asked.abort();
-            asked = fixture.start().ask(&request);
+            asked = fixture.start().serve_with_proof(waiting(&request), &cancel);
             fixture.approvals.called("consent.await", 2).await;
         }
         fixture.approvals.approve(0, NOW_MS);
@@ -633,7 +664,9 @@ async fn nobody_can_approve_what_the_card_cannot_explain() {
             "decision"
         );
         fixture.approvals.decline(0);
-        assert_eq!(outcome(asked).await, "declined");
+        let (reply, proof) = reply_with_proof(asked).await;
+        assert_eq!(reply["decision"], "declined");
+        assert!(proof.is_none());
     }
 }
 
@@ -886,6 +919,108 @@ async fn a_cancel_from_the_daemon_withdraws_the_card() {
 }
 
 #[tokio::test]
+async fn short_proof_obeys_the_final_cancel_check_but_not_a_late_deadline() {
+    for cancel_after_check in [false, true] {
+        let fixture = Fixture::new();
+        let process = fixture.start();
+        let waiting = process.ask(&request());
+        fixture.approvals.called("consent.await", 1).await;
+        fixture.approvals.approve(0, NOW_MS);
+        assert_eq!(outcome(waiting).await, "approved");
+
+        let cancel = CancellationToken::new();
+        let short = plan(8);
+        let asked = process.serve_with_proof(serde_json::to_value(&short).unwrap(), &cancel);
+        fixture.approvals.called("consent.await", 2).await;
+        let db = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        fixture.approvals.approve(1, NOW_MS);
+        let cards = process.handler.waiting.as_ref().unwrap();
+        // The short path takes this lock after verification, then forgets the
+        // settled waiting card. The write cannot finish while we hold SQLite.
+        eventually(|| cards.changing.try_lock().is_err()).await;
+        assert!(!asked.is_finished());
+        if cancel_after_check {
+            cancel.cancel();
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(MAX_BUDGET + Duration::from_secs(1)).await;
+            tokio::time::resume();
+        }
+        db.execute_batch("ROLLBACK").unwrap();
+        let (reply, proof) = reply_with_proof(asked).await;
+        if cancel_after_check {
+            assert_eq!(reply["decision"], "expired");
+            assert!(proof.is_none());
+        } else {
+            assert_eq!(reply["decision"], "approved");
+            let cards = fixture.approvals.cards.lock().unwrap();
+            assert_proof(proof, &cards[1].record, &registered_key());
+        }
+    }
+}
+
+#[tokio::test]
+async fn waiting_proof_obeys_cancellation_and_replacement_at_settlement() {
+    thread_local! {
+        static CLOCK_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    fn clock() -> u64 {
+        CLOCK_READS.set(CLOCK_READS.get() + 1);
+        NOW_MS
+    }
+
+    for after_settlement in [false, true] {
+        for replace in [false, true] {
+            let fixture = Fixture::new();
+            let process = fixture.start_with(true, clock);
+            let cards = process.handler.waiting.as_ref().unwrap();
+            let request = request();
+            let digest = request.plan_digest.as_str();
+            let cancel = CancellationToken::new();
+            let asked = process.serve_with_proof(waiting(&request), &cancel);
+            fixture.approvals.called("consent.await", 1).await;
+            let end = if replace {
+                cards.state().open[digest].replaced.clone()
+            } else {
+                cancel.clone()
+            };
+
+            if after_settlement {
+                let db = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+                db.execute_batch("BEGIN IMMEDIATE").unwrap();
+                fixture.approvals.approve(0, NOW_MS);
+                // Settlement has accepted the answer, but saving it still waits on SQLite.
+                eventually(|| cards.state().settled.contains(digest)).await;
+                assert!(!asked.is_finished());
+                end.cancel();
+                db.execute_batch("ROLLBACK").unwrap();
+            } else {
+                let changing = cards.changing.lock().await;
+                CLOCK_READS.set(0);
+                fixture.approvals.approve(0, NOW_MS);
+                // Reading the clock for settlement follows the answer check.
+                // The first read after the card is answered is for its binding.
+                eventually(|| CLOCK_READS.get() >= 2).await;
+                assert!(!cards.state().settled.contains(digest));
+                end.cancel();
+                drop(changing);
+            }
+            let (reply, proof) = reply_with_proof(asked).await;
+            assert_eq!(
+                reply["decision"],
+                if after_settlement {
+                    "approved"
+                } else {
+                    "expired"
+                }
+            );
+            assert_waiting_proof(proof, &fixture.approvals, after_settlement);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_lost_connection_keeps_the_card_for_the_next_process() {
     let fixture = Fixture::new();
     let process = fixture.start();
@@ -1013,7 +1148,8 @@ async fn an_answer_is_repeated_once_by_the_next_process_and_then_asked_anew() {
         let expected = if approve { "approved" } else { "declined" };
         let fixture = Fixture::new();
         let first = fixture.start();
-        let asked = first.ask(&request());
+        let cancel = CancellationToken::new();
+        let asked = first.serve_with_proof(waiting(&request()), &cancel);
         fixture.approvals.called("consent.await", 1).await;
         if approve {
             fixture.approvals.approve(0, NOW_MS);
@@ -1021,10 +1157,19 @@ async fn an_answer_is_repeated_once_by_the_next_process_and_then_asked_anew() {
             fixture.approvals.decline(0);
         }
         // This reply gets lost with the connection.
-        assert_eq!(outcome(asked).await, expected);
+        let (first_reply, proof) = reply_with_proof(asked).await;
+        assert_eq!(first_reply["decision"], expected);
+        assert_waiting_proof(proof, &fixture.approvals, approve);
 
         let second = fixture.start();
-        assert_eq!(outcome(second.ask(&request())).await, expected);
+        let (second_reply, proof) =
+            reply_with_proof(second.serve_with_proof(waiting(&request()), &cancel)).await;
+        assert_eq!(
+            serde_json::to_vec(&second_reply).unwrap(),
+            serde_json::to_vec(&first_reply).unwrap()
+        );
+        assert_waiting_proof(proof, &fixture.approvals, approve);
+        assert_eq!(fixture.approvals.calls("consent.await").len(), 2);
         assert_eq!(fixture.approvals.states(), ["answered"]);
 
         // The same plan again in this process: the person is asked again.

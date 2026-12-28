@@ -1,5 +1,5 @@
 use super::*;
-use crate::consent_statement::{CLOCK_SKEW_MS, LOCAL_STATEMENT_VERSION, STATEMENT_VERSION};
+use crate::consent_statement::{verify, CLOCK_SKEW_MS, LOCAL_STATEMENT_VERSION, STATEMENT_VERSION};
 use cortexkit_approval_statement::settings::{Signer as StatementSigner, Statement};
 use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
 use std::path::Path;
@@ -29,7 +29,7 @@ fn signing_key() -> SigningKey {
     SigningKey::from_slice(&[0x5a; 32]).unwrap()
 }
 
-fn registered_key() -> [u8; 65] {
+pub(super) fn registered_key() -> [u8; 65] {
     VerifyingKey::from(&signing_key())
         .to_encoded_point(false)
         .as_bytes()
@@ -239,6 +239,28 @@ pub(super) fn answered(seq: u64, choice: &str, signed: Option<(String, String)>)
     record
 }
 
+pub(super) fn assert_proof(proof: Option<VerifiedProof>, record: &Value, key: &[u8]) {
+    let decode = |field: &str| {
+        URL_SAFE_NO_PAD
+            .decode(record[field].as_str().unwrap())
+            .unwrap()
+    };
+    assert_proof_bytes(
+        proof.unwrap(),
+        &decode("statement"),
+        &decode("signature_b64url"),
+        key,
+    );
+}
+
+fn assert_proof_bytes(proof: VerifiedProof, statement: &[u8], signature: &[u8], key: &[u8]) {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(proof.statement, statement);
+    assert_eq!(proof.signature, signature);
+    assert_eq!(proof.key_sha256, <[u8; 32]>::from(Sha256::digest(key)));
+}
+
 fn desktop_answered(seq: u64, choice: &str, signed: (String, String)) -> Value {
     let mut record = answer_body(seq, choice, Some(signed));
     record["answered_device"] = json!(desktop().fingerprint());
@@ -382,10 +404,11 @@ async fn a_decline_declines() {
         other => panic!("unexpected {other}"),
     });
     let request = request();
-    let reply = handler(Arc::clone(&cingulate), true)
-        .handle(request.clone(), BUDGET, CancellationToken::new())
+    let (reply, proof) = handler(Arc::clone(&cingulate), true)
+        .handle_with_proof(request.clone(), BUDGET, CancellationToken::new())
         .await;
     assert_eq!(reply, declined(&request));
+    assert!(proof.is_none());
 }
 
 #[tokio::test]
@@ -580,10 +603,11 @@ async fn a_cancel_before_the_answer_is_checked_never_approves() {
     let request = request();
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let reply = handler(Arc::clone(&cingulate), true)
-        .handle(request.clone(), BUDGET, cancel)
+    let (reply, proof) = handler(Arc::clone(&cingulate), true)
+        .handle_with_proof(request.clone(), BUDGET, cancel)
         .await;
     assert_eq!(reply, expired(&request));
+    assert!(proof.is_none());
     assert_eq!(cingulate.params("consent.withdraw").len(), 1);
 }
 
@@ -869,6 +893,23 @@ fn verify_desktop(
     )
 }
 
+fn desktop_proof(
+    directory: &StoreDirectory,
+    card: &CardBinding,
+    statement: &[u8],
+    signature: &[u8],
+) -> Result<VerifiedProof, Check> {
+    verify_with_proof(
+        statement,
+        Some(signature),
+        crate::consent_statement::APPROVE_OPTION,
+        Some(AnsweringSurface::Paired(desktop().fingerprint())),
+        COMPUTER_HEX,
+        card,
+        directory,
+    )
+}
+
 #[test]
 fn desktop_consent_rejects_non_approving_device_class() {
     let fixture = DesktopConsent::new();
@@ -962,6 +1003,14 @@ fn desktop_case(case: DesktopCase) -> Value {
     let directory = fixture.directory();
     let verdict = verify_desktop(&directory, &card, &statement, &signature);
     assert_eq!(verdict, expected, "{name}");
+    match (
+        expected,
+        desktop_proof(&directory, &card, &statement, &signature),
+    ) {
+        (Ok(()), Ok(proof)) => assert_proof_bytes(proof, &statement, &signature, key_bytes),
+        (Err(expected), Err(actual)) => assert_eq!(actual, expected, "{name}"),
+        (expected, proof) => panic!("{name}: expected {expected:?}, got {proof:?}"),
+    }
     if matches!(case, DesktopCase::RsaOnPhone) {
         assert!(
             !directory.any_current_key(false).unwrap(),
@@ -1022,12 +1071,17 @@ async fn desktop_filing(with_key: bool) -> Value {
         PublicKey::from_hex(COMPUTER_HEX).unwrap(),
     )
     .with_clock(now);
-    let reply = handler
-        .handle(request.clone(), BUDGET, CancellationToken::new())
+    let (reply, proof) = handler
+        .handle_with_proof(request.clone(), BUDGET, CancellationToken::new())
         .await;
     let (filed_card, outcome) = if with_key {
         assert_eq!(cingulate.methods(), ["consent.request", "consent.await"]);
         assert_eq!(reply, approved(&request));
+        assert_proof(
+            proof,
+            &answer_body(1, APPROVE_OPTION, Some(submission.clone())),
+            rsa::SPKI,
+        );
         let mut filing = cingulate.params("consent.request").pop().unwrap();
         let correlation = filing["binding"]["correlation"].as_str().unwrap();
         assert_eq!(hex::decode(correlation).unwrap().len(), 16);
@@ -1035,6 +1089,7 @@ async fn desktop_filing(with_key: bool) -> Value {
         filing["binding"]["correlation"] = json!(SAMPLE_CORRELATION);
         (Some(sample_card(&card, filing)), "approved")
     } else {
+        assert!(proof.is_none());
         assert!(cingulate.methods().is_empty());
         let ConsentReply::Error { code, .. } = reply else {
             panic!("expected an error, got {reply:?}");
@@ -1081,7 +1136,7 @@ async fn desktop_consent_rejects_bad_rsa_signature_lengths() {
             ),
         );
         assert_eq!(
-            handler.check_answer(&record, &card).await,
+            handler.check_answer(&record, &card).await.map(drop),
             Err(Check::Signature)
         );
     }
@@ -1194,27 +1249,34 @@ async fn local_statement_case(rsa: bool, approve: bool) -> Value {
     let record = local_record(choice, &statement, &signature);
     let answer = record.clone();
     let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.request" => filed(),
         "consent.await" => Reply::Now(Ok(answer.clone())),
         other => panic!("unexpected {other}"),
     });
-    let handler = local_handler(cingulate.clone(), &store);
+    let (approvals, serving) =
+        running_approvals(cingulate.clone(), vec!["config-plan-local/v1".into()]).await;
+    let handler = local_handler(approvals, &store);
     let expected = if approve {
         Ok(())
     } else {
         Err(Check::Decision)
     };
-    let checked = handler.check_answer(&record, &card).await;
+    let checked = handler.check_answer(&record, &card).await.map(drop);
     assert_eq!(checked, expected);
-    let settled = handler
-        .follow_card("el_1", &card, Some(Instant::now() + BUDGET))
+    let (reply, proof) = handler
+        .handle_with_proof(request.clone(), BUDGET, CancellationToken::new())
         .await;
-    let outcome = match settled {
-        Settled::Approved => "approved",
-        Settled::Declined => "declined",
-        _ => panic!("unexpected end of consent wait"),
+    let outcome = if approve {
+        assert_eq!(reply, approved(&request));
+        assert_proof_bytes(proof.unwrap(), &statement, &signature, bytes);
+        "approved"
+    } else {
+        assert_eq!(reply, declined(&request));
+        assert!(proof.is_none());
+        "declined"
     };
-    assert_eq!(outcome, if approve { "approved" } else { "declined" });
-    assert_eq!(cingulate.methods(), ["consent.await"]);
+    assert_eq!(cingulate.methods(), ["consent.request", "consent.await"]);
+    serving.await.unwrap();
     let key = local_sample_key(&status, bytes);
     json!({
         "name": format!("local_{}_{}", key["form"].as_str().unwrap(), choice),
@@ -1259,7 +1321,10 @@ async fn local_config_consent_refuses_the_second_key() {
     for (named, refusal) in [(&status, Check::Signature), (&own, Check::Key)] {
         let statement = local_statement(&card, named, true);
         let record = local_record("approve", &statement, &sign(TAP, &statement));
-        assert_eq!(handler.check_answer(&record, &card).await, Err(refusal));
+        assert_eq!(
+            handler.check_answer(&record, &card).await.unwrap_err(),
+            refusal
+        );
     }
 }
 
@@ -1276,7 +1341,11 @@ async fn local_replaced_key() -> Value {
         FakeCingulate::new(|method, _, _| panic!("{method}")),
         &store,
     );
-    assert_eq!(handler.check_answer(&record, &card).await, Ok(()));
+    assert_proof(
+        handler.check_answer(&record, &card).await.ok(),
+        &record,
+        &old,
+    );
     let replaced_status = register_local(&store, replacement);
     let check = handler.check_answer(&record, &card).await.unwrap_err();
     assert_eq!(check, Check::Key);
@@ -1311,7 +1380,8 @@ async fn local_config_consent_paired_key_cannot_supply_local_slot() {
                 &local_record("approve", &local, &signed_p256(&local, &signing_key())),
                 &card
             )
-            .await,
+            .await
+            .map(drop),
         Err(Check::Key)
     );
 }
@@ -1328,7 +1398,10 @@ async fn local_config_consent_local_key_cannot_supply_paired_slot() {
     );
     let mut record = signed_record("approve", &paired, &signed_p256(&paired, &signing_key()));
     record["answered_device"] = json!(desktop().fingerprint());
-    assert_eq!(handler.check_answer(&record, &card).await, Err(Check::Key));
+    assert_eq!(
+        handler.check_answer(&record, &card).await.unwrap_err(),
+        Check::Key
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -1386,7 +1459,7 @@ async fn local_route_mismatch(case: RouteMismatch) -> Value {
     });
     let handler = local_handler(cingulate.clone(), &fixture);
     assert_eq!(
-        handler.check_answer(&record, &card).await,
+        handler.check_answer(&record, &card).await.map(drop),
         Err(Check::Device),
         "{name}"
     );
@@ -2365,6 +2438,7 @@ fn desktop_consent_v71_p256_forms_match_production() {
         .clone();
     let decode = |field: &Value| URL_SAFE_NO_PAD.decode(field.as_str().unwrap()).unwrap();
     let statement = decode(&case["statement_b64url"]);
+    let key = decode(&case["answering_device"]["registered_key"]["public_key_b64url"]);
     let high_der = decode(&case["signature_b64url"]);
     let low = Signature::from_der(&high_der)
         .unwrap()
@@ -2374,9 +2448,7 @@ fn desktop_consent_v71_p256_forms_match_production() {
     let low_der = low.to_der();
 
     let fixture = DesktopConsent::new();
-    fixture.vouch(&decode(
-        &case["answering_device"]["registered_key"]["public_key_b64url"],
-    ));
+    fixture.vouch(&key);
     let card = desktop_card(&desktop_request());
     let directory = fixture.directory();
     for (form, signature) in [
@@ -2387,6 +2459,12 @@ fn desktop_consent_v71_p256_forms_match_production() {
             verify_desktop(&directory, &card, &statement, signature),
             Ok(()),
             "{form}"
+        );
+        assert_proof_bytes(
+            desktop_proof(&directory, &card, &statement, signature).unwrap(),
+            &statement,
+            signature,
+            &key,
         );
     }
 
@@ -4333,10 +4411,16 @@ async fn initial_and_reopened_cards_require_distinct_signed_rounds() {
             other => panic!("unexpected {other}"),
         });
         let request = request();
-        let reply = handler(Arc::clone(&cingulate), true)
-            .handle(request.clone(), BUDGET, CancellationToken::new())
+        let (reply, proof) = handler(Arc::clone(&cingulate), true)
+            .handle_with_proof(request.clone(), BUDGET, CancellationToken::new())
             .await;
         assert_eq!(reply, approved(&request));
+        let winning = statement(&cingulate.params("consent.request")[0], |s| s.round = round);
+        assert_proof(
+            proof,
+            &answered(2, "approve", Some(winning)),
+            &registered_key(),
+        );
         assert_eq!(
             cingulate.methods(),
             [
@@ -4398,13 +4482,31 @@ async fn the_control_request_hook_decodes_serves_and_encodes() {
         other => panic!("unexpected {other}"),
     });
     let request = request();
-    let reply = handler(Arc::clone(&cingulate), true)
+    let serving_handler = handler(Arc::clone(&cingulate), true);
+    let reply = serving_handler
         .serve_control_request(
             serde_json::to_value(&request).unwrap(),
             CancellationToken::new(),
         )
         .await
         .unwrap();
+    let (with_proof, proof) = serving_handler
+        .serve_control_request_with_proof(
+            serde_json::to_value(&request).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&reply).unwrap(),
+        serde_json::to_vec(&with_proof).unwrap()
+    );
+    let winning = statement(&cingulate.params("consent.request")[1], |_| {});
+    assert_proof(
+        proof,
+        &answered(1, "approve", Some(winning)),
+        &registered_key(),
+    );
     let response: ConsentResponse = serde_json::from_value(reply).unwrap();
     assert!(response.approves(&request));
     assert_eq!(
