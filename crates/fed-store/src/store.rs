@@ -99,8 +99,8 @@ pub use hub::hub_cli_chosen_fingerprint;
 mod consent_key;
 pub use consent_key::{
     pairing_id, presence_cli_device_can_approve, ApprovalKeyFleet, ApprovalKeyIdentity,
-    ConsentKeyRegistration, LocalApprovalKey, LocalKeyRegistration, PhoneKeyRegistration,
-    PresenceCandidate, PresenceDevice,
+    ApproverDevice, ApproverSnapshot, ConsentKeyRegistration, LocalApprovalKey,
+    LocalKeyRegistration, PhoneKeyRegistration, PresenceCandidate, PresenceDevice,
 };
 pub(crate) use consent_key::{KeyCertificates, KeyLoss, LostApprovalKey};
 
