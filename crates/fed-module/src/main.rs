@@ -1033,6 +1033,7 @@ async fn run_module(
         peer_keys: std::sync::Mutex::new(None),
         fleet_carrier: std::sync::OnceLock::new(),
         service_reads: Default::default(),
+        registrations: Default::default(),
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
@@ -1557,10 +1558,25 @@ async fn run_module(
         rendezvous_runtime.spawn_device_configuration_changes(policy.revision);
     let device_removed_publisher = rendezvous_runtime.spawn_device_removed_publisher();
     let wake_checks = rendezvous_runtime.spawn_wake_checks(wakes);
+    let service_for_computers = Arc::clone(&service);
     let copy_report = tokio::spawn({
         let (secrets, shutdown) = (Arc::clone(&secrets), shutdown.clone());
         async move {
             fed_module::replacement::report_copy_to_service(secrets, &*service, shutdown).await;
+        }
+    });
+    let computers_report = tokio::spawn({
+        let (store, shutdown) = (Arc::clone(&store), shutdown.clone());
+        let registrations = handler_state.registrations.subscribe();
+        async move {
+            fed_runtime::computers_seen::report_to_service(
+                store,
+                &*service_for_computers,
+                registrations,
+                fed_module::pairing_qr::system_computer_name,
+                shutdown,
+            )
+            .await;
         }
     });
 
@@ -1641,6 +1657,7 @@ async fn run_module(
             ("device removal publisher", device_removed_publisher),
             ("wake checks", wake_checks),
             ("copy report", copy_report),
+            ("report of the account's computers", computers_report),
         ],
     };
     let mut share_upkeep_stopped = false;
@@ -1921,6 +1938,8 @@ struct FedModuleHandlerState {
     fleet_carrier: std::sync::OnceLock<Arc<fleet_carrier::FleetCarrier>>,
     /// Kept here because the service says it before the carrier exists.
     service_reads: tokio::sync::watch::Sender<Option<fleet_carrier::Reads>>,
+    /// Counts the registrations with the daemon after the first one.
+    registrations: tokio::sync::watch::Sender<u64>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
@@ -3240,6 +3259,7 @@ impl ModuleHandler for FedModuleHandler {
         _handle: &subc_client_rs::ModuleHandle,
         _scope_sync: Option<Result<subc_client_rs::ScopeSyncReply, subc_client_rs::ScopeCallError>>,
     ) {
+        self.state.registrations.send_modify(|count| *count += 1);
         if let Some(carrier) = self.state.fleet_carrier.get() {
             carrier.daemon_reconnected();
         }
@@ -4909,6 +4929,7 @@ mod tests {
             peer_keys: std::sync::Mutex::new(None),
             fleet_carrier: std::sync::OnceLock::new(),
             service_reads: Default::default(),
+            registrations: Default::default(),
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
@@ -5297,6 +5318,7 @@ mod tests {
                 peer_keys: std::sync::Mutex::new(None),
                 fleet_carrier: std::sync::OnceLock::new(),
                 service_reads: Default::default(),
+                registrations: Default::default(),
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),

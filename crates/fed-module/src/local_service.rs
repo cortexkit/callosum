@@ -2,6 +2,7 @@
 //! module connection.
 
 use fed_module::replacement::{CopyService, CopyServiceError};
+use fed_runtime::computers_seen::{ComputersSeen, ComputersSeenService, SeenError};
 use fed_runtime::restore_status::{RestoreService, ServiceError, StatusStream};
 use serde_json::Value;
 use subc_client_rs::{ModuleHandle, ScopeCallError};
@@ -77,6 +78,23 @@ impl CopyService for LocalService {
             .machine_account_told(counts_since_ms)
             .await
             .map_err(copy_error)
+    }
+}
+
+fn seen_error(error: ScopeCallError) -> SeenError {
+    match error {
+        ScopeCallError::Refused { code, .. } => SeenError::Refused(code),
+        other => SeenError::Unanswered(other.to_string()),
+    }
+}
+
+#[async_trait::async_trait]
+impl ComputersSeenService for LocalService {
+    async fn computers_seen(&self, seen: &ComputersSeen) -> Result<(), SeenError> {
+        self.0
+            .restore_computers_seen(seen.account_id.clone(), seen.computers.clone())
+            .await
+            .map_err(seen_error)
     }
 }
 

@@ -9,6 +9,7 @@
 use std::{sync::Arc, time::Duration};
 
 use cortexkit_store::StoreError;
+use subc_control::restore::RestoreSeenComputer;
 use tokio::{sync::watch, time::timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -23,23 +24,13 @@ const RETRY: Duration = Duration::from_secs(5);
 /// The list is read again after this time even if nothing signalled a change.
 const BACKSTOP: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComputerSeen {
-    /// The device's X25519 public key, in lowercase hex.
-    pub account_device: String,
-    pub fingerprint: String,
-    pub name: Option<String>,
-    /// The entry with the key that this computer has now. The service never removes it.
-    pub this_computer: bool,
-}
-
 /// The computers of the account that this computer is signed in to. Without a list that the
 /// account service signed, it's empty and names no account, and the service forgets what it
 /// heard before.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ComputersSeen {
     pub account_id: Option<String>,
-    pub computers: Vec<ComputerSeen>,
+    pub computers: Vec<RestoreSeenComputer>,
 }
 
 #[derive(Debug)]
@@ -66,7 +57,7 @@ fn computers_of(
         .devices
         .iter()
         .filter(|device| device.serves || device.this_computer)
-        .map(|device| ComputerSeen {
+        .map(|device| RestoreSeenComputer {
             account_device: device.public_key.to_hex(),
             fingerprint: device.public_key.fingerprint(),
             name: shown_name(device, system_name),
