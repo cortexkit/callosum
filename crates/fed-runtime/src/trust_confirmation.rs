@@ -6,13 +6,15 @@ use std::{
 };
 
 use cortexkit_causes::{CauseList, Phrase, Text, Value};
+use fed_core::identity::PublicKey;
 use serde_json::json;
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError, OperatorQuestion};
+use subc_protocol::approver::ApproverPairing;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cpair_runtime::presence_unavailable_is_platform_absence, runtime::wake::Deadline,
-    sharing::error,
+    approval_public_key::ApprovalKey, cpair_runtime::presence_unavailable_is_platform_absence,
+    runtime::wake::Deadline, sharing::error,
 };
 
 pub const TYPED_REQUIRED: &str = "fed_operator_typed_confirmation_required";
@@ -24,6 +26,13 @@ const MAX_PENDING: usize = 128;
 pub struct Question {
     english: String,
     words: Option<Text>,
+    approver: Option<EnrollmentApprover>,
+}
+
+#[derive(Clone)]
+enum EnrollmentApprover {
+    Pairing(ApproverPairing),
+    LocalKey(String),
 }
 
 impl Question {
@@ -44,7 +53,21 @@ impl Question {
         Self {
             english: english.into(),
             words: CATALOG.allows_text(&text).is_ok().then_some(text),
+            approver: None,
         }
+    }
+
+    pub(crate) fn with_approver_pairing(mut self, device: PublicKey, may_add: Vec<String>) -> Self {
+        self.approver = Some(EnrollmentApprover::Pairing(ApproverPairing::new(
+            device.to_hex(),
+            may_add,
+        )));
+        self
+    }
+
+    pub(crate) fn with_approver_key(mut self, key: &ApprovalKey) -> Self {
+        self.approver = Some(EnrollmentApprover::LocalKey(key.fingerprint()));
+        self
     }
 
     pub fn english(&self) -> &str {
@@ -64,7 +87,17 @@ impl Question {
     /// The question for the service about pairing or a device's access, with its phrase for
     /// the person's language.
     pub fn enrollment(&self) -> OperatorQuestion {
-        self.asked().enrollment()
+        let question = self.asked().enrollment();
+        // The SDK omits enrollment metadata for a service that doesn't support it.
+        match &self.approver {
+            Some(EnrollmentApprover::Pairing(pairing)) => {
+                question.approver_pairing(pairing.clone())
+            }
+            Some(EnrollmentApprover::LocalKey(fingerprint)) => {
+                question.approver_key(fingerprint.clone())
+            }
+            None => question,
+        }
     }
 
     /// The question for the service about one named management operation.
@@ -380,6 +413,34 @@ pub(crate) fn authorize(
 pub mod test_support {
     use super::*;
 
+    #[track_caller]
+    pub(crate) fn assert_enrollment_matches(
+        summary: &Question,
+        decorate: impl FnOnce(OperatorQuestion) -> OperatorQuestion,
+    ) {
+        // The SDK exposes the finished question's fields through Debug, not getters.
+        let expected = decorate(summary.asked().enrollment());
+        assert_eq!(
+            format!("{:?}", summary.enrollment()),
+            format!("{expected:?}")
+        );
+        assert_eq!(format!("{summary:?}"), format!("{:?}", summary.english()));
+    }
+
+    #[track_caller]
+    pub(crate) fn assert_pairing_enrollment(
+        summary: &Question,
+        device: PublicKey,
+        may_add: &[&str],
+    ) {
+        assert_enrollment_matches(summary, |question| {
+            question.approver_pairing(ApproverPairing::new(
+                device.to_hex(),
+                may_add.iter().map(|kind| (*kind).to_owned()).collect(),
+            ))
+        });
+    }
+
     /// The code of a refusal, with or without detail.
     pub(crate) fn refusal_code(outcome: &HandlerOutcome) -> &str {
         match outcome {
@@ -423,6 +484,7 @@ mod tests {
         Question {
             english: "Authorize?".into(),
             words: None,
+            approver: None,
         }
     }
 

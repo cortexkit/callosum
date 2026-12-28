@@ -196,7 +196,7 @@ where
         tokio::select! { biased;
             () = route.app.cancelled() => return cancelled(),
             () = route.request.cancelled() => return cancelled(),
-            result = prompt(summary.clone()) => result,
+            result = prompt(summary.clone().with_approver_key(&key)) => result,
         }
     };
     if let Err(refusal) = trust_confirmation::authorize(answer, &summary, binding, typed.as_ref()) {
