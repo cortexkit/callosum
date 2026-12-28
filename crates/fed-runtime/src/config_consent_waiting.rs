@@ -68,8 +68,9 @@ const AUTHOR_MEMBERS: [&str; 2] = ["changed_by", "answer_words"];
 const DECLINE_DOES: &str = "decline_does";
 
 /// Everything that [`RequestExtras`] takes out of a request.
-const EXTRA_MEMBERS: [&str; 9] = [
+const EXTRA_MEMBERS: [&str; 10] = [
     "waits",
+    "fresh_answer",
     "replaces",
     TEXT_MEMBERS[0],
     TEXT_MEMBERS[1],
@@ -87,6 +88,7 @@ const EXTRA_MEMBERS: [&str; 9] = [
 #[derive(Default)]
 pub(super) struct RequestExtras {
     pub waits: bool,
+    fresh_answer: bool,
     replaces: Option<Digest>,
     /// `field_texts` and `field_directions`: each changed setting in words, for
     /// Approvals. They aren't part of the plan or its digest.
@@ -99,7 +101,7 @@ pub(super) struct RequestExtras {
 }
 
 impl RequestExtras {
-    /// `None` when `waits` or `replaces` can't be read. `replaces` counts only
+    /// `None` when `waits`, `fresh_answer` or `replaces` can't be read. `replaces` counts only
     /// with `waits`. A display text that isn't a list or is too long is left out:
     /// no card is refused because of it.
     pub(super) fn take(body: &mut Value) -> Option<Self> {
@@ -112,6 +114,9 @@ impl RequestExtras {
 
     fn read(body: &Value) -> Option<Self> {
         let waits = body.get("waits").map_or(Some(false), Value::as_bool)?;
+        let fresh_answer = body
+            .get("fresh_answer")
+            .map_or(Some(false), Value::as_bool)?;
         let replaces = match body.get("replaces") {
             Some(digest) if waits && !digest.is_null() => {
                 Some(serde_json::from_value(digest.clone()).ok()?)
@@ -131,6 +136,7 @@ impl RequestExtras {
         }
         Some(Self {
             waits,
+            fresh_answer,
             replaces,
             texts,
             authors: known(body, "authors"),
@@ -1047,7 +1053,10 @@ impl ConsentHandler {
                 .checked_sub(settled_ms)
                 .is_none_or(|age| age > ANSWER_KEPT_MS)
         };
-        let ask_anew = card_unknown
+        // The service rejected the previous proof. A restart must not turn its
+        // deliberate retry into recovery of the very answer it rejected.
+        let ask_anew = extras.fresh_answer
+            || card_unknown
             || cards.state().settled.contains(&turn.plan_digest)
             || row
                 .as_ref()
@@ -1111,7 +1120,9 @@ impl ConsentHandler {
         let mut card = known.unwrap_or_else(|| WaitingCard {
             plan_digest: turn.plan_digest.clone(),
             correlation: new_id(),
-            dedup_key: dedup_key.unwrap_or_else(new_id),
+            dedup_key: dedup_key
+                .filter(|_| !extras.fresh_answer)
+                .unwrap_or_else(new_id),
             filed_ms: (self.clock)(),
             elicitation_id: None,
             settled_ms: None,

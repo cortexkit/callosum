@@ -1038,6 +1038,24 @@ async fn an_answer_is_repeated_once_by_the_next_process_and_then_asked_anew() {
 }
 
 #[tokio::test]
+async fn fresh_answer_after_restart_never_reuses_the_refused_proof() {
+    let fixture = Fixture::new();
+    let asked = fixture.start().ask(&request());
+    fixture.approvals.called("consent.await", 1).await;
+    fixture.approvals.approve(0, NOW_MS);
+    assert_eq!(outcome(asked).await, "approved");
+    let mut body = waiting(&request());
+    body["fresh_answer"] = json!(true);
+    let asked = fixture.start().serve(body, &CancellationToken::new());
+    eventually(|| fixture.approvals.states() == ["answered", "pending"]).await;
+    let filings = fixture.approvals.calls("consent.request");
+    assert_ne!(filings[0]["dedup_key"], filings[1]["dedup_key"]);
+    assert!(filings[1].get("fresh_answer").is_none());
+    fixture.approvals.decline(1);
+    assert_eq!(outcome(asked).await, "declined");
+}
+
+#[tokio::test]
 async fn an_old_answer_does_not_count_again_after_a_restart() {
     let fixture = Fixture::new();
     let asked = fixture.start().ask(&request());
