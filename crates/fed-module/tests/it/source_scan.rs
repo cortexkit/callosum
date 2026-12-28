@@ -19,10 +19,11 @@ pub fn literal_free_text(source: &str) -> String {
 }
 
 #[test]
-fn restore_service_guards_allow_only_status_watch_and_todo() {
+fn restore_service_guards_keep_the_computer_report_separate_from_phone_calls() {
     use std::collections::BTreeSet;
 
     let allowed = ["status", "todo", "watch"];
+    let mut reports = 0;
     let mut calls = BTreeSet::new();
     for source in crate::launch_nonce_readers::production_sources() {
         let text = source
@@ -58,6 +59,15 @@ fn restore_service_guards_allow_only_status_watch_and_todo() {
                     match &rest[..end] {
                         // Local store, roster and catalog helpers don't call the restore service.
                         "sign_out" | "away_catalog" | "away_catalog_body" | "unconfirmed" => {}
+                        // Only the local account reporter supplies the list, never a phone.
+                        "computers_seen" => {
+                            assert!(source.path.ends_with("fed-module/src/local_service.rs"));
+                            assert!(text[..index]
+                                .rsplit_once("impl ")
+                                .is_some_and(|(_, block)| block
+                                    .starts_with("ComputersSeenService for LocalService")));
+                            reports += 1;
+                        }
                         name if allowed.contains(&name) => {
                             calls.insert(name.to_owned());
                         }
@@ -71,6 +81,7 @@ fn restore_service_guards_allow_only_status_watch_and_todo() {
         }
     }
     assert_eq!(calls, BTreeSet::from(allowed.map(str::to_owned)));
+    assert_eq!(reports, 1);
 }
 
 #[test]
