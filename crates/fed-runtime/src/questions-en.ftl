@@ -133,6 +133,13 @@ pair_device_with_computers = Give { $class ->
        *[app] Each may still have to confirm sign-ins and keys.
     }
     }
+pair_device_with_listed_computers = Give { $class ->
+    [phone] phone
+   *[app] desktop app
+    } "{ $device }" (key { $key }) standard access to: { $computers }? { $class ->
+    [phone] Each still has to confirm sign-ins and keys.
+   *[app] Each may still have to confirm sign-ins and keys.
+    }
 pair_introduced_computer = Pair { $here ->
     [named] "{ $local_computer }"
    *[this_computer] this computer

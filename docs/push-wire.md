@@ -4144,11 +4144,11 @@ not admit a caller as D.
    those with `batch_left_out` in `callosum.devices_read`.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
-   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still has to confirm sign-ins and keys.`
+   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>" and "<T name>"? Each still has to confirm sign-ins and keys.`
    For a desktop app, the last sentence is `Each may still have to confirm sign-ins
    and keys.`, because a target may have allowed them when it paired with C.
    With no targets, the question is `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access? None of your computers is available right now.`
-   A target's name is followed by `(key <8 hex>)` only if another target has the
+   A target's name is followed by `(<8 hex>)` of its key only if another target has the
    same name, ignoring case. A name that isn't display-safe or contains a quote
    is replaced by the first 8 hex digits of its key. The text is for people and
     can change; `test-vectors/remote-pairing-batch-v1` shows an earlier one.

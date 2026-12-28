@@ -1337,6 +1337,33 @@
       ]
     },
     {
+      "code": "pair_device_with_listed_computers",
+      "as": "sentence",
+      "about": "Asked before pairing a phone or desktop app to one or more computers. Yes gives the named device standard access to them. Class says phone or desktop app, and key is its short fingerprint. Computers has every name in straight quotes; if two computers have the same name, each has its short key in brackets after it.",
+      "values": [
+        {
+          "name": "class",
+          "type": "choice",
+          "options": [
+            "phone",
+            "app"
+          ]
+        },
+        {
+          "name": "computers",
+          "type": "names"
+        },
+        {
+          "name": "device",
+          "type": "name"
+        },
+        {
+          "name": "key",
+          "type": "name"
+        }
+      ]
+    },
+    {
       "code": "pair_introduced_computer",
       "as": "sentence",
       "about": "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.",

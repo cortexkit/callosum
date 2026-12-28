@@ -12,7 +12,7 @@ use crate::{
     blocking::run_blocking,
     runtime::HealthState,
     sharing::error,
-    store::{FedStore, NOT_IN_ACCOUNT, NO_DEVICE_LIST},
+    store::{FedStore, RegistryAccountDevice, NOT_IN_ACCOUNT, NO_DEVICE_LIST},
     ACCOUNT_DEVICES_READ_OPERATION,
 };
 
@@ -102,18 +102,7 @@ pub async fn handle_value(
         .into_iter()
         .map(|device| {
             let report = online.get(&device.public_key);
-            let name = device
-                .name
-                .as_deref()
-                .map(display_safe)
-                .filter(|name| !name.is_empty())
-                .or_else(|| {
-                    if device.this_computer {
-                        system_name()
-                    } else {
-                        None
-                    }
-                });
+            let name = shown_name(&device, system_name);
             Device {
                 account_device: device.public_key.to_hex(),
                 name,
@@ -136,6 +125,20 @@ pub async fn handle_value(
         devices,
     };
     HandlerOutcome::Response(serde_json::to_vec(&reply).expect("serialize account device list"))
+}
+
+/// The name that the account has for the device, fit to be shown. This computer falls
+/// back to its system name.
+pub(crate) fn shown_name(
+    device: &RegistryAccountDevice,
+    system_name: fn() -> Option<String>,
+) -> Option<String> {
+    device
+        .name
+        .as_deref()
+        .map(display_safe)
+        .filter(|name| !name.is_empty())
+        .or_else(|| device.this_computer.then(system_name).flatten())
 }
 
 fn not_ready(reason: &str, message: &str) -> HandlerOutcome {

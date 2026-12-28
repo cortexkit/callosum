@@ -96,6 +96,7 @@ pub mod claims;
 pub mod cli;
 pub mod computer_pairing;
 pub mod computers_read;
+pub mod computers_seen;
 pub mod config_consent;
 pub mod consent_key;
 pub mod consent_statement;

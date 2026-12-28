@@ -72,13 +72,13 @@ async fn remote_pair_batch_prompt_adds_keys_only_to_names_used_twice() {
     let summary = summary.english();
     for t in &targets[..2] {
         let entry = format!(
-            "\"{}\" (key {})",
+            "\"{}\" ({})",
             t.control.name,
             &t.control.key.fingerprint()[..8]
         );
         assert!(summary.contains(&entry), "{summary}");
     }
-    assert!(!summary.contains("\"Studio\" (key"), "{summary}");
+    assert!(!summary.contains("\"Studio\" ("), "{summary}");
 }
 
 #[tokio::test]
@@ -86,7 +86,7 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let rig = Rig::new();
     let d_key = rig.device.public();
     let t_key = rig.confirmer.public();
-    let deceptive = "Mac\" (key 1a2b3c4d), \"Spare";
+    let deceptive = "Mac\" (1a2b3c4d), \"Spare";
     rig.db()
         .execute(
             "UPDATE qr_account_devices SET name = ?1 WHERE peer_pubkey_hex = ?2",

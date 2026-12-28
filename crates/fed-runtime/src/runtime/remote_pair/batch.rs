@@ -111,7 +111,7 @@ impl Selection {
                     .count()
                     > 1
                 {
-                    format!("\"{name}\" (key {key})")
+                    format!("\"{name}\" ({key})")
                 } else {
                     format!("\"{name}\"")
                 }
@@ -197,16 +197,19 @@ fn batch_question(class: wire::Class, name: &str, key: &str, listed: &[String]) 
             )
         });
     }
-    let computers = listed.join(", ");
+    // A long list goes to a review, so no name is left out here.
+    let computers = match listed {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => listed.concat(),
+    };
     Question::new(
-        "pair_device_with_computers",
+        "pair_device_with_listed_computers",
         format!("Give {kind} \"{name}\" (key {key}) standard access to: {computers}? {vault}"),
         [
             ("class", Word::choice(class.as_str())),
             ("device", Word::name(name)),
             ("key", Word::name(key)),
-            ("targets", Word::choice("listed")),
-            ("computers", Word::name(computers)),
+            ("computers", Word::names(listed, listed.len() as u64)),
         ],
     )
 }
@@ -228,8 +231,8 @@ fn review_question(class: wire::Class, name: &str, key: &str, count: usize) -> Q
 #[cfg(test)]
 pub(crate) fn question_samples(long: &str) -> Vec<Question> {
     let duplicate = [
-        "\"Studio\" (key 01234567)".into(),
-        "\"Studio\" (key 76543210)".into(),
+        "\"Studio\" (01234567)".into(),
+        "\"Studio\" (76543210)".into(),
     ];
     vec![
         batch_question(wire::Class::Phone, long, "ab12cd34", &[]),

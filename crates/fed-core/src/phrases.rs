@@ -149,6 +149,12 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("class", &["phone", "app"]), Spec::new("device", ValueType::Name), Spec::new("key", ValueType::Name),
             Spec::choice("targets", &["none", "listed"]), Spec::new("computers", ValueType::Name).optional(),
         ]),
+    Phrase::new("pair_device_with_listed_computers", "sentence",
+        "Asked before pairing a phone or desktop app to one or more computers. Yes gives the named device standard access to them. Class says phone or desktop app, and key is its short fingerprint. Computers has every name in straight quotes; if two computers have the same name, each has its short key in brackets after it.")
+        .with_values(&[
+            Spec::choice("class", &["phone", "app"]), Spec::new("device", ValueType::Name), Spec::new("key", ValueType::Name),
+            Spec::new("computers", ValueType::Names),
+        ]),
     Phrase::new("pair_introduced_computer", "sentence",
         "Asked on receiving a request from a computer that vouches for another one. Yes pairs with target, the new computer's name, whose displayed short key fingerprint is key. Introducer is the name of the computer vouching for it. Here says whether local_computer, this computer's name, is supplied.")
         .with_values(&[
