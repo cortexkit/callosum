@@ -812,6 +812,18 @@ fn devices_legacy_credential_path_is_rejected_instead_of_silently_ignored() {
     }
 }
 
+/// `ck account login` without `--pair` says "Signed in" and leaves this out.
+#[test]
+fn devices_names_the_missing_sign_in_instead_of_printing_nothing() {
+    let dir = TempDir::new("devices-not-signed-in");
+    let store = dir.path.join("store.db");
+    initialize_store(&store);
+    let output = run(&["devices", "--store", store.to_str().unwrap()]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("ck account login --pair"), "{text}");
+}
+
 /// A CLI invocation whose data home is a directory that does not exist, so the
 /// child never reads the real `~/.local/share` (where the daemon's machine-id
 /// file lives on a developer machine). Tests that need a machine id override

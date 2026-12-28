@@ -1066,9 +1066,11 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
     let notices = rdv_cli_unanswered_join_notices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
     print!("{}", join_notices_text(&notices));
+    let mut nothing_to_say = notices.is_empty();
     for (peer, name) in roster_cli_gone_devices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
+        nothing_to_say = false;
         println!("{}", gone_device_line(peer, name.as_deref()));
         let introduced = crate::store::introduced_cli_names(&path, peer)
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
@@ -1079,6 +1081,7 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
     for reenrolled in roster_cli_reenrolled_pending(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
+        nothing_to_say = false;
         let fingerprint_of = |peer_pubkey_hex: String| {
             PublicKey::from_hex(&peer_pubkey_hex)
                 .map(|key| key.fingerprint())
@@ -1097,6 +1100,19 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
                 fingerprint_of(peer_pubkey_hex)
             ),
         }
+    }
+    if nothing_to_say {
+        let signed_in = crate::store::enrollment_cli_account_binding(&path)
+            .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
+            .is_some();
+        println!(
+            "{}",
+            if signed_in {
+                "Nothing new in your account. ck callosum devices list shows all its devices."
+            } else {
+                device_approval_ops::NOT_SIGNED_IN
+            }
+        );
     }
     Ok(())
 }

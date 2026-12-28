@@ -147,12 +147,17 @@ fn write_approvals_text(
     Ok(())
 }
 
+/// `ck account login` alone signs in the person, not this computer's device connections, so the
+/// line names the command that does both.
+pub(super) const NOT_SIGNED_IN: &str =
+    "This computer isn't signed in to an account for its device connections. Run ck account login --pair.";
+
 fn write_account_devices_text(
     mut output: impl Write,
     list: &crate::store::RegistryAccountDeviceList,
 ) -> Result<(), CliError> {
     let note = if !list.signed_in {
-        Some("This computer isn't signed in to an account.")
+        Some(NOT_SIGNED_IN)
     } else if !list.synced {
         Some("This computer hasn't received the account's device list yet. Try again in a minute.")
     } else if list.devices.is_empty() {
@@ -898,10 +903,7 @@ mod tests {
             "signed-out rows never listed: {text}"
         );
         let tail = text.trim_end().rsplit('\n').next().unwrap();
-        assert_eq!(
-            tail, "This computer isn't signed in to an account.",
-            "{text}"
-        );
+        assert_eq!(tail, NOT_SIGNED_IN, "{text}");
         let (json_text, _) = run_list(&f.path, true).await;
         let value: Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(value["devices"], json!([]));
