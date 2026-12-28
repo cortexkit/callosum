@@ -57,6 +57,13 @@ pub struct ApproverSnapshot {
     pub devices: Vec<ApproverDevice>,
     /// The one own-computer slot shared by Desktop and the vault.
     pub own_key: Option<ApprovalKey>,
+    /// Every device of any class whose pairing lasts, with its pairing id. It
+    /// also names the devices that don't count now, for example because the
+    /// account stopped listing them. A device that is missing here isn't paired.
+    pub paired: std::collections::BTreeMap<PublicKey, String>,
+    /// Devices that a running pairing attempt names. The person may have said yes
+    /// to one of them already, although its pairing isn't stored yet.
+    pub being_paired: std::collections::BTreeSet<PublicKey>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -397,6 +404,24 @@ pub(super) fn read_key_identity(
             fleet_since_ms,
         },
     }))
+}
+
+/// The devices that the running pairing windows, by QR code or by words, name.
+fn being_paired_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<std::collections::BTreeSet<PublicKey>> {
+    conn.prepare(
+        "SELECT target_pubkey_hex FROM cpair_windows
+         WHERE state IN ('open', 'held', 'owned', 'consumed')
+         UNION SELECT peer_pubkey_hex FROM qr_pairing_windows
+         WHERE state IN ('claimed', 'pending') AND peer_pubkey_hex IS NOT NULL",
+    )?
+    .query_map([], |row| row.get::<_, String>(0))?
+    .map(|hex| {
+        PublicKey::from_hex(&hex?)
+            .map_err(|error| domain_error(StoreDomain::Pairing, &error.to_string()))
+    })
+    .collect()
 }
 
 fn presence_candidates_conn(
@@ -1556,7 +1581,15 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let mut devices = Vec::new();
+            let mut paired = std::collections::BTreeMap::new();
             for device in super::roster::paired_devices_snapshot_conn(&tx)? {
+                // The same two states end a pairing in `keys_of_ended_pairing`.
+                if device.entry.provenance != Provenance::Local(LocalTrust::Pending)
+                    && !device.tombstoned
+                {
+                    let pairing = pairing_id(self.incarnation(), device.ceremony_counter);
+                    paired.insert(device.key, pairing);
+                }
                 let Some(class @ (DeviceClass::Phone | DeviceClass::App)) =
                     device.entry.device_class
                 else {
@@ -1588,8 +1621,14 @@ impl FedStore {
                 });
             }
             let own_key = read_local_key(&tx)?.map(|row| row.key);
+            let being_paired = being_paired_conn(&tx)?;
             tx.commit()?;
-            Ok(ApproverSnapshot { devices, own_key })
+            Ok(ApproverSnapshot {
+                devices,
+                own_key,
+                paired,
+                being_paired,
+            })
         })
     }
 
