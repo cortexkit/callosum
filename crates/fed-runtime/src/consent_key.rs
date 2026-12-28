@@ -16,8 +16,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Value};
+use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
+use tokio_util::sync::CancellationToken;
 
 use crate::android_attest::Refusal;
+use crate::approval_public_key::{ApprovalKey, KeyKind};
 use crate::config_consent::ModuleService;
 use crate::consent_statement::{key_fingerprint, uncompressed_p256_key};
 use crate::forwarder::{CallSurfaceKind, DispatchOutcome};
@@ -154,15 +157,40 @@ pub(crate) fn add_management_operations(
     }
 }
 
+/// Accepts an offer from a live key registration or vouch, without waiting for
+/// a reply from the service. Check `live` before submitting the offer.
+#[async_trait::async_trait]
+pub trait LiveApproverOffers: Send + Sync {
+    async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync));
+}
+
+pub(crate) fn approver_alg(key: &ApprovalKey) -> Option<ApproverAlg> {
+    match key.kind() {
+        KeyKind::P256 => Some(ApproverAlg::P256),
+        KeyKind::Rsa2048 => Some(ApproverAlg::Rsa2048),
+        _ => None,
+    }
+}
+
 /// Serves the key operations for an admitted device.
 pub struct ConsentKeys {
     store: Arc<FedStore>,
     computer: PublicKey,
+    approvers: Option<Arc<dyn LiveApproverOffers>>,
 }
 
 impl ConsentKeys {
     pub fn new(store: Arc<FedStore>, computer: PublicKey) -> Self {
-        Self { store, computer }
+        Self {
+            store,
+            computer,
+            approvers: None,
+        }
+    }
+
+    pub fn with_approvers(mut self, approvers: Arc<dyn LiveApproverOffers>) -> Self {
+        self.approvers = Some(approvers);
+        self
     }
 
     /// Serve one admitted call. `body` is the canonical management body
@@ -177,6 +205,31 @@ impl ConsentKeys {
         notices: Arc<dyn ModuleService>,
         presence: Option<&Arc<PresenceRegistry>>,
     ) -> DispatchOutcome {
+        self.serve_with_offer_session(
+            peer,
+            pairing_counter,
+            peer_name,
+            body,
+            notices,
+            presence,
+            None,
+        )
+        .await
+    }
+
+    /// Calls recorded for replay can complete after the session closes. The
+    /// session token gates only the offer, not registration or the recorded reply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn serve_with_offer_session(
+        &self,
+        peer: PublicKey,
+        pairing_counter: Option<u64>,
+        peer_name: &str,
+        body: &[u8],
+        notices: Arc<dyn ModuleService>,
+        presence: Option<&Arc<PresenceRegistry>>,
+        offer_session: Option<&CancellationToken>,
+    ) -> DispatchOutcome {
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
             return invalid("the call body is not JSON");
         };
@@ -186,8 +239,16 @@ impl ConsentKeys {
         let params = &request["params"];
         match request["method"].as_str() {
             Some(REGISTER_OPERATION) => {
-                self.register(peer, pairing_counter, peer_name, params, notices, presence)
-                    .await
+                self.register(
+                    peer,
+                    pairing_counter,
+                    peer_name,
+                    params,
+                    notices,
+                    presence,
+                    offer_session,
+                )
+                .await
             }
             Some(STATUS_OPERATION) => self.status(peer, pairing_counter, params).await,
             Some(REMOVE_OPERATION) => remove(peer, pairing_counter, params, presence).await,
@@ -206,6 +267,7 @@ impl ConsentKeys {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn register(
         &self,
         peer: PublicKey,
@@ -214,6 +276,7 @@ impl ConsentKeys {
         params: &Value,
         notices: Arc<dyn ModuleService>,
         presence: Option<&Arc<PresenceRegistry>>,
+        offer_session: Option<&CancellationToken>,
     ) -> DispatchOutcome {
         let Some(params) = params.as_object().filter(|params| {
             params.contains_key("public_key")
@@ -338,6 +401,21 @@ impl ConsentKeys {
         };
         tracing::info!(target: "consent", peer_id = %peer.fingerprint(), state,
             "a phone sent its approval key");
+        if let (Some(approvers), Some(session)) = (&self.approvers, offer_session) {
+            let offer = ApproverKey::paired(
+                ApproverKind::Phone,
+                ApproverAlg::P256,
+                URL_SAFE_NO_PAD.encode(key),
+                peer.to_hex(),
+                pairing.clone(),
+                None,
+            );
+            let live = || !session.is_cancelled();
+            tokio::select! { biased;
+                () = session.cancelled() => {},
+                () = approvers.offer_live(offer, &live) => {},
+            }
+        }
         if outcome == ConsentKeyRegistration::Replaced {
             let peer_name = peer_name.to_owned();
             let store = Arc::clone(&self.store);
@@ -504,4 +582,4 @@ fn unavailable(message: &str) -> DispatchOutcome {
 
 #[cfg(test)]
 #[path = "consent_key_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -2,7 +2,11 @@ use super::*;
 
 use std::{future::ready, path::Path};
 
-use crate::{approval_public_key::key_fingerprint, runtime::qr_pairing_tests::Fixture};
+use crate::{
+    approval_public_key::key_fingerprint, consent_key::tests::RecordingOffers,
+    runtime::qr_pairing_tests::Fixture,
+};
+use subc_protocol::approver::ApproverAlg;
 
 fn request(method: &str, params: Value) -> Value {
     json!({"method": method, "params": params})
@@ -31,6 +35,17 @@ async fn call(
     time: u64,
     expected_prompt: Option<&str>,
 ) -> HandlerOutcome {
+    call_with_approvers(store, app, value, time, expected_prompt, None).await
+}
+
+async fn call_with_approvers(
+    store: &Arc<FedStore>,
+    app: Option<CancellationToken>,
+    value: &Value,
+    time: u64,
+    expected_prompt: Option<&str>,
+    approvers: Option<&dyn LiveApproverOffers>,
+) -> HandlerOutcome {
     let mut prompted = false;
     let result = serve(
         Arc::clone(store),
@@ -51,6 +66,7 @@ async fn call(
             ready(Ok(()))
         },
         move || time,
+        approvers,
     )
     .await;
     assert_eq!(prompted, expected_prompt.is_some());
@@ -68,8 +84,11 @@ fn assert_error(result: HandlerOutcome, expected: &str) {
 #[tokio::test]
 async fn local_approval_key_vectors_match_production() {
     let fixture = Fixture::new();
-    let register_new = registration(&p256());
-    let replace = registration(crate::approval_public_key::fixture::SPKI);
+    let p256_key = p256();
+    let rsa_key = crate::approval_public_key::fixture::SPKI;
+    let register_new = registration(&p256_key);
+    let replace = registration(rsa_key);
+    let offers = RecordingOffers::default();
     let read = request(STATUS, json!({}));
     let remove = request(REMOVE, json!({}));
     let p256 =
@@ -109,18 +128,32 @@ async fn local_approval_key_vectors_match_production() {
             json!({"registered":false}),
         ),
     ] {
-        let reply = call(
+        let reply = call_with_approvers(
             &fixture.store,
             Some(CancellationToken::new()),
             value,
             time,
             prompt,
+            Some(&offers),
         )
         .await;
         let HandlerOutcome::Response(bytes) = reply else {
             panic!("{name}: {reply:?}")
         };
         assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+        let offered = match name {
+            "register" | "register_same" => Some((ApproverAlg::P256, p256_key.as_slice())),
+            "replace" => Some((ApproverAlg::Rsa2048, rsa_key)),
+            _ => None,
+        }
+        .map(|(alg, bytes)| {
+            ApproverKey::own(ApproverKind::Local, alg, URL_SAFE_NO_PAD.encode(bytes))
+        });
+        assert_eq!(
+            offers.take(),
+            offered.into_iter().collect::<Vec<_>>(),
+            "{name}"
+        );
         cases.push(json!({"name":name,"caller":"trusted desktop route","request":value,"prompt":prompt,"reply":serde_json::from_slice::<Value>(&bytes).unwrap()}));
         assert!(
             fixture.store.consent_key_owners().unwrap().is_empty(),
@@ -218,6 +251,7 @@ async fn local_approval_key_status_vectors_match_production() {
             &read,
             |_| -> std::future::Ready<_> { panic!("reading the status never prompts") },
             || 200,
+            None,
         )
         .await;
         let HandlerOutcome::Response(bytes) = reply else {
@@ -295,6 +329,7 @@ async fn local_approval_key_typed_confirmation_is_bound_to_desktop_route_and_key
             &key,
             |_| ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform)),
             || 10,
+            None,
         )
     };
     let retry = |mut request: Value, id, ticket: Value| {
@@ -310,6 +345,7 @@ async fn local_approval_key_typed_confirmation_is_bound_to_desktop_route_and_key
                 &request,
                 |_| -> std::future::Ready<_> { panic!("a typed retry never prompts") },
                 || 20,
+                None,
             )
             .await
         }
@@ -378,6 +414,7 @@ async fn local_approval_key_typed_confirmation_is_bound_to_desktop_route_and_key
 #[tokio::test]
 async fn local_approval_key_decline_or_route_end_does_not_replace_a_key() {
     let fixture = Fixture::new();
+    let offers = RecordingOffers::default();
     let initial = ApprovalKey::parse(&p256()).unwrap();
     fixture
         .store
@@ -403,9 +440,11 @@ async fn local_approval_key_decline_or_route_end_does_not_replace_a_key() {
                 }
             },
             || 20,
+            Some(&offers),
         )
         .await;
         assert_error(reply, "fed_operator_confirmation_refused");
+        assert!(offers.take().is_empty());
         let row = fixture.store.local_approval_key().unwrap().unwrap();
         assert_eq!(row.key, initial);
         assert_eq!(row.registered_ms, 10);
@@ -491,6 +530,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             ))
         },
         || 900,
+        None,
     )
     .await;
     let token = match challenge {
@@ -528,6 +568,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             panic!("a typed retry never prompts")
         },
         || 1000,
+        None,
     )
     .await;
     let subc_client_rs::HandlerOutcome::Response(bytes) = retry else {
@@ -550,6 +591,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             panic!("a reused ticket never prompts")
         },
         || 1100,
+        None,
     )
     .await;
     let subc_client_rs::HandlerOutcome::Error { code, message } = reused else {
@@ -570,6 +612,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
         &replace,
         |_| std::future::ready(Err(subc_client_rs::OperatorConfirmError::Declined)),
         || 1200,
+        None,
     )
     .await;
     let subc_client_rs::HandlerOutcome::ErrorWithDetail {
@@ -598,6 +641,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             ))
         },
         || 1200,
+        None,
     )
     .await;
     crate::trust_confirmation::test_support::assert_setup_required(
@@ -619,6 +663,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             Ok(())
         },
         || 1300,
+        None,
     )
     .await;
     let subc_client_rs::HandlerOutcome::Error { code, message } = closed else {
@@ -649,6 +694,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
             }))
         },
         || 1400,
+        None,
     )
     .await;
     let (code, message, detail) = match backed_off {

@@ -1,13 +1,18 @@
 use super::*;
 use crate::approval_public_key::fixture as rsa;
+use crate::consent_key::tests::RecordingOffers;
 use crate::remote_pair_runtime::approval_key::confirm;
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use fed_core::approval_key::{Frame as KeyFrame, Outcome, Refusal, State, FEATURE, RSA_FEATURE};
 use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use std::future::{pending, ready};
 use subc_client_rs::test_support::ModuleHarness;
 use subc_client_rs::{ModuleHandler, RequestCtx, RouteBindRequest, RouteHandle};
+use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::{BindIdentity, FrameType, RouteTarget};
 
 const EXAMPLE_REQUEST: [u8; 16] = [7; 16];
@@ -174,6 +179,8 @@ async fn send_and_capture(
 
 async fn rsa_cases() -> Value {
     let rig = sample_rig();
+    let offers = Arc::<RecordingOffers>::default();
+    rig.hub.install_approvers(offers.clone());
     pair_app(&rig);
     allow_app(&rig);
     let route = CancellationToken::new();
@@ -246,16 +253,16 @@ async fn rsa_cases() -> Value {
         }
     ));
 
-    let (registered, vouch, result) =
+    let (registered, sent_vouch, result) =
         send_and_capture(&rig, &mut link, params.clone(), route.clone(), false).await;
     assert_eq!(registered["state"], "registered");
-    assert_eq!(vouch["approval_key"], params["approval_key"]);
+    assert_eq!(sent_vouch["approval_key"], params["approval_key"]);
     assert_eq!(result["outcome"], "registered");
     assert_eq!(result["fingerprint"], rsa::FINGERPRINT);
     let repeated = send_and_reply(&rig, &mut link, params.clone(), route.clone(), false).await;
     assert_eq!(repeated["state"], "already_registered");
     assert_eq!(
-        send_and_reply(&rig, &mut link, p256, route.clone(), false).await["state"],
+        send_and_reply(&rig, &mut link, p256.clone(), route.clone(), false).await["state"],
         "replaced"
     );
     let replaced = send_and_reply(&rig, &mut link, params, route, false).await;
@@ -263,7 +270,56 @@ async fn rsa_cases() -> Value {
     for reply in [&registered, &repeated, &replaced] {
         assert_eq!(reply["fingerprint"], rsa::FINGERPRINT);
     }
-    json!({"local_replies": [registered, repeated, replaced, unsupported, bad_local], "target": {"vouch": vouch, "result": result, "malformed_result": bad_vouch.header()}})
+    let expected = |alg, key: &[u8]| {
+        ApproverKey::paired(
+            ApproverKind::PairedDesktop,
+            alg,
+            URL_SAFE_NO_PAD.encode(key),
+            rig.device.public().to_hex(),
+            format!("{}:1", rig.hub.store.incarnation()),
+            None,
+        )
+    };
+    let rsa_offer = expected(ApproverAlg::Rsa2048, rsa::SPKI);
+    let p256 = STANDARD
+        .decode(p256["approval_key"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        offers.take(),
+        [
+            rsa_offer.clone(),
+            rsa_offer.clone(),
+            expected(ApproverAlg::P256, &p256),
+            rsa_offer.clone()
+        ]
+    );
+
+    let repeat = vouch(device, STANDARD.encode(rsa::SPKI));
+    let reply = expect_result(&rig, &mut link, repeat.clone()).await;
+    assert!(matches!(
+        reply,
+        KeyFrame::Result {
+            outcome: Outcome::Stored {
+                state: State::AlreadyRegistered,
+                ..
+            },
+            ..
+        }
+    ));
+    assert_eq!(offers.take(), [rsa_offer]);
+    let invalid = vouch(device, malformed["approval_key"].as_str().unwrap().into());
+    assert!(matches!(
+        expect_result(&rig, &mut link, invalid).await,
+        KeyFrame::Result {
+            outcome: Outcome::Refused(Refusal::BadKey),
+            ..
+        }
+    ));
+    link.control.ended.cancel();
+    assert!(!rig.hub.approval_key_frame(&link.control, repeat).await);
+    assert!(offers.take().is_empty());
+
+    json!({"local_replies": [registered, repeated, replaced, unsupported, bad_local], "target": {"vouch": sent_vouch, "result": result, "malformed_result": bad_vouch.header()}})
 }
 
 #[tokio::test]

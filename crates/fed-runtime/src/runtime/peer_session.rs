@@ -986,6 +986,8 @@ impl PeerSession {
 
         // Serving side: the forwarder for this peer's inbound calls.
         let (fwd_out_tx, mut fwd_out_rx) = forwarder_output_channel();
+        let approver_offer_session = CancellationToken::new();
+        let _offer_session_guard = approver_offer_session.clone().drop_guard();
         let dispatch = Arc::new(
             PeerDispatch::with_identity_provider(
                 Arc::clone(&self.shared.dispatch),
@@ -998,6 +1000,7 @@ impl PeerSession {
             .with_federated_peer(peer.public_key)
             .with_release_proof(&self.release_build)
             .with_pairing_counter(self.pairing_counter)
+            .with_approver_offer_session(approver_offer_session.clone())
             .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
                 &self.shared,
@@ -1103,6 +1106,7 @@ impl PeerSession {
 
         loop {
             if state == PeerSessionState::Closing {
+                approver_offer_session.cancel();
                 buffered_events.clear();
             }
             // During startup, replay processes one buffered event per loop. Drain
@@ -1140,6 +1144,9 @@ impl PeerSession {
             }
             tokio::select! {
                 event = events.recv() => {
+                    if matches!(event, None | Some(SessionEvent::Closed(_))) {
+                        approver_offer_session.cancel();
+                    }
                     if let Some(reason) = self
                         .handle_session_event(
                             event,
@@ -1174,6 +1181,7 @@ impl PeerSession {
                         .handle_catalog_value(catalog, &mut last_sent_catalog)
                         .await
                     {
+                        approver_offer_session.cancel();
                         Self::await_driver_closed(&mut events).await;
                         close_reason = reason;
                         break;
@@ -1219,6 +1227,7 @@ impl PeerSession {
                     break;
                 }
                 () = self.shared.shutdown.cancelled() => {
+                    approver_offer_session.cancel();
                     close_reason = self.shutdown_close_reason(&catalog_rx).await;
                     Self::await_driver_closed(&mut events).await;
                     break;
@@ -1226,6 +1235,8 @@ impl PeerSession {
             }
         }
 
+        // Calls recorded for replay may finish after the session closes, but can no longer offer keys.
+        approver_offer_session.cancel();
         self.retire_remote_pairing();
         // Refusals and replays the loop already answered wait on the audit
         // queue for their rows; write those and send their frames before the

@@ -2,7 +2,10 @@ use super::*;
 
 use std::path::Path;
 
-use crate::{approval_public_key::key_fingerprint, runtime::qr_pairing_tests::Fixture};
+use crate::{
+    approval_public_key::key_fingerprint, consent_key::tests::RecordingOffers,
+    runtime::qr_pairing_tests::Fixture,
+};
 
 fn point(seed: u8) -> Vec<u8> {
     p256::ecdsa::SigningKey::from_slice(&[seed; 32])
@@ -29,8 +32,16 @@ fn reserved(module_id: &str) -> Principal {
 
 /// The vault's call, with its reply or refusal in the form of the samples.
 async fn call(fixture: &Fixture, request: &Value) -> Value {
+    call_with_approvers(fixture, request, None).await
+}
+
+async fn call_with_approvers(
+    fixture: &Fixture,
+    request: &Value,
+    approvers: Option<&dyn LiveApproverOffers>,
+) -> Value {
     let store = Arc::clone(&fixture.store);
-    match handle(store, Some(&reserved("claustrum")), request).await {
+    match handle_with_approvers(store, Some(&reserved("claustrum")), request, approvers).await {
         HandlerOutcome::Response(body) => {
             let mut reply = serde_json::from_slice::<Value>(&body).unwrap();
             if let Some(at) = reply.get_mut("registered_at_ms") {
@@ -54,6 +65,7 @@ async fn call(fixture: &Fixture, request: &Value) -> Value {
 #[tokio::test]
 async fn vault_approval_key_vectors_match_production() {
     let fixture = Fixture::new();
+    let offers = RecordingOffers::default();
     let (ours, other) = (point(42), point(43));
     let mut cases = Vec::new();
     for (name, request, expected) in [
@@ -85,13 +97,30 @@ async fn vault_approval_key_vectors_match_production() {
             json!({"registered":true,"fingerprint":key_fingerprint(&other),"registered_at_ms":100}),
         ),
     ] {
-        let answer = call(&fixture, &request).await;
+        let answer = call_with_approvers(&fixture, &request, Some(&offers)).await;
         if let Some(reply) = answer.get("reply") {
             assert_eq!(reply, &expected, "{name}");
         } else {
             assert_eq!(answer["error"]["code"], expected["code"], "{name}");
             assert_eq!(answer["error"]["detail"], expected["detail"], "{name}");
         }
+        let offered = match name {
+            "registered" | "the_same_key_again" => Some(&ours),
+            "registered_after_a_removal" => Some(&other),
+            _ => None,
+        }
+        .map(|bytes| {
+            ApproverKey::own(
+                ApproverKind::Vault,
+                ApproverAlg::P256,
+                URL_SAFE_NO_PAD.encode(bytes),
+            )
+        });
+        assert_eq!(
+            offers.take(),
+            offered.into_iter().collect::<Vec<_>>(),
+            "{name}"
+        );
         let mut case = json!({"name":name,"caller":"reserved:claustrum","request":request});
         case.as_object_mut()
             .unwrap()
@@ -114,6 +143,7 @@ async fn vault_approval_key_vectors_match_production() {
 #[tokio::test]
 async fn vault_approval_key_is_taken_only_from_the_vault() {
     let fixture = Fixture::new();
+    let offers = RecordingOffers::default();
     let callers = [
         None,
         Some(Principal::Direct),
@@ -123,7 +153,8 @@ async fn vault_approval_key_is_taken_only_from_the_vault() {
     for caller in callers {
         for request in [registration(&point(42)), removal(&point(42)), json!({})] {
             let store = Arc::clone(&fixture.store);
-            let reply = handle(store, caller.as_ref(), &request).await;
+            let reply =
+                handle_with_approvers(store, caller.as_ref(), &request, Some(&offers)).await;
             assert!(
                 matches!(&reply, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized"),
                 "{caller:?}: {reply:?}"
@@ -131,6 +162,18 @@ async fn vault_approval_key_is_taken_only_from_the_vault() {
         }
     }
     assert!(fixture.store.local_approval_key().unwrap().is_none());
+    assert!(offers.take().is_empty());
+    let request = registration(&point(42));
+    let accepted = call_with_approvers(&fixture, &request, Some(&offers)).await;
+    assert_eq!(accepted["reply"]["registered"], true);
+    assert_eq!(
+        offers.take(),
+        [ApproverKey::own(
+            ApproverKind::Vault,
+            ApproverAlg::P256,
+            URL_SAFE_NO_PAD.encode(point(42))
+        )]
+    );
 }
 
 #[tokio::test]

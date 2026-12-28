@@ -17,6 +17,23 @@ mod tap;
 const COMPUTER_HEX: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
+#[derive(Default)]
+pub(crate) struct RecordingOffers(Mutex<Vec<ApproverKey>>);
+
+impl RecordingOffers {
+    pub(crate) fn take(&self) -> Vec<ApproverKey> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl LiveApproverOffers for RecordingOffers {
+    async fn offer_live(&self, device: ApproverKey, live: &(dyn Fn() -> bool + Send + Sync)) {
+        assert!(live(), "a closed route cannot offer a key");
+        self.0.lock().unwrap().push(device);
+    }
+}
+
 struct Fixture {
     root: std::path::PathBuf,
     store: Arc<FedStore>,

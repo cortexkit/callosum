@@ -1851,6 +1851,7 @@ pub struct PeerDispatch {
     pending_cancels: Arc<PendingCancels>,
     federated_peer: Option<fed_core::identity::PublicKey>,
     pairing_counter: Option<u64>,
+    approver_offer_session: Option<tokio_util::sync::CancellationToken>,
     /// The peer's display name, for the notice a consent-key replacement
     /// posts.
     peer_name: String,
@@ -2976,6 +2977,7 @@ impl PeerDispatch {
             pending_cancels: Arc::default(),
             federated_peer: None,
             pairing_counter: None,
+            approver_offer_session: None,
             peer_name: String::new(),
             own_declared_operations: None,
             release_proof: None,
@@ -2996,6 +2998,14 @@ impl PeerDispatch {
 
     pub(crate) fn with_pairing_counter(mut self, counter: Option<u64>) -> Self {
         self.pairing_counter = counter;
+        self
+    }
+
+    pub(crate) fn with_approver_offer_session(
+        mut self,
+        session: tokio_util::sync::CancellationToken,
+    ) -> Self {
+        self.approver_offer_session = Some(session);
         self
     }
 
@@ -3058,13 +3068,14 @@ impl PeerDispatch {
             Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
             crate::notice::AGENT_COORDINATION,
         ));
-        keys.serve(
+        keys.serve_with_offer_session(
             peer,
             self.pairing_counter,
             &self.peer_name,
             body,
             notices,
             self.inner.presence(),
+            self.approver_offer_session.as_ref(),
         )
         .await
     }

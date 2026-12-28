@@ -3,6 +3,7 @@
 use crate::{
     approval_public_key::ApprovalKey,
     blocking::run_blocking,
+    consent_key::LiveApproverOffers,
     cpair_runtime::CpairConfig,
     store::{FedStore, RemotePairOpen, RemotePairWindow},
 };
@@ -372,6 +373,7 @@ pub struct RemotePairHub {
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
+    approvers: OnceLock<Arc<dyn LiveApproverOffers>>,
     /// Told when a vouch stores a key, so the app's requests and watches under
     /// its old key end.
     presence: OnceLock<Arc<crate::presence::PresenceRegistry>>,
@@ -447,6 +449,7 @@ impl RemotePairHub {
             grant_publisher,
             config: OnceLock::new(),
             notices: OnceLock::new(),
+            approvers: OnceLock::new(),
             presence: OnceLock::new(),
             controls: Mutex::default(),
             older_computers: Mutex::default(),
@@ -485,6 +488,10 @@ impl RemotePairHub {
 
     pub(crate) fn install_presence(&self, presence: Arc<crate::presence::PresenceRegistry>) {
         let _ = self.presence.set(presence);
+    }
+
+    pub fn install_approvers(&self, approvers: Arc<dyn LiveApproverOffers>) {
+        let _ = self.approvers.set(approvers);
     }
 
     pub(crate) fn ready(&self) -> bool {

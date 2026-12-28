@@ -1,7 +1,9 @@
 use super::*;
+use crate::consent_key::tests::RecordingOffers;
 use crate::consent_key::{ConsentKeys, REGISTER_OPERATION, REMOVE_OPERATION, STATUS_OPERATION};
 use crate::forwarder::{CallSurfaceKind, Forwarder, InboundCall, OutboundCallFrame};
 use crate::presence::{self, PresenceRegistry};
+use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::session::{PresenceOutcome, PresenceRequest};
 
 /// A peer session's serving side for the phone consent-key operations: the
@@ -15,6 +17,8 @@ struct ConsentPeer {
     forwarder: Forwarder<PeerDispatch>,
     output: mpsc::Receiver<OutboundCallFrame>,
     events: mpsc::Receiver<SessionEvent>,
+    offers: Arc<RecordingOffers>,
+    offer_session: CancellationToken,
 }
 
 impl ConsentPeer {
@@ -70,10 +74,15 @@ impl ConsentPeer {
             .roster_ceremony_counter(harness.peer_public)
             .unwrap()
             .and_then(|counter| counter.try_into().ok());
-        dispatch.install_consent_keys(Arc::new(ConsentKeys::new(
-            Arc::clone(&harness.store),
-            PublicKey::from_hex(&"01".repeat(32)).unwrap(),
-        )));
+        let offers = Arc::<RecordingOffers>::default();
+        let offer_session = CancellationToken::new();
+        dispatch.install_consent_keys(Arc::new(
+            ConsentKeys::new(
+                Arc::clone(&harness.store),
+                PublicKey::from_hex(&"01".repeat(32)).unwrap(),
+            )
+            .with_approvers(offers.clone()),
+        ));
         dispatch.install_presence(PresenceRegistry::new(
             Arc::clone(&harness.store),
             PublicKey::from_hex(&"01".repeat(32)).unwrap(),
@@ -114,6 +123,7 @@ impl ConsentPeer {
             )
             .with_federated_peer(harness.peer_public)
             .with_pairing_counter(pairing_counter)
+            .with_approver_offer_session(offer_session.clone())
             .with_peer_name("Test iPhone"),
         );
         let (out, output) = mpsc::channel(8);
@@ -143,6 +153,8 @@ impl ConsentPeer {
             forwarder,
             output,
             events,
+            offers,
+            offer_session,
         }
     }
 
@@ -1093,6 +1105,7 @@ async fn presence_answer_from_a_legacy_phone_is_ledgered_and_replays() {
         session,
         dispatch,
         events,
+        offers,
         ..
     } = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
     let shutdown = session.shared.shutdown.clone();
@@ -1106,6 +1119,7 @@ async fn presence_answer_from_a_legacy_phone_is_ledgered_and_replays() {
         .call_at(1, true, register(), CallFrameKind::Response)
         .await;
     assert_eq!(exchange_reply(&registered)["state"], "registered");
+    assert_eq!(offers.take(), [phone_offer(&peer.harness)]);
 
     let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
         id: 1,
@@ -1177,10 +1191,22 @@ async fn presence_answer_from_a_legacy_phone_is_ledgered_and_replays() {
     for row in answers {
         assert_eq!(row.detail, None);
     }
+    assert!(offers.take().is_empty());
 
     shutdown.cancel();
     task.await.unwrap();
     peer.harness.cleanup();
+}
+
+fn phone_offer(harness: &Harness) -> ApproverKey {
+    ApproverKey::paired(
+        ApproverKind::Phone,
+        ApproverAlg::P256,
+        key(),
+        harness.peer_public.to_hex(),
+        format!("{}:0", harness.store.incarnation()),
+        None,
+    )
 }
 
 #[tokio::test]
@@ -1206,6 +1232,23 @@ async fn an_attested_phone_registers_and_reads_its_key_without_any_exposure() {
     // registering again (which would answer `already_registered`).
     assert_eq!(body(&peer.call(2, register()).await)["state"], "registered");
     assert_eq!(body(&peer.call(3, status()).await)["state"], "registered");
+    let expected_offer = phone_offer(&peer.harness);
+    assert_eq!(
+        peer.offers.take().as_slice(),
+        std::slice::from_ref(&expected_offer)
+    );
+
+    // A new call with the same bytes is a live registration, not a ledger replay.
+    let repeated = peer.call(4, register()).await;
+    assert_eq!(body(&repeated)["state"], "already_registered");
+    assert_eq!(peer.offers.take(), [expected_offer]);
+
+    // The session has stopped offering even if the serving ledger still completes a call.
+    peer.offer_session.cancel();
+    let after_disconnect = peer.call(5, register()).await;
+    assert_eq!(after_disconnect.kind, repeated.kind);
+    assert_eq!(body(&after_disconnect), body(&repeated));
+    assert!(peer.offers.take().is_empty());
     assert_eq!(
         peer.dispatch.dispatched_calls(),
         0,
@@ -1322,6 +1365,7 @@ async fn consent_key_remove_refuses_params_does_not_prompt_and_is_repeatable() {
     let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
     let registered = body(&peer.call(1, register()).await);
     assert_eq!(registered["state"], "registered");
+    assert_eq!(peer.offers.take().len(), 1);
     for (seq, params, code) in [
         (2, json!({"device": "other"}), "consent_key_invalid"),
         (3, json!(null), "fed_bad_call"),
@@ -1349,6 +1393,7 @@ async fn consent_key_remove_refuses_params_does_not_prompt_and_is_repeatable() {
     let status = body(&peer.call(7, status()).await);
     assert_eq!(status["state"], "none");
     assert!(status.get("fingerprint").is_none());
+    assert!(peer.offers.take().is_empty());
     assert_eq!(peer.dispatch.dispatched_calls(), 0);
     let audit = crate::store::audit_cli_rows(&peer.harness.root.join("store.db")).unwrap();
     for seq in [5, 6] {
@@ -1435,6 +1480,7 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
             crate::store::pairing_id(peer.harness.store.incarnation(), new_counter)
         )]
     );
+    assert!(peer.offers.take().is_empty());
     peer.cleanup();
 }
 

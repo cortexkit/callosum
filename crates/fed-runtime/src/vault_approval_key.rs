@@ -11,11 +11,13 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
+use subc_protocol::approver::{ApproverAlg, ApproverKey, ApproverKind};
 use subc_protocol::Principal;
 
 use crate::{
     approval_public_key::ApprovalKey,
     blocking::run_blocking,
+    consent_key::LiveApproverOffers,
     local_approval_key::{second_key, status},
     sharing::error,
     store::{FedStore, LocalApprovalKey, LocalKeyRegistration},
@@ -44,6 +46,16 @@ pub async fn handle(
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
+    handle_with_approvers(store, caller, value, None).await
+}
+
+/// Handle a vault call and accept live registrations for offering.
+pub async fn handle_with_approvers(
+    store: Arc<FedStore>,
+    caller: Option<&Principal>,
+    value: &Value,
+    approvers: Option<&dyn LiveApproverOffers>,
+) -> HandlerOutcome {
     if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "claustrum") {
         return error(
             "fed_not_authorized",
@@ -52,7 +64,7 @@ pub async fn handle(
     }
     match value["method"].as_str() {
         Some(REGISTER) => match params::<Registration>(value) {
-            Some(params) => register(store, &params.public_key_b64url).await,
+            Some(params) => register(store, &params.public_key_b64url, approvers).await,
             None => bad_request("expected exactly public_key_b64url"),
         },
         Some(REMOVE) => match params::<Removal>(value) {
@@ -67,7 +79,11 @@ fn params<T: DeserializeOwned>(value: &Value) -> Option<T> {
     serde_json::from_value(value["params"].clone()).ok()
 }
 
-async fn register(store: Arc<FedStore>, encoded: &str) -> HandlerOutcome {
+async fn register(
+    store: Arc<FedStore>,
+    encoded: &str,
+    approvers: Option<&dyn LiveApproverOffers>,
+) -> HandlerOutcome {
     let key = (encoded.len() == ENCODED_KEY_LEN)
         .then(|| URL_SAFE_NO_PAD.decode(encoded).ok())
         .flatten()
@@ -97,7 +113,21 @@ async fn register(store: Arc<FedStore>, encoded: &str) -> HandlerOutcome {
     )
     .await;
     match current {
-        Ok(Ok(LocalKeyRegistration::Stored(row))) if row.key == key => response(status(Some(&row))),
+        Ok(Ok(LocalKeyRegistration::Stored(row))) if row.key == key => {
+            if let Some(approvers) = approvers {
+                approvers
+                    .offer_live(
+                        ApproverKey::own(
+                            ApproverKind::Vault,
+                            ApproverAlg::P256,
+                            URL_SAFE_NO_PAD.encode(key.as_bytes()),
+                        ),
+                        &|| true,
+                    )
+                    .await;
+            }
+            response(status(Some(&row)))
+        }
         Ok(Ok(LocalKeyRegistration::Stored(other))) => exists(&other),
         Ok(Ok(LocalKeyRegistration::SecondKey)) => second_key(),
         // Another key was there and went away in between, or the store failed.

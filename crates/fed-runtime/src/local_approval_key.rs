@@ -7,11 +7,13 @@ use fed_core::identity::PublicKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::approver::{ApproverKey, ApproverKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     approval_public_key::{ApprovalKey, RSA_SPKI_LEN},
     blocking::run_blocking,
+    consent_key::{approver_alg, LiveApproverOffers},
     sharing::error,
     store::{FedStore, LocalApprovalKey, LocalKeyRegistration},
     trust_confirmation,
@@ -39,6 +41,22 @@ impl DesktopRoute {
     fn is_live(&self) -> bool {
         !self.app.is_cancelled() && !self.request.is_cancelled()
     }
+
+    async fn offer_live(&self, approvers: Option<&dyn LiveApproverOffers>, key: &ApprovalKey) {
+        if let (Some(approvers), Some(alg)) = (approvers, approver_alg(key)) {
+            let offer = ApproverKey::own(
+                ApproverKind::Local,
+                alg,
+                URL_SAFE_NO_PAD.encode(key.as_bytes()),
+            );
+            let live = || self.is_live();
+            tokio::select! { biased;
+                () = self.app.cancelled() => {},
+                () = self.request.cancelled() => {},
+                () = approvers.offer_live(offer, &live) => {},
+            }
+        }
+    }
 }
 
 /// `computer` is this computer's static public key, which a local statement signs.
@@ -49,6 +67,19 @@ pub async fn handle(
     value: &Value,
     handle: Option<&ModuleHandle>,
     ctx: &RequestCtx,
+) -> HandlerOutcome {
+    handle_with_approvers(store, computer, app_route, value, handle, ctx, None).await
+}
+
+/// Handle a trusted desktop call and accept live registrations for offering.
+pub async fn handle_with_approvers(
+    store: Arc<FedStore>,
+    computer: Option<PublicKey>,
+    app_route: Option<CancellationToken>,
+    value: &Value,
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
+    approvers: Option<&dyn LiveApproverOffers>,
 ) -> HandlerOutcome {
     let route = ctx.route_handle();
     serve(
@@ -68,6 +99,7 @@ pub async fn handle(
                 .map(drop)
         },
         fed_core::time::now_ms,
+        approvers,
     )
     .await
 }
@@ -82,6 +114,7 @@ async fn serve<F, Fut>(
     value: &Value,
     prompt: F,
     now_ms: impl FnOnce() -> u64 + Send + 'static,
+    approvers: Option<&dyn LiveApproverOffers>,
 ) -> HandlerOutcome
 where
     F: FnOnce(trust_confirmation::Question) -> Fut,
@@ -95,7 +128,7 @@ where
     let params = &value["params"];
     let empty = params.as_object().is_some_and(|params| params.is_empty());
     match value["method"].as_str() {
-        Some(REGISTER) => register(store, &route, params, prompt, now_ms).await,
+        Some(REGISTER) => register(store, &route, params, prompt, now_ms, approvers).await,
         Some(STATUS) if empty => {
             match run_blocking("local approval key status", move || {
                 store.local_approval_key()
@@ -134,6 +167,7 @@ async fn register<F, Fut>(
     params: &Value,
     prompt: F,
     now_ms: impl FnOnce() -> u64 + Send + 'static,
+    approvers: Option<&dyn LiveApproverOffers>,
 ) -> HandlerOutcome
 where
     F: FnOnce(trust_confirmation::Question) -> Fut,
@@ -180,6 +214,7 @@ where
         Err(refusal) => return refusal,
     };
     if typed.is_none() && current.as_ref().is_some_and(|current| current.key == key) {
+        route.offer_live(approvers, &key).await;
         return response(status(current.as_ref()));
     }
     let binding = json!([
@@ -203,12 +238,16 @@ where
         return refusal;
     }
     let live = route.clone();
+    let wanted = key.clone();
     match run_blocking("local approval key register", move || {
-        store.local_approval_key_write(current, key, now_ms, || live.is_live())
+        store.local_approval_key_write(current, wanted, now_ms, || live.is_live())
     })
     .await
     {
-        Ok(Ok(LocalKeyRegistration::Stored(row))) => response(status(Some(&row))),
+        Ok(Ok(LocalKeyRegistration::Stored(row))) => {
+            route.offer_live(approvers, &key).await;
+            response(status(Some(&row)))
+        }
         Ok(Ok(LocalKeyRegistration::SecondKey)) => second_key(),
         Ok(Ok(LocalKeyRegistration::Stale)) if !route.is_live() => cancelled(),
         Ok(Ok(LocalKeyRegistration::Stale)) => trust_confirmation::stale(),

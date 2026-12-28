@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use cortexkit_store::StoreError;
 use fed_core::approval_key::{Frame, Outcome, State};
 use fed_core::identity::PublicKey;
@@ -10,6 +13,7 @@ use rand::TryRngCore;
 use serde::Deserialize;
 use serde_json::json;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use subc_protocol::approver::{ApproverKey, ApproverKind};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::{prompt_name, Control, RemotePairHub};
 use crate::approval_public_key::{fingerprint, ApprovalKey, KeyKind, RSA_SPKI_LEN};
 use crate::blocking::run_blocking;
+use crate::consent_key::approver_alg;
 use crate::kept_yes::{self, AppRoute, Step};
 use crate::roster::{DeviceClass, LocalTrust, Provenance};
 use crate::sharing::error;
@@ -470,22 +475,22 @@ impl RemotePairHub {
             } => {
                 let ended = control.ended.clone();
                 let (confirmer, generation) = (control.key, control.generation);
-                let rsa_approval_key = control.rsa_approval_key;
+                let key = decode_key(&approval_key);
+                if key
+                    .as_ref()
+                    .is_some_and(|key| key.kind() == KeyKind::Rsa2048)
+                    && !control.rsa_approval_key
+                {
+                    return false;
+                }
+                let wanted = key.clone();
                 let vouch = move |store: &FedStore| {
-                    let key = decode_key(&approval_key);
-                    if key
-                        .as_ref()
-                        .is_some_and(|key| key.kind() == KeyKind::Rsa2048)
-                        && !rsa_approval_key
-                    {
-                        return Ok(None);
-                    }
                     store.approval_key_vouch(
                         confirmer,
                         generation,
                         request_id,
                         device_key,
-                        key.as_ref(),
+                        wanted.as_ref(),
                         || !ended.is_cancelled(),
                     )
                 };
@@ -517,6 +522,33 @@ impl RemotePairHub {
                         return true;
                     }
                 };
+                if let (
+                    Some(approvers),
+                    Ok(device),
+                    Some(key),
+                    Outcome::Stored { pairing_id, .. },
+                ) = (
+                    self.approvers.get(),
+                    PublicKey::try_from_bytes(device_key),
+                    &key,
+                    &outcome,
+                ) {
+                    let live = || !control.ended.is_cancelled() && !control.handle.is_closed();
+                    if let Some(alg) = approver_alg(key).filter(|_| live()) {
+                        let offer = ApproverKey::paired(
+                            ApproverKind::PairedDesktop,
+                            alg,
+                            URL_SAFE_NO_PAD.encode(key.as_bytes()),
+                            device.to_hex(),
+                            pairing_id.clone(),
+                            None,
+                        );
+                        tokio::select! { biased;
+                            () = control.ended.cancelled() => {},
+                            () = approvers.offer_live(offer, &live) => {},
+                        }
+                    }
+                }
                 if matches!(
                     outcome,
                     Outcome::Stored {
