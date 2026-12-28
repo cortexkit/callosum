@@ -26,8 +26,9 @@ use super::*;
 use crate::runtime::HealthState;
 use crate::store::WaitingCard;
 
-/// One waiting request and the one that replaces it.
-pub const MAX_WAITING_REQUESTS: usize = 2;
+/// Cards that can wait at the same time: one for the person's own settings files and one for
+/// a project's. Each one's replacement has a place beside them.
+pub const MAX_WAITING_CARDS: usize = 2;
 
 /// How long after the start the daemon may take to ask again for a card that an
 /// earlier process filed. It's also the pause before Approvals is asked again to
@@ -420,12 +421,85 @@ struct WaitingState {
     settled: HashSet<String>,
 }
 
+/// The places that waiting requests hold, by the number of their turn.
+#[derive(Default)]
+struct Places(Mutex<HashMap<u64, HeldPlace>>);
+
+struct HeldPlace {
+    plan_digest: String,
+    /// The turn that is taking over this one's card.
+    successor: Option<u64>,
+}
+
+/// One held place. Dropping it gives the place back.
+struct Place {
+    places: Arc<Places>,
+    number: u64,
+}
+
+impl Places {
+    fn held(&self) -> MutexGuard<'_, HashMap<u64, HeldPlace>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A request takes over from the one with the plan that it replaces, or from an earlier one
+    /// for its own plan. Such a pair counts once, so that a card can be replaced although all
+    /// places are taken. `None` if there's no place.
+    fn take(
+        self: &Arc<Self>,
+        number: u64,
+        plan_digest: &str,
+        replaces: Option<&str>,
+    ) -> Option<Place> {
+        let mut held = self.held();
+        let predecessor = held.values_mut().find(|place| {
+            place.successor.is_none()
+                && (place.plan_digest == plan_digest || Some(&*place.plan_digest) == replaces)
+        });
+        if let Some(predecessor) = predecessor {
+            predecessor.successor = Some(number);
+        } else {
+            let cards = held.values().filter(|place| place.successor.is_none());
+            if cards.count() >= MAX_WAITING_CARDS {
+                return None;
+            }
+        }
+        held.insert(
+            number,
+            HeldPlace {
+                plan_digest: plan_digest.to_owned(),
+                successor: None,
+            },
+        );
+        Some(Place {
+            places: Arc::clone(self),
+            number,
+        })
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut held = self.places.held();
+        let gone = held.remove(&self.number);
+        // The earlier request goes on if this one couldn't take over its card. If this one
+        // has a successor itself, that one takes over from the earlier request.
+        for place in held.values_mut() {
+            if place.successor == Some(self.number) {
+                place.successor = gone.as_ref().and_then(|gone| gone.successor);
+            }
+        }
+    }
+}
+
 /// The cards of waiting requests, in the store and in Approvals.
 pub(super) struct WaitingCards {
     approvals: Arc<dyn ModuleService>,
     store: Arc<FedStore>,
     link: Arc<dyn ServiceLink>,
-    open_requests: Arc<Semaphore>,
+    places: Arc<Places>,
     state: Mutex<WaitingState>,
     /// Held while a row and its card change together, so that no request goes
     /// on with a card that is just being withdrawn or replaced.
@@ -797,7 +871,7 @@ impl ConsentHandler {
             approvals: Arc::clone(&self.cingulate),
             store,
             link,
-            open_requests: Arc::new(Semaphore::new(MAX_WAITING_REQUESTS)),
+            places: Arc::default(),
             state: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
             withdrawal_left: Notify::new(),
@@ -843,7 +917,8 @@ impl ConsentHandler {
             return ConsentReply::unavailable("waiting settings approvals are not set up");
         };
         let turn = cards.ask(&request.plan_digest);
-        let Ok(_open) = Arc::clone(&cards.open_requests).try_acquire_owned() else {
+        let replaces = extras.replaces.as_ref().map(Digest::as_str);
+        let Some(_place) = cards.places.take(turn.number, &turn.plan_digest, replaces) else {
             tracing::warn!(target: "consent",
                 "too many waiting settings approval requests; this one cannot be raised");
             // An earlier process can have filed a card for this plan.

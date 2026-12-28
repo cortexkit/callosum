@@ -61,7 +61,7 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 | Name | Value | Definition | Bounds | On limit |
 |---|---|---|---|---|
 | `MAX_OPEN_REQUESTS` | 4 requests | `crates/fed-runtime/src/config_consent.rs` `MAX_OPEN_REQUESTS`, `ConsentHandler::handle_short` | Open `consent/v1` requests without `waits`. | The daemon gets `approval_surface_unavailable`. |
-| `MAX_WAITING_REQUESTS` | 2 requests | `crates/fed-runtime/src/config_consent_waiting.rs` `MAX_WAITING_REQUESTS`, `ConsentHandler::handle_waiting` | Open `consent/v1` requests with `waits: true`: one and the one that replaces it, beside the four without. | As above. |
+| `MAX_WAITING_CARDS` | 2 cards | `crates/fed-runtime/src/config_consent_waiting.rs` `MAX_WAITING_CARDS`, `Places::take`, `ConsentHandler::handle_waiting` | Settings cards that wait (`consent/v1` with `waits: true`), beside the four without. The request that replaces a card has a place of its own. | As above. |
 
 ## Deadlines and timeouts
 

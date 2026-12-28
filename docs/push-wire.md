@@ -4552,7 +4552,7 @@ A waiting request is answered with one of these:
 | `approved` | A person approved, and the statement passed every check. |
 | `declined` | A person pressed Decline. Nothing else is `declined`. |
 | `expired` | Every other end of the card: somebody else withdrew it, a newer request took its place, or it couldn't be reopened after a refused approval. |
-| error `approval_surface_unavailable` | No device can answer, two waiting requests are open already, or Approvals can't be reached or doesn't provide `config-plan-no-expiry/v1`. The daemon asks again later. |
+| error `approval_surface_unavailable` | No device can answer, two cards wait already and this request replaces neither of them, or Approvals can't be reached or doesn't provide `config-plan-no-expiry/v1`. The daemon asks again later. |
 | error `approval_plan_too_large` | The plan doesn't fit on the card. Asking again doesn't help. |
 | error `invalid_request` | The request contradicts itself: its digest, revision or input vector isn't the plan's, `replaces` names its own plan, or a member can't be read. |
 

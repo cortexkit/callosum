@@ -394,9 +394,17 @@ impl Fixture {
     }
 
     fn break_store(&self) {
+        self.run_sql("ALTER TABLE waiting_cards RENAME TO broken");
+    }
+
+    fn repair_store(&self) {
+        self.run_sql("ALTER TABLE broken RENAME TO waiting_cards");
+    }
+
+    fn run_sql(&self, sql: &str) {
         rusqlite::Connection::open(self.root.join("store.db"))
             .unwrap()
-            .execute_batch("DROP TABLE waiting_cards")
+            .execute_batch(sql)
             .unwrap();
     }
 }
@@ -797,13 +805,6 @@ async fn a_waiting_request_that_cannot_be_raised_gets_an_error() {
         assert_eq!(outcome(served).await, "invalid_request");
     }
 
-    let open = [process.ask(&plan(1)), process.ask(&plan(2))];
-    fixture.approvals.called("consent.await", 2).await;
-    assert_eq!(outcome(process.ask(&plan(3))).await, unavailable, "third");
-    for asked in open {
-        asked.abort();
-    }
-
     // Without a store, waiting requests aren't set up.
     let handler = ConsentHandler::new(
         fixture.approvals.clone(),
@@ -814,6 +815,61 @@ async fn a_waiting_request_that_cannot_be_raised_gets_an_error() {
         .serve_control_request(waiting(&request()), CancellationToken::new())
         .await;
     assert_eq!(refused.unwrap_err().0, unavailable);
+}
+
+#[tokio::test]
+async fn a_card_can_be_replaced_while_all_places_are_taken() {
+    let fixture = Fixture::new();
+    let process = fixture.start();
+    let cards = MAX_WAITING_CARDS as u64;
+    let cancel = CancellationToken::new();
+    let last = process.serve(waiting(&plan(cards)), &cancel);
+    let mut open: Vec<_> = (1..cards).map(|n| process.ask(&plan(n))).collect();
+    let awaits = |more: usize| {
+        fixture
+            .approvals
+            .called("consent.await", MAX_WAITING_CARDS + more)
+    };
+    awaits(0).await;
+    let another = || process.ask(&plan(cards + 1));
+    assert_eq!(outcome(another()).await, "approval_surface_unavailable");
+
+    // The replacement of a replacement is still one card.
+    let first = open.remove(0);
+    let second = process.serve(replacing(&plan(101), &plan(1)), &CancellationToken::new());
+    assert_eq!(outcome(first).await, "expired");
+    awaits(1).await;
+    let third = process.serve(replacing(&plan(102), &plan(101)), &CancellationToken::new());
+    assert_eq!(outcome(second).await, "expired");
+    awaits(2).await;
+    assert_eq!(outcome(another()).await, "approval_surface_unavailable");
+
+    // A card that ends gives its place to another one.
+    cancel.cancel();
+    assert_eq!(outcome(last).await, "expired");
+    let next = another();
+    awaits(3).await;
+    for asked in open.into_iter().chain([third, next]) {
+        asked.abort();
+    }
+}
+
+#[test]
+fn a_replacement_that_fails_leaves_the_place_of_the_earlier_card() {
+    let places = Arc::new(Places::default());
+    let plan = |n: u64| n.to_string();
+    let mut held: Vec<_> = (1..=MAX_WAITING_CARDS as u64)
+        .map(|n| places.take(n, &plan(n), None).unwrap())
+        .collect();
+    assert!(places.take(50, &plan(50), None).is_none());
+    // The daemon asks again for a plan whose earlier request is still open.
+    let again = places.take(51, &plan(1), None).unwrap();
+    let replacement = places.take(52, &plan(52), Some(&plan(2))).unwrap();
+    assert!(places.take(53, &plan(53), Some(&plan(9999))).is_none());
+    drop((again, replacement));
+    assert!(places.take(54, &plan(54), None).is_none(), "all wait again");
+    drop(held.pop());
+    assert!(places.take(55, &plan(55), None).is_some());
 }
 
 #[tokio::test]
@@ -1211,8 +1267,10 @@ async fn a_failed_request_leaves_the_card_to_an_earlier_one_that_still_waits() {
     fixture.approvals.called("consent.await", 1).await;
     let other = process.ask(&plan(2));
     fixture.approvals.called("consent.await", 2).await;
+    fixture.break_store();
     let unavailable = "approval_surface_unavailable";
     assert_eq!(outcome(process.ask(&plan(1))).await, unavailable);
+    fixture.repair_store();
     tokio::time::sleep(EARLY_KEPT).await;
     two_minutes_later().await;
     assert_eq!(fixture.approvals.states(), ["pending", "pending"]);

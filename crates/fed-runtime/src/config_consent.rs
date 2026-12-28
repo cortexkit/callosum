@@ -57,7 +57,7 @@ use crate::subc::{CatalogClient, LocalManagementCall};
 #[path = "config_consent_waiting.rs"]
 mod waiting;
 use waiting::{remove_display, RequestExtras, WaitingCards};
-pub use waiting::{EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_REQUESTS};
+pub use waiting::{EarlyRequests, RegistrationLink, ServiceLink, MAX_WAITING_CARDS};
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
 /// what makes the daemon send it settings approvals. A card this handler files
