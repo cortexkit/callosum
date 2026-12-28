@@ -3295,6 +3295,29 @@ is `fed_target_unavailable`.
 
 Samples: [`account-devices-v1`](../test-vectors/account-devices-v1/README.md).
 
+### What the CortexKit service hears about them: `restore.computers_seen`
+
+A restore onto a new computer asks the person once, and that question can name the lost
+computer and remove it from the account. The plan behind it comes from `ck`, and any
+program of the same user can write one. So the CortexKit service takes neither the name
+nor the entry to remove from the plan alone: it compares both with what Connected Devices
+tells it over its own registered connection.
+
+- The report has the `account_id` and all computers of the account, each with
+  `account_device`, `fingerprint` and `name`. A computer is an entry whose signed row
+  advertises `fed-serve`, and this one. `name` is absent if the account has none that can
+  be shown.
+- It's sent after each registration with the service and whenever one of these facts
+  changes. If this computer isn't in an account, or has no signed list yet, the report is
+  empty and has no `account_id`, and the service forgets the last one.
+- The service finds the lost computer by `fingerprint`, which Backup and Restore writes
+  into each backup. A device keeps its fingerprint when it's removed and joins again; a
+  computer that lost its Connected Devices data gets a new one. There's no `machine_id`
+  here, because this computer knows that only for computers that are paired with it, and a
+  new one isn't paired with the one it replaces.
+- An older service refuses the report. Connected Devices then sends the next one after
+  the next registration or change.
+
 ## Local computer pairing: `callosum.pairing_candidates_read`, `callosum.pairing_candidates_watch`, `callosum.unpair`
 
 These operations require the daemon-stamped `Principal::Direct`; module,
