@@ -1,4 +1,5 @@
 use super::*;
+use crate::approval_public_key::ApprovalKey;
 
 #[test]
 fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
@@ -40,7 +41,9 @@ fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
     insert("phone", &p256).unwrap();
     let rsa_schema = &MIGRATIONS[..=legacy + 1];
     sqlite.migrate("fed", rsa_schema).unwrap();
-    let rsa = include_bytes!("../../../fed-module/tests/fixtures/approval-rsa/test-only-rsa-primary.spki.der");
+    let rsa = include_bytes!(
+        "../../../fed-module/tests/fixtures/approval-rsa/test-only-rsa-primary.spki.der"
+    );
     insert("app", rsa).expect("the migrated table must accept an RSA key");
     let mut after = schema();
     let (_, consent_table) = after
@@ -575,6 +578,10 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     store
         .consent_key_register(phone, current_counter(&store, phone), &key(1), now_unix_ms)
         .unwrap();
+    let before = store.approver_snapshot().unwrap();
+    assert_eq!(before.devices.len(), 1);
+    assert_eq!(before.devices[0].pairing_id, first);
+    assert_eq!(before.devices[0].key.as_ref().unwrap().as_bytes(), &key(1));
     drop(store);
 
     // Re-pairing starts a new pairing with no key.
@@ -582,6 +589,11 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let second = current_pairing(&store, phone);
     assert_ne!(first, second);
+    let after = store.approver_snapshot().unwrap();
+    assert_eq!(after.devices.len(), 1);
+    assert_eq!(after.devices[0].peer, phone);
+    assert_eq!(after.devices[0].pairing_id, second);
+    assert!(after.devices[0].key.is_none());
     assert_eq!(store.consent_key(phone, &first).unwrap(), None);
     assert!(store.consent_key_owners().unwrap().is_empty());
     assert!(store
@@ -627,6 +639,7 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     );
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     assert!(store.consent_key_owners().unwrap().is_empty());
+    assert!(store.approver_snapshot().unwrap().devices.is_empty());
     assert!(store
         .approval_key_removed_after(&key_fingerprint(2))
         .unwrap()
@@ -1092,6 +1105,15 @@ fn seed_key(
     byte: u8,
     voucher: Option<PublicKey>,
 ) {
+    seed_key_bytes(store, (owner, pairing), &key(byte), voucher);
+}
+
+fn seed_key_bytes(
+    store: &FedStore,
+    (owner, pairing): (PublicKey, &str),
+    bytes: &[u8],
+    voucher: Option<PublicKey>,
+) {
     store
         .store
         .with_conn(|conn| {
@@ -1102,7 +1124,7 @@ fn seed_key(
                 rusqlite::params![
                     owner.to_hex(),
                     pairing,
-                    key(byte).as_slice(),
+                    bytes,
                     voucher.map_or("self", |_| "vouched"),
                     voucher.map(|voucher| voucher.to_hex()),
                 ],
@@ -1117,6 +1139,301 @@ fn pair_as(path: &Path, peer: PublicKey, class: &str) {
         rdv_cli_confirm_pairing_ceremony_for_device(path, peer, None, class).unwrap(),
         RdvPairingConfirmationOutcome::Granted
     );
+}
+
+#[test]
+fn approver_snapshot_keeps_eligible_bindings_and_the_own_key() {
+    let dir = temp_dir("approver-snapshot");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(
+        store.approver_snapshot().unwrap(),
+        ApproverSnapshot {
+            devices: Vec::new(),
+            own_key: None,
+        }
+    );
+    drop(store);
+
+    let [phone, production, app, rsa_app, rsa_phone, keyless] = devices();
+    let store = store_with(
+        &dir,
+        &[
+            (phone, "phone"),
+            (production, "phone"),
+            (app, "app"),
+            (rsa_app, "app"),
+            (rsa_phone, "phone"),
+            (keyless, "phone"),
+        ],
+    );
+    let p256 = key(1);
+    let rsa = crate::approval_public_key::fixture::SPKI;
+    for (peer, bytes) in [
+        (phone, p256.as_slice()),
+        (production, p256.as_slice()),
+        (app, p256.as_slice()),
+        (rsa_app, rsa),
+        (rsa_phone, rsa),
+    ] {
+        seed_key_bytes(&store, (peer, &current_pairing(&store, peer)), bytes, None);
+    }
+    let name = format!(" \n  {}  ", "名前".repeat(100));
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE roster SET build_class = 'production' WHERE peer_pubkey_hex = ?1",
+                [production.to_hex()],
+            )?;
+            conn.execute(
+                "UPDATE consent_keys SET tap_public_key = ?2, tap_registered_ms = 2
+                 WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![phone.to_hex(), key(2).as_slice()],
+            )?;
+            conn.execute(
+                "INSERT INTO paired_devices (public_key_hex, name, bind_session)
+                 VALUES (?1, ?2, 'test') ON CONFLICT (public_key_hex)
+                 DO UPDATE SET name = excluded.name",
+                rusqlite::params![phone.to_hex(), name],
+            )?;
+            conn.execute(
+                "DELETE FROM paired_devices WHERE public_key_hex = ?1",
+                [keyless.to_hex()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let snapshot = store.approver_snapshot().unwrap();
+    assert!(snapshot.own_key.is_none());
+    assert_eq!(snapshot.devices.len(), 6);
+    for (peer, class, bytes) in [
+        (phone, DeviceClass::Phone, Some(p256.as_slice())),
+        (production, DeviceClass::Phone, Some(p256.as_slice())),
+        (app, DeviceClass::App, Some(p256.as_slice())),
+        (rsa_app, DeviceClass::App, Some(rsa)),
+        (rsa_phone, DeviceClass::Phone, None),
+        (keyless, DeviceClass::Phone, None),
+    ] {
+        let binding = snapshot
+            .devices
+            .iter()
+            .find(|row| row.peer == peer)
+            .unwrap();
+        assert_eq!(binding.class, class);
+        assert_eq!(binding.pairing_id, current_pairing(&store, peer));
+        assert_eq!(binding.key.as_ref().map(|key| key.as_bytes()), bytes);
+        if peer == phone {
+            assert_eq!(binding.name.as_deref(), Some(name.as_str()));
+        } else if peer == keyless {
+            assert_eq!(binding.name, None);
+        }
+    }
+
+    let first = store
+        .local_approval_key_write(None, ApprovalKey::parse(&p256).unwrap(), || 5, || true)
+        .unwrap();
+    let LocalKeyRegistration::Stored(first) = first else {
+        panic!("own-computer slot was not written: {first:?}");
+    };
+    let with_own = store.approver_snapshot().unwrap();
+    assert_eq!(with_own.devices, snapshot.devices);
+    assert_eq!(with_own.own_key.unwrap().as_bytes(), &p256);
+    assert!(matches!(
+        store
+            .local_approval_key_write(Some(first), ApprovalKey::parse(rsa).unwrap(), || 6, || true)
+            .unwrap(),
+        LocalKeyRegistration::Stored(_)
+    ));
+    let replaced = store.approver_snapshot().unwrap();
+    assert_eq!(replaced.devices, snapshot.devices);
+    assert_eq!(replaced.own_key.unwrap().as_bytes(), rsa);
+
+    assert_eq!(
+        store
+            .consent_key_remove(production, current_counter(&store, production))
+            .unwrap(),
+        Some(true)
+    );
+    let mut expected = snapshot.devices;
+    expected
+        .iter_mut()
+        .find(|row| row.peer == production)
+        .unwrap()
+        .key = None;
+    assert_eq!(store.approver_snapshot().unwrap().devices, expected);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn approver_snapshot_does_not_limit_or_coalesce_bindings() {
+    let dir = temp_dir("approver-snapshot-many");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let bytes = key(1);
+    let pairing = format!("{}:7", store.incarnation());
+    store
+        .store
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for n in (1..=65).rev() {
+                let hex = format!("{n:064x}");
+                tx.execute(
+                    "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version,
+                                         device_epoch, device_class, ceremony_counter)
+                     VALUES (?1, 'local_verified', 1, '0', 'phone', 7)",
+                    [&hex],
+                )?;
+                tx.execute(
+                    "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms)
+                     VALUES (?1, ?2, ?3, 1)",
+                    rusqlite::params![hex, pairing, bytes.as_slice()],
+                )?;
+            }
+            // A later removal record for these bytes must not hide any current binding.
+            tx.execute(
+                "INSERT INTO approval_key_removals (fingerprint, removed_ms, public_key)
+                 VALUES (?1, 2, ?2)",
+                rusqlite::params![key_fingerprint(1), bytes.as_slice()],
+            )?;
+            tx.commit()
+        })
+        .unwrap();
+
+    let snapshot = store.approver_snapshot().unwrap();
+    let mut peers: Vec<_> = snapshot
+        .devices
+        .iter()
+        .map(|row| row.peer.to_hex())
+        .collect();
+    peers.sort();
+    assert_eq!(
+        peers,
+        (1..=65).map(|n| format!("{n:064x}")).collect::<Vec<_>>()
+    );
+    assert!(snapshot
+        .devices
+        .iter()
+        .all(|row| { row.pairing_id == pairing && row.key.as_ref().unwrap().as_bytes() == bytes }));
+    assert_eq!(store.approver_snapshot().unwrap(), snapshot);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn approver_snapshot_fails_only_on_rows_it_must_read() {
+    let dir = temp_dir("approver-snapshot-corrupt");
+    let [valid, eligible, unverified, tombstoned, computer] = devices();
+    let store = store_with(
+        &dir,
+        &[
+            (valid, "phone"),
+            (eligible, "phone"),
+            (unverified, "phone"),
+            (tombstoned, "phone"),
+            (computer, "computer"),
+        ],
+    );
+    let version = store
+        .roster_entry(unverified)
+        .unwrap()
+        .unwrap()
+        .roster_version;
+    store
+        .roster_commit(unverified, RosterEntry::local(LocalTrust::Pending, version))
+        .unwrap();
+    store
+        .rdv_append_tombstone(&supersession_tombstone(tombstoned, 1, None, "left"))
+        .unwrap();
+    assert!(store
+        .roster_entry(tombstoned)
+        .unwrap()
+        .unwrap()
+        .effective_verified());
+    assert!(store.rdv_is_tombstoned(tombstoned).unwrap());
+    seed_key(&store, (valid, &current_pairing(&store, valid)), 1, None);
+
+    let readable = store.approver_snapshot().unwrap();
+    assert_eq!(readable.devices.len(), 2);
+    assert!(readable
+        .devices
+        .iter()
+        .any(|row| row.peer == valid && row.key.is_some()));
+    assert!(readable
+        .devices
+        .iter()
+        .any(|row| row.peer == eligible && row.key.is_none()));
+
+    // The schema checks length, not whether the bytes encode a public key.
+    let invalid = [0; 65];
+    let current = current_pairing(&store, eligible);
+    let earlier = pairing_id(store.incarnation(), current_counter(&store, eligible) - 1);
+    seed_key_bytes(&store, (eligible, &earlier), &invalid, None);
+    for peer in [unverified, tombstoned, computer] {
+        seed_key_bytes(
+            &store,
+            (peer, &current_pairing(&store, peer)),
+            &invalid,
+            None,
+        );
+    }
+    assert_eq!(store.approver_snapshot().unwrap(), readable);
+
+    seed_key_bytes(&store, (eligible, &current), &invalid, None);
+    let err = store.approver_snapshot().unwrap_err().to_string();
+    assert!(
+        err.contains("stored approval key has an invalid form"),
+        "{err}"
+    );
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+                rusqlite::params![eligible.to_hex(), current],
+            )?;
+            conn.execute(
+                "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms)
+                 VALUES ('local-desktop', 'self', ?1, 1)",
+                [invalid.as_slice()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = store.approver_snapshot().unwrap_err().to_string();
+    assert!(
+        err.contains("stored local approval key has an invalid form"),
+        "{err}"
+    );
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM consent_keys WHERE peer_pubkey_hex = 'local-desktop'",
+                [],
+            )
+        })
+        .unwrap();
+    assert_eq!(store.approver_snapshot().unwrap(), readable);
+
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO paired_devices (public_key_hex, name, bind_session)
+                 VALUES (?1, X'FF', 'test') ON CONFLICT (public_key_hex)
+                 DO UPDATE SET name = excluded.name",
+                [valid.to_hex()],
+            )
+        })
+        .unwrap();
+    let err = store.approver_snapshot().unwrap_err().to_string();
+    assert!(
+        err.contains("Invalid column type") && err.contains("name"),
+        "{err}"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
 }
 
 fn allow_vouching(store: &FedStore, computer: PublicKey) {

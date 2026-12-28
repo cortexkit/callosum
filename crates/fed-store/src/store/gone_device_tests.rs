@@ -253,6 +253,13 @@ fn a_device_that_the_account_dropped_approves_nothing_until_it_is_back() {
         list_devices(&store, &home, &[device, voucher], &[]);
         assert!(book(&store).0 > 0, "{case}");
         let kept = registrations(&store, device);
+        let approvers = store.approver_snapshot().unwrap();
+        assert_eq!(approvers.devices.len(), 1, "{case}");
+        assert_eq!(approvers.devices[0].peer, device);
+        assert_eq!(
+            approvers.devices[0].key.as_ref().unwrap().as_bytes(),
+            &key(1)
+        );
 
         let left = if dropped == "device" { voucher } else { device };
         list_devices(&store, &home, &[left], &[]);
@@ -261,11 +268,16 @@ fn a_device_that_the_account_dropped_approves_nothing_until_it_is_back() {
         // What it signed before has to verify, so that a permission can still be taken back.
         let removed = removed.unwrap_or_else(|| panic!("{case}: no end is recorded"));
         if dropped == "device" {
+            assert!(
+                store.approver_snapshot().unwrap().devices.is_empty(),
+                "{case}"
+            );
             assert!(store.presence_candidates(Some(device)).unwrap().is_empty());
             let refused =
                 store.consent_key_register(device, current_counter(&store, device), &key(2), || 9);
             assert!(refused.unwrap().is_none(), "{case}: registered a new key");
         } else {
+            assert_eq!(store.approver_snapshot().unwrap(), approvers, "{case}");
             let (generation, _) = store.remote_pair_permission(voucher).unwrap().unzip();
             assert_eq!(generation, None, "{case}: it may still confirm devices");
         }
@@ -279,6 +291,7 @@ fn a_device_that_the_account_dropped_approves_nothing_until_it_is_back() {
         let (counts_since, _) = book(&store);
         assert!(counts_since > removed, "{case}: {counts_since} {removed}");
         assert_eq!(registrations(&store, device), kept, "{case}");
+        assert_eq!(store.approver_snapshot().unwrap(), approvers, "{case}");
         assert!(store.remote_pair_permission(voucher).unwrap().is_some());
         drop(store);
         std::fs::remove_dir_all(dir).ok();

@@ -22,7 +22,7 @@
 use super::*;
 use crate::android_attest::SecurityLevel;
 use crate::android_proof::ProofState;
-use crate::approval_public_key::{fingerprint, ApprovalKey};
+use crate::approval_public_key::{fingerprint, ApprovalKey, KeyKind};
 use crate::roster::DeviceClass;
 use fed_core::approval_key::{Outcome, Refusal, State};
 
@@ -49,6 +49,23 @@ pub struct ApprovalKeyIdentity {
     pub key: ApprovalKey,
     pub source: String,
     pub fleet: ApprovalKeyFleet,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ApproverSnapshot {
+    /// Every eligible paired device, with or without a key.
+    pub devices: Vec<ApproverDevice>,
+    /// The one own-computer slot shared by Desktop and the vault.
+    pub own_key: Option<ApprovalKey>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ApproverDevice {
+    pub peer: PublicKey,
+    pub class: DeviceClass,
+    pub pairing_id: String,
+    pub name: Option<String>,
+    pub key: Option<ApprovalKey>,
 }
 
 pub struct PresenceCandidate {
@@ -1530,6 +1547,50 @@ impl FedStore {
             self.store
                 .with_conn(|conn| read_key(conn, &peer_hex, pairing))?,
         )
+    }
+
+    /// Read current approver bindings and the own-computer key together.
+    /// Absence means not eligible now, not unpaired: a device missing from its
+    /// account can become eligible again under the same pairing when restored.
+    pub fn approver_snapshot(&self) -> Result<ApproverSnapshot, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut devices = Vec::new();
+            for device in super::roster::paired_devices_snapshot_conn(&tx)? {
+                let Some(class @ (DeviceClass::Phone | DeviceClass::App)) =
+                    device.entry.device_class
+                else {
+                    continue;
+                };
+                if !device.entry.effective_verified() || device.tombstoned {
+                    continue;
+                }
+                let peer = device.key;
+                let pairing_id = pairing_id(self.incarnation(), device.ceremony_counter);
+                let key = read_key(&tx, &peer.to_hex(), &pairing_id)?
+                    .map(|bytes| {
+                        ApprovalKey::parse(&bytes).ok_or_else(|| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Blob,
+                                "stored approval key has an invalid form".into(),
+                            )
+                        })
+                    })
+                    .transpose()?
+                    .filter(|key| class == DeviceClass::App || key.kind() == KeyKind::P256);
+                devices.push(ApproverDevice {
+                    peer,
+                    class,
+                    pairing_id,
+                    name: super::paired_devices::paired_device_name_conn(&tx, peer)?,
+                    key,
+                });
+            }
+            let own_key = read_local_key(&tx)?.map(|row| row.key);
+            tx.commit()?;
+            Ok(ApproverSnapshot { devices, own_key })
+        })
     }
 
     /// Remember the last watch's choice only for the pairing that opened it.

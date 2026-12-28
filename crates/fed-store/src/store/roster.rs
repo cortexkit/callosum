@@ -69,7 +69,7 @@ fn account_fact(read: rusqlite::Result<bool>) -> Option<bool> {
     .ok()
 }
 
-fn paired_devices_snapshot_conn(
+pub(super) fn paired_devices_snapshot_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<PairedDeviceState>> {
     let mut devices = Vec::new();
