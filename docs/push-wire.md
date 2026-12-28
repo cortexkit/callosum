@@ -3306,7 +3306,9 @@ tells it over its own registered connection.
 - The report has the `account_id` and all computers of the account, each with
   `account_device`, `fingerprint` and `name`. A computer is an entry whose signed row
   advertises `fed-serve`, and this one. `name` is absent if the account has none that can
-  be shown.
+  be shown. The entry whose key this computer holds now has `this_computer: true`; the
+  service never removes that one, even if a lost data folder left a second entry of the
+  same computer.
 - It's sent after each registration with the service and whenever one of these facts
   changes. If this computer isn't in an account, or has no signed list yet, the report is
   empty and has no `account_id`, and the service forgets the last one.

@@ -47,6 +47,8 @@ fn only_a_signed_list_names_the_accounts_computers() {
     assert_eq!(seen.account_id.as_deref(), Some("account"));
     let names: Vec<_> = seen.computers.iter().map(|c| c.name.as_deref()).collect();
     assert_eq!(names, [Some("this-host"), None, Some("Study")]);
+    let own: Vec<_> = seen.computers.iter().map(|c| c.this_computer).collect();
+    assert_eq!(own, [true, false, false]);
     let key = PublicKey::try_from_bytes([3; 32]).unwrap();
     assert_eq!(seen.computers[2].account_device, key.to_hex());
     assert_eq!(seen.computers[2].fingerprint, key.fingerprint());

@@ -29,6 +29,8 @@ pub struct ComputerSeen {
     pub account_device: String,
     pub fingerprint: String,
     pub name: Option<String>,
+    /// The entry with the key that this computer has now. The service never removes it.
+    pub this_computer: bool,
 }
 
 /// The computers of the account that this computer is signed in to. Without a list that the
@@ -68,6 +70,7 @@ fn computers_of(
             account_device: device.public_key.to_hex(),
             fingerprint: device.public_key.fingerprint(),
             name: shown_name(device, system_name),
+            this_computer: device.this_computer,
         })
         .collect();
     computers.sort_unstable_by(|a, b| a.account_device.cmp(&b.account_device));
