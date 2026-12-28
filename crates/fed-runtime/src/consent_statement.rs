@@ -23,13 +23,28 @@
 //! the signature: DER ECDSA P-256 or, for Desktop, 256-byte RSA-2048 PKCS#1 v1.5.
 //! Both sign those exact bytes with SHA-256.
 
+use std::fmt;
+
 use cortexkit_approval_statement::settings::{self, Asked, Refusal, Signer};
 use fed_core::identity::PublicKey;
 
-use crate::approval_public_key::KeyKind;
+use crate::approval_public_key::{fingerprint, KeyKind};
 pub use crate::approval_public_key::{key_fingerprint, uncompressed_p256_key, ApprovalKey};
 pub use settings::PAIRED_VERSION as STATEMENT_VERSION;
 pub use settings::{CLOCK_SKEW_MS, LOCAL_VERSION as LOCAL_STATEMENT_VERSION};
+
+/// The exact signed approval and the digest of the registered key that verified it.
+pub struct VerifiedProof {
+    pub statement: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub key_sha256: [u8; 32],
+}
+
+impl fmt::Debug for VerifiedProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedProof").finish_non_exhaustive()
+    }
+}
 
 /// The card option a person picks to approve.
 pub const APPROVE_OPTION: &str = "approve";
@@ -195,6 +210,28 @@ pub fn verify(
     card: &CardBinding,
     directory: &dyn PhoneDirectory,
 ) -> Result<(), Check> {
+    verify_with_proof(
+        statement,
+        signature,
+        chosen_option,
+        answering,
+        computer_hex,
+        card,
+        directory,
+    )
+    .map(drop)
+}
+
+/// Run the same checks as [`verify`], returning proof only for a valid approval.
+pub fn verify_with_proof(
+    statement: &[u8],
+    signature: Option<&[u8]>,
+    chosen_option: &str,
+    answering: Option<AnsweringSurface>,
+    computer_hex: &str,
+    card: &CardBinding,
+    directory: &dyn PhoneDirectory,
+) -> Result<VerifiedProof, Check> {
     let asked = Asked {
         computer: computer_hex,
         plan_digest: &card.plan_digest,
@@ -204,11 +241,10 @@ pub fn verify(
     };
     // Neither supported algorithm accepts an empty signature, so a missing
     // signature still fails after the statement and key checks.
-    settings::verify_approval(
-        statement,
-        signature.unwrap_or_default(),
-        &asked,
-        |signer| match (signer, answering) {
+    let signature = signature.unwrap_or_default();
+    let mut key_sha256 = None;
+    settings::verify_approval(statement, signature, &asked, |signer| {
+        let key = match (signer, answering) {
             (
                 Signer::Paired {
                     device_fingerprint,
@@ -222,15 +258,21 @@ pub fn verify(
                 directory.local_approval_key().map_err(unreadable)
             }
             _ => Err(Check::Device),
-        },
-    )?;
+        }?;
+        key_sha256 = key.as_ref().map(|key| fingerprint(key.as_bytes()));
+        Ok::<_, Check>(key)
+    })?;
     if chosen_option != APPROVE_OPTION {
         return Err(Check::Decision);
     }
     if card.decline_only {
         return Err(Check::DeclineOnly);
     }
-    Ok(())
+    Ok(VerifiedProof {
+        statement: statement.to_vec(),
+        signature: signature.to_vec(),
+        key_sha256: key_sha256.ok_or(Check::Key)?,
+    })
 }
 
 fn paired_key(

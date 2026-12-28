@@ -910,17 +910,23 @@ impl ConsentHandler {
         request: ConsentRequest,
         extras: RequestExtras,
         cancel: CancellationToken,
-    ) -> ConsentReply {
+    ) -> (ConsentReply, Option<VerifiedProof>) {
         if !request.is_consistent() || extras.replaces.as_ref() == Some(&request.plan_digest) {
             tracing::warn!(target: "consent",
                 "refused a waiting settings approval request that contradicts itself");
-            return ConsentReply::Error {
-                code: INVALID_REQUEST,
-                message: "the request contradicts itself".to_string(),
-            };
+            return (
+                ConsentReply::Error {
+                    code: INVALID_REQUEST,
+                    message: "the request contradicts itself".to_string(),
+                },
+                None,
+            );
         }
         let Some(cards) = &self.waiting else {
-            return ConsentReply::unavailable("waiting settings approvals are not set up");
+            return (
+                ConsentReply::unavailable("waiting settings approvals are not set up"),
+                None,
+            );
         };
         let turn = cards.ask(&request.plan_digest);
         let replaces = extras.replaces.as_ref().map(Digest::as_str);
@@ -929,14 +935,17 @@ impl ConsentHandler {
                 "too many waiting settings approval requests; this one cannot be raised");
             // An earlier process can have filed a card for this plan.
             cards.failed(&turn);
-            return ConsentReply::unavailable("too many waiting settings approval requests");
+            return (
+                ConsentReply::unavailable("too many waiting settings approval requests"),
+                None,
+            );
         };
         let reply = self
             .wait_for_person(cards, &turn, &request, &extras, &cancel)
             .await;
         if cancel.is_cancelled() {
             cards.spawn_after_cancel(&turn);
-        } else if matches!(reply, ConsentReply::Error { .. }) {
+        } else if matches!(reply.0, ConsentReply::Error { .. }) {
             cards.failed(&turn);
         }
         reply
@@ -949,7 +958,7 @@ impl ConsentHandler {
         request: &ConsentRequest,
         extras: &RequestExtras,
         cancel: &CancellationToken,
-    ) -> ConsentReply {
+    ) -> (ConsentReply, Option<VerifiedProof>) {
         let mut card_unknown = false;
         loop {
             let OpenedCard {
@@ -961,7 +970,7 @@ impl ConsentHandler {
                 .await
             {
                 Ok(opened) => opened,
-                Err(reply) => return *reply,
+                Err(reply) => return (*reply, None),
             };
             let binding = CardBinding {
                 decline_only,
@@ -982,11 +991,11 @@ impl ConsentHandler {
             let Some(settled) = settled else {
                 tracing::info!(target: "consent",
                     "a newer request took the place of a waiting settings approval");
-                return ConsentReply::expired(request);
+                return (ConsentReply::expired(request), None);
             };
-            let decision = match settled {
-                Settled::Approved => ConsentDecision::Approved,
-                Settled::Declined => ConsentDecision::Declined,
+            let (decision, proof) = match settled {
+                Settled::Approved(proof) => (ConsentDecision::Approved, Some(proof)),
+                Settled::Declined => (ConsentDecision::Declined, None),
                 Settled::Unknown if found => {
                     tracing::info!(target: "consent",
                         "Approvals no longer has a waiting settings card; filing a new one");
@@ -998,16 +1007,19 @@ impl ConsentHandler {
                     cards.delete(&card).await;
                     tracing::info!(target: "consent",
                         "a waiting settings card ended without an answer");
-                    return ConsentReply::expired(request);
+                    return (ConsentReply::expired(request), None);
                 }
-                Settled::Cancelled => return ConsentReply::expired(request),
+                Settled::Cancelled => return (ConsentReply::expired(request), None),
             };
             if !cards.settle(turn, &card, cancel, (self.clock)()).await {
-                return ConsentReply::expired(request);
+                return (ConsentReply::expired(request), None);
             }
             tracing::info!(target: "consent", decision = decision.as_str(),
                 "a person answered a waiting settings change");
-            return ConsentReply::Response(ConsentResponse::new(request, decision));
+            return (
+                ConsentReply::Response(ConsentResponse::new(request, decision)),
+                proof,
+            );
         }
     }
 

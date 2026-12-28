@@ -146,6 +146,17 @@ impl Fixture {
         tokio::spawn(async move { registry.request(req, cancel).await })
     }
 
+    fn start_with_proof(
+        &self,
+        req: PresenceRequest,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<(PresenceReply, Option<VerifiedProof>)> {
+        let registry = Arc::clone(&self.registry);
+        tokio::spawn(
+            async move { handle_daemon_request_with_proof(Some(&registry), req, cancel).await },
+        )
+    }
+
     async fn watch(&self) -> Box<dyn ModuleWatch> {
         self.registry
             .watch_opts(self.phone, Some(1), WatchOptions::default())
@@ -242,6 +253,21 @@ pub(crate) fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value 
     let statement = statement_from_notice(notice, answer);
     let signature: Signature = key.sign(statement.as_bytes());
     json!({"request_id": notice["request_id"], "statement": statement, "signature": STANDARD.encode(signature.to_der())})
+}
+
+fn assert_presence_proof(proof: Option<&VerifiedProof>, params: &Value, key: &[u8]) {
+    let proof = proof.unwrap();
+    assert_eq!(
+        proof.statement,
+        params["statement"].as_str().unwrap().as_bytes()
+    );
+    assert_eq!(
+        proof.signature,
+        STANDARD
+            .decode(params["signature"].as_str().unwrap())
+            .unwrap()
+    );
+    assert_eq!(proof.key_sha256, <[u8; 32]>::from(Sha256::digest(key)));
 }
 
 pub(crate) async fn desktop_app_presence_cases() -> Value {
@@ -449,7 +475,7 @@ pub(crate) async fn desktop_rsa_presence_cases() -> Value {
     let confirmer = prepare_app(&f, f.phone);
     vouch_app(&f, f.phone, confirmer, rsa::SPKI);
     let mut watch = f.watch().await;
-    let start = |id| f.start(f.req(id), CancellationToken::new());
+    let start = |id| f.start_with_proof(f.req(id), CancellationToken::new());
     let assert_refused = |refusal: &Value| {
         assert_eq!(refusal["code"], "fed_presence_bad_statement");
         assert_eq!(refusal["detail"]["reason"], "signature");
@@ -473,7 +499,9 @@ pub(crate) async fn desktop_rsa_presence_cases() -> Value {
     let answer = answer_with(&correct);
     let verified_reply = f.answer(answer.clone()).await;
     assert_eq!(verified_reply, json!({}));
-    assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
+    let (reply, proof) = tokio::time::timeout(WAIT, active).await.unwrap().unwrap();
+    assert_eq!(reply.outcome, PresenceOutcome::Verified);
+    assert_presence_proof(proof.as_ref(), &answer, rsa::SPKI);
     assert_eq!(
         notice(&mut *watch).await,
         json!({"request_id": shown["request_id"], "ended": "answered"})
@@ -486,11 +514,11 @@ pub(crate) async fn desktop_rsa_presence_cases() -> Value {
     let statement = statement_from_notice(&second, Answer::Approve);
     let rsa_signature = rsa::sign(statement.as_bytes(), false);
     assert_refused(&f.answer(json!({"request_id": second["request_id"], "statement": statement, "signature": STANDARD.encode(rsa_signature)})).await);
-    assert_eq!(
-        f.answer(signed(&second, Answer::Approve, &f.key)).await,
-        json!({})
-    );
-    assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
+    let answer_p256 = signed(&second, Answer::Approve, &f.key);
+    assert_eq!(f.answer(answer_p256.clone()).await, json!({}));
+    let (reply, proof) = tokio::time::timeout(WAIT, active).await.unwrap().unwrap();
+    assert_eq!(reply.outcome, PresenceOutcome::Verified);
+    assert_presence_proof(proof.as_ref(), &answer_p256, point.as_bytes());
 
     json!({"notice": shown, "verified": {"answer": answer, "reply": verified_reply}, "wrong_key": {"answer": wrong, "reply": wrong_reply}})
 }
@@ -691,23 +719,34 @@ async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn Modu
         .unwrap()
 }
 
+type ReviewTask = tokio::task::JoinHandle<(PresenceReviewAnswer, Option<VerifiedProof>)>;
+
 fn start_review(
     g: &AnyFixture,
     req: PresenceReviewRequest,
     cancel: CancellationToken,
-) -> tokio::task::JoinHandle<PresenceReviewAnswer> {
+) -> ReviewTask {
     let registry = Arc::clone(&g.f.registry);
     let body = review_wire_request(&req);
     let request_id = body["request_id"].as_str().unwrap().to_owned();
     let digest = body["review_digest"].as_str().unwrap().to_owned();
     tokio::spawn(async move {
-        let outcome = handle_daemon_request_review(Some(&registry), req, cancel).await;
-        PresenceReviewAnswer::new(request_id, digest, outcome)
+        let (outcome, proof) =
+            handle_daemon_request_review_with_proof(Some(&registry), req, cancel).await;
+        (
+            PresenceReviewAnswer::new(request_id, digest, outcome),
+            proof,
+        )
     })
 }
 
-async fn join_review(task: tokio::task::JoinHandle<PresenceReviewAnswer>) -> Value {
-    serde_json::to_value(tokio::time::timeout(WAIT, task).await.unwrap().unwrap()).unwrap()
+async fn join_review(task: ReviewTask) -> Value {
+    join_review_with_proof(task).await.0
+}
+
+async fn join_review_with_proof(task: ReviewTask) -> (Value, Option<VerifiedProof>) {
+    let (reply, proof) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    (serde_json::to_value(reply).unwrap(), proof)
 }
 
 async fn wait_for_review_count(g: &AnyFixture, count: usize) {
@@ -1031,7 +1070,8 @@ async fn presence_review_device_vectors_match_production() {
     let answer_case =
         |params, reply| json!({"request":{"method": ANSWER, "params":params},"reply":reply});
 
-    let task = start_review(&g, review_request(1, None, None), cancel.clone());
+    let first_cancel = CancellationToken::new();
+    let task = start_review(&g, review_request(1, None, None), first_cancel.clone());
     let any = notice(&mut *phone_watch).await;
     let any_other = notice(&mut *app_watch).await;
     assert_eq!(any["scope"], "any");
@@ -1073,11 +1113,18 @@ async fn presence_review_device_vectors_match_production() {
     let approved = signed(&replay, Answer::Approve, &g.f.key);
     let approved_ack = g.f.answer(approved.clone()).await;
     assert_eq!(approved_ack, json!({}));
+    first_cancel.cancel();
+    assert_eq!(g.f.answer(approved.clone()).await, json!({}));
+    NOW.store(REVIEW_TEST_EXPIRES, Ordering::Relaxed);
+    assert_eq!(g.f.answer(approved.clone()).await["code"], EXPIRED);
     let any_winner_end = notice(&mut *phone_watch).await;
     let any_other_end = notice(&mut *app_watch).await;
     assert_eq!(any_winner_end["ended"], "answered");
     assert_eq!(any_other_end["ended"], "withdrawn");
-    let any_daemon_reply = join_review(task).await;
+    let (any_daemon_reply, proof) = join_review_with_proof(task).await;
+    let phone_key = g.f.key.verifying_key().to_encoded_point(false);
+    assert_presence_proof(proof.as_ref(), &approved, phone_key.as_bytes());
+    NOW.store(REVIEW_TEST_NOW + 12_345, Ordering::Relaxed);
     assert_eq!(
         any_daemon_reply,
         json!({"op":"presence.review_answer", "outcome":"verified", "device":phone.fingerprint(), "request_id":any["request_id"], "review_digest":any["review_digest"]})
@@ -1108,7 +1155,12 @@ async fn presence_review_device_vectors_match_production() {
             assert!(shown.get("request_ref").is_none());
             no_presence_notice(&mut *app_watch).await;
         }
-        let reply = join_review(task).await;
+        let (reply, proof) = join_review_with_proof(task).await;
+        if decision == Answer::Approve {
+            assert_presence_proof(proof.as_ref(), &params, phone_key.as_bytes());
+        } else {
+            assert!(proof.is_none());
+        }
         assert_eq!(reply["outcome"], outcome);
         assert_eq!(reply["device"], phone.fingerprint());
         decision_cases.push(json!({"notice":shown, "ended":end, "answer":answer_case(params, ack), "daemon_reply":reply}));
@@ -1137,7 +1189,8 @@ async fn presence_review_device_vectors_match_production() {
     let ack = g.f.answer(params.clone()).await;
     assert_eq!(ack, json!({}));
     let unsigned_end = notice(&mut *phone_watch).await;
-    let unsigned_reply = join_review(task).await;
+    let (unsigned_reply, proof) = join_review_with_proof(task).await;
+    assert!(proof.is_none());
     assert_eq!(unsigned_reply["outcome"], "declined");
 
     let mut malformed_cases = Vec::new();
@@ -1200,7 +1253,8 @@ async fn presence_review_device_vectors_match_production() {
     assert_eq!(expired["code"], EXPIRED);
     let expired_end = notice(&mut *phone_watch).await;
     assert_eq!(expired_end["ended"], "expired");
-    let expired_reply = join_review(late).await;
+    let (expired_reply, proof) = join_review_with_proof(late).await;
+    assert!(proof.is_none());
     assert_eq!(expired_reply["reason"], "timed_out");
     NOW.store(REVIEW_TEST_NOW, Ordering::Relaxed);
 
@@ -1238,6 +1292,31 @@ async fn presence_review_device_vectors_match_production() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/presence-review-vectors-v1.0/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+    }
+
+    use crate::approval_public_key::fixture as rsa;
+    drop(app_watch);
+    drop(small_watch);
+    g.vouch(rsa::SPKI);
+    let mut app_watch = review_watch(&g, g.app, REVIEW_TEST_CAP).await;
+    for (id, scope) in [(11, ReviewScope::Any), (12, ReviewScope::Device)] {
+        let device = (scope == ReviewScope::Device).then(|| g.app.fingerprint());
+        let task = start_review(
+            &g,
+            review_request(id, device, None),
+            CancellationToken::new(),
+        );
+        let shown = notice(&mut *app_watch).await;
+        assert_eq!(shown["scope"], json!(scope));
+        let statement = statement_from_notice(&shown, Answer::Approve);
+        let params = json!({"request_id": shown["request_id"], "statement": statement,
+            "signature": STANDARD.encode(rsa::sign(statement.as_bytes(), false))});
+        assert_eq!(g.answer_app(params.clone()).await, json!({}));
+        let (reply, proof) = join_review_with_proof(task).await;
+        assert_eq!(reply["outcome"], "verified");
+        assert_eq!(reply["device"], g.app.fingerprint());
+        assert_presence_proof(proof.as_ref(), &params, rsa::SPKI);
+        assert_eq!(notice(&mut *app_watch).await["ended"], "answered");
     }
 }
 
@@ -2417,12 +2496,17 @@ async fn presence_any_racing_approvals_settle_once_and_audit_the_winner() {
     g.vouch_p256();
     let mut phone = g.watch(g.f.phone, true).await;
     let mut app = g.watch(g.app, true).await;
-    let mut task = g.start(1, CancellationToken::new());
-    let on_phone = any_notice(&mut task, &mut *phone).await;
-    let on_app = any_notice(&mut task, &mut *app).await;
+    let req = g.daemon_request(1, ANY_NAME);
+    let registry = Arc::clone(&g.f.registry);
+    let task = tokio::spawn(async move {
+        handle_daemon_request_any_with_proof(Some(&registry), req, CancellationToken::new()).await
+    });
+    let on_phone = notice(&mut *phone).await;
+    let on_app = notice(&mut *app).await;
 
     let guard = g.f.registry.key_gate.lock().await;
-    let mut phone_answer = std::pin::pin!(g.f.answer(signed(&on_phone, Answer::Approve, &g.f.key)));
+    let winning = signed(&on_phone, Answer::Approve, &g.f.key);
+    let mut phone_answer = std::pin::pin!(g.f.answer(winning.clone()));
     let mut app_answer = std::pin::pin!(g.answer_app(signed(&on_app, Answer::Approve, &g.app_key)));
     // Both calls must queue at the FIFO key gate before either can settle.
     // Poll in the order that must win, independent of the runtime scheduler.
@@ -2439,7 +2523,15 @@ async fn presence_any_racing_approvals_settle_once_and_audit_the_winner() {
             .unwrap();
     assert_eq!(phone_reply, json!({}));
     assert_eq!(app_reply["code"], ALREADY_ANSWERED);
-    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+    let (reply, proof) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    assert_eq!(reply.outcome, PresenceOutcome::Verified);
+    assert_eq!(reply.device, Some(g.f.phone.fingerprint()));
+    assert!(reply.reason.is_none());
+    assert_presence_proof(
+        proof.as_ref(),
+        &winning,
+        g.f.key.verifying_key().to_encoded_point(false).as_bytes(),
+    );
     assert_eq!(notice(&mut *phone).await["ended"], "answered");
     assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
     audits_written(&g.f.registry).await;
@@ -2741,7 +2833,9 @@ async fn presence_any_vectors_match_production() {
         "signature": STANDARD.encode(rsa::sign(statement.as_bytes(), false))});
     let rsa_reply = g.answer_app(rsa_answer.clone()).await;
     assert_eq!(rsa_reply, json!({}));
-    assert_any_reply(any_reply(rsa_task).await, PresenceOutcome::Verified, g.app);
+    let settled = any_reply(rsa_task).await;
+    assert_presence_proof(settled.proof.as_ref(), &rsa_answer, rsa::SPKI);
+    assert_any_reply(settled, PresenceOutcome::Verified, g.app);
     let rsa_phone_end = notice(&mut *phone).await;
     let rsa_app_end = notice(&mut *app).await;
     assert_eq!(rsa_phone_end["ended"], "withdrawn");
@@ -2757,11 +2851,9 @@ async fn presence_any_vectors_match_production() {
     let decline_after_bad = unsigned(&invalid_phone);
     let decline_after_bad_reply = g.f.answer(decline_after_bad.clone()).await;
     assert_eq!(decline_after_bad_reply, json!({}));
-    assert_any_reply(
-        any_reply(invalid_then_decline).await,
-        PresenceOutcome::Declined,
-        g.f.phone,
-    );
+    let declined = any_reply(invalid_then_decline).await;
+    assert!(declined.proof.is_none());
+    assert_any_reply(declined, PresenceOutcome::Declined, g.f.phone);
     let invalid_phone_end = notice(&mut *phone).await;
     let invalid_app_end = notice(&mut *app).await;
     assert_eq!(invalid_phone_end["ended"], "answered");
@@ -2822,20 +2914,23 @@ async fn presence_answer_approval_retries_but_completes_only_once() {
     let f = Fixture::new();
     f.register(&f.key);
     let mut watch = f.watch().await;
-    let task = f.start(f.req(1), CancellationToken::new());
+    let task = f.start_with_proof(f.req(1), CancellationToken::new());
     let initial = notice(&mut *watch).await;
     let answer = signed(&initial, Answer::Approve, &f.key);
 
-    let (a, b) = tokio::join!(f.answer(answer.clone()), f.answer(answer));
+    let (a, b) = tokio::join!(f.answer(answer.clone()), f.answer(answer.clone()));
     assert_eq!(a, json!({}));
     assert_eq!(b, json!({}));
     assert_eq!(
         notice(&mut *watch).await,
         json!({"request_id": initial["request_id"], "ended": "answered"})
     );
-    assert_eq!(
-        reply(task).await,
-        PresenceReply::new(PresenceOutcome::Verified, None)
+    let (reply, proof) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+    assert_eq!(reply, PresenceReply::new(PresenceOutcome::Verified, None));
+    assert_presence_proof(
+        proof.as_ref(),
+        &answer,
+        f.key.verifying_key().to_encoded_point(false).as_bytes(),
     );
     assert_eq!(
         f.answer(unsigned(&initial)).await,
@@ -2866,6 +2961,82 @@ async fn presence_answer_approval_retries_but_completes_only_once() {
         serde_json::from_str::<Value>(rows[0].detail.as_deref().unwrap()).unwrap(),
         json!({"asked_by": "example-module", "reason": null})
     );
+    no_presence_notice(&mut *watch).await;
+}
+
+#[tokio::test]
+async fn presence_proof_obeys_terminal_events_at_settlement() {
+    use std::sync::atomic::AtomicU8;
+
+    // Both the requester and the blocking answer check read this clock.
+    static EXPIRY_CHECKS: AtomicU8 = AtomicU8::new(0);
+    fn clock() -> u64 {
+        match EXPIRY_CHECKS.load(Ordering::Relaxed) {
+            0 => EXPIRES - 290_000,
+            1 => {
+                EXPIRY_CHECKS.store(2, Ordering::Relaxed);
+                EXPIRES - 1
+            }
+            _ => EXPIRES,
+        }
+    }
+
+    let mut f = Fixture::new();
+    f.configure(|registry| registry.now_ms = clock);
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    for (id, expired, after_answer) in [
+        (1, false, false),
+        (2, true, false),
+        (3, false, true),
+        (4, true, true),
+    ] {
+        let cancel = CancellationToken::new();
+        let task = f.start_with_proof(f.req(id), cancel.clone());
+        let shown = notice(&mut *watch).await;
+        let params = signed(&shown, Answer::Approve, &f.key);
+        if !after_answer && expired {
+            // The first deadline check passes; the check after verification expires.
+            EXPIRY_CHECKS.store(1, Ordering::Relaxed);
+        } else if !after_answer {
+            cancel.cancel();
+        }
+
+        let ack = f.answer(params.clone()).await;
+        if after_answer {
+            assert_eq!(ack, json!({}));
+            if expired {
+                EXPIRY_CHECKS.store(2, Ordering::Relaxed);
+                f.registry.look_at_clock();
+            } else {
+                cancel.cancel();
+            }
+        } else {
+            assert_eq!(ack["code"], if expired { EXPIRED } else { UNKNOWN });
+        }
+
+        let (reply, proof) = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
+        if after_answer {
+            assert_eq!(notice(&mut *watch).await["ended"], "answered");
+            assert_eq!(reply, PresenceReply::new(PresenceOutcome::Verified, None));
+            assert_presence_proof(
+                proof.as_ref(),
+                &params,
+                f.key.verifying_key().to_encoded_point(false).as_bytes(),
+            );
+        } else {
+            assert_eq!(
+                notice(&mut *watch).await["ended"],
+                if expired { "expired" } else { "withdrawn" }
+            );
+            assert_eq!(
+                reply,
+                unavailable(if expired { "timed_out" } else { "withdrawn" })
+            );
+            assert!(proof.is_none());
+        }
+        EXPIRY_CHECKS.store(0, Ordering::Relaxed);
+    }
 }
 
 #[tokio::test]
