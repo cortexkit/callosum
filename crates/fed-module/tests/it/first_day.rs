@@ -411,6 +411,7 @@ async fn pair_by_code(
     phone_key: PublicKey,
     computer: PublicKey,
     address: &str,
+    interactive: bool,
 ) {
     // The command itself wants a terminal, so its operations are called here.
     let terminal = connect(daemon).await;
@@ -469,8 +470,17 @@ async fn pair_by_code(
         PAIRING_QR_CONFIRM_OPERATION,
         json!({ "window_id": window, "words": words.join(" ") }),
     )
-    .await
-    .unwrap_or_else(|error| panic!("the computer didn't take the words: {error:?}"));
+    .await;
+    if !interactive {
+        let Err(subc_client_rs::CallError::Module(error)) = confirmed else {
+            panic!("expected a refusal without a prompt: {confirmed:?}");
+        };
+        assert_eq!(error.code, "fed_operator_confirmation_refused");
+        assert_eq!(error.detail.unwrap()["reason"], "unavailable");
+        return;
+    }
+    let confirmed =
+        confirmed.unwrap_or_else(|error| panic!("the computer didn't take the words: {error:?}"));
     assert_eq!(confirmed, json!({"result": "granted"}));
     notice_until(&mut notices, "the pairing is granted", |notice| {
         notice["state"] == "granted"
@@ -669,6 +679,16 @@ async fn a_customers_first_day_in_the_real_order() {
 /// The whole day with the program `first`. The last start is this version's, over
 /// everything that `first` has written.
 pub(crate) async fn first_day(first: PathBuf) {
+    run_day(first, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn pairing_needs_a_person_not_a_password_free_system_rule() {
+    run_day(ckdev_callosum(), false).await;
+}
+
+async fn run_day(first: PathBuf, interactive: bool) {
     let this_version = ckdev_callosum();
     // This process stands for programs that the person runs. Started inside a
     // module, it would show that module's identity to the daemon.
@@ -681,8 +701,13 @@ pub(crate) async fn first_day(first: PathBuf) {
         ),
     ));
     let files = TempDir::new("first-day-files");
-    // The person says yes once. A second question would find no answer here.
-    std::fs::write(files.join("operator-script"), "approve\n").unwrap();
+    // Plain approve models a system rule that says yes without asking anyone.
+    let answer = if interactive {
+        "approve-interactively\n"
+    } else {
+        "approve\n"
+    };
+    std::fs::write(files.join("operator-script"), answer).unwrap();
     let _events_on_failure = OperatorEventsOnFailure(files.join("operator-events"));
     let environment = environment(files.as_ref());
 
@@ -824,7 +849,26 @@ pub(crate) async fn first_day(first: PathBuf) {
         ck_callosum(&daemon, &first, &expose, None).await;
     }
     home.lead_to(&listen);
-    pair_by_code(&daemon, &mut phone, phone_key, computer, &home.address).await;
+    pair_by_code(
+        &daemon,
+        &mut phone,
+        phone_key,
+        computer,
+        &home.address,
+        interactive,
+    )
+    .await;
+    if !interactive {
+        let events = std::fs::read_to_string(files.join("operator-events")).unwrap();
+        assert!(
+            events.lines().any(|line| {
+                let event: Value = serde_json::from_str(line).unwrap();
+                event["event"] == "provider_returned" && event["result"] == "approved"
+            }),
+            "{events}"
+        );
+        return;
+    }
 
     println!("step 6: seconds later, over the same phone");
     // Sent at once, before the phone has a connection or a catalog. It has to
