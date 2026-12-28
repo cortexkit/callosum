@@ -455,6 +455,130 @@ fn release_manifest_names_the_store_and_its_schema() {
 }
 
 #[test]
+fn direct_phone_pairing_migrates_without_backfilling_older_grants() {
+    let dir = super::TestDir::new("direct-pairing-migration");
+    let desc = descriptor(&dir);
+    let path = dir.join("store.db");
+    let before = MIGRATIONS.partition_point(|step| step.version < DIRECT_PHONE_PAIRINGS_SCHEMA);
+    let harmless = HARMLESS.partition_point(|step| step.version < DIRECT_PHONE_PAIRINGS_SCHEMA);
+    let old = MarkedChain::new(&MIGRATIONS[..before], &HARMLESS[..harmless]);
+    let sqlite = open_sqlite(&desc).unwrap();
+    sqlite.migrate_marked("fed", old).unwrap();
+    let conn = raw(&path);
+    let phone = peer_key();
+    conn.execute(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                             device_class, ceremony_counter)
+         VALUES (?1, 'local_verified', 1, 0, 'phone', 1)",
+        [phone.to_hex()],
+    )
+    .unwrap();
+    assert!(!table_exists(&conn, "direct_phone_pairings").unwrap());
+    drop(sqlite);
+    let store = FedStore::open(&desc).unwrap();
+    assert!(old.check(&conn, "fed").unwrap().can_serve());
+    let snapshot = store.paired_devices_account_snapshot(true).unwrap();
+    assert_eq!(snapshot.devices.len(), 1);
+    assert_eq!(snapshot.devices[0].device.key, phone);
+    assert_eq!(snapshot.devices[0].device.ceremony_counter, 1);
+    assert!(!snapshot.devices[0].direct_pairing);
+    assert!(direct_phone_pairing_counters(&conn).is_empty());
+}
+
+fn direct_phone_pairing_counters(conn: &rusqlite::Connection) -> Vec<i64> {
+    conn.prepare("SELECT ceremony_counter FROM direct_phone_pairings")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn pending_direct_phone_pairing(fixture: &crate::fixture::Fixture, words: &str) -> i64 {
+    let id = fixture.open();
+    assert!(fixture
+        .store
+        .qr_claim(id, fixture.phone, "192.0.2.1:80", now_unix_ms())
+        .unwrap());
+    assert!(fixture
+        .store
+        .qr_pending(id, &fed_core::pairing::typed_words_audit_hash(words))
+        .unwrap());
+    id
+}
+
+#[test]
+fn direct_phone_pairing_rolls_back_with_a_failed_confirmation() {
+    let fixture = crate::fixture::Fixture::new();
+    let words = "river apple cloud lamp";
+    let id = pending_direct_phone_pairing(&fixture, words);
+    let conn = raw(&fixture.path);
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_finish BEFORE UPDATE OF state ON qr_pairing_windows
+         WHEN NEW.state = 'granted'
+         BEGIN SELECT RAISE(ABORT, 'grant state write refused'); END;",
+    )
+    .unwrap();
+    let error = qr_cli_confirm(&fixture.path, id, words, now_unix_ms()).unwrap_err();
+    assert!(
+        error.to_string().contains("grant state write refused"),
+        "{error}"
+    );
+    assert!(!fixture
+        .store
+        .roster_entry(fixture.phone)
+        .unwrap()
+        .is_some_and(|row| row.effective_verified()));
+    assert!(direct_phone_pairing_counters(&conn).is_empty());
+    assert_eq!(fixture.row(id).state, "pending");
+
+    conn.execute_batch("DROP TRIGGER refuse_finish").unwrap();
+    assert_eq!(
+        qr_cli_confirm(&fixture.path, id, words, now_unix_ms()).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    let counter = fixture
+        .store
+        .roster_ceremony_counter(fixture.phone)
+        .unwrap()
+        .unwrap();
+    assert_eq!(direct_phone_pairing_counters(&conn), [counter]);
+}
+
+#[test]
+fn direct_phone_pairing_is_cleared_even_by_writers_that_only_touch_roster() {
+    let fixture = crate::fixture::Fixture::new();
+    let words = "river apple cloud lamp";
+    let conn = raw(&fixture.path);
+    for sql in [
+        "UPDATE roster SET ceremony_counter = 0 WHERE peer_pubkey_hex = ?1",
+        "UPDATE roster SET device_class = NULL WHERE peer_pubkey_hex = ?1",
+        "UPDATE roster SET provenance = 'local_pending' WHERE peer_pubkey_hex = ?1",
+        "UPDATE roster SET gone_from_account = 1 WHERE peer_pubkey_hex = ?1",
+        "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
+    ] {
+        let id = pending_direct_phone_pairing(&fixture, words);
+        assert_eq!(
+            qr_cli_confirm(&fixture.path, id, words, now_unix_ms()).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        let counter = fixture
+            .store
+            .roster_ceremony_counter(fixture.phone)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct_phone_pairing_counters(&conn), [counter]);
+        conn.execute(sql, [fixture.phone.to_hex()]).unwrap();
+        assert!(direct_phone_pairing_counters(&conn).is_empty(), "{sql}");
+        conn.execute(
+            "UPDATE roster SET gone_from_account = 0 WHERE peer_pubkey_hex = ?1",
+            [fixture.phone.to_hex()],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
 fn unpaired_devices_migrate_from_an_older_store_and_prune_oldest() {
     let dir = super::TestDir::new("unpaired-device-retention");
     let desc = descriptor(&dir);
@@ -463,7 +587,8 @@ fn unpaired_devices_migrate_from_an_older_store_and_prune_oldest() {
         .iter()
         .position(|step| step.version == UNPAIRED_DEVICES_SCHEMA)
         .unwrap();
-    let old = MarkedChain::new(&MIGRATIONS[..before], &HARMLESS[..HARMLESS.len() - 1]);
+    let harmless = HARMLESS.partition_point(|step| step.version < UNPAIRED_DEVICES_SCHEMA);
+    let old = MarkedChain::new(&MIGRATIONS[..before], &HARMLESS[..harmless]);
     let sqlite = open_sqlite(&desc).unwrap();
     sqlite.migrate_marked("fed", old).unwrap();
     assert!(!table_exists(&raw(&path), "unpaired_devices").unwrap());

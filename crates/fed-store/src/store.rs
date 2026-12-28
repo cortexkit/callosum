@@ -199,6 +199,7 @@ const REPLACEMENT_SCHEMA: u32 = 117;
 const FIRST_MARKED_SCHEMA: u32 = 118;
 const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
 const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
+const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -601,6 +602,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "peer_facts",
     // Ceremony evidence is local observation, never restored trust authority.
     "cpair_peer_evidence",
+    "direct_phone_pairings",
     "cpair_windows",
     "remote_pair_windows",
     "remote_pair_opens",
@@ -1906,6 +1908,8 @@ pub struct PairedDeviceAccountState {
     pub approval_key: Option<ApprovalKeyIdentity>,
     /// Only for phones.
     pub attested_by: Option<AttestedBy>,
+    /// A direct QR/code grant made the phone's current pairing here.
+    pub direct_pairing: bool,
 }
 
 /// Which accepted proof of the genuine app counts for a phone now.

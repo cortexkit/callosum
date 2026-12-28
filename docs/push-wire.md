@@ -5441,6 +5441,17 @@ older version. An Android phone has one approval key, so for `"android_key"` the
 vault accepts only the key on this row; an iPhone registers a second key with
 the vault itself. For `"none"` the vault accepts neither a new nor a replaced key.
 
+A vault `phone` row carries `direct_pairing: true` only when this computer
+recorded a successful direct QR/code pairing for the phone's static key and
+current ceremony counter. It is read in the same snapshot as `pairing_id`,
+`attested_by` and the approval key. It is absent, never `false` or `null`, when
+the ceremony isn't proven, on other device classes, and in the ck-bus view.
+An attest-only window or a remote grant cannot supply this fact. It is not
+backfilled for pairings made by older versions and is not included in trust
+backups. A new pairing, unpairing, or loss of the roster class or trust clears
+the old evidence. The fact does not say the phone is attested or eligible, and
+it does not grant any permissions or enable transfer.
+
 A `reserved:claustrum` `phone` or `app` row with a registered approval key
 carries six members together: `approval_key_fingerprint`, `approval_key_source`,
 `fleet_records`, `fleet_since_ms`, `approval_key_form`, and
@@ -5491,6 +5502,8 @@ approval key registration, vouch, replacement and removal notices for desktops
 and a paired phone, phones with each kind of proof, this computer's removal
 from its account and its membership change, and the return of a removed computer.
 Earlier versions remain unchanged.
+The separate `test-vectors/paired-devices-v11/cases.json` recordings show direct
+and unproven pairings together, in vault and ck-bus reads and watches.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -5507,6 +5520,7 @@ full snapshot follows when a device is added or removed, its `pairing_id` or
 class changes, its caller-scoped `shares` change, or the current account tombstone
 set changes (including a new removal or its supersession). For the vault, one also
 follows when `self.removed_from_account` appears or ends, or `self.membership` changes.
+A change to `direct_pairing` is also visible in the vault's snapshots.
 A serving identity change or a change to the approval keys visible to the caller also produces a
 snapshot. The inventory is re-read off the async workers when a roster, tombstone,
 registry, approval-key, sharing-switch or catalog change, or this computer's
@@ -6474,6 +6488,7 @@ the test-vector set that publishes them.
 | `fleet-record-shown-v1`, `fleet-guard-shown/v1` | Opt-in `fleet.record_shown` gives the guard display-only grants with an unknown signer and a checked result from a paired computer named by the grant ([contract](#records-that-this-computer-cant-check), [samples](../test-vectors/fleet-record-shown-v1-pretag/README.md)). Without the capability, calls are unchanged. |
 | `fleet-computers-v1`, `fleet-computers-read/v1` | Added `callosum.fleet_computers_read` for apps on this computer: which forms of shared settings the CortexKit service of each computer in the account can read ([Which computers can read a list of settings](#which-computers-can-read-a-list-of-settings)). The bucket `fleet-record-results` has the new keys `reads.<box id>`, which readers of results pass over. No other operation or record changes. |
 | `paired-devices-v10` and `key-book-removed-v2` | The key book and the vault's paired-device read and watch carry `membership` (under `self` for the vault). It changes at removal and is absent while outside, so readers can distinguish a return to the same group even if they were stopped. The ck-bus reply is unchanged. |
+| `paired-devices-v11` | The vault's paired-device read and watch may carry `direct_pairing: true` for a phone's current direct QR/code pairing. The ck-bus reply and permissions are unchanged. |
 | `paired-devices-v9` | Added the optional member `returned` to the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch`: the removals that are over, because the device joined the account again and was paired again. Without such a device every reply keeps its bytes, and ck-bus's never has the member. |
 | `paired-devices-v8` and `key-book-removed-v1` | A computer that was removed from its account stands outside the permissions that count on all of a person's computers until it is back in the same account. `fleet_id` in the key book is `null` meanwhile, also before the vault has answered, and `self` in the vault's `callosum.paired_devices_read` and `callosum.paired_devices_watch` has the optional member `removed_from_account`. All other replies keep their bytes. |
 | `device-approval-ops-v1.7` | `callosum.device_approval_answer`, `callosum.device_remove` and `callosum.device_removal_cancel` have `detail.reason` `unconfirmed` if the signed decision went out and the service didn't confirm it: it may have counted. The codes are the ones that these operations had for it before. |

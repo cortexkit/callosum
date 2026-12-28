@@ -1112,6 +1112,14 @@ fn grant_window(
             },
         )?;
     }
+    // The ceremony proves how the phone was paired, not that its app is genuine.
+    if row.class == "phone" {
+        tx.execute(
+            "INSERT INTO direct_phone_pairings (peer_pubkey_hex, ceremony_counter)
+             SELECT peer_pubkey_hex, ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+            [&hex],
+        )?;
+    }
     tx.execute(
         "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
         [row.id],

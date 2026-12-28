@@ -450,6 +450,90 @@ impl Fixture {
         assert_eq!(outcome.unwrap(), RdvPairingConfirmationOutcome::Granted);
     }
 
+    fn seed_code_pairing(&self, peers: &[PublicKey]) {
+        let account = "synthetic-account";
+        let pin = fed_core::rdv::AccountSigningKeyPin {
+            key_id: account.into(),
+            ed25519_pubkey_hex: "11".repeat(32),
+        };
+        self.store
+            .record_public_key(
+                self.keypair.public(),
+                self.keypair.cloud_signing_public_hex(),
+            )
+            .unwrap();
+        self.store
+            .set_sign_in_fields(&[
+                ("account_signing_key", json!(pin)),
+                ("account_id", json!(account)),
+            ])
+            .unwrap();
+        self.store
+            .qr_select_credential(
+                Some(&self.root.join("synthetic-credential")),
+                fed_core::time::now_ms(),
+            )
+            .unwrap();
+        let binding = self.store.qr_account_binding().unwrap().unwrap();
+        let rows: Vec<_> = peers
+            .iter()
+            .map(|peer| (*peer, &[][..], None, None, false))
+            .collect();
+        self.store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &rows,
+                1,
+                &[],
+                &[],
+                Some(&binding),
+                &[],
+            )
+            .unwrap();
+    }
+
+    fn grant_code(&self, peer: PublicKey, class: DeviceClass, attest_only: bool) {
+        use crate::store::{qr_cli_confirm_managed, qr_cli_open_managed, QrConfirmation};
+        use fed_core::app_attest::{AttestedKey, Environment};
+
+        let path = self.root.join("store.db");
+        let now = fed_core::time::now_ms();
+        let target = attest_only.then(|| peer.fingerprint());
+        let id = qr_cli_open_managed(
+            &path,
+            &[19; 32],
+            class.as_str(),
+            None,
+            target.as_deref(),
+            now,
+        )
+        .unwrap();
+        assert!(self.store.qr_claim(id, peer, "192.0.2.1:80", now).unwrap());
+        let words = "river apple cloud lamp";
+        assert!(self
+            .store
+            .qr_pending(id, &fed_core::pairing::typed_words_audit_hash(words))
+            .unwrap());
+        if attest_only {
+            let proof = AttestedKey {
+                public_key: [0x44; 65],
+                counter: 0,
+                environment: Environment::Production,
+            };
+            assert!(self
+                .store
+                .qr_record_attestation(id, Some(&proof), now)
+                .unwrap());
+        }
+        assert!(matches!(
+            qr_cli_confirm_managed(&path, id, words, now, Some(self.keypair.public()), None)
+                .unwrap(),
+            QrConfirmation::Granted {
+                journal_error: None,
+                ..
+            }
+        ));
+    }
+
     fn counter(&self, key: PublicKey) -> u64 {
         self.store
             .roster_ceremony_counter(key)
@@ -642,6 +726,29 @@ fn every_phone_row_and_no_other_says_which_proof_counts() {
             "{class} {attested_by:?}"
         );
     }
+}
+
+#[test]
+fn direct_pairing_is_optional_true_and_only_on_vault_phones() {
+    let mut reply = contract_reply();
+    set_class(&mut reply["devices"][0], "phone");
+    assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+    reply["devices"][0]["direct_pairing"] = json!(true);
+    assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+    for wrong in [json!(false), Value::Null, json!("true")] {
+        reply["devices"][0]["direct_pairing"] = wrong;
+        assert_eq!(
+            validate_reply(&reply, "claustrum"),
+            Err("device_direct_pairing")
+        );
+    }
+    let mut reply = contract_reply();
+    assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+    reply["devices"][0]["direct_pairing"] = json!(true);
+    assert_eq!(
+        validate_reply(&reply, "claustrum"),
+        Err("device_direct_pairing")
+    );
 }
 
 #[test]
@@ -1165,6 +1272,7 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
     use tokio_util::sync::CancellationToken;
     let fixture = Fixture::new();
     let peer = key(21);
+    fixture.seed_code_pairing(&[peer]);
     fixture.pair(peer, Some(DeviceClass::Computer));
     fixture
         .store
@@ -1249,6 +1357,15 @@ async fn watch_observes_switch_unpair_repair_and_class_changes_without_roster_po
         phone["devices"][0]["shares"],
         json!([{"share":"phone_only", "enabled":false}])
     );
+    assert!(phone["devices"][0].get("direct_pairing").is_none());
+    fixture.grant_code(peer, DeviceClass::Phone, false);
+    runtime.refresh_roster_from_store().await;
+    let direct = next(&mut received, "the direct phone re-pair").await;
+    assert_ne!(
+        direct["devices"][0]["pairing_id"],
+        phone["devices"][0]["pairing_id"]
+    );
+    assert_eq!(direct["devices"][0]["direct_pairing"], true);
     fixture.store.roster_delete(peer).unwrap();
     runtime.refresh_roster_from_store().await;
     assert_eq!(
@@ -2089,23 +2206,36 @@ fn qr_repair_clears_switches_in_the_counter_bumping_grant() {
         );
     };
     pair();
+    let direct = || {
+        let snapshot = fixture.store.paired_devices_account_snapshot(true).unwrap();
+        let row = snapshot
+            .devices
+            .iter()
+            .find(|row| row.device.key == fixture.phone)
+            .unwrap();
+        assert!(row.direct_pairing);
+        row.device.ceremony_counter
+    };
     let approved = ["federation.secret_use".to_string()].into_iter().collect();
     assert!(fixture
         .store
         .sharing_set(fixture.phone, "claustrum", "vault", Some(&approved))
         .unwrap());
-    let counter = fixture
-        .store
-        .roster_ceremony_counter(fixture.phone)
-        .unwrap();
+    let counter = direct();
     pair();
-    assert_ne!(
-        fixture
-            .store
-            .roster_ceremony_counter(fixture.phone)
-            .unwrap(),
-        counter
+    let repaired = direct();
+    assert_ne!(repaired, counter);
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT ceremony_counter FROM direct_phone_pairings WHERE peer_pubkey_hex = ?1",
+            [fixture.phone.to_hex()],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        i64::try_from(repaired).unwrap()
     );
+    assert_eq!(direct_pairing_count(&conn), 1);
     assert!(
         fixture
             .store
@@ -2120,14 +2250,29 @@ fn qr_repair_clears_switches_in_the_counter_bumping_grant() {
 fn pairing_id_changes_across_trust_import_even_when_counter_repeats() {
     let fixture = Fixture::new();
     let peer = key(15);
-    fixture.pair(peer, Some(DeviceClass::Phone));
-    let original_id = fixture.devices()[0].pairing_id.clone();
+    fixture.seed_code_pairing(&[peer]);
+    fixture.grant_code(peer, DeviceClass::Phone, false);
+    let devices = fixture.devices();
+    assert_eq!(devices[0].direct_pairing, Some(true));
+    let original_id = devices[0].pairing_id.clone();
     let original_incarnation = fixture.store.incarnation().to_string();
     let keypair = Arc::clone(&fixture.keypair);
     let root = fixture.close();
     let exported = export_trust_document(&root.join("store.db")).unwrap();
+    let document: Value = serde_json::from_slice(&exported.bytes).unwrap();
+    assert!(document["tables"].get("direct_phone_pairings").is_none());
     let imported_root = root.join("imported");
+    std::fs::create_dir(&imported_root).unwrap();
+    drop(FedStore::open(&descriptor(&imported_root)).unwrap());
+    // Even a leftover fact without a roster row must not survive the import.
+    let conn = rusqlite::Connection::open(imported_root.join("store.db")).unwrap();
+    conn.execute(
+        "INSERT INTO direct_phone_pairings VALUES (?1, 1)",
+        [peer.to_hex()],
+    )
+    .unwrap();
     import_trust_document(&exported.bytes, &imported_root, None).unwrap();
+    assert_eq!(direct_pairing_count(&conn), 0);
     let imported = Fixture {
         store: Arc::new(FedStore::open(&descriptor(&imported_root)).unwrap()),
         root: imported_root,
@@ -2143,6 +2288,7 @@ fn pairing_id_changes_across_trust_import_even_when_counter_repeats() {
         original_id,
         "import must change pairing_id"
     );
+    assert_eq!(imported.devices()[0].direct_pairing, None);
     imported.pair(peer, Some(DeviceClass::Phone));
     // The imported sequence repeats the old counter, but never the old approval identity.
     assert_eq!(
@@ -2154,6 +2300,8 @@ fn pairing_id_changes_across_trust_import_even_when_counter_repeats() {
         original_id,
         "a repeated counter after import must not revive an approval"
     );
+    assert_eq!(imported.devices()[0].direct_pairing, None);
+    drop(conn);
     drop(imported);
     std::fs::remove_dir_all(root).ok();
 }
@@ -2635,6 +2783,66 @@ async fn vectors_match_production() {
         return;
     }
     check_approval_key_vectors(&cases, 10);
+}
+
+#[tokio::test]
+async fn direct_pairing_vectors_match_production() {
+    let fixture = Fixture::for_vectors();
+    let [direct, unproven, sim, app] = [41, 42, 43, 44].map(key);
+    fixture.seed_code_pairing(&[direct, unproven, sim, app]);
+    fixture.pair(unproven, Some(DeviceClass::Phone));
+    let unproven_counter = fixture.counter(unproven);
+    fixture.grant_code(unproven, DeviceClass::Phone, true);
+    assert_eq!(fixture.counter(unproven), unproven_counter);
+    fixture.grant_code(direct, DeviceClass::Phone, false);
+    fixture.grant_code(sim, DeviceClass::Sim, false);
+    fixture.grant_code(app, DeviceClass::App, false);
+    let conn = rusqlite::Connection::open(fixture.root.join("store.db")).unwrap();
+    assert_eq!(direct_pairing_count(&conn), 1);
+
+    let reply = fixture.read().await;
+    assert_eq!(device_row(&reply, direct)["direct_pairing"], true);
+    assert_eq!(device_row(&reply, direct)["attested_by"], "none");
+    assert_no_approval_key(device_row(&reply, direct));
+    assert_eq!(device_row(&reply, unproven)["attested_by"], "app_attest");
+    for peer in [unproven, sim, app] {
+        assert!(device_row(&reply, peer).get("direct_pairing").is_none());
+    }
+    let runtime = fixture.runtime();
+    let watch = watch_once(&fixture, Some(&runtime), Some(&caller()), &watch_request()).await;
+    assert_eq!(watch["notices"], json!([reply]));
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let ckbus_read = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&ckbus),
+            &request(),
+        )
+        .await,
+    );
+    let ckbus_watch = watch_once(&fixture, Some(&runtime), Some(&ckbus), &watch_request()).await;
+    assert_eq!(
+        device_row(&ckbus_read, direct),
+        &json!({"fingerprint": direct.fingerprint(), "class": "phone"})
+    );
+    assert_eq!(ckbus_watch["notices"], json!([ckbus_read]));
+    let cases = [
+        json!({"name":"direct_pairing_read", "request":request(), "reply":reply}),
+        json!({"name":"direct_pairing_watch", "request":watch_request(), "reply":watch}),
+        json!({"name":"ckbus_read", "caller":"reserved:ckbus", "request":request(), "reply":ckbus_read}),
+        json!({"name":"ckbus_watch", "caller":"reserved:ckbus", "request":watch_request(), "reply":ckbus_watch}),
+    ];
+    check_approval_key_vectors(&cases, 11);
+}
+
+fn direct_pairing_count(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM direct_phone_pairings", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
 }
 
 /// A computer is removed from the account, joins it again, is paired again and removed again.

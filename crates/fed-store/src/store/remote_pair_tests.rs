@@ -546,6 +546,14 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
         .remote_pair_record_transcript(attempt, "owner")
         .unwrap());
     assert_eq!(grant(), Ok(()));
+    let snapshot = fixture.store.paired_devices_account_snapshot(true).unwrap();
+    let phone = snapshot
+        .devices
+        .iter()
+        .find(|row| row.device.key == fixture.phone)
+        .unwrap();
+    assert_eq!(phone.attested_by, Some(AttestedBy::AppAttest));
+    assert!(!phone.direct_pairing);
     assert!(
         fixture
             .store

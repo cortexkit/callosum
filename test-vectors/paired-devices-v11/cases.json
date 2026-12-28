@@ -1,0 +1,164 @@
+{
+  "caller": "reserved:claustrum",
+  "cases": [
+    {
+      "name": "direct_pairing_read",
+      "reply": {
+        "devices": [
+          {
+            "attested_by": "none",
+            "class": "phone",
+            "direct_pairing": true,
+            "fingerprint": "0c94b78134a5b76d7777a62a9b264489",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+            "shares": []
+          },
+          {
+            "class": "app",
+            "fingerprint": "3df0d67cc26c4b5360fb216ea047abf8",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:4",
+            "shares": []
+          },
+          {
+            "attested_by": "app_attest",
+            "class": "phone",
+            "fingerprint": "544e62cee8033709e389e5b2755343d0",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "class": "sim",
+            "fingerprint": "eebd6ae7ed7a0885341392eb992ae3a5",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+            "shares": []
+          }
+        ],
+        "self": {
+          "membership": "11111111111111111111111111111111",
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "direct_pairing_watch",
+      "reply": {
+        "notices": [
+          {
+            "devices": [
+              {
+                "attested_by": "none",
+                "class": "phone",
+                "direct_pairing": true,
+                "fingerprint": "0c94b78134a5b76d7777a62a9b264489",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+                "shares": []
+              },
+              {
+                "class": "app",
+                "fingerprint": "3df0d67cc26c4b5360fb216ea047abf8",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:4",
+                "shares": []
+              },
+              {
+                "attested_by": "app_attest",
+                "class": "phone",
+                "fingerprint": "544e62cee8033709e389e5b2755343d0",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+                "shares": []
+              },
+              {
+                "class": "sim",
+                "fingerprint": "eebd6ae7ed7a0885341392eb992ae3a5",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+                "shares": []
+              }
+            ],
+            "self": {
+              "membership": "11111111111111111111111111111111",
+              "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            },
+            "tombstones": []
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ckbus",
+      "name": "ckbus_read",
+      "reply": {
+        "devices": [
+          {
+            "class": "phone",
+            "fingerprint": "0c94b78134a5b76d7777a62a9b264489"
+          },
+          {
+            "class": "app",
+            "fingerprint": "3df0d67cc26c4b5360fb216ea047abf8"
+          },
+          {
+            "class": "phone",
+            "fingerprint": "544e62cee8033709e389e5b2755343d0"
+          },
+          {
+            "class": "sim",
+            "fingerprint": "eebd6ae7ed7a0885341392eb992ae3a5"
+          }
+        ],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ckbus",
+      "name": "ckbus_watch",
+      "reply": {
+        "notices": [
+          {
+            "devices": [
+              {
+                "class": "phone",
+                "fingerprint": "0c94b78134a5b76d7777a62a9b264489"
+              },
+              {
+                "class": "app",
+                "fingerprint": "3df0d67cc26c4b5360fb216ea047abf8"
+              },
+              {
+                "class": "phone",
+                "fingerprint": "544e62cee8033709e389e5b2755343d0"
+              },
+              {
+                "class": "sim",
+                "fingerprint": "eebd6ae7ed7a0885341392eb992ae3a5"
+              }
+            ],
+            "self": {
+              "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            },
+            "tombstones": []
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    }
+  ],
+  "version": 11
+}

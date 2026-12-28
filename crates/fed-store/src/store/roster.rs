@@ -619,13 +619,28 @@ impl FedStore {
                     } else {
                         None
                     };
-                    let attested_by = if include_approvals
-                        && device.entry.device_class == Some(crate::roster::DeviceClass::Phone)
-                    {
+                    let include_phone_facts = include_approvals
+                        && device.entry.device_class == Some(crate::roster::DeviceClass::Phone);
+                    let attested_by = if include_phone_facts {
                         Some(attested_by_conn(tx, device.key)?)
                     } else {
                         None
                     };
+                    let direct_pairing = include_phone_facts
+                        && device.entry.effective_verified()
+                        && !device.tombstoned
+                        && tx
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM direct_phone_pairings
+                                WHERE peer_pubkey_hex = ?1 AND ceremony_counter = ?2)",
+                            )?
+                            .query_row(
+                                rusqlite::params![
+                                    device.key.to_hex(),
+                                    sql_integer(device.ceremony_counter)?
+                                ],
+                                |row| row.get::<_, bool>(0),
+                            )?;
                     let ended_removal = if include_approvals
                         && device.entry.effective_verified()
                         && !device.tombstoned
@@ -640,6 +655,7 @@ impl FedStore {
                         approvals,
                         approval_key,
                         attested_by,
+                        direct_pairing,
                     })
                 })
                 .collect::<rusqlite::Result<_>>()?;

@@ -22,6 +22,8 @@ pub(crate) struct PairedDevice {
     pairing_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attested_by: Option<AttestedBy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_pairing: Option<bool>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     approval_key: Option<PairedApprovalKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -311,6 +313,11 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         if attested_by != (class == Some("phone")).then_some(true) {
             return Err("device_attested_by");
         }
+        match device.get("direct_pairing") {
+            None => {}
+            Some(Value::Bool(true)) if module_id == "claustrum" && class == Some("phone") => {}
+            Some(_) => return Err("device_direct_pairing"),
+        }
         match (
             device.get("approval_key_fingerprint"),
             device.get("approval_key_source"),
@@ -492,6 +499,7 @@ pub(crate) fn read_devices(
             pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
             attested_by: row.attested_by,
+            direct_pairing: (module_id == "claustrum" && row.direct_pairing).then_some(true),
             approval_key: row
                 .approval_key
                 .map(|key| PairedApprovalKey::new(key, true)),

@@ -2550,6 +2550,28 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: DIRECT_PHONE_PAIRINGS_SCHEMA,
+        statements: "
+            CREATE TABLE direct_phone_pairings (
+                peer_pubkey_hex TEXT NOT NULL,
+                ceremony_counter INTEGER NOT NULL CHECK (ceremony_counter > 0),
+                PRIMARY KEY (peer_pubkey_hex, ceremony_counter)
+            ) WITHOUT ROWID;
+            -- Older writers do not know about the evidence, but can end the pairing.
+            CREATE TRIGGER direct_phone_pairing_roster_delete AFTER DELETE ON roster BEGIN
+                DELETE FROM direct_phone_pairings WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER direct_phone_pairing_roster_change
+            AFTER UPDATE OF ceremony_counter, provenance, device_class, gone_from_account ON roster
+            WHEN OLD.ceremony_counter IS NOT NEW.ceremony_counter
+                OR OLD.provenance IS NOT NEW.provenance
+                OR OLD.device_class IS NOT NEW.device_class
+                OR (OLD.gone_from_account = 0 AND NEW.gone_from_account = 1) BEGIN
+                DELETE FROM direct_phone_pairings WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2573,6 +2595,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: UNPAIRED_DEVICES_SCHEMA,
         because: "Older programs ignore the unpaired devices table, so an offline phone hears nothing when it next connects, just as before. The table grants no trust.",
+    },
+    HarmlessStep {
+        version: DIRECT_PHONE_PAIRINGS_SCHEMA,
+        because: "Older writers still end the evidence when they change a pairing. Their own grants leave no evidence, so newer readers omit the field. The table grants no trust.",
     },
 ];
 
