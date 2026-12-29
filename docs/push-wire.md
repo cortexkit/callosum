@@ -5174,9 +5174,17 @@ exception below applies, the operator must confirm
 confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
 act. There is no confirmation token in the request. With
-`/devices/confirm_hub_change` set to `false`, choosing or clearing skips only
-confirmation. Setup's `only_if_lone` form, which chooses this computer only
-while no hub choice and no paired computer exist, keeps its own checks.
+`/devices/confirm_hub_change` set to `false`, an ordinary choice or clear skips
+only confirmation. This setting is read once per request; changing it can't
+answer an open question. Setup's `only_if_lone` form, which chooses this computer
+only while no hub choice and no paired computer exist, keeps its own checks.
+
+Rejoining another computer's hub and leaving it each require a fresh yes to
+their own question. Neither uses the setting or the Direct app fallback. The
+`choose_computer_hub` phrase uses `rejoin` or `leave` with the verified pairing
+name as `target`, or `rejoin_unnamed` or `leave_unnamed` without `target` when
+the name is missing or withheld. These questions say that your other computers
+don't change.
 
 `{"self":true}` skips the first-time prompt if no hub choice has been recorded
 (not even a cleared choice) and there are no computer pairing records. Records
