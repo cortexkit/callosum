@@ -1,16 +1,11 @@
-#[cfg(test)]
-use super::{FedStore, RECIPIENT_TOMBSTONED_BYE};
-use super::{PublicKey, SessionHandle};
+use super::{FedStore, PublicKey, SessionHandle, RECIPIENT_TOMBSTONED_BYE};
 use crate::lock_poison::lock;
-#[cfg(test)]
 use fed_core::session::BYE_WRITE_TIMEOUT;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
-#[cfg(test)]
-use tokio::time::timeout_at;
-use tokio::time::Instant;
+use tokio::time::{timeout_at, Instant};
 
 /// Shared by the peer runtimes so an admitted leave can outlive its own session.
 #[derive(Debug, Default)]
@@ -26,7 +21,6 @@ struct Peer {
 
 #[derive(Debug)]
 struct Hold {
-    #[cfg(test)]
     id: Arc<()>,
     pairing: u64,
     deadline: Instant,
@@ -39,7 +33,6 @@ struct Hold {
 
 /// Keep this guard from the precommit callback through the terminal write. A
 /// dropped, unresolved guard is not evidence that the transaction rolled back.
-#[cfg(test)]
 #[must_use]
 pub(crate) struct LeaveHold {
     teardown: Arc<LeaveTeardown>,
@@ -57,7 +50,6 @@ pub(super) struct LeaveSession {
 }
 
 impl LeaveTeardown {
-    #[cfg(test)]
     pub(super) fn begin(
         self: &Arc<Self>,
         store: Arc<FedStore>,
@@ -171,7 +163,6 @@ impl LeaveTeardown {
         prune(&mut peers, key);
     }
 
-    #[cfg(test)]
     fn release(&self, store: &FedStore, key: PublicKey, id: &Arc<()>, expired: bool) {
         let (committed, deadline, sessions) = {
             let (mut peers, poisoned) = match self.peers.lock() {
@@ -215,7 +206,6 @@ impl LeaveTeardown {
     }
 }
 
-#[cfg(test)]
 fn signal_retirement(store: &FedStore) {
     store.management_signals.notify_device_configuration();
     store.management_signals.pairing_changed();
@@ -223,7 +213,6 @@ fn signal_retirement(store: &FedStore) {
 
 // The dispatcher owns the store result and the terminal write; a timer alone
 // cannot tell either from an unresolved retirement.
-#[cfg(test)]
 impl LeaveHold {
     pub(crate) fn committed(&self) {
         let was_draining = {
@@ -277,7 +266,6 @@ impl LeaveHold {
     }
 }
 
-#[cfg(test)]
 impl Drop for LeaveHold {
     fn drop(&mut self) {
         if !self.rolled_back {

@@ -829,9 +829,7 @@ pub struct OutboundCallFrame {
     pub binary: bool,
     /// A replay omitted its stored body because the current peer cap is smaller.
     pub body_omitted: bool,
-    /// Keeps the inbound-dispatch guard alive until the session command is queued,
-    /// so membership drain cannot finish before the terminal handoff.
-    pub(crate) wire_handoff: Option<Arc<InboundDispatchGuard>>,
+    pub(crate) wire_handoff: Option<Arc<phone_mutation::TerminalHandoff>>,
     /// The audit row that must be durable before this frame is sent. Such a
     /// frame goes through the session's audit queue, which writes the row and
     /// then sends the frame; `None` for a frame with no row of its own.
@@ -878,11 +876,6 @@ impl OutboundCallFrame {
             wire_handoff: None,
             pending_audit: None,
         }
-    }
-
-    pub(crate) fn with_wire_handoff(mut self, guard: Option<InboundDispatchGuard>) -> Self {
-        self.wire_handoff = guard.map(Arc::new);
-        self
     }
 
     fn with_pending_audit(mut self, event: AuditEvent) -> Self {
@@ -3639,7 +3632,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let settlement_module = module.clone();
                 let settlement_call_name = call_name.clone();
                 let settlement_call_meta = call_meta.clone();
+                let settlement_phone_mutation = phone_mutation.clone();
                 let settlement = ledger_completion_unit(move || {
+                    #[cfg(test)]
+                    if settlement_call_name == phone_management::LEAVE {
+                        settlement_store
+                            .fault_hooks()
+                            .check(FaultPoint::AfterTerminalBeforeSettle);
+                    }
                     // Dropped on every way out of this unit, once the ledger
                     // holds what this dispatch will ever record.
                     let _running = running;
@@ -3650,7 +3650,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         module: &settlement_module,
                         tool: &settlement_call_name,
                         payload_len,
-                        phone_mutation: phone_mutation.as_deref(),
+                        phone_mutation: settlement_phone_mutation.as_deref(),
                     };
                     let dispatch_frame = dispatch_outcome_to_frame(
                         &settlement_effect,
@@ -3745,7 +3745,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 })
                 .await;
 
-                match settlement {
+                let frame = match settlement {
                     Ok((frame, settled)) => {
                         #[cfg(any(test, feature = "fault-hooks"))]
                         if settled {
@@ -3755,8 +3755,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                         #[cfg(not(any(test, feature = "fault-hooks")))]
                         let _ = settled;
-                        let frame = frame.with_wire_handoff(wire_handoff.take());
-                        let _ = out.send(frame).await;
+                        frame
                     }
                     Err(error) => {
                         tracing::error!(target: "forwarder", effect_id = %effect, %error,
@@ -3768,16 +3767,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                             tracing::error!(target: "forwarder", effect_id = %effect,
                                 "the queue of the call ledger refused to release a call");
                         }
-                        let frame = control_terminal(
+                        control_terminal(
                             &effect,
                             FED_DISPATCH_AMBIGUOUS,
                             "local dispatch outcome could not be recorded",
                         )
                         .0
-                        .with_wire_handoff(wire_handoff.take());
-                        let _ = out.send(frame).await;
                     }
-                }
+                };
+                let frame =
+                    frame.with_ledgered_handoff(wire_handoff.take(), phone_mutation.as_deref());
+                let _ = out.send(frame).await;
             }
             TerminalChoice::Deadline | TerminalChoice::Cancelled | TerminalChoice::Shutdown => {
                 // These advisories end only the wire arm. The admitted mutation
