@@ -36,7 +36,7 @@ pub fn read_body(hub: &HubAnnouncement, is_self: bool) -> Value {
     }
 }
 
-fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutcome> {
+pub(crate) fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutcome> {
     if if direct {
         matches!(caller, Some(Principal::Direct))
     } else {
@@ -52,7 +52,7 @@ fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutc
     }
 }
 
-fn empty_params(value: &Value) -> Result<(), HandlerOutcome> {
+pub(crate) fn empty_params(value: &Value) -> Result<(), HandlerOutcome> {
     if value["params"]
         .as_object()
         .is_some_and(|params| params.is_empty())

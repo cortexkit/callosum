@@ -716,6 +716,7 @@ impl crate::subc::LocalManagementCall for AwayNoticeClient {
             .map_err(|message| crate::subc::LocalManagementCallError {
                 code: Some("scope_ended".into()),
                 message,
+                detail: None,
             })
     }
 

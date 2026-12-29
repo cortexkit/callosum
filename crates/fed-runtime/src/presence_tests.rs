@@ -1547,6 +1547,7 @@ impl crate::subc::LocalManagementCall for AlertClient {
                 WaitingReply::Refused => Err(crate::subc::LocalManagementCallError {
                     code: Some("invalid_params".into()),
                     message: "refused by prefrontal".into(),
+                    detail: None,
                 }),
                 WaitingReply::Hang => {
                     let _guard = AlertCallDrop(&self.waiting_dropped);

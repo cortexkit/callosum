@@ -55,6 +55,7 @@ use crate::store::FaultPoint;
 mod audit_queue;
 mod canonical;
 mod effect_registry;
+mod never_federate;
 mod restart_wait;
 
 pub(crate) use audit_queue::AuditJob;
@@ -68,6 +69,7 @@ pub use effect_registry::{EffectRegistry, RingAdmission};
 use effect_registry::{
     LedgeredHold, OtherCopy, Promotion, PureReservationGuard, ReserveError, SessionOwner,
 };
+pub(crate) use never_federate::NEVER_FEDERATE_MANAGEMENT_OPERATIONS;
 use restart_wait::{RestartWait, ResumedRead};
 
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
@@ -99,109 +101,6 @@ const TARGET_UNAVAILABLE_MESSAGE: &str = "target module is unavailable";
 /// Local management operation that returns every peer the one accessor for
 /// peer names and sealing keys serves.
 pub const PEER_KEYS_READ_OPERATION: &str = "callosum.peer_keys_read";
-
-/// Locally-served operations that are never callable through federation.
-/// `identity_read` returns public values, but has no legitimate remote caller;
-/// `account_read` reveals which account this machine is enrolled in;
-/// `push_device_read` can expose account-scoped state; `peer_keys_read` would
-/// let a remote peer ask for another machine's sealing keys; `fed.effect_status`
-/// reports this machine's origin-side effect state. The peer expose list is not
-/// trusted for any of them, so accidental entries cannot widen access.
-pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
-    crate::ACCOUNT_PIN_READ_OPERATION,
-    crate::HUB_READ_OPERATION,
-    crate::HUB_WATCH_OPERATION,
-    crate::HUB_SET_OPERATION,
-    crate::LEAF_BRIDGE_OPEN_OPERATION,
-    crate::SHARING_SET_OPERATION,
-    crate::trust_management::SET_CLASS,
-    crate::trust_management::SET_PROFILE,
-    crate::trust_management::SET_FUTURE_PROFILE,
-    crate::trust_management::EXPOSE_EDIT,
-    crate::runtime::device_access::READ,
-    crate::runtime::device_access::WATCH,
-    crate::runtime::device_access::PREVIEW,
-    crate::runtime::device_access::SAVE,
-    crate::runtime::device_access::RESET,
-    "fed.effect_status",
-    crate::IDENTITY_READ_OPERATION,
-    crate::ACCOUNT_DEVICES_READ_OPERATION,
-    crate::computers_read::OPERATION,
-    crate::fleet_carrier::KEYBOOK_READ,
-    crate::fleet_carrier::KEYBOOK_WATCH,
-    crate::fleet_carrier::REPORT,
-    crate::fleet_carrier::REVOKE_SIGN,
-    crate::fleet_carrier::DENY_SIGN,
-    crate::fleet_carrier::RESYNC,
-    crate::fleet_carrier::STATUS,
-    crate::fleet_carrier::STATUS_WATCH,
-    crate::fleet_carrier::COMPUTERS_READ,
-    crate::ACCOUNT_READ_OPERATION,
-    crate::PUSH_DEVICE_READ_OPERATION,
-    crate::PUSH_TARGETS_READ_OPERATION,
-    crate::device_approvals::READ,
-    crate::device_approvals::WATCH,
-    crate::device_approvals::ANSWER,
-    crate::secret_ops::ENROLL,
-    crate::secret_ops::LOGIN,
-    crate::secret_ops::REMOVE,
-    crate::secret_ops::REMOVAL_CANCEL,
-    crate::secret_ops::WITHDRAW,
-    crate::pair_join::MATERIAL,
-    crate::pair_join::PROOFS,
-    crate::pair_join::ADOPT,
-    crate::pair_join::ENROLL,
-    crate::pair_join::STATUS,
-    crate::pair_join::COPY,
-    crate::pair_join::CANCEL,
-    crate::pair_join::ACCEPT_NEW_KEY,
-    crate::RENAME_OPERATION,
-    crate::DEVICES_READ_OPERATION,
-    crate::DEVICE_NAMES_OPERATION,
-    crate::DEVICES_WATCH_OPERATION,
-    crate::PAIRING_QR_OPEN_OPERATION,
-    crate::PAIRING_QR_WATCH_OPERATION,
-    crate::PAIRING_QR_CONFIRM_OPERATION,
-    crate::PAIRING_QR_CANCEL_OPERATION,
-    crate::PAIRING_CANDIDATES_READ_OPERATION,
-    crate::PAIRING_CANDIDATES_WATCH_OPERATION,
-    crate::UNPAIR_OPERATION,
-    crate::SHARED_PERMISSIONS_USE_OPERATION,
-    crate::PAIRING_COMPUTER_OPEN_OPERATION,
-    crate::PAIRING_COMPUTER_WATCH_OPERATION,
-    crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
-    crate::REMOTE_PAIRING_OPEN_OPERATION,
-    crate::APPROVAL_KEY_CONFIRM_OPERATION,
-    crate::local_approval_key::REGISTER,
-    crate::local_approval_key::STATUS,
-    crate::local_approval_key::REMOVE,
-    crate::vault_approval_key::REGISTER,
-    crate::vault_approval_key::REMOVE,
-    crate::tap_key::LOCAL_REGISTER,
-    crate::tap_key::LOCAL_STATUS,
-    crate::remote_pairing_batch::BATCH_OPEN,
-    crate::remote_pairing_batch::BATCH_WATCH,
-    crate::remote_pairing_batch::BATCH_CANCEL,
-    crate::REMOTE_PAIRING_WATCH_OPERATION,
-    crate::REMOTE_PAIRING_CONFIRM_OPERATION,
-    crate::REMOTE_PAIRING_CANCEL_OPERATION,
-    crate::REMOTE_PAIRING_CANDIDATES_READ_OPERATION,
-    crate::REMOTE_PAIRING_PERMISSION_SET_OPERATION,
-    crate::INTRODUCE_OPERATION,
-    crate::remote_pair_runtime::introduce::ASK_OPERATION,
-    crate::VAULT_HOLD_CLEAR_OPERATION,
-    crate::PAIRING_CANCEL_OPERATION,
-    crate::PUSH_SUBMIT_OPERATION,
-    PEER_KEYS_READ_OPERATION,
-    crate::PEER_KEYS_WATCH_OPERATION,
-    crate::PAIRED_DEVICES_READ_OPERATION,
-    crate::PAIRED_DEVICES_WATCH_OPERATION,
-    crate::REPLACEMENT_READ_OPERATION,
-    crate::REPLACEMENT_WATCH_OPERATION,
-    crate::REPLACEMENT_KEEP_OPERATION,
-    crate::REMOTE_PROVIDERS_READ_OPERATION,
-    crate::REMOTE_PROVIDERS_WATCH_OPERATION,
-];
 
 /// Health-report key of the Busy gauge this module declares in its manifest.
 /// The daemon reads it by this exact name from the top level of the health

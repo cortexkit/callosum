@@ -77,7 +77,10 @@ fn unconfirmed_self_choice(
 }
 
 /// Whether `peer` is a paired computer that this one may name as the hub.
-fn may_be_hub(conn: &rusqlite::Connection, peer: PublicKey) -> Result<bool, rusqlite::Error> {
+pub(super) fn may_be_hub(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> Result<bool, rusqlite::Error> {
     let hex = peer.to_hex();
     Ok(
         super::roster::roster_entry_conn(conn, &hex)?.is_some_and(|entry| {
@@ -88,7 +91,7 @@ fn may_be_hub(conn: &rusqlite::Connection, peer: PublicKey) -> Result<bool, rusq
 
 /// Write the next choice, made on this computer, over `old`. If the count is used
 /// up, it goes on from [`RESTARTED_GENERATION`]. No other write lowers the number.
-fn choose(
+pub(super) fn choose(
     conn: &rusqlite::Connection,
     old: Option<HubAnnouncement>,
     fingerprint: Option<&str>,

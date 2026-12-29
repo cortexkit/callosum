@@ -95,6 +95,10 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 mod hub;
 pub use hub::hub_cli_chosen_fingerprint;
 
+#[path = "store/hub_move.rs"]
+mod hub_move;
+pub use hub_move::{HubMovePlan, HubMoveWrite};
+
 #[path = "store/consent_key.rs"]
 mod consent_key;
 pub use consent_key::{
@@ -200,6 +204,7 @@ const FIRST_MARKED_SCHEMA: u32 = 118;
 const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
 const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
 const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
+const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -595,6 +600,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // Learned from paired computers again after a trust import.
     "hub",
     "hub_peer_choices",
+    // The request key of one unfinished move of the main computer names a hold on
+    // Fonso moves that exists only on this computer.
+    "hub_move_pending",
     // Catalogs are local observations, not pairing authority restored by import.
     "peer_catalogs",
     "federated_scope_epochs",
@@ -1811,6 +1819,9 @@ pub struct FedStore {
     pub remote_vault_fence: std::sync::Mutex<()>,
     first_apps: remote_pair::FirstApps,
     pub kept_yeses: crate::kept_yes::KeptYeses,
+    /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
+    /// key is saved until it is gone or given up, so nobody cancels a running move.
+    pub hub_move_turn: tokio::sync::Mutex<()>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,

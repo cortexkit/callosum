@@ -189,6 +189,7 @@ impl FedStore {
             remote_vault_fence: std::sync::Mutex::new(()),
             first_apps: Default::default(),
             kept_yeses: Default::default(),
+            hub_move_turn: Default::default(),
             #[cfg(any(test, feature = "fault-hooks"))]
             remote_pair_grant_busy: std::sync::Mutex::default(),
             read_summaries: std::sync::OnceLock::new(),

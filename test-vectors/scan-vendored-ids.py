@@ -1340,6 +1340,41 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated hub-set-v4 vectors)",
         "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
+    "test-vectors/entorhinal-hub-move-v1.3/README.md": {
+        "sha256": "2cb8badf75743e90b29381ace04f48f1e6855d80c73d2ef6556f1d1a34bcf2ab",
+        "source_repo": "callosum (attribution of the entorhinal hub-move-v1.3 samples)",
+        "source_path": "test-vectors/entorhinal-hub-move-v1.3/README.md",
+    },
+    "test-vectors/entorhinal-hub-move-v1.3/SHA256SUMS": {
+        "sha256": "097c68c7edb038dc123665116fa3e2b17b433bf824ec7579da12eaa3a8467c45",
+        "source_repo": "callosum (attribution of the entorhinal hub-move-v1.3 samples)",
+        "source_path": "test-vectors/entorhinal-hub-move-v1.3/SHA256SUMS",
+    },
+    "test-vectors/entorhinal-hub-move-v1.3/admit-move.json": {
+        "sha256": "371ad952b77a466afe0e7a70d45bf2b0b96f9be88b9921e30127a0ecf00c2537",
+        "source_repo": "entorhinal (hub-move-v1.3 samples)",
+        "source_path": "test-vectors/hub-move-v1/admit-move.json",
+    },
+    "test-vectors/entorhinal-hub-move-v1.3/cancel-move.json": {
+        "sha256": "e9fe915f351d64a9531f20ecb9787311a982e22bc69db15c50470a9713935edb",
+        "source_repo": "entorhinal (hub-move-v1.3 samples)",
+        "source_path": "test-vectors/hub-move-v1/cancel-move.json",
+    },
+    "test-vectors/hub-move-v1/README.md": {
+        "sha256": "2e2af4b814d85da778a2dbcbf5ae9cf5e67996a107dbd9ac296cbb3125b51f68",
+        "source_repo": "callosum (hub-move-v1 vectors)",
+        "source_path": "test-vectors/hub-move-v1/README.md",
+    },
+    "test-vectors/hub-move-v1/SHA256SUMS": {
+        "sha256": "3bc3af6786f35266de89de79d5157fd033dec418bb4bbe4a70113bd429c88755",
+        "source_repo": "callosum (hub-move-v1 vectors)",
+        "source_path": "test-vectors/hub-move-v1/SHA256SUMS",
+    },
+    "test-vectors/hub-move-v1/cases.json": {
+        "sha256": "b3e7fb4d442918b09e0f9b3f661f470bfd3c107e0afa8eea1b45ca520e6099c6",
+        "source_repo": "callosum (production-generated hub-move-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/hub_move_tests.rs:hub_move_vectors_production_matches_published_samples",
+    },
     "test-vectors/presence-v1/README.md": {
         "sha256": "28f0c7f8753b815b906be7adb4f5df222b1c9809611f60870f9dc42cb9935029",
         "source_repo": "callosum (presence-v1 vectors)",

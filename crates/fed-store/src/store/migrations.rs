@@ -2572,6 +2572,17 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // The request key under which Agents and Projects may hold Fonso moves back for a
+    // choice of the main computer that isn't saved yet. The choice deletes it.
+    Migration {
+        version: HUB_MOVE_PENDING_SCHEMA,
+        statements: "
+            CREATE TABLE hub_move_pending (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                request_key TEXT NOT NULL
+            );
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2599,6 +2610,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: DIRECT_PHONE_PAIRINGS_SCHEMA,
         because: "Older writers still end the evidence when they change a pairing. Their own grants leave no evidence, so newer readers omit the field. The table grants no trust.",
+    },
+    HarmlessStep {
+        version: HUB_MOVE_PENDING_SCHEMA,
+        because: "Older programs ignore the table, and the hold that its key names expires by itself. A key that is still there when a newer program runs again can only cancel that same hold, never a later one. The table changes no choice and grants no trust.",
     },
 ];
 
