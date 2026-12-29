@@ -127,6 +127,18 @@ pub(super) fn choose(
     fingerprint: Option<&str>,
     set_by: &str,
 ) -> rusqlite::Result<()> {
+    choose_if(conn, old, fingerprint, set_by, || Ok(true)).map(drop)
+}
+
+/// Allow a timed hold to be checked after the choice's last read, without any
+/// intervening SQL before the first write.
+pub(super) fn choose_if(
+    conn: &rusqlite::Connection,
+    old: Option<HubAnnouncement>,
+    fingerprint: Option<&str>,
+    set_by: &str,
+    can_write: impl FnOnce() -> rusqlite::Result<bool>,
+) -> rusqlite::Result<bool> {
     let stored_generation = old.as_ref().map_or(0, |hub| hub.choice.generation);
     let (floor, suppressed): (Option<u64>, bool) = conn.query_row(
         "SELECT generation_floor, outbound_suppressed FROM hub_local_state WHERE singleton = 1",
@@ -134,18 +146,17 @@ pub(super) fn choose(
         |row| Ok((sql_optional_unsigned(row, 0)?, row.get(1)?)),
     )?;
     let next = stored_generation.max(floor.unwrap_or(0)).checked_add(1);
-    let generation = match next.filter(|v| i64::try_from(*v).is_ok()) {
-        Some(generation) => generation,
-        None => {
-            if floor.is_some() {
-                conn.execute(
-                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
-                    [sql_integer(RESTARTED_GENERATION)?],
-                )?;
-            }
-            RESTARTED_GENERATION
-        }
-    };
+    let next = next.filter(|v| i64::try_from(*v).is_ok());
+    let generation = next.unwrap_or(RESTARTED_GENERATION);
+    if !can_write()? {
+        return Ok(false);
+    }
+    if next.is_none() && floor.is_some() {
+        conn.execute(
+            "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+            [sql_integer(RESTARTED_GENERATION)?],
+        )?;
+    }
     if suppressed
         && (fingerprint.is_none()
             || old
@@ -174,7 +185,8 @@ pub(super) fn choose(
             },
             pin,
         },
-    )
+    )?;
+    Ok(true)
 }
 
 /// Whether a person on this computer confirmed the pairing with `peer_key` by

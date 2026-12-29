@@ -190,6 +190,7 @@ impl FedStore {
             first_apps: Default::default(),
             kept_yeses: Default::default(),
             hub_move_turn: Default::default(),
+            hub_move_wake: Default::default(),
             hub_hello_revision: Default::default(),
             #[cfg(any(test, feature = "fault-hooks"))]
             remote_pair_grant_busy: std::sync::Mutex::default(),

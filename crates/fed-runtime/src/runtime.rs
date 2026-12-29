@@ -491,6 +491,7 @@ pub struct HealthState {
     /// It lives here for the same reason as `own_key_record`.
     own_record_sessions: Arc<OwnRecordSessions>,
     hub_sessions: hub_sessions::HubSessions,
+    hub_move_notification_failures: StdMutex<hub_move::NotificationFailures>,
     /// Bumped whenever a paired computer's re-exported providers or its away
     /// state change, which wakes `callosum.remote_providers_watch`. It lives
     /// here because every peer's admission already holds this value.

@@ -2248,7 +2248,7 @@ fn apply_announced_key(
 
 type LearnedFactsInventory = std::collections::HashMap<PublicKey, (LearnedFacts, Option<String>)>;
 
-fn learned_facts_conn(
+pub(super) fn learned_facts_conn(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     incarnation: &str,

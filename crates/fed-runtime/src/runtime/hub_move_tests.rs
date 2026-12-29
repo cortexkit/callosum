@@ -28,7 +28,9 @@ fn refusal(code: Option<&str>, detail: Value) -> LocalManagementCallError {
 #[derive(Default)]
 struct Holds {
     absent: AtomicBool,
+    target_unsupported: AtomicBool,
     scripts: StdMutex<VecDeque<Script>>,
+    next_error: StdMutex<Option<ProviderError>>,
     calls: StdMutex<Vec<(String, String)>>,
     /// The calls as the published samples show them.
     recorded: StdMutex<Vec<Value>>,
@@ -70,7 +72,6 @@ impl MoveHolds for Holds {
 
     async fn call(&self, body: Vec<u8>) -> Result<Vec<u8>, LocalManagementCallError> {
         let mut request: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(request["params"].as_object().unwrap().len(), 1);
         let method = request["method"].as_str().unwrap().to_owned();
         let key = request["params"]["request_key"]
             .as_str()
@@ -88,6 +89,7 @@ impl MoveHolds for Holds {
             None if method == "hub.admit_move" => {
                 Ok(json!({"result": {"admitted": true, "hold_until_ms": HOLD_UNTIL}}))
             }
+            None if method == "hub.move_committed" => Ok(json!({"result": {}})),
             None => Ok(json!({"result": {"cleared": true}})),
         };
         request["params"]["request_key"] = json!(SAMPLE_KEY);
@@ -111,6 +113,45 @@ impl MoveHolds for Holds {
         self.recorded.lock().unwrap().push(request);
         answer.map(|reply| serde_json::to_vec(&reply).unwrap())
     }
+
+    async fn connect(
+        self: Arc<Self>,
+        requirement: ProviderRequirement,
+    ) -> Result<Box<dyn PinnedHolds>, ProviderError> {
+        if self.absent.load(Ordering::SeqCst) {
+            return Err(ProviderError::Unavailable);
+        }
+        if requirement == ProviderRequirement::TargetAdmission
+            && self.target_unsupported.load(Ordering::SeqCst)
+        {
+            return Err(ProviderError::Unsupported);
+        }
+        Ok(Box::new(self))
+    }
+}
+
+#[async_trait::async_trait]
+impl PinnedHolds for Arc<Holds> {
+    async fn call(&self, request: HubRequest<'_>) -> Result<HubReply, ProviderError> {
+        let reply = MoveHolds::call(self.as_ref(), request.encode()?).await;
+        if let Some(error) = self.next_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        match reply {
+            Ok(body) => request.decode_success(&body),
+            Err(error) => Err(match error.code {
+                Some(code) => ProviderError::Refused {
+                    code,
+                    hold_until_ms: error
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail["hold_until_ms"].as_i64()),
+                    retry_after_ms: None,
+                },
+                None => ProviderError::Unclear(None),
+            }),
+        }
+    }
 }
 
 /// A computer called Workshop in its account, paired with one called Studio.
@@ -123,7 +164,10 @@ struct Rig {
 
 impl Rig {
     fn new(tag: &str) -> Self {
-        let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+        Self::with_peer(tag, PublicKey::from_hex(&"42".repeat(32)).unwrap())
+    }
+
+    fn with_peer(tag: &str, peer: PublicKey) -> Self {
         let account = crate::runtime::qr_pairing_tests::Fixture::new();
         let f = InventoryFixture::with_named_peer(
             tag,
@@ -167,6 +211,17 @@ impl Rig {
             .unwrap();
     }
 
+    #[cfg(test)]
+    fn bind_peer_machine(&self, machine: &str) {
+        rusqlite::Connection::open(&self.account.path)
+            .unwrap()
+            .execute(
+                "UPDATE roster SET peer_machine_id = ?1 WHERE peer_pubkey_hex = ?2",
+                rusqlite::params![machine, self.peer.to_hex()],
+            )
+            .unwrap();
+    }
+
     fn rename_own(&self, name: &str) {
         let binding = self.store().qr_account_binding().unwrap().unwrap();
         self.store()
@@ -204,11 +259,24 @@ impl Rig {
     where
         Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
     {
+        self.ask_with_activation(params, false, confirm).await
+    }
+
+    async fn ask_with_activation<Fut>(
+        &self,
+        params: Value,
+        active: bool,
+        confirm: impl FnOnce(Question) -> Fut,
+    ) -> HandlerOutcome
+    where
+        Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+    {
         let holds: Arc<dyn MoveHolds> = self.holds.clone();
         direct(
             Some((self.f.runtime.clone(), holds)),
             Some(&Principal::Direct),
             &json!({ "params": params }),
+            HubLeaveActivation::for_test(active),
             confirm,
         )
         .await
@@ -216,6 +284,17 @@ impl Rig {
 
     async fn yes(&self, params: Value) -> HandlerOutcome {
         self.ask(params, |_| async { Ok(()) }).await
+    }
+
+    async fn yes_targeted(&self, params: Value) -> HandlerOutcome {
+        self.ask_with_activation(params, true, |_| async { Ok(()) })
+            .await
+    }
+
+    async fn settle(&self) -> bool {
+        let holds: Arc<dyn MoveHolds> = self.holds.clone();
+        let _turn = self.store().hub_move_turn.lock().await;
+        settle_previous(self.store(), &holds, &self.f.shared.health).await
     }
 
     fn start(&self, params: Value) -> tokio::task::JoinHandle<HandlerOutcome> {
@@ -226,6 +305,7 @@ impl Rig {
                 Some((runtime, holds)),
                 Some(&Principal::Direct),
                 &json!({ "params": params }),
+                HubLeaveActivation::for_test(false),
                 |_| async { Ok(()) },
             )
             .await
@@ -347,6 +427,7 @@ async fn hub_move_belongs_to_direct_callers_and_takes_no_other_params() {
                 Some((runtime, holds)),
                 caller,
                 &json!({ "params": params }),
+                HubLeaveActivation::for_test(false),
                 no_question,
             )
             .await
@@ -744,7 +825,7 @@ fn hub_move_reads_every_recorded_answer_of_agents_and_projects() {
         let read = read_admission(answer(reply), RECORDED_AT);
         if let Some(until) = reply["result"]["hold_until_ms"].as_i64() {
             assert!(
-                matches!(read, Admission::Held { until_ms } if until_ms == until),
+                matches!(read, Admission::Held(HubMoveHold::Timed(until_ms)) if until_ms == until),
                 "{sample}"
             );
             // The same answer is no hold any more once its time has come.
@@ -778,10 +859,24 @@ fn hub_move_reads_every_recorded_answer_of_agents_and_projects() {
     ));
     assert_eq!(cancellations.len(), 10);
     for sample in &cancellations {
-        assert_request(sample);
+        let request = HubRequest::CancelMove {
+            request_key: sample["request"]["request_key"]
+                .as_str()
+                .unwrap_or(SAMPLE_KEY),
+            targeted: false,
+        };
+        if sample["request"]["request_key"].is_string() {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&request.encode().unwrap()).unwrap(),
+                json!({"method": sample["op"], "params": sample["request"]})
+            );
+        }
         let reply = &sample["reply"];
         assert_eq!(
-            settles(&answer(reply)),
+            answer(reply).ok().is_some_and(|body| matches!(
+                request.decode_success(&body),
+                Ok(HubReply::Cleared(_))
+            )),
             reply["result"]["cleared"].is_boolean(),
             "{sample}"
         );
@@ -805,7 +900,8 @@ async fn hub_move_finishes_without_its_caller_and_before_the_next_one() {
     assert!(first.await.unwrap_err().is_cancelled());
     let second = rig.start(second_params);
     let holds: Arc<dyn MoveHolds> = rig.holds.clone();
-    let recovery = spawn_recovery(rig.f.shared.clone(), holds);
+    let shared = rig.f.shared.clone();
+    let recovery = tokio::spawn(async move { recover(&shared, &holds, true).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     rig.holds.assert_calls(&["hub.admit_move"], "waiting");
     assert_eq!(rig.choice().unwrap().fingerprint.as_deref(), Some(OTHER));
@@ -830,6 +926,11 @@ async fn hub_move_ends_the_hold_of_a_cut_off_change_after_a_start() {
     rig.choose(Some(OTHER));
     let before = rig.choice();
     let holds = rig.holds.as_ref();
+    let provider: Arc<dyn MoveHolds> = rig.holds.clone();
+    let settle = || async {
+        let _turn = rig.store().hub_move_turn.lock().await;
+        settle_previous(rig.store(), &provider, &rig.f.shared.health).await
+    };
     let cut_off = || {
         let plan = rig
             .store()
@@ -844,17 +945,17 @@ async fn hub_move_ends_the_hold_of_a_cut_off_change_after_a_start() {
     cut_off();
 
     holds.absent.store(true, Ordering::SeqCst);
-    assert!(!cancel_pending(rig.store(), holds).await);
+    assert!(!settle().await);
     holds.assert_calls(&[], "absent");
     holds.absent.store(false, Ordering::SeqCst);
     holds.script(|| Err(refusal(None, Value::Null)));
-    assert!(!cancel_pending(rig.store(), holds).await);
+    assert!(!settle().await);
     assert_eq!(pending().as_deref(), Some(SAMPLE_KEY));
 
     // `cleared: false` settles it, too: the hold had ended by itself.
     holds.calls.lock().unwrap().clear();
     holds.script(|| Ok(json!({"result": {"cleared": false}})));
-    tokio::time::timeout(SOON, recover(&rig.f.shared, holds))
+    tokio::time::timeout(SOON, recover(&rig.f.shared, &provider, true))
         .await
         .unwrap();
     holds.assert_calls(&["hub.cancel_move"], "recovery");
@@ -863,7 +964,7 @@ async fn hub_move_ends_the_hold_of_a_cut_off_change_after_a_start() {
 
     // A start with nothing left over asks for nothing.
     holds.calls.lock().unwrap().clear();
-    recover(&rig.f.shared, holds).await;
+    recover(&rig.f.shared, &provider, true).await;
     holds.assert_calls(&[], "nothing left");
 
     // The next change settles the old key before it asks for a hold of its own.
@@ -882,6 +983,310 @@ async fn hub_move_ends_the_hold_of_a_cut_off_change_after_a_start() {
     let calls = holds.calls.lock().unwrap().clone();
     assert_eq!(calls[0].1, SAMPLE_KEY);
     assert_ne!(calls[1].1, SAMPLE_KEY);
+}
+
+#[tokio::test]
+async fn hub_move_targeted_recovers_only_the_committed_value() {
+    let rig = Rig::new("hub-move-notification");
+    rig.choose(Some(OTHER));
+    rig.holds
+        .script(|| Ok(json!({"result": {"admitted": true, "persistent": true}})));
+    assert_done(rig.yes_targeted(rig.to_peer()).await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "the local commit does not wait for ENTO",
+    );
+    let sent = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap();
+    assert_eq!(
+        sent.target_hub_id, None,
+        "there is no installed peer session"
+    );
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert_eq!(
+        rig.choice().unwrap().fingerprint,
+        Some(rig.peer.fingerprint())
+    );
+    let key = sent.request_key.clone();
+    assert_eq!(rig.holds.calls.lock().unwrap()[0].1, key);
+
+    rig.sql(&format!(
+        "UPDATE hub SET spki_sha256 = '{}', leaf_port = 7422;\n         UPDATE roster SET ceremony_counter = ceremony_counter + 1;",
+        "aa".repeat(32)
+    ));
+    for reply in [
+        Ok(json!({})),
+        Ok(json!({"result": null})),
+        Ok(json!({"result": {"acknowledged": true}})),
+        Err(refusal(None, Value::Null)),
+        Err(refusal(Some("request_key_reused"), Value::Null)),
+    ] {
+        rig.holds.script(move || reply);
+        assert!(!rig.settle().await);
+        assert_eq!(
+            rig.store()
+                .hub_move_recovery()
+                .unwrap()
+                .notification
+                .as_ref(),
+            Some(&sent)
+        );
+    }
+    rig.holds.script(|| Err(refusal(None, Value::Null)));
+    assert_eq!(
+        error(rig.yes_targeted(rig.to_self()).await).0,
+        "fed_target_unavailable"
+    );
+    rig.holds.assert_calls(
+        &[
+            "hub.admit_move",
+            "hub.move_committed",
+            "hub.move_committed",
+            "hub.move_committed",
+            "hub.move_committed",
+            "hub.move_committed",
+            "hub.move_committed",
+        ],
+        "an outstanding notification is neither cancelled nor followed by another admission",
+    );
+
+    let holds: Arc<dyn MoveHolds> = rig.holds.clone();
+    tokio::time::timeout(SOON, recover(&rig.f.shared, &holds, true))
+        .await
+        .unwrap();
+    for request in rig.holds.recorded.lock().unwrap().iter().skip(1) {
+        assert_eq!(request["method"], "hub.move_committed");
+        assert_eq!(
+            request["params"],
+            json!({"request_key": SAMPLE_KEY, "target_hub_id": null})
+        );
+    }
+    let state = rig.store().hub_move_recovery().unwrap();
+    assert!(state.null_binding);
+    assert!(state.notification.is_none());
+}
+
+#[tokio::test]
+async fn hub_move_targeted_settles_only_when_delivery_and_capability_allow_it() {
+    let rig = Arc::new(Rig::new("hub-move-targeted-abort"));
+    rig.choose(Some(OTHER));
+    let before = rig.choice();
+    *rig.holds.next_error.lock().unwrap() =
+        Some(ProviderError::NotSent(Some("target_changed".into())));
+    let (code, detail) = error(rig.yes_targeted(rig.to_peer()).await);
+    assert_eq!(code, "fed_target_unavailable");
+    assert_eq!(detail["causes"][0]["started"], "no");
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert!(rig.settle().await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "non-dispatch proof needs no cancellation",
+    );
+
+    rig.holds.calls.lock().unwrap().clear();
+    *rig.holds.next_error.lock().unwrap() =
+        Some(ProviderError::Unclear(Some("target_changed".into())));
+    let downgrade = Arc::downgrade(&rig);
+    rig.holds.script(move || {
+        downgrade
+            .upgrade()
+            .unwrap()
+            .holds
+            .target_unsupported
+            .store(true, Ordering::SeqCst);
+        Err(refusal(None, Value::Null))
+    });
+    assert_eq!(
+        error(rig.yes_targeted(rig.to_peer()).await).0,
+        "fed_target_unavailable"
+    );
+    assert!(!rig.settle().await);
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "an old registration cannot settle a targeted key",
+    );
+    let saved = rig.store().hub_move_recovery().unwrap().pending.unwrap();
+    assert!(saved.targeted);
+    assert_eq!(saved.request_key, rig.holds.calls.lock().unwrap()[0].1);
+
+    let denied = rig
+        .ask_with_activation(rig.to_peer(), true, |_| async {
+            panic!("no question after downgrade")
+        })
+        .await;
+    assert_eq!(error(denied).0, "hub_move_unavailable");
+    rig.holds.target_unsupported.store(false, Ordering::SeqCst);
+    *rig.holds.next_error.lock().unwrap() = Some(ProviderError::NotSent(None));
+    assert!(!rig.settle().await);
+    assert_eq!(
+        rig.store().hub_move_recovery().unwrap().pending.as_ref(),
+        Some(&saved)
+    );
+    rig.holds
+        .script(|| Ok(json!({"result": {"cleared": false}})));
+    assert!(rig.settle().await);
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.cancel_move", "hub.cancel_move"],
+        "only the exact key is aborted",
+    );
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+    assert_eq!(rig.choice(), before);
+
+    rig.holds.calls.lock().unwrap().clear();
+    let (code, detail) = error(rig.yes_targeted(rig.to_peer()).await);
+    assert_eq!(code, "fed_target_unavailable");
+    assert_eq!(detail["causes"][0]["started"], "no");
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.cancel_move"],
+        "an unbound target needs a persistent hold",
+    );
+    assert_eq!(rig.choice(), before);
+
+    rig.holds.calls.lock().unwrap().clear();
+    rig.holds.script(|| {
+        Err(refusal(
+            Some("join_archived_agents_present"),
+            json!({"text": "private"}),
+        ))
+    });
+    assert_eq!(
+        error(rig.yes_targeted(rig.to_peer()).await),
+        ("join_archived_agents_present".into(), Value::Null)
+    );
+    rig.holds.assert_calls(
+        &["hub.admit_move"],
+        "a definite refusal needs no cancellation",
+    );
+    assert!(rig.store().hub_move_pending().unwrap().is_none());
+
+    let machine = "bc".repeat(16);
+    rig.bind_peer_machine(&machine);
+    assert_done(rig.yes_targeted(rig.to_peer()).await);
+    let calls = rig.holds.recorded.lock().unwrap();
+    let admission = calls.last().unwrap();
+    assert_eq!(admission["params"]["target_machine_id"], machine);
+    assert_ne!(
+        admission["params"]["target_machine_id"],
+        rig.peer.fingerprint()
+    );
+    assert_eq!(
+        rig.store().hub_move_recovery().unwrap(),
+        Default::default(),
+        "timed admission sends no notification"
+    );
+}
+
+#[tokio::test]
+async fn hub_move_targeted_saves_the_installed_sessions_exact_pin() {
+    use fed_core::frame::HubPin;
+    use fed_core::session::{exchange_hello, exchange_hello_announcing, SessionDriver};
+
+    let remote = Arc::new(DeviceKeypair::generate().unwrap());
+    let peer = remote.public();
+    let rig = Rig::with_peer("hub-move-exact-notification", peer);
+    rig.choose(Some(OTHER));
+    let keys = rig.account.local.clone();
+    let pin = "dd".repeat(32);
+    let (mut local, mut far) = tokio::io::duplex(16 * 1024);
+    let pinned = [keys.public()];
+    let (local_noise, far_noise) = tokio::join!(
+        initiate(&mut local, keys.clone(), peer),
+        respond(&mut far, remote, &pinned),
+    );
+    let (mut local_noise, mut far_noise) = (local_noise.unwrap(), far_noise.unwrap());
+    let ours = HelloParams {
+        max_subscriptions: 10,
+        max_body_bytes: 4096,
+        max_in_flight: 8,
+        keepalive_interval_ms: 60_000,
+        incarnation: rig.store().incarnation().into(),
+        ledger_epoch: "ledger-local".into(),
+        device_name: "local".into(),
+        features: vec![],
+        connection_attempt_id: None,
+        quantum_safe_link: true,
+        app_version: None,
+    };
+    let theirs = HelloParams {
+        incarnation: uuid::Uuid::new_v4().to_string(),
+        device_name: "remote".into(),
+        ..ours.clone()
+    };
+    let announces = HelloAnnouncement {
+        hub: Some(HubAnnouncement {
+            choice: HubChoice {
+                kind: "computer".into(),
+                fingerprint: Some(peer.fingerprint()),
+                generation: 1,
+                set_by: peer.fingerprint(),
+            },
+            pin: Some(HubPin {
+                spki_sha256: pin.clone(),
+                leaf_port: 7422,
+            }),
+        }),
+        ..Default::default()
+    };
+    let (negotiated, peer_negotiated) = tokio::join!(
+        exchange_hello(&mut local, &mut local_noise, &ours),
+        exchange_hello_announcing(&mut far, &mut far_noise, &theirs, &announces),
+    );
+    peer_negotiated.unwrap();
+    let negotiated = negotiated.unwrap();
+    let (_driver, handle, _events) =
+        SessionDriver::new(local, local_noise, negotiated.clone(), ours);
+    let sessions = rig.f.shared.health.hub_sessions();
+    let mut slot = None;
+    sessions.install(
+        peer,
+        &mut slot,
+        ActivePeerSession {
+            candidate: SessionCandidate {
+                connection_attempt_id_hex: None,
+                initiator_pubkey: keys.public(),
+            },
+            hub_pairing: rig.store().roster_ceremony_counter(peer).unwrap(),
+            carrier: CarrierKind::Tcp,
+            handle,
+            task: tokio::spawn(std::future::pending()),
+            notices: mpsc::channel(1).1,
+            last_heard: super::super::dial::just_heard(),
+            negotiated,
+        },
+    );
+    rig.holds
+        .script(|| Ok(json!({"result": {"admitted": true, "persistent": true}})));
+    assert_done(rig.yes_targeted(rig.to_peer()).await);
+    let active = sessions.take(peer, &mut slot).unwrap();
+    active.task.abort();
+    assert!(active.task.await.unwrap_err().is_cancelled());
+    let expected = rig
+        .store()
+        .hub_move_recovery()
+        .unwrap()
+        .notification
+        .unwrap();
+    assert_eq!(expected.target_hub_id.as_ref(), Some(&pin));
+
+    rig.holds.script(|| Err(refusal(None, Value::Null)));
+    assert!(!rig.settle().await);
+    rig.sql(&format!("UPDATE hub SET spki_sha256 = '{}', leaf_port = 7422;\n        UPDATE roster SET ceremony_counter = ceremony_counter + 1;", "ee".repeat(32)));
+    assert!(rig.settle().await);
+    assert_eq!(rig.store().hub_move_recovery().unwrap(), Default::default());
+    for request in rig.holds.recorded.lock().unwrap().iter().skip(1) {
+        assert_eq!(
+            request["params"],
+            json!({"request_key": SAMPLE_KEY, "target_hub_id": pin})
+        );
+    }
+    rig.holds.assert_calls(
+        &["hub.admit_move", "hub.move_committed", "hub.move_committed"],
+        "exact pin retry",
+    );
 }
 
 const REFUSE_CHOICE: &str = "CREATE TRIGGER refuse_choice BEFORE INSERT ON hub
@@ -922,7 +1327,8 @@ async fn hub_move_cancels_after_a_failed_write_only_if_the_key_proves_it() {
         .assert_calls(&["hub.admit_move"], "unreadable key");
     rig.sql("ALTER TABLE hidden RENAME TO hub_move_pending");
     // Now the key is there to read and proves that nothing was written.
-    tokio::time::timeout(SOON, recover(&rig.f.shared, rig.holds.as_ref()))
+    let provider: Arc<dyn MoveHolds> = rig.holds.clone();
+    tokio::time::timeout(SOON, recover(&rig.f.shared, &provider, true))
         .await
         .unwrap();
     rig.holds
@@ -1120,6 +1526,7 @@ async fn hub_move_vectors_production_matches_published_samples() {
                 ready.then(|| (rig.f.runtime.clone(), holds)),
                 Some(&caller),
                 &json!({ "params": params }),
+                HubLeaveActivation::for_test(false),
                 |_| async { panic!("this sample asks nobody") },
             )
             .await,
