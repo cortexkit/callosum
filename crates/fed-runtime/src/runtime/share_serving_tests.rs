@@ -817,12 +817,25 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
     {
         use crate::restore_status::{READ, TODO_SET, WATCH};
         let control = "callosum.share_probe";
-        let entries: Arc<[ExposeEntry]> = [control, READ, WATCH, TODO_SET]
+        let blocked = [
+            READ,
+            WATCH,
+            TODO_SET,
+            "callosum.computer_page_read",
+            "callosum.computer_page_watch",
+            "callosum.phone_rename",
+            "callosum.phone_introduce",
+            "callosum.phone_unpair",
+            "callosum.phone_leave",
+        ];
+        let entries: Arc<[ExposeEntry]> = [control]
+            .into_iter()
+            .chain(blocked)
             .map(|name| ExposeEntry::Operation {
                 module: "callosum".into(),
                 operation: name.into(),
             })
-            .to_vec()
+            .collect::<Vec<_>>()
             .into();
         let mut state = h.admission.lock_state();
         state.static_expose = entries.clone();
@@ -841,10 +854,10 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
             check(control).is_ok(),
             "the configured share list otherwise grants the call"
         );
-        for method in [READ, WATCH, TODO_SET] {
+        for method in blocked {
             assert!(
                 matches!(check(method), Err("fed_not_exposed")),
-                "restore operation {method} must not go through a share connection"
+                "{method} must not go through a share connection"
             );
         }
     }

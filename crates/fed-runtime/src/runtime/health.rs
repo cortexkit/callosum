@@ -300,6 +300,7 @@ impl PeerHealthEntry {
             quantum_safe: None,
             since_unix_ms: unix_now_ms(),
             last_seen_unix_ms: Arc::new(AtomicU64::new(0)),
+            pairing_counter: None,
             deadline_unix_ms: None,
         }
     }
@@ -705,6 +706,7 @@ impl HealthState {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn last_seen_observer_for_peer(
         &self,
         peer_key: PublicKey,
@@ -713,6 +715,19 @@ impl HealthState {
         self.with_entry_for_peer(peer_key, peer_name, |entry| {
             Arc::clone(&entry.last_seen_unix_ms)
         })
+    }
+
+    pub(super) fn last_seen_for_pairing(
+        &self,
+        peer_key: PublicKey,
+        pairing_counter: Option<u64>,
+    ) -> Arc<AtomicU64> {
+        self.peer_entry(peer_key)
+            .filter(|entry| entry.pairing_counter == pairing_counter)
+            .map_or_else(
+                || Arc::new(AtomicU64::new(0)),
+                |entry| entry.last_seen_unix_ms,
+            )
     }
 
     /// Use the peer's entry, made first if there is none. Both happen under one
@@ -790,7 +805,7 @@ impl HealthState {
     }
 
     pub fn set_for_peer(&self, peer_key: PublicKey, peer_name: &str, tunnel: impl Into<String>) {
-        self.set_with_deadline_for_peer(peer_key, peer_name, tunnel, None, None);
+        self.set_with_deadline_for_peer(peer_key, peer_name, tunnel, None, None, None);
     }
 
     #[cfg(test)]
@@ -798,12 +813,13 @@ impl HealthState {
         self.set_for_peer(Self::test_peer_key_from_name(peer_name), peer_name, tunnel);
     }
 
-    pub(super) fn set_established_for_peer(
+    pub(super) fn set_established_for_pairing(
         &self,
         peer_key: PublicKey,
         peer_name: &str,
         carrier: CarrierKind,
         quantum_safe: bool,
+        contact: (Option<u64>, Arc<AtomicU64>),
     ) {
         self.set_with_deadline_for_peer(
             peer_key,
@@ -811,6 +827,25 @@ impl HealthState {
             "established",
             None,
             Some((carrier.health_label(), quantum_safe)),
+            Some(contact),
+        );
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_established_for_peer(
+        &self,
+        peer_key: PublicKey,
+        peer_name: &str,
+        carrier: CarrierKind,
+        quantum_safe: bool,
+    ) {
+        let observed = self.last_seen_observer_for_peer(peer_key, peer_name);
+        self.set_established_for_pairing(
+            peer_key,
+            peer_name,
+            carrier,
+            quantum_safe,
+            (None, observed),
         );
     }
 
@@ -846,6 +881,7 @@ impl HealthState {
             "dormant",
             Some(now_ms.saturating_add(remaining_ms)),
             None,
+            None,
         );
     }
 
@@ -865,6 +901,7 @@ impl HealthState {
         tunnel: impl Into<String>,
         deadline_unix_ms: Option<u64>,
         link: Option<(&'static str, bool)>,
+        contact: Option<(Option<u64>, Arc<AtomicU64>)>,
     ) {
         let (carrier, quantum_safe) = link.unzip();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
@@ -899,10 +936,14 @@ impl HealthState {
                     .unwrap_or_else(unix_now_ms),
             )
         };
-        let last_seen_unix_ms = peers
-            .get(&peer_key)
-            .map(|entry| Arc::clone(&entry.last_seen_unix_ms))
-            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        // Publish the contact cell and its generation with the tunnel state.
+        // An older driver's observations cannot populate a new pairing's row.
+        let (pairing_counter, last_seen_unix_ms) = contact.unwrap_or_else(|| {
+            peers.get(&peer_key).map_or_else(
+                || (None, Arc::new(AtomicU64::new(0))),
+                |entry| (entry.pairing_counter, Arc::clone(&entry.last_seen_unix_ms)),
+            )
+        });
         let poisoned_ledger_epoch = peers
             .get(&peer_key)
             .and_then(|entry| entry.poisoned_ledger_epoch.clone());
@@ -977,6 +1018,7 @@ impl HealthState {
                 quantum_safe,
                 since_unix_ms,
                 last_seen_unix_ms,
+                pairing_counter,
                 deadline_unix_ms,
             },
         );

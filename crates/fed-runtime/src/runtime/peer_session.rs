@@ -784,7 +784,7 @@ pub(crate) fn device_class_identity(
 
 /// The deduplication key of the last catalog snapshot a session sent; see
 /// `PeerSession::sent_catalog_key`.
-pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool, bool);
+pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool, bool, bool);
 
 pub(super) struct SentCatalog {
     key: SentCatalogKey,
@@ -1000,6 +1000,7 @@ impl PeerSession {
             .with_federated_peer(peer.public_key)
             .with_release_proof(&self.release_build)
             .with_pairing_counter(self.pairing_counter)
+            .with_phone_management(phone_management::PhoneManagement::for_session(&self))
             .with_approver_offer_session(approver_offer_session.clone())
             .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
@@ -2015,7 +2016,8 @@ impl PeerSession {
         }
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
-        let (_, offer_consent_key, hold_vault, _, offer_own_declared) = catalog_key;
+        let (_, offer_consent_key, hold_vault, _, offer_own_declared, offer_phone_management) =
+            catalog_key;
         let class = authority.device_class;
         let mut static_expose: Vec<_> = authority
             .static_expose
@@ -2106,7 +2108,7 @@ impl PeerSession {
                 });
             crate::consent_key::add_management_operations(&mut body_value, version, rows);
         }
-        if offer_consent_key || offer_own_declared {
+        {
             let version = local
                 .modules
                 .iter()
@@ -2136,6 +2138,7 @@ impl PeerSession {
                     self.negotiated.peer_supports_subscriptions(),
                 );
             }
+            phone_management::project_catalog(&mut body_value, version, offer_phone_management);
         }
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -2310,6 +2313,18 @@ impl PeerSession {
         };
         let verified_management =
             authority.effective_verified && self.negotiated.peer_supports_mgmt();
+        let offer_phone_management = if verified_management
+            && !authority.exposure_indeterminate
+            && authority.device_class == Some(DeviceClass::Phone)
+            && self.release_build.level().carries_mark()
+        {
+            match phone_management::PhoneManagement::for_session(self) {
+                Some(service) => service.admitted().await,
+                None => false,
+            }
+        } else {
+            false
+        };
         (
             authority.catalog_key(local_generation),
             verified_management
@@ -2323,6 +2338,7 @@ impl PeerSession {
                     authority.device_class,
                     declared_operations::OWN_READ,
                 ),
+            offer_phone_management,
         )
     }
 

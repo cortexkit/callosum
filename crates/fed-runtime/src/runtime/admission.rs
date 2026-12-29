@@ -2105,6 +2105,15 @@ impl PeerAdmission {
         }
     }
 
+    pub(crate) fn session_refusal(
+        &self,
+        expected: &DispatchAuthoritySnapshot,
+    ) -> Option<&'static str> {
+        let _local_barrier = self.local_membership.admission_barrier();
+        let local = self.local_membership.gate();
+        Self::session_refusal_locked(&self.lock_state(), &local, expected)
+    }
+
     /// Recheck every authorization predicate at the dispatch linearization
     /// point. The lock is held while the current trust and capability state are
     /// read and while the call is marked running, so a concurrent withdrawal
@@ -2211,6 +2220,7 @@ impl PeerAdmission {
         if let Some(code) = Self::session_refusal_locked(&state, &local, snapshot) {
             return Err(code);
         }
+        let phone_management = super::phone_management::operation(module, surface, name).is_some();
         // Checked against the current publication, after every gate above:
         // a module whose switches are not known yet is never dispatched, and
         // the caller hears that it is not ready rather than not shared, even
@@ -2218,6 +2228,7 @@ impl PeerAdmission {
         if matches!(surface, CallSurfaceKind::Management)
             && state.unavailable_modules.contains(module)
             && !batch_offer
+            && !phone_management
         {
             return Err("fed_not_ready");
         }
@@ -2233,7 +2244,7 @@ impl PeerAdmission {
             .as_ref()
             .and_then(|entry| entry.device_class);
         let level = Self::proof_level_locked(&state);
-        let declaration = (!batch_offer)
+        let declaration = (!batch_offer && !phone_management)
             .then(|| snapshot.declaration_only_fence(peer, module, surface, name))
             .flatten()
             .filter(|fence| fence.permits_peer(class, level));
@@ -2253,6 +2264,8 @@ impl PeerAdmission {
         // phones to have proved their release build before opening.
         let builtin = if batch_offer {
             Some(crate::remote_pairing_batch::class_admits(class))
+        } else if phone_management {
+            Some(class == Some(DeviceClass::Phone) && level.carries_mark())
         } else if crate::consent_key::is_approval_operation(module, surface, name) {
             Some(
                 crate::consent_key::approval_class_admits(class, name)
@@ -2288,7 +2301,7 @@ impl PeerAdmission {
         let operation = crate::device_access::Operation::for_call(surface, module, name);
         if !allowed
             || (!batch_offer && snapshot.exposure_indeterminate)
-            || !Self::grant_unchanged_locked(&state, snapshot, &operation)
+            || (!phone_management && !Self::grant_unchanged_locked(&state, snapshot, &operation))
         {
             let restarting = !batch_offer
                 && Self::restart_offers_locked(&state, level)

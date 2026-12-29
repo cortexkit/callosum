@@ -42,8 +42,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     effect_status_hold::{RunningDispatch, RunningDispatches},
     runtime::{
-        declared_operations as phone_switches, CatalogWatchValue, DispatchAuthoritySnapshot,
-        InboundDispatchGuard, PeerAdmission,
+        declared_operations as phone_switches, phone_management, CatalogWatchValue,
+        DispatchAuthoritySnapshot, InboundDispatchGuard, PeerAdmission,
     },
     store::{AuditEvent, FedStore},
     subc::{PeerDispatchStage, PeerDispatchTimings},
@@ -55,6 +55,7 @@ use crate::store::FaultPoint;
 mod audit_queue;
 mod canonical;
 mod effect_registry;
+mod final_start;
 mod restart_wait;
 
 pub(crate) use audit_queue::AuditJob;
@@ -599,6 +600,12 @@ pub trait LocalDispatch: Send + Sync + 'static {
             && !crate::consent_key::is_approval_operation(module, surface, name)
             && !phone_switches::is_own_declared_operation_call(module, surface, name)
             && !crate::remote_pairing_batch::offer_operation(module, surface, name)
+    }
+
+    /// Only an ordinary peer dispatch has the session and pairing needed by
+    /// the phone-management gate.
+    async fn admits_phone_management(&self) -> bool {
+        false
     }
     /// Execute the (already exposure-checked, canonicalized) body against
     /// the local module. Cancellation of the returned future MUST be safe:
@@ -1792,73 +1799,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         let _ = flushed.await;
     }
 
-    async fn final_start(
-        &self,
-        peer: &Peer,
-        surface: CallSurfaceKind,
-        module: &str,
-        name: &str,
-        snapshot: &DispatchAuthoritySnapshot,
-    ) -> Result<Option<InboundDispatchGuard>, FinalStartRefusal> {
-        #[cfg(test)]
-        {
-            let wait = self
-                .final_start_wait
-                .lock()
-                .expect("final start wait lock poisoned")
-                .take();
-            if let Some(wait) = wait {
-                let _ = wait.entered.send(());
-                let _ = wait.release.await;
-            }
-        }
-        if surface == CallSurfaceKind::Management
-            && name == fed_core::profile::QUANTUM_SAFE_VAULT_OPERATION
-            && !self.quantum_safe
-        {
-            return Err(FinalStartRefusal::link_not_quantum_safe());
-        }
-        if surface == CallSurfaceKind::Management
-            && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
-        {
-            let Some(authority) = self.authority.as_ref().cloned() else {
-                return Ok(None);
-            };
-            let store = Arc::clone(&self.store);
-            let peer = peer.clone();
-            let module = module.to_owned();
-            let name = name.to_owned();
-            let snapshot = snapshot.clone();
-            return crate::blocking::run_blocking("approver vault dispatch fence", move || {
-                let _fence = store
-                    .remote_vault_fence
-                    .lock()
-                    .map_err(|_| FinalStartRefusal::plain("fed_not_exposed"))?;
-                match store.remote_pair_vault_hold(peer.public_key) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Err(FinalStartRefusal::vault_hold()),
-                    Err(_) => return Err(FinalStartRefusal::plain("fed_not_exposed")),
-                }
-                authority
-                    .final_start_checked(&peer, surface, &module, &name, &snapshot)
-                    .map(Some)
-                    .map_err(FinalStartRefusal::plain)
-            })
-            .await
-            .unwrap_or_else(|_| Err(FinalStartRefusal::plain("fed_not_exposed")));
-        }
-        match &self.authority {
-            Some(authority) => authority
-                .final_start_checked(peer, surface, module, name, snapshot)
-                .map(Some)
-                .map_err(FinalStartRefusal::plain),
-            // The legacy constructor remains available for profile-only unit
-            // tests. Runtime-created forwarders always install an authority and
-            // therefore cannot take this compatibility path.
-            None => Ok(None),
-        }
-    }
-
     /// The terminal for a call the final-start fence refused. A route that no
     /// longer permits the call is a definite refusal; a module or grant that
     /// is not settled yet is transient, like the same verdict at the first
@@ -2335,9 +2275,12 @@ impl<D: LocalDispatch> Forwarder<D> {
             canonicalize_framed_management_body(&call.body)
                 .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
         } else {
-            surface
-                .canonicalize(&call.body)
-                .map_err(|message| PreAdmissionRefusal::new("", "fed_bad_call", &message))?
+            surface.canonicalize(&call.body).or_else(|message| {
+                (surface_kind == CallSurfaceKind::Management)
+                    .then(|| phone_management::malformed_call(&call.module, &call.body))
+                    .flatten()
+                    .ok_or_else(|| PreAdmissionRefusal::new("", "fed_bad_call", &message))
+            })?
         };
         if matches!(
             canonical.name.as_str(),
@@ -2370,6 +2313,24 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .map_err(|code| {
                 PreAdmissionRefusal::new(&canonical.name, code, "invalid batch offer parameters")
             })?;
+        }
+        let phone_operation =
+            phone_management::operation(&call.module, surface_kind, &canonical.name);
+        if phone_operation.is_some() {
+            if let Some(code) = self
+                .authority
+                .as_ref()
+                .and_then(|authority| authority.session_refusal(&call.authority_snapshot))
+                .filter(|code| {
+                    *code != "fed_admission_fenced" || call.authority_snapshot.effective_verified
+                })
+            {
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    code,
+                    "serving session no longer admits calls",
+                ));
+            }
         }
         if !self
             .dispatch
@@ -2440,6 +2401,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         if matches!(surface_kind, CallSurfaceKind::Management)
             && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&canonical.name.as_str())
             && !batch_offer
+            && phone_operation.is_none()
             && call.authority_snapshot.module_unavailable(&call.module)
         {
             return Err(PreAdmissionRefusal::new(
@@ -2628,6 +2590,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         if is_watch
             || (batch_offer && canonical.name == crate::remote_pairing_batch::OFFER_WATCH)
             || (approval_call && canonical.name == crate::presence::WATCH)
+            || phone_operation == Some(phone_management::Operation::Watch)
         {
             // A watch is never a unary call, whatever this session negotiated:
             // it is held open only as a subscription (fed-wire §8.1, §8.9).

@@ -2862,12 +2862,13 @@ impl ConnectionManager {
             prepared.ours,
             self.runtime.shared.catalog_credit_pool.clone(),
         );
-        driver.observe_last_seen(
-            self.runtime
-                .shared
-                .health
-                .last_seen_observer_for_peer(peer.public_key, &peer.name),
-        );
+        let pairing_counter = prepared.remote_pairing_generation;
+        let last_seen = self
+            .runtime
+            .shared
+            .health
+            .last_seen_for_pairing(peer.public_key, pairing_counter);
+        driver.observe_last_seen(Arc::clone(&last_seen));
         let last_heard = just_heard();
         driver.observe_last_heard(Arc::clone(&last_heard));
         let rotate = driver.rekey_trigger();
@@ -3234,11 +3235,12 @@ impl ConnectionManager {
             admission_generation,
             session_fence,
         );
-        self.runtime.shared.health.set_established_for_peer(
+        self.runtime.shared.health.set_established_for_pairing(
             peer.public_key,
             &peer.name,
             carrier,
             negotiated.quantum_safe,
+            (pairing_counter, last_seen),
         );
 
         self.backoff = DIAL_BACKOFF_INITIAL;
