@@ -566,6 +566,8 @@ where
     }
 }
 
+type RemovalViewObserver = Arc<dyn Fn(&RemovalView) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Cloud {
     pub(crate) watch: Arc<crate::management_watch::ApprovalsHub>,
@@ -574,6 +576,7 @@ pub struct Cloud {
     control: String,
     device: Arc<DeviceKeypair>,
     renewal: Arc<crate::rdv_renew::Renewal>,
+    removal_view_observer: Option<RemovalViewObserver>,
 }
 impl Cloud {
     pub fn new(
@@ -588,7 +591,17 @@ impl Cloud {
             secrets,
             control,
             renewal,
+            removal_view_observer: None,
         }
+    }
+
+    /// Observe validated removal views from the existing card read, including settled rows.
+    pub fn with_removal_view_observer(
+        mut self,
+        observe: impl Fn(&RemovalView) + Send + Sync + 'static,
+    ) -> Self {
+        self.removal_view_observer = Some(Arc::new(observe));
+        self
     }
 }
 

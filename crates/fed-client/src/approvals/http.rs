@@ -27,7 +27,7 @@ const REQUEST_LIMIT: Duration = Duration::from_secs(30);
 const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
 const REPEAT_AFTER: Duration = Duration::from_secs(1);
 const REPEAT_LIMIT: Duration = Duration::from_secs(14);
-const OTHER_REMOVAL_PATH: &str = "/v1/device/removals/other";
+pub(super) const OTHER_REMOVAL_PATH: &str = "/v1/device/removals/other";
 // Fifty cards of about 1.3 KiB, each with a name of up to 256 bytes that JSON may escape.
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
@@ -191,7 +191,7 @@ impl Route {
     }
 }
 
-fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalError> {
+pub(super) fn refusal_fields(status: u16, body: &Value) -> Option<(&str, Option<u64>)> {
     let body = body.as_object()?;
     let error = body.get("error")?.as_str()?;
     if let Some(message) = body.get("message") {
@@ -207,6 +207,11 @@ fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalErro
     if body.len() != members || retryable != retry_after_s.is_some() {
         return None;
     }
+    Some((error, retry_after_s))
+}
+
+fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalError> {
+    let (error, retry_after_s) = refusal_fields(status, body)?;
     match (status, error) {
         // `revoked` also answers a token that was only replaced by a newer one.
         (401, "device_token_expired" | "revoked") if route.takes_a_token() => {
@@ -289,19 +294,23 @@ pub(super) struct Http {
     control_url: String,
 }
 
+pub(super) fn single_attempt_client() -> Result<Client, ApprovalError> {
+    http_client_builder()
+        .timeout(REQUEST_LIMIT)
+        .redirect(reqwest::redirect::Policy::none())
+        // A caller that sends again needs a new connection, not a stream on the same
+        // dead HTTP/2 connection.
+        .http1_only()
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| ApprovalError::Transport)
+}
+
 impl Http {
     pub(super) fn new(config: &RendezvousConfig) -> Result<Self, ApprovalError> {
         device_route_url(&config.control_url, "/").ok_or(ApprovalError::InvalidControlUrl)?;
-        let builder = http_client_builder()
-            .timeout(REQUEST_LIMIT)
-            .redirect(reqwest::redirect::Policy::none())
-            // A signed request that got no answer is sent once more. It needs a new connection
-            // for that: over HTTP/2, which another crate of the app can switch on in reqwest,
-            // both would share the same dead one.
-            .http1_only()
-            .retry(reqwest::retry::never());
         Ok(Self {
-            client: builder.build().map_err(|_| ApprovalError::Transport)?,
+            client: single_attempt_client()?,
             control_url: config.control_url.clone(),
         })
     }
@@ -381,13 +390,7 @@ impl Http {
 
     fn other_removal_request(&self, bearer: &str, body: &[u8]) -> Result<Request, ApprovalError> {
         let url = self.url(OTHER_REMOVAL_PATH)?;
-        build(
-            self.client
-                .post(url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(body.to_vec()),
-            bearer,
-        )
+        build(json_bytes(self.client.post(url), body), bearer)
     }
 
     /// Ask for the challenge of this device's own removal. It takes no device token, so an
@@ -495,18 +498,7 @@ impl Http {
             .headers()
             .get(header::DATE)
             .and_then(|value| http_date_ms(value.to_str().ok()?));
-        let mut raw = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| ApprovalError::Transport)?
-        {
-            if chunk.len() > MAX_REPLY_BYTES - raw.len() {
-                return Err(ApprovalError::InvalidReply);
-            }
-            raw.extend_from_slice(&chunk);
-        }
-        let value = fed_core::strict_json::parse(&raw).map_err(|_| ApprovalError::InvalidReply)?;
+        let value = read_json(&mut response).await?;
         if status != 200 {
             return Err(route.refusal(status, &value));
         }
@@ -522,6 +514,27 @@ impl Http {
             removal_headers,
         })
     }
+}
+
+pub(super) async fn read_json(response: &mut reqwest::Response) -> Result<Value, ApprovalError> {
+    let mut raw = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ApprovalError::Transport)?
+    {
+        if chunk.len() > MAX_REPLY_BYTES - raw.len() {
+            return Err(ApprovalError::InvalidReply);
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    fed_core::strict_json::parse(&raw).map_err(|_| ApprovalError::InvalidReply)
+}
+
+pub(super) fn json_bytes(request: RequestBuilder, body: &[u8]) -> RequestBuilder {
+    request
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
 }
 
 fn build(request: RequestBuilder, bearer: &str) -> Result<Request, ApprovalError> {

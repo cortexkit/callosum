@@ -943,6 +943,40 @@ impl RemovalChallenge {
         self.transcript_for(action)
     }
 
+    /// The line to authorize a fresh removal of another device, before a card exists.
+    pub fn build_other(
+        &self,
+        account: &str,
+        target_x25519: &str,
+        target_ed25519: &str,
+        actor: &str,
+        actor_key_id: &str,
+    ) -> Result<bytes::Transcript, String> {
+        require(
+            self.account == account
+                && self.target_roster == "rendezvous"
+                && self.target_device_id == target_x25519
+                && self.x25519_pubkey_hex.as_deref() == Some(target_x25519)
+                && self.ed25519_pubkey_hex == target_ed25519
+                && self.kind == "revoke"
+                && self.action == "authorize"
+                && self.removal_version == "1"
+                && self.actor_roster == "rendezvous"
+                && self.actor_device_id == actor
+                && self.actor_device_id != self.target_device_id
+                && self.actor_key_id == actor_key_id,
+        )?;
+        checked_code(
+            "rendezvous",
+            target_x25519,
+            target_ed25519,
+            Some(target_x25519),
+            None,
+            &self.target_approval_fingerprint,
+        )?;
+        self.transcript_for("authorize")
+    }
+
     /// The line with which a device removes itself, signed by its device key. Every member of
     /// the challenge must name this device as both the target and the one who asks.
     pub fn build_self(
