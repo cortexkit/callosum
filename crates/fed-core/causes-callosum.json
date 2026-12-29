@@ -993,14 +993,18 @@
     {
       "code": "choose_computer_hub",
       "as": "sentence",
-      "about": "Asked when changing the hub for a person's computers. Yes makes the named target computer the hub or stops using a hub, depending on choice.",
+      "about": "Asked when changing a computer's hub. Set and clear concern all the person's computers. Rejoin makes only this computer use the other computer's hub; leave makes only this computer use its own hub. The unnamed variants do not supply a target name.",
       "values": [
         {
           "name": "choice",
           "type": "choice",
           "options": [
             "set",
-            "clear"
+            "clear",
+            "rejoin",
+            "rejoin_unnamed",
+            "leave",
+            "leave_unnamed"
           ]
         },
         {

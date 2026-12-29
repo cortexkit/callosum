@@ -347,15 +347,127 @@ where
             return crate::sharing::error("fed_target_unavailable", "could not read hub target")
         }
     };
-    if !runtime.access_settings().confirm_hub_change {
-        return runtime.hub_commit(target).await;
-    }
-    let summary = hub_question(target.fingerprint.as_ref().map(|_| target.name.as_str()));
-    let answer = crate::sharing::direct_confirmation(confirm(summary).await);
-    if let Err(refusal) = answer {
-        return crate::trust_confirmation::refused(&refusal, "The hub is unchanged.");
+    let question = HubQuestion::Ordinary {
+        ask: runtime.access_settings().confirm_hub_change,
+        name: target.fingerprint.as_ref().map(|_| target.name.as_str()),
+    };
+    if let Err(refusal) = question.confirm(confirm, "The hub is unchanged.").await {
+        return refusal;
     }
     runtime.hub_commit(target).await
+}
+
+/// A selection made without a daemon answer must not count as a fresh yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubConfirmation {
+    AnsweredYes,
+    WithoutAnswer,
+}
+
+pub(crate) enum HubQuestion<'a> {
+    Ordinary {
+        ask: bool,
+        name: Option<&'a str>,
+    },
+    #[allow(dead_code, reason = "the rejoin workflow will ask this question")]
+    Rejoin {
+        paired_name: Option<&'a str>,
+        name_withheld: bool,
+    },
+    #[allow(dead_code, reason = "the leave workflow will ask this question")]
+    Leave {
+        paired_name: Option<&'a str>,
+        name_withheld: bool,
+    },
+}
+
+impl HubQuestion<'_> {
+    pub(crate) fn summary(&self) -> Option<crate::trust_confirmation::Question> {
+        match *self {
+            Self::Ordinary { ask, name } => ask.then(|| hub_question(name)),
+            Self::Rejoin {
+                paired_name,
+                name_withheld,
+            } => Some(paired_hub_question(false, paired_name, name_withheld)),
+            Self::Leave {
+                paired_name,
+                name_withheld,
+            } => Some(paired_hub_question(true, paired_name, name_withheld)),
+        }
+    }
+
+    pub(crate) async fn confirm<F, Fut>(
+        self,
+        confirm: F,
+        unchanged: &str,
+    ) -> Result<HubConfirmation, HandlerOutcome>
+    where
+        F: FnOnce(crate::trust_confirmation::Question) -> Fut,
+        Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        let Some(summary) = self.summary() else {
+            return Ok(HubConfirmation::WithoutAnswer);
+        };
+        let answer = confirm(summary).await;
+        if answer.is_ok() {
+            return Ok(HubConfirmation::AnsweredYes);
+        }
+        // Only ordinary changes accept the Direct app's own confirmation on a platform
+        // without a prompt. Rejoining or leaving requires an answer to its own question.
+        let answer = if matches!(self, Self::Ordinary { .. }) {
+            crate::sharing::direct_confirmation(answer)
+        } else {
+            answer
+        };
+        answer
+            .map(|()| HubConfirmation::WithoutAnswer)
+            .map_err(|refusal| crate::trust_confirmation::refused(&refusal, unchanged))
+    }
+}
+
+fn paired_hub_question(
+    leaving: bool,
+    paired_name: Option<&str>,
+    name_withheld: bool,
+) -> crate::trust_confirmation::Question {
+    use crate::trust_confirmation::{fit_prompt, Question};
+    use cortexkit_causes::Value as Word;
+
+    // The target may have a display name from discovery even when the pairing has no
+    // usable name. Only the name verified with the pairing belongs in this question.
+    let name = paired_name
+        .filter(|_| !name_withheld)
+        .map(fed_core::pairing::display_safe)
+        .filter(|name| !name.is_empty());
+    const KIND: &str = "choose_computer_hub";
+    match (leaving, name) {
+        (false, Some(name)) => fit_prompt(&[&name], |names| {
+            let name = &names[0];
+            Question::new(
+                KIND,
+                format!("Make this computer use \"{name}\" as its hub? Your other computers don't change."),
+                [("choice", Word::choice("rejoin")), ("target", Word::name(name))],
+            )
+        }),
+        (false, None) => Question::new(
+            KIND,
+            "Make this computer use the other computer as its hub? Your other computers don't change.",
+            [("choice", Word::choice("rejoin_unnamed"))],
+        ),
+        (true, Some(name)) => fit_prompt(&[&name], |names| {
+            let name = &names[0];
+            Question::new(
+                KIND,
+                format!("Stop joining \"{name}\" and use this computer's own hub again? Your other computers don't change."),
+                [("choice", Word::choice("leave")), ("target", Word::name(name))],
+            )
+        }),
+        (true, None) => Question::new(
+            KIND,
+            "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.",
+            [("choice", Word::choice("leave_unnamed"))],
+        ),
+    }
 }
 
 pub(crate) fn hub_question(name: Option<&str>) -> crate::trust_confirmation::Question {

@@ -98,9 +98,9 @@ pub static PHRASES: &[Phrase] = &[
             Spec::choice("computers", &["no", "yes"]),
         ]),
     Phrase::new("choose_computer_hub", "sentence",
-        "Asked when changing the hub for a person's computers. Yes makes the named target computer the hub or stops using a hub, depending on choice.")
+        "Asked when changing a computer's hub. Set and clear concern all the person's computers. Rejoin makes only this computer use the other computer's hub; leave makes only this computer use its own hub. The unnamed variants do not supply a target name.")
         .with_values(&[
-            Spec::choice("choice", &["set", "clear"]),
+            Spec::choice("choice", &["set", "clear", "rejoin", "rejoin_unnamed", "leave", "leave_unnamed"]),
             Spec::new("target", ValueType::Name).optional(),
         ]),
     Phrase::new("confirm_pairing_with_other_computer", "sentence",

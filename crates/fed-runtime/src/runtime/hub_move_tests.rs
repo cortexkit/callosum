@@ -406,19 +406,21 @@ async fn hub_move_without_agents_and_projects_asks_and_saves_nothing() {
     assert_done(rig.yes(rig.to_self()).await);
 }
 
-/// The setting is the only way around the question. A first choice on a computer
-/// without paired ones goes without it in `callosum.hub_set`, but not here.
+/// A first choice on a computer without paired ones still asks here. The setting
+/// can skip a later question but does not answer one already opened.
 #[tokio::test]
-async fn hub_move_goes_without_a_question_only_by_the_setting() {
+async fn hub_move_honors_the_setting_and_the_direct_fallback() {
     let rig = Rig::new("hub-move-setting");
     rig.store().roster_delete(rig.peer).unwrap();
     assert!(rig.f.runtime.hub_can_set_self_unconfirmed().unwrap());
+    let fixture = &rig.f;
     let declined = rig
         .ask(rig.to_self(), |question| async move {
             assert_eq!(
                 question.english(),
                 "Make \"Workshop\" the hub for all your computers?"
             );
+            fixture.apply_settings(json!({"devices": {"confirm_hub_change": false}}));
             Err(OperatorConfirmError::Declined)
         })
         .await;
@@ -426,8 +428,6 @@ async fn hub_move_goes_without_a_question_only_by_the_setting() {
     rig.holds.assert_calls(&[], "declined");
     assert_eq!(rig.choice(), None);
 
-    rig.f
-        .apply_settings(json!({"devices": {"confirm_hub_change": false}}));
     let mut changes = rig.store().management_signals.subscribe_hub();
     let silent = |_| async { panic!("the setting switched the question off") };
     assert_done(rig.ask(rig.to_self(), silent).await);
@@ -443,6 +443,16 @@ async fn hub_move_goes_without_a_question_only_by_the_setting() {
     rig.holds.assert_calls(&["hub.admit_move"], "already main");
     assert_eq!(rig.choice(), chosen);
     assert!(!changes.has_changed().unwrap());
+
+    rig.choose(Some(OTHER));
+    assert_done(
+        rig.ask(rig.to_self(), |_| async {
+            Err(OperatorConfirmError::PresenceUnsupportedPlatform)
+        })
+        .await,
+    );
+    assert_eq!(rig.holds.methods(), ["hub.admit_move", "hub.admit_move"]);
+    assert_eq!(rig.choice().unwrap().fingerprint, Some(rig.own()));
 }
 
 /// Whatever the person was shown must still be true when the choice is written, both
