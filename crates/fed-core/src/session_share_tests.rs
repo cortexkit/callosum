@@ -1148,8 +1148,15 @@ mod share {
     }
 
     #[tokio::test]
-    async fn share_hello_ignores_key_record_and_key_record_seen_in_both_noise_directions() {
-        let mut hello = share_hello_doc();
+    async fn share_hello_never_reads_identity_fields() {
+        let announce = HelloAnnouncement {
+            hub_detached: true,
+            ..Default::default()
+        };
+        let mut hello: Value =
+            serde_json::from_slice(&encode_share_hello(&phone_params(), &announce)).unwrap();
+        assert!(hello.get("hub_detached").is_none());
+        hello["hub_detached"] = json!(true);
         hello["key_record"] = json!({"not":"an identity record"});
         hello["key_record_seen"] = json!(false);
         let header = serde_json::to_vec(&hello).unwrap();
@@ -1157,7 +1164,7 @@ mod share {
         assert_eq!(
             received.peer_announcement,
             HelloAnnouncement::default(),
-            "share hello must not interpret recovery identity facts"
+            "share hello must not interpret identity facts"
         );
         assert!(
             matches!(

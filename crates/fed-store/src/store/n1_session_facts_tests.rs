@@ -81,6 +81,7 @@ mod tests {
             key_record: record,
             key_record_seen: None,
             hub: None,
+            hub_detached: false,
         }
     }
 
@@ -442,6 +443,7 @@ mod tests {
             key_record: Some(record(&[(SEAL, SEAL_A, 3)])),
             key_record_seen: None,
             hub: None,
+            hub_detached: false,
         };
         assert_eq!(
             store
@@ -660,6 +662,7 @@ mod tests {
                         key_record: Some(record(&[(SEAL, SEAL_A, 1)])),
                         key_record_seen: None,
                         hub: None,
+                        hub_detached: false,
                     },
                     now_ms(),
                 )

@@ -2,6 +2,11 @@ use super::*;
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 use serde_json::{json, Value};
 
+#[cfg(test)]
+mod released_hello {
+    include!("released_hub_hello_tests.rs");
+}
+
 #[tokio::test]
 async fn conflicting_hub_hello_does_not_rotate_sessions_or_latch_the_peer_pin() {
     let remote = DeviceKeypair::generate().unwrap().public();
@@ -162,6 +167,7 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
             .local_announcement()
             .await
             .unwrap();
+        assert!(!announce.hub_detached);
         if class == Some(DeviceClass::Computer) {
             assert_eq!(announce.hub, node.shared.store.hub_read().unwrap());
             assert!(announce.hub.unwrap().pin.is_some());
@@ -197,9 +203,114 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
                 "noncomputer class {class:?} must not receive hub state"
             );
         }
+        let retained = node.shared.store.hub_read().unwrap();
+        detach_for_hello_test(&node);
+        let announce = manager
+            .preparation_context()
+            .local_announcement()
+            .await
+            .unwrap();
+        assert!(announce.hub.is_none(), "detachment announces no hub or pin");
+        assert_eq!(announce.hub_detached, class == Some(DeviceClass::Computer));
+        assert_eq!(node.shared.store.hub_read().unwrap(), retained);
         drop(manager);
         node.stop();
     }
+}
+
+fn detach_for_hello_test(node: &Node) {
+    rusqlite::Connection::open(store_path(&node.root))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+             VALUES (1, '007', 1)",
+        )
+        .unwrap();
+    assert!(node
+        .shared
+        .store
+        .hub_update_local_pin(
+            &node.keypair.public().fingerprint(),
+            Some(HubPin {
+                spki_sha256: "cd".repeat(32),
+                leaf_port: 7422,
+            }),
+        )
+        .unwrap());
+}
+
+#[tokio::test]
+async fn released_peer_keeps_its_choice_when_it_reads_the_detached_hello() {
+    let remote_keypair = DeviceKeypair::generate().unwrap();
+    let remote = remote_keypair.public();
+    let mut sender = node("detached-hello-sender", Some(ID_LOCAL), &[(remote, None)]);
+    sender.set_class(remote, DeviceClass::Computer);
+    let sender_keypair = Arc::clone(&sender.keypair);
+    let sender_key = sender_keypair.public();
+    let own = sender_key.fingerprint();
+    let peer = node(
+        "detached-hello-released-peer",
+        Some(ID_X),
+        &[(sender_key, None)],
+    );
+    peer.set_class(sender_key, DeviceClass::Computer);
+    let mut peer_db = rusqlite::Connection::open(store_path(&peer.root)).unwrap();
+    let mut merge = |bytes: &[u8]| {
+        let incoming = released_hello::announcement(bytes).unwrap();
+        let tx = peer_db.transaction().unwrap();
+        released_hello::merge(&tx, sender_key, incoming.as_ref()).unwrap();
+        tx.commit().unwrap();
+        incoming
+    };
+    let manager = sender.manager_for(remote);
+    let capture = || async {
+        let (send, read) = tokio::sync::oneshot::channel();
+        let (prepared, _) = session(
+            &manager,
+            &sender_keypair,
+            &remote_keypair,
+            RemoteHello::Capture(send),
+        )
+        .await;
+        assert!(prepared);
+        read.await.unwrap()
+    };
+    let local_store = &sender.shared.store;
+    local_store.hub_set(Some(&own), &own, None).unwrap();
+    let ordinary = capture().await;
+    let mut nested: Value = serde_json::from_slice(&ordinary).unwrap();
+    assert!(nested.get("hub_detached").is_none());
+    nested["hub"]["hub_detached"] = json!(true);
+    assert_eq!(
+        released_hello::announcement(&serde_json::to_vec(&nested).unwrap()),
+        Err("fed_limits_unsupported"),
+        "the released reader would refuse a marker inside hub"
+    );
+    let before = merge(&ordinary).unwrap();
+    assert_eq!(peer.shared.store.hub_read().unwrap(), Some(before.clone()));
+    assert_eq!(peer.shared.store.hub_joined().unwrap(), vec![sender_key]);
+
+    local_store
+        .hub_set(Some(&remote.fingerprint()), &own, None)
+        .unwrap();
+    let retained = local_store.hub_read().unwrap().unwrap();
+    let would_move_peer = capture().await;
+    detach_for_hello_test(&sender);
+
+    let detached = capture().await;
+    let doc: Value = serde_json::from_slice(&detached).unwrap();
+    assert_eq!(doc.get("hub_detached"), Some(&json!(true)));
+    assert!(doc.get("hub").is_none());
+    assert!(merge(&detached).is_none());
+    assert_eq!(peer.shared.store.hub_read().unwrap(), Some(before));
+    assert_eq!(peer.shared.store.hub_joined().unwrap(), vec![sender_key]);
+
+    // The same peer would follow the retained choice had that hello been sent.
+    merge(&would_move_peer).unwrap();
+    assert_eq!(peer.shared.store.hub_read().unwrap(), Some(retained));
+    drop(manager);
+    sender.stop();
+    peer.stop();
 }
 
 fn name_hub_computers(node: &Node, computers: &[(PublicKey, &str)]) {

@@ -371,6 +371,8 @@
         Announce(HelloAnnouncement),
         /// A raw header, sent as is: how an out-of-bounds value reaches us.
         Raw(Vec<u8>),
+        /// Answer with an ordinary hello and preserve the original header bytes we read.
+        Capture(tokio::sync::oneshot::Sender<Vec<u8>>),
     }
     /// Run one real `prepare_session` on `manager` against `remote`. Returns
     /// whether the local side prepared the session, and what the remote read
@@ -420,6 +422,25 @@
                     let _ = decided_rx.await;
                     None
                 }
+                RemoteHello::Capture(capture) => {
+                    // This responder makes no second key exchange offer. The
+                    // dialer can then send its ordinary hello under the current keys.
+                    let header = fed_core::session::encode_hello(
+                        &remote_params(),
+                        &HelloAnnouncement::default(),
+                    );
+                    remote_noise
+                        .send_all(&mut b, &encode_frame(&header, &[]).unwrap())
+                        .await
+                        .unwrap();
+                    let mut frame = Vec::new();
+                    remote_noise.recv_chunk(&mut b, &mut frame).await.unwrap();
+                    let len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+                    assert_eq!(&frame[4 + len..], &[0; 4], "hello has no body");
+                    capture.send(frame[4..4 + len].to_vec()).unwrap();
+                    let _ = decided_rx.await;
+                    None
+                }
             }
         };
         let local_side = async move {
@@ -444,6 +465,7 @@
             key_record,
             key_record_seen: seen,
             hub: None,
+            hub_detached: false,
         }
     }
     // -----------------------------------------------------------------------
