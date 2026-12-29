@@ -104,42 +104,49 @@ impl LeaveTeardown {
         pairing: u64,
         handle: SessionHandle,
     ) -> LeaveSession {
-        let handle = Arc::new(handle);
-        let mut peers = lock(&self.peers);
-        let peer = peers.entry(key).or_default();
-        if peer
-            .hold
-            .as_ref()
-            .is_some_and(|hold| hold.pairing == pairing && !hold.draining)
-        {
-            // Binding can have started just before the retirement fenced admission.
-            handle.fence();
-        }
-        peer.sessions.push((pairing, Arc::downgrade(&handle)));
-        LeaveSession {
+        let session = LeaveSession {
             teardown: Arc::clone(self),
             key,
-            handle,
+            handle: Arc::new(handle),
+        };
+        let Ok(mut peers) = self.peers.lock() else {
+            session.handle.fence();
+            return session;
+        };
+        let peer = peers.entry(key).or_default();
+        if peer.hold.as_ref().is_some_and(|hold| {
+            hold.pairing == pairing && (!hold.draining || Instant::now() >= hold.deadline)
+        }) {
+            // Binding can have started before the fence and finished after the deadline.
+            session.handle.fence();
         }
+        peer.sessions
+            .push((pairing, Arc::downgrade(&session.handle)));
+        session
     }
 
     pub(super) fn fenced(&self, key: PublicKey) -> bool {
-        lock(&self.peers)
-            .get(&key)
-            .is_some_and(|peer| peer.hold.is_some())
+        match self.peers.lock() {
+            Ok(peers) => peers.get(&key).is_some_and(|peer| peer.hold.is_some()),
+            Err(_) => true,
+        }
     }
 
     /// Only the missing-row path uses this predicate. Suspension, account
     /// removal, replacement and shutdown keep their ordinary close paths.
     pub(super) fn defers_missing_row(&self, key: PublicKey) -> bool {
-        lock(&self.peers)
-            .get(&key)
-            .and_then(|peer| peer.hold.as_ref())
-            .is_some_and(|hold| hold.draining && Instant::now() < hold.deadline)
+        self.peers.lock().is_ok_and(|peers| {
+            peers
+                .get(&key)
+                .and_then(|peer| peer.hold.as_ref())
+                .is_some_and(|hold| hold.draining && Instant::now() < hold.deadline)
+        })
     }
 
     pub(super) fn retirement_published(&self, key: PublicKey) {
-        let mut peers = lock(&self.peers);
+        let Ok(mut peers) = self.peers.lock() else {
+            return;
+        };
         if let Some(peer) = peers.get_mut(&key) {
             if let Some(hold) = &mut peer.hold {
                 hold.published = true;
@@ -151,7 +158,9 @@ impl LeaveTeardown {
     /// A new pairing, not a new session or an authority edit of the same
     /// row, is what can replace an unresolved retirement's admission fence.
     pub(super) fn newer_pairing(&self, key: PublicKey, pairing: u64) {
-        let mut peers = lock(&self.peers);
+        let Ok(mut peers) = self.peers.lock() else {
+            return;
+        };
         if let Some(peer) = peers.get_mut(&key) {
             if let Some(old) = peer.hold.take_if(|hold| hold.pairing < pairing) {
                 for handle in sessions(peer, old.pairing) {
@@ -165,26 +174,32 @@ impl LeaveTeardown {
     #[cfg(test)]
     fn release(&self, store: &FedStore, key: PublicKey, id: &Arc<()>, expired: bool) {
         let (committed, deadline, sessions) = {
-            let mut peers = lock(&self.peers);
+            let (mut peers, poisoned) = match self.peers.lock() {
+                Ok(peers) => (peers, false),
+                // Known handles can still be cut off; the map can no longer
+                // authorize a goodbye that claims the pairing is retired.
+                Err(error) => (error.into_inner(), true),
+            };
             let Some(peer) = peers.get_mut(&key) else {
                 return;
             };
             let Some(hold) = peer.hold.as_mut().filter(|hold| Arc::ptr_eq(&hold.id, id)) else {
                 return;
             };
-            // Expiry is not proof of commit or rollback. The eventual store
-            // result still determines whether a goodbye can be sent.
-            if !hold.draining || (expired && !hold.committed) {
+            if !hold.draining && !poisoned {
                 return;
             }
+            // The deadline ends the transport, not the transaction. Until
+            // the store gives a result, keep the admission fence in place.
             hold.draining = false;
-            let (committed, deadline, pairing) = (hold.committed, hold.deadline, hold.pairing);
+            let (committed, deadline, pairing) =
+                (hold.committed && !poisoned, hold.deadline, hold.pairing);
             let handles = sessions(peer, pairing);
             prune(&mut peers, key);
             (committed, deadline, handles)
         };
         for handle in sessions {
-            if !committed || Instant::now() >= deadline {
+            if expired || !committed || Instant::now() >= deadline {
                 handle.fence();
             } else {
                 tokio::spawn(async move {
@@ -196,9 +211,14 @@ impl LeaveTeardown {
                 });
             }
         }
-        store.management_signals.notify_device_configuration();
-        store.management_signals.pairing_changed();
+        signal_retirement(store);
     }
+}
+
+#[cfg(test)]
+fn signal_retirement(store: &FedStore) {
+    store.management_signals.notify_device_configuration();
+    store.management_signals.pairing_changed();
 }
 
 // The dispatcher owns the store result and the terminal write; a timer alone
@@ -206,17 +226,25 @@ impl LeaveTeardown {
 #[cfg(test)]
 impl LeaveHold {
     pub(crate) fn committed(&self) {
-        {
+        let was_draining = {
             let mut peers = lock(&self.teardown.peers);
-            if let Some(hold) = peers
+            let Some(hold) = peers
                 .get_mut(&self.key)
                 .and_then(|peer| peer.hold.as_mut())
-                .filter(|hold| hold.draining && !hold.committed && Arc::ptr_eq(&hold.id, &self.id))
-            {
-                hold.committed = true;
-            }
-        }
-        if !self.teardown.defers_missing_row(self.key) {
+                .filter(|hold| !hold.committed && Arc::ptr_eq(&hold.id, &self.id))
+            else {
+                return;
+            };
+            hold.committed = true;
+            let was_draining = hold.draining;
+            prune(&mut peers, self.key);
+            was_draining
+        };
+        if !was_draining {
+            // A timer may already have cut the transport while the commit
+            // was pending. Readers need a fresh signal for the durable change.
+            signal_retirement(&self.store);
+        } else if !self.teardown.defers_missing_row(self.key) {
             self.teardown.release(&self.store, self.key, &self.id, true);
         }
     }
@@ -227,13 +255,21 @@ impl LeaveHold {
             if let Some(hold) = peer
                 .hold
                 .as_mut()
-                .filter(|hold| hold.draining && !hold.committed && Arc::ptr_eq(&hold.id, &self.id))
+                .filter(|hold| !hold.committed && Arc::ptr_eq(&hold.id, &self.id))
             {
                 self.rolled_back = true;
+                let expired_pairing =
+                    (hold.draining && Instant::now() >= hold.deadline).then_some(hold.pairing);
                 if self.prior_unknown {
                     hold.draining = false;
                 } else {
                     peer.hold = None;
+                }
+                if let Some(pairing) = expired_pairing {
+                    // The rollback may beat the timer to the lock after the deadline.
+                    for handle in sessions(peer, pairing) {
+                        handle.fence();
+                    }
                 }
             }
         }
@@ -289,4 +325,37 @@ fn sessions(peer: &Peer, pairing: u64) -> Vec<Arc<SessionHandle>> {
         .filter(|(counter, _)| *counter == pairing)
         .filter_map(|(_, handle)| handle.upgrade())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_leave_hold_poison_fences_admission_and_stops_deferral() {
+        let teardown = LeaveTeardown::default();
+        let held = PublicKey::from_hex(&"11".repeat(32)).unwrap();
+        let other = PublicKey::from_hex(&"22".repeat(32)).unwrap();
+        teardown.peers.lock().unwrap().entry(held).or_default().hold = Some(Hold {
+            id: Arc::new(()),
+            pairing: 1,
+            deadline: Instant::now() + BYE_WRITE_TIMEOUT,
+            committed: false,
+            draining: true,
+            published: false,
+        });
+        assert!(teardown.defers_missing_row(held));
+        assert!(!teardown.fenced(other));
+
+        assert!(std::panic::catch_unwind(|| {
+            let _guard = teardown.peers.lock().unwrap();
+            panic!("poison the leave authority");
+        })
+        .is_err());
+        assert!(
+            teardown.fenced(other),
+            "absence in a poisoned map grants nothing"
+        );
+        assert!(!teardown.defers_missing_row(held));
+    }
 }

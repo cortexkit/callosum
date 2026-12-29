@@ -134,6 +134,60 @@ async fn phone_leave_hold_timeout_ends_every_retired_transport_only() {
 }
 
 #[tokio::test]
+async fn phone_leave_hold_expiry_precedes_definite_commit_or_rollback() {
+    for committed in [false, true] {
+        let fixture = PageFixture::new().await;
+        let late = phone_harness().await;
+        let admission = runtime_admission(&fixture.peer);
+        let key = fixture.peer.harness.peer_public;
+        let teardown = &fixture.peer.session.shared.roster.leave_teardown;
+        let pairing = fixture.peer.session.pairing_counter.unwrap();
+        let transport = teardown.register(key, pairing, fixture.peer.harness.handle.clone());
+        let phone = phone_management::PhoneManagement::for_session(&fixture.peer.session).unwrap();
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let bound = fed_core::session::BYE_WRITE_TIMEOUT;
+        let hold = phone.begin_leave_hold();
+        assert!(teardown.defers_missing_row(key));
+        tokio::time::advance(bound).await;
+        let late_transport = teardown.register(key, pairing, late.handle.clone());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !fixture.peer.harness.handle.is_closed() || !late.handle.is_closed() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the expired hold did not fence the old and late transports before the outcome");
+        assert!(
+            started.elapsed() <= bound + Duration::from_millis(20),
+            "the old and late transports closed after the goodbye bound"
+        );
+        assert!(!teardown.defers_missing_row(key));
+        assert!(!admission.new_session_allowed());
+
+        if committed {
+            hold.committed();
+            drop(hold);
+            assert!(
+                teardown.fenced(key),
+                "retirement has not been published yet"
+            );
+            teardown.retirement_published(key);
+            drop((transport, late_transport));
+            assert!(
+                !teardown.fenced(key),
+                "confirmed retirement can finish cleanup"
+            );
+        } else {
+            hold.rollback();
+            assert!(admission.new_session_allowed());
+            assert!(fixture.peer.harness.handle.is_closed());
+        }
+        tokio::time::resume();
+    }
+}
+
+#[tokio::test]
 async fn phone_leave_hold_rollback_and_unknown_do_not_restore_independent_authority() {
     let fixture = PageFixture::new().await;
     let shared = &fixture.peer.session.shared;
