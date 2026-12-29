@@ -43,6 +43,8 @@ mod membership_tests;
 mod publish_tests;
 #[path = "reading_tests.rs"]
 mod reading_tests;
+#[path = "recovery_ack_tests.rs"]
+mod recovery_ack_tests;
 #[path = "removed_tests.rs"]
 mod removed_tests;
 #[path = "service_reads_tests.rs"]
@@ -513,6 +515,8 @@ impl Fixture {
             takes_taps: false,
             takes_others: false,
             takes_shown: false,
+            acknowledges_holds: false,
+            recovery_registration: None,
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
@@ -546,6 +550,8 @@ impl Fixture {
             returned_card: Default::default(),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            recovery_books: Mutex::default(),
+            recovery_run: uuid::Uuid::new_v4(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),

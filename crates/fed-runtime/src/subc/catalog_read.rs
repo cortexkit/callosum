@@ -12,15 +12,24 @@ impl CatalogClient {
         };
         let mut stream = self.stream.lock().await;
         let reconnected = stream.is_none();
-        let mut unfinished = recovery_guards::UnfinishedRead(
-            self.recovery_guards
-                .as_ref()
-                .map(|catalog| || catalog.unavailable()),
-        );
+        let mut unfinished = recovery_guards::UnfinishedRead(Some(|| {
+            if module_id.is_none() {
+                self.publish_fleet_guards(Default::default());
+            }
+            if let Some(catalog) = &self.recovery_guards {
+                catalog.unavailable();
+            }
+        }));
         let reply = self
             .catalog_entries(module_id, control_timeout, &mut stream)
             .await;
-        if reply.is_ok() {
+        if let Ok((_, entries)) = &reply {
+            // Both the ordinary catalog refresh and recovery's own full read
+            // can observe a lost registration. Publish in socket order, before
+            // a newer reply can hide that loss from the key-book carrier.
+            if module_id.is_none() {
+                self.publish_fleet_guards(crate::fleet_carrier::guard_registry(entries));
+            }
             unfinished.0 = None;
         }
         drop(unfinished);

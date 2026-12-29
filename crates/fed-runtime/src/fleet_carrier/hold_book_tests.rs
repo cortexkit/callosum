@@ -16,7 +16,7 @@ const HOME: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const HUB: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const VAULT: &str = "reserved:claustrum";
 
-fn add_hold(fixture: &Fixture, fleet: &str, incident_id: &str) -> RecoveryHoldWrite {
+pub(super) fn add_hold(fixture: &Fixture, fleet: &str, incident_id: &str) -> RecoveryHoldWrite {
     let fence = fixture.carrier.fence.lock().unwrap();
     fixture
         .carrier

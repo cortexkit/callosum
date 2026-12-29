@@ -117,6 +117,9 @@ impl FleetCarrier {
         };
         let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
         let is_news = fence.answer.as_ref() != Some(&current);
+        if is_news {
+            fence.book_generation = fence.book_generation.wrapping_add(1);
+        }
         fence.answer = Some(current.clone());
         let old = self.active();
         let unchanged = old.as_ref().map(|old| &old.id) == current.as_ref();

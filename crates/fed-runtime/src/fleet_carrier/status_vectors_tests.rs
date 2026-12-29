@@ -241,14 +241,22 @@ pub(super) fn stage_result(
         .unwrap();
 }
 
-struct ManagementHandler(Arc<FleetCarrier>, Principal);
+struct ManagementHandler(Arc<FleetCarrier>, Principal, Option<GuardRoute>);
 
 #[async_trait::async_trait]
 impl ModuleHandler for ManagementHandler {
     async fn handle(&self, ctx: RequestCtx, bytes: Vec<u8>) -> HandlerOutcome {
         let request: Value = serde_json::from_slice(&bytes).unwrap();
         let method = request["method"].as_str().unwrap();
-        super::handle(Some(&self.0), Some(&self.1), method, &bytes, &ctx).await
+        super::handle_registered(
+            Some(&self.0),
+            Some(&self.1),
+            self.2.as_ref(),
+            method,
+            &bytes,
+            &ctx,
+        )
+        .await
     }
 }
 
@@ -260,6 +268,14 @@ pub(super) struct Client {
 
 impl Client {
     pub(super) async fn new(fixture: &Fixture, caller: &'static str) -> Self {
+        Self::with_guard_route(fixture, caller, None).await
+    }
+
+    pub(super) async fn with_guard_route(
+        fixture: &Fixture,
+        caller: &'static str,
+        proof: Option<GuardRoute>,
+    ) -> Self {
         let principal = match caller.strip_prefix("reserved:") {
             Some(id) => Principal::Reserved {
                 module_id: id.into(),
@@ -270,7 +286,7 @@ impl Client {
             }
         };
         let mut module = ModuleHarness::start(
-            |_| ManagementHandler(fixture.carrier.clone(), principal),
+            |_| ManagementHandler(fixture.carrier.clone(), principal, proof),
             Vec::new(),
         )
         .await;
@@ -298,6 +314,10 @@ impl Client {
 
     pub(super) async fn reply(&mut self, request: &Value, ty: FrameType) -> Value {
         let corr = self.send(request).await;
+        self.read_reply(corr, request, ty).await
+    }
+
+    pub(super) async fn read_reply(&mut self, corr: u64, request: &Value, ty: FrameType) -> Value {
         let frame = timeout(HANG_GUARD, self.module.read_reply(self.route, corr))
             .await
             .unwrap();
@@ -1077,6 +1097,8 @@ async fn fleet_revoke_sign_samples() -> Value {
                 takes_taps: false,
                 takes_others: false,
                 takes_shown: false,
+                acknowledges_holds: false,
+                recovery_registration: None,
             },
         );
     });
@@ -1506,6 +1528,8 @@ async fn fleet_status_for_guards_samples() -> Value {
                 takes_taps: false,
                 takes_others: false,
                 takes_shown: false,
+                acknowledges_holds: false,
+                recovery_registration: None,
             },
         );
     });

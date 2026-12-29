@@ -869,7 +869,6 @@ impl CatalogClient {
             match self.catalog_read(None, control_timeout).await {
                 Ok(result) => result,
                 Err(error) => {
-                    self.publish_fleet_guards(Default::default());
                     self.publish_approvals_takes_taps(false);
                     if self.stream.lock().await.is_none() {
                         *cache = PhoneDeclarationCache::default();
@@ -877,7 +876,6 @@ impl CatalogClient {
                     return Err(error);
                 }
             };
-        self.publish_fleet_guards(crate::fleet_carrier::guard_registry(&modules));
         self.publish_approvals_takes_taps(crate::fleet_carrier::approvals_takes_taps(&modules));
         publish_registration(
             &self.entorhinal_registration,
@@ -1086,8 +1084,9 @@ impl CatalogClient {
             .send_if_modified(|previous| std::mem::replace(previous, next) != next);
     }
 
-    fn publish_fleet_guards(&self, next: crate::fleet_carrier::Guards) {
+    fn publish_fleet_guards(&self, mut next: crate::fleet_carrier::Guards) {
         self.fleet_guards.send_if_modified(|previous| {
+            crate::fleet_carrier::keep_continuous_recovery_registrations(previous, &mut next);
             if *previous == next {
                 return false;
             }

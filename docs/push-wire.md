@@ -5834,7 +5834,7 @@ wrapper.
   guard keeps it. After any other refusal by the vault Connected Devices tries again,
   so the record stays queued. A vault that doesn't know denies yet, for example, signs
   them after its update.
-- `callosum.fleet_resync {request?}` replies `{}` and requests full redelivery, including
+- `callosum.fleet_resync {request?,hold?}` replies `{}`. Without `hold` it requests full redelivery, including
   grants already answered. Use it after a store restore or loss. Connected
   Devices accepts `seq` from the start again and takes a fresh snapshot of the
   record bucket for the `fleet.records_caught_up` checks above.
@@ -5849,6 +5849,39 @@ wrapper.
   Each call begins the delivery anew, also while one is under way. So if you ask again
   because no answer came, count the wait from the last delivery that you got and not
   from your question. Otherwise a long delivery never reaches its end.
+
+  A guard that provides `record-hold/v1` pauses shared allows when its key book
+  shows a hold, keeps enforcing removals and local permissions, and requests
+  `fleet_resync` with the exact `hold` (32 lowercase hex digits) and a fresh,
+  named `request`. The first vault book can omit `fleet_id` and `hold`: answer
+  `fleet.list` without waiting for a hold or its acknowledgment. A unary book
+  read or a request without `hold` does not count as an acknowledgment.
+
+  Callosum requests `caller-attestation/v1` from the daemon. Both the watch and
+  the acknowledgment must have a daemon-attested own caller matching the
+  guard's live module, incarnation and spawn. They can use separate routes.
+  A missing or mismatched attestation, a non-own caller, or a guard without the
+  capability gets `fed_not_authorized` when attempting to acknowledge.
+  An invalid `hold` or one sent without a valid `request` gets `fed_bad_request`.
+
+  Callosum counts only a book sent by its watch while the fleet, hold token and
+  `membership` are current, checked before and after the send. If the matching
+  send is under way, the acknowledgment can wait up to five seconds for it to
+  finish and be checked. If the book wasn't sent, was overtaken, the token is
+  stale, there is no authoritative hold, or the wait expires, the reply is
+  retryable `fed_not_ready` and the acknowledgment changes nothing.
+
+  Success is `{}` with no new echo. If there is an active fleet lease, a new
+  acknowledgment clears the guard's answers and starts a fresh delivery pass. Without
+  a lease it only records the acknowledgment. Reopen the watch and resend the
+  acknowledgment on every opening; the same token and registration count
+  once, with no second reset. After a carrier restart, a lost or replaced
+  guard registration, or a new hold token, acknowledge again. Ask a fresh
+  correlated question on each book change, including membership or fleet
+  changes; use a caught-up notice only if it answers the current question.
+
+  [Generated acknowledgment requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-hold-ack-v1/)
+  are available for independent replay.
 
 ### A computer that was removed from its account
 

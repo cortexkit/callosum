@@ -125,3 +125,64 @@ fn recovery_hold_membership_follows_only_the_current_active_set() {
     assert!(store.permission_recovery_blocks_caught_up(B).is_err());
     assert!(book(Some(A)).hold.is_none());
 }
+
+#[test]
+fn recovery_hold_ack_clears_answers_only_for_a_new_ack_with_a_lease() {
+    let dir = TestDir::new("recovery-hold-ack");
+    let store = FedStore::open(&trust_store_descriptor(&dir.join("store.db"))).unwrap();
+    store
+        .permission_recovery_record_hold(scope(A, A), Some(A))
+        .unwrap();
+    let held = store.fleet_book_permissions(Some(A)).unwrap();
+    let mut ack = RecoveryGuardAck {
+        fleet: A,
+        membership: held.membership.as_deref().unwrap(),
+        token: held.hold.as_deref().unwrap(),
+        module: "claustrum",
+        incarnation: "daemon-1",
+        spawn: u64::MAX,
+        carrier_run: "run-1",
+    };
+    let save_answer = || {
+        with_write_transaction(&store, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO fleet_answers
+             (fleet_id, record_id, record_digest, issuer, seq, answered_by, answer, record)
+             VALUES (?1, 'record', 'digest', 'claustrum', X'08', 'old', X'', X'')",
+                [A],
+            )?;
+            Ok(())
+        })
+        .unwrap()
+    };
+    let seq = || store.fleet_answer_seq(A, "record").unwrap();
+    save_answer();
+    assert_eq!(
+        store.permission_recovery_ack_guard(&ack, false).unwrap(),
+        RecoveryGuardAckWrite::Recorded
+    );
+    assert_eq!(seq(), Some(vec![8]));
+    assert!(store.permission_recovery_has_guard_ack(&ack).unwrap());
+    assert_eq!(
+        store.permission_recovery_ack_guard(&ack, true).unwrap(),
+        RecoveryGuardAckWrite::AlreadyRecorded
+    );
+    assert_eq!(seq(), Some(vec![8]));
+
+    ack.carrier_run = "run-2";
+    assert!(!store.permission_recovery_has_guard_ack(&ack).unwrap());
+    assert_eq!(
+        store.permission_recovery_ack_guard(&ack, true).unwrap(),
+        RecoveryGuardAckWrite::Recorded
+    );
+    assert_eq!(seq(), None);
+    save_answer();
+    store
+        .permission_recovery_record_hold(scope(A, B), Some(A))
+        .unwrap();
+    assert_eq!(
+        store.permission_recovery_ack_guard(&ack, true).unwrap(),
+        RecoveryGuardAckWrite::StaleBook
+    );
+    assert_eq!(seq(), Some(vec![8]));
+}

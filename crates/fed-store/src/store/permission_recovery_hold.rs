@@ -27,6 +27,25 @@ pub struct FleetBookPermissions {
     pub hold: Option<String>,
 }
 
+/// A checked delivery of an authoritative book to one live guard registration.
+/// The carrier must hold its fleet and registration fences until the write returns.
+pub struct RecoveryGuardAck<'a> {
+    pub fleet: &'a str,
+    pub membership: &'a str,
+    pub token: &'a str,
+    pub module: &'a str,
+    pub incarnation: &'a str,
+    pub spawn: u64,
+    pub carrier_run: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RecoveryGuardAckWrite {
+    StaleBook,
+    AlreadyRecorded,
+    Recorded,
+}
+
 struct Hold {
     token: String,
     membership: Option<String>,
@@ -128,6 +147,78 @@ impl FedStore {
             Ok(blocked)
         })
     }
+
+    /// Validate the book again in the acknowledgment's transaction. Account
+    /// membership can change in the store even with the carrier fence held.
+    pub fn permission_recovery_ack_guard(
+        &self,
+        ack: &RecoveryGuardAck<'_>,
+        resync: bool,
+    ) -> Result<RecoveryGuardAckWrite, StoreError> {
+        with_maybe_write_transaction(self, |tx| {
+            if !matches_held_book(tx, ack)? {
+                return Ok((RecoveryGuardAckWrite::StaleBook, false));
+            }
+            if has_ack(tx, ack)? {
+                return Ok((RecoveryGuardAckWrite::AlreadyRecorded, false));
+            }
+            tx.execute(
+                "INSERT INTO permission_recovery_acks
+                    (fleet_id, module_id, token, incarnation, spawn, carrier_run)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(fleet_id, module_id) DO UPDATE SET token = excluded.token,
+                    incarnation = excluded.incarnation, spawn = excluded.spawn,
+                    carrier_run = excluded.carrier_run",
+                rusqlite::params![
+                    ack.fleet,
+                    ack.module,
+                    ack.token,
+                    ack.incarnation,
+                    ack.spawn.to_string(),
+                    ack.carrier_run,
+                ],
+            )?;
+            if resync {
+                fleet_carrier::resync_guard(tx, ack.fleet, ack.module)?;
+            }
+            Ok((RecoveryGuardAckWrite::Recorded, true))
+        })
+    }
+
+    pub fn permission_recovery_has_guard_ack(
+        &self,
+        ack: &RecoveryGuardAck<'_>,
+    ) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let found = matches_held_book(&tx, ack)? && has_ack(&tx, ack)?;
+            tx.commit()?;
+            Ok(found)
+        })
+    }
+}
+
+fn matches_held_book(
+    conn: &rusqlite::Connection,
+    ack: &RecoveryGuardAck<'_>,
+) -> rusqlite::Result<bool> {
+    Ok(!is_outside(conn)?
+        && read_membership(conn)?.as_deref() == Some(ack.membership)
+        && load_hold(conn, Some(ack.fleet))?.is_some_and(|hold| {
+            hold.token == ack.token && hold.membership.as_deref() == Some(ack.membership)
+        }))
+}
+
+fn has_ack(conn: &rusqlite::Connection, ack: &RecoveryGuardAck<'_>) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM permission_recovery_acks WHERE fleet_id = ?1
+          AND module_id = ?2 AND token = ?3 AND incarnation = ?4 AND spawn = ?5 AND carrier_run = ?6)",
+        rusqlite::params![
+            ack.fleet, ack.module, ack.token, ack.incarnation,
+            ack.spawn.to_string(), ack.carrier_run,
+        ],
+        |row| row.get(0),
+    )
 }
 
 fn outside_book() -> FleetBookPermissions {

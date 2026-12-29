@@ -310,7 +310,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computers_read::handle_value(")
                 || body.contains("account_devices_read::handle_value(")
                 || body.contains("device_names::handle_value(")
-                || body.contains("fleet_carrier::handle(")
+                || body.contains("fleet_carrier::handle_registered(")
                 || body.contains("fleet_carrier::handle_shared_permissions_use(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")

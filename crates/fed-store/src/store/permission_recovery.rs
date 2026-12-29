@@ -24,7 +24,10 @@ use super::*;
 
 #[path = "permission_recovery_hold.rs"]
 mod hold;
-pub use hold::{FleetBookPermissions, RecoveryHoldWrite, RecoveryIncidentScope};
+pub use hold::{
+    FleetBookPermissions, RecoveryGuardAck, RecoveryGuardAckWrite, RecoveryHoldWrite,
+    RecoveryIncidentScope,
+};
 
 #[cfg(test)]
 #[path = "permission_recovery_tests.rs"]

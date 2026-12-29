@@ -10,7 +10,10 @@ use tokio::{
 };
 
 use super::*;
-use crate::{store::TestDir, subc::tests::phone_catalog_script_modules};
+use crate::{
+    store::TestDir,
+    subc::{tests::phone_catalog_script_modules, CONTROL_TIMEOUT},
+};
 
 fn guard(id: &str, spawn: u64, capable: bool) -> CatalogEntry {
     let mut entry = CatalogEntry::new(id, vec![], vec![])
@@ -58,6 +61,7 @@ async fn recovery_guards_remember_each_catalog_reply_and_distinguish_failure_fro
         (None, 1, rows, Duration::ZERO),
         (None, 1, vec![guard("plexus", 5, false)], Duration::ZERO),
         (None, 3, vec![], Duration::ZERO),
+        (None, 4, vec![guard("short-lived", 2, true)], Duration::ZERO),
     ])
     .await;
     let client = client.with_recovery_guards(store);
@@ -65,7 +69,10 @@ async fn recovery_guards_remember_each_catalog_reply_and_distinguish_failure_fro
     assert!(recovery.published.borrow().current.is_none());
     client.list().await.unwrap();
     let first = recovery.published.borrow().revision;
-    client.list().await.unwrap();
+    let live = client.fleet_guards();
+    let before_loss = live.borrow()["short-lived"].clone();
+    client.catalog_read(None, CONTROL_TIMEOUT).await.unwrap();
+    assert!(!live.borrow().contains_key("short-lived"));
     assert!(recovery.published.borrow().revision > first);
     client.list().await.unwrap();
 
@@ -73,8 +80,13 @@ async fn recovery_guards_remember_each_catalog_reply_and_distinguish_failure_fro
     let healthy = recovery.published.borrow().clone();
     assert!(healthy.current.unwrap().live.is_empty());
     assert_eq!(healthy.known, expected);
+    client.catalog_read(None, CONTROL_TIMEOUT).await.unwrap();
+    let after_loss = live.borrow()["short-lived"].clone();
+    assert_eq!(after_loss.pin, before_loss.pin);
+    assert_ne!(after_loss, before_loss);
     server.await.unwrap();
-    assert!(client.list().await.is_err());
+    assert!(client.catalog_read(None, CONTROL_TIMEOUT).await.is_err());
+    assert!(live.borrow().is_empty());
     let failed = recovery.published.borrow().clone();
     assert!(failed.current.is_none());
     assert!(failed.revision > healthy.revision);

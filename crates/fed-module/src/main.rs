@@ -76,6 +76,7 @@ mod local_service;
 mod management_request_pools;
 mod push_submit;
 mod push_targets;
+mod recovery_guard_routes;
 mod settings_health;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
@@ -426,6 +427,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // `fleet.records_caught_up` that answers it carries the same one. A
         // guard sends the name only if this is announced.
         "fleet-resync-request/v1".into(),
+        subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY.into(),
         // `callosum.fleet_computers_read` is served.
         "fleet-computers-read/v1".into(),
         // Guards may read and watch the status of records they issued.
@@ -1032,7 +1034,7 @@ async fn run_module(
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
         account_source: std::sync::Mutex::new(None),
-        push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+        push_callers: recovery_guard_routes::ManagementCallers::default(),
         restore_peer_routes: Default::default(),
         restore_service: Default::default(),
         batch_app_routes: Default::default(),
@@ -1964,7 +1966,7 @@ struct FedModuleHandlerState {
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
     account_source: std::sync::Mutex<Option<Arc<fed_module::secret_source::SecretSource>>>,
-    push_callers: std::sync::Mutex<std::collections::HashMap<(u16, u32), subc_protocol::Principal>>,
+    push_callers: recovery_guard_routes::ManagementCallers,
     restore_peer_routes: std::sync::Mutex<std::collections::HashSet<(u16, u32)>>,
     restore_service: std::sync::OnceLock<Arc<dyn restore_status::RestoreService>>,
     batch_app_routes: std::sync::Mutex<std::collections::HashMap<(u16, u32), CancellationToken>>,
@@ -2336,13 +2338,7 @@ impl ModuleHandler for FedModuleHandler {
         // logged caller is the one that was actually checked.
         let started = std::time::Instant::now();
         let route = ctx.route_handle();
-        let caller = self
-            .state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&(route.channel, route.epoch))
-            .cloned();
+        let (caller, guard_route) = self.state.push_callers.get(&route);
         // Every exit below leaves through `finish!`, so the call log sees all
         // paths including the early refusals. A bare `return` here would
         // bypass the log line required for every call.
@@ -2657,9 +2653,10 @@ impl ModuleHandler for FedModuleHandler {
             | fleet_carrier::STATUS
             | fleet_carrier::STATUS_WATCH
             | fleet_carrier::COMPUTERS_READ => {
-                fleet_carrier::handle(
+                fleet_carrier::handle_registered(
                     self.state.fleet_carrier.get(),
                     caller.as_ref(),
+                    guard_route.as_ref(),
                     &operation,
                     &body,
                     &ctx,
@@ -3287,18 +3284,7 @@ impl ModuleHandler for FedModuleHandler {
                 apps.insert(route, CancellationToken::new());
             }
         }
-        self.state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(req.handle.channel, req.handle.epoch));
-        if let Some(principal) = &req.principal {
-            self.state
-                .push_callers
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert((req.handle.channel, req.handle.epoch), principal.clone());
-        }
+        self.state.push_callers.bind(req);
         subc_client_rs::BindDecision::accept()
     }
 
@@ -3317,11 +3303,7 @@ impl ModuleHandler for FedModuleHandler {
         {
             ended.cancel();
         }
-        self.state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&(handle.channel, handle.epoch));
+        self.state.push_callers.remove(handle);
     }
 
     async fn on_connection_end(&self, end: ConnectionEnd) {
@@ -3329,11 +3311,7 @@ impl ModuleHandler for FedModuleHandler {
         for (_, ended) in self.state.batch_app_routes.lock().unwrap().drain() {
             ended.cancel();
         }
-        self.state
-            .push_callers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        self.state.push_callers.clear();
         self.state.registration_teardown.connection_ended(end).await;
     }
 
@@ -4488,6 +4466,7 @@ mod tests {
             "push-seal/v3",
             "fleet-deny/v1",
             "fleet-resync-request/v1",
+            subc_protocol::peer::CALLER_ATTESTATION_CAPABILITY,
             "fleet-computers-read/v1",
             "fleet-record-status-guards/v1",
             "hub-set-after-pairing/v1",
@@ -4933,18 +4912,17 @@ mod tests {
             module_id: "prefrontal".into(),
         });
         handler.on_bind(&req).await;
-        assert_eq!(
-            handler.state.push_callers.lock().unwrap().get(&(7, 3)),
-            req.principal.as_ref()
-        );
-        assert!(!handler
+        let (principal, proof) = handler.state.push_callers.get(&handle);
+        assert_eq!(principal, req.principal);
+        assert!(proof.is_none());
+        assert!(handler
             .state
             .push_callers
-            .lock()
-            .unwrap()
-            .contains_key(&(7, 4)));
+            .get(&subc_client_rs::RouteHandle::detached(7, 4))
+            .0
+            .is_none());
         handler.on_route_gone(&handle).await;
-        assert!(handler.state.push_callers.lock().unwrap().is_empty());
+        assert!(handler.state.push_callers.get(&handle).0.is_none());
     }
 
     #[tokio::test]
@@ -5017,7 +4995,7 @@ mod tests {
             store: std::sync::Mutex::new(Some(Arc::clone(&store))),
             push_device_reader: std::sync::Mutex::new(None),
             account_source: std::sync::Mutex::new(None),
-            push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+            push_callers: recovery_guard_routes::ManagementCallers::default(),
             restore_peer_routes: Default::default(),
             restore_service: Default::default(),
             batch_app_routes: Default::default(),
@@ -5407,7 +5385,7 @@ mod tests {
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
                 account_source: std::sync::Mutex::new(None),
-                push_callers: std::sync::Mutex::new(std::collections::HashMap::new()),
+                push_callers: recovery_guard_routes::ManagementCallers::default(),
                 restore_peer_routes: Default::default(),
                 restore_service: Default::default(),
                 batch_app_routes: Default::default(),

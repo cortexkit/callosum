@@ -2645,7 +2645,8 @@ pub use fleet_carrier::{
     SeenFleetContainer,
 };
 pub use permission_recovery::{
-    FleetBookPermissions, RecoveryHoldWrite, RecoveryIncidentScope, RecoverySkippedRemovals,
+    FleetBookPermissions, RecoveryGuardAck, RecoveryGuardAckWrite, RecoveryHoldWrite,
+    RecoveryIncidentScope, RecoverySkippedRemovals,
 };
 mod trust;
 #[cfg(test)]

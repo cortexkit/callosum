@@ -855,20 +855,8 @@ impl FedStore {
     }
 
     pub fn fleet_resync_guard(&self, fleet: &str, issuer: &str) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            conn.execute(
-                "UPDATE fleet_answers SET seq = NULL, answered_by = '' WHERE fleet_id = ?1 AND issuer = ?2",
-                rusqlite::params![fleet, issuer],
-            )?;
-            // Nobody answers a record for other computers, so only the delivery says
-            // that the guard has it.
-            conn.execute(
-                "UPDATE fleet_containers_seen SET delivered_to = NULL
-                 WHERE fleet_id = ?1 AND issuer = ?2 AND outcome = 'not_addressed'",
-                rusqlite::params![fleet, issuer],
-            )?;
-            Ok(())
-        })
+        self.store
+            .with_conn(|conn| resync_guard(conn, fleet, issuer))
     }
 
     /// Drop ordinary fleet state for every fleet except `fleet`. Keep queued
@@ -902,6 +890,24 @@ impl FedStore {
             tx.commit()
         })
     }
+}
+
+pub(super) fn resync_guard(
+    conn: &rusqlite::Connection,
+    fleet: &str,
+    issuer: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE fleet_answers SET seq = NULL, answered_by = '' WHERE fleet_id = ?1 AND issuer = ?2",
+        rusqlite::params![fleet, issuer],
+    )?;
+    // Nobody answers a record for other computers; only delivery says the guard has it.
+    conn.execute(
+        "UPDATE fleet_containers_seen SET delivered_to = NULL
+         WHERE fleet_id = ?1 AND issuer = ?2 AND outcome = 'not_addressed'",
+        rusqlite::params![fleet, issuer],
+    )?;
+    Ok(())
 }
 
 fn keep_removals(
