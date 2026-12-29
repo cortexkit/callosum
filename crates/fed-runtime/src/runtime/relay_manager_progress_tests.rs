@@ -1648,7 +1648,8 @@ mod relay_manager_progress {
         #[tokio::test]
         async fn transfer_key_read_failure_warns_once_and_a_missing_key_is_silent() {
             const FAILURE: &str = "vault route lost 5310773";
-            let mark = crate::rdv_control::install_test_logger();
+            let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+            let _capture = log.start();
             let source = VaultOwnKeyRecord::default();
             let vault = Vault::serving(("abcd", 7));
             let transfer_failure = || source.last_transfer_failure.lock().unwrap().clone();
@@ -1670,11 +1671,13 @@ mod relay_manager_progress {
             source.refresh(&vault).await;
             assert_eq!(transfer_failure(), None);
 
-            let warnings: Vec<String> = crate::rdv_control::test_records_since(mark)
+            assert!(!log.text().contains(FAILURE), "the vault's own text is in the log");
+            let warnings: Vec<String> = log
+                .records()
                 .into_iter()
                 .filter(|record| record.level == tracing::Level::WARN)
                 .map(|record| record.message)
-                .filter(|message| message.contains(FAILURE))
+                .filter(|message| message.contains("not announcing one of this machine's keys"))
                 .collect();
             assert_eq!(warnings.len(), 1, "{warnings:?}");
             assert!(warnings[0].contains(VAULT_TRANSFER_KIND), "{warnings:?}");
