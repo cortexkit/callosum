@@ -2577,13 +2577,13 @@ pub use pairing_cli::rdv_cli_confirm_pairing_ceremony_for_machine;
 #[cfg(test)]
 pub use pairing_cli::rdv_cli_pairing_ceremony;
 pub use pairing_cli::rdv_cli_retire_roster_entry;
-pub use pairing_cli::rdv_cli_unpair_device;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::roster_cli_compare_and_grant;
 pub use pairing_cli::roster_cli_reenrolled_pending;
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use pairing_cli::roster_cli_set_class;
 use pairing_cli::*;
+pub use pairing_cli::{rdv_cli_unpair_device, unpair_device};
 
 #[cfg(test)]
 mod n1_ceremony_binding_tests;

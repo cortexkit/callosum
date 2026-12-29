@@ -209,6 +209,8 @@ impl FedStore {
         own: &str,
         peer: PublicKey,
     ) -> Result<HubHelloSnapshot, StoreError> {
+        #[cfg(any(test, feature = "fault-hooks"))]
+        self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
             let role = read_effective(&snapshot, || Ok(own.to_owned()))?;

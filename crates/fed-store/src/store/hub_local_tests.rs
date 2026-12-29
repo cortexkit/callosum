@@ -382,6 +382,31 @@ fn hub_hello_revision_fences_first_poll_even_on_commit_error() {
 }
 
 #[test]
+fn unpairing_by_the_service_makes_a_prepared_greeting_invalid() {
+    let dir = TestDir::new("hub-hello-unpair");
+    let path = dir.join("store.db");
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    let peer = PublicKey::from_hex(&"44".repeat(32)).unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 600_000, None).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, "computer").unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    with_write_transaction(&store, |tx| {
+        tx.execute("UPDATE hub_local_state SET outbound_suppressed = 1", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let prepared = store.hub_hello_revision().unwrap();
+    assert_eq!(store.if_hub_hello_revision(prepared, || 1), Some(1));
+    assert_eq!(
+        unpair_device(&store, peer).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    assert_eq!(store.if_hub_hello_revision(prepared, || 1), None);
+}
+
+#[test]
 fn detached_receiver_preserves_hub_and_membership_and_keeps_only_peer_choices_and_floor() {
     let dir = TestDir::new("hub-local-receive");
     let path = dir.join("store.db");

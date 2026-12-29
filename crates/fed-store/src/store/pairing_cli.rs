@@ -593,6 +593,22 @@ pub fn rdv_cli_unpair_device(
     retire_roster_entry(path, &peer.to_hex(), None, false, true, None)
 }
 
+/// [`rdv_cli_unpair_device`] for the running service. A greeting it is still
+/// preparing for this device then becomes invalid together with the pairing.
+pub fn unpair_device(
+    store: &FedStore,
+    peer: PublicKey,
+) -> Result<RosterRetirementOutcome, StoreError> {
+    retire_roster_entry(
+        &store.database_path,
+        &peer.to_hex(),
+        None,
+        false,
+        true,
+        Some(store),
+    )
+}
+
 /// End a pairing that this computer itself found to be wrong. Unlike
 /// [`rdv_cli_unpair_device`] it leaves no mark, because no person decided it.
 pub(crate) fn unpair_device_unmarked(
@@ -734,6 +750,10 @@ pub(super) fn retire_roster_entry_tx(
     Ok((outcome, renamed))
 }
 
+/// Commit a retirement. In the running service (`live_store`) it also makes
+/// prepared greetings invalid while hub announcements are suppressed, because
+/// what they may say then depends on the pairing. A separate `ck` process has
+/// no greetings; the service reads the store again before it sends one.
 pub(super) fn commit_retirement(
     transaction: rusqlite::Transaction<'_>,
     live_store: Option<&FedStore>,

@@ -7,7 +7,7 @@
 
 use crate::{
     account_online::Report,
-    cli::unpair::{unpair, UnpairError},
+    cli::unpair::{unpair_in, UnpairError},
     cpair_runtime::{
         presence_unavailable_is_platform_absence, AnswerSlotError, CpairHub, CpairOpenError,
         OperatorAnswer, WatchState,
@@ -267,7 +267,11 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
     let target = causes::target(&params.fingerprint, None);
     let outcome = pairing
         .run_profile_write("computer unpair", move |pairing| {
-            let result = unpair(&pairing.store, &params.fingerprint);
+            let result = unpair_in(
+                &pairing.store,
+                pairing.managed_store.as_deref(),
+                &params.fingerprint,
+            );
             if result.is_ok() {
                 pairing.refresh_after_unpair();
             }
