@@ -174,6 +174,18 @@ impl FedStore {
         &self,
         fields: &[(&str, serde_json::Value)],
     ) -> Result<(), StoreError> {
+        self.set_sign_in_fields_with_removal_identity(fields, None)
+    }
+
+    /// Publish the account, token id and token version with the enrollment
+    /// fields. Renewal preserves those three values and isn't a new sign-in.
+    /// Missing claims aren't a sign-out: only a different readable account can
+    /// establish that an operation's sign-in ended in that case.
+    pub fn set_sign_in_fields_with_removal_identity(
+        &self,
+        fields: &[(&str, serde_json::Value)],
+        identity: Option<&super::removal_other::RemovalOtherSignIn>,
+    ) -> Result<(), StoreError> {
         let ended = with_write_transaction(self, |tx| {
             let join = crate::pair_join::RESULT_FIELD;
             // Only a new sign-in (enroll or login) comes through this writer, so an
@@ -191,6 +203,12 @@ impl FedStore {
             let account = fields.iter().find(|(name, _)| *name == "account_id");
             let ended =
                 super::shared_permissions::end_by_sign_in(tx, account.map(|(_, value)| value))?;
+            super::removal_other::note_sign_in(
+                tx,
+                account.and_then(|(_, value)| value.as_str()),
+                identity,
+                now_unix_ms(),
+            )?;
             write_fields(tx, fields)?;
             Ok(ended)
         })?;
@@ -466,6 +484,9 @@ fn record_sign_out(
     name: &str,
     record: serde_json::Value,
 ) -> rusqlite::Result<()> {
+    if let Some(account) = record["account_id"].as_str() {
+        super::removal_other::note_sign_out(conn, account, now_unix_ms())?;
+    }
     conn.execute(
         "DELETE FROM fed_enrollment_state WHERE name IN ('account_signing_key', 'account_id')",
         [],

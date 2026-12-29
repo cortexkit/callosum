@@ -132,6 +132,9 @@ pub use enrollment::{
 };
 pub use enrollment::{DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT};
 
+#[path = "store/removal_other.rs"]
+pub mod removal_other;
+
 #[path = "store/replacement.rs"]
 mod replacement;
 pub use replacement::{
@@ -210,6 +213,7 @@ const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
 const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
 const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
 const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
+const REMOVAL_OTHER_SCHEMA: u32 = 124;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -606,6 +610,8 @@ const DERIVED_TABLES: &[&str] = &[
     "hub_local_pin",
     "hub_move_pending",
     "hub_move_binding",
+    // Removal decisions belong to this computer's account and vault, not its imported trust.
+    "device_removal_other_operations",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[

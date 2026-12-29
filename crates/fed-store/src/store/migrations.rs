@@ -2663,6 +2663,27 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: REMOVAL_OTHER_SCHEMA,
+        statements: "
+            CREATE TABLE device_removal_other_operations (
+                id TEXT PRIMARY KEY NOT NULL,
+                attempt_id TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                app TEXT NOT NULL,
+                target_key TEXT NOT NULL,
+                revision INTEGER NOT NULL CHECK (revision >= 0),
+                finished_at_ms INTEGER CHECK (finished_at_ms >= 0),
+                operation_json TEXT NOT NULL
+            );
+            CREATE UNIQUE INDEX removal_other_unfinished_target
+                ON device_removal_other_operations(account_id, target_key)
+                WHERE finished_at_ms IS NULL;
+            CREATE INDEX removal_other_finished_age
+                ON device_removal_other_operations(finished_at_ms)
+                WHERE finished_at_ms IS NOT NULL;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
