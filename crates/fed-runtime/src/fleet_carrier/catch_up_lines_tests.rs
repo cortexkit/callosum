@@ -183,6 +183,7 @@ async fn the_returned_computers_own_hub_counts_once_the_others_put_their_records
 
     // The other computer has seen one revoke on an earlier hub, and one of its own waits.
     let mut other = Computer::joined(&returned, Guarded::default());
+    install_self_key(&other.fixture.carrier, &others_signer());
     let seen = revoke(1, Computers::Fleet, &"9".repeat(32));
     other.has_seen(&seen);
     let queued = revoke(2, Computers::Fleet, &"8".repeat(32));

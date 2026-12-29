@@ -676,6 +676,7 @@ struct MemoryBucket {
     race: Mutex<Option<Vec<u8>>>,
     link: Mutex<HubLink>,
     gets: Mutex<Vec<String>>,
+    pause_next_get: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 impl MemoryBucket {
@@ -691,6 +692,7 @@ impl MemoryBucket {
                 hub: None,
             }),
             gets: Mutex::default(),
+            pause_next_get: Mutex::default(),
         }
     }
 
@@ -774,12 +776,17 @@ impl FleetBucket for MemoryBucket {
             return Err("hub unavailable".into());
         }
         self.gets.lock().unwrap().push(key.into());
-        Ok(self
+        let value = self
             .entries
             .lock()
             .unwrap()
             .get(&(fleet.into(), bucket, key.into()))
-            .cloned())
+            .cloned();
+        let pause = self.pause_next_get.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.await.map_err(|_| "paused hub read abandoned")?;
+        }
+        Ok(value)
     }
     async fn create_or_same(
         &self,
