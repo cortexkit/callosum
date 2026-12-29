@@ -341,8 +341,8 @@ async fn departure_only_reports_remote_removal_on_an_authenticated_goodbye() {
 }
 
 #[tokio::test]
-async fn departure_rejects_bad_input_and_does_not_use_direct_with_the_lower_key() {
-    let rig = Rig::with_client(&[("home", Site::Computer)], |client| {
+async fn departure_checks_input_before_a_lower_key_lan_dial() {
+    let mut rig = Rig::with_client(&[("home", Site::Computer)], |client| {
         client.proof = Some(app_attest_hook());
     });
     let cancel = CancellationToken::new();
@@ -368,11 +368,24 @@ async fn departure_rejects_bad_input_and_does_not_use_direct_with_the_lower_key(
             .await,
         LeaveComputerOutcome::Failed(LeaveComputerError::Dial(LeafSessionError::NoCandidates))
     ));
-    assert!(matches!(
-        finish(start(&rig, cancel)).await,
-        LeaveComputerOutcome::Failed(LeaveComputerError::Dial(LeafSessionError::NoCandidates))
-    ));
     assert!(rig.net.opened.lock().unwrap().is_empty());
+
+    // This phone has the lower key and only a LAN address, with no relay.
+    let mut leaving = start(&rig, cancel);
+    let mut peer = tokio::select! {
+        result = &mut leaving => panic!("departure ended before the LAN dial: {result:?}"),
+        peer = accept(&mut rig, serving_hello()) => peer,
+    };
+    peer.send(json!({"type":"catalog","generation":1}), LEAVE)
+        .await;
+    let effect = exact_call(&mut peer, DEADLINE_MS).await;
+    send_terminal(&peer, &effect, "response", b"{}").await;
+    assert!(matches!(
+        finish(leaving).await,
+        LeaveComputerOutcome::Confirmed
+    ));
+    closed_without_another_call(peer).await;
+    assert_eq!(rig.net.opened.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

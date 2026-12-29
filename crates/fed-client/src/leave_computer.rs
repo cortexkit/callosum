@@ -11,7 +11,6 @@ use std::{
 use fed_core::{
     frame::{CallFrameKind, CallSurface},
     profile::{MAX_DEADLINE_MS, MIN_DEADLINE_MS},
-    rdv::lower_pubkey_initiates,
     session::{HelloError, RECIPIENT_TOMBSTONED_BYE},
     strict_json,
 };
@@ -107,9 +106,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// call does not change local trust. The computer verifies the app proof
     /// to decide whether the caller is a genuine release build of the phone app.
     ///
-    /// One ordinary leaf dial uses relay only when the phone's public key
-    /// sorts before the computer's, and direct only when it sorts after. The
-    /// helper sends at most one mutation on the authenticated session, and only
+    /// One ordinary leaf dial tries direct addresses and can also use relay
+    /// when the phone's public key sorts before the computer's. The helper
+    /// sends at most one mutation on the authenticated session, and only
     /// when its current catalog lists the operation as a unary mutation. The
     /// session is never exposed to the app.
     /// It refuses to open while the coordinator has another link or attempt
@@ -144,13 +143,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if cancel.is_cancelled() {
             return Failed(Error::Cancelled);
         }
-        let phone = config.identity.public_key();
-        let mut config = config.clone();
-        if lower_pubkey_initiates(phone, config.peer) {
-            config.direct = Default::default();
-        } else if lower_pubkey_initiates(config.peer, phone) {
-            config.relay = None;
-        } else {
+        if config.identity.public_key() == config.peer {
             return Failed(Error::Dial(LeafSessionError::NoCandidates));
         }
         let reservation = match self.reserve_departure_leaf(config.peer) {
@@ -159,6 +152,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         };
         let deadline = Instant::now() + Duration::from_millis(deadline_ms);
         let engine = Arc::clone(self);
+        let config = config.clone();
         let pairing_id = pairing_id.to_owned();
         let cancel = cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
