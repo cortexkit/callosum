@@ -1133,6 +1133,7 @@ pub(crate) mod fixture {
                 keypair,
                 profile,
                 roster: RosterAuthority::new(),
+                transient_tombstones: Arc::default(),
                 local_membership: LocalMembershipAuthority::new(),
                 authority_domains: AuthorityDomains::reconstruct(&store),
                 store: Arc::clone(&store),

@@ -306,6 +306,8 @@ pub struct Shared {
     pub store: Arc<FedStore>,
     /// Live roster projection shared by every peer runtime and control path.
     pub roster: Arc<RosterAuthority>,
+    /// Account removals enforced by the router before the store records them.
+    pub transient_tombstones: Arc<TransientTombstones>,
     /// Shared local account/org membership authority consumed by every peer.
     pub local_membership: Arc<LocalMembershipAuthority>,
     /// Durable org-domain authority. Its admission gate stays closed while
@@ -1033,10 +1035,39 @@ pub struct AcceptRouter {
     inner: Arc<AcceptRouterInner>,
 }
 
+#[derive(Default)]
+pub struct TransientTombstones(StdMutex<HashMap<PublicKey, TransientTombstoneState>>);
+
+impl TransientTombstones {
+    fn allows(&self, key: PublicKey) -> bool {
+        crate::lock_poison::lock_or_refuse(&self.0).is_ok_and(|tombstones| {
+            !tombstones
+                .get(&key)
+                .is_some_and(TransientTombstoneState::is_active)
+        })
+    }
+
+    fn active_keys(&self) -> Option<HashSet<PublicKey>> {
+        let tombstones = crate::lock_poison::lock_or_refuse(&self.0).ok()?;
+        Some(
+            tombstones
+                .iter()
+                .filter_map(|(key, state)| state.is_active().then_some(*key))
+                .collect(),
+        )
+    }
+}
+
 #[derive(Debug, Default)]
 struct TransientTombstoneState {
     legacy: bool,
     generations: BTreeMap<u64, BTreeSet<String>>,
+}
+
+impl TransientTombstoneState {
+    fn is_active(&self) -> bool {
+        self.legacy || !self.generations.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -1094,7 +1125,7 @@ struct AcceptRouterInner {
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
     inbound_accept_drop_logs: StdMutex<InboundAcceptDropLogs>,
     unpaired_goodbye_logs: StdMutex<HashMap<PublicKey, tokio::time::Instant>>,
-    transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
+    transient_tombstones: Arc<TransientTombstones>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,
     /// Each removal with the binding of the account it was verified for.

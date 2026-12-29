@@ -1979,6 +1979,7 @@ fn test_runtime_with_profile(
         profile,
         store,
         roster: crate::roster::RosterAuthority::new(),
+        transient_tombstones: Arc::default(),
         local_membership: crate::roster::LocalMembershipAuthority::new(),
         authority_domains,
         catalog: CatalogClient::new(&root.join("missing-connection.json")),

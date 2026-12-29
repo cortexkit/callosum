@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+mod capabilities;
 mod page;
 
 pub(crate) const READ: &str = "callosum.computer_page_read";
@@ -115,6 +116,7 @@ impl PhoneManagement {
 
     fn proof_is_live(&self) -> bool {
         self.admission.effective_verified()
+            && self.shared.transient_tombstones.allows(self.caller)
             && self
                 .admission
                 .roster_entry()

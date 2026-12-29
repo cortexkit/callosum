@@ -1332,6 +1332,7 @@ async fn run_module(
         own_module_id: module_id,
         store: Arc::clone(&store),
         roster,
+        transient_tombstones: Arc::default(),
         local_membership: fed_module::roster::LocalMembershipAuthority::new(),
         authority_domains,
         profile,

@@ -564,6 +564,7 @@ impl Fixture {
             keypair,
             profile,
             roster: RosterAuthority::new(),
+            transient_tombstones: Arc::default(),
             local_membership: LocalMembershipAuthority::new(),
             authority_domains: AuthorityDomains::reconstruct(&self.store),
             store: Arc::clone(&self.store),

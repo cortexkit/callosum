@@ -1,6 +1,7 @@
-use super::{unavailable, CurrentPhoneStatus, DeviceClass, DispatchOutcome, PhoneManagement};
+use super::{
+    capabilities, unavailable, CurrentPhoneStatus, DeviceClass, DispatchOutcome, PhoneManagement,
+};
 use crate::runtime::PeerHealthEntry;
-use crate::store::{ApprovalCapability, PhoneApprovalKeyStatus};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -71,22 +72,7 @@ struct Link {
 
 #[derive(Serialize)]
 struct LinkActions {
-    introduce: &'static str,
-}
-
-fn unpair_capability(
-    is_caller: bool,
-    approval: ApprovalCapability,
-    caller_key: Option<PhoneApprovalKeyStatus>,
-) -> &'static str {
-    if is_caller {
-        return "self";
-    }
-    match (approval, caller_key) {
-        (ApprovalCapability::CannotApprove, _) => "yes",
-        (ApprovalCapability::CanApprove, Some(PhoneApprovalKeyStatus::Registered)) => "check",
-        _ => "unavailable",
-    }
+    introduce: capabilities::Introduce,
 }
 
 impl PhoneManagement {
@@ -102,7 +88,12 @@ impl PhoneManagement {
                 Ok(snapshot) => snapshot,
                 Err(_) => return unavailable(),
             };
-        if snapshot.management.caller != CurrentPhoneStatus::Current {
+        let Some(tombstones) = shared.transient_tombstones.active_keys() else {
+            return unavailable();
+        };
+        if snapshot.management.caller != CurrentPhoneStatus::Current
+            || tombstones.contains(&self.caller)
+        {
             return DispatchOutcome::NotExposed;
         }
         if !valid_params {
@@ -114,10 +105,12 @@ impl PhoneManagement {
         snapshot
             .management
             .devices
-            .retain(|row| row.pairing.key != own);
+            .retain(|row| row.pairing.key != own && !tombstones.contains(&row.pairing.key));
         let computer = NamedDevice::new(own.fingerprint(), snapshot.own_name.as_deref());
         let phone = self.caller.fingerprint();
-        let own_is_usable = !snapshot.own_tombstoned && !shared.local_membership.gate().hard_fenced;
+        let own_is_usable = !snapshot.own_tombstoned
+            && !tombstones.contains(&own)
+            && !shared.local_membership.gate().hard_fenced;
         let main_choice = snapshot
             .choice
             .as_ref()
@@ -127,18 +120,13 @@ impl PhoneManagement {
             .map(|_| computer.clone());
         let mut devices = Vec::new();
         let mut live = BTreeMap::new();
-        let mut introduction_eligible = BTreeMap::new();
         for row in &snapshot.management.devices {
             let pairing = &row.pairing;
             let identity = NamedDevice::new(pairing.key.fingerprint(), row.name.as_deref());
-            if pairing.class == Some(DeviceClass::Computer) {
-                if main_choice == Some(identity.fingerprint.as_str()) {
-                    main = Some(identity.clone());
-                }
-                introduction_eligible.insert(
-                    identity.fingerprint.clone(),
-                    row.introduction_eligible == Some(true),
-                );
+            if pairing.class == Some(DeviceClass::Computer)
+                && main_choice == Some(identity.fingerprint.as_str())
+            {
+                main = Some(identity.clone());
             }
             let transport = shared
                 .health
@@ -155,7 +143,7 @@ impl PhoneManagement {
                 connected,
                 last_seen_ms: transport.as_ref().and_then(PeerHealthEntry::last_seen_ms),
                 can: DeviceActions {
-                    unpair: unpair_capability(
+                    unpair: capabilities::unpair(
                         pairing.key == self.caller,
                         row.approval,
                         snapshot.management.caller_approval_key,
@@ -173,13 +161,12 @@ impl PhoneManagement {
             Some(Ok(None)) => "not_signed_in",
             _ => "unavailable",
         };
-        let may_introduce = shared
-            .live_settings()
-            .is_some_and(|settings| settings.access.access_changes_from.allows_widening(false));
         let missing_links = shared
             .remote_pairing
             .get()
             .map(|hub| {
+                let access = shared.live_settings().map(|settings| settings.access);
+                let policy = capabilities::Introductions::new(&snapshot, access);
                 hub.missing_links_in_snapshot(
                     &snapshot.management.devices,
                     &snapshot.made,
@@ -187,17 +174,7 @@ impl PhoneManagement {
                 )
                 .into_iter()
                 .map(|row| {
-                    let introduce = match row.state {
-                        "waiting" => "waiting",
-                        "not_paired" | "refused"
-                            if may_introduce
-                                && introduction_eligible.get(&row.left) == Some(&true)
-                                && introduction_eligible.get(&row.right) == Some(&true) =>
-                        {
-                            "yes"
-                        }
-                        _ => "unavailable",
-                    };
+                    let introduce = policy.classify(&row);
                     Link {
                         left: row.left,
                         right: row.right,

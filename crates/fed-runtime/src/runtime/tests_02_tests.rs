@@ -478,6 +478,7 @@ impl Shared {
             profile,
             store,
             roster: RosterAuthority::new(),
+            transient_tombstones: Arc::default(),
             local_membership: LocalMembershipAuthority::new(),
             authority_domains: AuthorityDomains::ready_for_test(),
             catalog: CatalogClient::new(&root.join("missing-connection.json")),

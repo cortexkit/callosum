@@ -293,6 +293,15 @@ impl AcceptRouter {
         roster: Arc<RosterAuthority>,
         local_membership: Option<Arc<LocalMembershipAuthority>>,
     ) -> Self {
+        Self::with_tombstones(store, roster, local_membership, Arc::default())
+    }
+
+    pub(super) fn with_tombstones(
+        store: Arc<FedStore>,
+        roster: Arc<RosterAuthority>,
+        local_membership: Option<Arc<LocalMembershipAuthority>>,
+        transient_tombstones: Arc<TransientTombstones>,
+    ) -> Self {
         let grant_publisher = Arc::new(GrantPublisher::default());
         Self {
             inner: Arc::new(AcceptRouterInner {
@@ -308,7 +317,7 @@ impl AcceptRouter {
                 senders: StdMutex::new(HashMap::new()),
                 inbound_accept_drop_logs: StdMutex::default(),
                 unpaired_goodbye_logs: StdMutex::default(),
-                transient_tombstones: StdMutex::new(HashMap::new()),
+                transient_tombstones,
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
                 tombstone_retries: StdMutex::new(HashMap::new()),
@@ -396,6 +405,7 @@ impl AcceptRouter {
             let mut tombstones = self
                 .inner
                 .transient_tombstones
+                .0
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = tombstones.entry(pubkey).or_default();
@@ -445,6 +455,7 @@ impl AcceptRouter {
         let mut tombstones = self
             .inner
             .transient_tombstones
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = tombstones.get_mut(&pubkey) else {
@@ -469,10 +480,11 @@ impl AcceptRouter {
     pub(super) fn transiently_tombstoned(&self, pubkey: PublicKey) -> bool {
         self.inner
             .transient_tombstones
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&pubkey)
-            .is_some_and(|state| state.legacy || !state.generations.is_empty())
+            .is_some_and(TransientTombstoneState::is_active)
     }
 
     pub(super) fn reconcile_tombstone_and_admission(
@@ -486,6 +498,7 @@ impl AcceptRouter {
         let mut tombstones = self
             .inner
             .transient_tombstones
+            .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // A new tombstone is published under this gate as well, so none can fall
@@ -4829,10 +4842,11 @@ pub(super) fn spawn_tombstone_retry(
 pub fn build_runtimes_with_control(
     shared: Arc<Shared>,
 ) -> (Vec<PeerRuntime>, AcceptRouter, Arc<RendezvousRuntime>) {
-    let router = AcceptRouter::new_with_roster(
+    let router = AcceptRouter::with_tombstones(
         Arc::clone(&shared.store),
         Arc::clone(&shared.roster),
         Some(Arc::clone(&shared.local_membership)),
+        Arc::clone(&shared.transient_tombstones),
     );
     let _ = shared.remote_pairing.set(router.remote_pairing());
     let control = Arc::new(RendezvousRuntime::new(Arc::clone(&shared), router.clone()));
