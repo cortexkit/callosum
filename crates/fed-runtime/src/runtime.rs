@@ -2867,6 +2867,7 @@ use health::*;
 mod hub;
 pub mod hub_move;
 mod hub_notice;
+pub(crate) mod hub_provider;
 pub use hub::spawn_hub_pin_refresh;
 mod leaf_bridge;
 #[cfg(test)]

@@ -64,17 +64,8 @@ const HUB_IDENTITY_REQUEST: &[u8] = br#"{"method":"ckbus.hub_identity_read","par
 const HUB_IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn decode_hub_identity(body: &[u8]) -> Result<Option<HubPin>, String> {
-    let mut value: Value =
-        serde_json::from_slice(body).map_err(|_| "ckbus hub identity reply is not JSON")?;
-    // ckbus answers management calls inside a `{"result": ...}` envelope; a
-    // bare body is accepted too.
-    if let Some(result) = value
-        .as_object_mut()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.remove("result"))
-    {
-        value = result;
-    }
+    let value =
+        super::hub_provider::bus_result(body).ok_or("ckbus hub identity reply is not JSON")?;
     if value == json!({"hub": null}) {
         return Ok(None);
     }
