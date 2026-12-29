@@ -170,9 +170,11 @@ async fn a_kept_forgery_doesnt_hold_up_caught_up_after_a_return() {
                 &[crate::store::FleetRemoval {
                     key: &key_of(record),
                     hash: &fingerprint(&container),
+                    record_digest: None,
                     container: &container,
                     is_checked: false,
                 }],
+                &[],
             )
             .unwrap();
     }
@@ -200,9 +202,11 @@ fn removals_are_kept_for_one_group_and_the_unverified_ones_have_a_limit() {
                 &[crate::store::FleetRemoval {
                     key: &key,
                     hash: &hash,
+                    record_digest: None,
                     container: b"container",
                     is_checked: verified,
                 }],
+                &[],
             )
             .unwrap();
     };
@@ -211,8 +215,19 @@ fn removals_are_kept_for_one_group_and_the_unverified_ones_have_a_limit() {
         let verified = rows.iter().filter(|(.., verified)| *verified).count();
         (rows.len(), verified)
     };
-    (0..300).for_each(|n| keep(n, false));
+    (0..512).for_each(|n| keep(n, false));
     assert_eq!(counts(), (256, 0));
+    let skips = || store.permission_recovery_skipped_removals(FLEET).unwrap();
+    keep(255, false);
+    keep(511, false);
+    assert_eq!(skips().bucket_keys.len(), 256);
+    assert!(
+        !skips().overflow,
+        "replaying a kept row or a skip uses no room"
+    );
+    keep(512, false);
+    assert_eq!(skips().bucket_keys.len(), 256);
+    assert!(skips().overflow);
     keep(300, true);
     keep(0, true);
     assert_eq!(counts(), (257, 2));
@@ -225,4 +240,115 @@ fn removals_are_kept_for_one_group_and_the_unverified_ones_have_a_limit() {
     assert_eq!(counts().0, 258);
     fixture.carrier.set_fleet(Ok(Some("another-fleet".into())));
     assert_eq!(counts().0, 0);
+
+    drop(fixture.carrier);
+    let fixture = Fixture::in_dir(fixture._dir, FLEET, SELF, ISSUER);
+    let blockers = fixture
+        .carrier
+        .store
+        .permission_recovery_skipped_removals(FLEET)
+        .unwrap();
+    assert!(
+        blockers.overflow,
+        "changing fleets and restarting cannot clear overflow"
+    );
+    assert!(blockers.blocks_recovery());
+    let known_skips: Vec<_> = (256..512)
+        .map(|n| (format!("revoke.{n}"), n.to_string()))
+        .collect();
+    let rejected: Vec<_> = known_skips
+        .iter()
+        .map(|(key, hash)| (key.as_str(), hash.as_str()))
+        .collect();
+    fixture
+        .carrier
+        .store
+        .fleet_keep_removals(FLEET, &[], &rejected)
+        .unwrap();
+    let blockers = fixture
+        .carrier
+        .store
+        .permission_recovery_skipped_removals(FLEET)
+        .unwrap();
+    assert!(blockers.bucket_keys.is_empty());
+    assert!(
+        blockers.blocks_recovery(),
+        "the unknown overflow entry has no proof"
+    );
+}
+
+#[test]
+fn skipped_removal_survives_a_restart_and_a_clean_cut() {
+    let computer = Computer::in_dir(TestDir::new("skipped-removal"), SELF, Default::default());
+    computer.know_the_device();
+    let entry = |n: u16, scope, signer| {
+        let Record::Revoke(mut removal) = revoke(0, scope, &"9".repeat(32)) else {
+            unreachable!()
+        };
+        removal.id = format!("{n:032x}");
+        let record = Record::Revoke(removal);
+        BucketEntry {
+            key: key_of(&record),
+            revision: u64::from(n),
+            bytes: Some(signed(&record, &computer.device, signer)),
+        }
+    };
+    let mut entries: Vec<_> = (1..=257)
+        .map(|n| entry(n, list(&[THIRD]), &computer.device))
+        .collect();
+    let forger = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
+    let forged = entry(258, list(&[THIRD]), &forger);
+    let scan = |computer: &Computer, entries: &[BucketEntry], book: &keybook::FleetKeyBook| {
+        let carrier = &computer.fixture.carrier;
+        carrier
+            .scan_with_book(
+                &carrier.active().unwrap(),
+                &Guards::default(),
+                entries,
+                &[],
+                book,
+            )
+            .unwrap();
+    };
+    let pending = |computer: &Computer| {
+        computer
+            .store()
+            .permission_recovery_skipped_removals(FLEET)
+            .unwrap()
+    };
+
+    entries.push(forged.clone());
+    scan(&computer, &entries, &Default::default());
+    assert_eq!(computer.store().fleet_removals(FLEET).unwrap().len(), 256);
+    entries.pop();
+    let skipped = entries.pop().unwrap();
+    assert_eq!(
+        pending(&computer).bucket_keys,
+        [skipped.key.clone(), forged.key.clone()]
+    );
+
+    let book = computer.fixture.carrier.book().unwrap();
+    entries.push(forged);
+    scan(&computer, &entries, &book);
+    let kept = computer.store().fleet_removals(FLEET).unwrap();
+    assert_eq!(kept.len(), 256);
+    assert!(kept.iter().all(|(_, _, verified)| *verified));
+
+    let Computer { fixture, .. } = computer;
+    let Fixture {
+        carrier, _dir: dir, ..
+    } = fixture;
+    drop(carrier);
+    let computer = Computer::in_dir(dir, SELF, Default::default());
+    entries.pop();
+    scan(&computer, &entries, &book);
+    assert!(pending(&computer).blocks_recovery());
+    assert_eq!(
+        pending(&computer).bucket_keys.as_slice(),
+        std::slice::from_ref(&skipped.key)
+    );
+
+    entries.push(skipped);
+    scan(&computer, &entries, &book);
+    assert!(!pending(&computer).blocks_recovery());
 }

@@ -765,9 +765,11 @@ fn the_send_queue_can_note_a_refused_revoke_and_keeps_its_rows() {
             &[FleetRemoval {
                 key: "revoke.r",
                 hash: "hash",
+                record_digest: Some("digest-r"),
                 container: &[7],
                 is_checked: true,
             }],
+            &[],
         )
         .unwrap();
     assert!(!store

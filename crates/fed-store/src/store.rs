@@ -2644,6 +2644,7 @@ pub use fleet_carrier::{
     FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
     SeenFleetContainer,
 };
+pub use permission_recovery::RecoverySkippedRemovals;
 mod trust;
 #[cfg(test)]
 pub(crate) use trust::arm_pairing_before_commit_fault;

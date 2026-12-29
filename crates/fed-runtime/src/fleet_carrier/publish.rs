@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::{
-    inventory::{judge_removal, named_computer},
+    inventory::{judge_removal, named_computer, RemovalCheck},
     protocol::{decode_any, decode_held, held_by_guards, Meta, PERMISSIONS},
     status::verify_slot,
     Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     blocking::run_blocking,
-    store::FleetPublication,
+    store::{FleetPublication, FleetRemoval},
     subc::{ConsumerDispatchShared, LocalManagementCall, VAULT_MODULE_ID},
 };
 
@@ -670,23 +670,66 @@ impl FleetCarrier {
                 None => return Ok(false),
             }
             let (carrier, lease_, key_) = (self.clone(), lease.clone(), key.clone());
-            let container = run_blocking("read a kept removal", move || {
-                let container = carrier
-                    .store
-                    .fleet_removal_container(&lease_.id, &key_, &hash)
-                    .map_err(|error| error.to_string())?;
-                // The signer's key can have come since, and show a forgery. Its
-                // key in the bucket belongs to the genuine record.
-                let now = fed_core::time::now_ms();
-                let refused = match &container {
-                    Some(bytes) if !verified => {
-                        judge_removal(&lease_, &carrier.book()?, now, &carrier.machine, bytes)
-                            .is_none()
+            let container = run_blocking(
+                "read a kept removal",
+                move || -> Result<Option<Vec<u8>>, String> {
+                    let container = carrier
+                        .store
+                        .fleet_removal_container(&lease_.id, &key_, &hash)
+                        .map_err(|error| error.to_string())?;
+                    let Some(bytes) = container else {
+                        return Ok(None);
+                    };
+                    if verified {
+                        return Ok(Some(bytes));
                     }
-                    _ => false,
-                };
-                Ok::<_, String>(container.filter(|_| !refused))
-            })
+                    // A new key can verify the removal or expose a forgery, even
+                    // if the hub lost the container before the key arrived.
+                    let Some((check, record)) = judge_removal(
+                        &lease_,
+                        &carrier.book()?,
+                        fed_core::time::now_ms(),
+                        &carrier.machine,
+                        &key_,
+                        &bytes,
+                    ) else {
+                        return Ok(None);
+                    };
+                    let keep = |rows, rejected| {
+                        carrier
+                            .while_current(&lease_, || {
+                                carrier
+                                    .store
+                                    .fleet_keep_removals(&lease_.id, rows, rejected)
+                            })
+                            .ok_or("fleet changed")?
+                            .map_err(|error| error.to_string())
+                    };
+                    match check {
+                        RemovalCheck::Held => Ok(Some(bytes)),
+                        RemovalCheck::Rejected => {
+                            keep(&[], &[(key_.as_str(), hash.as_str())])?;
+                            Ok(None)
+                        }
+                        RemovalCheck::Verified => {
+                            let canonical = record
+                                .canonical_bytes()
+                                .map_err(|error| error.to_string())?;
+                            keep(
+                                &[FleetRemoval {
+                                    key: &key_,
+                                    hash: &hash,
+                                    record_digest: Some(&fingerprint(&canonical)),
+                                    container: &bytes,
+                                    is_checked: true,
+                                }],
+                                &[],
+                            )?;
+                            Ok(Some(bytes))
+                        }
+                    }
+                },
+            )
             .await
             .map_err(|error| error.to_string())??;
             let Some(container) = container else { continue };
