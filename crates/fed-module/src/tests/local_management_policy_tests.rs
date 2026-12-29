@@ -226,6 +226,14 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller",
         ),
         ("callosum.fleet_computers_read", "direct caller"),
+        (
+            "callosum.permission_recovery_status",
+            "reserved:entorhinal or direct caller",
+        ),
+        ("callosum.permission_recovery_hold", "registered reserved:entorhinal"),
+        ("callosum.permission_recovery_start", "registered reserved:entorhinal"),
+        ("callosum.permission_recovery_preview", "direct caller"),
+        ("callosum.permission_recovery_override", "direct caller"),
         ("callosum.account_pin_read", "reserved:ckbus"),
         ("callosum.hub_read", "reserved:ckbus"),
         ("callosum.hub_watch", "reserved:ckbus"),
@@ -448,7 +456,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computers_read::handle_value(")
                 || body.contains("account_devices_read::handle_value(")
                 || body.contains("device_names::handle_value(")
-                || body.contains("fleet_carrier::handle(")
+                || body.contains("fleet_carrier::handle_registered(")
                 || body.contains("fleet_carrier::handle_shared_permissions_use(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
@@ -488,6 +496,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "fleet_carrier::STATUS" => "callosum.fleet_record_status",
                 "fleet_carrier::STATUS_WATCH" => "callosum.fleet_record_status_watch",
                 "fleet_carrier::COMPUTERS_READ" => "callosum.fleet_computers_read",
+                "fleet_carrier::RECOVERY_STATUS" => "callosum.permission_recovery_status",
+                "fleet_carrier::RECOVERY_HOLD" => "callosum.permission_recovery_hold",
+                "fleet_carrier::RECOVERY_START" => "callosum.permission_recovery_start",
+                "fleet_carrier::RECOVERY_PREVIEW" => "callosum.permission_recovery_preview",
+                "fleet_carrier::RECOVERY_OVERRIDE" => "callosum.permission_recovery_override",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
                 "fed_module::ACCOUNT_DEVICES_READ_OPERATION" => "callosum.account_devices_read",
                 "ACCOUNT_PIN_READ_OPERATION" => "callosum.account_pin_read",

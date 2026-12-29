@@ -1,0 +1,116 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:claustrum",
+      "error": {
+        "code": "fed_not_ready",
+        "message": "the current fleet is unavailable"
+      },
+      "name": "before_fleet_list",
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "11111111111111111111111111111111",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "error": {
+        "code": "fed_not_ready",
+        "message": "the current fleet is unavailable"
+      },
+      "name": "before_authoritative_watch",
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "22222222222222222222222222222222",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "unattested_route",
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "22222222222222222222222222222222",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "current_hold",
+      "reply": {},
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "22222222222222222222222222222222",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "repeat",
+      "reply": {},
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "22222222222222222222222222222222",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "old_registration",
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "22222222222222222222222222222222",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "error": {
+        "code": "fed_not_ready",
+        "message": "the current fleet is unavailable"
+      },
+      "name": "stale_hold",
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "11111111111111111111111111111111",
+          "request": "current-hold"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "no_lease",
+      "reply": {},
+      "request": {
+        "method": "callosum.fleet_resync",
+        "params": {
+          "hold": "22222222222222222222222222222222",
+          "request": "current-hold"
+        }
+      }
+    }
+  ],
+  "version": 1
+}

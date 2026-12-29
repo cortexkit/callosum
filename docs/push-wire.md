@@ -4716,6 +4716,11 @@ it.
 | `callosum.fleet_record_status` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_record_status_watch` | nonce-verified `fleet-guard/v1` module, reserved:cingulate or direct caller; a guard sees only records it issued | Never federated |
 | `callosum.fleet_computers_read` | Direct caller (desktop app, `ck` terminal app) | Never federated |
+| `callosum.permission_recovery_status` | reserved:entorhinal or direct caller | Never federated |
+| `callosum.permission_recovery_hold` | registered reserved:entorhinal | Never federated |
+| `callosum.permission_recovery_start` | registered reserved:entorhinal | Never federated |
+| `callosum.permission_recovery_preview` | direct caller | Never federated |
+| `callosum.permission_recovery_override` | direct caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -6191,6 +6196,31 @@ tell whom it is for. Health says so with status `ok`. A record of any other unkn
 holds up nobody. A refused container counts here only if its form is the reason and there
 is no genuine record under the same key.
 
+#### Catching up after a permission recovery
+
+While a fleet is on hold, Connected Devices does not send `fleet.records_caught_up`.
+On release, ask a fresh, named `callosum.fleet_resync` without `hold` after receiving
+the authoritative key book without `hold`. A request sent during the hold or before
+that book was emitted does not qualify. An acknowledgment's request name is not a
+release question. Act only on a reply for your current fleet and current question, even
+if you return `{}` for a reply you ignore.
+
+Each released guard owes a fresh catch-up for that fleet. Connected Devices remembers
+the registration that was sent the release book, up to 64 earlier question names, and
+the newest qualifying question. It can resume that question after a restart on the same
+registration. For each qualifying question it reads a fresh hub snapshot after the question and
+successfully delivers the guard's records again to that registration. Neither an earlier
+delivery nor a delayed `fleet_report` stands in for a new delivery. In active mode the
+first successful reply for the current question settles the debt. In reader mode an
+open debt gets no `fleet.records_caught_up`, even with the hub online. If you go back
+to the reader with an open debt, shared permissions stay paused for that guard in
+that fleet until the newer version is installed again and the guard catches up.
+After the debt is settled, subsequent questions for that guard in that fleet still
+require their own online pass, including in reader mode.
+After recovery the guard needs the hub to catch up: the person's choice to use shared
+permissions [after returning to the account](#when-caught-up-comes-after-a-removal)
+does not lift this rule when the hub is unavailable.
+
 ### Records for other computers
 
 A record that names only other computers has no effect here, so your guard doesn't get
@@ -6269,12 +6299,29 @@ wrapper.
   removal it is `null` whatever the vault says, and also before the vault has answered.
   Otherwise the member is missing until the vault has answered for the first time since
   Connected Devices started, so a missing `fleet_id` says nothing: keep the shared permissions that you have. A
-  later answer that fails changes nothing. A missing `box_id` means "not known yet",
+  later answer that fails changes nothing. The member is also missing while Connected
+  Devices cannot read the durable permission recovery state. A missing `box_id` means "not known yet",
   too. The rows and both ids are of the same moment, and a change of the group
   arrives as one object.
   The local [membership value](#noticing-a-removal-while-you-were-stopped) is
   absent while this computer stands outside, but is present before the vault
-  has answered and when it answers "no group". It is never `null`.
+  has answered (once the durable state can be read) and when it answers "no group". It is never `null`.
+  An authoritative book for a fleet with unresolved permission recovery also has
+  `"hold": "<32 lowercase hex>"`. It is one opaque token for that fleet's active
+  incidents, not an incident ID. The token changes when the nonempty set changes.
+  The local `membership` is renewed on each active-set change in the current fleet,
+  including the first book without `hold` after final release. A book never names
+  another fleet's hold. Before the vault answers `fleet.list` after startup, its
+  book omits `hold`; the vault answers that separate call without waiting for an
+  authoritative book. While outside the account, `fleet_id` is `null` and neither
+  `membership` nor `hold` is present, once durable state can be read.
+  Every reader gets `hold`, including Approvals and Agents and Projects. A guard
+  that supports `record-hold/v1` pauses shared allows on observation; verification
+  keys remain available to check signed answers, and local permissions and denies
+  still count. Connected Devices sends no `fleet.records_caught_up` for a held fleet,
+  including to a guard that does not advertise `record-hold/v1`.
+  [Hold key-book samples](../crates/fed-module/tests/fixtures/permission-recovery-hold-book-v1/cases.json)
+  are generated from Connected Devices' handlers, not from a guard's implementation.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
   the computer rows are `{box_id, public_keys_b64url: [...], paired?}`. `paired: true`
   marks another computer that is paired here now, and that was neither removed
@@ -6358,7 +6405,7 @@ wrapper.
   guard keeps it. After any other refusal by the vault Connected Devices tries again,
   so the record stays queued. A vault that doesn't know denies yet, for example, signs
   them after its update.
-- `callosum.fleet_resync {request?}` replies `{}` and requests full redelivery, including
+- `callosum.fleet_resync {request?,hold?}` replies `{}`. Without `hold` it requests full redelivery, including
   grants already answered. Use it after a store restore or loss. Connected
   Devices accepts `seq` from the start again and takes a fresh snapshot of the
   record bucket for the `fleet.records_caught_up` checks above.
@@ -6373,6 +6420,143 @@ wrapper.
   Each call begins the delivery anew, also while one is under way. So if you ask again
   because no answer came, count the wait from the last delivery that you got and not
   from your question. Otherwise a long delivery never reaches its end.
+
+  A guard that provides `record-hold/v1` pauses shared allows when its key book
+  shows a hold, keeps enforcing removals and local permissions, and requests
+  `fleet_resync` with the exact `hold` (32 lowercase hex digits) and a fresh,
+  named `request`. The first vault book can omit `fleet_id` and `hold`: answer
+  `fleet.list` without waiting for a hold or its acknowledgment. A unary book
+  read or a request without `hold` does not count as an acknowledgment.
+
+  Callosum requests `caller-attestation/v1` from the daemon. Both the watch and
+  the acknowledgment must have a daemon-attested own caller matching the
+  guard's live module, incarnation and spawn. They can use separate routes.
+  A missing or mismatched attestation, a non-own caller, or a guard without the
+  capability gets `fed_not_authorized` when attempting to acknowledge.
+  An invalid `hold` or one sent without a valid `request` gets `fed_bad_request`.
+
+  Callosum counts only a book sent by its watch while the fleet, hold token and
+  `membership` are current, checked before and after the send. If the matching
+  send is under way, the acknowledgment can wait up to five seconds for it to
+  finish and be checked. If the book wasn't sent, was overtaken, the token is
+  stale, there is no authoritative hold, or the wait expires, the reply is
+  retryable `fed_not_ready` and the acknowledgment changes nothing.
+
+  Success is `{}` with no new echo. If there is an active fleet lease, a new
+  acknowledgment clears the guard's answers and starts a fresh delivery pass. Without
+  a lease it only records the acknowledgment. Reopen the watch and resend the
+  acknowledgment on every opening; the same token and registration count
+  once, with no second reset. After a carrier restart, a lost or replaced
+  guard registration, or a new hold token, acknowledge again. Ask a fresh
+  correlated question on each book change, including membership or fleet
+  changes; use a caught-up notice only if it answers the current question.
+
+  [Generated acknowledgment requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-hold-ack-v1/)
+  are available for independent replay.
+
+### Permission recovery reader rollout
+
+Ship the reader first, across all participating modules. The Connected Devices reader
+does not advertise local `permission-recovery/v1` or peer `permission-recovery-v1`.
+It loads saved holds by fleet, sends them in the authoritative key book, accepts the
+matching guard acknowledgment, and serves local status, but it does not release a
+hold. It remembers skipped removals even without an incident. Changing or leaving a
+fleet does not discard its recovery state, retained removals or queued requests to
+publish a witness's signed completion notice.
+
+The hold schema migration is not harmless. Undo across it restores the pre-update
+store, which cannot preserve a hold. An older version cannot open the new store.
+The supported undo target for an activating version is the reader, or an activating
+version running in reader mode. The activating version adds no further migration of
+this kind.
+
+The store records the version that installed the hold schema and whether the store
+already existed. If an activating version installs that schema on an existing store,
+it stays in reader mode. A later update can activate because the prior version can
+already read the schema; undo to that prior version returns to reader mode. An
+activating version that creates a fresh store can participate at once. If Connected
+Devices cannot read the schema's origin, it stays in reader mode. A witness in
+reader mode cannot publish the signed receipt for its frozen permission inventory.
+While that witness is online, other computers cannot use the override just because
+its receipt is missing.
+
+Before public activation, confirm that every installation has a compatible undo
+target and can participate. Verify the configured guard set and installed versions
+in the fleet census, exercise rollback and old-guard behavior, and complete the
+joint trial with compatible guards, including deliveries of removals for other
+computers.
+
+#### Recovery requests in the reader
+
+| Local operation | Params |
+| --- | --- |
+| `callosum.permission_recovery_hold` | `incident_id`, `fleet_id`, `hub_id`, `origin` |
+| `callosum.permission_recovery_start` | the hold fields plus `recovery_id` and `witnesses` (sorted unique machine IDs) |
+| `callosum.permission_recovery_preview` | `incident_id` |
+| `callosum.permission_recovery_override` | `incident_id`, `preview_digest` |
+
+The incident, fleet and machine IDs (including `origin`) are 32 lowercase hex
+digits; hub and recovery IDs and the preview digest are 64. Hold and start require a
+daemon-attested local `reserved:entorhinal` caller; preview and override require a
+Direct caller. None is federated. The reader checks the caller first
+(`fed_not_authorized`), then the request shape (`fed_bad_request`). An authorized,
+well-formed request returns `recovery_not_ready` and changes nothing, even when it
+retries a hold that is already stored.
+[Generated reader requests and replies](../crates/fed-module/tests/fixtures/permission-recovery-reader-v1/)
+are available for independent replay; they are not evidence of interoperation.
+
+### Read a local permission recovery incident
+
+`callosum.permission_recovery_status {incident_id}` is a local query for a
+Direct caller or `reserved:entorhinal`. It is available in reader mode and
+never federated. It reads stored state and locally observed facts; it does
+not refresh membership, call a guard, or change any recovery state. An
+unknown incident returns `recovery_unknown`, a malformed request (including
+an ID other than 32 lowercase hex digits) returns `fed_bad_request`, and
+other callers get `fed_not_authorized`. Unavailable local state returns
+the retryable `fed_not_ready` rather than an empty answer.
+
+| Reply member | Meaning |
+| --- | --- |
+| `held` | The current guard check proves the hold was acknowledged. `false` can also mean the incident is terminal or out of scope. Merely saving a hold does not prove acknowledgment. |
+| `blocked_modules` | Sorted module IDs from the guard check: missing acknowledgment, incomplete inventory, unlisted record kind, or a guard with `to_sign` above zero but no known local record. No record ID is invented. |
+| `missing_witnesses` | Sorted witnesses without a counted receipt, when the current local check knows the status of every witness. A verified receipt alone does not count if its pages do not check out. |
+| `phase` | `holding` until the start is saved; otherwise `refilling`, `checking`, or `waiting`. `waiting` includes a missing connection to the bound hub or unresolved hub scope. Terminal phases are `complete` and `overridden`. |
+| `blockers`, `more_blockers` | The first 64 unique known blockers, sorted by reason then ASCII identifier tuple, with absent identifiers before present ones. `more_blockers` is true exactly when more known blockers were left out. An empty or truncated list is not proof of readiness. |
+| `done` | `none` before completion, after override or on a non-witness; `pending` for a stored done intent waiting for publication; `acknowledged` after publication is acknowledged. |
+
+`held`, `blocked_modules`, `missing_witnesses`, and `done` are omitted when
+the local state does not establish a value. In particular, after a restart
+the guard and witness checks must run again; an omitted member is not
+`false`, an empty list, or `done:"none"`. A hold still appears as `holding`
+when its start is missing, even if the hub is disconnected or has changed.
+
+Every blocker has `reason` and `incident_id`, plus the following members:
+
+| Reason | Additional members, in sort order |
+| --- | --- |
+| `recovery_capacity` | none |
+| `recovery_evidence_conflict` | `bucket_key` |
+| `recovery_evidence_missing` | `bucket_key` |
+| `recovery_hub_changed` | none |
+| `recovery_removal_unresolved` | `module_id`, `record_id` |
+| `recovery_signer_unknown` | `machine_id` for a computer, followed by `key_fingerprint` when known; only `key_fingerprint` for a device |
+| `recovery_start_missing` | `origin` |
+| `removed_without_receipt` | `machine_id` |
+
+Keys are validated permission slots (`grant.<id>`, `revoke.<id>`,
+`deny.<id>`, or `lift.<id>`), `recovery.page.<recovery_id>.<signer>.<index>`
+for the first missing page of a verified receipt, or, on a non-witness,
+`recovery.receipt.<recovery_id>.<signer>` for a witness known to be without
+a verified receipt. Unreadable or refused contents at a relevant key count
+as missing evidence. IDs of incidents, machines, and records are 32 lowercase
+hex digits; recovery IDs and key fingerprints are 64. No container or
+unverified key name appears in the reply. In `complete`, only a pending
+done blocked by capacity can contribute `recovery_capacity`. A pending
+done blocked by `vault_unavailable` contributes no blocker.
+
+[Generated requests and expected replies](../crates/fed-module/tests/fixtures/permission-recovery-status-v1/)
+are available for independent replay, not producer interoperability evidence.
 
 ### A computer that was removed from its account
 

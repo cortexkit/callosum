@@ -96,6 +96,13 @@ impl Footing {
             && (now.nonce().is_none() || now.answers.is_some() || now.use_anyway())
     }
 
+    pub(super) fn allows_recovery_caught_up(&self, now: &Self) -> bool {
+        self.link.is_some()
+            && self.link == now.link
+            && self.allows_caught_up(now)
+            && (now.nonce().is_none() || now.answers.is_some())
+    }
+
     /// Whether `machine`, this computer, may tell another one that its records are on the hub.
     /// While it catches up itself, its own line has to stand there first, or its answer would
     /// pass for that of a computer that wasn't away.

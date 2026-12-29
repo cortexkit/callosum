@@ -44,9 +44,7 @@ struct Checked {
     record: Option<CheckedRecord>,
     /// A verified daemon setting in the form the daemon takes.
     wire: Option<FleetDeliverRecord>,
-    /// For a revoke, deny or lift of this fleet that isn't refused, whether its
-    /// signature was checked.
-    removal: Option<bool>,
+    removal: Option<RemovalCheck>,
     /// A verified grant or revoke that names only other computers.
     for_others: bool,
     /// Such a record whose signer's key this computer doesn't know, or not yet.
@@ -55,6 +53,13 @@ struct Checked {
     cancels_grants: Vec<String>,
     /// When a container from the future is worth checking again.
     recheck_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RemovalCheck {
+    Held,
+    Verified,
+    Rejected,
 }
 
 struct CheckedRecord {
@@ -77,7 +82,7 @@ struct Slot {
     /// The outcome the store holds for this container.
     recorded: Option<&'static str>,
     /// The last [`Checked::removal`] that the store was given.
-    kept: Option<bool>,
+    kept: Option<RemovalCheck>,
 }
 
 impl Slot {
@@ -192,7 +197,7 @@ impl Inventory {
             slot.in_cut = true;
             slot.on_hub = true;
             // The store can have had no room for one that isn't verified.
-            slot.kept = slot.kept.filter(|verified| *verified);
+            slot.kept = slot.kept.filter(|check| *check == RemovalCheck::Verified);
             slots.push(slot);
         }
         self.prune = true;
@@ -294,6 +299,9 @@ pub(super) struct Delivery {
     kind: Kind,
     /// The record names only other computers, so no answer about it counts here.
     pub for_others: bool,
+    /// Deliver again even if the store already has a delivery and an answer.
+    pub replay: bool,
+    pub ordinarily_due: bool,
     /// For a lift, the containers of the denies it names, as far as they are
     /// here. The lift is due again once one of them is handed over.
     pub lifted: Vec<String>,
@@ -313,12 +321,24 @@ impl Delivery {
 
 impl FleetCarrier {
     /// Check what is new, then list what each guard still has to receive.
+    #[cfg(test)]
     pub(super) fn sweep(
         &self,
         lease: &FleetLease,
         guards: &Guards,
         inventory: &mut Inventory,
         book: FleetKeyBook,
+    ) -> Result<Sweep, String> {
+        self.sweep_with_replay(lease, guards, inventory, book, &BTreeSet::new())
+    }
+
+    pub(super) fn sweep_with_replay(
+        &self,
+        lease: &FleetLease,
+        guards: &Guards,
+        inventory: &mut Inventory,
+        book: FleetKeyBook,
+        replay: &BTreeSet<String>,
     ) -> Result<Sweep, String> {
         #[cfg(test)]
         self.sweeps.fetch_add(1, Ordering::SeqCst);
@@ -402,6 +422,8 @@ impl FleetCarrier {
                     record: record.canonical.clone(),
                     kind: record.kind,
                     for_others: checked.for_others,
+                    replay: false,
+                    ordinarily_due: true,
                     lifted: Vec::new(),
                 };
                 if checked.for_others {
@@ -442,8 +464,14 @@ impl FleetCarrier {
                     denies.insert((id.clone(), digest.clone()), slot.hash.clone());
                 }
                 let Some(guard) = ready else { continue };
-                if !answered || !delivered(guard) {
-                    sweep.deliveries.push(delivery(guard));
+                let ordinarily_due = !answered || !delivered(guard);
+                let replay = replay.contains(&guard.module);
+                if ordinarily_due || replay {
+                    sweep.deliveries.push(Delivery {
+                        ordinarily_due,
+                        replay,
+                        ..delivery(guard)
+                    });
                 }
             }
         }
@@ -627,14 +655,14 @@ impl FleetCarrier {
             Decision::Ignore(reason) => (None, reason.code(), false),
             Decision::Drop(reason) => (None, reason.code(), true),
         };
-        let rejected = |outcome, dropped| Checked {
+        let rejected = |outcome, dropped, removal| Checked {
             outcome,
             rejected: true,
             dropped,
             unread_kind: None,
             record: None,
             wire: None,
-            removal: None,
+            removal,
             for_others: false,
             others_signer_unknown: false,
             showable: None,
@@ -642,17 +670,24 @@ impl FleetCarrier {
             recheck_at_ms: None,
         };
         let Some(record) = record else {
+            // A definite refusal of a readable removal frees its retained
+            // bytes. Undecodable slots are not a verdict on a removal.
+            let removal = (dropped
+                && decode_record(bytes).is_some_and(|record| {
+                    is_removal(record.kind()) && bucket_key(&record).ok().as_deref() == Some(key)
+                }))
+            .then_some(RemovalCheck::Rejected);
             return Ok(Checked {
                 unread_kind: unread_kind(outcome, lease, bytes),
-                ..rejected(outcome, dropped)
+                ..rejected(outcome, dropped, removal)
             });
         };
         if bucket_key(&record).ok().as_deref() != Some(key) {
-            return Ok(rejected("wrong_slot", true));
+            return Ok(rejected("wrong_slot", true, None));
         }
         let (Some(meta), Ok(canonical)) = (Meta::from_record(&record), record.canonical_bytes())
         else {
-            return Ok(rejected(outcome, dropped));
+            return Ok(rejected(outcome, dropped, None));
         };
         let wire = if outcome == "deliver" && meta.kind == SETTING && meta.issuer == settings::GUARD
         {
@@ -663,9 +698,11 @@ impl FleetCarrier {
         };
         let removal = match outcome {
             _ if !is_removal(record.kind()) => None,
-            "deliver" => Some(true),
-            "not_addressed" => judge_removal(lease, book, now, &self.machine, bytes),
-            _ => Some(false),
+            "deliver" => Some(RemovalCheck::Verified),
+            "not_addressed" => {
+                decide_for_named(lease, book, now, &self.machine, bytes, &record).map(removal_check)
+            }
+            _ => Some(RemovalCheck::Held),
         };
         let named = (outcome == "not_addressed"
             && matches!(record.kind(), Kind::Grant | Kind::Revoke))
@@ -681,7 +718,7 @@ impl FleetCarrier {
         };
         let (showable, cancels_grants) = match record {
             Record::Grant(ref grant) if shape == Some(Ok(())) => (Some(grant.clone()), Vec::new()),
-            Record::Revoke(ref revoke) if removal == Some(true) => (
+            Record::Revoke(ref revoke) if removal == Some(RemovalCheck::Verified) => (
                 None,
                 revoke
                     .cancels
@@ -786,28 +823,40 @@ impl FleetCarrier {
     fn keep_removals(&self, lease: &FleetLease, inventory: &mut Inventory) -> Result<(), String> {
         let is_new = |slot: &Slot| {
             let removal = slot.checked.as_ref().and_then(|checked| checked.removal);
-            // `None`, not verified, verified: only a step up is news.
-            removal.filter(|_| slot.kept < removal)
+            removal.filter(|_| slot.kept != removal)
         };
         let mut rows = Vec::new();
+        let mut rejected = Vec::new();
         for (key, slots) in &inventory.slots {
             for slot in slots {
-                if let Some(verified) = is_new(slot) {
+                if let Some(check) = is_new(slot) {
+                    if check == RemovalCheck::Rejected {
+                        rejected.push((key.as_str(), slot.hash.as_str()));
+                        continue;
+                    }
                     rows.push(FleetRemoval {
                         key,
                         hash: &slot.hash,
+                        record_digest: slot
+                            .checked
+                            .as_ref()
+                            .and_then(|checked| checked.record.as_ref())
+                            .map(|record| record.digest.as_str()),
                         container: &slot.bytes,
-                        is_checked: verified,
+                        is_checked: check == RemovalCheck::Verified,
                     });
                 }
             }
         }
-        if rows.is_empty() {
+        if rows.is_empty() && rejected.is_empty() {
             return Ok(());
         }
-        self.while_current(lease, || self.store.fleet_keep_removals(&lease.id, &rows))
-            .unwrap_or(Ok(()))
-            .map_err(|error| error.to_string())?;
+        let Some(result) = self.while_current(lease, || {
+            self.store.fleet_keep_removals(&lease.id, &rows, &rejected)
+        }) else {
+            return Ok(());
+        };
+        result.map_err(|error| error.to_string())?;
         for slot in inventory.slots.values_mut().flatten() {
             slot.kept = is_new(slot).or(slot.kept);
         }
@@ -880,20 +929,28 @@ fn decide(
     decided
 }
 
-/// Whether the signature of a revoke, deny or lift of this fleet was checked, whichever
-/// computers it names. `None` if it is refused or something else.
+/// Verify a readable removal in its own slot, whichever computers it names.
 pub(super) fn judge_removal(
     lease: &FleetLease,
     book: &FleetKeyBook,
     now: u64,
     own: &str,
+    key: &str,
     bytes: &[u8],
-) -> Option<bool> {
+) -> Option<(RemovalCheck, Record)> {
     let record = decode_record(bytes).filter(|record| is_removal(record.kind()))?;
-    match decide_for_named(lease, book, now, own, bytes, &record)? {
-        Decision::Deliver(_) => Some(true),
-        Decision::Hold(_) => Some(false),
-        Decision::Ignore(_) | Decision::Drop(_) => None,
+    if bucket_key(&record).ok().as_deref() != Some(key) {
+        return None;
+    }
+    let decision = decide_for_named(lease, book, now, own, bytes, &record)?;
+    Some((removal_check(decision), record))
+}
+
+fn removal_check(decision: Decision) -> RemovalCheck {
+    match decision {
+        Decision::Deliver(_) => RemovalCheck::Verified,
+        Decision::Hold(_) => RemovalCheck::Held,
+        Decision::Ignore(_) | Decision::Drop(_) => RemovalCheck::Rejected,
     }
 }
 

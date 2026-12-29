@@ -859,6 +859,13 @@ fn preflight_target(store_path: &Path) -> Result<(), StoreError> {
         return Ok(());
     }
     let connection = open_read_only_store(store_path)?;
+    if current_schema_version(&connection)
+        .map_err(|error| trust_error(format!("inspect target schema: {error}")))?
+        >= PERMISSION_RECOVERY_SCHEMA
+    {
+        super::permission_recovery::check_trust_import(&connection)
+            .map_err(|error| trust_error(error.to_string()))?;
+    }
     check_never_restore_empty(&connection)?;
     check_trust_tables_empty(&connection)?;
     check_import_not_committed(&connection)
@@ -2017,6 +2024,7 @@ pub(super) fn import_trust_document_with_clock(
     let (retirements_reapplied, retired_keys) = store.store.with_conn(|connection| {
         let transaction =
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
+        super::permission_recovery::check_trust_import(&transaction)?;
         check_never_restore_empty_conn(&transaction)?;
         check_trust_tables_empty_conn(&transaction)?;
         check_import_not_committed(&transaction)?;

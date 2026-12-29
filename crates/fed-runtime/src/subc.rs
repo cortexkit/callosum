@@ -44,6 +44,9 @@ mod own_vault_keys;
 pub(crate) mod vault_diagnostics;
 pub use own_vault_keys::*;
 use vault_diagnostics::{vault_error_code, vault_refusal_category, VaultCallLog, VaultOperation};
+mod catalog_read;
+mod recovery_guards;
+pub use recovery_guards::{RecheckedRecoveryGuards, RecoveryGuardCheck, RecoveryGuardCheckError};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOW_PEER_DISPATCH_THRESHOLD: Duration = Duration::from_secs(1);
@@ -163,6 +166,7 @@ pub struct CatalogClient {
     phone_declarations: Mutex<PhoneDeclarationCache>,
     phone_declarations_incomplete: std::sync::atomic::AtomicBool,
     fleet_guards: tokio::sync::watch::Sender<crate::fleet_carrier::Guards>,
+    recovery_guards: Option<recovery_guards::GuardCatalog>,
     approvals_takes_taps: tokio::sync::watch::Sender<bool>,
     entorhinal_registration: tokio::sync::watch::Sender<Option<serde_json::Value>>,
     agent_coordination: tokio::sync::watch::Sender<Option<serde_json::Value>>,
@@ -712,6 +716,7 @@ impl CatalogClient {
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
             fleet_guards: Default::default(),
+            recovery_guards: None,
             approvals_takes_taps: Default::default(),
             entorhinal_registration: Default::default(),
             agent_coordination: Default::default(),
@@ -733,6 +738,7 @@ impl CatalogClient {
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
             fleet_guards: Default::default(),
+            recovery_guards: None,
             approvals_takes_taps: Default::default(),
             entorhinal_registration: Default::default(),
             agent_coordination: Default::default(),
@@ -870,7 +876,6 @@ impl CatalogClient {
             match self.catalog_read(None, control_timeout).await {
                 Ok(result) => result,
                 Err(error) => {
-                    self.publish_fleet_guards(Default::default());
                     self.publish_approvals_takes_taps(false);
                     if self.stream.lock().await.is_none() {
                         *cache = PhoneDeclarationCache::default();
@@ -878,7 +883,6 @@ impl CatalogClient {
                     return Err(error);
                 }
             };
-        self.publish_fleet_guards(crate::fleet_carrier::guard_registry(&modules));
         self.publish_approvals_takes_taps(crate::fleet_carrier::approvals_takes_taps(&modules));
         publish_registration(
             &self.entorhinal_registration,
@@ -1087,8 +1091,9 @@ impl CatalogClient {
             .send_if_modified(|previous| std::mem::replace(previous, next) != next);
     }
 
-    fn publish_fleet_guards(&self, next: crate::fleet_carrier::Guards) {
+    fn publish_fleet_guards(&self, mut next: crate::fleet_carrier::Guards) {
         self.fleet_guards.send_if_modified(|previous| {
+            crate::fleet_carrier::keep_continuous_recovery_registrations(previous, &mut next);
             if *previous == next {
                 return false;
             }
@@ -1111,100 +1116,6 @@ impl CatalogClient {
     pub(crate) fn phone_declarations_incomplete(&self) -> bool {
         self.phone_declarations_incomplete
             .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    async fn catalog_read(
-        &self,
-        module_id: Option<&str>,
-        control_timeout: Duration,
-    ) -> Result<(u64, Vec<CatalogEntry>, bool), CatalogClientError> {
-        let mut guard = self.stream.lock().await;
-        let reconnected = guard.is_none();
-        // A filtered read belongs to the full snapshot's connection. If that
-        // connection ended, the next full read must establish the new baseline.
-        if reconnected && module_id.is_some() {
-            return Err(CatalogClientError::ConnectionClosed);
-        }
-        let corr = next_nonzero_corr(&self.next_corr);
-        let body = serde_json::to_vec(&ClientControlRequest::CatalogList {
-            module_id: module_id.map(str::to_owned),
-        })
-        .expect("catalog.list serialization cannot fail");
-        // Channel 0 is the control channel; its reserved epoch is 0 (subc wire
-        // v1-final: epochs are per-route, control never rebinds).
-        let frame = Frame::build(
-            FrameType::Request,
-            Flags::new(false, Priority::Passive, false),
-            0,
-            0,
-            corr,
-            body,
-        )
-        .expect("control frame build cannot fail");
-
-        let result = timeout(control_timeout, async {
-            if guard.is_none() {
-                *guard = Some(self.connect_catalog().await?);
-            }
-            let stream = guard.as_mut().expect("just installed");
-            write_frame(stream, &frame).await.map_err(io_err)?;
-            loop {
-                let frame = read_frame(stream)
-                    .await
-                    .map_err(io_err)?
-                    .ok_or(CatalogClientError::ConnectionClosed)?;
-                if frame.header.channel == 0
-                    && frame.header.corr == corr
-                    && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
-                {
-                    return Ok(frame);
-                }
-            }
-        })
-        .await;
-
-        let frame = match result {
-            Ok(Ok(frame)) => frame,
-            Ok(Err(e)) => {
-                *guard = None; // force reconnect next time
-                return Err(e);
-            }
-            Err(_) => {
-                *guard = None;
-                return Err(CatalogClientError::Timeout);
-            }
-        };
-
-        if frame.header.ty == FrameType::Error {
-            return Err(CatalogClientError::Rejected(
-                String::from_utf8_lossy(&frame.body).into_owned(),
-            ));
-        }
-        let response = decode_catalog_response(&frame.body).map_err(|e| {
-            CatalogClientError::Rejected(format!("undecodable catalog.list response: {e}"))
-        })?;
-        let ClientControlResponse::CatalogList {
-            generation,
-            mut modules,
-            ..
-        } = response
-        else {
-            return Err(CatalogClientError::Rejected(
-                "catalog.list answered with a different op".to_string(),
-            ));
-        };
-
-        // Keep offers and sharing settings through startup and restart. Older
-        // daemons omit state and only list connected modules.
-        modules.retain(|entry| {
-            matches!(
-                entry.state,
-                None | Some(
-                    CatalogState::Running | CatalogState::Starting | CatalogState::Restarting
-                )
-            )
-        });
-        Ok((generation, modules, reconnected))
     }
 
     async fn connect(&self) -> Result<TcpStream, CatalogClientError> {

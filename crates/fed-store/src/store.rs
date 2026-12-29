@@ -227,6 +227,7 @@ const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
 const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
 const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
 const TOMBSTONE_SELF_SCHEMA: u32 = 124;
+const PERMISSION_RECOVERY_SCHEMA: u32 = 125;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -625,6 +626,25 @@ const DERIVED_TABLES: &[&str] = &[
     "hub_local_pin",
     "hub_move_pending",
     "hub_move_binding",
+    // Recovery obligations and evidence belong to this installation, not its pairings.
+    "permission_recovery_schema",
+    "permission_recovery_incidents",
+    "permission_recovery_starts",
+    "permission_recovery_pages",
+    "permission_recovery_receipts",
+    "permission_recovery_containers",
+    "permission_recovery_done",
+    "permission_recovery_overrides",
+    "permission_recovery_holds",
+    "permission_recovery_guards",
+    "permission_recovery_acks",
+    "permission_recovery_intents",
+    "permission_recovery_skips",
+    "permission_recovery_skip_overflow",
+    "permission_recovery_conflicts",
+    "permission_recovery_conflict_overflow",
+    "permission_recovery_debts",
+    "permission_recovery_questions",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
@@ -2665,9 +2685,15 @@ mod send_log;
 use send_log::*;
 
 mod fleet_carrier;
+mod permission_recovery;
 pub use fleet_carrier::{
     FleetDenyWrite, FleetPublication, FleetRecordKeys, FleetRemoval, FleetReportWrite, QueuedDeny,
     SeenFleetContainer,
+};
+pub use permission_recovery::{
+    DebtGuard, DebtQuestion, DebtQuestions, DebtResync, FleetBookPermissions, RecoveryGuardAck,
+    RecoveryGuardAckWrite, RecoveryHoldWrite, RecoveryIncidentScope, RecoverySkippedRemovals,
+    RecoveryStoredDone, RecoveryStoredPhase, RecoveryStoredStart, RecoveryStoredStatus,
 };
 mod trust;
 #[cfg(test)]

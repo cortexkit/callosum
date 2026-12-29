@@ -1293,6 +1293,13 @@ mod relay_manager_progress {
             };
             let local = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
+                // As the listener does: the greeting is refused if this
+                // pairing changes after the handshake began.
+                let hub_attempt = fixture
+                    .shared
+                    .store
+                    .hub_hello_attempt(fixture.peer_key.public())
+                    .unwrap();
                 let noise = respond(
                     &mut stream,
                     fixture.shared.keypair.clone(),
@@ -1306,7 +1313,7 @@ mod relay_manager_progress {
                         Box::new(stream),
                         noise,
                         RemoteEndpoint::Unknown,
-                        TEST_HUB_ATTEMPT,
+                        hub_attempt,
                     ))
                     .await
                     .unwrap();

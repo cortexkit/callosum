@@ -31,6 +31,8 @@ mod deny_tests;
 mod departed_tests;
 #[path = "guard_replies_tests.rs"]
 mod guard_replies_tests;
+#[path = "hold_book_tests.rs"]
+mod hold_book_tests;
 #[path = "kept_removals_tests.rs"]
 mod kept_removals_tests;
 #[path = "lanes_tests.rs"]
@@ -41,6 +43,10 @@ mod membership_tests;
 mod publish_tests;
 #[path = "reading_tests.rs"]
 mod reading_tests;
+#[path = "recovery_ack_tests.rs"]
+mod recovery_ack_tests;
+#[path = "recovery_status_tests.rs"]
+mod recovery_status_tests;
 #[path = "removed_tests.rs"]
 mod removed_tests;
 #[path = "service_reads_tests.rs"]
@@ -498,7 +504,19 @@ impl Fixture {
 
     /// Open the store in `dir`, as a restart does if one is already there.
     fn in_dir(dir: TestDir, fleet: &str, machine: &str, issuer: &str) -> Self {
+        Self::in_dir_with_recovery_build(dir, fleet, machine, issuer, RecoveryMode::Reader)
+    }
+
+    fn in_dir_with_recovery_build(
+        dir: TestDir,
+        fleet: &str,
+        machine: &str,
+        issuer: &str,
+        build: RecoveryMode,
+    ) -> Self {
         let store = Arc::new(FedStore::open(&store_in(&dir)).unwrap());
+        let recovery_mode =
+            RecoveryMode::from_origin(build, store.permission_recovery_reader_mode().ok());
         let (sender, calls) = mpsc::unbounded_channel();
         let guard = Guard {
             module: issuer.into(),
@@ -511,6 +529,8 @@ impl Fixture {
             takes_taps: false,
             takes_others: false,
             takes_shown: false,
+            acknowledges_holds: false,
+            recovery_registration: None,
         };
         let (approvals_takes_taps, approvals_receiver) = watch::channel(false);
         let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
@@ -544,6 +564,10 @@ impl Fixture {
             returned_card: Default::default(),
             broken_reads: Mutex::default(),
             resyncs: Mutex::default(),
+            recovery_mode,
+            recovery_books: Mutex::default(),
+            recovery_run: uuid::Uuid::new_v4(),
+            recovery_status: Mutex::default(),
             lines_wanted: tokio::sync::Notify::new(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),

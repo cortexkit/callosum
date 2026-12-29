@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     catch_up_lines_tests::ANSWER,
+    hold_book_tests::seed_catch_up_debt,
     lanes_tests::{until, Guarded, OTHER_GUARD},
     status_vectors_tests::{pair_computer, revoke, stage_record},
     *,
@@ -114,6 +115,11 @@ impl Computer {
     async fn restart_with_approvals(mut self, approvals: Option<Arc<dyn ModuleService>>) -> Self {
         self.stop().await;
         let link = self.fixture.bucket.link.lock().unwrap().clone();
+        let disconnected = self
+            .fixture
+            .bucket
+            .disconnected
+            .load(std::sync::atomic::Ordering::SeqCst);
         let Fixture {
             carrier,
             bucket,
@@ -137,6 +143,7 @@ impl Computer {
         }
         let mut again = Self::in_dir(dir, SELF, Guarded::default());
         *again.fixture.bucket.link.lock().unwrap() = link;
+        again.set_hub_disconnected(disconnected);
         if let Some(approvals) = approvals {
             again.use_approvals(approvals);
         }
@@ -470,6 +477,43 @@ async fn returned_computer_card_yes_without_a_hub_answers_each_ready_guard_and_q
         assert!(caught(&computer, module)[2]["through"].as_u64().unwrap() > 0);
     }
     computer.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_debt_survives_the_offline_return_card_and_restart() {
+    for state in ["open", "settled"] {
+        let mut computer = Computer::new();
+        computer.use_own_hub();
+        seed_catch_up_debt(&computer.fixture, FLEET, ISSUER, state);
+        computer.set_hub_disconnected(true);
+        computer.return_with_other_computers();
+        computer.allow_without_others();
+        computer.start();
+        until(
+            "the debt-free guard hears the offline return answer",
+            || computer.guarded.caught_up(OTHER_GUARD),
+        )
+        .await;
+        assert!(!computer.guarded.caught_up(ISSUER), "{state}");
+
+        computer = computer.restart().await;
+        until(
+            "the debt-free guard hears the offline return after restart",
+            || computer.guarded.caught_up(OTHER_GUARD),
+        )
+        .await;
+        assert!(!computer.guarded.caught_up(ISSUER), "{state}");
+        assert_eq!(computer.catching_up().unwrap()["use_anyway"], true);
+
+        computer.set_hub_disconnected(false);
+        until("the debt-free guard also catches up with the hub", || {
+            computer.guarded.caught_up_params.lock().unwrap().len() >= 2
+        })
+        .await;
+        assert!(!computer.guarded.caught_up(ISSUER), "{state}");
+        assert!(computer.catching_up().is_some());
+        computer.stop().await;
+    }
 }
 
 #[derive(Default)]
