@@ -204,4 +204,4 @@ async fn wait_for_answer<T>(
 
 #[cfg(test)]
 #[path = "introduction_question_tests.rs"]
-mod tests;
+pub(crate) mod tests;

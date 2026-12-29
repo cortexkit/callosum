@@ -49,12 +49,12 @@ impl ModuleHandler for Handler {
     }
 }
 
-struct Service {
+pub(crate) struct Service {
     stream: TcpStream,
     module: JoinHandle<Result<(), SubcModuleError>>,
     consumer: Arc<ConsumerDispatchShared>,
     daemon: ScriptedDaemon,
-    _rig: Rig,
+    _rig: Option<Rig>,
 }
 
 impl Service {
@@ -76,27 +76,71 @@ impl Service {
             relay_control: None,
             shutdown: Default::default(),
         });
+        let (consumer, daemon) = scripted_daemon::start("introduction-question").await;
+        let root = rig.fixture.path.parent().unwrap();
+        let mut service = Self::serving(root, hub, consumer, daemon).await;
+        service._rig = Some(rig);
+        service
+    }
+
+    pub(crate) async fn serving(
+        root: &std::path::Path,
+        hub: Arc<RemotePairHub>,
+        consumer: Arc<ConsumerDispatchShared>,
+        daemon: ScriptedDaemon,
+    ) -> Self {
         let handle = Arc::new(OnceLock::new());
         let handler = Handler {
             hub,
             handle: handle.clone(),
             caller: Mutex::new(None),
         };
-        let (sdk, serve, stream) = scripted_daemon::register_module(
-            rig.fixture.path.parent().unwrap(),
-            handler,
-            &["operator.confirm"],
-        )
-        .await;
+        let (sdk, serve, stream) =
+            scripted_daemon::register_module(root, handler, &["operator.confirm"]).await;
         assert!(handle.set(sdk).is_ok());
-        let (consumer, daemon) = scripted_daemon::start("introduction-question").await;
         Self {
             stream,
             module: tokio::spawn(serve),
             consumer,
             daemon,
-            _rig: rig,
+            _rig: None,
         }
+    }
+
+    pub(crate) async fn bind_reserved(&mut self) {
+        let principal = Principal::Reserved {
+            module_id: "callosum".into(),
+        };
+        self.bind(serde_json::to_value(principal).unwrap()).await;
+    }
+
+    pub(crate) async fn accept_owned_route(&mut self) {
+        let frame = self.daemon.next_of(FrameType::Request).await;
+        assert_eq!(frame.header.channel, 0);
+        let open: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(open["op"], "route.open");
+        assert_eq!(
+            open["identity"],
+            serde_json::to_value(own_key_bind_identity()).unwrap()
+        );
+        assert_eq!(
+            open["target"],
+            json!({"kind":"management_surface", "module_id":"callosum"})
+        );
+        self.bind_reserved().await;
+        let bound = subc_control::ClientControlResponse::RouteOpen {
+            route_channel: FIRST_ROUTE_CHANNEL,
+            route_epoch: ROUTE_EPOCH,
+            request_window: None,
+            watch_window: None,
+        };
+        self.daemon.send(reply(
+            FrameType::Response,
+            0,
+            0,
+            frame.header.corr,
+            serde_json::to_vec(&bound).unwrap(),
+        ));
     }
 
     async fn bind(&mut self, principal: Value) {
@@ -108,7 +152,7 @@ impl Service {
             json!({
                 "op":"route.bind", "route_channel":FIRST_ROUTE_CHANNEL, "epoch":ROUTE_EPOCH,
                 "target":{"kind":"management_surface", "module_id":"callosum"},
-                "identity":{"harness":"test", "session":"test"}, "principal":principal,
+                "identity":own_key_bind_identity(), "principal":principal,
             }),
         )
         .await;
@@ -119,7 +163,14 @@ impl Service {
         );
     }
 
-    async fn send(&mut self, ty: FrameType, channel: u16, epoch: u32, corr: u64, body: Value) {
+    pub(crate) async fn send(
+        &mut self,
+        ty: FrameType,
+        channel: u16,
+        epoch: u32,
+        corr: u64,
+        body: Value,
+    ) {
         let body = if body.is_null() {
             Vec::new()
         } else {
@@ -141,6 +192,11 @@ impl Service {
     async fn start_call(&mut self) -> JoinHandle<Result<(), &'static str>> {
         let consumer = Arc::clone(&self.consumer);
         let call = tokio::spawn(async move { ask(consumer.as_ref(), key(0x21), key(0x22)).await });
+        self.relay_question([key(0x21), key(0x22)]).await;
+        call
+    }
+
+    pub(crate) async fn relay_question(&mut self, [left, right]: [PublicKey; 2]) {
         let request = self.daemon.next_of(FrameType::Request).await;
         assert_eq!(
             (request.header.channel, request.header.epoch),
@@ -149,14 +205,13 @@ impl Service {
         assert_eq!(
             serde_json::from_slice::<Value>(&request.body).unwrap(),
             json!({
-                "method": OPERATION, "params": {"left": key(0x21).to_hex(), "right": key(0x22).to_hex()},
+                "method": OPERATION, "params": {"left": left.to_hex(), "right": right.to_hex()},
             })
         );
         write_frame(&mut self.stream, &request).await.unwrap();
-        call
     }
 
-    async fn confirm(&mut self) -> u64 {
+    pub(crate) async fn question(&mut self) -> (u64, OperatorConfirmRequest) {
         let frame = self.next().await;
         assert_eq!(
             (frame.header.ty, frame.header.channel),
@@ -171,11 +226,43 @@ impl Service {
         assert_eq!(confirm.operation, None);
         assert_eq!(confirm.approver_pairing, None);
         assert_eq!(confirm.approver_key, None);
-        assert_eq!(confirm.summary, "Pair \"computer 21\" and \"computer 22\" with each other? This computer then vouches for each of them. They share like computers you pair by hand.");
-        frame.header.corr
+        (frame.header.corr, confirm)
     }
 
-    async fn stop(self) {
+    async fn confirm(&mut self) -> u64 {
+        let (corr, confirm) = self.question().await;
+        assert_eq!(confirm.summary, "Pair \"computer 21\" and \"computer 22\" with each other? This computer then vouches for each of them. They share like computers you pair by hand.");
+        corr
+    }
+
+    pub(crate) async fn answer(&mut self, corr: u64, response: FrameType, body: Value) {
+        self.send(response, 0, 0, corr, body).await;
+        let answer = self.next().await;
+        assert_eq!(
+            (answer.header.ty, answer.header.channel),
+            (FrameType::Response, FIRST_ROUTE_CHANNEL)
+        );
+        self.daemon.send(answer);
+    }
+
+    pub(crate) async fn withdrawal(&mut self, corr: u64) {
+        let cancel = self.daemon.next_of(FrameType::Cancel).await;
+        assert_eq!(cancel.header.channel, FIRST_ROUTE_CHANNEL);
+        write_frame(&mut self.stream, &cancel).await.unwrap();
+        let withdrawn = self.next().await;
+        assert_eq!(
+            (
+                withdrawn.header.ty,
+                withdrawn.header.channel,
+                withdrawn.header.epoch,
+                withdrawn.header.corr
+            ),
+            (FrameType::Cancel, 0, 0, corr),
+            "the service must withdraw the same operator question",
+        );
+    }
+
+    pub(crate) async fn stop(self) {
         drop(self.stream);
         timeout(WAIT, self.module).await.unwrap().unwrap().unwrap();
     }
@@ -232,13 +319,7 @@ async fn local_route_asks_enrollment_and_only_service_yes_counts() {
         let call = service.start_call().await;
         let corr = service.confirm().await;
         assert!(!call.is_finished(), "the question still needs an answer");
-        service.send(response, 0, 0, corr, body).await;
-        let answer = service.next().await;
-        assert_eq!(
-            (answer.header.ty, answer.header.channel),
-            (FrameType::Response, FIRST_ROUTE_CHANNEL)
-        );
-        service.daemon.send(answer);
+        service.answer(corr, response, body).await;
         assert_eq!(timeout(WAIT, call).await.unwrap().unwrap(), expected);
     }
     service.stop().await;
@@ -259,20 +340,7 @@ async fn dropping_the_local_call_withdraws_its_operator_question() {
         .unwrap()
         .unwrap_err()
         .is_cancelled());
-    let cancel = service.daemon.next_of(FrameType::Cancel).await;
-    assert_eq!(cancel.header.channel, FIRST_ROUTE_CHANNEL);
-    write_frame(&mut service.stream, &cancel).await.unwrap();
-    let withdrawn = service.next().await;
-    assert_eq!(
-        (
-            withdrawn.header.ty,
-            withdrawn.header.channel,
-            withdrawn.header.epoch,
-            withdrawn.header.corr
-        ),
-        (FrameType::Cancel, 0, 0, corr),
-        "the service must withdraw the same operator question",
-    );
+    service.withdrawal(corr).await;
     service.stop().await;
 }
 

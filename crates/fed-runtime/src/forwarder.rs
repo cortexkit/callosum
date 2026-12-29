@@ -36,7 +36,9 @@ use fed_core::{
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use subc_control::RouteTargetPin;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+#[cfg(test)]
+use tokio::sync::Semaphore;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -55,6 +57,8 @@ use crate::store::FaultPoint;
 mod audit_queue;
 mod canonical;
 mod effect_registry;
+mod execution_budget;
+pub(crate) use execution_budget::{ExecutionBudget, ExecutionPermit};
 mod final_start;
 mod phone_mutation;
 pub(crate) use phone_mutation::AdmittedPhoneMutation;
@@ -889,122 +893,6 @@ impl OutboundCallFrame {
     /// Whether this frame carries an audit row that must be written first.
     pub(crate) fn needs_audit(&self) -> bool {
         self.pending_audit.is_some()
-    }
-}
-
-/// A peer-static-key execution budget shared by every session forwarder.
-///
-/// Tokio's semaphore owns the usable permits. The small synchronous state only
-/// tracks resize debt so a lower primary-session limit can grandfather permits
-/// that are already held without allowing new dispatches above the new limit.
-///
-/// THIS BUDGET SIZES CALLS THAT END. Every holder is a dispatch running against
-/// a deadline, so a permit is short-lived and the capacity bounds concurrency
-/// rather than lifetime. A HELD-OPEN CALL BREAKS THAT ASSUMPTION AND MUST NOT
-/// TAKE A PERMIT FROM HERE: it holds one for the life of a subscription, so N
-/// of them permanently remove N slots from a budget whose default is 64, and
-/// the surface answers `fed_busy` to every ordinary call after that. The
-/// failure is a whole-surface outage caused by clients doing exactly what the
-/// feature invited, and it is not observable in testing at low N -- it arrives
-/// when the Nth phone subscribes.
-///
-/// That is why subscriptions (fed-wire §8.9, the `subscribe-v1` feature) have
-/// their own limits rather than a larger number here: `max_subscriptions` per
-/// peer, a capped dedicated watch route per module, and their own open-rate
-/// bucket. None of them takes an `ExecutionBudget` permit. Raising this
-/// capacity instead would only trade the outage for a slower one, with unary
-/// traffic sharing a pool with holders that never return.
-pub(crate) struct ExecutionBudget {
-    slots: Arc<Semaphore>,
-    resize: StdMutex<ExecutionResize>,
-}
-
-struct ExecutionResize {
-    target_capacity: usize,
-    semaphore_capacity: usize,
-    share_permits: usize,
-}
-
-impl ExecutionBudget {
-    pub(crate) fn new(capacity: usize) -> Arc<Self> {
-        Arc::new(Self {
-            slots: Arc::new(Semaphore::new(capacity)),
-            resize: StdMutex::new(ExecutionResize {
-                target_capacity: capacity,
-                semaphore_capacity: capacity,
-                share_permits: 0,
-            }),
-        })
-    }
-
-    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<ExecutionPermit> {
-        let _resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
-        Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .ok()
-            .map(|permit| ExecutionPermit {
-                budget: Arc::clone(self),
-                permit: Some(permit),
-                share: false,
-            })
-    }
-
-    pub(crate) fn try_acquire_share(self: &Arc<Self>) -> Option<ExecutionPermit> {
-        let mut resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
-        if self.slots.available_permits() < 2
-            || resize.share_permits >= fed_core::share::SHARE_PERMITS_MAX
-        {
-            return None;
-        }
-        let permit = Arc::clone(&self.slots).try_acquire_owned().ok()?;
-        resize.share_permits += 1;
-        Some(ExecutionPermit {
-            budget: Arc::clone(self),
-            permit: Some(permit),
-            share: true,
-        })
-    }
-
-    pub(crate) fn resize(&self, capacity: usize) {
-        let mut resize = self.resize.lock().unwrap_or_else(|p| p.into_inner());
-        resize.target_capacity = capacity;
-        if capacity < resize.semaphore_capacity {
-            let requested = resize.semaphore_capacity - capacity;
-            let forgotten = self.slots.forget_permits(requested);
-            resize.semaphore_capacity -= forgotten;
-        } else if capacity > resize.semaphore_capacity {
-            let added = capacity - resize.semaphore_capacity;
-            self.slots.add_permits(added);
-            resize.semaphore_capacity = capacity;
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn available_permits(&self) -> usize {
-        self.slots.available_permits()
-    }
-}
-
-pub(crate) struct ExecutionPermit {
-    budget: Arc<ExecutionBudget>,
-    permit: Option<OwnedSemaphorePermit>,
-    share: bool,
-}
-
-impl Drop for ExecutionPermit {
-    fn drop(&mut self) {
-        let mut resize = self.budget.resize.lock().unwrap_or_else(|p| p.into_inner());
-        if self.share {
-            resize.share_permits -= 1;
-        }
-        if let Some(permit) = self.permit.take() {
-            if resize.semaphore_capacity > resize.target_capacity {
-                permit.forget();
-                resize.semaphore_capacity -= 1;
-            } else {
-                drop(permit);
-            }
-        }
     }
 }
 
@@ -3218,7 +3106,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                         message: DRAINING_MESSAGE.to_string(),
                     });
                 }
-                let Some(permit) = self.execution_budget.try_acquire() else {
+                let presence_answer = !call.framed
+                    && canonical.name == crate::presence::ANSWER
+                    && answers_presence(&call.module, surface_kind, &canonical.name);
+                let Some(permit) = self.execution_budget.try_acquire_for_pure(presence_answer)
+                else {
                     break 'admission Err(AdmissionDecision::Refuse {
                         code: "fed_busy",
                         message: "max_in_flight reached".to_string(),
@@ -3650,7 +3542,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// deadline, cancel or session close already ended the call on the wire.
     async fn run_ledgered(
         task: DispatchTask<D>,
-        execution_permit: ExecutionPermit,
+        mut execution_permit: ExecutionPermit,
         ledgered_hold: Option<LedgeredInFlight>,
         running: RunningDispatch,
         admitted_at: tokio::time::Instant,
@@ -3683,6 +3575,9 @@ impl<D: LocalDispatch> Forwarder<D> {
         // recorded or abandoned the ledger row and queued its terminal.
         let _ledgered_hold = ledgered_hold;
         let mut wire_handoff = final_start_guard;
+        if prepared.phone_mutation.is_some() && call_name == phone_management::INTRODUCE {
+            execution_permit.mark_introduction();
+        }
         let mut execution_permit = Some(execution_permit);
         let dispatch_body = body;
         let phone_mutation = prepared.phone_mutation.clone();

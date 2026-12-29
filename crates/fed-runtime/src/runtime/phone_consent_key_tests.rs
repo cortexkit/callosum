@@ -41,14 +41,30 @@ impl ConsentPeer {
     }
 
     fn with_exposure(
-        mut harness: Harness,
+        harness: Harness,
         class: Option<DeviceClass>,
         release_build: bool,
         exposure: &[ExposeEntry],
     ) -> Self {
+        Self::with_exposure_and_dispatch(
+            harness,
+            class,
+            release_build,
+            exposure,
+            ConsumerDispatchShared::disconnected(),
+        )
+    }
+
+    fn with_exposure_and_dispatch(
+        mut harness: Harness,
+        class: Option<DeviceClass>,
+        release_build: bool,
+        exposure: &[ExposeEntry],
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> Self {
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (mut session, events, dispatch, _link) =
-            harness.peer_session_with_catalog_and_exposure(None, None, exposure, catalog);
+            harness.peer_session_with_dispatch(None, None, exposure, catalog, dispatch);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry.clone());
