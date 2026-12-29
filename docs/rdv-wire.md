@@ -363,7 +363,8 @@ in §3.3, before either step saves anything.
   request wins and the loser gets `enroll_conflict`.
 - Re-enrolling a live pubkey requires a **rotation proof**: the old Ed25519
   key signs the new enrollment's `context_hash` (field `rotation_sig_hex`). An
-  absent or invalid proof gives `enroll_conflict`.
+  invalid `rotation_sig_hex` gives `enroll_conflict`. If the field is absent,
+  first check for a lost reply as below, then for a chosen copy.
 - **Starting over after a lost reply.** A new challenge and valid proofs for the
   same two keys and the same `platform` return the device's latest enrollment
   instead of making another one:
@@ -372,16 +373,27 @@ in §3.3, before either step saves anything.
     the active reply. `device_name`, `capabilities` and `push_seal_pubkey_hex`
     may differ; the newest ones are installed, while the card keeps the name it
     was shown with. If the enrollment replaces a live device,
-    `rotation_sig_hex` is required again.
+    the rotation proof is required again, including the chosen-copy rule below.
   - *Installed less than 24 hours ago:* the stored active reply, only if
     `push_seal_pubkey_hex` is the same, or, if the request has none,
     `device_name`, `platform` and `capabilities` are all the same; and only if
     the request has no `rotation_sig_hex` and the token in the reply is still
     the device's own. A client that lost a reply therefore uses the sealing key
     of that attempt again.
-  - *Otherwise* the rules above apply: a live pubkey answers `enroll_conflict`,
-    and only a rotation proof helps; after a cancellation or a removal, the
-    request makes a new enrollment.
+  - *Otherwise* a live key requires a rotation proof. After cancellation or
+    removal, a new enrollment can start.
+- **A chosen copy signing in again (§3.3).** If both device keys are unchanged,
+  the verified `ed25519_sig_hex` already supplies the stored key's signature
+  over `context_hash`. With no `rotation_sig_hex`, it counts as the rotation
+  proof only for a valid `CK-Device-Copy` with positive `counts_since_ms`
+  that passes the copy checks: no choice is stored, the choice is newer,
+  or the same copy is signing in again. A smaller positive number from that
+  same copy does not lower the stored number. An equal number
+  from a different copy does not qualify. This rule also applies to a repeat
+  while approval is pending. It neither grants approval nor changes the
+  device keys. A fresh enrollment replaces the live token only at installation.
+  Without a qualifying proof or a lost-reply match, return `enroll_conflict`
+  unless the earlier copy check already refused the request.
 - Re-enrolling a **tombstoned** pubkey is allowed and lands as first contact.
   Tombstone history is retained, and the new record carries
   `"reenrolled_after_tombstone": true`. Clients MUST surface this in the
