@@ -991,6 +991,8 @@ enum PeerOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PeerMembershipStatus {
     Allowed,
+    /// The leave retirement removed the row, but its terminal can still drain.
+    Leaving,
     Unpaired,
     /// The account doesn't list the device any more.
     Removed,
@@ -2922,6 +2924,7 @@ pub(crate) use listener::inspect_listener_stream;
 use listener::*;
 pub use listener::{run_listener, run_managed_listener};
 
+pub(crate) mod leave_teardown;
 mod own_computer;
 mod own_key;
 pub(crate) mod own_proof;

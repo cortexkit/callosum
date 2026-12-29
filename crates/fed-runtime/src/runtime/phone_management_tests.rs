@@ -4,6 +4,8 @@ use serde_json::{json, Value};
 
 #[path = "phone_introduction_tests.rs"]
 mod phone_introduction_tests;
+#[path = "phone_leave_hold_tests.rs"]
+mod phone_leave_hold_tests;
 #[path = "phone_rename_tests.rs"]
 mod phone_rename_tests;
 #[path = "phone_unpair_tests.rs"]

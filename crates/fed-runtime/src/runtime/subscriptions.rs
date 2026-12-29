@@ -42,7 +42,9 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
     }
 
     fn serving_gate_open(&self) -> bool {
-        !self.admission.membership_refused() && !self.admission.is_rotating()
+        !self.admission.membership_refused()
+            && !self.admission.is_rotating()
+            && !self.admission.phone_leave_fenced()
     }
 
     fn still_exposed(
