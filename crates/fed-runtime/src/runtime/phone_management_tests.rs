@@ -1,18 +1,20 @@
 use super::*;
-use crate::runtime::phone_management::{self, INTRODUCE, READ, RENAME, WATCH};
+use crate::runtime::phone_management::{self, INTRODUCE, READ, RENAME, UNPAIR, WATCH};
 use serde_json::{json, Value};
 
 #[path = "phone_introduction_tests.rs"]
 mod phone_introduction_tests;
 #[path = "phone_rename_tests.rs"]
 mod phone_rename_tests;
+#[path = "phone_unpair_tests.rs"]
+mod phone_unpair_tests;
 
 const RESERVED: [&str; 6] = [
     READ,
     WATCH,
     RENAME,
     INTRODUCE,
-    "callosum.phone_unpair",
+    UNPAIR,
     "callosum.phone_leave",
 ];
 
@@ -97,6 +99,12 @@ fn phone_with_dispatch(
         Arc::clone(&peer.harness.store),
     );
     assert!(peer.session.shared.secrets.set(Arc::new(secrets)).is_ok());
+    let pairing = crate::computer_pairing::LocalPairing::from_store(
+        peer.harness.root.join("store.db"),
+        Arc::clone(&peer.harness.store),
+        peer.session.shared.keypair.public(),
+    );
+    assert!(peer.session.shared.local_pairing.set(pairing).is_ok());
     install_forwarder(&mut peer, 4096);
     install_page_watch(&mut peer);
     peer
@@ -206,7 +214,7 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
         body(&peer.call(5, read_request(json!({}))).await)["code"],
         "fed_session_closed"
     );
-    for (seq, method) in [(6, RENAME), (7, INTRODUCE)] {
+    for (seq, method) in [(6, RENAME), (7, INTRODUCE), (8, UNPAIR)] {
         assert_eq!(
             body(
                 &peer
@@ -264,6 +272,7 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
                 json!({"name":READ,"kind":"query"}),
                 json!({"name":RENAME,"kind":"mutation"}),
                 json!({"name":INTRODUCE,"kind":"mutation"}),
+                json!({"name":UNPAIR,"kind":"mutation"}),
             ]
         } else {
             Vec::new()
@@ -720,6 +729,7 @@ impl PageFixture {
 #[tokio::test]
 async fn phone_management_page_reports_rename_and_unpair_capabilities() {
     use phone_rename_tests::{account_rename, rename_fixture, request};
+    use phone_unpair_tests::{assert_capability_outcomes, signed};
 
     let (mut f, server) = rename_fixture().await;
     let caller = f.peer.harness.peer_public;
@@ -740,6 +750,13 @@ async fn phone_management_page_reports_rename_and_unpair_capabilities() {
 
     let approval_key = p256::ecdsa::SigningKey::from_slice(&[21; 32]).unwrap();
     let encoded = approval_key.verifying_key().to_encoded_point(false);
+    let before = f.read().await;
+    let first_signed = signed(
+        &before,
+        approver,
+        &approval_key,
+        before["served_at_ms"].as_i64().unwrap(),
+    );
     for (bytes, ordinary_can, approver_can) in [
         (None, "yes", "unavailable"),
         (Some(encoded.as_bytes()), "yes", "check"),
@@ -755,6 +772,14 @@ async fn phone_management_page_reports_rename_and_unpair_capabilities() {
         assert_eq!(row(&page, approver).unwrap()["connected"], false);
         assert_eq!(row(&page, approver).unwrap()["can"]["unpair"], approver_can);
         assert_eq!(row(&page, unknown).unwrap()["can"]["unpair"], "unavailable");
+        assert_capability_outcomes(
+            &mut f,
+            &page,
+            [ordinary, approver, unknown],
+            &first_signed,
+            bytes,
+        )
+        .await;
     }
 
     let rename = request(json!({"name":"Lab"}));

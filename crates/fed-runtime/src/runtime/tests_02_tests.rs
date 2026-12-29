@@ -473,6 +473,7 @@ impl Shared {
         Self {
             settings: None,
             secrets: Default::default(),
+            local_pairing: Default::default(),
             remote_pairing: Default::default(),
             keypair,
             profile,
@@ -2138,6 +2139,7 @@ impl Harness {
             settings: self.settings.clone(),
             remote_pairing: Default::default(),
             secrets: Default::default(),
+            local_pairing: Default::default(),
             catalog,
             dispatch: Arc::clone(&dispatch),
             health: Arc::clone(&self.health),

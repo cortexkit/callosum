@@ -76,7 +76,7 @@ fn effect(seq: u64) -> EffectRef {
     }
 }
 
-async fn submit(peer: &ConsentPeer, seq: u64, body: Vec<u8>, mutating: bool) {
+pub(super) async fn submit(peer: &ConsentPeer, seq: u64, body: Vec<u8>, mutating: bool) {
     peer.forwarder
         .on_call(
             &peer.session.peer,
@@ -99,7 +99,7 @@ async fn submit(peer: &ConsentPeer, seq: u64, body: Vec<u8>, mutating: bool) {
         .await;
 }
 
-async fn terminal(f: &mut PageFixture) -> OutboundCallFrame {
+pub(super) async fn terminal(f: &mut PageFixture) -> OutboundCallFrame {
     timeout(WAIT, f.peer.output.recv()).await.unwrap().unwrap()
 }
 

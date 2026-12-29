@@ -14,13 +14,14 @@ mod capabilities;
 mod introduction;
 mod mutations;
 mod page;
+mod unpair;
 mod watch;
 
 pub(crate) const READ: &str = "callosum.computer_page_read";
 pub(crate) const WATCH: &str = "callosum.computer_page_watch";
 pub(crate) const RENAME: &str = "callosum.phone_rename";
 pub(crate) const INTRODUCE: &str = "callosum.phone_introduce";
-const UNPAIR: &str = "callosum.phone_unpair";
+pub(crate) const UNPAIR: &str = "callosum.phone_unpair";
 const LEAVE: &str = "callosum.phone_leave";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub(super) fn project_catalog(
             json!({"name": READ, "kind": "query"}),
             json!({"name": RENAME, "kind": "mutation"}),
             json!({"name": INTRODUCE, "kind": "mutation"}),
+            json!({"name": UNPAIR, "kind": "mutation"}),
         ];
         if subscriptions {
             operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
