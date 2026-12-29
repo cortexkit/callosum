@@ -142,6 +142,11 @@ pub(super) fn session_subscription_relay(
                 .iter()
                 .any(|feature| feature == fed_core::session::FEATURE_PRESENCE_WORDS_V1),
         )
+        .with_presence_results(
+            offered_features
+                .iter()
+                .any(|feature| feature == fed_core::session::FEATURE_PRESENCE_RESULT_V1),
+        )
         .with_shared_memo(shared.health.serving_subscriptions()),
     );
     crate::subscription::SubscriptionRelay::new(

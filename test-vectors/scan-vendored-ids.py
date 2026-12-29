@@ -1415,6 +1415,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated presence-words-v1 vectors)",
         "source_path": "crates/fed-runtime/src/presence_tests.rs:presence_words_vectors_match_production",
     },
+    "test-vectors/presence-result-v1/README.md": {
+        "sha256": "0fe28a2b4b5a6bcf29682930558ac6757bf0781c2de4642e737d70406798f870",
+        "source_repo": "callosum (presence-result-v1 vectors)",
+        "source_path": "test-vectors/presence-result-v1/README.md",
+    },
+    "test-vectors/presence-result-v1/SHA256SUMS": {
+        "sha256": "482efb09339a788462cc41ffa36649e252389312d7f299119d5a6ff162d27d8b",
+        "source_repo": "callosum (presence-result-v1 vectors)",
+        "source_path": "test-vectors/presence-result-v1/SHA256SUMS",
+    },
+    "test-vectors/presence-result-v1/cases.json": {
+        "sha256": "040c5fc42c801d1ca41e31b078e696ebffda0d282ae4062a1489b069f528e46b",
+        "source_repo": "callosum (production-generated presence-result-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/presence_result_tests.rs:presence_result_vectors_match_production",
+    },
     "test-vectors/device-names-v1/README.md": {
         "sha256": "fd2316405562592cd0ff2c893f1741996e0d278e35d962ba1a42e31cce469b17",
         "source_repo": "callosum (device-names-v1 vectors)",
@@ -2438,6 +2453,41 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "sha256": "c7d91cdab9fc7ba8113896235f93c0638a35ce37c7e56d1331767b829951fd48",
         "source_repo": "subconscious (presence-request-v1-v1)",
         "source_path": "vectors/presence-request-v1/verified.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/README.md": {
+        "sha256": "3a3de5683f70f3c3c0ef23bf5a7ef125b7473bb9a8be32488430d46e04879aae",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/README.md",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/SHA256SUMS": {
+        "sha256": "de66aa152ff67c45868a2049c5519ffa9fa30234b6dde574e91bb5b384054e3c",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/SHA256SUMS",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/answered-elsewhere.json": {
+        "sha256": "9a1ef86fde8227be540cf1d1cdaace2e9781f63975be4c348acb2342c0243e1f",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/answered-elsewhere.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/counted-no.json": {
+        "sha256": "d6fa86619c5e99c18fc15b31716541f4dc9a92d1d905755328f7a2c5acf279d9",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/counted-no.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/counted-yes.json": {
+        "sha256": "06ae948fcbb2f3828fec5e46d16f032cf21bda7a60381afed0eb6f08b7de6041",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/counted-yes.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/invalid-proof.json": {
+        "sha256": "d3264a7a7745b808463d7818103756a1d8ed8b97ab255f1fb8ddca111614e99b",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/invalid-proof.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-result-v1/waiting-key.json": {
+        "sha256": "c6d92aa20b939e0ae9a2587599ebde039fd3525c04071484199c3965673cd353",
+        "source_repo": "subconscious (presence-result-v1)",
+        "source_path": "vectors/presence-result-v1/waiting-key.json",
     },
     **{
         f"crates/fed-module/tests/fixtures/server-describe-operator-prompt-v1/{name}": {
@@ -3656,6 +3706,8 @@ SCOPED_SCENARIO_IDS = {
     },
     # The core service lists its own settings under the module id `daemon`.
     "test-vectors/config-consent-vectors-v8.1/cases.json": {"daemon"},
+    # The core service owns the causes of its verdicts under the name `subc`.
+    "test-vectors/presence-result-v1/cases.json": {"subc"},
     # The inventory harness's fixed phone profile exposes the synthetic module `remote`.
     "test-vectors/declared-operations-v1/cases.json": {"remote"},
     # The peer-session harness declares switches for its synthetic Notes module.

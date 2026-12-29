@@ -18,7 +18,7 @@ use fed_core::{
     session::{
         call_cancel_header, call_header, AnswerDeadline, NegotiatedSession, OutboundFrame,
         SessionHandle, SessionSendError, SessionSendPermit, FEATURE_PRESENCE_MARKS_V1,
-        FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_WORDS_V1,
+        FEATURE_PRESENCE_RESULT_V1, FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_WORDS_V1,
     },
     strict_json,
 };
@@ -656,6 +656,13 @@ impl OriginSession {
     /// before sending `words: true` on `callosum.presence_watch`.
     pub fn peer_announces_presence_words(&self) -> bool {
         self.peer_announces(FEATURE_PRESENCE_WORDS_V1)
+    }
+
+    /// Whether the peer's authenticated hello advertised support for the
+    /// `results` member. Check the replacement session again after reconnecting
+    /// before sending `results: true` on `callosum.presence_watch`.
+    pub fn peer_announces_presence_result(&self) -> bool {
+        self.peer_announces(FEATURE_PRESENCE_RESULT_V1)
     }
 
     /// Whether this session did the second key exchange (fed-wire §3.11), so

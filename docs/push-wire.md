@@ -5027,6 +5027,82 @@ shows `summary`. `presence-request-words/v1` is the local relay manifest
 capability that lets the service supply phrases; it is not a watch opt-in.
 See `test-vectors/presence-words-v1/` for production-path samples.
 
+#### Whether an answer counted
+
+An answer passes two checks. Connected Devices checks it and closes the request.
+The service then decides whether the answer counts. The reply `{}` and the
+ordinary `ended` notice say only that the first check passed. The settings cards
+of Approvals (`consent/v1`) use another protocol and never get the notice
+described here.
+
+When Connected Devices lists `presence-result-v1` in its authenticated fed-wire
+hello on the current ordinary session, a device can add `"results": true` to
+`callosum.presence_watch`, alone or together with any of `marks`, `words`,
+`any_device` and `reviews`. Like `marks`, `results` is never remembered and does
+not opt into more requests. If the hello omits the feature, leave `results` out:
+it is unknown and opens a plain watch, ignoring any other opt-ins in the request.
+Check each new session's hello.
+
+The pairing whose signed answer settled a request then gets one more notice
+once the service has decided, on each of its open watches with `results`:
+
+```json
+{"request_id":"<32 hex>","ended":"answered","result":{"counted":false,"answer_sha256":"<64 lowercase hex>","causes":[{"module":"subc","group":"permission","code":"approval_key_waits"}]}}
+```
+
+- `counted` is true if a yes counted or a no was taken. There are no `causes`
+  then.
+- `answer_sha256` is the SHA-256 over the exact UTF-8 bytes of the signed
+  `statement`, one zero byte, and the decoded bytes of the `signature`, in
+  this order.
+- `causes` says why the answer did not count, the most important first. Each
+  entry has exactly `module` (`subc`), `group` and `code`; free text and values
+  are never passed on. A group that Connected Devices doesn't know is sent as
+  `other`. The list is left out if none of the service's causes can be passed
+  on or if the notice would exceed 1024 bytes with it.
+
+It is sent for every kind of presence request, full reviews included, and always
+after the ordinary `ended` notice of the request. The reply to
+`callosum.presence_answer` can come before, between or after the two, or get
+lost. The notice never has `request_ref`. Other devices that were asked get only
+their ordinary `withdrawn`. An unsigned decline gets no such notice. A watch
+without `results` gets unchanged notice bytes, and its queue limits stay the
+same.
+
+The device stores the digest of its answer before it sends the answer. It matches
+a notice by computer, pairing, request ID and digest, and handles the member
+`result` before the ordinary closing, also after its sheet has closed. A notice
+with `result` that is malformed or doesn't match is ignored, and never handled as
+an ordinary `ended` notice. For a matching `counted: false`, the device shows a
+short explanation once, a general one if it doesn't know the cause. It stays
+silent on `counted: true`. After a lost reply, it may send the identical signed
+answer again until a matching notice arrives. It never signs anew because of
+one. The digest stays that of the answer that settled the request, even if the
+same decision is accepted again with another signature.
+
+The verdict is best effort. If none arrives, the device doesn't know whether its
+answer counted; it neither retries for that reason nor opens another question.
+Connected Devices keeps the latest 16 signed answers of each pairing in memory,
+with their digest but without statement, signature or key, and sends their
+verdicts again on a new watch with `results`, before the mark
+`{"replayed":true}` of a watch that also has `marks`. It passes on and repeats a
+verdict for less than 120 seconds after the answer was received, by its
+monotonic and its wall clock, and drops it if the wall clock is set back. It also
+drops it if the pairing ends, its approval key is removed or replaced, even if
+the same key returns, or the service has a new registration of Connected Devices.
+A result is never stored on disk. It doesn't change what the service decided,
+reopen a request or cause an alert.
+
+A watch with `results` can queue 16 more notices and 16,384 more bytes than the
+same watch without it. If it falls further behind, it ends `lagged` as before.
+
+`presence-result/v1` is the local manifest capability with which Connected
+Devices asks the service for the verdicts. They arrive as the channel-0 push
+`presence.result` on its own registration. Connected Devices accepts one only
+for a request that it holds a recent signed answer to, if `device` is the device
+that gave the answer, and only the first one. See
+`test-vectors/presence-result-v1/` for production-path samples.
+
 #### Full operator reviews
 
 When Connected Devices lists `presence-review-v1` in its authenticated fed-wire
@@ -5048,7 +5124,8 @@ review. A presence watch can queue up to 41 notices: 32 held, eight
 device-route, and the mark after the replay. A review watch can queue up to
 6,157,697 bytes to fit a full replay and its mark. Plain presence and other
 watches keep the 256 KiB relay queue byte limit. A watch that opts in to `words`
-reserves additional queue space for the optional phrase on each request notice.
+reserves additional queue space for the optional phrase on each request notice,
+and one that opts in to `results` for the replayed results.
 
 A review notice is a presence notice without `summary_sha256`, and with
 `review`, `review_digest`, `computer_name`, `opened_by`, `scope` and
@@ -6439,6 +6516,7 @@ the test-vector set that publishes them.
 | `device-approval-ops-v1.8` | One request that callosum can't read no longer makes the whole list fail. `callosum.device_approvals_read` and `callosum.device_approvals_watch` have the optional member `unreadable`, the number of such requests, and an answer to one is refused with the new `detail.reason` `unreadable`. Readers ignore members that they don't know, so they show the requests that can be read. |
 | `presence-marks-v1` | Added the optional member `marks` of `callosum.presence_watch`, announced by the hello feature `presence-marks-v1`: `{"replayed":true}` after the last replayed request, and `remaining_ms` in every request notice. A watch without the member keeps its bytes. |
 | `presence-words-v1` | Adds the optional member `words` of `callosum.presence_watch` for display phrases alongside `summary`. Announced from 0.1.8 on. |
+| `presence-result-v1` | Added the optional member `results` of `callosum.presence_watch`, announced by the hello feature `presence-result-v1`: one more notice that says whether the service counted the device's signed answer ([Whether an answer counted](#whether-an-answer-counted)). A watch without the member keeps its bytes. |
 | `hub-conflicts-vectors-v1.2` | Added the optional `account_joined_ms` to rows with `device_class: "computer"` and to `self` in `callosum.devices_read` and `callosum.devices_watch`: when that enrollment joined the account, from its enrollment ULID. Omitted when there is no id, the device is no longer in the account device list, or the id is not a canonical ULID. A computer removed and joined again gets its new, later time. |
 | Reviewed phone operations | Added `harness.status` and `harness.install` of `thalamus-harness` to the list built into Callosum. |
 | Proof of an account's key | `callosum.enroll` and `callosum.join_status` can be refused with `detail.reason` `account_key_unproven`: this computer couldn't check that the account's signing key comes from CortexKit. It needs a program that has CortexKit's root key; no release has it yet. |

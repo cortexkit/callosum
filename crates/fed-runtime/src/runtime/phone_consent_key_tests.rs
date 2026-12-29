@@ -1736,8 +1736,10 @@ async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admissi
 }
 
 #[tokio::test]
-async fn presence_watch_marks_and_words_depend_on_this_sessions_hello() {
-    use fed_core::session::{FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_WORDS_V1};
+async fn presence_watch_members_depend_on_this_sessions_hello() {
+    use fed_core::session::{
+        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1, FEATURE_PRESENCE_WORDS_V1,
+    };
 
     for (features, params, marks) in [
         (&[][..], br#"{"marks":true}"#.as_slice(), false),
@@ -1754,6 +1756,16 @@ async fn presence_watch_marks_and_words_depend_on_this_sessions_hello() {
         (
             &[FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_WORDS_V1][..],
             br#"{"marks":true,"words":true}"#.as_slice(),
+            true,
+        ),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1][..],
+            br#"{"marks":true,"results":true}"#.as_slice(),
+            false,
+        ),
+        (
+            &[FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1][..],
+            br#"{"marks":true,"results":true}"#.as_slice(),
             true,
         ),
         (
