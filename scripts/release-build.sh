@@ -28,6 +28,10 @@ if [[ "$platform" == Linux ]]; then
     # Pin the linker sysroot so C dependencies cannot pick up the runner's glibc.
     build=(zigbuild --locked --release --target "$rust_target.2.28")
     release_dir="${CARGO_TARGET_DIR:-target}/$rust_target/release"
+elif [[ "$platform" == Darwin && ${RELEASE_TARGET:-} == darwin-x64 ]]; then
+    [[ ${RUST_TARGET:-} == x86_64-apple-darwin ]] || die "darwin-x64 requires RUST_TARGET=x86_64-apple-darwin"
+    build+=(--target "$RUST_TARGET")
+    release_dir="${CARGO_TARGET_DIR:-target}/$RUST_TARGET/release"
 fi
 
 # Panic locations can carry absolute source paths from the build machine. Cargo

@@ -575,7 +575,8 @@ router's settings.
 
 ### Platform differences
 
-Connected Devices runs on Windows, Linux and macOS. These parts differ:
+Connected Devices runs on Windows, Linux and macOS. On Mac it runs natively
+on both Apple silicon and Intel, starting with macOS 15. These parts differ:
 
 - **Choosing the main network.** On Linux, Connected Devices reads the default
   route from the kernel's routing table. On macOS, it asks the `route`
