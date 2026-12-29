@@ -7,7 +7,9 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // Both legacy fixtures begin with the current schema, then rewind the
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
-        "DROP TRIGGER direct_phone_pairing_roster_delete;
+        "ALTER TABLE rdv_tombstones DROP COLUMN removal_self;
+         ALTER TABLE rdv_tombstones DROP COLUMN removal_binding;
+         DROP TRIGGER direct_phone_pairing_roster_delete;
          DROP TRIGGER direct_phone_pairing_roster_change;
          DROP TABLE direct_phone_pairings;
          DROP TABLE hub_local_pin;
