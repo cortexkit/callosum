@@ -74,7 +74,28 @@ fn phone_with_harness(
     );
     assert!(peer.session.shared.secrets.set(Arc::new(secrets)).is_ok());
     install_forwarder(&mut peer, 4096);
+    install_page_watch(&mut peer);
     peer
+}
+
+fn install_page_watch(peer: &mut ConsentPeer) {
+    let session = &mut peer.session;
+    session.subscriptions = session_subscription_relay(
+        &session.shared,
+        &session.peer,
+        &session.negotiated,
+        &session.handle,
+        &peer.harness.admission,
+        session.admission_generation,
+        &session.release_build,
+        session.pairing_counter,
+        &[],
+    );
+    if session.negotiated.peer_supports_subscriptions() {
+        session
+            .subscriptions
+            .set_phone_management(phone_management::PhoneManagement::for_session(session).unwrap());
+    }
 }
 
 fn install_forwarder(peer: &mut ConsentPeer, body_limit: u64) {
@@ -157,12 +178,25 @@ async fn phone_management_call_checks_authority_before_params_even_with_a_profil
 
 #[tokio::test]
 async fn phone_management_catalog_is_derived_from_current_authority_not_the_profile() {
-    for (class, proof, build, admitted) in CALLERS
+    for (class, proof, build, admitted, subscriptions) in CALLERS
         .into_iter()
-        .map(|(class, proof, build)| (class, proof, build, false))
-        .chain([(Some(DeviceClass::Phone), true, Some("production"), true)])
+        .map(|(class, proof, build)| (class, proof, build, false, true))
+        .chain([false, true].map(|subscriptions| {
+            (
+                Some(DeviceClass::Phone),
+                true,
+                Some("production"),
+                true,
+                subscriptions,
+            )
+        }))
     {
-        let mut peer = phone_fixture(class, proof, build, !admitted).await;
+        let harness = if subscriptions {
+            phone_harness().await
+        } else {
+            Harness::new(&[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1]).await
+        };
+        let mut peer = phone_with_harness(harness, class, proof, build, !admitted);
         let local = sender_local_catalog(
             1,
             vec![sender_local_module(
@@ -182,11 +216,14 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
             .filter(|row| row["name"].as_str().is_some_and(phone_management::reserved))
             .cloned()
             .collect();
-        let expected = if admitted {
+        let mut expected = if admitted {
             vec![json!({"name":READ,"kind":"query"})]
         } else {
             Vec::new()
         };
+        if admitted && subscriptions {
+            expected.push(json!({"name":WATCH,"kind":"query","delivery":"watch"}));
+        }
         assert_eq!(rows, expected, "{class:?} proof={proof} build={build:?}");
         peer.cleanup();
     }
@@ -194,28 +231,103 @@ async fn phone_management_catalog_is_derived_from_current_authority_not_the_prof
 
 #[tokio::test]
 async fn phone_management_subscribe_cannot_use_an_explicit_profile_or_the_unary_read() {
-    for (class, proof, build) in
-        CALLERS
-            .into_iter()
-            .chain([(Some(DeviceClass::Phone), true, Some("production"))])
-    {
+    for (class, proof, build) in CALLERS {
         let mut peer = phone_fixture(class, proof, build, true).await;
-        for (i, name) in [READ, WATCH].into_iter().enumerate() {
-            let id = i as u64 + 1;
-            peer.session
-                .subscriptions
-                .on_subscribe(id, "callosum".into(), name.into(), b"[]".to_vec())
-                .await;
-            let frame = peer.harness.next_peer_frame(Duration::from_secs(30)).await;
-            assert!(
-                matches!(frame.header, FedHeader::SubscriptionRefused { id: refused, ref code }
-                if refused == id && code == "fed_not_exposed"),
-                "{class:?} {name}: {:?}",
-                frame.header
-            );
+        for (id, params) in [(1, &b"{}"[..]), (2, &b"not json"[..])] {
+            subscribe_page(&peer, id, WATCH, params).await;
+            page_watch_refused(&mut peer, id, "fed_not_exposed").await;
         }
         peer.cleanup();
     }
+
+    let mut peer = phone_fixture(Some(DeviceClass::Phone), true, Some("production"), true).await;
+    subscribe_page(&peer, 1, READ, b"{}").await;
+    page_watch_refused(&mut peer, 1, "fed_not_exposed").await;
+    for (id, params) in [
+        (2, &b"not json"[..]),
+        (3, &b"[]"[..]),
+        (4, &b"{\"x\":1}"[..]),
+    ] {
+        subscribe_page(&peer, id, WATCH, params).await;
+        page_watch_refused(&mut peer, id, "fed_bad_request").await;
+    }
+    subscribe_page(&peer, 5, WATCH, b"{}").await;
+    page_watch_opened(&mut peer, 5).await;
+    assert_eq!(
+        page_watch_notice(&mut peer, 5).await["phone"],
+        peer.harness.peer_fp
+    );
+    peer.session.subscriptions.on_unsubscribe(5).await;
+    page_watch_ended(&mut peer, 5, "unsubscribed").await;
+
+    peer.harness.admission.lock_state().authority_generation += 1;
+    subscribe_page(&peer, 6, WATCH, b"not json").await;
+    page_watch_refused(&mut peer, 6, "fed_admission_fenced").await;
+
+    peer.harness
+        .admission
+        .close_session_admission("test session fence");
+    subscribe_page(&peer, 7, WATCH, b"not json").await;
+    page_watch_refused(&mut peer, 7, "fed_session_closed").await;
+    peer.cleanup();
+}
+
+async fn subscribe_page(peer: &ConsentPeer, id: u64, op: &str, params: &[u8]) {
+    peer.session
+        .subscriptions
+        .on_subscribe(id, "callosum".into(), op.into(), params.to_vec())
+        .await;
+}
+
+async fn next_page_watch_frame(peer: &mut ConsentPeer) -> FedFrame {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let frame = peer.harness.next_peer_frame(Duration::from_secs(30)).await;
+            if !matches!(frame.header, FedHeader::Keepalive { .. }) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("watch frame timed out")
+}
+
+async fn page_watch_refused(peer: &mut ConsentPeer, id: u64, expected: &str) {
+    let frame = next_page_watch_frame(peer).await;
+    assert!(
+        matches!(frame.header, FedHeader::SubscriptionRefused { id: refused, ref code }
+        if refused == id && code == expected),
+        "{:?}",
+        frame.header
+    );
+}
+
+async fn page_watch_opened(peer: &mut ConsentPeer, expected: u64) {
+    let frame = next_page_watch_frame(peer).await;
+    assert!(
+        matches!(frame.header, FedHeader::Open { id } if id == expected),
+        "{:?}",
+        frame.header
+    );
+}
+
+async fn page_watch_notice(peer: &mut ConsentPeer, expected: u64) -> Value {
+    let frame = next_page_watch_frame(peer).await;
+    assert!(
+        matches!(frame.header, FedHeader::Notice { id, .. } if id == expected),
+        "{:?}",
+        frame.header
+    );
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+async fn page_watch_ended(peer: &mut ConsentPeer, expected: u64, why: &str) {
+    let frame = next_page_watch_frame(peer).await;
+    assert!(
+        matches!(frame.header, FedHeader::End { id, ref reason } if id == expected && reason == why),
+        "{:?}",
+        frame.header
+    );
 }
 
 fn hold_restored(db: &rusqlite::Connection, key: PublicKey) {
@@ -584,6 +696,170 @@ async fn phone_management_page_reports_rename_and_unpair_capabilities() {
         json!({"rename":"unavailable","leave":"yes"})
     );
     f.peer.cleanup();
+}
+
+#[tokio::test]
+async fn phone_management_watch_coalesces_inventory_changes_but_not_clock_or_contact() {
+    use crate::devices_watch::NOTICE_INTERVAL;
+    use crate::settings::AccessChangesFrom::{AppOnly, Computer};
+
+    let mut f = PageFixture::new().await;
+    let a = DeviceKeypair::generate().unwrap().public();
+    let b = DeviceKeypair::generate().unwrap().public();
+    let a_machine = subc_protocol::MachineId::from_bytes([61; 16]);
+    let b_machine = subc_protocol::MachineId::from_bytes([62; 16]);
+    let a_generation = pair_link_computer(&f.peer, a, Some(&a_machine));
+    let b_generation = pair_link_computer(&f.peer, b, Some(&b_machine));
+    let (held, _) = add_device(&f.peer, DeviceClass::App);
+    let router = page_router(&f.peer);
+    let hub = install_link_hub(&f.peer, &router);
+    let store = Arc::clone(&f.peer.harness.store);
+    let health = Arc::clone(&f.peer.session.shared.health);
+    let seen = health.last_seen_for_pairing(a, Some(a_generation));
+    seen.store(123, Ordering::Relaxed);
+    health.set_established_for_pairing(
+        a,
+        "private",
+        CarrierKind::Tcp,
+        true,
+        (Some(a_generation), seen.clone()),
+    );
+    let caller = f.peer.harness.peer_public;
+    let own = f.peer.session.shared.keypair.public();
+    let db = db(&f.peer);
+    hold_vault(&db, caller, own);
+    subscribe_page(&f.peer, 1, WATCH, b"{}").await;
+    page_watch_opened(&mut f.peer, 1).await;
+    let initial = page_watch_notice(&mut f.peer, 1).await;
+    let initial_clock = initial["served_at_ms"].as_u64().unwrap();
+    let read = f.read().await;
+    assert_page_matches_read(initial, read);
+
+    let no_notice_for = NOTICE_INTERVAL + Duration::from_millis(250);
+    for contact in [123, 124] {
+        seen.store(contact, Ordering::Relaxed);
+        if let Ok(frame) = timeout(no_notice_for, next_page_watch_frame(&mut f.peer)).await {
+            panic!("clock or contact generated {frame:?}");
+        }
+        let current = f.read().await;
+        assert!(current["served_at_ms"].as_u64().unwrap() > initial_clock);
+        assert_eq!(row(&current, a).unwrap()["last_seen_ms"], contact);
+    }
+
+    // Let the first runtime link report make the missing link visible, then
+    // publish a burst of store, settings and account changes before refresh.
+    report_missing_link(&f.peer, &hub, (a, a_generation)).await;
+    let link = page_watch_notice(&mut f.peer, 1).await;
+    assert_eq!(link["missing_links"][0]["can"]["introduce"], "yes");
+    let (added, _) = add_device(&f.peer, DeviceClass::Sim);
+    let a_fp = a.fingerprint();
+    store
+        .hub_set(Some(&a_fp), &own.fingerprint(), None)
+        .unwrap();
+    crate::store::device_configuration_cli_write(&f.peer.harness.root.join("store.db"), |config| {
+        config.devices.retain(|device| device.public_key != a);
+        config.devices.push(crate::store::PairedDevice {
+            public_key: a,
+            name: "Lab".into(),
+            address: None,
+            bind_session: "private-session".into(),
+            permission_group: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    hold_restored(&db, held);
+    f.sign_in();
+    f.set_access(AppOnly);
+    db.execute(
+        "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app, computer)
+         VALUES (?1, ?2, 0, 1, 0)",
+        rusqlite::params![b.to_hex(), i64::try_from(b_generation).unwrap()],
+    ).unwrap();
+    let b_seen = health.last_seen_for_pairing(b, Some(b_generation));
+    health.set_established_for_pairing(
+        b,
+        "private",
+        CarrierKind::Tcp,
+        true,
+        (Some(b_generation), b_seen),
+    );
+    seen.store(125, Ordering::Relaxed);
+
+    let changed = page_watch_notice(&mut f.peer, 1).await;
+    assert!(changed["served_at_ms"].as_u64().unwrap() > initial_clock);
+    assert_eq!(row(&changed, a).unwrap()["last_seen_ms"], 125);
+    assert!(row(&changed, held).is_none());
+    assert!(row(&changed, added).is_some());
+    assert_eq!(changed["main"], json!({"fingerprint":a_fp,"name":"Lab"}));
+    assert_eq!(changed["can"]["rename"], "yes");
+    assert_eq!(
+        changed["missing_links"][0]["can"]["introduce"],
+        "unavailable"
+    );
+    assert_eq!(row(&changed, b).unwrap()["connected"], true);
+    assert_eq!(row(&changed, b).unwrap()["can"]["unpair"], "unavailable");
+    let read = f.read().await;
+    assert_page_matches_read(changed, read);
+    if let Ok(frame) = timeout(no_notice_for, next_page_watch_frame(&mut f.peer)).await {
+        panic!("the burst was published more than once: {frame:?}");
+    }
+
+    f.set_access(Computer);
+    let approval_key = p256::ecdsa::SigningKey::from_slice(&[21; 32]).unwrap();
+    f.register_key(
+        approval_key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes(),
+    );
+    let changed = page_watch_notice(&mut f.peer, 1).await;
+    assert_eq!(row(&changed, b).unwrap()["can"]["unpair"], "check");
+    assert_eq!(changed["missing_links"][0]["can"]["introduce"], "yes");
+
+    let old_pairing = row(&changed, a).unwrap()["pairing_id"].clone();
+    let new_generation = pair_link_computer(&f.peer, a, Some(&a_machine));
+    assert_ne!(a_generation, new_generation);
+    let changed = page_watch_notice(&mut f.peer, 1).await;
+    let changed_a = row(&changed, a).unwrap();
+    assert_ne!(changed_a["pairing_id"], old_pairing);
+    assert_eq!(changed_a["connected"], false);
+    assert!(changed_a.get("last_seen_ms").is_none());
+    assert_eq!(changed["missing_links"], json!([]));
+
+    hold_restored(&db, caller);
+    page_watch_ended(&mut f.peer, 1, "revoked").await;
+    subscribe_page(&f.peer, 2, WATCH, b"not json").await;
+    page_watch_refused(&mut f.peer, 2, "fed_not_exposed").await;
+    f.peer.cleanup();
+}
+
+fn assert_page_matches_read(mut notice: Value, mut reply: Value) {
+    notice.as_object_mut().unwrap().remove("served_at_ms");
+    reply.as_object_mut().unwrap().remove("served_at_ms");
+    assert_eq!(notice, reply);
+}
+
+#[tokio::test]
+async fn phone_management_watch_ends_lagged_on_an_oversized_first_or_later_page() {
+    let mut peer = phone_fixture(Some(DeviceClass::Phone), true, Some("production"), false).await;
+    let first = page(&mut peer, 1).await;
+    peer.session.negotiated.peer_max_body_bytes =
+        serde_json::to_vec(&first).unwrap().len() as u64 + 16;
+    install_page_watch(&mut peer);
+    subscribe_page(&peer, 1, WATCH, b"{}").await;
+    page_watch_opened(&mut peer, 1).await;
+    let notice = page_watch_notice(&mut peer, 1).await;
+    assert_page_matches_read(notice, first);
+
+    let (new, _) = add_device(&peer, DeviceClass::Sim);
+    page_watch_ended(&mut peer, 1, "lagged").await;
+    assert!(row(&page(&mut peer, 2).await, new).is_some());
+
+    subscribe_page(&peer, 2, WATCH, b"{}").await;
+    page_watch_opened(&mut peer, 2).await;
+    page_watch_ended(&mut peer, 2, "lagged").await;
+    peer.cleanup();
 }
 
 fn pair_link_computer(

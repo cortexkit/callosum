@@ -1,11 +1,9 @@
-use super::{
-    capabilities, unavailable, CurrentPhoneStatus, DeviceClass, DispatchOutcome, PhoneManagement,
-};
+use super::{capabilities, CurrentPhoneStatus, DeviceClass, PhoneManagement};
 use crate::runtime::PeerHealthEntry;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Serialize)]
 struct NamedDevice {
     fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -23,7 +21,7 @@ impl NamedDevice {
 }
 
 #[derive(Serialize)]
-struct Page {
+pub(super) struct Page {
     computer: NamedDevice,
     phone: String,
     main: Option<NamedDevice>,
@@ -33,7 +31,34 @@ struct Page {
     missing_links: Vec<Link>,
 }
 
-#[derive(Serialize)]
+impl Page {
+    pub(super) fn body(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("serialize computer page")
+    }
+
+    /// Clock and contact time are fresh in each notice but never trigger one.
+    pub(super) fn same_view(&self, other: &Self) -> bool {
+        self.computer == other.computer
+            && self.phone == other.phone
+            && self.main == other.main
+            && self.can == other.can
+            && self.missing_links == other.missing_links
+            && self.devices.len() == other.devices.len()
+            && self
+                .devices
+                .iter()
+                .zip(&other.devices)
+                .all(|(left, right)| {
+                    left.identity == right.identity
+                        && left.class == right.class
+                        && left.pairing_id == right.pairing_id
+                        && left.connected == right.connected
+                        && left.can == right.can
+                })
+    }
+}
+
+#[derive(PartialEq, Serialize)]
 struct PageActions {
     rename: &'static str,
     leave: &'static str,
@@ -51,12 +76,12 @@ struct Device {
     can: DeviceActions,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct DeviceActions {
     unpair: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct Link {
     left: String,
     right: String,
@@ -70,37 +95,30 @@ struct Link {
     can: LinkActions,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct LinkActions {
     introduce: capabilities::Introduce,
 }
 
 impl PhoneManagement {
-    pub(super) fn read(&self, valid_params: bool) -> DispatchOutcome {
+    pub(super) fn project_page(&self, valid_params: bool) -> Result<Page, &'static str> {
         let shared = &self.shared;
         let own = shared.keypair.public();
         let now = fed_core::time::now_ms();
-        let mut snapshot =
-            match shared
-                .store
-                .phone_page_snapshot(own, self.caller, self.pairing_counter, now)
-            {
-                Ok(snapshot) => snapshot,
-                Err(_) => return unavailable(),
-            };
+        let mut snapshot = shared
+            .store
+            .phone_page_snapshot(own, self.caller, self.pairing_counter, now)
+            .map_err(|_| "fed_target_unavailable")?;
         let Some(tombstones) = shared.transient_tombstones.active_keys() else {
-            return unavailable();
+            return Err("fed_target_unavailable");
         };
         if snapshot.management.caller != CurrentPhoneStatus::Current
             || tombstones.contains(&self.caller)
         {
-            return DispatchOutcome::NotExposed;
+            return Err("fed_not_exposed");
         }
         if !valid_params {
-            return DispatchOutcome::BuiltinError {
-                code: "fed_bad_request",
-                message: "params must be {}".into(),
-            };
+            return Err("fed_bad_request");
         }
         snapshot
             .management
@@ -188,7 +206,7 @@ impl PhoneManagement {
                 .collect()
             })
             .unwrap_or_default();
-        let page = Page {
+        Ok(Page {
             computer,
             phone,
             main,
@@ -199,10 +217,6 @@ impl PhoneManagement {
             },
             devices,
             missing_links,
-        };
-        DispatchOutcome::Response {
-            body: serde_json::to_vec(&page).expect("serialize computer page"),
-            binary: false,
-        }
+        })
     }
 }

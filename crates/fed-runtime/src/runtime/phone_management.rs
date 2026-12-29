@@ -1,6 +1,9 @@
 //! Operations that a paired production phone can use to manage this computer.
 
-use super::{DeviceClass, PeerAdmission, PeerSession, PublicKey, ReleaseProof, Shared};
+use super::{
+    DeviceClass, DispatchAuthoritySnapshot, PeerAdmission, PeerSession, PublicKey, ReleaseProof,
+    Shared,
+};
 use crate::forwarder::{CallSurfaceKind, DispatchOutcome};
 use crate::store::CurrentPhoneStatus;
 use serde_json::{json, Value};
@@ -9,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 mod capabilities;
 mod page;
+mod watch;
 
 pub(crate) const READ: &str = "callosum.computer_page_read";
 pub(crate) const WATCH: &str = "callosum.computer_page_watch";
@@ -66,7 +70,12 @@ pub(crate) fn malformed_call(module: &str, body: &[u8]) -> Option<crate::forward
 
 /// Never let a profile or daemon declaration publish one of these names. An
 /// admitted session gets the in-process operations instead.
-pub(super) fn project_catalog(snapshot: &mut Value, version: &str, admitted: bool) {
+pub(super) fn project_catalog(
+    snapshot: &mut Value,
+    version: &str,
+    admitted: bool,
+    subscriptions: bool,
+) {
     if let Some(modules) = snapshot["modules"].as_array_mut() {
         for module in modules
             .iter_mut()
@@ -82,11 +91,11 @@ pub(super) fn project_catalog(snapshot: &mut Value, version: &str, admitted: boo
         }
     }
     if admitted {
-        crate::consent_key::add_management_operations(
-            snapshot,
-            version,
-            vec![json!({"name": READ, "kind": "query"})],
-        );
+        let mut operations = vec![json!({"name": READ, "kind": "query"})];
+        if subscriptions {
+            operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
+        }
+        crate::consent_key::add_management_operations(snapshot, version, operations);
     }
 }
 
@@ -97,6 +106,7 @@ pub(crate) struct PhoneManagement {
     shared: Arc<Shared>,
     admission: Arc<PeerAdmission>,
     session_fence: CancellationToken,
+    session_authority: DispatchAuthoritySnapshot,
     release_proof: Arc<ReleaseProof>,
     caller: PublicKey,
     pairing_counter: u64,
@@ -108,6 +118,12 @@ impl PhoneManagement {
             shared: Arc::clone(&session.shared),
             admission: Arc::clone(&session.link.admission),
             session_fence: session.session_fence.clone(),
+            session_authority: DispatchAuthoritySnapshot {
+                session_generation: session.admission_generation,
+                authority_generation: session.authority_generation,
+                local_membership_generation: session.local_membership_generation,
+                ..session.link.admission.authority_snapshot()
+            },
             release_proof: Arc::clone(&session.release_build),
             caller: session.peer().public_key,
             pairing_counter: session.pairing_counter?,
@@ -145,41 +161,47 @@ impl PhoneManagement {
         if name != READ {
             return DispatchOutcome::NotExposed;
         }
-        if self.session_fence.is_cancelled() {
-            return session_closed();
-        }
-        if !self.proof_is_live() {
-            return DispatchOutcome::NotExposed;
-        }
         let valid_params = crate::forwarder::canonicalize_management_body(body)
             .is_ok_and(|call| call.name == name)
             && serde_json::from_slice::<Value>(body)
                 .is_ok_and(|doc| super::declared_operations::empty_params(&doc["params"]));
-        let service = self.clone();
-        let outcome =
-            crate::blocking::run_blocking("computer page read", move || service.read(valid_params))
-                .await
-                .unwrap_or_else(|_| unavailable());
-        if self.session_fence.is_cancelled() {
-            session_closed()
-        } else if !self.proof_is_live() {
-            DispatchOutcome::NotExposed
-        } else {
-            outcome
+        match self.read_page(valid_params).await {
+            Ok(page) => DispatchOutcome::Response {
+                body: page.body(),
+                binary: false,
+            },
+            Err("fed_not_exposed") => DispatchOutcome::NotExposed,
+            Err(code) => DispatchOutcome::BuiltinError {
+                code,
+                message: match code {
+                    "fed_session_closed" => "this session has ended",
+                    "fed_bad_request" => "params must be {}",
+                    _ => "could not read this computer's page",
+                }
+                .into(),
+            },
         }
     }
-}
 
-fn unavailable() -> DispatchOutcome {
-    DispatchOutcome::BuiltinError {
-        code: "fed_target_unavailable",
-        message: "could not read this computer's page".into(),
-    }
-}
-
-fn session_closed() -> DispatchOutcome {
-    DispatchOutcome::BuiltinError {
-        code: "fed_session_closed",
-        message: "this session has ended".into(),
+    async fn read_page(&self, valid_params: bool) -> Result<page::Page, &'static str> {
+        if self.session_fence.is_cancelled() {
+            return Err("fed_session_closed");
+        }
+        if !self.proof_is_live() {
+            return Err("fed_not_exposed");
+        }
+        let service = self.clone();
+        let page = crate::blocking::run_blocking("computer page read", move || {
+            service.project_page(valid_params)
+        })
+        .await
+        .unwrap_or(Err("fed_target_unavailable"));
+        if self.session_fence.is_cancelled() {
+            Err("fed_session_closed")
+        } else if !self.proof_is_live() {
+            Err("fed_not_exposed")
+        } else {
+            page
+        }
     }
 }

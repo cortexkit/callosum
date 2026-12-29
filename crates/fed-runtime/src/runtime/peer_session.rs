@@ -982,6 +982,12 @@ impl PeerSession {
         if let Some(offers) = batch_offers() {
             self.subscriptions.set_batch_offers(offers);
         }
+        let phone_management = phone_management::PhoneManagement::for_session(&self);
+        if self.negotiated.peer_supports_subscriptions() {
+            if let Some(service) = phone_management.clone() {
+                self.subscriptions.set_phone_management(service);
+            }
+        }
         let mut close_reason: CloseReason;
 
         // Serving side: the forwarder for this peer's inbound calls.
@@ -1000,7 +1006,7 @@ impl PeerSession {
             .with_federated_peer(peer.public_key)
             .with_release_proof(&self.release_build)
             .with_pairing_counter(self.pairing_counter)
-            .with_phone_management(phone_management::PhoneManagement::for_session(&self))
+            .with_phone_management(phone_management)
             .with_approver_offer_session(approver_offer_session.clone())
             .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
@@ -2138,7 +2144,12 @@ impl PeerSession {
                     self.negotiated.peer_supports_subscriptions(),
                 );
             }
-            phone_management::project_catalog(&mut body_value, version, offer_phone_management);
+            phone_management::project_catalog(
+                &mut body_value,
+                version,
+                offer_phone_management,
+                self.negotiated.peer_supports_subscriptions(),
+            );
         }
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
