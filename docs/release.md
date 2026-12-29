@@ -35,6 +35,7 @@ The workflow builds only `ck-callosum` for macOS, Linux and Windows, each on
 x64 and ARM64. Linux and Windows build on native runners. Both macOS packages
 are built and signed on `macos-latest`; the ARM64 toolchain cross-compiles the
 Intel binary and uses Rosetta for the build-time executable checks. The workflow
+stops if Rosetta is not already available on the build runner. It
 checks each macOS binary's architecture before signing. It also checks that
 test features and debug information are absent and that the archived binary
 reports the expected version and commit prefix. On macOS, both the build and the

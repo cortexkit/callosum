@@ -198,8 +198,8 @@ jobs:
             fi
             # The release checks execute the Intel binary; compilation itself is native ARM64.
             if ! arch -x86_64 /usr/bin/true; then
-              sudo softwareupdate --install-rosetta --agree-to-license
-              arch -x86_64 /usr/bin/true
+              echo "::error::Rosetta is required to verify the Intel macOS binary; use a runner with Rosetta already available"
+              exit 1
             fi
           else
             case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
