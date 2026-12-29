@@ -2101,6 +2101,7 @@ impl RendezvousRuntime {
     ) -> Result<(), StoreError> {
         let follow_name = change == Some(RegistryChange::Updated);
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
+            self.shared.roster.clear_removal_other_snapshot();
             tracing::warn!(target: "runtime", detail = %row.x25519_pubkey_hex,
                 "rendezvous registry row with invalid X25519 key ignored");
             return Ok(());
@@ -2126,6 +2127,7 @@ impl RendezvousRuntime {
         let supersession_generation = match supersession_generation {
             Ok(generation) => generation,
             Err(error) => {
+                self.shared.roster.clear_removal_other_snapshot();
                 tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
                     "could not validate an authoritative registry row");
                 if row.reenrolled_after_tombstone {

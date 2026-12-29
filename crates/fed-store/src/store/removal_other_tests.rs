@@ -380,6 +380,20 @@ fn removal_other_list_keeps_incomplete_members_and_checks_numeric_generations() 
     let list = store.removal_other_device_list().unwrap();
     assert!(list.usable_for(&binding));
     assert!(!list.usable_for("foreign-binding"));
+    assert_eq!(
+        store
+            .removal_other_device_list_for(ACCOUNT, &binding)
+            .unwrap(),
+        Some(list.clone())
+    );
+    assert!(store
+        .removal_other_device_list_for(ACCOUNT, "foreign-binding")
+        .unwrap()
+        .is_none());
+    assert!(store
+        .removal_other_device_list_for("another-account", &binding)
+        .unwrap()
+        .is_none());
     assert_eq!(list.rows.len(), 6);
     assert_eq!(list.rows[0].target().as_ref(), Some(&keys[0]));
     assert_eq!(list.rows[1].ed25519_pubkey_hex, None);
@@ -407,6 +421,10 @@ fn removal_other_list_keeps_incomplete_members_and_checks_numeric_generations() 
     }).unwrap();
     let list = store.removal_other_device_list().unwrap();
     assert!(!list.whole);
+    assert!(store
+        .removal_other_device_list_for(ACCOUNT, &binding)
+        .unwrap()
+        .is_none());
     assert_eq!(list.rows[3].target().as_ref(), Some(&keys[4]));
     assert!(matches!(
         accept(&store, &binding, claim("unreadable-list", 0x51)),
@@ -420,16 +438,16 @@ fn removal_other_reservation_fences_cancel_target_and_old_review() {
     let descriptor = trust_store_descriptor(&dir.join("store.db"));
     let store = FedStore::open(&descriptor).unwrap();
     let binding = select_account(&store);
-    let claim = claim("race", 0x55);
-    list_device(&store, &binding, &claim.target);
-    let key = claim.target.keys.x25519_pubkey_hex.clone();
+    let original_claim = claim("race", 0x55);
+    list_device(&store, &binding, &original_claim.target);
+    let key = original_claim.target.keys.x25519_pubkey_hex.clone();
     let set_enrollment = |id| {
         store.store.with_conn(|conn| {
             conn.execute("UPDATE rdv_registry_platform SET enrollment_id = ?1 WHERE peer_pubkey_hex = ?2", rusqlite::params![id, key])?;
             Ok(())
         }).unwrap();
     };
-    let proof = proof_saved(&store, applied(accept(&store, &binding, claim)));
+    let proof = proof_saved(&store, applied(accept(&store, &binding, original_claim)));
     let check = |operation, change| write(&store, operation, Some(&binding), change);
     assert!(matches!(
         write(&store, &proof, None, install(&proof)),
@@ -515,6 +533,85 @@ fn removal_other_reservation_fences_cancel_target_and_old_review() {
     assert!(matches!(
         cancelled.step,
         RemovalOtherStep::Finished(RemovalOtherFinished::Cancelled)
+    ));
+
+    let raced = proof_saved(
+        &store,
+        applied(accept(&store, &binding, claim("snapshot-race", 0x55))),
+    );
+    set_enrollment("different");
+    let refuse_target = || RemovalOtherChange::Refuse {
+        reason: RemovalOtherRefusal::TargetChanged,
+        retry_at_ms: None,
+    };
+    let write_after_read =
+        |operation: &RemovalOtherOperation, list: Option<&RemovalOtherDeviceList>| match list {
+            Some(list) => {
+                assert!(matches!(
+                    list.check(&operation.claim.target),
+                    Err(RemovalOtherWriteResult::TargetChanged)
+                ));
+                refuse_target().into()
+            }
+            None => RemovalOtherChange::RememberChallenge {
+                approval_generation: "1".into(),
+                last_approver_warning: true,
+            }
+            .into(),
+        };
+    // A reconnect observed after the SQLite read must hide its old target
+    // from the callback. Challenge metadata does not depend on the list.
+    let raced = applied(
+        store
+            .removal_other_write_with_snapshot(
+                &raced,
+                &binding,
+                1_300,
+                || None::<()>,
+                write_after_read,
+            )
+            .unwrap(),
+    );
+    assert!(
+        matches!(
+            raced.step,
+            RemovalOtherStep::Browser {
+                phase: RemovalOtherBrowser::ProofSaved,
+                ..
+            }
+        ),
+        "a reconnect must not let stale target data end the operation"
+    );
+    assert!(raced.last_approver_warning);
+    assert!(matches!(
+        store
+            .removal_other_write_with_snapshot(
+                &raced,
+                &binding,
+                1_301,
+                || None::<()>,
+                |_, _| refuse_target().into(),
+            )
+            .unwrap(),
+        RemovalOtherWriteResult::ListUnavailable
+    ));
+    let refused = applied(
+        store
+            .removal_other_write_with_snapshot(
+                &raced,
+                &binding,
+                1_301,
+                || Some(()),
+                write_after_read,
+            )
+            .unwrap(),
+    );
+    assert!(matches!(
+        refused.step,
+        RemovalOtherStep::Finished(RemovalOtherFinished::Refused {
+            reason: RemovalOtherRefusal::TargetChanged,
+            ..
+        })
     ));
 }
 

@@ -65,6 +65,19 @@ impl FedStore {
             Ok(list)
         })
     }
+
+    pub fn removal_other_device_list_for(
+        &self,
+        account: &str,
+        live_binding: &str,
+    ) -> Result<Option<RemovalOtherDeviceList>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let list = usable_list(&tx, Some(live_binding), account)?;
+            tx.commit()?;
+            Ok(list)
+        })
+    }
 }
 
 pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<RemovalOtherDeviceList> {

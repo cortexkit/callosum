@@ -64,22 +64,23 @@ impl SignInHistory {
         &mut self,
         account: Option<&str>,
         identity: Option<RemovalOtherSignIn>,
-    ) {
+    ) -> bool {
         let next = if let Some(identity) = identity {
             if matches!(&self.last_known, Some(KnownSignIn::Complete(last)) if *last == identity) {
-                return;
+                return false;
             }
             KnownSignIn::Complete(identity)
         } else if let Some(account) = account.filter(|account| !account.is_empty()) {
             if self.last_known.as_ref().map(KnownSignIn::account) == Some(account) {
-                return;
+                return false;
             }
             KnownSignIn::AccountOnly(account.to_owned())
         } else {
-            return;
+            return false;
         };
         self.fence();
         self.last_known = Some(next);
+        true
     }
 }
 
@@ -198,9 +199,11 @@ impl SecretSource {
     }
 
     /// Install a challenge, reserve a review, or open the first attempt under
-    /// the operation's original sign-in. The callbacks may compute the write
-    /// and briefly lock the live marker, but must not ask for credentials, call
-    /// the store again, access the vault, sign, wait for work, or use the network.
+    /// the operation's original sign-in. The write callback sees the account
+    /// list only while the same connection and its stored snapshot are held
+    /// current through the commit. No list means unavailable, not that the
+    /// target changed. Neither callback may ask for credentials, call the
+    /// store again, access the vault, sign, wait for work, or use the network.
     pub fn removal_other_write_with_snapshot<G>(
         &self,
         observed: &RemovalOtherOperation,

@@ -476,8 +476,12 @@ impl FedStore {
 
     /// Create a challenge, reserve a review, or open the first attempt under
     /// the host's credential lock after checking the sign-in and actor.
-    /// `write` may compute a review from the list in this transaction; it must
-    /// not access the store, credentials, vault, signer or network.
+    /// `write` sees a list only after the live snapshot has been checked and
+    /// locked. `None` means unavailable, not that the target is missing. In
+    /// that case the callback may record facts independent of the list, but
+    /// may not advance a target-dependent step or refuse a changed target.
+    /// The callback must not access the store, credentials, vault, signer or
+    /// network, or wait for other work.
     ///
     /// `lock_current` must check the original live connection's generation and
     /// binding under its snapshot lock and return the guard only if both still
@@ -516,8 +520,26 @@ impl FedStore {
                 Some((binding, lock)) => (Some(binding), Some(lock)),
                 None => (None, None),
             };
-            let list = usable_list(tx, binding, &current.sign_in.account_id)?;
+            let mut list = usable_list(tx, binding, &current.sign_in.account_id)?;
+            if list.is_some() {
+                held = lock_current.and_then(|lock| lock());
+                if held.is_none() {
+                    list = None;
+                }
+            }
             let write = write(&current, list.as_ref());
+            if binding.is_some()
+                && list.is_none()
+                && matches!(
+                    write.change,
+                    RemovalOtherChange::Refuse {
+                        reason: RemovalOtherRefusal::TargetChanged,
+                        ..
+                    }
+                )
+            {
+                return Ok(RemovalOtherWriteResult::ListUnavailable);
+            }
             let needs_target = matches!(
                 write.change,
                 RemovalOtherChange::InstallChallenge { .. }
@@ -531,12 +553,7 @@ impl FedStore {
                 let Some(list) = &list else {
                     return Ok(RemovalOtherWriteResult::ListUnavailable);
                 };
-                let target = list.check(&current.claim.target);
-                held = lock_current.and_then(|lock| lock());
-                if held.is_none() {
-                    return Ok(RemovalOtherWriteResult::ListUnavailable);
-                }
-                if let Err(failure) = target {
+                if let Err(failure) = list.check(&current.claim.target) {
                     return Ok(failure);
                 }
             }

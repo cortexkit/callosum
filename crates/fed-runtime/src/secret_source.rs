@@ -164,6 +164,7 @@ pub struct SecretSource {
     boot_transition_present: bool,
     boot_recovered_key_id: Mutex<Option<String>>,
     device_copy: std::sync::OnceLock<crate::replacement::DeviceCopyFacts>,
+    removal_other_roster: std::sync::OnceLock<Arc<crate::roster::RosterAuthority>>,
     account_told: watch::Sender<bool>,
 }
 
@@ -217,6 +218,7 @@ impl SecretSource {
             boot_transition_present: false,
             boot_recovered_key_id: Mutex::default(),
             device_copy: Default::default(),
+            removal_other_roster: Default::default(),
             account_told: watch::Sender::new(false),
         }
     }
@@ -712,9 +714,12 @@ impl SecretSource {
             state.cloud_session.cancel();
             state.cloud_session = CancellationToken::new();
         }
-        state
+        if state
             .removal_sign_in
-            .published(account.as_deref(), identity);
+            .published(account.as_deref(), identity)
+        {
+            self.invalidate_removal_other_snapshots();
+        }
         state.token = Ok(Some(token));
         let has_account = account.is_some();
         self.set_approval_account(account);
@@ -1019,12 +1024,26 @@ impl SecretSource {
     fn fence_cloud_session(&self, state: &mut TokenState) {
         state.cloud_session.cancel();
         state.removal_sign_in.fence();
+        self.invalidate_removal_other_snapshots();
         state.token = Ok(None);
         state.refused_account = None;
         state.pin_digest = None;
         state.dirty = false;
         self.set_approval_account(None);
         self.enrollment_changes.send_replace(());
+    }
+
+    pub(crate) fn track_removal_other_snapshots(
+        &self,
+        roster: &Arc<crate::roster::RosterAuthority>,
+    ) {
+        self.removal_other_roster.get_or_init(|| Arc::clone(roster));
+    }
+
+    fn invalidate_removal_other_snapshots(&self) {
+        if let Some(roster) = self.removal_other_roster.get() {
+            roster.removal_other_sign_in_changed();
+        }
     }
 
     fn remove_signed_out_bearer(&self, state: &TokenState) {
