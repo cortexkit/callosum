@@ -40,7 +40,7 @@ impl VaultOwnKeyRecord {
 
     /// Read the vault once and replace the held record with the result. The
     /// vault is optional: any failure means `msgsig_ed25519` is not announced
-    /// until a later read succeeds, logged once at WARN with its reason.
+    /// until a later read succeeds. A repeated failure is logged once at WARN.
     ///
     /// When the result differs from the held record in any way (a kind added
     /// or removed, or a kind's version or public key changed), the new set is
@@ -121,7 +121,7 @@ impl VaultOwnKeyRecord {
                 let previous =
                     std::mem::replace(&mut *crate::lock_poison::write(&self.current), now.clone());
                 if last_failure.as_deref() != Some(reason.as_str()) {
-                    tracing::warn!(target: "runtime", kind = MSGSIG_KIND, error = %reason,
+                    tracing::warn!(target: "runtime", kind = MSGSIG_KIND, category = "read_failed",
                         "not announcing this machine's signing key; federation continues without it");
                     *last_failure = Some(reason);
                 }
@@ -163,12 +163,12 @@ impl VaultOwnKeyRecord {
     async fn read_optional_key(
         &self,
         vault: &dyn crate::subc::LocalManagementCall,
-        kind: &str,
+        kind: &'static str,
         credential_id: &str,
         last_failure: &std::sync::Mutex<Option<String>>,
     ) -> Result<Option<(String, fed_core::frame::VersionedKey)>, ()> {
         use crate::subc::OwnKeyReadError;
-        let read = crate::subc::read_own_public_key(vault, credential_id).await;
+        let read = crate::subc::read_own_public_key_for_refresh(vault, credential_id).await;
         let failure = match read {
             Ok((public, version)) => {
                 let entry = (
@@ -195,7 +195,7 @@ impl VaultOwnKeyRecord {
             }
             Err(Some(reason)) => {
                 if last.as_deref() != Some(reason.as_str()) {
-                    tracing::warn!(target: "runtime", kind, error = %reason,
+                    tracing::warn!(target: "runtime", kind, category = "read_failed",
                         "not announcing one of this machine's keys");
                     *last = Some(reason);
                 }
@@ -373,12 +373,12 @@ pub fn spawn_own_key_record_refresh(shared: Arc<Shared>) -> tokio::task::JoinHan
     })
 }
 
-fn log_watch_fallback(reason: &str) {
-    tracing::info!(target: "runtime", error = reason, "vault key watch fell back to 60 s reads");
+fn log_watch_fallback(category: &'static str) {
+    tracing::info!(target: "runtime", category, "vault key watch fell back to 60 s reads");
 }
 
-fn log_watch_restored(reason: &str) {
-    tracing::info!(target: "runtime", error = reason,
+fn log_watch_restored(category: &'static str) {
+    tracing::info!(target: "runtime", category,
         "watching the vault for key changes again after a fallback");
 }
 
@@ -398,16 +398,19 @@ pub(super) async fn run_own_key_record_refresh(
             let mut watch = None;
             loop {
                 let fallback = watch_own_key_record(source, vault, &mut tracker, watch).await;
-                log_watch_fallback(&fallback.reason);
+                log_watch_fallback(fallback.category);
                 watch = Some(reopen_own_key_watch(source, vault, &mut tracker, &fallback).await);
-                log_watch_restored(&fallback.reason);
+                log_watch_restored(fallback.category);
             }
         } => {},
     }
 }
 
 impl OwnKeyWatchFallback {
-    fn from_action(action: cortexkit_claustrum_client::WatchAction, reason: String) -> Self {
+    fn from_action(
+        action: cortexkit_claustrum_client::WatchAction,
+        category: &'static str,
+    ) -> Self {
         use cortexkit_claustrum_client::WatchAction;
         let retry_after = match action {
             WatchAction::ResubscribeAndReread
@@ -416,13 +419,16 @@ impl OwnKeyWatchFallback {
             _ => Duration::from_secs(15 * 60),
         };
         Self {
-            reason,
+            category,
             retry_after,
         }
     }
 
-    fn transient(reason: String) -> Self {
-        Self::from_action(cortexkit_claustrum_client::WatchAction::RetryLater, reason)
+    fn transient(category: &'static str) -> Self {
+        Self::from_action(
+            cortexkit_claustrum_client::WatchAction::RetryLater,
+            category,
+        )
     }
 }
 
@@ -433,12 +439,8 @@ async fn read_own_key_watch_notice(
     bytes: &[u8],
 ) -> Result<Option<String>, OwnKeyWatchFallback> {
     use cortexkit_claustrum_client::{WatchAction, WatchNotice};
-    let notice = WatchNotice::decode(bytes).map_err(|error| {
-        OwnKeyWatchFallback::from_action(
-            WatchAction::Stop,
-            format!("invalid vault watch notice: {error}"),
-        )
-    })?;
+    let notice = WatchNotice::decode(bytes)
+        .map_err(|_| OwnKeyWatchFallback::from_action(WatchAction::Stop, "invalid_notice"))?;
     match tracker.notice(&notice) {
         WatchAction::Reread { keys, .. } => {
             // The wire's `keys` is the held-key view, unaffected by token
@@ -455,9 +457,9 @@ async fn read_own_key_watch_notice(
             }
             Ok(None)
         }
-        action => Err(OwnKeyWatchFallback::from_action(
+        _ => Err(OwnKeyWatchFallback::from_action(
             WatchAction::Stop,
-            format!("unexpected vault watch notice action: {action:?}"),
+            "unexpected_notice_action",
         )),
     }
 }
@@ -466,29 +468,31 @@ async fn own_key_watch_end(
     vault: &dyn crate::subc::LocalVaultWatch,
     tracker: &mut cortexkit_claustrum_client::WatchTracker,
     end: crate::subc::VaultWatchEnd,
-) -> (cortexkit_claustrum_client::WatchAction, String) {
+) -> (cortexkit_claustrum_client::WatchAction, &'static str) {
     use crate::subc::VaultWatchEnd;
     use cortexkit_claustrum_client::WatchAction;
-    let (mut action, mut reason) = match end {
-        VaultWatchEnd::Closed => (tracker.closed(), "watch closed".to_string()),
-        VaultWatchEnd::UnknownMethod => (tracker.unknown_method(), "unknown_method".to_string()),
-        VaultWatchEnd::RouteLost(reason) => (tracker.route_lost(), reason),
-        VaultWatchEnd::Refused(reason) => (tracker.refused(), reason),
+    let (mut action, mut category) = match end {
+        VaultWatchEnd::Closed => (tracker.closed(), "closed"),
+        VaultWatchEnd::UnknownMethod => (tracker.unknown_method(), "unknown_method"),
+        // The watch's error text can carry private values. Only the category
+        // is needed to explain a fallback.
+        VaultWatchEnd::RouteLost(reason) => {
+            drop(reason);
+            (tracker.route_lost(), "route_lost")
+        }
+        VaultWatchEnd::Refused(reason) => {
+            drop(reason);
+            (tracker.refused(), "refused")
+        }
     };
     if action == WatchAction::ReadListOnce {
-        (action, reason) = match crate::subc::confirm_vault_watch(vault).await {
-            Ok(()) => (
-                tracker.list_result(true),
-                "zero-notice close: vault not accepting watches".into(),
-            ),
-            Err(VaultWatchEnd::RouteLost(error)) => (tracker.route_lost(), error),
-            Err(error) => (
-                tracker.list_result(false),
-                format!("zero-notice close: {error:?}"),
-            ),
+        (action, category) = match crate::subc::confirm_vault_watch(vault).await {
+            Ok(()) => (tracker.list_result(true), "closed_before_notice"),
+            Err(VaultWatchEnd::RouteLost(_)) => (tracker.route_lost(), "confirm_route_lost"),
+            Err(_) => (tracker.list_result(false), "confirm_refused"),
         };
     }
-    (action, reason)
+    (action, category)
 }
 
 /// Keep reading while a watch is unavailable. A queued subscription is only
@@ -522,8 +526,8 @@ pub(super) async fn reopen_own_key_watch(
                             Err(fallback) => fallback,
                         },
                         None => {
-                            let (action, reason) = own_key_watch_end(vault, tracker, watch.closed().await).await;
-                            OwnKeyWatchFallback::from_action(action, reason)
+                            let (action, category) = own_key_watch_end(vault, tracker, watch.closed().await).await;
+                            OwnKeyWatchFallback::from_action(action, category)
                         }
                     };
                     retry_after = retry.retry_after;
@@ -586,9 +590,7 @@ async fn watch_own_key_record(
                 tracing::info!(target: "runtime", "watching the vault for key changes");
                 watch
             }
-            Err(reason) => {
-                return OwnKeyWatchFallback::transient(format!("could not open watch: {reason}"))
-            }
+            Err(_) => return OwnKeyWatchFallback::transient("open_failed"),
         },
     };
     loop {
@@ -613,41 +615,31 @@ async fn watch_own_key_record(
                 Err(fallback) => return fallback,
             }
         }
-        let (action, reason) = own_key_watch_end(vault, tracker, watch.closed().await).await;
+        let (action, category) = own_key_watch_end(vault, tracker, watch.closed().await).await;
         drop(watch);
         match action {
             WatchAction::ResubscribeAndReread | WatchAction::ReconnectAndReread => {
                 // One immediate recovery attempt per live watch. Further attempts
                 // wait for a polling tick, so an unavailable vault cannot spin.
                 if retrying {
-                    return OwnKeyWatchFallback::transient(format!(
-                        "watch recovery ended before a notice: {reason}"
-                    ));
+                    return OwnKeyWatchFallback::transient("recovery_ended_before_notice");
                 }
                 retrying = true;
                 source.refresh(vault).await;
             }
-            WatchAction::Fallback => {
-                return OwnKeyWatchFallback::from_action(
-                    action,
-                    format!("watch unsupported: {reason}"),
-                )
-            }
-            WatchAction::Stop | WatchAction::RetryLater => {
-                return OwnKeyWatchFallback::from_action(action, reason)
+            WatchAction::Fallback | WatchAction::Stop | WatchAction::RetryLater => {
+                return OwnKeyWatchFallback::from_action(action, category)
             }
             WatchAction::Reread { .. } | WatchAction::ReadListOnce => {
                 return OwnKeyWatchFallback::from_action(
                     WatchAction::Stop,
-                    format!("unexpected vault watch close action: {action:?}; {reason}"),
+                    "unexpected_close_action",
                 );
             }
         }
         watch = match vault.subscribe_own_key_watch().await {
             Ok(watch) => watch,
-            Err(reason) => {
-                return OwnKeyWatchFallback::transient(format!("could not reopen watch: {reason}"))
-            }
+            Err(_) => return OwnKeyWatchFallback::transient("reopen_failed"),
         };
         tracker.opened();
     }

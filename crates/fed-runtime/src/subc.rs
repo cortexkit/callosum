@@ -40,6 +40,9 @@ use crate::forwarder::{
     LocalDispatch, RelayTarget,
 };
 
+pub(crate) mod vault_diagnostics;
+use vault_diagnostics::{vault_error_code, vault_refusal_category, VaultCallLog, VaultOperation};
+
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOW_PEER_DISPATCH_THRESHOLD: Duration = Duration::from_secs(1);
 pub const ADMISSION_FACTS_RELAY_CAPABILITY: &str = "admission_facts_relay_v1";
@@ -3509,8 +3512,9 @@ impl LocalVaultWatch for ConsumerDispatchShared {
 pub(crate) async fn confirm_vault_watch(
     vault: &dyn LocalManagementCall,
 ) -> Result<(), VaultWatchEnd> {
+    let log = VaultCallLog::new(VaultOperation::CredentialListScoped);
     let response = vault
-        .call_management(
+        .call_management_with_error(
             VAULT_MODULE_ID,
             serde_json::to_vec(&serde_json::json!({
                 "method": "credential.list_scoped", "params": {}
@@ -3519,18 +3523,25 @@ pub(crate) async fn confirm_vault_watch(
             VAULT_CALL_DEADLINE,
         )
         .await
-        .map_err(VaultWatchEnd::RouteLost)?;
-    let response: serde_json::Value = serde_json::from_slice(&response)
-        .map_err(|error| VaultWatchEnd::Refused(error.to_string()))?;
+        .map_err(|error| {
+            log.failure("call_failed", vault_error_code(error.code.as_deref()));
+            VaultWatchEnd::RouteLost(error.message)
+        })?;
+    let response: serde_json::Value = serde_json::from_slice(&response).map_err(|error| {
+        log.failure("invalid_response", "invalid_json");
+        VaultWatchEnd::Refused(error.to_string())
+    })?;
     let result = response
         .get("result")
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| {
+            log.failure("invalid_response", "missing_result");
             VaultWatchEnd::Refused(
                 "credential.list_scoped answered without a result object".to_string(),
             )
         })?;
     if let Some(error) = result.get("error") {
+        log.failure("refused", vault_refusal_category(error));
         return Err(VaultWatchEnd::Refused(format!(
             "credential.list_scoped refused: {error}"
         )));
@@ -3539,6 +3550,7 @@ pub(crate) async fn confirm_vault_watch(
         .get("credentials")
         .is_some_and(serde_json::Value::is_array)
     {
+        log.failure("invalid_response", "missing_credentials");
         return Err(VaultWatchEnd::Refused(
             "credential.list_scoped answered without credentials".to_string(),
         ));
@@ -3612,7 +3624,7 @@ pub const VAULT_CALL_DEADLINE: Duration = Duration::from_secs(5);
 /// announced under the other key's version. A disagreement is retried once;
 /// a second one fails the read, and the next refresh tries again.
 pub async fn read_own_msgsig_key(vault: &dyn LocalManagementCall) -> Result<(String, u64), String> {
-    read_own_public_key(vault, MSGSIG_CREDENTIAL_ID)
+    read_own_public_key_for_refresh(vault, MSGSIG_CREDENTIAL_ID)
         .await
         .map_err(OwnKeyReadError::into_reason)
 }
@@ -3645,14 +3657,31 @@ pub(crate) async fn read_own_public_key(
     vault: &dyn LocalManagementCall,
     credential_id: &str,
 ) -> Result<(String, u64), OwnKeyReadError> {
+    read_versioned_vault_key(vault, credential_id, false).await
+}
+
+pub(crate) async fn read_own_public_key_for_refresh(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+) -> Result<(String, u64), OwnKeyReadError> {
+    read_versioned_vault_key(vault, credential_id, true).await
+}
+
+async fn read_versioned_vault_key(
+    vault: &dyn LocalManagementCall,
+    credential_id: &str,
+    throttle: bool,
+) -> Result<(String, u64), OwnKeyReadError> {
+    let log = VaultCallLog::with_throttle(VaultOperation::CredentialRead, throttle);
     for _ in 0..2 {
-        let before = vault_record_version(vault, credential_id).await?;
-        let public = vault_public_key(vault, credential_id).await?;
-        let after = vault_record_version(vault, credential_id).await?;
+        let before = vault_record_version(vault, credential_id, throttle).await?;
+        let public = vault_public_key(vault, credential_id, throttle).await?;
+        let after = vault_record_version(vault, credential_id, throttle).await?;
         if before == after {
             return Ok((public, after));
         }
     }
+    log.failure("inconsistent_read", "rotated_during_read");
     Err(OwnKeyReadError::Failed(format!(
         "{credential_id} was rotated while it was being read, twice"
     )))
@@ -3664,25 +3693,35 @@ pub(crate) async fn read_own_public_key(
 /// with code `not_found` is [`OwnKeyReadError::NotFound`].
 async fn vault_operation(
     vault: &dyn LocalManagementCall,
-    method: &str,
+    log: &VaultCallLog,
     credential_id: &str,
 ) -> Result<serde_json::Map<String, serde_json::Value>, OwnKeyReadError> {
+    let method = log.operation();
     let body = serde_json::to_vec(&serde_json::json!({
         "method": method,
         "params": { "credential_id": credential_id },
     }))
     .expect("vault request serialization cannot fail");
     let response = vault
-        .call_management(VAULT_MODULE_ID, body, VAULT_CALL_DEADLINE)
+        .call_management_with_error(VAULT_MODULE_ID, body, VAULT_CALL_DEADLINE)
         .await
-        .map_err(|error| format!("{method} failed: {error}"))?;
-    let response: serde_json::Value = serde_json::from_slice(&response)
-        .map_err(|error| format!("{method} answered with undecodable JSON: {error}"))?;
+        .map_err(|error| {
+            log.failure("call_failed", vault_error_code(error.code.as_deref()));
+            format!("{method} failed: {}", error.message)
+        })?;
+    let response: serde_json::Value = serde_json::from_slice(&response).map_err(|error| {
+        log.failure("invalid_response", "invalid_json");
+        format!("{method} answered with undecodable JSON: {error}")
+    })?;
     let result = response
         .get("result")
         .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{method} answered without a result object"))?;
+        .ok_or_else(|| {
+            log.failure("invalid_response", "missing_result");
+            format!("{method} answered without a result object")
+        })?;
     if let Some(error) = result.get("error") {
+        log.failure("refused", vault_refusal_category(error));
         let code = error
             .get("code")
             .and_then(serde_json::Value::as_str)
@@ -3704,8 +3743,10 @@ async fn vault_operation(
 async fn vault_record_version(
     vault: &dyn LocalManagementCall,
     credential_id: &str,
+    throttle: bool,
 ) -> Result<u64, OwnKeyReadError> {
-    let status = vault_operation(vault, "credential.status", credential_id).await?;
+    let log = VaultCallLog::with_throttle(VaultOperation::CredentialStatus, throttle);
+    let status = vault_operation(vault, &log, credential_id).await?;
     let Some(version) = status.get("record_version") else {
         let reason = format!(
             "credential.status names no record_version for {credential_id}: the \
@@ -3715,22 +3756,21 @@ async fn vault_record_version(
         // `last_error_code` is `not_found`, not with a refusal. It answers a
         // credential this module may not read the same way, so the two can't
         // be told apart here.
-        return Err(
-            if status
-                .get("last_error_code")
-                .and_then(serde_json::Value::as_str)
-                == Some("not_found")
-            {
-                OwnKeyReadError::NotFound(reason)
-            } else {
-                OwnKeyReadError::Failed(reason)
-            },
-        );
+        let code = status
+            .get("last_error_code")
+            .and_then(serde_json::Value::as_str);
+        log.failure("missing_record_version", vault_error_code(code));
+        return Err(if code == Some("not_found") {
+            OwnKeyReadError::NotFound(reason)
+        } else {
+            OwnKeyReadError::Failed(reason)
+        });
     };
     version
         .as_u64()
         .filter(|version| i64::try_from(*version).is_ok())
         .ok_or_else(|| {
+            log.failure("invalid_response", "invalid_record_version");
             OwnKeyReadError::Failed(format!(
                 "credential.status record_version {version} is not an unsigned integer within 2^63-1"
             ))
@@ -3740,12 +3780,15 @@ async fn vault_record_version(
 async fn vault_public_key(
     vault: &dyn LocalManagementCall,
     credential_id: &str,
+    throttle: bool,
 ) -> Result<String, OwnKeyReadError> {
-    let key = vault_operation(vault, "credential.public_key", credential_id).await?;
+    let log = VaultCallLog::with_throttle(VaultOperation::CredentialPublicKey, throttle);
+    let key = vault_operation(vault, &log, credential_id).await?;
     key.get("public_key_hex")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| {
+            log.failure("invalid_response", "missing_public_key");
             OwnKeyReadError::Failed(
                 "credential.public_key answered without public_key_hex".to_string(),
             )

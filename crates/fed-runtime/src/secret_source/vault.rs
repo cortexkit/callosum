@@ -7,6 +7,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use crate::subc::vault_diagnostics::{VaultCallLog, VaultOperation};
+
 pub const IDENTITY: &str = "identity";
 pub const DEVICE_TOKEN: &str = "device-token";
 pub const PUSH_CURRENT: &str = "push-seal.current";
@@ -82,14 +84,33 @@ impl LiveVault {
         }
     }
 }
+
+pub(super) fn live_vault_failure(log: &VaultCallLog, error: ModuleSecretError) -> VaultError {
+    let (variant, code) = match &error {
+        ModuleSecretError::VersionConflict => {
+            ("version_conflict", "module_secret_version_conflict")
+        }
+        ModuleSecretError::Protected => ("protected", "module_secret_protected"),
+        ModuleSecretError::Limit => ("limit", "module_secret_limit"),
+        ModuleSecretError::Other(error) if error.code() == "unknown_method" => {
+            ("other", "unknown_method")
+        }
+        ModuleSecretError::Other(error) => ("other", error.class.classifier_code()),
+    };
+    log.failure(variant, code);
+    error.into()
+}
+
 impl Vault for LiveVault {
     fn list(&self) -> Result<Vec<String>, VaultError> {
+        let log = VaultCallLog::new(VaultOperation::ModuleSecretList);
         self.runtime
             .block_on(self.resolver.module_secret_list())
             .map(|items| items.into_iter().map(|i| i.name).collect())
-            .map_err(Into::into)
+            .map_err(|error| live_vault_failure(&log, error))
     }
     fn get(&self, name: &str) -> Result<Item, VaultError> {
+        let log = VaultCallLog::new(VaultOperation::ModuleSecretGet);
         self.runtime
             .block_on(self.resolver.module_secret_get(name))
             .map(|i| Item {
@@ -97,7 +118,7 @@ impl Vault for LiveVault {
                 version: i.version,
                 protected: i.protected,
             })
-            .map_err(Into::into)
+            .map_err(|error| live_vault_failure(&log, error))
     }
     fn put(
         &self,
@@ -106,6 +127,7 @@ impl Vault for LiveVault {
         expected: Option<u64>,
         protected: bool,
     ) -> Result<u64, VaultError> {
+        let log = VaultCallLog::new(VaultOperation::ModuleSecretPut);
         self.runtime
             .block_on(self.resolver.module_secret_put(
                 name,
@@ -114,12 +136,13 @@ impl Vault for LiveVault {
                 protected.then_some(true),
             ))
             .map(|i| i.version)
-            .map_err(Into::into)
+            .map_err(|error| live_vault_failure(&log, error))
     }
     fn delete(&self, name: &str, expected: u64) -> Result<(), VaultError> {
+        let log = VaultCallLog::new(VaultOperation::ModuleSecretDelete);
         self.runtime
             .block_on(self.resolver.module_secret_delete(name, Some(expected)))
-            .map_err(Into::into)
+            .map_err(|error| live_vault_failure(&log, error))
     }
 }
 
@@ -229,7 +252,7 @@ impl Backend {
         if version.is_some_and(|version| version >= seen) {
             return false;
         }
-        tracing::warn!(target: "secret-source", secret = name, seen, version,
+        tracing::warn!(target: "secret-source", seen, version,
             "the Credential Vault went back to an older state; saving this computer's newer value again");
         observation.version = version;
         observation.uncertain = None;
