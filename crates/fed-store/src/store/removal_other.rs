@@ -349,6 +349,15 @@ impl FedStore {
         })
     }
 
+    pub fn removal_other_unfinished_target(
+        &self,
+        account_id: &str,
+        target_key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.store
+            .with_conn(|conn| unfinished_target(conn, account_id, target_key))
+    }
+
     pub fn removal_other_operations(&self) -> Result<Vec<RemovalOtherOperation>, StoreError> {
         self.store.with_conn(|conn| {
             let mut query = conn.prepare_cached(
@@ -386,19 +395,33 @@ impl FedStore {
         binding: &str,
         lock_current: impl FnOnce() -> Option<G>,
     ) -> Result<RemovalOtherWriteResult, StoreError> {
+        self.removal_other_accept_checked(claim, sign_in, binding, lock_current, |_| {
+            Some((reply, time))
+        })
+    }
+
+    /// Build the display set from the same usable list that was used to check
+    /// the target. Returning no reply lets a late answer be refused before commit.
+    pub fn removal_other_accept_checked<G>(
+        &self,
+        claim: RemovalOtherClaim,
+        sign_in: RemovalOtherSignIn,
+        binding: &str,
+        lock_current: impl FnOnce() -> Option<G>,
+        checked_reply: impl FnOnce(
+            &RemovalOtherDeviceList,
+        ) -> Option<(RemovalOtherStartReply, RemovalOtherTime)>,
+    ) -> Result<RemovalOtherWriteResult, StoreError> {
         let mut held = None;
         let result = with_write_transaction(self, |tx| {
             if get(tx, &claim.id)?.is_some() {
                 return Ok(RemovalOtherWriteResult::IdAlreadyStored);
             }
-            let pending = tx
-                .query_row(
-                    "SELECT id FROM device_removal_other_operations
-                 WHERE account_id = ?1 AND target_key = ?2 AND finished_at_ms IS NULL",
-                    rusqlite::params![sign_in.account_id, claim.target.keys.x25519_pubkey_hex],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?;
+            let pending = unfinished_target(
+                tx,
+                &sign_in.account_id,
+                &claim.target.keys.x25519_pubkey_hex,
+            )?;
             if let Some(id) = pending {
                 return Ok(RemovalOtherWriteResult::TargetInProgress(id));
             }
@@ -413,6 +436,9 @@ impl FedStore {
             if let Err(failure) = target {
                 return Ok(failure);
             }
+            let Some((reply, time)) = checked_reply(&list) else {
+                return Ok(RemovalOtherWriteResult::InvalidTransition);
+            };
             let mut operation = new_operation(
                 claim,
                 sign_in,
@@ -594,6 +620,20 @@ fn usable_list(
     }
     let list = devices::read(conn)?;
     Ok(list.usable_for(binding).then_some(list))
+}
+
+fn unfinished_target(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+    target_key: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT id FROM device_removal_other_operations
+         WHERE account_id = ?1 AND target_key = ?2 AND finished_at_ms IS NULL",
+        rusqlite::params![account_id, target_key],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 fn new_operation(

@@ -111,6 +111,45 @@ impl SecretSource {
         self.removal_other_snapshot_locked(&state)
     }
 
+    /// Order an in-memory claim or a local store operation against sign-in.
+    /// The callback cannot access the vault, sign, wait, or use the network.
+    pub(crate) fn with_removal_other_credential<T>(
+        &self,
+        work: impl FnOnce(RemovalOtherCredentialSnapshot) -> T,
+    ) -> Result<T, RemovalOtherCredentialError> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let result = work(self.removal_other_snapshot_locked(&state)?);
+        drop(state);
+        Ok(result)
+    }
+
+    /// Borrow the host credential under its lock, then take only the bearer
+    /// needed for this request. The claim itself never holds a token.
+    pub(crate) fn removal_other_request_bearer(
+        &self,
+        expected: &RemovalOtherCredentialSnapshot,
+    ) -> Result<String, RemovalOtherCredentialError> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        if self.removal_other_snapshot_locked(&state)? != *expected {
+            return Err(RemovalOtherCredentialError::Changed);
+        }
+        match &state.token {
+            Ok(Some(token)) => Ok(token.clone()),
+            _ => Err(RemovalOtherCredentialError::Unavailable),
+        }
+    }
+
+    pub(crate) fn removal_other_sign_out_deleted(
+        &self,
+        expected: &RemovalOtherCredentialSnapshot,
+    ) -> Result<bool, RemovalOtherCredentialError> {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        if self.removal_other_snapshot_locked(&state)? != *expected {
+            return Err(RemovalOtherCredentialError::Changed);
+        }
+        Ok(self.sign_out_deleted_account_locked(&mut state, &expected.sign_in.account_id))
+    }
+
     fn removal_other_snapshot_locked(
         &self,
         state: &TokenState,
@@ -181,18 +220,32 @@ impl SecretSource {
         binding: &str,
         lock_current: impl FnOnce() -> Option<G>,
     ) -> Result<RemovalOtherWriteResult, RemovalOtherCredentialError> {
+        self.removal_other_accept_checked(expected, claim, binding, lock_current, |_| {
+            Some((reply, time))
+        })
+    }
+
+    pub(crate) fn removal_other_accept_checked<G>(
+        &self,
+        expected: &RemovalOtherCredentialSnapshot,
+        claim: RemovalOtherClaim,
+        binding: &str,
+        lock_current: impl FnOnce() -> Option<G>,
+        checked_reply: impl FnOnce(
+            &RemovalOtherDeviceList,
+        ) -> Option<(RemovalOtherStartReply, RemovalOtherTime)>,
+    ) -> Result<RemovalOtherWriteResult, RemovalOtherCredentialError> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = self.removal_other_snapshot_locked(&state)?;
         if snapshot != *expected || self.removal_other_actor()? != claim.actor {
             return Err(RemovalOtherCredentialError::Changed);
         }
-        let result = self.store.removal_other_accept(
+        let result = self.store.removal_other_accept_checked(
             claim,
             snapshot.sign_in,
-            reply,
-            time,
             binding,
             lock_current,
+            checked_reply,
         );
         drop(state);
         result.map_err(RemovalOtherCredentialError::Store)

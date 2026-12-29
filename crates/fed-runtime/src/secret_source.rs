@@ -784,6 +784,10 @@ impl SecretSource {
 
     pub(crate) fn sign_out_deleted_account(&self, account: &str) -> bool {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        self.sign_out_deleted_account_locked(&mut state, account)
+    }
+
+    fn sign_out_deleted_account_locked(&self, state: &mut TokenState, account: &str) -> bool {
         let current = state
             .token
             .as_ref()
@@ -796,7 +800,7 @@ impl SecretSource {
         }
         let ended = state.token.as_ref().ok().and_then(Option::as_deref);
         let ended = ended.map_or(Value::Null, sign_in_of);
-        self.fence_cloud_session(&mut state);
+        self.fence_cloud_session(state);
         // The record comes first, as for a removed computer: a credential that is gone without
         // one looks lost. If the record can't be written, the credential stays. After the next
         // start the service says once more that the account is gone.
@@ -805,7 +809,7 @@ impl SecretSource {
             &ended,
             crate::qr_pairing::now_ms(),
         ) {
-            Ok(()) => self.remove_signed_out_bearer(&state),
+            Ok(()) => self.remove_signed_out_bearer(state),
             Err(error) => {
                 tracing::error!(target: "secret-source", %error, "could not record deleted account; keeping its credential until the next check");
             }

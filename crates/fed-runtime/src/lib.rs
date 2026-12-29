@@ -148,6 +148,7 @@ pub mod reachability;
 mod recovery;
 pub mod reexport;
 pub mod remote_providers;
+pub mod removal_other;
 pub mod replacement;
 pub mod restore_status;
 pub mod roster;
