@@ -123,6 +123,7 @@ async fn in_flight_dial_survives_events_that_yield_no_connection() {
             );
             remote_noise.unwrap();
             manager.start_preparation(RawConnection {
+                hub_attempt: TEST_HUB_ATTEMPT,
                 stream: Box::new(local_stream),
                 noise: local_noise.unwrap(),
                 local_attempt_id: None,

@@ -88,7 +88,7 @@ use tokio_util::sync::CancellationToken;
 use crate::blocking::run_blocking;
 use crate::listener_rate::{admit_inbound, SourceLimits, SourceSlot};
 pub(crate) use crate::store::ExposureProvenance;
-use crate::store::{RosterCasCommit, RosterRetryCommit};
+use crate::store::{HubHelloAttempt, RosterCasCommit, RosterRetryCommit};
 
 #[cfg(test)]
 use crate::{
@@ -146,7 +146,7 @@ enum RemoteEndpoint {
 trait SessionStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 type BoxedSessionStream = Box<dyn SessionStream>;
-type AcceptedConnection = (BoxedSessionStream, NoiseSession, RemoteEndpoint);
+type AcceptedConnection = RawConnection;
 
 #[cfg(any(test, feature = "fault-hooks"))]
 use crate::store::FaultPoint;
@@ -490,6 +490,7 @@ pub struct HealthState {
     /// The sessions to rotate when this machine's own key record changes.
     /// It lives here for the same reason as `own_key_record`.
     own_record_sessions: Arc<OwnRecordSessions>,
+    hub_sessions: hub_sessions::HubSessions,
     /// Bumped whenever a paired computer's re-exported providers or its away
     /// state change, which wakes `callosum.remote_providers_watch`. It lives
     /// here because every peer's admission already holds this value.
@@ -1172,6 +1173,7 @@ pub(crate) enum ListenerHandshakeError {
     Unpaired,
     Transport(fed_core::transport::TransportError),
     Pairing(String),
+    HubSnapshot(String),
 }
 
 /// Process-wide cap on inbound connections in their preface/handshake phase.
@@ -1258,7 +1260,14 @@ struct RawConnection {
     source: CandidateSource,
     carrier: CarrierKind,
     remote_endpoint: RemoteEndpoint,
+    hub_attempt: HubHelloAttempt,
 }
+
+#[cfg(test)]
+const TEST_HUB_ATTEMPT: HubHelloAttempt = HubHelloAttempt {
+    role_revision: 0,
+    pairing: None,
+};
 
 enum DialAttempt {
     Prepared(Box<PreparedSession>),
@@ -1320,6 +1329,7 @@ struct PreparedSession {
     /// The own-record stamp sampled before building the hello, and its key maps.
     own_record_hello: OwnRecordHello,
     remote_pairing_generation: Option<u64>,
+    hub_pairing: Option<i64>,
     /// Keeps this hello counted until its driver is bound or the attempt is
     /// dropped. Used only to classify hello failure logs.
     settled_hello_log: Option<session_preparation::SettledHelloLog>,
@@ -1338,6 +1348,7 @@ struct ActivePeerSession {
     notices: mpsc::Receiver<SessionNotice>,
     carrier: CarrierKind,
     negotiated: NegotiatedSession,
+    hub_pairing: Option<i64>,
 }
 
 struct DormantPeerState {
@@ -2914,7 +2925,9 @@ mod hub;
 pub mod hub_move;
 mod hub_notice;
 pub(crate) mod hub_provider;
+mod hub_sessions;
 pub use hub::spawn_hub_pin_refresh;
+pub use hub_sessions::{HubSessionGuard, HubSessions, PeerHubAnnouncement};
 mod leaf_bridge;
 #[cfg(test)]
 pub(crate) use hub::{read_hub_identity, refresh_hub_identity, run_hub_pin_refresh_with_idle};

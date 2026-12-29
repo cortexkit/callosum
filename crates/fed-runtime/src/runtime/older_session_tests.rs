@@ -415,6 +415,7 @@ async fn connection(id: &str) -> [PreparedSession; 2] {
         exchange_hello(&mut far, &mut far_noise, &far_ours),
     );
     let end = |stream, noise, negotiated, ours| PreparedSession {
+        hub_pairing: None,
         limits: None,
         settled_hello_log: None,
         remote_pairing_generation: None,
@@ -786,6 +787,7 @@ impl SilentPeer {
         });
         let clock = Arc::new(SetClock::default());
         let session = ActivePeerSession {
+            hub_pairing: None,
             candidate: SessionCandidate {
                 connection_attempt_id_hex: None,
                 initiator_pubkey: harness.peer_public,
@@ -895,6 +897,7 @@ async fn a_goodbye_that_is_stuck_holds_up_the_new_session_for_two_seconds() {
         .await
         .unwrap();
     let older = ActivePeerSession {
+        hub_pairing: None,
         candidate: SessionCandidate {
             connection_attempt_id_hex: Some("0000000000000000000000000000000b".into()),
             initiator_pubkey: harness.peer_public,

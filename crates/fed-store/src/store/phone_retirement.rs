@@ -291,7 +291,7 @@ impl FedStore {
         ) {
             Ok((RosterRetirementOutcome::Retired, renamed)) => {
                 let hold = before_commit();
-                match commit(tx) {
+                match commit(self, tx) {
                     Ok(()) => Ok((hold, renamed)),
                     Err(error) => Err((error, Some((hold, renamed)))),
                 }
@@ -318,11 +318,10 @@ impl FedStore {
     }
 }
 
-fn commit(tx: Transaction<'_>) -> Result<(), StoreError> {
+fn commit(store: &FedStore, tx: Transaction<'_>) -> Result<(), StoreError> {
     #[cfg(test)]
     faults::before_commit()?;
-    tx.commit()
-        .map_err(|error| StoreError::Backend(format!("commit phone retirement: {error}")))?;
+    super::pairing_cli::commit_retirement(tx, Some(store), true)?;
     #[cfg(test)]
     faults::after_commit()?;
     Ok(())

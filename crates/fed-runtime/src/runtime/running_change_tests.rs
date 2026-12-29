@@ -51,6 +51,7 @@ async fn connection(store: &FedStore) -> (PreparedSession, ActivationPeer) {
         exchange_hello(&mut far, &mut far_noise, &theirs),
     );
     let prepared = PreparedSession {
+        hub_pairing: None,
         limits: None,
         settled_hello_log: None,
         remote_pairing_generation: None,

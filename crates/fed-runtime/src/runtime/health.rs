@@ -86,6 +86,7 @@ impl Default for HealthState {
             serving_subscriptions: crate::subscription::SubscriptionLimits::new(),
             release_builds: std::sync::Mutex::new(HashMap::new()),
             own_record_sessions: Arc::default(),
+            hub_sessions: Default::default(),
             remote_providers: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),

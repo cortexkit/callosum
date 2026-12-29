@@ -17,8 +17,8 @@ mod tests {
     use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
     use crate::store::{
         rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
-        rdv_cli_confirm_pairing_ceremony_for_machine, FedStore, KeyOutcome, MachineIdConflict,
-        RdvPairingConfirmationOutcome, SessionFactsOutcome, SessionFactsSkip,
+        rdv_cli_confirm_pairing_ceremony_for_machine, FedStore, HubHelloAttempt, KeyOutcome,
+        MachineIdConflict, RdvPairingConfirmationOutcome, SessionFactsOutcome, SessionFactsSkip,
     };
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::frame::{HelloAnnouncement, KeyRecord, VersionedKey};
@@ -150,7 +150,16 @@ mod tests {
     impl VerifiedPeer {
         fn announce(&self, record: Option<KeyRecord>) -> SessionFactsOutcome {
             self.store
-                .record_session_facts(self.key, self.captured, &announcing(record), now_ms())
+                .record_session_facts(
+                    self.key,
+                    self.captured,
+                    HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(self.captured),
+                    },
+                    &announcing(record),
+                    now_ms(),
+                )
                 .unwrap()
         }
 
@@ -447,7 +456,13 @@ mod tests {
         };
         assert_eq!(
             store
-                .record_session_facts(key, captured, &contradicting, now_ms())
+                .record_session_facts(
+                    key,
+                    captured,
+                    store.hub_hello_attempt(key).unwrap(),
+                    &contradicting,
+                    now_ms()
+                )
                 .unwrap(),
             SessionFactsOutcome::Applied {
                 name_conflict: Some(MachineIdConflict {
@@ -466,6 +481,10 @@ mod tests {
             .record_session_facts(
                 key,
                 captured,
+                HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(captured),
+                },
                 &announcing(Some(record(&[(SEAL, SEAL_B, 3)]))),
                 now_ms(),
             )
@@ -573,6 +592,10 @@ mod tests {
             .record_session_facts_with_barrier(
                 peer.key,
                 peer.captured,
+                HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(peer.captured),
+                },
                 &announcing(Some(record(&[(SEAL, SEAL_A, 1)]))),
                 now_ms(),
                 || {
@@ -601,6 +624,10 @@ mod tests {
             .record_session_facts_with_barrier(
                 peer.key,
                 peer.captured,
+                HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(peer.captured),
+                },
                 &announcing(Some(record(&[(SEAL, SEAL_A, 1)]))),
                 now_ms(),
                 || pair(&peer.path, peer.key),
@@ -657,6 +684,10 @@ mod tests {
                 .record_session_facts(
                     key,
                     captured,
+                    HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(captured),
+                    },
                     &HelloAnnouncement {
                         machine_id: Some("0123456789abcdef0123456789abcdef".to_string()),
                         key_record: Some(record(&[(SEAL, SEAL_A, 1)])),
@@ -733,7 +764,16 @@ mod tests {
         };
         let record = |captured| {
             store
-                .record_session_facts(peer, captured, &marker, now_ms())
+                .record_session_facts(
+                    peer,
+                    captured,
+                    HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: Some(captured),
+                    },
+                    &marker,
+                    now_ms(),
+                )
                 .unwrap()
         };
         seed();
@@ -769,7 +809,16 @@ mod tests {
         assert_rows(true);
         assert_eq!(
             store
-                .record_session_facts(new_key(), pairing, &marker, now_ms())
+                .record_session_facts(
+                    new_key(),
+                    pairing,
+                    HubHelloAttempt {
+                        role_revision: 0,
+                        pairing: None
+                    },
+                    &marker,
+                    now_ms()
+                )
                 .unwrap(),
             SessionFactsOutcome::Skipped(SessionFactsSkip::RowAbsent)
         );
@@ -780,7 +829,16 @@ mod tests {
         let announced = announcing(Some(record(&[(FLEET_RECORD_KIND, public, version)])));
         let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();
         store
-            .record_session_facts(peer, counter, &announced, at)
+            .record_session_facts(
+                peer,
+                counter,
+                HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(counter),
+                },
+                &announced,
+                at,
+            )
             .unwrap();
     }
 
@@ -835,7 +893,16 @@ mod tests {
         contradicting.machine_id = Some("1".repeat(32));
         let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();
         store
-            .record_session_facts(peer, counter, &contradicting, now_ms())
+            .record_session_facts(
+                peer,
+                counter,
+                HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(counter),
+                },
+                &contradicting,
+                now_ms(),
+            )
             .unwrap();
         announce_fleet_key(&store, peer, &fleet_key(9), 9, now_ms());
         assert_eq!(seen(&store), seen_for_peer([5]));
@@ -932,7 +999,13 @@ mod tests {
         let announced = announcing(Some(record(&[(FLEET_RECORD_KIND, &fleet_key(1), 1)])));
         let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();
         assert!(store
-            .record_session_facts(peer, counter, &announced, now_ms())
+            .record_session_facts(
+                peer,
+                counter,
+                store.hub_hello_attempt(peer).unwrap(),
+                &announced,
+                now_ms()
+            )
             .is_err());
         assert!(key_rows(&path, peer).is_empty());
     }

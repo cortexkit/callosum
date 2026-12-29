@@ -752,32 +752,35 @@ impl AcceptRouter {
             .collect()
     }
 
-    pub fn route(&self, stream: TcpStream, session: NoiseSession) {
-        drop(self.route_task(stream, session));
+    pub fn route(&self, stream: TcpStream, session: NoiseSession, hub_attempt: HubHelloAttempt) {
+        drop(self.route_task_with_handoff(stream, session, hub_attempt, None, None));
     }
 
     pub(super) fn route_from_listener(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        hub_attempt: HubHelloAttempt,
         outside: Option<OutsideSession>,
         handoff: Arc<super::listener::ListenerHandoff>,
     ) {
-        drop(self.route_task_with_handoff(stream, session, outside, Some(handoff)));
+        drop(self.route_task_with_handoff(stream, session, hub_attempt, outside, Some(handoff)));
     }
 
+    #[cfg(test)]
     pub(super) fn route_task(
         &self,
         stream: TcpStream,
         session: NoiseSession,
     ) -> crate::blocking::BlockingTask<()> {
-        self.route_task_with_handoff(stream, session, None, None)
+        self.route_task_with_handoff(stream, session, TEST_HUB_ATTEMPT, None, None)
     }
 
     fn route_task_with_handoff(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        hub_attempt: HubHelloAttempt,
         outside: Option<OutsideSession>,
         handoff: Option<Arc<super::listener::ListenerHandoff>>,
     ) -> crate::blocking::BlockingTask<()> {
@@ -799,7 +802,13 @@ impl AcceptRouter {
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
             let _permit = permit;
-            router.route_checked_with_handoff(stream, session, outside, handoff.as_deref());
+            router.route_checked_with_handoff(
+                stream,
+                session,
+                hub_attempt,
+                outside,
+                handoff.as_deref(),
+            );
         })
     }
 
@@ -823,13 +832,14 @@ impl AcceptRouter {
 
     #[cfg(test)]
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
-        self.route_checked_with_handoff(stream, session, None, None);
+        self.route_checked_with_handoff(stream, session, TEST_HUB_ATTEMPT, None, None);
     }
 
     fn route_checked_with_handoff(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        hub_attempt: HubHelloAttempt,
         outside: Option<OutsideSession>,
         handoff: Option<&super::listener::ListenerHandoff>,
     ) {
@@ -911,12 +921,17 @@ impl AcceptRouter {
             // is logged because it had already completed Noise authentication.
             let send = || {
                 let stream = Box::new(CountedStream::new(stream, outside));
-                tx.try_send((stream, session, remote_endpoint))
-                    .err()
-                    .map(|error| match error {
-                        mpsc::error::TrySendError::Full(_) => "its accept queue was full",
-                        mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
-                    })
+                tx.try_send(RawConnection::accepted_tcp(
+                    stream,
+                    session,
+                    remote_endpoint,
+                    hub_attempt,
+                ))
+                .err()
+                .map(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => "its accept queue was full",
+                    mpsc::error::TrySendError::Closed(_) => "its peer runtime is gone",
+                })
             };
             // Routing can outlive the listener while it waits on SQLite. The
             // last check is here, immediately before the peer queue handoff.

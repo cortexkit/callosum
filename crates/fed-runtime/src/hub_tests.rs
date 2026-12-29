@@ -56,6 +56,10 @@ fn receive(
         .record_session_facts(
             peer,
             captured,
+            fed_store::store::HubHelloAttempt {
+                role_revision: 0,
+                pairing: Some(captured),
+            },
             &HelloAnnouncement {
                 hub: hub.into(),
                 ..Default::default()

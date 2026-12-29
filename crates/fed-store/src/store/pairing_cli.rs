@@ -582,6 +582,7 @@ pub fn rdv_cli_retire_roster_entry(
         Some(version),
         peer_is_configured,
         true,
+        None,
     )
 }
 
@@ -589,16 +590,23 @@ pub fn rdv_cli_unpair_device(
     path: &Path,
     peer: PublicKey,
 ) -> Result<RosterRetirementOutcome, StoreError> {
-    retire_roster_entry(path, &peer.to_hex(), None, false, true)
+    retire_roster_entry(path, &peer.to_hex(), None, false, true, None)
 }
 
 /// End a pairing that this computer itself found to be wrong. Unlike
 /// [`rdv_cli_unpair_device`] it leaves no mark, because no person decided it.
 pub(crate) fn unpair_device_unmarked(
-    path: &Path,
+    store: &FedStore,
     peer: PublicKey,
 ) -> Result<RosterRetirementOutcome, StoreError> {
-    retire_roster_entry(path, &peer.to_hex(), None, false, false)
+    retire_roster_entry(
+        &store.database_path,
+        &peer.to_hex(),
+        None,
+        false,
+        false,
+        Some(store),
+    )
 }
 
 fn retire_roster_entry(
@@ -607,6 +615,7 @@ fn retire_roster_entry(
     expected_roster_version: Option<i64>,
     legacy_peer_is_configured: bool,
     mark: bool,
+    live_store: Option<&FedStore>,
 ) -> Result<RosterRetirementOutcome, StoreError> {
     let store_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut journal = lock_roster_retirement_journal(store_dir)?;
@@ -623,9 +632,11 @@ fn retire_roster_entry(
         legacy_peer_is_configured,
         mark,
     )?;
-    transaction
-        .commit()
-        .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
+    commit_retirement(
+        transaction,
+        live_store,
+        outcome == RosterRetirementOutcome::Retired,
+    )?;
     if renamed {
         instance::name_only_current(&mut conn, store_dir);
     }
@@ -721,6 +732,30 @@ pub(super) fn retire_roster_entry_tx(
             .map_err(store_error)?;
     }
     Ok((outcome, renamed))
+}
+
+pub(super) fn commit_retirement(
+    transaction: rusqlite::Transaction<'_>,
+    live_store: Option<&FedStore>,
+    retired: bool,
+) -> Result<(), StoreError> {
+    let commit = match live_store {
+        Some(store)
+            if retired
+                && hub_local::hello_role_state(&transaction)
+                    .map_err(|error| {
+                        StoreError::Backend(format!(
+                            "read hub role during roster retirement: {error}"
+                        ))
+                    })?
+                    .1 =>
+        {
+            store.commit_hub_hello(transaction)
+        }
+        _ => transaction.commit(),
+    };
+    commit.map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
+    Ok(())
 }
 
 /// Drop the saved device of a pairing that ends. Returns whether there was one.

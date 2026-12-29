@@ -126,7 +126,7 @@ impl Computer {
                 let raw = tokio::select! {
                     raw = connections.recv() => raw,
                     accepted = manager.runtime.accepted_rx.recv() => {
-                        accepted.map(|(stream, noise, endpoint)| RawConnection::accepted_tcp(stream, noise, endpoint))
+                        accepted
                     }
                 };
                 let Some(raw) = raw else {
@@ -208,6 +208,10 @@ impl Computer {
             .record_session_facts(
                 hub,
                 captured,
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(captured),
+                },
                 &HelloAnnouncement {
                     hub: Some(announcement),
                     ..Default::default()
@@ -262,6 +266,7 @@ async fn noise_pair(
         respond(&mut b, std::sync::Arc::new(listener.clone()), &pinned),
     );
     let raw = |stream: tokio::io::DuplexStream, noise| RawConnection {
+        hub_attempt: TEST_HUB_ATTEMPT,
         stream: Box::new(stream),
         noise,
         local_attempt_id: None,
@@ -326,6 +331,7 @@ async fn hub_listener(hub: &Computer, paired: PublicKey) -> SocketAddr {
                 continue;
             };
             let _ = prepare.send(RawConnection {
+                hub_attempt: TEST_HUB_ATTEMPT,
                 stream: Box::new(stream),
                 noise,
                 local_attempt_id: None,

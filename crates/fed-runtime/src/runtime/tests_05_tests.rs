@@ -844,6 +844,7 @@
         .await;
         let (driver, handle, _events) = SessionDriver::new(stream, noise, negotiated.clone(), ours);
         let mut active = Some(ActivePeerSession {
+            hub_pairing: None,
             candidate: SessionCandidate {
                 connection_attempt_id_hex: Some("0000000000000000000000000000000a".to_string()),
                 initiator_pubkey,
@@ -871,6 +872,7 @@
         )
         .await;
         let prepared = PreparedSession {
+            hub_pairing: None,
             limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
@@ -967,6 +969,7 @@
         )
         .await;
         let prepared = PreparedSession {
+            hub_pairing: None,
             limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
@@ -1138,6 +1141,7 @@
         manager.install_active_session(
             &mut active,
             ActivePeerSession {
+                hub_pairing: None,
                 candidate: candidate.clone(),
                 handle,
                 last_heard: just_heard(),
@@ -1204,6 +1208,7 @@
             pending: VecDeque::new(),
         };
         let prepared = PreparedSession {
+            hub_pairing: None,
             limits: None,
             settled_hello_log: None,
             remote_pairing_generation: None,
@@ -1327,6 +1332,7 @@
             initiator_pubkey,
         };
         ActivePeerSession {
+            hub_pairing: None,
             candidate,
             handle,
             last_heard: just_heard(),

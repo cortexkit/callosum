@@ -80,6 +80,10 @@ pub(super) fn pair_computer(
             .record_session_facts(
                 peer,
                 store.roster_ceremony_counter(peer).unwrap().unwrap(),
+                fed_store::store::HubHelloAttempt {
+                    role_revision: 0,
+                    pairing: Some(store.roster_ceremony_counter(peer).unwrap().unwrap()),
+                },
                 &HelloAnnouncement {
                     key_record: Some(key_record),
                     ..Default::default()

@@ -5,6 +5,12 @@ const REMOTE: &str = "11111111111111111111111111111111";
 const REQUEST: &str = "22222222222222222222222222222222";
 const RESERVATION: &str = "33333333333333333333333333333333";
 
+fn hello_peer() -> PublicKey {
+    fed_core::identity::DeviceKeypair::generate()
+        .unwrap()
+        .public()
+}
+
 fn insert_intent(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO hub_leave_intent (singleton, request_key, join_id, fleet_id, hub_id,
@@ -242,6 +248,140 @@ fn hub_local_generations_respect_the_floor_even_for_bootstrap_and_rollover() {
 }
 
 #[test]
+fn hub_hello_capture_applies_only_current_hub_facts() {
+    let dir = TestDir::new("hub-hello-capture");
+    let path = dir.join("store.db");
+    let store = FedStore::open(&trust_store_descriptor(&path)).unwrap();
+    let peer = hello_peer();
+    let own = hello_peer().fingerprint();
+    let machine_id = subc_protocol::MachineId::parse(&"aa".repeat(16)).unwrap();
+    let local_id = subc_protocol::MachineId::parse(&"cc".repeat(16)).unwrap();
+    store.record_machine_id(&local_id).unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(
+        &path,
+        peer,
+        now_unix_ms() + 600_000,
+        Some(&machine_id),
+    )
+    .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, Some(&machine_id), "computer")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let initial = store.hub_hello_attempts().unwrap().for_peer(peer);
+    assert_eq!(initial, store.hub_hello_attempt(peer).unwrap());
+    let pairing = initial.pairing.unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            tx.execute("UPDATE hub_local_state SET role_revision = 2", [])?;
+            store.commit_hub_hello(tx)
+        })
+        .unwrap();
+    let before = store.hub_read().unwrap();
+    let mut next = before.clone().unwrap();
+    next.choice.generation += 1;
+    let hello = fed_core::frame::HelloAnnouncement {
+        hub: Some(next.clone()),
+        machine_id: Some("bb".repeat(16)),
+        ..Default::default()
+    };
+    let record = |captured| {
+        store
+            .record_session_facts(peer, pairing, captured, &hello, 1)
+            .unwrap()
+    };
+    assert!(matches!(
+        record(initial),
+        SessionFactsOutcome::Applied {
+            name_conflict: Some(_),
+            hub_changed: false,
+            hub_announcement_changed: false,
+            ..
+        }
+    ));
+    assert_eq!(store.hub_read().unwrap(), before);
+    assert!(store.hub_joined().unwrap().is_empty());
+    let stale_pairing = HubHelloAttempt {
+        role_revision: 2,
+        pairing: Some(pairing + 1),
+    };
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute("UPDATE hub_local_state SET outbound_suppressed = 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        record(stale_pairing),
+        SessionFactsOutcome::Applied {
+            hub_changed: false,
+            hub_announcement_changed: false,
+            ..
+        }
+    ));
+    let snapshot = store.hub_hello_snapshot(&own, peer).unwrap();
+    assert!(!snapshot.aligned);
+    assert!(snapshot.outbound_suppressed);
+    assert_eq!(snapshot.pairing, Some(pairing));
+    assert_eq!(snapshot.role.role_revision, 2);
+    assert_eq!(snapshot.role.choice, EffectiveHubChoice::Shared(before));
+
+    assert!(matches!(
+        record(store.hub_hello_attempt(peer).unwrap()),
+        SessionFactsOutcome::Applied {
+            hub_changed: true,
+            hub_announcement_changed: true,
+            ..
+        }
+    ));
+    let aligned = store.hub_hello_snapshot(&own, peer).unwrap();
+    assert!(aligned.aligned);
+    assert_eq!(aligned.role.choice, EffectiveHubChoice::Shared(Some(next)));
+}
+
+#[test]
+fn hub_hello_revision_fences_first_poll_even_on_commit_error() {
+    let dir = TestDir::new("hub-hello-revision");
+    let store = FedStore::open(&trust_store_descriptor(&dir.join("store.db"))).unwrap();
+    let own = hello_peer().fingerprint();
+    let revision = store.hub_hello_revision().unwrap();
+    assert_eq!(
+        store.if_hub_hello_revision(revision, || std::task::Poll::<()>::Pending),
+        Some(std::task::Poll::Pending)
+    );
+    store.hub_set(Some(&own), &own, None).unwrap();
+    assert_eq!(
+        store.if_hub_hello_revision(revision, || panic!(
+            "a stale poll must not touch the stream"
+        )),
+        None::<()>
+    );
+
+    let next = store.hub_hello_revision().unwrap();
+    let orphan = hello_peer().to_hex();
+    let result = store.store.with_conn(|conn| {
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+        tx.execute(
+            "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",
+            [&orphan],
+        )?;
+        store.commit_hub_hello(tx)
+    });
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("FOREIGN KEY constraint failed"));
+    assert_eq!(store.hub_hello_revision(), Some(next + 1));
+    assert_eq!(store.if_hub_hello_revision(next + 1, || 1), Some(1));
+}
+
+#[test]
 fn detached_receiver_preserves_hub_and_membership_and_keeps_only_peer_choices_and_floor() {
     let dir = TestDir::new("hub-local-receive");
     let path = dir.join("store.db");
@@ -283,7 +423,13 @@ fn detached_receiver_preserves_hub_and_membership_and_keeps_only_peer_choices_an
         let pairing = store.roster_ceremony_counter(peer).unwrap().unwrap();
         assert!(matches!(
             store
-                .record_session_facts(peer, pairing, &announced, 1)
+                .record_session_facts(
+                    peer,
+                    pairing,
+                    store.hub_hello_attempt(peer).unwrap(),
+                    &announced,
+                    1
+                )
                 .unwrap(),
             SessionFactsOutcome::Applied {
                 hub_changed: false,

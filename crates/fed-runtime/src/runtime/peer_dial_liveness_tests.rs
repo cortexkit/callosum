@@ -600,6 +600,7 @@ async fn failed_outbound_hello_backs_off_before_the_next_dial() {
     let noise = initiate(&mut stream, local_key, peer_public).await.unwrap();
     peer_task.await.unwrap();
     manager.start_preparation(RawConnection {
+        hub_attempt: TEST_HUB_ATTEMPT,
         stream: Box::new(stream),
         noise,
         local_attempt_id: None,
@@ -653,6 +654,7 @@ async fn hello_logging_raw_connection(
     .await
     .expect("Noise must finish before testing hello");
     let raw = RawConnection {
+        hub_attempt: TEST_HUB_ATTEMPT,
         stream: Box::new(local),
         noise: local_noise.unwrap(),
         local_attempt_id: None,
