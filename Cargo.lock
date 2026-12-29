@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-client"
-version = "0.24.5"
+version = "0.24.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-core"
-version = "0.18.5"
+version = "0.18.6"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
