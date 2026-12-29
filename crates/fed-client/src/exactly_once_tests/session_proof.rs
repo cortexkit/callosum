@@ -64,13 +64,21 @@ impl AppProof for Hook {
 }
 
 fn client(reply: Reply) -> (Arc<Hook>, Arc<Client>) {
-    let hook = Arc::new(Hook {
+    let hook = hook(reply);
+    let client = Arc::new(Client::new(MemoryStore::new()).with_proof(hook.clone()));
+    (hook, client)
+}
+
+fn hook(reply: Reply) -> Arc<Hook> {
+    Arc::new(Hook {
         reply,
         asked: Mutex::default(),
         dropped: AtomicBool::default(),
-    });
-    let client = Arc::new(Client::new(MemoryStore::new()).with_proof(hook.clone()));
-    (hook, client)
+    })
+}
+
+pub(super) fn app_attest_hook() -> Arc<dyn AppProof> {
+    hook(Reply::Proof(app_attest()))
 }
 
 fn app_attest() -> SessionProof {

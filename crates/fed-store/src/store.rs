@@ -108,6 +108,14 @@ pub use device_access::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite
 mod hub;
 pub use hub::hub_cli_chosen_fingerprint;
 
+#[path = "store/hub_local.rs"]
+mod hub_local;
+pub use hub_local::{DetachedHubRole, EffectiveHubChoice, EffectiveHubRole, PendingHubLeave};
+
+#[path = "store/hub_move.rs"]
+mod hub_move;
+pub use hub_move::{HubMovePlan, HubMoveWrite};
+
 #[path = "store/consent_key.rs"]
 mod consent_key;
 pub use consent_key::{
@@ -213,6 +221,9 @@ const FIRST_MARKED_SCHEMA: u32 = 118;
 const SAME_KEY_REPLACEMENT_SCHEMA: u32 = 119;
 const UNPAIRED_DEVICES_SCHEMA: u32 = 120;
 const DIRECT_PHONE_PAIRINGS_SCHEMA: u32 = 121;
+const HUB_MOVE_PENDING_SCHEMA: u32 = 122;
+const HUB_LOCAL_STATE_SCHEMA: u32 = 123;
+const TOMBSTONE_SELF_SCHEMA: u32 = 124;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 const PAIRED_JOINS_ACKNOWLEDGED_MARKER: &str = "join_notices_of_paired_devices_acknowledged";
 
@@ -395,6 +406,8 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
             "record_json",
             "created_ms",
             "supersession_generation",
+            "removal_binding",
+            "removal_self",
         ],
         order_by: "row_id",
     },
@@ -602,6 +615,13 @@ const DERIVED_TABLES: &[&str] = &[
     // Whether this computer was replaced belongs to this computer alone. A trust
     // import brings another computer's pairings, and must neither carry nor clear it.
     "replacements",
+    // These records describe this computer's role and holds on its own ENTO.
+    "hub_local_state",
+    "hub_leave_intent",
+    "hub_detachment",
+    "hub_local_pin",
+    "hub_move_pending",
+    "hub_move_binding",
 ];
 
 const EPHEMERAL_TABLES: &[&str] = &[
@@ -1824,6 +1844,9 @@ pub struct FedStore {
     pub remote_vault_fence: std::sync::Mutex<()>,
     first_apps: remote_pair::FirstApps,
     pub kept_yeses: crate::kept_yes::KeptYeses,
+    /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
+    /// key is saved until it is gone or given up, so nobody cancels a running move.
+    pub hub_move_turn: tokio::sync::Mutex<()>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,
@@ -1902,6 +1925,8 @@ pub struct RemovedComputer {
     pub key: PublicKey,
     pub machine_id: String,
     pub removal: LocalTombstoneRecord,
+    /// What the signed account tombstone says about who requested the removal.
+    pub removal_self: Option<bool>,
 }
 
 pub struct PairedComputer {

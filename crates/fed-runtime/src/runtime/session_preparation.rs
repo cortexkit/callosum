@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::IntroducedMachine;
+use crate::store::{EffectiveHubChoice, IntroducedMachine};
 
 pub(super) struct SettledHelloLog(Arc<PeerAdmission>);
 
@@ -103,18 +103,28 @@ impl SessionPreparation {
                     .withholds_key_from(&fingerprint, kind, key.version)
             })
         });
+        let own = shared.keypair.public().fingerprint();
+        let (hub, hub_detached) = match shared
+            .store
+            .hub_effective_role(&own)
+            .map(|role| role.choice)
+        {
+            Ok(EffectiveHubChoice::Detached(_)) => (None, true),
+            Ok(EffectiveHubChoice::Shared(hub)) => (hub, false),
+            Err(_) => (None, false),
+        };
         HelloAnnouncement {
             machine_id,
             key_record,
             key_record_seen,
-            hub: shared.store.hub_read().ok().flatten().map(|mut hub| {
+            hub: hub.map(|mut hub| {
                 // Only the hub computer vouches for its own TLS identity.
-                if hub.choice.fingerprint.as_deref() != Some(&shared.keypair.public().fingerprint())
-                {
+                if hub.choice.fingerprint.as_deref() != Some(&own) {
                     hub.pin = None;
                 }
                 hub
             }),
+            hub_detached,
         }
     }
 

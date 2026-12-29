@@ -19,6 +19,7 @@ use cortexkit_fed_client::{
 
 pub const ENROLL: &str = "callosum.enroll";
 pub const LOGIN: &str = "callosum.login";
+pub const SELF_REMOVAL_PREVIEW: &str = "callosum.self_removal_preview";
 pub const REMOVE: &str = "callosum.device_remove";
 pub const REMOVAL_CANCEL: &str = "callosum.device_removal_cancel";
 pub const WITHDRAW: &str = "callosum.withdraw";
@@ -57,6 +58,18 @@ pub struct RemovalParams {
     pub code: String,
     #[serde(default)]
     pub rotate_token: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub self_removal_preview_account: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acknowledged_last_approver_account: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SelfRemovalPreview {
+    pub account: String,
+    pub target: crate::cli::device_approval::ConfirmedTarget,
+    pub last_approver_warning: bool,
 }
 
 #[derive(Deserialize)]
@@ -428,6 +441,12 @@ impl Context {
                     .publish_sign_in(params.device_token, params.account_signing_key)?;
                 self.secrets.clear_boot_recovery();
                 Ok(json!({"state":"active"}))
+            }
+            SELF_REMOVAL_PREVIEW => {
+                let target = serde_json::from_value(params).map_err(decode)?;
+                let preview = crate::cli::device_approval::preview_self_removal(self, target)
+                    .map_err(|error| error.to_string())?;
+                serde_json::to_value(preview).map_err(|error| error.to_string().into())
             }
             REMOVE => {
                 let params: RemovalParams = serde_json::from_value(params).map_err(decode)?;

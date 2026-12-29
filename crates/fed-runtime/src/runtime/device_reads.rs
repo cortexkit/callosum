@@ -148,7 +148,7 @@ impl RendezvousRuntime {
     pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();
-        let hub = self.shared.store.hub_inventory()?;
+        let hub = self.shared.store.hub_inventory(&self.own_fingerprint())?;
         let paired_names = self
             .paired_names
             .read()
@@ -370,7 +370,7 @@ impl RendezvousRuntime {
         if let Some(account_joined_ms) = own_account_joined_ms {
             own["account_joined_ms"] = serde_json::json!(account_joined_ms);
         }
-        let mut reply = self.hub_projection(hub.hub.as_ref(), true)?;
+        let mut reply = self.hub_projection(&hub.role, true)?;
         reply["devices"] = serde_json::json!(devices);
         if let Some(hub) = self.shared.remote_pairing.get() {
             let missing = hub.missing_links(|key| self.shared.health.peer_established(key))?;

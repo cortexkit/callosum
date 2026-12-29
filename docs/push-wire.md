@@ -1449,6 +1449,12 @@ leaves it out. The `machine_ids` filter applies to it too.
   the service's time in Unix milliseconds, so it's the same on every computer.
   `removal_id` is the one that `device_removed.v1` and the vault's `tombstones`
   carry. A device that is only missing from the account's list never appears here.
+- A row can include `"self":true` if the device requested its own removal, or
+  `"self":false` if another device did. Only an explicit `false` qualifies as a
+  removal by another device for backup deletion. When the signed tombstone has
+  no known origin or verified values conflict, Callosum omits `self`. A removal
+  receipt, a `retiring` status, or disappearance from the list is not proof of
+  removal by another device.
 - **The list may be incomplete.** It names only computers that are or were paired
   with this one and whose machine id was bound at the pairing. After the store was
   put back from an older copy, or moved to another computer, earlier unpaired ones
@@ -1462,7 +1468,7 @@ leaves it out. The `machine_ids` filter applies to it too.
   takes a computer off a list of its own does so only if the computer was put on
   that list before `removed_at_ms`, and acts on each `removal_id` once.
 
-See `test-vectors/computers-read-v1.6/` for samples.
+See `test-vectors/computers-read-v1.7/` for samples.
 
 ## Paired device names by fingerprint: `callosum.device_names`
 
@@ -1681,6 +1687,20 @@ another sign-in over the join.
   else polls a saved join, so `ck account` calls this each time it checks its own
   half. While the daemon is running, a call before the saved join's poll delay
   elapses answers `pending` without another cloud request.
+  `ck callosum join status --with-waiting-date` sends `{"with_waiting_date":true}`
+  instead of `{}`. Only that opt-in adds `activate_after_ms` to a `pending` reply
+  (a decimal string of Unix milliseconds, as in `join_enroll`). A successful
+  poll uses the date in its reply, which may move earlier or later even when
+  `state_version` stays the same. During the poll delay, or when the cloud
+  asks the daemon to wait without supplying a new view, the date is the last one
+  saved, not a deadline the cloud just confirmed. A failed poll, including a
+  malformed cloud reply without the date, still reports an error, not the saved
+  date. The CLI retries with `{}` only on the exact parameter refusal an older
+  local service returns before polling; its pending reply has no date. A lost
+  reply or a successful reply without a date does not cause a retry, since status
+  may have collected the credential. Without the flag, the request and all
+  replies are unchanged for strict readers. See
+  [samples](../test-vectors/join-waiting-date-v1/README.md).
 - `callosum.join_copy {}` is read-only and has the same callers as `join_status`.
   `ck callosum join copy` reads no input and exits 0 with `{"device_copy":"v1 <copy> <counts_since_ms>"}`,
   or `{}` when the local service did not supply the copy information.
@@ -4696,6 +4716,8 @@ it.
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_watch` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_set` | Direct caller (desktop app, `ck`), with operator confirmation | Never federated |
+| `callosum.hub_move_read` | Direct caller (`ck`) | Never federated |
+| `callosum.hub_move` | Direct caller (`ck`), with operator confirmation | Never federated |
 | `callosum.leaf_bridge_open` | `reserved:ckbus` only | Never federated |
 | `callosum.peer_keys_read` | Any local caller; params ignored; vault-only key kinds, `class` and `pairing_id` only for `reserved:claustrum`; bus seal key only for `reserved:ckbus`, `reserved:claustrum` and `reserved:engram` | Never federated |
 | `callosum.peer_keys_watch` | Any local caller; same filtering as `callosum.peer_keys_read`; params ignored | Never federated |
@@ -4705,6 +4727,7 @@ it.
 | `callosum.enroll` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.login` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.rename` | Direct caller (`ck`, trusted desktop app) | Never federated |
+| `callosum.self_removal_preview` | Direct caller (`ck`); checks only this computer's removal before asking for its code, without signing or deciding it | Never federated |
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands); operator confirmation | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
@@ -5498,9 +5521,17 @@ exception below applies, the operator must confirm
 confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
 act. There is no confirmation token in the request. With
-`/devices/confirm_hub_change` set to `false`, choosing or clearing skips only
-confirmation. Setup's `only_if_lone` form, which chooses this computer only
-while no hub choice and no paired computer exist, keeps its own checks.
+`/devices/confirm_hub_change` set to `false`, an ordinary choice or clear skips
+only confirmation. This setting is read once per request; changing it can't
+answer an open question. Setup's `only_if_lone` form, which chooses this computer
+only while no hub choice and no paired computer exist, keeps its own checks.
+
+Rejoining another computer's hub and leaving it each require a fresh yes to
+their own question. Neither uses the setting or the Direct app fallback. The
+`choose_computer_hub` phrase uses `rejoin` or `leave` with the verified pairing
+name as `target`, or `rejoin_unnamed` or `leave_unnamed` without `target` when
+the name is missing or withheld. These questions say that your other computers
+don't change.
 
 `{"self":true}` skips the first-time prompt if no hub choice has been recorded
 (not even a cleared choice) and there are no computer pairing records. Records
@@ -5593,6 +5624,97 @@ connects to the hub, and waits up to 2 seconds for the answer. The hub announces
 pinned by this computer's verified enrollment, never a newly fetched key.
 Without enrollment it refuses `fed_not_ready`. All four operations above are
 local-only; other callers receive `fed_not_authorized` before params are parsed.
+
+### Changing the main computer while no Fonso moves: `hub-move/v1`
+
+`callosum.hub_set` only writes the choice. While Fonsos live on several computers,
+one that moves during the change could end up on neither side. `callosum.hub_move`
+therefore asks the local Agents and Projects (`entorhinal`) to hold Fonso moves back
+first. A Connected Devices that serves it has `hub-move/v1` in its manifest's
+`capabilities.provides`. That doesn't say whether Agents and Projects can hold moves
+back at this moment; `hub_move_unavailable` does. `callosum.hub_set` is unchanged.
+
+`callosum.hub_move_read {}` returns this computer's effective choice, also if that computer can't
+be used from here, and also while Agents and Projects isn't running:
+
+```json
+{"shown_main":"<64 hex>","fingerprint":"0123456789abcdef0123456789abcdef"}
+```
+
+`fingerprint` is absent without a choice and after a cleared one. While detached,
+the effective choice is this computer, not the retained shared choice. `shown_main` names
+exactly this choice. Callers pass it back and don't take it apart. It is the lowercase
+hexadecimal SHA-256 of the RFC 8785 JSON of
+
+```json
+{"computer":"<own fingerprint>","fingerprint":"<fingerprint or null>","generation":"<decimal>","kind":"computer","set_by":"<fingerprint or null>"}
+```
+
+`kind` is the one of the shared choice, `none` for a cleared one. Without any choice
+it is `absent`, with generation `"0"` and `fingerprint` and `set_by` both `null`.
+While detached, `kind` is `computer`, `fingerprint` equals `computer`, `generation`
+is the saved local generation verbatim, and `set_by` is `null`. A private role revision
+advances on leave and rejoin. Include it as `role_revision` in decimal text unless it
+is zero. A rejoin to the identical shared choice has a different token. The token
+also differs between computers, so never compare the values of two of them.
+
+For `computer` `11111111111111111111111111111111`, a shared choice of
+`22222222222222222222222222222222` at generation `"3"` set by that same computer gives:
+
+| State | `generation` | `role_revision` | `shown_main` |
+| --- | --- | --- | --- |
+| Before leaving | `"3"` | omitted | `6553b1c4ab10e6c090677daaafe8d60a2e44fc2c8861cc1e0726e2af75858db1` |
+| Detached with a saved generation of `"007"` | `"007"` | `"1"` | `3e6e07b8d7d295a8ebee683a23f124f650548121f1365caa8f0641a6eeb0d6b4` |
+| Rejoined to the identical shared choice | `"3"` | `"2"` | `d6fd66d89266338ed6a08c14732d720e512d53678af8df74e2d5dfac40706efd` |
+
+`callosum.hub_move` takes exactly two members: `shown_main`, and either
+`"self":true` or `"fingerprint":"<32 hex>"` for a currently paired computer. The
+steps are:
+
+1. If `shown_main` isn't the present choice, the answer is `hub_choice_changed`. If the
+   wanted computer is the main one already, it is `{}`, and nothing else happens.
+2. Agents and Projects must be running with `hub-move-callosum/v1`. Otherwise the
+   answer is `hub_move_unavailable`: nobody was asked, and nothing was started or
+   saved. Only then may a caller fall back to `callosum.hub_set`.
+3. The person is asked the same question as for `callosum.hub_set`. Only
+   `/devices/confirm_hub_change` set to `false` skips it. A lone computer, too, asks.
+4. Callosum saves a new random request key and calls
+   `hub.admit_move {"request_key":"<32 hex>"}`. It goes on only with
+   `{"result":{"admitted":true,"hold_until_ms":<ms>}}` and a time that isn't over yet.
+   It never extends the hold.
+5. One transaction checks that the choice, the pairing with the wanted computer, its
+   name and the hold are still what they were, writes the choice and deletes the key.
+
+`{}` means that the choice is recorded here. The other computers and the hub itself
+follow later.
+
+If the choice was certainly not written, Callosum ends its hold with
+`hub.cancel_move {"request_key":"<the same key>"}`, which answers
+`{"result":{"cleared":<bool>}}` and can't end a hold under another key. A key that is
+still saved after a restart belongs to a change that was cut off before step 5, and
+its hold is ended in the same way. If it isn't known whether the choice was written, the hold stays
+until it runs out. A change goes on if its caller goes away after the person's yes,
+and a second change waits for the first.
+
+A caller that gets no answer reads the present choice with `callosum.hub_move_read`.
+It never repeats the change by itself.
+
+| code | meaning |
+| --- | --- |
+| `hub_move_unavailable` | Agents and Projects can't hold Fonso moves back now. Nobody was asked and nothing was started |
+| `hub_choice_changed` | another choice was recorded since the read, maybe of the same computer; `detail.fingerprint` is the present main computer, absent if there is none |
+| `agent_move_open` | a Fonso is moving; wait until it has arrived |
+| `backfill_incomplete` | this computer hasn't received everything from the present hub yet |
+| `hub_move_held` | another change of the main computer isn't finished; `detail.hold_until_ms` is when its hold runs out, if known |
+| `request_key_reused` | Agents and Projects had ended this request already |
+| `fed_not_paired` | the wanted computer isn't a paired computer, or its pairing changed meanwhile |
+| `fed_not_ready` | Connected Devices is still starting, or this computer was removed from its account |
+| `fed_target_unavailable` | the store or Agents and Projects failed, the hold ran out, or the wanted computer has another name now. `started` in the [cause](#causes) is `no` if the choice is certainly unchanged and `unknown` if it may have been written. For another name there is no cause, and nothing changed |
+
+A missing confirmation is refused as for `callosum.hub_set`
+([Why a confirmation is missing](#why-a-confirmation-is-missing)). No other code or text of Agents and
+Projects is passed on. Samples:
+[`hub-move-v1`](../test-vectors/hub-move-v1/README.md).
 
 ### Leaf bridges: `callosum.leaf_bridge_open`
 
@@ -6801,6 +6923,7 @@ the test-vector set that publishes them.
 | `join-enroll-v1` | Added `callosum.join_enroll`: it enrolls only Connected Devices, for a computer whose account machine key works already. `callosum.join_status` and `callosum.join_cancel` cover such a request with their usual replies. |
 | `join-cancel-v1` | `callosum.join_cancel` takes an optional `enrollment_id` and then stops only the join saved under it. Without the member nothing changed. |
 | `computers-read-v1.6` | The reply of `callosum.computers_read` for `reserved:engram` has the new member `removed`: the computers that were taken out of the account, with the time. Every other reply keeps its bytes. |
+| `computers-read-v1.7` | Only `reserved:engram` can see the optional boolean `self` on `removed` rows. It is omitted unless the signed tombstone establishes the origin. Removal IDs and previous replies are unchanged. |
 | `computers-read-v1.5` | The rows of `callosum.computers_read` for `reserved:claustrum` have `connected` and `last_seen_ms`, with the same meaning as for `reserved:engram`. Every other reply keeps its bytes. |
 | `computers-read-v1.4` | The rows of `callosum.computers_read` for `reserved:engram` have the optional member `introduced_by`: the computer whose introduction made the pairing. `verified_by_person` is `false` for such a computer. Two more modules may call it: `reserved:plexus` gets names and ids, and `reserved:entorhinal` gets those with `verified_by_person` and `introduced_by`. Every other reply keeps its bytes. |
 | `introduce-v1` | A computer introduces two of its paired computers to each other: added `callosum.introduce`, `introduced_by` and `missing_links` in `callosum.devices_read` and `callosum.devices_watch`, `also_pairs` in `callosum.pairing_computer_watch`, `allow_introductions` in `callosum.pairing_computer_confirm`, and the optional `computer` in `callosum.remote_pairing_permission_set`. Requests without the new members mean what they meant before. |
@@ -6826,3 +6949,4 @@ the test-vector set that publishes them.
 | `cortexkit.causes/v1` | Added optional [causes](#causes) to local error replies and pairing results without changing the existing codes, messages or states. |
 | `restore-status-v1` | Added [restore status and to-do tasks](#restore-status-and-to-do-tasks) for release-proven phones and paired Alfonso apps. The state and snapshots come from the CortexKit service. |
 | `computer-page-v1` | Added the [computer page and four actions for paired production phones](#computer-page-and-actions-for-paired-phones), with recorded outcomes in `test-vectors/computer-page-v1/`. Local `callosum.unpair` removes the saved device and retires its roster row in one transaction. |
+| `hub-move-v1`, `hub-move/v1` | Added `callosum.hub_move_read` and `callosum.hub_move` for direct callers: a change of the main computer that holds Fonso moves back until it is recorded ([contract](#changing-the-main-computer-while-no-fonso-moves-hub-movev1), [samples](../test-vectors/hub-move-v1/README.md)). `callosum.hub_set` is unchanged. |

@@ -9,6 +9,14 @@ use fed_core::{
 const A: &str = "11111111111111111111111111111111";
 const B: &str = "22222222222222222222222222222222";
 
+#[test]
+fn hub_leave_activation_has_explicit_test_inputs() {
+    assert_eq!(
+        [false, true].map(|enabled| HubLeaveActivation::for_test(enabled).enabled()),
+        [false, true]
+    );
+}
+
 fn announcement(fingerprint: &str, generation: u64, set_by: &str) -> HubAnnouncement {
     HubAnnouncement {
         choice: HubChoice {
@@ -113,6 +121,115 @@ async fn hub_set_says_when_this_computer_is_not_set_up_to_ask() {
         "The hub is unchanged.",
     );
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
+
+    assert_hub_set_succeeded(
+        set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &json!({"params": {"clear": true}}),
+            |_| async { Err(OperatorConfirmError::PresenceUnsupportedPlatform) },
+        )
+        .await,
+    );
+    let cleared = f.shared.store.hub_read().unwrap().unwrap();
+    assert_eq!(cleared.choice.kind, "none");
+}
+
+#[tokio::test]
+async fn hub_questions_distinguish_a_daemon_yes_from_the_direct_fallback() {
+    use OperatorConfirmError::{Declined, PresenceUnsupportedPlatform};
+
+    for (leaving, paired_name, name_withheld, choice, english) in [
+        (
+            false,
+            Some("Studio"),
+            false,
+            "rejoin",
+            "Make this computer use \"Studio\" as its hub? Your other computers don't change.",
+        ),
+        (
+            false,
+            Some("Studio"),
+            true,
+            "rejoin_unnamed",
+            "Make this computer use the other computer as its hub? Your other computers don't change.",
+        ),
+        (
+            true,
+            Some("Studio"),
+            false,
+            "leave",
+            "Stop joining \"Studio\" and use this computer's own hub again? Your other computers don't change.",
+        ),
+        (
+            true,
+            None,
+            false,
+            "leave_unnamed",
+            "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.",
+        ),
+    ] {
+        let ask = || {
+            if leaving {
+                HubQuestion::Leave { paired_name, name_withheld }
+            } else {
+                HubQuestion::Rejoin { paired_name, name_withheld }
+            }
+        };
+        let yes = ask()
+            .confirm(
+                |question| async move {
+                    assert_eq!(question.english(), english);
+                    use cortexkit_causes::{Text, Value as Word};
+                    let Some(Text::Phrase(phrase)) = question.words() else {
+                        panic!("expected a phrase for {question:?}");
+                    };
+                    assert_eq!(phrase.code, "choose_computer_hub");
+                    assert_eq!(phrase.values.get("choice"), Some(&Word::choice(choice)));
+                    let expected_target = paired_name.filter(|_| !name_withheld).map(Word::name);
+                    assert_eq!(phrase.values.get("target"), expected_target.as_ref());
+                    Ok(())
+                },
+                "The hub is unchanged.",
+            )
+            .await
+            .unwrap();
+        assert_eq!(yes, HubConfirmation::AnsweredYes);
+
+        for (error, reason) in [(PresenceUnsupportedPlatform, "unavailable"), (Declined, "declined")] {
+            let refusal = ask()
+                .confirm(|_| async { Err(error) }, "The hub is unchanged.")
+                .await
+                .unwrap_err();
+            assert!(matches!(refusal, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if code == "fed_operator_confirmation_refused" && detail == json!({"reason":reason})));
+        }
+    }
+
+    for (ask, answer, expected) in [
+        (true, Ok(()), HubConfirmation::AnsweredYes),
+        (
+            true,
+            Err(PresenceUnsupportedPlatform),
+            HubConfirmation::WithoutAnswer,
+        ),
+        (false, Err(Declined), HubConfirmation::WithoutAnswer),
+    ] {
+        let question = HubQuestion::Ordinary { ask, name: None };
+        let mut asked = false;
+        let confirmed = question
+            .confirm(
+                |_| {
+                    asked = true;
+                    async { answer }
+                },
+                "The hub is unchanged.",
+            )
+            .await
+            .unwrap();
+        assert_eq!(asked, ask);
+        assert_eq!(confirmed, expected);
+    }
 }
 
 #[tokio::test]
@@ -858,7 +975,19 @@ async fn hub_live_setting_skips_prompt_for_choice_and_clear_but_not_setup_checks
     let f = InventoryFixture::new("hub-live-setting", peer());
     let own = f.runtime.own_fingerprint();
     let mut changes = f.shared.store.management_signals.subscribe_hub();
-    f.apply_settings(json!({"devices":{"confirm_hub_change":false}}));
+    let refused = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params":{"fingerprint":own}}),
+        |_| async {
+            f.apply_settings(json!({"devices":{"confirm_hub_change":false}}));
+            Err(OperatorConfirmError::Declined)
+        },
+    )
+    .await;
+    assert_eq!(code(refused), "fed_operator_confirmation_refused");
+    assert!(!changes.has_changed().unwrap());
+
     for (selector, fingerprint) in [
         (json!({"fingerprint":own}), Some(own.as_str())),
         (json!({"clear":true}), None),
@@ -991,7 +1120,7 @@ async fn hub_only_if_lone_is_idempotent_even_after_pairing() {
 }
 
 #[tokio::test]
-async fn hub_only_if_lone_refuses_a_hub_choice_or_computer_without_prompting() {
+async fn hub_only_if_lone_refuses_a_hub_choice_computer_or_move_without_prompting() {
     let f = InventoryFixture::new("hub-only-if-lone-existing-choice", peer());
     for fingerprint in [Some(A), None] {
         f.shared.store.hub_set(fingerprint, B, None).unwrap();
@@ -1008,6 +1137,25 @@ async fn hub_only_if_lone_refuses_a_hub_choice_or_computer_without_prompting() {
         "fed_hub_confirmation_required"
     );
     assert!(f.shared.store.hub_read().unwrap().is_none());
+
+    let f = InventoryFixture::new("hub-only-if-lone-pending-move", peer());
+    let store = &f.shared.store;
+    let plan = store
+        .hub_move_plan(f.shared.keypair.public(), None)
+        .unwrap();
+    let key = "1234567890abcdef1234567890abcdef";
+    assert_eq!(
+        store.hub_move_begin(&plan, key).unwrap(),
+        crate::store::HubMoveWrite::Done
+    );
+    assert_eq!(
+        code(set_self_only_if_lone(&f).await),
+        "fed_hub_confirmation_required"
+    );
+    assert_hub_self_requires_confirmation(&f).await;
+    assert_eq!(store.hub_move_pending().unwrap().as_deref(), Some(key));
+    store.hub_move_forget(key).unwrap();
+    assert_hub_set_succeeded(set_self_only_if_lone(&f).await);
 }
 
 #[tokio::test]
@@ -2217,6 +2365,164 @@ async fn hub_failed_identity_read_keeps_pin_but_explicit_null_withdraws_and_rota
         f.shared.health.own_record_sessions().generation(),
         generation + 2
     );
+}
+
+#[tokio::test]
+async fn hub_detached_readers_and_pin_refresh_use_the_private_role() {
+    use crate::store::{ConnectedHub, HubOwner};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct PausedPin {
+        sent: Notify,
+        reply: Notify,
+    }
+    #[async_trait::async_trait]
+    impl crate::subc::LocalManagementCall for PausedPin {
+        async fn call_management(
+            &self,
+            module: &str,
+            body: Vec<u8>,
+            deadline: std::time::Duration,
+        ) -> Result<Vec<u8>, String> {
+            self.sent.notify_one();
+            self.reply.notified().await;
+            crate::subc::LocalManagementCall::call_management(
+                &CkbusFake(Ok(pin().to_wire())),
+                module,
+                body,
+                deadline,
+            )
+            .await
+        }
+    }
+
+    let remote = peer();
+    let f = crate::sharing::tests::setup(remote);
+    let own_key = f.shared.keypair.public();
+    let own = own_key.fingerprint();
+    let remote_fp = remote.fingerprint();
+    let store = &f.shared.store;
+    let mut hub = announcement(&remote_fp, 3, &remote_fp);
+    let remote_pin = HubPin {
+        spki_sha256: "cd".repeat(32),
+        ..pin()
+    };
+    hub.pin = Some(remote_pin.clone());
+    receive(&f, remote, hub);
+    let retained = store.hub_read().unwrap();
+    assert_eq!(f.runtime.hub_read().unwrap()["hub"]["source"], "peer");
+    let db = f.store_root.as_ref().unwrap().join("store.db");
+    let sql = rusqlite::Connection::open(&db).unwrap();
+    sql.execute(
+        "UPDATE fed_identity SET public_key_hex = ?1",
+        [own_key.to_hex()],
+    )
+    .unwrap();
+    sql.execute(
+        "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)",
+        [remote.to_hex(), remote_fp.clone()],
+    )
+    .unwrap();
+    assert!(f.runtime.devices_read().unwrap()["devices"][0]
+        .get("hub_conflict")
+        .is_none());
+    assert_eq!(
+        store.hub_for_shared_permissions().unwrap(),
+        Some(HubOwner::Another(remote))
+    );
+    assert_eq!(
+        store
+            .shared_standing(Some(&remote_pin.spki_sha256))
+            .unwrap()
+            .hub,
+        ConnectedHub::Another
+    );
+
+    let detach = "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                  VALUES (1, '007', 1)";
+    sql.execute(detach, []).unwrap();
+    let unpinned = json!({"hub": {"source": "self", "fingerprint": own, "generation": "007", "candidates": []}});
+    assert_eq!(f.runtime.hub_read().unwrap(), unpinned);
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["hub_conflict"]["their_hub_fingerprint"],
+        remote_fp
+    );
+    assert_eq!(
+        store.hub_for_shared_permissions().unwrap(),
+        Some(HubOwner::ThisComputer)
+    );
+    assert_eq!(
+        store
+            .shared_standing(Some(&remote_pin.spki_sha256))
+            .unwrap()
+            .hub,
+        ConnectedHub::Unknown
+    );
+
+    reregister_ckbus(&f, 1);
+    for replace_bus in [true, false] {
+        let client = Arc::new(PausedPin::default());
+        let refresh = tokio::spawn({
+            let (shared, client) = (f.shared.clone(), client.clone());
+            async move { crate::runtime::refresh_hub_identity(&shared, client.as_ref()).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), client.sent.notified())
+            .await
+            .unwrap();
+        if replace_bus {
+            reregister_ckbus(&f, 2);
+        } else {
+            sql.execute("DELETE FROM hub_detachment", []).unwrap();
+            sql.execute(detach, []).unwrap();
+        }
+        client.reply.notify_one();
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            f.runtime.hub_read().unwrap(),
+            unpinned,
+            "stale read: replace_bus = {replace_bus}"
+        );
+    }
+
+    let (events, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let ended = tokio_util::sync::CancellationToken::new();
+    let watch = tokio::spawn({
+        let (runtime, ended) = (f.runtime.clone(), ended.clone());
+        async move {
+            serve(
+                Some(runtime),
+                Some(&Principal::Reserved {
+                    module_id: "ckbus".into(),
+                }),
+                &json!({"params": {}}),
+                move |body| {
+                    let sent = events
+                        .send(serde_json::from_slice::<Value>(&body).unwrap())
+                        .is_ok();
+                    async move { sent }
+                },
+                ended.cancelled_owned(),
+                crate::devices_watch::SIGNALLED_BACKSTOP,
+            )
+            .await
+        }
+    });
+    assert_eq!(next_hub_event(&mut rows).await, unpinned);
+    crate::runtime::refresh_hub_identity(&f.shared, &CkbusFake(Ok(pin().to_wire())))
+        .await
+        .unwrap();
+    let mut pinned = unpinned;
+    pinned["hub"]["spki_sha256"] = json!(pin().spki_sha256);
+    assert_eq!(next_hub_event(&mut rows).await, pinned);
+    assert_eq!(f.runtime.devices_read().unwrap()["hub"], pinned["hub"]);
+    assert_eq!(
+        store.shared_standing(Some(&pin().spki_sha256)).unwrap().hub,
+        ConnectedHub::Own
+    );
+    assert_eq!(store.hub_read().unwrap(), retained);
+    ended.cancel();
+    assert!(matches!(watch.await.unwrap(), HandlerOutcome::Streamed));
 }
 
 #[test]

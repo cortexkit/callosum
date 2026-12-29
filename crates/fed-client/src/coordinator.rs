@@ -25,7 +25,10 @@ use fed_core::{
 use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore},
+    sync::{
+        watch, Mutex as AsyncMutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard,
+        OwnedSemaphorePermit, RwLock, Semaphore,
+    },
     task::{JoinError, JoinHandle},
     time::{sleep, timeout},
 };
@@ -174,6 +177,8 @@ pub enum CoordinatorError {
     Recovery(ReconcileResult),
     /// This session is no longer the coordinator's mutation session for the peer.
     SessionReplaced,
+    /// An ordinary leaf link or a departure already owns the peer's connection slot.
+    LeafConnectionBusy,
     /// A settlement conflicted with the durable log.
     SettlementConflict,
     /// The session's writer did not accept the frame before its queue deadline.
@@ -207,6 +212,7 @@ impl fmt::Display for CoordinatorError {
             Self::RecoveryRequired => f.write_str("earlier mutations need recovery"),
             Self::Recovery(result) => write!(f, "session recovery did not complete: {result:?}"),
             Self::SessionReplaced => f.write_str("session was replaced"),
+            Self::LeafConnectionBusy => f.write_str("another leaf connection owns the peer"),
             Self::SettlementConflict => {
                 f.write_str("settlement conflicts with the durable send log")
             }
@@ -299,6 +305,9 @@ fn share(count: u32) -> u32 {
 /// holds a part of the lane also holds the `Arc` of the lane, because
 /// [`ClientCoordinator::peer_lane`] removes a lane that nobody holds.
 struct PeerLane {
+    // A departure is exclusive with ordinary leaf acquisition, starting before
+    // the dial: a new authenticated connection can replace one at the peer.
+    leaf_connections: Arc<RwLock<()>>,
     /// Each change holds a place from before its number is taken until its row
     /// is settled, or its session is over. An installation takes all places at
     /// once. The semaphore is fair, so a waiting installation keeps new changes
@@ -352,6 +361,7 @@ impl Default for PeerLane {
     fn default() -> Self {
         let permits = || Arc::new(Semaphore::new(ALL_PERMITS as usize));
         Self {
+            leaf_connections: Arc::default(),
             places: permits(),
             ordinary: permits(),
             turns: Mutex::default(),
@@ -364,6 +374,11 @@ impl Default for PeerLane {
             pacer: Arc::default(),
         }
     }
+}
+
+pub(crate) struct LeafReservation<G> {
+    _guard: G,
+    _lane: Arc<PeerLane>,
 }
 
 impl PeerLane {
@@ -643,9 +658,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        self.start_driver_tracked_by(driver, None)
+    }
+
+    pub(crate) fn start_driver_tracked_by<T>(
+        &self,
+        driver: SessionDriver<T>,
+        scope: Option<&Arc<Work>>,
+    ) -> Result<JoinHandle<()>, CoordinatorError>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let work = Arc::clone(&self.work);
         let goodbye = driver.bye_trigger();
-        self.work.spawn(async move {
+        self.work.spawn_tracked_by(scope, async move {
             let run = driver.run();
             tokio::pin!(run);
             tokio::select! {
@@ -1036,6 +1062,43 @@ impl<S: ClientStore> ClientCoordinator<S> {
         } else {
             Err(CoordinatorError::SessionReplaced)
         }
+    }
+
+    pub(crate) fn reserve_ordinary_leaf(
+        &self,
+        peer: PublicKey,
+    ) -> Result<LeafReservation<OwnedRwLockReadGuard<()>>, CoordinatorError> {
+        let lane = self.peer_lane(&peer.fingerprint())?;
+        let guard = Arc::clone(&lane.leaf_connections)
+            .try_read_owned()
+            .map_err(|_| CoordinatorError::LeafConnectionBusy)?;
+        Ok(LeafReservation {
+            _guard: guard,
+            _lane: lane,
+        })
+    }
+
+    pub(crate) fn reserve_departure_leaf(
+        &self,
+        peer: PublicKey,
+    ) -> Result<LeafReservation<OwnedRwLockWriteGuard<()>>, CoordinatorError> {
+        let lane = self.peer_lane(&peer.fingerprint())?;
+        let guard = Arc::clone(&lane.leaf_connections)
+            .try_write_owned()
+            .map_err(|_| CoordinatorError::LeafConnectionBusy)?;
+        if lane
+            .newest
+            .lock()
+            .map_err(|_| CoordinatorError::LaneUnavailable)?
+            .upgrade()
+            .is_some_and(|origin| !origin.is_closed())
+        {
+            return Err(CoordinatorError::LeafConnectionBusy);
+        }
+        Ok(LeafReservation {
+            _guard: guard,
+            _lane: lane,
+        })
     }
 
     fn peer_lane(&self, peer: &str) -> Result<Arc<PeerLane>, CoordinatorError> {

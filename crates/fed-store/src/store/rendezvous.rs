@@ -1870,6 +1870,16 @@ impl FedStore {
         record: &LocalTombstoneRecord,
         binding: Option<&str>,
     ) -> Result<TombstoneAppend, StoreError> {
+        self.rdv_append_tombstone_with_origin(record, binding, None)
+    }
+
+    /// Append a tombstone with the optional `self` value from its verified account frame.
+    pub fn rdv_append_tombstone_with_origin(
+        &self,
+        record: &LocalTombstoneRecord,
+        binding: Option<&str>,
+        removal_self: Option<bool>,
+    ) -> Result<TombstoneAppend, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self.fault_hooks.fail(FaultPoint::RdvAppendTombstone) {
             return Err(StoreError::Backend(
@@ -1882,14 +1892,16 @@ impl FedStore {
         };
         let record_json = serde_json::to_string(record)
             .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
-        // Fast path without a write transaction: an identical replay or a
-        // conflict is settled by the row already stored, so neither fsyncs.
+        // A replay without `self` usually needs no write. A verified `self`
+        // can fill in a missing value or contradict one already stored.
         let peer_hex = &record.x25519_pubkey_hex;
         if let Some(outcome) = self.store.with_conn(|conn| {
             if peer_account::is_former(conn, peer_hex, binding)? {
                 return Ok(Some(TombstoneAppend::Stored));
             }
-            if peer_account::moves(conn, peer_hex, binding)? {
+            if (binding.is_some() && removal_self.is_some())
+                || peer_account::moves(conn, peer_hex, binding)?
+            {
                 return Ok(None);
             }
             stored_tombstone_outcome(conn, record)
@@ -1904,6 +1916,14 @@ impl FedStore {
                 if peer_account::is_former(tx, peer_hex, binding)? {
                     return Ok(((TombstoneAppend::Stored, false), false));
                 }
+                if !peer_account::moves(tx, peer_hex, binding)? {
+                    if let Some(outcome) = stored_tombstone_outcome(tx, record)? {
+                        let changed = matches!(outcome, TombstoneAppend::Stored)
+                            && removal_self.is_some()
+                            && merge_tombstone_self_tx(tx, record, binding, removal_self, false)?;
+                        return Ok(((outcome, false), changed));
+                    }
+                }
                 super::consent_key::deleting_android_proof(tx, peer_hex, created_ms, || {
                     peer_account::claim_tx(tx, peer_hex, binding, None)?;
                     let stored = self.insert_tombstone_tx(
@@ -1913,6 +1933,9 @@ impl FedStore {
                         supersession_generation,
                         created_ms,
                     )?;
+                    if stored.1 {
+                        merge_tombstone_self_tx(tx, record, binding, removal_self, true)?;
+                    }
                     // A copy of the store from before this moment doesn't know the removal, and
                     // the account doesn't send it again.
                     renamed = stored.1
@@ -2872,6 +2895,43 @@ fn stored_tombstone_outcome(
     } else {
         TombstoneAppend::Refused(TombstoneRefusal::Conflict)
     }))
+}
+
+/// Called only after inserting the row or matching all of its identity fields.
+/// A former or different account cannot supply `self` for that row. Once two
+/// verified `self` values disagree, no later replay can make either authoritative.
+/// A preexisting, unbound permanent removal may have survived an account move,
+/// so the device's current account cannot establish which account supplied it.
+fn merge_tombstone_self_tx(
+    tx: &rusqlite::Transaction<'_>,
+    record: &LocalTombstoneRecord,
+    binding: Option<&str>,
+    removal_self: Option<bool>,
+    inserted: bool,
+) -> rusqlite::Result<bool> {
+    let Some(binding) = binding else {
+        return Ok(false);
+    };
+    Ok(tx.execute(
+        "UPDATE rdv_tombstones SET removal_binding = ?4,
+             removal_self = CASE
+                 WHEN removal_self IS NULL THEN ?5
+                 ELSE 2 END
+         WHERE x25519_pubkey_hex = ?1 AND enrollment_id = ?2 AND generation = ?3
+           AND (removal_binding = ?4 OR (removal_binding IS NULL
+                AND (?6 OR supersession_generation IS NOT NULL)))
+           AND (removal_self IS NULL OR (removal_self IN (0, 1) AND removal_self != ?5))
+           AND EXISTS (SELECT 1 FROM rdv_peer_accounts
+                       WHERE peer_pubkey_hex = ?1 AND binding = ?4)",
+        rusqlite::params![
+            record.x25519_pubkey_hex,
+            record.enrollment_id,
+            record.generation.as_str(),
+            binding,
+            removal_self,
+            inserted,
+        ],
+    )? != 0)
 }
 
 fn update_tombstone_summary_tx(

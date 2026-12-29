@@ -2572,6 +2572,132 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // The request key under which Agents and Projects may hold Fonso moves back for a
+    // choice of the main computer that isn't saved yet. The choice deletes it.
+    Migration {
+        version: HUB_MOVE_PENDING_SCHEMA,
+        statements: "
+            CREATE TABLE hub_move_pending (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                request_key TEXT NOT NULL
+            );
+        ",
+    },
+    Migration {
+        version: HUB_LOCAL_STATE_SCHEMA,
+        statements: "
+            CREATE TABLE hub_local_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                role_revision INTEGER NOT NULL DEFAULT 0
+                    CHECK (typeof(role_revision) = 'integer' AND role_revision >= 0),
+                generation_floor INTEGER
+                    CHECK (generation_floor IS NULL OR
+                        (typeof(generation_floor) = 'integer' AND generation_floor >= 0)),
+                outbound_suppressed INTEGER NOT NULL DEFAULT 0 CHECK (outbound_suppressed IN (0, 1))
+            );
+            INSERT INTO hub_local_state (singleton) VALUES (1);
+
+            CREATE TABLE hub_leave_intent (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                request_key TEXT NOT NULL,
+                join_id TEXT NOT NULL,
+                fleet_id TEXT NOT NULL,
+                hub_id TEXT NOT NULL,
+                own_hub_id TEXT NOT NULL,
+                own_generation TEXT,
+                fingerprint TEXT NOT NULL,
+                generation INTEGER NOT NULL,
+                set_by TEXT NOT NULL,
+                leaf_port INTEGER NOT NULL,
+                pairing INTEGER NOT NULL,
+                target_name TEXT
+            );
+            CREATE TABLE hub_detachment (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                previous_generation TEXT NOT NULL,
+                request_key TEXT,
+                reservation_id TEXT,
+                own_hub_id TEXT,
+                finalized INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
+                CHECK ((finalized = 0 AND request_key IS NOT NULL AND reservation_id IS NOT NULL
+                         AND own_hub_id IS NOT NULL)
+                    OR (finalized = 1 AND request_key IS NULL AND reservation_id IS NULL
+                         AND own_hub_id IS NULL))
+            );
+            CREATE TABLE hub_local_pin (
+                singleton INTEGER PRIMARY KEY REFERENCES hub_detachment(singleton) ON DELETE CASCADE,
+                spki_sha256 TEXT NOT NULL,
+                leaf_port INTEGER NOT NULL
+            );
+
+            -- A leave leaves the shared choice untouched. The detachment itself counts
+            -- as the role change, even if a rejoin later adopts the identical choice.
+            CREATE TRIGGER hub_detachment_start AFTER INSERT ON hub_detachment BEGIN
+                UPDATE hub_local_state SET role_revision = role_revision + 1,
+                    generation_floor = CASE
+                        WHEN generation_floor IS NULL OR generation_floor < (SELECT generation FROM hub)
+                        THEN (SELECT generation FROM hub) ELSE generation_floor END
+                    WHERE singleton = 1;
+                DELETE FROM hub_joined;
+            END;
+            CREATE TRIGGER hub_detachment_end AFTER DELETE ON hub_detachment BEGIN
+                UPDATE hub_local_state SET role_revision = role_revision + 1,
+                    outbound_suppressed = 1 WHERE singleton = 1;
+                DELETE FROM hub_joined;
+            END;
+
+            ALTER TABLE hub_move_pending ADD COLUMN target_admission INTEGER NOT NULL DEFAULT 0
+                CHECK (target_admission IN (0, 1));
+            ALTER TABLE hub_move_pending ADD COLUMN target_machine_id TEXT
+                CHECK (target_admission = 1 OR target_machine_id IS NULL);
+            -- With null_acknowledged, a non-null target_hub_id is a saved refinement,
+            -- not a notification. Exact acknowledgments remove the entire row.
+            CREATE TABLE hub_move_binding (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                request_key TEXT NOT NULL,
+                target_fingerprint TEXT NOT NULL,
+                target_hub_id TEXT,
+                null_acknowledged INTEGER NOT NULL DEFAULT 0 CHECK (null_acknowledged IN (0, 1)),
+                refinement_state TEXT NOT NULL DEFAULT 'allowed'
+                    CHECK (refinement_state IN ('allowed', 'ended', 'suspended'))
+            );
+        ",
+    },
+    Migration {
+        version: TOMBSTONE_SELF_SCHEMA,
+        statements: "
+            ALTER TABLE rdv_tombstones ADD COLUMN removal_binding TEXT;
+            -- NULL: unknown, 0/1: verified boolean, 2: conflicting verified values.
+            ALTER TABLE rdv_tombstones ADD COLUMN removal_self INTEGER
+                CHECK (removal_self IS NULL OR
+                       (removal_binding IS NOT NULL AND removal_self IN (0, 1, 2)));
+
+            -- Origin can be learned on replay without changing the removal or
+            -- revoking a presence opt-in made after the device rejoined.
+            DROP TRIGGER rdv_tombstone_revision_update;
+            CREATE TRIGGER rdv_tombstone_revision_update
+            AFTER UPDATE OF row_id, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                record_json, created_ms, supersession_generation ON rdv_tombstones
+            BEGIN
+                INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
+                VALUES (OLD.x25519_pubkey_hex, 1)
+                ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                    history_revision = history_revision + 1;
+                INSERT INTO rdv_tombstone_revision (peer_pubkey_hex, history_revision)
+                SELECT NEW.x25519_pubkey_hex, 1
+                 WHERE NEW.x25519_pubkey_hex != OLD.x25519_pubkey_hex
+                ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                    history_revision = history_revision + 1;
+            END;
+            DROP TRIGGER presence_opt_in_tombstone_update;
+            CREATE TRIGGER presence_opt_in_tombstone_update
+            AFTER UPDATE OF row_id, x25519_pubkey_hex, enrollment_id, generation, issued_at_ms,
+                record_json, created_ms, supersession_generation ON rdv_tombstones
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex IN (OLD.x25519_pubkey_hex, NEW.x25519_pubkey_hex);
+            END;
+        ",
+    },
 ];
 
 /// The steps after which an older program can go on. `ck upgrade --undo` then leaves the store
@@ -2599,6 +2725,10 @@ pub(super) const HARMLESS: &[HarmlessStep] = &[
     HarmlessStep {
         version: DIRECT_PHONE_PAIRINGS_SCHEMA,
         because: "Older writers still end the evidence when they change a pairing. Their own grants leave no evidence, so newer readers omit the field. The table grants no trust.",
+    },
+    HarmlessStep {
+        version: HUB_MOVE_PENDING_SCHEMA,
+        because: "Older programs ignore the table, and the hold that its key names expires by itself. A key that is still there when a newer program runs again can only cancel that same hold, never a later one. The table changes no choice and grants no trust.",
     },
 ];
 

@@ -1232,6 +1232,41 @@ async fn hub_admission_refusals_answer_typed_byes() {
         hub_verdict(bridging, hub).await,
         Err(BYE_BRIDGE_UNAVAILABLE.to_string())
     );
+
+    // The other computer can still name this hub and cache its pin when this
+    // computer detaches from the other computer. A private port is not a shared one.
+    hub.shared
+        .store
+        .hub_set(
+            Some(&bridging.key().fingerprint()),
+            &hub.key().fingerprint(),
+            None,
+        )
+        .unwrap();
+    hub.follow_hub(bridging.key());
+    let shared = hub.shared.store.hub_read().unwrap();
+    rusqlite::Connection::open(hub.root.join("store.db"))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+             VALUES (1, '007', 1)",
+        )
+        .unwrap();
+    assert!(hub
+        .shared
+        .store
+        .hub_update_local_pin(&hub.key().fingerprint(), Some(pin(7422)))
+        .unwrap());
+    assert_eq!(
+        hub_verdict(bridging, hub).await,
+        Err(BYE_BRIDGE_UNAVAILABLE.to_string())
+    );
+    assert!(matches!(
+        hub.runtime
+            .leaf_bridge_target(&bridging.key().fingerprint()),
+        Err(LeafBridgeRefusal::NotHub)
+    ));
+    assert_eq!(hub.shared.store.hub_read().unwrap(), shared);
 }
 
 /// Report each read and park its blocking worker until the test releases it.

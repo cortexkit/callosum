@@ -107,7 +107,14 @@ impl Rig {
     }
 
     pub(super) fn with_client(sites: &[(&str, Site)], change: impl FnOnce(&mut Client)) -> Self {
-        let (leaf, computer) = ordered_keys();
+        Self::with_keys(sites, ordered_keys(), change)
+    }
+
+    pub(super) fn with_keys(
+        sites: &[(&str, Site)],
+        (leaf, computer): (DeviceKeypair, DeviceKeypair),
+        change: impl FnOnce(&mut Client),
+    ) -> Self {
         let store = MemoryStore::new();
         store.pin_peer(computer.public()).unwrap();
         let (send, incoming) = mpsc::unbounded_channel();

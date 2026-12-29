@@ -125,9 +125,23 @@ impl Work {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        self.spawn_tracked_by(None, work)
+    }
+
+    pub(crate) fn spawn_tracked_by<T, F>(
+        self: &Arc<Self>,
+        scope: Option<&Arc<Self>>,
+        work: F,
+    ) -> Result<JoinHandle<T>, CoordinatorError>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let registration = self.register()?;
+        let scoped_registration = scope.map(Self::register).transpose()?;
         Ok(tokio::spawn(async move {
             let _registration = registration;
+            let _scoped_registration = scoped_registration;
             work.await
         }))
     }

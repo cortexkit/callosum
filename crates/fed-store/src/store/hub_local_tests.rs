@@ -1,0 +1,512 @@
+use super::*;
+use crate::hub::UnconfirmedSelfChoice;
+
+const REMOTE: &str = "11111111111111111111111111111111";
+const REQUEST: &str = "22222222222222222222222222222222";
+const RESERVATION: &str = "33333333333333333333333333333333";
+
+fn insert_intent(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO hub_leave_intent (singleton, request_key, join_id, fleet_id, hub_id,
+             own_hub_id, own_generation, fingerprint, generation, set_by, leaf_port, pairing)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, '007', ?6, 1, ?6, 7422, 1)",
+        rusqlite::params![
+            REQUEST,
+            "44".repeat(16),
+            "55".repeat(16),
+            "aa".repeat(32),
+            "bb".repeat(32),
+            REMOTE
+        ],
+    )?;
+    Ok(())
+}
+
+fn start_detachment(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM hub_leave_intent WHERE request_key = ?1",
+        [REQUEST],
+    )?;
+    tx.execute(
+        "INSERT INTO hub_detachment (singleton, previous_generation, request_key,
+             reservation_id, own_hub_id) VALUES (1, '007', ?1, ?2, ?3)",
+        rusqlite::params![REQUEST, RESERVATION, "bb".repeat(32)],
+    )?;
+    Ok(())
+}
+
+fn finalize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "UPDATE hub_detachment SET finalized = 1, request_key = NULL,
+             reservation_id = NULL, own_hub_id = NULL",
+    )
+}
+
+#[test]
+fn hub_local_role_migrates_projects_and_survives_restart() {
+    let dir = TestDir::new("hub-local-role");
+    let path = dir.join("store.db");
+    let desc = trust_store_descriptor(&path);
+    let steps = MIGRATIONS.partition_point(|step| step.version < HUB_LOCAL_STATE_SCHEMA);
+    let previous = MarkedChain::new(&MIGRATIONS[..steps], HARMLESS);
+    let sqlite = open_sqlite(&desc).unwrap();
+    sqlite.migrate_marked("fed", previous).unwrap();
+    sqlite
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO hub (singleton, kind, fingerprint, generation, set_by,
+                    spki_sha256, leaf_port, after_pairing)
+                 VALUES (1, 'computer', ?1, 1, ?1, ?2, 7422, 1)",
+                rusqlite::params![REMOTE, "aa".repeat(32)],
+            )?;
+            assert!(previous.check(conn, "fed").unwrap().can_serve());
+            Ok(())
+        })
+        .unwrap();
+    drop(sqlite);
+    assert_eq!(
+        hub_cli_chosen_fingerprint(&path).unwrap().as_deref(),
+        Some(REMOTE)
+    );
+
+    let own_key = PublicKey::from_hex(&"77".repeat(32)).unwrap();
+    let own = own_key.fingerprint();
+    let store = FedStore::open(&desc).unwrap();
+    let shared = store.hub_read().unwrap();
+    let unchanged = EffectiveHubRole {
+        role_revision: 0,
+        choice: EffectiveHubChoice::Shared(shared.clone()),
+    };
+    assert_eq!(store.hub_effective_role(&own).unwrap(), unchanged);
+    let before_leave = store.hub_move_plan(own_key, None).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "UPDATE fed_identity SET public_key_hex = ?1",
+                [own_key.to_hex()],
+            )?;
+            insert_intent(conn)
+        })
+        .unwrap();
+
+    let assert_older_daemon_refuses = |after_pairing| {
+        let cli = pairing_cli::open_daemon_migrated_store_read_only(&path).unwrap();
+        assert!(!previous.check(&cli, "fed").unwrap().can_serve());
+        // The released offline reader still uses the shared choice.
+        assert_eq!(hub::read(&cli).unwrap(), shared);
+        assert_eq!(
+            cli.query_row("SELECT after_pairing FROM hub", [], |row| row
+                .get::<_, bool>(0))
+                .unwrap(),
+            after_pairing
+        );
+    };
+    assert_older_daemon_refuses(true); // Intent saved.
+    store
+        .store
+        .with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            start_detachment(&tx)?;
+            tx.rollback()
+        })
+        .unwrap();
+    assert_eq!(store.hub_effective_role(&own).unwrap(), unchanged);
+
+    with_write_transaction(&store, start_detachment).unwrap();
+    assert_older_daemon_refuses(true); // Finalize outstanding.
+    assert_eq!(
+        hub_cli_chosen_fingerprint(&path).unwrap().as_deref(),
+        Some(own.as_str())
+    );
+    let mut detached = DetachedHubRole {
+        fingerprint: own.clone(),
+        generation: "007".into(),
+        pin: None,
+        pending_leave: Some(PendingHubLeave {
+            request_key: REQUEST.into(),
+            reservation_id: RESERVATION.into(),
+            own_hub_id: "bb".repeat(32),
+        }),
+    };
+    let role = |detached: &DetachedHubRole| EffectiveHubRole {
+        role_revision: 1,
+        choice: EffectiveHubChoice::Detached(detached.clone()),
+    };
+    assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
+    let pin = HubPin {
+        spki_sha256: "cc".repeat(32),
+        leaf_port: 8433,
+    };
+    assert!(store.hub_update_local_pin(&own, Some(pin.clone())).unwrap());
+    detached.pin = Some(pin);
+    assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
+    drop(store);
+
+    let store = FedStore::open(&desc).unwrap();
+    assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
+    let rotated = HubPin {
+        spki_sha256: "dd".repeat(32),
+        leaf_port: 8434,
+    };
+    assert!(store
+        .hub_update_local_pin(&own, Some(rotated.clone()))
+        .unwrap());
+    detached.pin = Some(rotated);
+    assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
+    store.store.with_conn(finalize).unwrap();
+    assert_older_daemon_refuses(true); // Finalized, still detached.
+    detached.pending_leave = None;
+    assert_eq!(store.hub_effective_role(&own).unwrap(), role(&detached));
+    assert!(matches!(
+        store.hub_set_self_unconfirmed(&own),
+        Ok(UnconfirmedSelfChoice::AlreadySelected)
+    ));
+    with_write_transaction(&store, |tx| {
+        tx.execute_batch("DELETE FROM hub_detachment; UPDATE hub SET after_pairing = 0;")
+    })
+    .unwrap();
+    assert_older_daemon_refuses(false); // Rejoined with the identical shared choice.
+    assert!(store.store.with_conn(blocks_joined_restore).unwrap());
+    assert_eq!(
+        store
+            .store
+            .with_conn(|conn| conn
+                .query_row("SELECT count(*) FROM hub_local_pin", [], |row| row
+                    .get::<_, i64>(0)))
+            .unwrap(),
+        0
+    );
+    drop(store);
+    let store = FedStore::open(&desc).unwrap();
+    assert_eq!(
+        store.hub_effective_role(&own).unwrap(),
+        EffectiveHubRole {
+            role_revision: 2,
+            ..unchanged
+        }
+    );
+    assert_eq!(
+        store.hub_move_begin(&before_leave, REQUEST).unwrap(),
+        HubMoveWrite::ChoiceChanged(Some(REMOTE.into()))
+    );
+    let fresh = store.hub_move_plan(own_key, None).unwrap();
+    assert_eq!(
+        store.hub_move_begin(&fresh, REQUEST).unwrap(),
+        HubMoveWrite::Done
+    );
+}
+
+#[test]
+fn hub_local_generations_respect_the_floor_even_for_bootstrap_and_rollover() {
+    let dir = TestDir::new("hub-local-floor");
+    let store = FedStore::open(&trust_store_descriptor(&dir.join("store.db"))).unwrap();
+    let own = PublicKey::from_hex(&"77".repeat(32)).unwrap().fingerprint();
+    let generation = || store.hub_read().unwrap().unwrap().choice.generation;
+    let set_floor = |floor| {
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE hub_local_state SET generation_floor = ?1", [floor])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    set_floor(16);
+    assert!(matches!(
+        store.hub_set_self_unconfirmed(&own).unwrap(),
+        UnconfirmedSelfChoice::FirstChoice
+    ));
+    assert_eq!(generation(), 17);
+    set_floor(5);
+    assert!(store.hub_set(None, &own, None).unwrap());
+    assert_eq!(generation(), 18);
+
+    set_floor(i64::MAX);
+    assert!(store.hub_set(Some(&own), &own, None).unwrap());
+    assert_eq!(generation(), 1_000_000_000);
+    assert_eq!(
+        store
+            .store
+            .with_conn(|conn| conn.query_row(
+                "SELECT generation_floor FROM hub_local_state",
+                [],
+                |row| row.get::<_, i64>(0)
+            ))
+            .unwrap(),
+        1_000_000_000
+    );
+    assert!(store.hub_set(Some(&own), &own, None).unwrap());
+    assert_eq!(generation(), 1_000_000_001);
+}
+
+#[test]
+fn detached_receiver_preserves_hub_and_membership_and_keeps_only_peer_choices_and_floor() {
+    let dir = TestDir::new("hub-local-receive");
+    let path = dir.join("store.db");
+    let desc = trust_store_descriptor(&path);
+    let store = FedStore::open(&desc).unwrap();
+    let [old_hub, unjoined, third, own] =
+        ["11", "22", "33", "77"].map(|byte| PublicKey::from_hex(&byte.repeat(32)).unwrap());
+    for peer in [old_hub, unjoined] {
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 600_000, None)
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, "computer").unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+    let old_fingerprint = old_hub.fingerprint();
+    let third_fingerprint = third.fingerprint();
+    let own_fingerprint = own.fingerprint();
+    let base = 1_000_000_000;
+    with_write_transaction(&store, |tx| {
+        tx.execute(
+            "INSERT INTO hub (singleton, kind, fingerprint, generation, set_by,
+                spki_sha256, leaf_port, after_pairing)
+             VALUES (1, 'computer', ?1, ?2, ?1, ?3, 7422, 1)",
+            rusqlite::params![old_fingerprint, sql_integer(base)?, "aa".repeat(32)],
+        )?;
+        start_detachment(tx)?;
+        // The leave clears membership. Seed one row to check that receipt
+        // doesn't write membership at all, even if a stale row exists.
+        tx.execute("INSERT INTO hub_joined VALUES (?1)", [old_hub.to_hex()])?;
+        Ok(())
+    })
+    .unwrap();
+    let retained = store.hub_read().unwrap();
+    let effective = store.hub_effective_role(&own_fingerprint).unwrap();
+    let check = |store: &FedStore, peer: PublicKey, announced: HelloAnnouncement, choice, floor| {
+        let mut changes = store.management_signals.subscribe_hub();
+        changes.borrow_and_update();
+        let pairing = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        assert!(matches!(
+            store
+                .record_session_facts(peer, pairing, &announced, 1)
+                .unwrap(),
+            SessionFactsOutcome::Applied {
+                hub_changed: false,
+                hub_announcement_changed: false,
+                remote_hub_change: None,
+                ..
+            }
+        ));
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(store.hub_read().unwrap(), retained);
+        assert_eq!(
+            store.hub_effective_role(&own_fingerprint).unwrap(),
+            effective
+        );
+        assert_eq!(store.hub_joined().unwrap(), vec![old_hub]);
+        store
+            .store
+            .with_conn(|conn| {
+                let (stored_choice, stored_floor, after_pairing) = conn.query_row(
+                    "SELECT (SELECT fingerprint FROM hub_peer_choices WHERE peer_key_hex = ?1),
+                        generation_floor, (SELECT after_pairing FROM hub) FROM hub_local_state",
+                    [peer.to_hex()],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            sql_unsigned::<u64>(row, 1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
+                )?;
+                assert_eq!(stored_choice.as_deref(), choice);
+                assert_eq!(stored_floor, floor);
+                assert!(after_pairing);
+                Ok(())
+            })
+            .unwrap();
+    };
+    let announced = |fingerprint: Option<&str>, generation| HelloAnnouncement {
+        hub: Some(HubAnnouncement {
+            choice: HubChoice {
+                kind: if fingerprint.is_some() {
+                    "computer"
+                } else {
+                    "none"
+                }
+                .into(),
+                fingerprint: fingerprint.map(str::to_owned),
+                generation,
+                set_by: old_fingerprint.clone(),
+            },
+            pin: Some(HubPin {
+                spki_sha256: "bb".repeat(32),
+                leaf_port: 8433,
+            }),
+        }),
+        ..Default::default()
+    };
+    let old = Some(old_fingerprint.as_str());
+    let third = Some(third_fingerprint.as_str());
+    let own = Some(own_fingerprint.as_str());
+    check(&store, old_hub, announced(old, base), old, base); // Only the pin changed.
+    let mut floor = base;
+    for peer in [old_hub, unjoined] {
+        for choice in [old, third, own] {
+            floor += 150_000;
+            check(&store, peer, announced(choice, floor), choice, floor);
+        }
+    }
+
+    drop(store);
+    let store = FedStore::open(&desc).unwrap();
+    check(
+        &store,
+        old_hub,
+        announced(old, floor + 1_000_001),
+        old,
+        floor,
+    );
+    check(&store, unjoined, announced(third, base + 1), third, floor);
+    floor += 1_000_000;
+    check(&store, old_hub, announced(None, floor), None, floor);
+    check(&store, unjoined, HelloAnnouncement::default(), None, floor);
+    check(
+        &store,
+        old_hub,
+        HelloAnnouncement {
+            hub_detached: true,
+            ..announced(own, floor + 1)
+        },
+        None,
+        floor,
+    );
+}
+
+fn local_rows(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+    let mut snapshot = Vec::new();
+    for table in [
+        "hub_local_state",
+        "hub_leave_intent",
+        "hub_detachment",
+        "hub_local_pin",
+        "hub_move_pending",
+        "hub_move_binding",
+    ] {
+        let mut query = conn.prepare(&format!("SELECT * FROM {table}"))?;
+        let columns = query.column_count();
+        snapshot.extend(
+            query
+                .query_map([], |row| (0..columns).map(|i| row.get(i)).collect())?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
+    Ok(snapshot)
+}
+
+#[test]
+fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membership() {
+    let source_dir = TestDir::new("hub-local-source");
+    let source_path = source_dir.join("store.db");
+    let desc = trust_store_descriptor(&source_path);
+    drop(FedStore::open(&desc).unwrap());
+    let empty = export_trust_document(&source_path).unwrap();
+    let peer = PublicKey::from_hex(&"66".repeat(32)).unwrap();
+    let source = FedStore::open(&desc).unwrap();
+    source.store.with_conn(|conn| {
+        conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+                      VALUES (?1, 'local_verified', 1, 0, 'computer')", [peer.to_hex()])?;
+        conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [peer.to_hex()])?;
+        Ok(())
+    }).unwrap();
+    drop(source);
+    let with_members = export_trust_document(&source_path).unwrap();
+
+    let own = PublicKey::from_hex(&"77".repeat(32)).unwrap().fingerprint();
+    for state in [
+        "ordinary",
+        "detached",
+        "suppressed",
+        "intent",
+        "key",
+        "notification",
+        "null binding",
+    ] {
+        let target_dir = TestDir::new("hub-local-target");
+        let target_path = target_dir.join("store.db");
+        let desc = trust_store_descriptor(&target_path);
+        let target = FedStore::open(&desc).unwrap();
+        assert!(target.hub_set(Some(REMOTE), &own, None).unwrap());
+        with_write_transaction(&target, |tx| {
+            match state {
+                "detached" | "suppressed" => {
+                    start_detachment(tx)?;
+                    tx.execute("INSERT INTO hub_local_pin VALUES (1, ?1, 7422)", ["cc".repeat(32)])?;
+                    if state == "suppressed" {
+                        finalize(tx)?;
+                        tx.execute_batch("DELETE FROM hub_detachment")?;
+                    }
+                }
+                "intent" => insert_intent(tx)?,
+                "key" => {
+                    tx.execute("INSERT INTO hub_move_pending VALUES (1, ?1, 1, NULL)", [REQUEST])?;
+                }
+                "notification" | "null binding" => {
+                    tx.execute("INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint, null_acknowledged)
+                                VALUES (1, ?1, ?2, ?3)", rusqlite::params![REQUEST, REMOTE, state == "null binding"])?;
+                }
+                "ordinary" => {}
+                _ => unreachable!(),
+            }
+            Ok(())
+        }).unwrap();
+        let saved = target.store.with_conn(local_rows).unwrap();
+        drop(target);
+        let export = export_trust_document(&target_path).unwrap();
+        let document: TrustDocument = serde_json::from_slice(&export.bytes).unwrap();
+        for table in [
+            "hub_local_state",
+            "hub_leave_intent",
+            "hub_detachment",
+            "hub_local_pin",
+            "hub_move_pending",
+            "hub_move_binding",
+        ] {
+            assert!(
+                !document.tables.contains_key(table),
+                "exported {table} for {state}"
+            );
+        }
+        // The last four targets have no computer row after the import. Their
+        // local recovery state, not the shared choice, must stop bootstrap.
+        let with_roster = matches!(state, "ordinary" | "detached" | "suppressed");
+        let artifact = if with_roster { &with_members } else { &empty };
+        import_trust_document(&artifact.bytes, &target_dir, None).unwrap();
+        let target = FedStore::open(&desc).unwrap();
+        assert!(target.hub_read().unwrap().is_none());
+        assert_eq!(
+            target.store.with_conn(local_rows).unwrap(),
+            saved,
+            "import altered {state}"
+        );
+        assert_eq!(
+            target.hub_joined().unwrap(),
+            if state == "ordinary" {
+                vec![peer]
+            } else {
+                vec![]
+            },
+            "membership: {state}"
+        );
+        if !with_roster {
+            assert!(target.roster_entry(peer).unwrap().is_none());
+            assert!(
+                !target.hub_can_set_self_unconfirmed(&own).unwrap(),
+                "lookup: {state}"
+            );
+            assert!(
+                matches!(
+                    target.hub_set_self_unconfirmed(&own).unwrap(),
+                    UnconfirmedSelfChoice::ConfirmationRequired
+                ),
+                "write: {state}"
+            );
+            assert!(target.hub_read().unwrap().is_none());
+        }
+    }
+}

@@ -3,7 +3,7 @@ use crate::hub::{AfterPairingChoice, UnconfirmedSelfChoice, AFTER_PAIRING_LIFETI
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 
 pub struct HubInventory {
-    pub hub: Option<HubAnnouncement>,
+    pub role: EffectiveHubRole,
     pub conflicts: BTreeMap<String, String>,
 }
 
@@ -27,15 +27,41 @@ pub(super) fn read(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubAn
     ).optional()
 }
 
-/// Read the stored choice without needing either a live hub or a running service.
+/// Read the effective choice without needing either a live hub or a running service.
 pub fn hub_cli_chosen_fingerprint(path: &Path) -> Result<Option<String>, StoreError> {
     let conn = pairing_cli::open_daemon_migrated_store_read_only(path)?;
-    if !table_has_column(&conn, "hub", "fingerprint")? {
+    let snapshot = conn.unchecked_transaction().map_err(hub_cli_read_error)?;
+    if !table_has_column(&snapshot, "hub", "fingerprint")? {
         return Ok(None);
     }
-    read(&conn)
-        .map(|hub| hub.and_then(|hub| hub.choice.fingerprint))
-        .map_err(|error| StoreError::Backend(format!("read chosen hub: {error}")))
+    if !table_exists(&snapshot, "hub_local_state").map_err(hub_cli_read_error)? {
+        return read(&snapshot)
+            .map(|hub| hub.and_then(|hub| hub.choice.fingerprint))
+            .map_err(hub_cli_read_error);
+    }
+    hub_local::read_effective(&snapshot, || {
+        snapshot.query_row(
+            "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+            [],
+            |row| {
+                let hex: String = row.get(0)?;
+                let key = PublicKey::from_hex(&hex).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(key.fingerprint())
+            },
+        )
+    })
+    .map(|role| role.fingerprint().map(str::to_owned))
+    .map_err(hub_cli_read_error)
+}
+
+fn hub_cli_read_error(error: rusqlite::Error) -> StoreError {
+    StoreError::Backend(format!("read chosen hub: {error}"))
 }
 
 /// Another choice than the stored one starts as not made with `after_pairing`.
@@ -61,9 +87,13 @@ fn unconfirmed_self_choice(
 ) -> rusqlite::Result<UnconfirmedSelfChoice> {
     // Count all computer rows, not just peers that can currently receive a hub update.
     let (already_self, first_choice): (bool, bool) = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM hub WHERE kind = 'computer' AND fingerprint = ?1),
+        "SELECT EXISTS(SELECT 1 FROM hub_detachment)
+                    OR EXISTS(SELECT 1 FROM hub WHERE kind = 'computer' AND fingerprint = ?1),
                 NOT EXISTS(SELECT 1 FROM hub)
-                AND NOT EXISTS(SELECT 1 FROM roster WHERE device_class = ?2)",
+                AND NOT EXISTS(SELECT 1 FROM roster WHERE device_class = ?2)
+                AND NOT EXISTS(SELECT 1 FROM hub_leave_intent)
+                AND NOT EXISTS(SELECT 1 FROM hub_move_pending)
+                AND NOT EXISTS(SELECT 1 FROM hub_move_binding)",
         [own, DeviceClass::Computer.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -77,7 +107,10 @@ fn unconfirmed_self_choice(
 }
 
 /// Whether `peer` is a paired computer that this one may name as the hub.
-fn may_be_hub(conn: &rusqlite::Connection, peer: PublicKey) -> Result<bool, rusqlite::Error> {
+pub(super) fn may_be_hub(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> Result<bool, rusqlite::Error> {
     let hex = peer.to_hex();
     Ok(
         super::roster::roster_entry_conn(conn, &hex)?.is_some_and(|entry| {
@@ -86,20 +119,42 @@ fn may_be_hub(conn: &rusqlite::Connection, peer: PublicKey) -> Result<bool, rusq
     )
 }
 
-/// Write the next choice, made on this computer, over `old`. If the count is used
-/// up, it goes on from [`RESTARTED_GENERATION`]. No other write lowers the number.
-fn choose(
+/// Write the next choice made on this computer, counting from the higher of
+/// `old` and the private generation floor. If the count is used up, restart it.
+pub(super) fn choose(
     conn: &rusqlite::Connection,
     old: Option<HubAnnouncement>,
     fingerprint: Option<&str>,
     set_by: &str,
 ) -> rusqlite::Result<()> {
-    let generation = old
-        .as_ref()
-        .map_or(0, |hub| hub.choice.generation)
-        .checked_add(1)
-        .filter(|v| i64::try_from(*v).is_ok())
-        .unwrap_or(RESTARTED_GENERATION);
+    let stored_generation = old.as_ref().map_or(0, |hub| hub.choice.generation);
+    let (floor, suppressed): (Option<u64>, bool) = conn.query_row(
+        "SELECT generation_floor, outbound_suppressed FROM hub_local_state WHERE singleton = 1",
+        [],
+        |row| Ok((sql_optional_unsigned(row, 0)?, row.get(1)?)),
+    )?;
+    let next = stored_generation.max(floor.unwrap_or(0)).checked_add(1);
+    let generation = match next.filter(|v| i64::try_from(*v).is_ok()) {
+        Some(generation) => generation,
+        None => {
+            if floor.is_some() {
+                conn.execute(
+                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+                    [sql_integer(RESTARTED_GENERATION)?],
+                )?;
+            }
+            RESTARTED_GENERATION
+        }
+    };
+    if suppressed
+        && (fingerprint.is_none()
+            || old
+                .as_ref()
+                .and_then(|hub| hub.choice.fingerprint.as_deref())
+                != fingerprint)
+    {
+        conn.execute("DELETE FROM hub_joined", [])?;
+    }
     let pin = old
         .filter(|hub| hub.choice.fingerprint.as_deref() == fingerprint)
         .and_then(|hub| hub.pin);
@@ -171,6 +226,10 @@ const RESTARTED_GENERATION: u64 = 1_000_000_000;
 /// is added after the others are further ahead.
 const MAX_STEP_AFTER_RESTART: u64 = 1_000_000;
 
+fn generation_is_too_far(known: u64, incoming: u64) -> bool {
+    known >= RESTARTED_GENERATION && incoming.saturating_sub(known) > MAX_STEP_AFTER_RESTART
+}
+
 /// What one peer's hub announcement did to the stored hub row.
 #[derive(Debug, Default)]
 pub(super) struct HubMerge {
@@ -182,8 +241,81 @@ pub(super) struct HubMerge {
     pub(super) remote_hub_change: Option<HubChoice>,
 }
 
-/// Called only inside the session-facts transaction, after its pairing checks.
-pub(super) fn merge(
+fn record_peer_choice(
+    conn: &rusqlite::Connection,
+    key: &str,
+    fingerprint: Option<&str>,
+) -> rusqlite::Result<()> {
+    if let Some(fingerprint) = fingerprint {
+        conn.execute(
+            "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)
+             ON CONFLICT(peer_key_hex) DO UPDATE SET fingerprint = excluded.fingerprint",
+            [key, fingerprint],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
+            [key],
+        )?;
+    }
+    Ok(())
+}
+
+/// Called only inside the session-facts transaction, for a verified computer
+/// under its current pairing.
+pub(super) fn record_announcement(
+    conn: &rusqlite::Connection,
+    sender: PublicKey,
+    announced: &fed_core::frame::HelloAnnouncement,
+) -> rusqlite::Result<HubMerge> {
+    let detached = conn
+        .query_row(
+            "SELECT generation_floor, (SELECT generation FROM hub) FROM hub_local_state
+             WHERE singleton = 1 AND EXISTS (SELECT 1 FROM hub_detachment)",
+            [],
+            |row| {
+                Ok((
+                    sql_optional_unsigned(row, 0)?,
+                    sql_optional_unsigned(row, 1)?,
+                ))
+            },
+        )
+        .optional()?;
+    let incoming = announced
+        .hub
+        .as_ref()
+        .filter(|hub| !announced.hub_detached && hub.choice.kind != "hosted");
+    if let Some((floor, stored_generation)) = detached {
+        // A detached computer remembers what peers named without following
+        // them or changing anyone's membership in the retained choice.
+        record_peer_choice(
+            conn,
+            &sender.to_hex(),
+            incoming.and_then(|hub| hub.choice.fingerprint.as_deref()),
+        )?;
+        if let Some(generation) = incoming.map(|hub| hub.choice.generation) {
+            let known = floor.unwrap_or(0).max(stored_generation.unwrap_or(0));
+            if floor.is_none_or(|floor| generation > floor)
+                && !generation_is_too_far(known, generation)
+            {
+                conn.execute(
+                    "UPDATE hub_local_state SET generation_floor = ?1 WHERE singleton = 1",
+                    [sql_integer(generation)?],
+                )?;
+            }
+        }
+        return Ok(HubMerge::default());
+    }
+    if announced.hub_detached {
+        let key = sender.to_hex();
+        conn.execute("DELETE FROM hub_joined WHERE peer_key_hex = ?1", [&key])?;
+        record_peer_choice(conn, &key, None)?;
+        return Ok(HubMerge::default());
+    }
+    merge(conn, sender, incoming)
+}
+
+fn merge(
     conn: &rusqlite::Connection,
     sender: PublicKey,
     incoming: Option<&HubAnnouncement>,
@@ -194,39 +326,26 @@ pub(super) fn merge(
         [&key],
         |row| row.get(0),
     )?;
-    let incoming = incoming.filter(|hub| hub.choice.kind != "hosted");
     let old = read(conn)?;
     let known = old.as_ref().map_or(0, |hub| hub.choice.generation);
-    let is_too_far = known >= RESTARTED_GENERATION
-        && incoming.is_some_and(|hub| {
-            hub.choice.generation.saturating_sub(known) > MAX_STEP_AFTER_RESTART
-        });
+    let is_too_far =
+        incoming.is_some_and(|hub| generation_is_too_far(known, hub.choice.generation));
     if !already_joined {
         let Some(fingerprint) = incoming.and_then(|hub| hub.choice.fingerprint.as_deref()) else {
-            conn.execute(
-                "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
-                [&key],
-            )?;
+            record_peer_choice(conn, &key, None)?;
             return Ok(HubMerge::default());
         };
         if old
             .as_ref()
             .is_some_and(|hub| hub.choice.fingerprint.as_deref() != Some(fingerprint))
         {
-            conn.execute(
-                "INSERT INTO hub_peer_choices (peer_key_hex, fingerprint) VALUES (?1, ?2)
-                 ON CONFLICT(peer_key_hex) DO UPDATE SET fingerprint = excluded.fingerprint",
-                [&key, fingerprint],
-            )?;
+            record_peer_choice(conn, &key, Some(fingerprint))?;
             return Ok(HubMerge::default());
         }
         if !is_too_far {
             conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
         }
-        conn.execute(
-            "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
-            [&key],
-        )?;
+        record_peer_choice(conn, &key, None)?;
     }
     let Some(incoming) = incoming else {
         return Ok(HubMerge::default());
@@ -304,15 +423,13 @@ impl FedStore {
             .collect())
     }
 
-    pub fn hub_inventory(&self) -> Result<HubInventory, StoreError> {
+    pub fn hub_inventory(&self, own: &str) -> Result<HubInventory, StoreError> {
         #[cfg(any(test, feature = "fault-hooks"))]
         self.fault_hooks.check(crate::store::FaultPoint::HubRead);
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
-            let hub = read(&snapshot)?;
-            let conflicts = if let Some(fingerprint) =
-                hub.as_ref().and_then(|hub| hub.choice.fingerprint.as_deref())
-            {
+            let role = hub_local::read_effective(&snapshot, || Ok(own.to_owned()))?;
+            let conflicts = if let Some(fingerprint) = role.fingerprint() {
                 let mut statement = snapshot.prepare_cached(
                     "SELECT choices.peer_key_hex, choices.fingerprint FROM hub_peer_choices choices
                      JOIN roster ON roster.peer_pubkey_hex = choices.peer_key_hex
@@ -329,7 +446,7 @@ impl FedStore {
                 BTreeMap::new()
             };
             snapshot.commit()?;
-            Ok(HubInventory { hub, conflicts })
+            Ok(HubInventory { role, conflicts })
         })
     }
 
@@ -388,18 +505,7 @@ impl FedStore {
             if outcome != UnconfirmedSelfChoice::FirstChoice {
                 return Ok(outcome);
             }
-            write(
-                &tx,
-                &HubAnnouncement {
-                    choice: HubChoice {
-                        kind: "computer".into(),
-                        fingerprint: Some(own.into()),
-                        generation: 1,
-                        set_by: own.into(),
-                    },
-                    pin: None,
-                },
-            )?;
+            choose(&tx, None, Some(own), own)?;
             tx.commit()?;
             Ok(outcome)
         })?;
@@ -515,17 +621,52 @@ impl FedStore {
         Ok(outcome)
     }
 
+    #[cfg(any(test, feature = "fault-hooks"))]
     pub fn hub_update_local_pin(&self, own: &str, pin: Option<HubPin>) -> Result<bool, StoreError> {
+        let role = self.hub_effective_role(own)?;
+        self.hub_publish_local_pin(own, &role, pin, || Some(()))
+    }
+
+    /// Publish for the role which requested the pin, keeping the caller's
+    /// registration guard alive through the commit.
+    pub fn hub_publish_local_pin<G>(
+        &self,
+        own: &str,
+        expected: &EffectiveHubRole,
+        pin: Option<HubPin>,
+        guard_registration: impl FnOnce() -> Option<G>,
+    ) -> Result<bool, StoreError> {
         let changed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let Some(mut hub) = read(&tx)? else {
-                return Ok(false);
-            };
-            if hub.choice.fingerprint.as_deref() != Some(own) || hub.pin == pin {
+            let role = hub_local::read_effective(&tx, || Ok(own.to_owned()))?;
+            if !role.same_choice(expected)
+                || role.fingerprint() != Some(own)
+                || role.pin() == pin.as_ref()
+            {
                 return Ok(false);
             }
-            hub.pin = pin;
-            write(&tx, &hub)?;
+            let Some(_registration) = guard_registration() else {
+                return Ok(false);
+            };
+            match role.choice {
+                EffectiveHubChoice::Detached(_) => {
+                    if let Some(pin) = pin {
+                        tx.execute(
+                            "INSERT INTO hub_local_pin (singleton, spki_sha256, leaf_port)
+                             VALUES (1, ?1, ?2) ON CONFLICT(singleton) DO UPDATE SET
+                             spki_sha256 = excluded.spki_sha256, leaf_port = excluded.leaf_port",
+                            rusqlite::params![pin.spki_sha256, pin.leaf_port],
+                        )?;
+                    } else {
+                        tx.execute("DELETE FROM hub_local_pin", [])?;
+                    }
+                }
+                EffectiveHubChoice::Shared(Some(mut hub)) => {
+                    hub.pin = pin;
+                    write(&tx, &hub)?;
+                }
+                EffectiveHubChoice::Shared(None) => return Ok(false),
+            }
             tx.commit()?;
             Ok(true)
         })?;

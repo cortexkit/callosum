@@ -1577,8 +1577,21 @@ and keeps the refusal in force. That covers a different payload
 (`enrollment_id`, `supersession_generation` or `issued_at_ms`) for a pubkey and
 generation it already holds, where it keeps the first stored record, and a
 tombstone that fails local validation. It withholds the ack after a storage
-failure it will retry. A redelivery of the stored payload in a new envelope is
-an idempotent replay.
+failure it will retry. A redelivery in a new envelope does not change the
+stored removal identity.
+
+A computer control connection opts in with the `tombstone-self-v1` token in
+`CK-Rendezvous-Accept` on its `/v1/ws` upgrade. For a live or replayed
+tombstone, the service may then include boolean `self` in the signed payload:
+`true` means the target device requested its own removal, `false` means another
+device requested it. An omitted member means unknown, including on an opted-in
+connection when the service has no origin for that removal. `null` is invalid.
+The signature covers the member when present (§5.1); the token does not change
+the tombstone acknowledgement or the removal identity. An exact replay can add
+an origin to the removal of that key and enrollment under that account; a replay
+without `self` does not erase it. Conflicting verified values leave the origin
+unknown for that removal. See `test-vectors/tombstone-self-v1/` for the service's
+signed frames.
 
 ### 5.5 Backlog retention and compaction
 

@@ -47,6 +47,16 @@ pub enum ApprovalError {
     LinkCanOnlyBeStopped,
     /// The saved registration of the approval key is damaged. Register a key.
     InvalidRegistration,
+    /// The selected row does not name a canonical account or device key.
+    InvalidRemovalTarget,
+    /// A phone cannot use direct removal to remove another phone.
+    UnsupportedRemovalTarget,
+    /// Use the own-removal flow to take this device off the account.
+    RemovalIsSelf,
+    /// The client or saved key does not match the prepared removal. Prepare and review again.
+    PreparedRemovalMismatch,
+    /// This removal warns about the last approver. Nothing was signed; use the reviewed flow.
+    RemovalReviewRequired,
     /// The service no longer takes this device token, because it expired or was revoked. Renew
     /// it and start again.
     ///
@@ -64,8 +74,8 @@ pub enum ApprovalError {
     Refused(Refusal),
     /// The service's answer isn't one that belongs to this route.
     InvalidReply,
-    /// The service asked for a signature over something else than the card on the screen, the
-    /// key being registered or this device's own removal. Nothing was signed.
+    /// The service asked for a signature over something else than the card, target or key
+    /// being reviewed. Nothing was signed.
     ChallengeMismatch,
     /// The device's own Ed25519 key couldn't sign, or signed with another key than it names.
     DeviceKey,
@@ -74,7 +84,7 @@ pub enum ApprovalError {
     /// The app's hook returned something that isn't a signature of this message by the given
     /// approval key. Nothing was sent.
     WrongSignature,
-    /// The person didn't answer before the challenge expired. Nothing was sent.
+    /// The challenge expired before signing completed. No signed request was sent.
     TooLate,
     /// The registration was sent twice, but no usable answer came back, so the key may or may
     /// not be registered. Registering the same key again is safe and settles it.
@@ -89,12 +99,19 @@ impl fmt::Display for ApprovalError {
             Self::InvalidControlUrl => "the account address can't be used",
             Self::WrongCredential => "the device token doesn't belong to this device",
             Self::AccountMismatch => {
-                "the device token, the approval key and the card don't belong together"
+                "the account, device or approval key doesn't match"
             }
             Self::LinkCanOnlyBeStopped => {
                 "a link of two accounts can only be stopped; otherwise it happens by itself"
             }
             Self::InvalidRegistration => "the saved approval key registration is damaged",
+            Self::InvalidRemovalTarget => "the selected device or account is invalid",
+            Self::UnsupportedRemovalTarget => "a phone cannot directly remove another phone",
+            Self::RemovalIsSelf => "use the own-removal flow for this device",
+            Self::PreparedRemovalMismatch => "the prepared removal belongs to another client or key",
+            Self::RemovalReviewRequired => {
+                "this may remove the last approver; review with prepare_own_removal and confirm_own_removal"
+            }
             Self::RenewToken => "the device token must be renewed",
             Self::Terminal(TerminalReason::AccountDeleted) => "the account was deleted",
             Self::Terminal(_) => "the account can't be used any more",

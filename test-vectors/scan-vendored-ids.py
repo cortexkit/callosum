@@ -1340,6 +1340,41 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated hub-set-v4 vectors)",
         "source_path": "crates/fed-runtime/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
+    "test-vectors/entorhinal-hub-move-v1.3/README.md": {
+        "sha256": "2cb8badf75743e90b29381ace04f48f1e6855d80c73d2ef6556f1d1a34bcf2ab",
+        "source_repo": "callosum (attribution of the entorhinal hub-move-v1.3 samples)",
+        "source_path": "test-vectors/entorhinal-hub-move-v1.3/README.md",
+    },
+    "test-vectors/entorhinal-hub-move-v1.3/SHA256SUMS": {
+        "sha256": "097c68c7edb038dc123665116fa3e2b17b433bf824ec7579da12eaa3a8467c45",
+        "source_repo": "callosum (attribution of the entorhinal hub-move-v1.3 samples)",
+        "source_path": "test-vectors/entorhinal-hub-move-v1.3/SHA256SUMS",
+    },
+    "test-vectors/entorhinal-hub-move-v1.3/admit-move.json": {
+        "sha256": "371ad952b77a466afe0e7a70d45bf2b0b96f9be88b9921e30127a0ecf00c2537",
+        "source_repo": "entorhinal (hub-move-v1.3 samples)",
+        "source_path": "test-vectors/hub-move-v1/admit-move.json",
+    },
+    "test-vectors/entorhinal-hub-move-v1.3/cancel-move.json": {
+        "sha256": "e9fe915f351d64a9531f20ecb9787311a982e22bc69db15c50470a9713935edb",
+        "source_repo": "entorhinal (hub-move-v1.3 samples)",
+        "source_path": "test-vectors/hub-move-v1/cancel-move.json",
+    },
+    "test-vectors/hub-move-v1/README.md": {
+        "sha256": "2e2af4b814d85da778a2dbcbf5ae9cf5e67996a107dbd9ac296cbb3125b51f68",
+        "source_repo": "callosum (hub-move-v1 vectors)",
+        "source_path": "test-vectors/hub-move-v1/README.md",
+    },
+    "test-vectors/hub-move-v1/SHA256SUMS": {
+        "sha256": "3bc3af6786f35266de89de79d5157fd033dec418bb4bbe4a70113bd429c88755",
+        "source_repo": "callosum (hub-move-v1 vectors)",
+        "source_path": "test-vectors/hub-move-v1/SHA256SUMS",
+    },
+    "test-vectors/hub-move-v1/cases.json": {
+        "sha256": "b3e7fb4d442918b09e0f9b3f661f470bfd3c107e0afa8eea1b45ca520e6099c6",
+        "source_repo": "callosum (production-generated hub-move-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/runtime/hub_move_tests.rs:hub_move_vectors_production_matches_published_samples",
+    },
     "test-vectors/presence-v1/README.md": {
         "sha256": "28f0c7f8753b815b906be7adb4f5df222b1c9809611f60870f9dc42cb9935029",
         "source_repo": "callosum (presence-v1 vectors)",
@@ -2132,6 +2167,29 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "reads.json": "f57cba51448a66cef6e6b6c36c7d151632cae75308f63729d71d0a4f68d1e29f",
             "requirements.txt": "46f02894b39f89d0b979741ca89157c1490fc4b1c3a136c954aa89ba6bab646d",
             "routes.json": "604c43bdc8782d5b9dc6257da24bb36bb8cf34768d05f6ec37740ba4125ff5fe",
+        }.items()
+    },
+    **{
+        f"test-vectors/removals-other-v1.1/{name}": {
+            "sha256": digest,
+            "source_repo": "cortexkit-cloud (removals-other-v1.1 worker recordings)",
+            "source_path": f"removals-other-v1.1/{name}",
+        }
+        for name, digest in {
+            "SHA256SUMS": "bdd96ce3516191f04df2b724745cfdc05634f1f07e20c221ee46a4802d5d10d4",
+            "routes.json": "686f637b41eb4d15debaac44a904f1c150853b4f94ffdf132351a6577688bcd1",
+        }.items()
+    },
+    **{
+        f"test-vectors/device-host-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "cortexkit-cloud (device-host-v1 worker recordings)",
+            "source_path": f"device-host-v1/{name}",
+        }
+        for name, digest in {
+            "README.md": "6e913980d46677889b613d28cd380b023fc565471a3bdc09d0a466b449e3ab85",
+            "SHA256SUMS": "4e5772ce75d39b5cf3c0ec8268ee5ab9a5df3805aa1b181ed42ea261724851a5",
+            "routes.json": "72afe548b1612638bd51d465b740627e2c0c4cf605b448f0aca8e564f9addabb",
         }.items()
     },
     "test-vectors/device-approval-server/enroll-flow.json": {
@@ -3212,6 +3270,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated join-enroll-v2 vectors)",
         "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
     },
+    "test-vectors/join-waiting-date-v1/README.md": {
+        "sha256": "e790e2786cffdcb0c4e17834693e1708dd75de67791394fbb9baae06fb68611c",
+        "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
+        "source_path": "test-vectors/join-waiting-date-v1/README.md",
+    },
+    "test-vectors/join-waiting-date-v1/SHA256SUMS": {
+        "sha256": "1473437c4e66fc3b8f1306bc4d6037502261dd685cb58a4b866d55ca6ac5c5da",
+        "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
+    },
+    "test-vectors/join-waiting-date-v1/cases.json": {
+        "sha256": "88c829a5aa42b54e3822b73313007556a46a64c03b14382db40f43076ac04c89",
+        "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
+    },
     "test-vectors/join-cancel-v1/README.md": {
         "sha256": "4074aa8b4daf82a520751726cae7f8aca41d5dcc609ceb4f5bacbd765ed8a21f",
         "source_repo": "callosum (production-generated join-cancel-v1 vectors)",
@@ -3256,6 +3329,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "sha256": "385394d6ce843dfeaf85dcd3f2651e860eee4a9aedc4affc24f1f6c077068941",
         "source_repo": "callosum (production-generated computers-read-v1.6 vectors)",
         "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.7/README.md": {
+        "sha256": "31542b2cabf76938356eb8e7153ae9b31a5d4e29a8dc31487cd348a8ba2f68d7",
+        "source_repo": "callosum (production-generated computers-read-v1.7 vectors)",
+        "source_path": "test-vectors/computers-read-v1.7/README.md",
+    },
+    "test-vectors/computers-read-v1.7/SHA256SUMS": {
+        "sha256": "1ec5b4ab11cda29603169e822dd20b7f36c5c704c9b9b857b83d56311ad25d48",
+        "source_repo": "callosum (production-generated computers-read-v1.7 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.7/cases.json": {
+        "sha256": "e58c2358b0dc15f8aa281ec0f88ae226f820d3d614e2a3d99f9ae88f90289019",
+        "source_repo": "callosum (production-generated computers-read-v1.7 vectors)",
+        "source_path": "crates/fed-runtime/src/computers_read_tests.rs",
+    },
+    "test-vectors/tombstone-self-v1/README.md": {
+        "sha256": "087356950586f998eefeeb9446ee9e0e51bb6aad32aa3dcabccdbef50ca6bbf1",
+        "source_repo": "CLOUD (canonical tombstone-self-v1 bundle)",
+        "source_path": "tombstone-self-v1/README.md",
+    },
+    "test-vectors/tombstone-self-v1/SHA256SUMS": {
+        "sha256": "b234e10b2a2254416158f3a12814c94733cffd879a3047583a66ee1240fc5ff4",
+        "source_repo": "CLOUD (canonical tombstone-self-v1 bundle)",
+        "source_path": "tombstone-self-v1/SHA256SUMS",
+    },
+    "test-vectors/tombstone-self-v1/frames.json": {
+        "sha256": "e70918715a5f6a479edc4bbbda9775b3bf374895a5f68774e0f81d3638194d7c",
+        "source_repo": "CLOUD (canonical tombstone-self-v1 bundle)",
+        "source_path": "tombstone-self-v1/frames.json",
     },
     "test-vectors/vault-approval-key-v1/README.md": {
         "sha256": "5fd47efd47ca6c2495af4c843429003ce557b0f342062032c08d21ae9f506a7a",

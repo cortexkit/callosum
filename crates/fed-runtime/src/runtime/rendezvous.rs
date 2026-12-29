@@ -4452,6 +4452,16 @@ impl RendezvousRuntime {
         record: &LocalTombstoneRecord,
         binding: Option<String>,
     ) -> bool {
+        self.apply_tombstone_with_origin(record, binding, None)
+            .await
+    }
+
+    pub(crate) async fn apply_tombstone_with_origin(
+        &self,
+        record: &LocalTombstoneRecord,
+        binding: Option<String>,
+        removal_self: Option<bool>,
+    ) -> bool {
         let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
             return false;
         };
@@ -4463,6 +4473,7 @@ impl RendezvousRuntime {
                 &self.shared.shutdown,
                 record,
                 binding,
+                removal_self,
             )
             .await;
             let _ = self.refresh_federated_scopes(None).await;
@@ -4472,7 +4483,7 @@ impl RendezvousRuntime {
         let runtime = self.clone();
         let record = record.clone();
         self.run_registry_publication(None, "local tombstone publication", move |store| {
-            runtime.apply_local_tombstone(&store, pubkey, &record, binding)
+            runtime.apply_local_tombstone(&store, pubkey, &record, binding, removal_self)
         })
         .await
         .unwrap_or(false)
@@ -4484,6 +4495,7 @@ impl RendezvousRuntime {
         pubkey: PublicKey,
         record: &LocalTombstoneRecord,
         binding: Option<String>,
+        removal_self: Option<bool>,
     ) -> bool {
         if is_former_removal(store, pubkey, binding.as_deref()) {
             return true;
@@ -4503,7 +4515,7 @@ impl RendezvousRuntime {
             return false;
         }
         self.publish_local_membership_to_peers(true);
-        match store.rdv_append_tombstone_bound(record, binding.as_deref()) {
+        match store.rdv_append_tombstone_with_origin(record, binding.as_deref(), removal_self) {
             Ok(crate::store::TombstoneAppend::Refused(refusal)) => {
                 // Retrying cannot change a permanent refusal, so no retry runs
                 // and the caller may acknowledge the record. The hard fence
@@ -4543,8 +4555,7 @@ impl RendezvousRuntime {
                     self.router.clone(),
                     self.shared.shutdown.clone(),
                     pubkey,
-                    record.clone(),
-                    binding,
+                    (record.clone(), binding, removal_self),
                 );
                 false
             }
@@ -4641,6 +4652,7 @@ pub(super) async fn apply_tombstone_inner(
     shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
     binding: Option<String>,
+    removal_self: Option<bool>,
 ) -> bool {
     let mirror = RegistryMirror::new(Arc::clone(store));
     let peers = Arc::clone(peers);
@@ -4653,7 +4665,15 @@ pub(super) async fn apply_tombstone_inner(
     mirror
         .commit_prepared(
             move |store| {
-                apply_tombstone_blocking(&store, &peers, &router, &shutdown, &record, binding)
+                apply_tombstone_blocking(
+                    &store,
+                    &peers,
+                    &router,
+                    &shutdown,
+                    &record,
+                    binding,
+                    removal_self,
+                )
             },
             move || {
                 if let Some(pubkey) = pubkey {
@@ -4696,6 +4716,7 @@ fn apply_tombstone_blocking(
     shutdown: &CancellationToken,
     record: &LocalTombstoneRecord,
     binding: Option<String>,
+    removal_self: Option<bool>,
 ) -> bool {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
         tracing::warn!(target: "runtime", detail = %record.x25519_pubkey_hex,
@@ -4733,7 +4754,11 @@ fn apply_tombstone_blocking(
         router.publish_tombstone(pubkey, supersession_generation, &record.enrollment_id);
     }
 
-    let (settled, counts) = match store.rdv_append_tombstone_bound(record, binding.as_deref()) {
+    let (settled, counts) = match store.rdv_append_tombstone_with_origin(
+        record,
+        binding.as_deref(),
+        removal_self,
+    ) {
         Ok(crate::store::TombstoneAppend::Stored) => {
             router.confirm_tombstone_durable(
                 pubkey,
@@ -4765,8 +4790,7 @@ fn apply_tombstone_blocking(
                 router.clone(),
                 shutdown.clone(),
                 pubkey,
-                record.clone(),
-                binding,
+                (record.clone(), binding, removal_self),
             );
             (false, !superseded)
         }
@@ -4803,10 +4827,8 @@ pub(super) fn spawn_tombstone_retry(
     router: AcceptRouter,
     shutdown: CancellationToken,
     pubkey: PublicKey,
-    record: LocalTombstoneRecord,
-    binding: Option<String>,
+    removal: QueuedRemoval,
 ) {
-    let removal = (record, binding);
     if !router.enqueue_tombstone_retry(pubkey, removal.clone()) {
         return;
     }
@@ -4828,8 +4850,8 @@ pub(super) fn spawn_tombstone_retry(
             let failed_peers = Arc::clone(&peers);
             let failed_shutdown = shutdown.clone();
             let result = crate::blocking::run_blocking_guarded("tombstone retry publication", move || {
-                let (pending, binding) = &removal;
-                match store.rdv_append_tombstone_bound(pending, binding.as_deref())? {
+                let (pending, binding, removal_self) = &removal;
+                match store.rdv_append_tombstone_with_origin(pending, binding.as_deref(), *removal_self)? {
                     crate::store::TombstoneAppend::Stored => {
                         let generation = tombstone_supersession_generation(pubkey, pending);
                         publisher.confirm_tombstone_durable(pubkey, generation, &pending.enrollment_id);

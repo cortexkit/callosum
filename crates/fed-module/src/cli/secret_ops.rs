@@ -3,7 +3,7 @@ use super::computer_pair::{
     format_device_choices, lookup_device, say_hub_removal_warning, DaemonOps, DeviceLookup, PairOps,
 };
 use super::*;
-use crate::secret_ops::{EnrollParams, LoginParams, RemovalParams};
+use crate::secret_ops::{EnrollParams, LoginParams, RemovalParams, SelfRemovalPreview};
 use serde_json::json;
 use std::io::{BufRead, Write};
 
@@ -22,6 +22,7 @@ fn print_reply(mut output: impl Write, reply: &Value) -> Result<(), CliError> {
         "{}",
         serde_json::to_string_pretty(reply).expect("local reply")
     )
+    .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
 }
 
@@ -253,8 +254,7 @@ pub(super) fn run(command: &str, args: &[OsString]) -> Result<(), CliError> {
         .enable_all()
         .build()
         .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
-    // Look up the target's full public keys and retype their 12-digit code
-    // before opening the daemon connection for an initial removal.
+    // The terminal reads the code; only the daemon can use the signing key.
     runtime.block_on(execute(
         &LazyDaemonOps::default(),
         command,
@@ -407,7 +407,8 @@ async fn removal(
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
         let public = removal_target_key(&store, wanted, own)?;
         let target = public.to_hex();
-        let (ed25519, is_computer, name) = if public == own {
+        let is_self = public == own;
+        let (ed25519, is_computer, name) = if is_self {
             if params.rotate_token {
                 return Err(CliError::usage("self-revoke does not rotate tokens"));
             }
@@ -470,12 +471,29 @@ async fn removal(
             };
             say_hub_removal_warning(notices, shown)?;
         }
-        params.code = typed_code(&mut input, &mut output, &code)?;
-        params.confirmed = Some(super::device_approval::ConfirmedTarget {
+        let confirmed = super::device_approval::ConfirmedTarget {
             id: target.clone(),
             ed25519,
             fingerprint,
-        });
+        };
+        let preview = if is_self {
+            let preview = preview_self_removal(ops, &confirmed).await?;
+            if preview.last_approver_warning {
+                writeln!(output, "This is the last device that can approve another device. If you remove it, adding a new device may take 48 hours to seven days.")
+                    .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+            }
+            Some(preview)
+        } else {
+            None
+        };
+        params.code = typed_code(&mut input, &mut output, &code)?;
+        if let Some(preview) = preview {
+            if preview.last_approver_warning {
+                params.acknowledged_last_approver_account = Some(preview.account.clone());
+            }
+            params.self_removal_preview_account = Some(preview.account);
+        }
+        params.confirmed = Some(confirmed);
         params.target = Some(target);
         params.account_token = account_file.as_deref().map(read_account_file).transpose()?;
     }
@@ -501,6 +519,43 @@ async fn removal(
     Ok(())
 }
 
+async fn preview_self_removal(
+    ops: &impl PairOps,
+    target: &super::device_approval::ConfirmedTarget,
+) -> Result<SelfRemovalPreview, CliError> {
+    let reply = ops
+        .call(crate::secret_ops::SELF_REMOVAL_PREVIEW, json!(target))
+        .await
+        .map_err(|(code, message)| {
+            let unknown_method = code == "fed_bad_request"
+                && message == "unknown management method 'callosum.self_removal_preview'";
+            if unknown_method {
+                return CliError::new(
+                    EXIT_FAILURE,
+                    "Update Connected Devices before removing this computer; the running service cannot preview its removal.",
+                );
+            }
+            if code == "fed_target_unavailable" {
+                return ops_error((code, format!("{message}. If Connected Devices is out of date, update it before trying again.")));
+            }
+            ops_error((code, message))
+        })?;
+    let preview: SelfRemovalPreview = serde_json::from_value(reply)
+        .map_err(|_| CliError::new(EXIT_FAILURE, "unreadable self-removal preview"))?;
+    if preview.target != *target
+        || preview
+            .account
+            .parse::<fed_core::rdv::device_approval::Ulid>()
+            .is_err()
+    {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "self-removal preview does not match this computer; no removal was sent",
+        ));
+    }
+    Ok(preview)
+}
+
 /// Say after the removal of a computer that its account key isn't removed with it.
 /// The account keeps that key in a list of its own, and only computers have one. This
 /// program can't see that list, and the key may be out already: the guide takes it
@@ -511,6 +566,7 @@ pub(super) fn say_account_key_stays(mut output: impl Write) -> Result<(), CliErr
         "This doesn't take out its account key. If you haven't done that yet: \
          `ck account devices list`, then `ck account devices remove <key ID>`."
     )
+    .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))
 }
 
@@ -589,27 +645,28 @@ mod tests {
         assert_eq!(shown("failed"), "fed_operation_failed: failed");
     }
 
+    type Reply = Result<Value, (String, String)>;
+
     struct Ops {
         calls: Mutex<Vec<(String, Value)>>,
-        replies: Mutex<VecDeque<Value>>,
+        replies: Mutex<VecDeque<Reply>>,
     }
     impl Ops {
         fn new(replies: Vec<Value>) -> Self {
             Self {
                 calls: Default::default(),
-                replies: Mutex::new(replies.into()),
+                replies: Mutex::new(replies.into_iter().map(Ok).collect()),
             }
         }
     }
     impl PairOps for Ops {
         async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
             self.calls.lock().unwrap().push((method.into(), params));
-            Ok(self
-                .replies
+            self.replies
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("unexpected daemon request"))
+                .expect("unexpected daemon request")
         }
         async fn watch(
             &self,
@@ -704,7 +761,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_removal_retypes_store_bound_code_before_any_daemon_request() {
+    async fn self_removal_previews_before_retype_and_only_acknowledges_a_warning() {
+        const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        const WARNING: &str = "This is the last device that can approve another device. If you remove it, adding a new device may take 48 hours to seven days.";
         let fixture = fed_runtime::fixture::Fixture::new();
         let device = DeviceKeypair::generate().unwrap();
         fixture
@@ -728,43 +787,57 @@ mod tests {
             "--store".into(),
             fixture.path.clone().into_os_string(),
         ];
-        let ops = Ops::new(vec![json!({"ok":true})]);
-        execute(
-            &ops,
-            "remove",
-            &args,
-            format!("{code}\n").as_bytes(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        {
-            let calls = ops.calls.lock().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].0, crate::secret_ops::REMOVE);
-            assert_eq!(calls[0].1["target"], own);
-            assert_eq!(calls[0].1["confirmed"]["ed25519"], ed);
-            assert_eq!(calls[0].1["confirmed"]["fingerprint"], approval);
-            assert_eq!(calls[0].1["code"], code.replace('-', ""));
-        }
-
-        for same_computer in [own.to_ascii_uppercase(), "this-computer".into()] {
+        let target = json!({"id":own,"ed25519":ed,"fingerprint":approval});
+        let preview =
+            |warns| json!({"account":ACCOUNT,"target":target,"last_approver_warning":warns});
+        for (warns, who) in [
+            (true, own.clone()),
+            (false, own.to_ascii_uppercase()),
+            (false, "this-computer".into()),
+        ] {
             let mut args = args.clone();
-            args[0] = same_computer.into();
-            let same_ops = Ops::new(vec![json!({"ok":true})]);
+            args[0] = who.into();
+            let ops = Ops::new(vec![preview(warns), json!({"ok":true})]);
+            let mut output = Vec::new();
             execute(
-                &same_ops,
+                &ops,
                 "remove",
                 &args,
                 format!("{code}\n").as_bytes(),
-                Vec::new(),
+                &mut output,
             )
             .await
             .unwrap();
-            assert_eq!(*same_ops.calls.lock().unwrap(), *ops.calls.lock().unwrap());
+            let calls = ops.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(
+                calls[0],
+                (
+                    crate::secret_ops::SELF_REMOVAL_PREVIEW.into(),
+                    target.clone()
+                )
+            );
+            let (operation, params) = &calls[1];
+            assert_eq!(operation, crate::secret_ops::REMOVE);
+            assert_eq!(params["target"], own);
+            assert_eq!(params["confirmed"], target);
+            assert_eq!(params["code"], code.replace('-', ""));
+            assert_eq!(params["self_removal_preview_account"], ACCOUNT);
+            let output = String::from_utf8(output).unwrap();
+            assert_eq!(
+                output.matches("Retype the target's 12-digit code:").count(),
+                1
+            );
+            if warns {
+                assert_eq!(params["acknowledged_last_approver_account"], ACCOUNT);
+                assert!(output.find(WARNING).unwrap() < output.find("Retype").unwrap());
+            } else {
+                assert!(params.get("acknowledged_last_approver_account").is_none());
+                assert!(!output.contains(WARNING));
+            }
         }
 
-        let refused = Ops::new(vec![]);
+        let refused = Ops::new(vec![preview(true)]);
         let mut notices = Vec::new();
         let error = super::execute(
             &refused,
@@ -778,7 +851,62 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.exit_code, EXIT_UNVERIFIED);
         assert_eq!(String::from_utf8(notices).unwrap(), "This computer is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n");
-        assert!(refused.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            *refused.calls.lock().unwrap(),
+            vec![(
+                crate::secret_ops::SELF_REMOVAL_PREVIEW.into(),
+                target.clone()
+            )]
+        );
+
+        let mut wrong_target = preview(true);
+        wrong_target["target"]["id"] = json!("different computer");
+        let refused = Ops::new(vec![wrong_target]);
+        let mut output = Vec::new();
+        let error = execute(
+            &refused,
+            "remove",
+            &args,
+            format!("{code}\n").as_bytes(),
+            &mut output,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.message.contains("does not match this computer"));
+        assert!(!String::from_utf8(output).unwrap().contains("Retype"));
+        assert_eq!(refused.calls.lock().unwrap().len(), 1);
+
+        for (error_code, message, guidance) in [
+            (
+                "fed_bad_request",
+                "unknown management method 'callosum.self_removal_preview'",
+                "Update Connected Devices before removing this computer",
+            ),
+            (
+                "fed_target_unavailable",
+                "service busy",
+                "service busy. If Connected Devices is out of date",
+            ),
+        ] {
+            let old = Ops::new(vec![]);
+            old.replies
+                .lock()
+                .unwrap()
+                .push_back(Err((error_code.into(), message.into())));
+            let mut output = Vec::new();
+            let error = execute(&old, "remove", &args, &b""[..], &mut output)
+                .await
+                .unwrap_err();
+            assert!(error.message.contains(guidance), "{error}");
+            assert!(!String::from_utf8(output).unwrap().contains("Retype"));
+            assert_eq!(
+                *old.calls.lock().unwrap(),
+                vec![(
+                    crate::secret_ops::SELF_REMOVAL_PREVIEW.into(),
+                    target.clone()
+                )]
+            );
+        }
     }
 
     #[tokio::test]
@@ -1032,7 +1160,14 @@ mod tests {
             let typed = format!("{}\n", approval(device).1);
             let mut output = Vec::new();
             let mut notices = Vec::new();
-            let ops = Ops::new(vec![reply.clone()]);
+            let mut replies = Vec::new();
+            if name == "this-computer" {
+                replies.push(json!({"account":ID,"last_approver_warning":false,"target":{
+                    "id":own.public().to_hex(), "ed25519":ed(&own), "fingerprint":approval(&own).0,
+                }}));
+            }
+            replies.push(reply.clone());
+            let ops = Ops::new(replies);
             super::execute(
                 &ops,
                 "remove",
@@ -1043,6 +1178,15 @@ mod tests {
             )
             .await
             .unwrap();
+            if name != "this-computer" {
+                let calls = ops.calls.lock().unwrap();
+                assert_eq!(calls.len(), 1);
+                assert!(calls[0].1.get("self_removal_preview_account").is_none());
+                assert!(calls[0]
+                    .1
+                    .get("acknowledged_last_approver_account")
+                    .is_none());
+            }
             let shown = String::from_utf8(output).unwrap();
             let expected_warning = if name == "Old laptop" && !rotate {
                 "Old laptop is your main computer. Without it your computers share no rooms, Fonso moves or memories. Run `ck hub move <a computer that stays>` first.\n"
@@ -1153,14 +1297,19 @@ mod tests {
         let own_ed = own_device.cloud_signing_public_hex().unwrap();
         let own_hex = own.to_hex();
         seed_removal_registry(&f, &[(own, "Here computer", "linux", own_ed.as_str())]);
-        let (_, code) = fed_core::rdv::approval_wire::fingerprint_code(
+        let (fingerprint, code) = fed_core::rdv::approval_wire::fingerprint_code(
             "rendezvous",
             &own_hex,
             &own_ed,
             Some(&own_hex),
         )
         .unwrap();
-        let ops = Ops::new(vec![json!({"ok":true})]);
+        let ops = Ops::new(vec![
+            json!({"account":"01ARZ3NDEKTSV4RRFFQ69G5FAV","last_approver_warning":false,"target":{
+                "id":own_hex, "ed25519":own_ed, "fingerprint":fingerprint,
+            }}),
+            json!({"ok":true}),
+        ]);
         let args = vec![
             own.fingerprint().into(),
             "--store".into(),
@@ -1176,8 +1325,10 @@ mod tests {
         .await
         .unwrap();
         let calls = ops.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1["target"], json!(own_hex));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, crate::secret_ops::SELF_REMOVAL_PREVIEW);
+        assert_eq!(calls[1].0, crate::secret_ops::REMOVE);
+        assert_eq!(calls[1].1["target"], json!(own_hex));
     }
 
     #[tokio::test]

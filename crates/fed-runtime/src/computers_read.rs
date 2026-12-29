@@ -82,13 +82,15 @@ pub struct Connection {
     pub last_seen_ms: Option<u64>,
 }
 
-/// A computer that a person took out of the account.
+/// A paired computer whose account tombstone still applies.
 #[derive(Serialize)]
 struct Removed {
     machine_id: String,
     fingerprint: String,
     removal_id: String,
     removed_at_ms: u64,
+    #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
+    removal_self: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -223,6 +225,7 @@ fn read_computers(
             removed_at_ms: removed_at_ms.map_err(|error| {
                 StoreError::Backend(format!("the time of a removal is invalid: {error}"))
             })?,
+            removal_self: computer.removal_self,
         });
     }
     removed.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));

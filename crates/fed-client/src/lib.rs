@@ -30,6 +30,7 @@ pub mod internet;
 mod internet;
 mod leaf_dialer;
 mod leaf_session;
+mod leave_computer;
 mod link_check;
 mod link_status;
 mod origin;
@@ -65,6 +66,7 @@ pub use fed_core::session::OlderSide;
 pub use internet::provide_proxy;
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
+pub use leave_computer::{LeaveComputerError, LeaveComputerOutcome};
 pub use link_check::LinkCheck;
 pub use link_status::{AwayReason, LinkStatus};
 pub use origin::{

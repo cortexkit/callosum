@@ -637,6 +637,310 @@ async fn check_restart_declared_routes(class: DeviceClass) {
 }
 
 #[tokio::test]
+async fn a_phone_and_app_declaration_does_not_grant_the_paired_host() {
+    use crate::subc::{
+        ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
+    };
+    for (class, proof, allowed) in [
+        (DeviceClass::Computer, false, false),
+        (DeviceClass::App, false, true),
+        (DeviceClass::Phone, false, false),
+        (DeviceClass::Phone, true, true),
+        (DeviceClass::Sim, true, false),
+    ] {
+        let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+        let exposure = [ExposeEntry::Operation {
+            module: "quota".into(),
+            operation: "usage.get".into(),
+        }];
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+        let (mut session, _events, _dispatch, _link) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+        roster.device_class = Some(class);
+        harness
+            .store
+            .roster_commit(harness.peer_public, roster.clone())
+            .unwrap();
+        assert!(harness.admission.publish_roster_entry(roster));
+        session.release_build = harness
+            .admission
+            .session_release_build(session.admission_generation);
+        session.release_build.store(proof, Ordering::Release);
+        session
+            .shared
+            .sharing
+            .register(&harness.store, harness.peer_public, &harness.admission)
+            .unwrap();
+        let mut local = sender_local_catalog(
+            1,
+            vec![sender_local_module(
+                "quota".into(),
+                vec![],
+                vec!["usage.get".into(), "usage.reset".into()],
+            )],
+        );
+        Arc::make_mut(&mut local.phone_declarations).insert(
+            "quota".into(),
+            ModulePhoneDeclaration {
+                management_descriptions: Default::default(),
+                unread: false,
+                operations: [(
+                    (PhoneOperationSurface::Management, "usage.reset".into()),
+                    PhoneOperation {
+                        audiences: [PhoneAudience::Phone, PhoneAudience::App].into(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                module_name: "Quota".into(),
+                incarnation: Some("daemon".into()),
+                spawn: Some(7),
+                effective_digest: Some("effective".into()),
+            },
+        );
+        publish_catalog_if_changed(&session.shared, local.clone())
+            .await
+            .unwrap();
+        session.send_snapshot(&local, &mut None).await;
+        let (_, catalog) = catalog_frame(harness.next_peer_catalog_frame().await);
+        let names = management_operation_names(&catalog);
+        assert!(names.contains(&"usage.get"));
+        assert_eq!(
+            names.contains(&"usage.reset"),
+            allowed,
+            "{class:?} proof={proof}"
+        );
+        harness.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn phone_and_app_management_declaration_gates_dispatch() {
+    use fed_core::catalog::WireOpKind;
+    use serde_json::json;
+    use subc_protocol::manifest::{
+        Concurrency, ManagementOperation, ManagementOperationKind, OperationDelivery, ProviderRole,
+    };
+
+    let mut entry = subc_control::CatalogEntry::new(
+        "quota",
+        vec![ProviderRole::ManagementSurface {
+            operations: [
+                ("usage.reset", ManagementOperationKind::Mutate),
+                ("usage.watch", ManagementOperationKind::Query),
+            ]
+            .into_iter()
+            .map(|(name, kind)| ManagementOperation {
+                name: name.into(),
+                kind,
+                description: None,
+            })
+            .collect(),
+            config_schema: json!({}),
+            observability: vec![],
+            identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
+        }],
+        vec![],
+    );
+    entry
+        .operation_delivery
+        .insert("usage.watch".into(), OperationDelivery::Watch);
+    entry.effective_declarations = Some(
+        serde_json::from_value(json!({
+            "callosum": {"version": 1, "phone_operations": [
+                {"surface": "management", "name": "usage.reset", "audience": ["phone", "app"]},
+                {"surface": "management", "name": "usage.watch", "audience": ["phone", "app"]}
+            ]}
+        }))
+        .unwrap(),
+    );
+
+    check_phone_app_management_dispatch(
+        entry,
+        &[
+            ("usage.reset", WireOpKind::Mutate, false),
+            ("usage.watch", WireOpKind::Query, true),
+        ],
+    )
+    .await;
+}
+
+async fn check_phone_app_management_dispatch(
+    mut entry: subc_control::CatalogEntry,
+    operations: &[(&str, fed_core::catalog::WireOpKind, bool)],
+) {
+    use crate::{
+        subc::{tests::phone_catalog_script_modules, PhoneAudience, PhoneOperationSurface},
+        subscription::test_support::ScriptedRoutes,
+    };
+    use fed_core::catalog::WireOpKind;
+    use serde_json::json;
+
+    entry.nonce_verified = true;
+    entry.incarnation = Some("daemon-incarnation".into());
+    entry.spawn = Some(7);
+    entry.effective_declarations_digest = Some("b".repeat(64));
+    let module = entry.module_id.clone();
+    let mut plain = entry.clone();
+    plain.effective_declarations = None;
+    // The daemon returns effective declarations only for a module-filtered read.
+    let (catalog, server, reads, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![plain], Duration::ZERO),
+        (Some(&module), 1, vec![entry], Duration::ZERO),
+    ])
+    .await;
+    let local = catalog.list().await.unwrap();
+    server.await.unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    let declared = &local.phone_declarations[&module].operations;
+    assert_eq!(declared.len(), operations.len());
+    let local_module = local
+        .modules
+        .iter()
+        .find(|item| item.module_id == module)
+        .unwrap();
+    for (name, kind, is_watch) in operations {
+        assert_eq!(
+            declared[&(PhoneOperationSurface::Management, (*name).into())].audiences,
+            [PhoneAudience::Phone, PhoneAudience::App].into()
+        );
+        let operation = local_module
+            .management
+            .as_ref()
+            .unwrap()
+            .operations
+            .iter()
+            .find(|operation| operation.name == *name)
+            .unwrap();
+        assert_eq!(operation.kind, *kind, "{name}");
+        assert_eq!(local_module.is_watch_operation(name), *is_watch, "{name}");
+    }
+
+    for (class, proof, allowed) in [
+        (DeviceClass::Computer, false, false),
+        (DeviceClass::Sim, true, false),
+        (DeviceClass::Phone, false, false),
+        (DeviceClass::App, false, true),
+        (DeviceClass::Phone, true, true),
+    ] {
+        let mut harness = Harness::new(&[
+            FEATURE_EFFECTS_V1,
+            FEATURE_MGMT_V1,
+            fed_core::session::FEATURE_SUBSCRIBE_V1,
+        ])
+        .await;
+        let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+        roster.device_class = Some(class);
+        let roster = harness.commit_access_fixture_roster(roster);
+        assert!(harness.admission.publish_roster_entry(roster));
+        let client = CatalogClient::new(&harness.root.join("unused-connection.json"));
+        let (mut session, events, dispatch, _) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &[], client);
+        session.release_build = harness
+            .admission
+            .session_release_build(session.admission_generation);
+        session.release_build.store(proof, Ordering::Release);
+        dispatch.enable_scripted_target_pins();
+        dispatch.set_scripted_outcome(DispatchOutcome::Response {
+            body: br#"{"stub":true}"#.to_vec(),
+            binary: false,
+        });
+
+        publish_catalog_if_changed(&session.shared, local.clone())
+            .await
+            .unwrap();
+        harness.register_access_catalog(&session, &local);
+        let routes = ScriptedRoutes::new();
+        session.subscriptions = session_subscription_relay_with_routes(
+            &session.shared,
+            &session.peer,
+            &session.negotiated,
+            &session.handle,
+            &harness.admission,
+            session.admission_generation,
+            routes.clone(),
+        );
+        let authority = harness.admission.authority_snapshot();
+        let task = harness.spawn_production_session(session, events);
+
+        for (index, &(name, kind, is_watch)) in operations.iter().enumerate() {
+            let id = (index + 1) as u64;
+            let case = format!("{class:?} proof={proof}: {name}");
+            if is_watch {
+                if let Some(fence) =
+                    authority.declaration_fence(&module, CallSurfaceKind::Management, name)
+                {
+                    routes.expect_declaration_fence(fence.clone());
+                }
+                let before = routes.requests().len();
+                send_connector_frame(
+                    &mut harness,
+                    json!({"type":"subscribe", "id":id, "module":module, "op":name}),
+                    b"{}",
+                )
+                .await;
+                let expected = if allowed {
+                    FedHeader::Open { id }
+                } else {
+                    FedHeader::SubscriptionRefused {
+                        id,
+                        code: "fed_unknown_module".into(),
+                    }
+                };
+                assert_eq!(
+                    next_connector_frame(&mut harness).await.header,
+                    expected,
+                    "{case}"
+                );
+                assert_eq!(
+                    routes.requests().len() - before,
+                    usize::from(allowed),
+                    "{case}"
+                );
+            } else {
+                let before = dispatch.dispatched_calls();
+                let request = json!({"method":name, "params":{}});
+                let header = json!({
+                    "type": "call", "effect": {"incarnation": INC_B, "seq": id},
+                    "module": module, "surface": "management",
+                    "mutating": kind == WireOpKind::Mutate, "deadline_ms": 30_000
+                });
+                send_connector_frame(&mut harness, header, &serde_json::to_vec(&request).unwrap())
+                    .await;
+                if allowed {
+                    let result =
+                        connector_call_result(&mut harness, id, CallFrameKind::Response).await;
+                    assert_eq!(result, json!({"stub":true}), "{case}");
+                    assert_eq!(
+                        connector_json(&dispatch.dispatched_bodies()[before].0),
+                        request,
+                        "{case}"
+                    );
+                } else {
+                    let result =
+                        connector_call_result(&mut harness, id, CallFrameKind::Error).await;
+                    assert_eq!(result["code"], "fed_unknown_module", "{case}");
+                }
+                assert_eq!(
+                    dispatch.dispatched_calls() - before,
+                    usize::from(allowed),
+                    "{case}"
+                );
+            }
+        }
+
+        harness.handle.fence();
+        timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap();
+        harness.cleanup();
+    }
+}
+
+#[tokio::test]
 async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     use crate::subc::{
         ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,

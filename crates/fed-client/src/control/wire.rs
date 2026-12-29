@@ -50,13 +50,15 @@ pub struct AuthenticatedSignedPayload {
     pub payload: SignedPayload,
     pub dropped_registry_rows: Vec<RegistryRow>,
     pub is_snapshot: bool,
+    pub removal_self: Option<bool>,
 }
 
 pub fn authenticate_signed_payload<P>(
     pin: &AccountSigningKeyPin,
     state: &mut SessionState,
-    raw: RawSignedEnvelope,
+    mut raw: RawSignedEnvelope,
     bytes: &[u8],
+    accepts_tombstone_self: bool,
     parse_payload: P,
 ) -> Result<Option<AuthenticatedSignedPayload>, ControlError>
 where
@@ -82,6 +84,26 @@ where
         return Ok(None);
     }
     let notice = UnreadableNotice::possible(&raw.payload);
+    // The strict envelope parser has already rejected duplicate keys, and
+    // the signature above covered `self`. Remove only this negotiated field
+    // before applying the existing strict tombstone schema to the rest.
+    let removal_self = if accepts_tombstone_self && raw.payload["type"] == "tombstone" {
+        match raw
+            .payload
+            .as_object_mut()
+            .and_then(|object| object.remove("self"))
+        {
+            None => None,
+            Some(Value::Bool(value)) => Some(value),
+            Some(_) => {
+                return Err(ControlError::SignedPayloadParse(MessageError::Validation(
+                    "tombstone self must be a boolean".into(),
+                )))
+            }
+        }
+    } else {
+        None
+    };
     match (parse_payload(raw.payload), notice) {
         (
             Ok(ParsedSignedPayload {
@@ -93,6 +115,7 @@ where
             payload,
             dropped_registry_rows,
             is_snapshot,
+            removal_self,
         })),
         // Like the join notice above: without a receipt the service sends the
         // notice again on every new session, so ending this one would keep the

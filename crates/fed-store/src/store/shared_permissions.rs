@@ -281,14 +281,15 @@ fn connected_hub(
     conn: &rusqlite::Connection,
     connected: Option<&str>,
 ) -> rusqlite::Result<ConnectedHub> {
-    let (Some(connected), Some(hub)) = (connected, super::hub::read(conn)?) else {
+    let (Some(connected), Some(own)) = (connected, own_key(conn)?) else {
         return Ok(ConnectedHub::Unknown);
     };
-    let own = own_key(conn)?.map(|key| key.fingerprint());
-    let is_chosen = hub.pin.is_some_and(|pin| pin.spki_sha256 == connected);
-    Ok(match (own, hub.choice.fingerprint) {
-        (Some(own), Some(chosen)) if is_chosen && own == chosen => ConnectedHub::Own,
-        (Some(_), Some(_)) if is_chosen => ConnectedHub::Another,
+    let own = own.fingerprint();
+    let role = super::hub_local::read_effective(conn, || Ok(own.clone()))?;
+    let is_chosen = role.pin().is_some_and(|pin| pin.spki_sha256 == connected);
+    Ok(match role.fingerprint() {
+        Some(chosen) if is_chosen && own == chosen => ConnectedHub::Own,
+        Some(_) if is_chosen => ConnectedHub::Another,
         _ => ConnectedHub::Unknown,
     })
 }
@@ -500,8 +501,11 @@ impl FedStore {
     /// other computer is paired here, or shared permissions don't count here at the moment.
     pub fn hub_for_shared_permissions(&self) -> Result<Option<HubOwner>, StoreError> {
         self.store.with_read(|conn| {
-            let Some(chosen) = super::hub::read(conn)?.and_then(|hub| hub.choice.fingerprint)
-            else {
+            let own = own_key(conn)?.map(|key| key.fingerprint());
+            let role = super::hub_local::read_effective(conn, || {
+                own.clone().ok_or(rusqlite::Error::QueryReturnedNoRows)
+            })?;
+            let Some(chosen) = role.fingerprint() else {
                 return Ok(None);
             };
             if is_outside(conn)? {
@@ -517,7 +521,7 @@ impl FedStore {
             if others.peek().is_none() {
                 return Ok(None);
             }
-            if own_key(conn)?.is_some_and(|own| own.fingerprint() == chosen) {
+            if own.as_deref() == Some(chosen) {
                 return Ok(Some(HubOwner::ThisComputer));
             }
             Ok(others

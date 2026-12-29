@@ -163,7 +163,9 @@ struct Step {
     bearer: Option<&'static str>,
     status: u16,
     body: Value,
+    raw_body: Option<String>,
     retry: Option<u64>,
+    last_approver: Option<String>,
     check: Option<RequestCheck>,
     disconnect: bool,
 }
@@ -178,7 +180,9 @@ impl Step {
             bearer: Some("enrollment-secret"),
             status: 200,
             body: serde_json::to_value(body).unwrap(),
+            raw_body: None,
             retry: None,
+            last_approver: None,
             check: None,
             disconnect: false,
         }
@@ -202,6 +206,10 @@ impl Step {
     }
     fn retry(mut self, retry: u64) -> Self {
         self.retry = Some(retry);
+        self
+    }
+    fn last_approver(mut self, value: &str) -> Self {
+        self.last_approver = Some(value.to_owned());
         self
     }
 }
@@ -294,12 +302,18 @@ impl Server {
                 if step.disconnect {
                     continue;
                 }
-                let body = serde_json::to_string(&step.body).unwrap();
+                let body = step
+                    .raw_body
+                    .unwrap_or_else(|| serde_json::to_string(&step.body).unwrap());
                 let retry = step
                     .retry
                     .map(|n| format!("Retry-After: {n}\r\n"))
                     .unwrap_or_default();
-                write!(stream, "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{retry}\r\n{body}", step.status, body.len()).unwrap();
+                let last_approver = step
+                    .last_approver
+                    .map(|value| format!("CK-Last-Approver: {value}\r\n"))
+                    .unwrap_or_default();
+                write!(stream, "HTTP/1.1 {} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{retry}{last_approver}\r\n{body}", step.status, body.len()).unwrap();
             }
             assert!(
                 steps.is_empty(),
@@ -729,13 +743,22 @@ fn signature_check(
     transcript: &str,
     field: &'static str,
 ) -> impl FnOnce(&Request) + Send + 'static {
+    signature_check_for(device, transcript, field, CHALLENGE)
+}
+
+fn signature_check_for(
+    device: &DeviceKeypair,
+    transcript: &str,
+    field: &'static str,
+    challenge_id: &'static str,
+) -> impl FnOnce(&Request) + Send + 'static {
     let key: [u8; 32] = hex::decode(device.require_cloud_signing_key().unwrap().public_key_hex())
         .unwrap()
         .try_into()
         .unwrap();
     let transcript = transcript.to_string();
     move |r| {
-        assert_eq!(r.body["challenge_id"], CHALLENGE);
+        assert_eq!(r.body["challenge_id"], challenge_id);
         let sig =
             Signature::from_slice(&hex::decode(r.body[field].as_str().unwrap()).unwrap()).unwrap();
         VerifyingKey::from_bytes(&key)
@@ -1597,7 +1620,8 @@ fn a_repeated_removal_of_this_computer_isnt_called_refused() {
         &Http::new(&server.url).unwrap(),
         &device,
         ACCOUNT,
-        Cursor::new(v.validate().unwrap()),
+        &confirmed_removal_target(&v),
+        false,
     );
     assert!(matches!(result, Err(Failure::Unconfirmed)), "{result:?}");
     assert_eq!(server.finish(), 3);
@@ -1784,6 +1808,14 @@ fn removal(target: &DeviceKeypair, state: &str) -> RemovalView {
         automatic_hold: v.automatic_hold,
         owner_fenced: false,
         external_cleanup_pending: false,
+    }
+}
+
+fn confirmed_removal_target(own: &RemovalView) -> ConfirmedTarget {
+    ConfirmedTarget {
+        id: own.target_device_id.clone(),
+        ed25519: own.ed25519_pubkey_hex.clone(),
+        fingerprint: own.target_approval_fingerprint.clone(),
     }
 }
 
@@ -1975,6 +2007,82 @@ fn legacy_removal_cancel_checks_code_confirmation_and_the_current_sign_in() {
 }
 
 #[test]
+fn self_challenge_replays_the_connected_computer_last_approver_recording() {
+    let recordings: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/removals-other-v1.1/routes.json"
+    ))
+    .unwrap();
+    let sample = recordings["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "last approver: connected computer self challenge")
+        .unwrap();
+
+    let request = &sample["request"];
+    assert_eq!(request["method"], "POST");
+    assert!(request["headers"].get("Authorization").is_none());
+    let request_body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    let account = request_body["account"].as_str().unwrap();
+    let reply = &sample["reply"];
+    let reply_body = reply["body"].as_str().unwrap();
+    let recorded_warning = reply["headers"]["ck-last-approver"].as_str().unwrap();
+    let challenge: RemovalChallenge = serde_json::from_str(reply_body).unwrap();
+    let target = ConfirmedTarget {
+        id: request_body["target_device_id"].as_str().unwrap().into(),
+        ed25519: challenge.ed25519_pubkey_hex,
+        fingerprint: challenge.target_approval_fingerprint,
+    };
+
+    // The loopback server supplies HTTP framing, not the worker's proxy or
+    // cache headers. The challenge body and public keys are replayed unchanged.
+    let replay = |body: &str, warning| {
+        let expected = request_body.clone();
+        let mut step = Step::post(request["path"].as_str().unwrap(), Value::Null)
+            .bearer(None)
+            .check(move |request| assert_eq!(request.body, expected));
+        step.status = reply["status"].as_u64().unwrap().try_into().unwrap();
+        step.raw_body = Some(body.to_owned());
+        match warning {
+            Some(value) => step.last_approver(value),
+            None => step,
+        }
+    };
+
+    // Only the first row is the recorded warning. The other rows change only
+    // the header; the final refusal instead changes only the transcript.
+    let warnings = [
+        (Some(recorded_warning), true),
+        (None, false),
+        (Some("false"), false),
+        (Some("True"), false),
+        (Some("1"), false),
+        (Some(""), false),
+        (Some("true, false"), false),
+    ];
+    let invalid = reply_body.replacen(&challenge.transcript, "wrong transcript", 1);
+    let server = Server::new(
+        warnings
+            .iter()
+            .map(|&(header, _)| replay(reply_body, header))
+            .chain(std::iter::once(replay(&invalid, Some(recorded_warning))))
+            .collect(),
+    );
+    let http = Http::new(&server.url).unwrap();
+    for (header, expected) in warnings {
+        let (id, transcript, warns) = check_self_challenge(&http, account, &target).unwrap();
+        assert_eq!(id, challenge.challenge_id);
+        assert_eq!(transcript.as_str(), challenge.transcript);
+        assert_eq!(warns, expected, "CK-Last-Approver: {header:?}");
+    }
+    assert!(matches!(
+        check_self_challenge(&http, account, &target),
+        Err(Failure::Invalid(message)) if message == "challenge or view context does not match the requested card"
+    ));
+    assert_eq!(server.finish(), warnings.len() + 1);
+}
+
+#[test]
 fn self_revoke_is_bearer_free_and_signature_verified() {
     let device = DeviceKeypair::generate().unwrap();
     let v = removal(&device, "pending");
@@ -1985,7 +2093,8 @@ fn self_revoke_is_bearer_free_and_signature_verified() {
         &Http::new(&server.url).unwrap(),
         &device,
         ACCOUNT,
-        Cursor::new(v.validate().unwrap()),
+        &confirmed_removal_target(&v),
+        false,
     )
     .unwrap()
     .unwrap();
@@ -3116,6 +3225,18 @@ mod join_flow {
                 serde_json::from_str(vectors[index]["stdout"].as_str().unwrap()).unwrap();
             assert_eq!(reply, sample);
         }
+        // The old join_status used the same empty-parameter decoder as join_copy.
+        let (code, refusal) = call(&h, COPY, json!({"with_waiting_date": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(code, REFUSED);
+        assert_eq!(
+            refusal,
+            json!({
+                "message": "invalid join parameters: unknown field `with_waiting_date`, there are no fields",
+                "detail": {"reason": "invalid_request"},
+            })
+        );
     }
 
     async fn call(h: &Harness, operation: &str, params: Value) -> Result<Value, (String, Value)> {
@@ -3330,6 +3451,12 @@ mod join_flow {
             call(&h, STATUS, json!({})).await.unwrap(),
             json!({"state":"none"})
         );
+        assert_eq!(
+            call(&h, STATUS, json!({"with_waiting_date": true}))
+                .await
+                .unwrap(),
+            json!({"state":"none"})
+        );
         let material = call(&h, MATERIAL, material_params()).await.unwrap();
         call(
             &h,
@@ -3353,7 +3480,9 @@ mod join_flow {
         tokio::time::advance(std::time::Duration::from_secs(90)).await;
         tokio::time::resume();
         assert_eq!(
-            call(&h, STATUS, json!({})).await.unwrap(),
+            call(&h, STATUS, json!({"with_waiting_date": true}))
+                .await
+                .unwrap(),
             json!({"state":"active","enrollment_id":ID,"account":ACCOUNT})
         );
         assert_eq!(
@@ -3878,10 +4007,12 @@ mod join_flow {
         let machine = ed25519_hex(6);
         let h = harness("http://127.0.0.1:9", Some(machine.clone()));
         seed_pending(&h, &machine);
-        assert_eq!(
-            call(&h, STATUS, json!({})).await.unwrap_err().0,
-            "fed_target_unavailable"
-        );
+        for params in [json!({}), json!({"with_waiting_date": true})] {
+            assert_eq!(
+                call(&h, STATUS, params).await.unwrap_err().0,
+                "fed_target_unavailable"
+            );
+        }
     }
 
     /// A join that was cancelled on another device is still saved here until somebody asks. It
@@ -3982,15 +4113,121 @@ mod join_flow {
             seed_pending(&h, &machine);
             for _ in 0..2 {
                 assert_eq!(
-                    call(&h, STATUS, json!({})).await.unwrap(),
-                    json!({"state":"pending", "enrollment_id": ID})
+                    call(&h, STATUS, json!({"with_waiting_date": true}))
+                        .await
+                        .unwrap(),
+                    json!({"state":"pending", "enrollment_id": ID, "activate_after_ms": "172801000"})
                 );
             }
+            assert_eq!(
+                call(&h, STATUS, json!({})).await.unwrap(),
+                json!({"state":"pending", "enrollment_id": ID})
+            );
             tokio::time::pause();
             tokio::time::advance(std::time::Duration::from_secs(600)).await;
             tokio::time::resume();
             assert_eq!(call(&h, STATUS, json!({})).await.unwrap_err().0, REFUSED);
             assert_eq!(server.finish(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn join_status_waiting_date_samples_follow_the_latest_view() {
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let pending = pair_view(&device, &machine, "pending");
+        let revised = |date: &str| {
+            let mut revised = pending.clone();
+            // A date can change without a state transition or a version bump.
+            revised.activate_after_ms = date.into();
+            status(&revised)
+        };
+        let mut missing = status(&pending);
+        missing["enrollment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("activate_after_ms");
+        let server = Server::new(vec![
+            Step::get(&path(""), status(&pending)),
+            Step::get(&path(""), revised("259201000")),
+            Step::get(&path(""), revised("86401000")),
+            Step::get(&path(""), missing),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine), device);
+        seed_enrollment(&h, pending);
+
+        let mut cases = Vec::new();
+        let with_date = json!({"with_waiting_date": true});
+        for (name, params, after_floor, date) in [
+            ("initial_date", with_date.clone(), false, Some("172801000")),
+            ("legacy_pending", json!({}), false, None),
+            (
+                "date_moves_later",
+                with_date.clone(),
+                true,
+                Some("259201000"),
+            ),
+            (
+                "saved_date_during_floor",
+                with_date.clone(),
+                false,
+                Some("259201000"),
+            ),
+            (
+                "date_moves_earlier",
+                with_date.clone(),
+                true,
+                Some("86401000"),
+            ),
+        ] {
+            if after_floor {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(90)).await;
+                tokio::time::resume();
+            }
+            let reply = call(&h, STATUS, params.clone()).await.unwrap();
+            let mut expected = json!({"state":"pending", "enrollment_id": ID});
+            if let Some(date) = date {
+                expected["activate_after_ms"] = json!(date);
+            }
+            assert_eq!(reply, expected, "{name}");
+            cases.push(json!({"name": name, "request": {"method": STATUS, "params": params}, "reply": reply}));
+        }
+        assert_eq!(
+            call(&h, STATUS, json!({"with_waiting_date": false}))
+                .await
+                .unwrap(),
+            json!({"state":"pending", "enrollment_id": ID})
+        );
+        for bad in [
+            json!({"with_waiting_date": "true"}),
+            json!({"with_waiting_date": true, "unexpected": true}),
+        ] {
+            let (code, error) = call(&h, STATUS, bad).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(error["detail"], json!({"reason": "invalid_request"}));
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::time::resume();
+        let (code, error) = call(&h, STATUS, with_date.clone()).await.unwrap_err();
+        assert_eq!(code, "fed_target_unavailable");
+        cases.push(json!({"name": "missing_cloud_date", "request": {"method": STATUS, "params": with_date}, "error": {"code": code, "message": error["message"]}}));
+        assert_eq!(server.finish(), 4);
+
+        let bytes = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({"cases": cases})).unwrap()
+        );
+        if let Some(output) = std::env::var_os("JOIN_WAITING_DATE_VECTOR_OUTPUT") {
+            let output = PathBuf::from(output);
+            fs::create_dir_all(&output).unwrap();
+            fs::write(output.join("cases.json"), bytes).unwrap();
+        } else {
+            let published = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/join-waiting-date-v1/cases.json");
+            assert_eq!(fs::read_to_string(published).unwrap(), bytes);
         }
     }
 
@@ -4643,12 +4880,226 @@ mod join_flow {
         fn own_removal_params(own: &RemovalView) -> Value {
             json!({
                 "target": own.target_device_id,
-                "confirmed": {
-                    "id": own.target_device_id, "ed25519": own.ed25519_pubkey_hex,
-                    "fingerprint": own.target_approval_fingerprint,
-                },
+                "confirmed": confirmed_removal_target(own),
                 "code": own.validate().unwrap(),
             })
+        }
+
+        #[tokio::test]
+        async fn self_removal_preview_requires_a_valid_own_challenge_and_never_signs() {
+            use crate::secret_ops::SELF_REMOVAL_PREVIEW;
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let mut own = removal(&device, "pending");
+            // This preview test needs a local sign-in, so use generated keys
+            // and a synthetic transcript. The IDs and nonce come from the
+            // `last approver: phone self challenge` recording in removals-other-v1.1.
+            own.account = "01K00000000000000000000D01".into();
+            own.removal_id = "01R0JWVT4007Z3CM3Y0VGWHP77".into();
+            let mut challenge = d_challenge(&own, &device, "authorize");
+            challenge.challenge_id = "01R0JWVT402GFTAZHNMJQTGES6".into();
+            challenge.nonce = "Rzislha7OFft2cgBLRXBULp7G876Jz9G6mVxECOhSHY".into();
+            challenge.expires_at_ms = "1924779900000".into();
+            challenge.lifecycle_generation = "1".into();
+            let (account, id) = (&own.account, &own.target_device_id);
+            challenge.transcript = format!(
+                "ck-device-removal-authorize-v1|account.cortexkit.io|{account}|1|{}|1|revoke|rendezvous|{id}|1|{}|rendezvous|{id}|1|-|{}|{}|{}",
+                own.removal_id, own.target_approval_fingerprint, challenge.challenge_id, challenge.nonce, challenge.expires_at_ms,
+            );
+            let mut invalid = challenge.clone();
+            invalid.transcript.push('!');
+            let check = {
+                let expected = json!({"account":account,"target_roster":"rendezvous","target_device_id":id,"actor_key_id":"-","kind":"revoke"});
+                move |request: &Request| assert_eq!(request.body, expected)
+            };
+            let preview = |c: &RemovalChallenge| {
+                Step::post("/v1/device/removals/self/challenge", c).bearer(None)
+            };
+            let server = Server::new(vec![
+                preview(&challenge).last_approver("true").check(check),
+                preview(&challenge),
+                preview(&challenge).last_approver("false"),
+                preview(&invalid).last_approver("true"),
+                preview(&challenge)
+                    .last_approver("true")
+                    .refusal(409, "challenge_expired"),
+                preview(&challenge).last_approver("true"),
+            ]);
+            let h = harness_with_device(&server.url, None, device);
+            sign_in(&h, token(&h.device, account, TOKEN_ID));
+            let target = json!(confirmed_removal_target(&own));
+            let unauthorized = crate::secret_ops::handle(
+                Some(Arc::clone(&h.context)),
+                SELF_REMOVAL_PREVIEW,
+                None,
+                json!({"params":target}),
+            )
+            .await;
+            assert!(
+                matches!(unauthorized, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
+            );
+            let mut other = target.clone();
+            other["id"] = json!("0".repeat(64));
+            let (code, error) = call(&h, SELF_REMOVAL_PREVIEW, other).await.unwrap_err();
+            assert_eq!(code, "fed_operation_failed");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("exact public keys"));
+            for warns in [true, false, false] {
+                assert_eq!(
+                    call(&h, SELF_REMOVAL_PREVIEW, target.clone())
+                        .await
+                        .unwrap(),
+                    json!({"account":account,"target":target,"last_approver_warning":warns}),
+                );
+            }
+            for message in [
+                "context does not match the requested card",
+                "challenge_expired",
+            ] {
+                let (code, error) = call(&h, SELF_REMOVAL_PREVIEW, target.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(code, "fed_operation_failed");
+                assert!(
+                    error["message"].as_str().unwrap().contains(message),
+                    "{error}"
+                );
+            }
+            let (code, error) = call(&h, crate::secret_ops::REMOVE, own_removal_params(&own))
+                .await
+                .unwrap_err();
+            assert_eq!(code, "fed_operation_failed");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("last-approver warning needs confirmation"));
+            assert_eq!(server.finish(), 6);
+        }
+
+        #[tokio::test]
+        async fn self_removal_stale_retry_only_signs_with_the_warning_acknowledged() {
+            use crate::secret_ops::REMOVE;
+            const FRESH: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let own = removal(&device, "pending");
+            let first = d_challenge(&own, &device, "authorize");
+            let mut fresh = first.clone();
+            fresh.challenge_id = FRESH.into();
+            fresh.transcript = first.transcript.replace(CHALLENGE, FRESH);
+            let challenge = |c: &RemovalChallenge| {
+                Step::post("/v1/device/removals/self/challenge", c).bearer(None)
+            };
+            for acknowledged in [false, true] {
+                let mut initial = challenge(&first);
+                if acknowledged {
+                    initial = initial.last_approver("true");
+                }
+                let mut steps = vec![
+                    initial,
+                    Step::post("/v1/device/removals/self", Value::Null)
+                        .bearer(None)
+                        .check(signature_check(&device, &first.transcript, "signature"))
+                        .refusal(409, "challenge_expired"),
+                    challenge(&fresh).last_approver("true"),
+                ];
+                if acknowledged {
+                    steps.push(
+                        Step::post(
+                            "/v1/device/removals/self",
+                            json!({"removal":removal(&device,"removed")}),
+                        )
+                        .bearer(None)
+                        .check(signature_check_for(
+                            &device,
+                            &fresh.transcript,
+                            "signature",
+                            FRESH,
+                        )),
+                    );
+                }
+                let server = Server::new(steps);
+                let h = harness_with_device(&server.url, None, Arc::clone(&device));
+                sign_in(&h, token(&device, ACCOUNT, TOKEN_ID));
+                let mut params = own_removal_params(&own);
+                params["self_removal_preview_account"] = json!(ACCOUNT);
+                if acknowledged {
+                    params["acknowledged_last_approver_account"] = json!(ACCOUNT);
+                }
+                let reply = call(&h, REMOVE, params).await;
+                if acknowledged {
+                    assert_eq!(reply.unwrap()["state"], "removed");
+                    assert_eq!(server.finish(), 4);
+                } else {
+                    let (code, error) = reply.unwrap_err();
+                    assert_eq!(code, "fed_operation_failed");
+                    assert!(error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("last-approver warning needs confirmation"));
+                    assert!(error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Run the remove command again"));
+                    assert_eq!(signed_out(&h), None);
+                    assert_eq!(server.finish(), 3);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn self_removal_refuses_changed_preview_account_and_unbound_acknowledgment() {
+            use crate::secret_ops::{REMOVE, SELF_REMOVAL_PREVIEW};
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let own = removal(&device, "pending");
+            let challenge = d_challenge(&own, &device, "authorize");
+            let server = Server::new(vec![Step::post(
+                "/v1/device/removals/self/challenge",
+                &challenge,
+            )
+            .bearer(None)]);
+            let h = harness_with_device(&server.url, None, device);
+            sign_in(&h, token(&h.device, ACCOUNT, TOKEN_ID));
+            let preview = call(
+                &h,
+                SELF_REMOVAL_PREVIEW,
+                json!(confirmed_removal_target(&own)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(preview["last_approver_warning"], false);
+
+            let mut params = own_removal_params(&own);
+            params["acknowledged_last_approver_account"] = json!(ACCOUNT);
+            let (code, error) = call(&h, REMOVE, params.clone()).await.unwrap_err();
+            assert_eq!(code, "fed_bad_request");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("Run the remove command again"));
+
+            params["self_removal_preview_account"] = preview["account"].clone();
+            let mut other = params.clone();
+            other["target"] = json!(DeviceKeypair::generate().unwrap().public().to_hex());
+            let (code, error) = call(&h, REMOVE, other).await.unwrap_err();
+            assert_eq!(code, "fed_bad_request");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("only self-removal can use a self-removal preview"));
+
+            params
+                .as_object_mut()
+                .unwrap()
+                .remove("acknowledged_last_approver_account");
+            sign_in(&h, token(&h.device, "01K00000000000000000000D01", TOKEN_ID));
+            let (code, error) = call(&h, REMOVE, params).await.unwrap_err();
+            assert_eq!(code, "fed_operation_failed");
+            assert!(error["message"]
+                .as_str()
+                .unwrap()
+                .contains("account changed"));
+            assert_eq!(server.finish(), 1);
         }
 
         #[tokio::test]
@@ -4750,7 +5201,32 @@ mod join_flow {
                 let server = Server::new(steps);
                 let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
                 sign_in(&h, token);
+                let store = h.context.secrets.store();
+                store
+                    .record_machine_id(&subc_protocol::MachineId::from_bytes([0x11; 16]))
+                    .unwrap();
                 assert_eq!(remove_this_computer(&h).await["state"], "retiring");
+                assert!(store.rdv_tombstones(h.device.public()).unwrap().is_empty());
+                let request = json!({"method":crate::computers_read::OPERATION,"params":{}});
+                let engram = Principal::Reserved {
+                    module_id: "engram".into(),
+                };
+                let reply = crate::computers_read::handle_value(
+                    store,
+                    Some(&h.device),
+                    Some(&engram),
+                    &request,
+                    |_| None,
+                    None,
+                )
+                .await;
+                let subc_client_rs::HandlerOutcome::Response(bytes) = reply else {
+                    panic!("expected a computers_read reply: {reply:?}");
+                };
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&bytes).unwrap()["removed"],
+                    json!([])
+                );
                 assert_eq!(signed_out(&h), expected);
                 assert_eq!(h.context.secrets.token().is_ok(), !removed);
                 assert_eq!(server.finish(), 3);

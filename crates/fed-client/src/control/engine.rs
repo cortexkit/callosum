@@ -178,6 +178,11 @@ pub trait ControlHooks: Send + Sync {
         false
     }
 
+    /// Opt in to signed removal origin on this host's control connections.
+    fn accepts_tombstone_self(&self) -> bool {
+        false
+    }
+
     /// Announce `device-approval-v1` for this device, so that the service sends its
     /// approval, removal and account-merge notices to [`Self::notice`]. Without it they
     /// reach the person in other ways only.
@@ -787,6 +792,12 @@ impl<H: ControlHooks> ControlClient<'_, H> {
                 ControlError::Protocol(format!("bad websocket protocol header: {e}"))
             })?,
         );
+        if self.host.accepts_tombstone_self() {
+            request.headers_mut().append(
+                "ck-rendezvous-accept",
+                tokio_tungstenite::tungstenite::http::HeaderValue::from_static("tombstone-self-v1"),
+            );
+        }
         if let Some(copy) = &self.device_copy {
             request
                 .headers_mut()
@@ -1527,6 +1538,7 @@ where
                 state,
                 raw,
                 bytes,
+                context.client.host.accepts_tombstone_self(),
                 parse_control_signed_payload,
             )?
             else {
@@ -1536,6 +1548,7 @@ where
                 payload,
                 dropped_registry_rows,
                 is_snapshot,
+                removal_self,
             } = authenticated;
             log_dropped_registry_rows(&dropped_registry_rows, context.local_key());
             state.dropped_snapshot_peers = dropped_registry_rows
@@ -1564,6 +1577,7 @@ where
                 context.serving,
                 state,
                 payload,
+                removal_self,
             )
             .await?;
             if let Some(capabilities) = self_row_capabilities {
@@ -1795,6 +1809,7 @@ pub async fn handle_signed_payload<W, H: ControlHooks>(
     serving: bool,
     state: &mut SessionState,
     payload: SignedPayload,
+    removal_self: Option<bool>,
 ) -> Result<(), ControlError>
 where
     W: Sink<Message> + Unpin,
@@ -1995,7 +2010,7 @@ where
             host.apply_registry(
                 state.qr_binding.as_deref(),
                 local_key,
-                RegistryUpdate::verified(RegistryUpdateView::Tombstone(record)),
+                RegistryUpdate::verified_tombstone(record, removal_self),
             )
             .await?;
             if let Ok(peer) = PublicKey::from_hex(&tombstone.x25519_pubkey_hex) {

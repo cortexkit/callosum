@@ -76,6 +76,7 @@ async fn introduce(
         shown(computers[0]),
         shown(computers[1]),
     )
+    .and_then(|_| output.flush())
     .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))
 }
 

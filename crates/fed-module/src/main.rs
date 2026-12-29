@@ -40,6 +40,7 @@ use fed_module::rdv_control::{
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::device_access;
+use fed_module::runtime::hub_move;
 #[cfg(test)]
 use fed_module::runtime::PeerKeys;
 use fed_module::runtime::{
@@ -165,16 +166,13 @@ fn main() -> ExitCode {
     // subcommand accepts it and subc always passes it — so its presence is a
     // safe serve-vs-CLI discriminator.
     if is_probe("--causes") {
-        print!(
-            "{}",
-            fed_core::causes::CAUSES
-                .to_list_with_phrases(fed_core::phrases::PHRASES)
-                .to_json()
-        );
-        return ExitCode::SUCCESS;
+        let json = fed_core::causes::CAUSES
+            .to_list_with_phrases(fed_core::phrases::PHRASES)
+            .to_json();
+        return print_probe(Ok(json));
     }
     if is_probe("--manifest") {
-        return print_manifest_probe();
+        return print_probe(manifest_probe_output().map(|json| format!("{json}\n")));
     }
     if parse_subc_arg().is_none() {
         return cli::run_from_env();
@@ -431,6 +429,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // Guards may read and watch the status of records they issued.
         "fleet-record-status-guards/v1".into(),
         fed_module::hub::HUB_SET_AFTER_PAIRING_CAPABILITY.into(),
+        hub_move::CAPABILITY.into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
         // Whether this computer was replaced can be read and watched locally,
@@ -582,6 +581,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: hub_move::READ.into(),
+                    description: Some("Reads the recorded main computer and the reference that a change of it needs; direct caller only.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: hub_move::MOVE.into(),
+                    description: Some("Changes the main computer with operator confirmation while Fonso moves are held back; direct caller only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: PEER_KEYS_READ_OPERATION.to_string(),
                     description: Some("Returns each paired peer this device will name or seal to right now, with the machine id bound at pairing and the peer's public key record; local only, never served to a remote peer.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -640,6 +649,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     name: RENAME_OPERATION.to_string(),
                     description: Some("Renames this computer in the device registry; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: secret_ops::SELF_REMOVAL_PREVIEW.to_string(),
+                    description: Some("Checks whether removing this computer needs a last-approver warning; direct operator only.".into()),
+                    kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
                     name: secret_ops::REMOVE.to_string(),
@@ -1432,6 +1446,7 @@ async fn run_module(
     let _own_key_record_refresh =
         fed_module::runtime::spawn_own_key_record_refresh(Arc::clone(&shared));
     let hub_pin_refresh = fed_module::runtime::spawn_hub_pin_refresh(Arc::clone(&shared));
+    let hub_move_recovery = hub_move::spawn_hub_move_recovery(Arc::clone(&shared));
 
     let audit_retention_task = spawn_audit_retention_task(Arc::clone(&shared));
 
@@ -1693,6 +1708,7 @@ async fn run_module(
             ("catalog hub", catalog_hub_supervisor),
             ("audit retention", audit_retention_task),
             ("hub pin refresh", hub_pin_refresh),
+            ("main computer change recovery", hub_move_recovery),
             ("device removal publisher", device_removed_publisher),
             ("wake checks", wake_checks),
             ("copy report", copy_report),
@@ -2497,6 +2513,20 @@ impl ModuleHandler for FedModuleHandler {
                 };
                 fed_module::hub::set(runtime, caller.as_ref(), &request.value, handle, &ctx).await
             }
+            hub_move::READ | hub_move::MOVE => {
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                if request.method == hub_move::READ {
+                    hub_move::read(runtime, caller.as_ref(), &request.value).await
+                } else {
+                    let handle = self.state.module_handle.get();
+                    hub_move::handle(runtime, caller.as_ref(), &request.value, handle, &ctx).await
+                }
+            }
             SHARING_SET_OPERATION => {
                 let runtime = self
                     .state
@@ -3168,6 +3198,7 @@ impl ModuleHandler for FedModuleHandler {
             secret_ops::ENROLL
             | secret_ops::LOGIN
             | RENAME_OPERATION
+            | secret_ops::SELF_REMOVAL_PREVIEW
             | secret_ops::REMOVE
             | secret_ops::WITHDRAW
             | pair_join::MATERIAL
@@ -4026,17 +4057,15 @@ fn manifest_probe_output() -> Result<String, String> {
         .map_err(|error| format!("manifest serialization failed: {error}"))
 }
 
-/// Print the registration manifest on stdout and exit 0. Serialization cannot
-/// fail for a manifest the builder produced, but a failure still exits
-/// nonzero rather than printing nothing with success.
-fn print_manifest_probe() -> ExitCode {
-    match manifest_probe_output() {
-        Ok(json) => {
-            println!("{json}");
-            ExitCode::SUCCESS
-        }
+/// A probe succeeds only if its whole machine-readable document was delivered.
+fn print_probe(document: Result<String, String>) -> ExitCode {
+    match document.and_then(|json| {
+        cortexkit_cli_output::write_all(json.as_bytes())
+            .map_err(|error| format!("output failed: {error}"))
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ck-callosum: {error}");
+            cortexkit_cli_output::errln!("ck-callosum: {error}");
             ExitCode::FAILURE
         }
     }
@@ -4507,6 +4536,7 @@ mod tests {
             "fleet-computers-read/v1",
             "fleet-record-status-guards/v1",
             "hub-set-after-pairing/v1",
+            "hub-move/v1",
             "presence-request/v1",
             "presence-request-any/v1",
             "replacement/v1",
@@ -4593,6 +4623,7 @@ mod tests {
             (REMOTE_PROVIDERS_WATCH_OPERATION, WATCH),
             (secret_ops::ENROLL, "mutate"),
             (secret_ops::LOGIN, "mutate"),
+            (secret_ops::SELF_REMOVAL_PREVIEW, "query"),
             (secret_ops::REMOVE, "mutate"),
             (secret_ops::REMOVAL_CANCEL, "mutate"),
             (secret_ops::WITHDRAW, "mutate"),

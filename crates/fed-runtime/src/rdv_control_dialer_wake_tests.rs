@@ -29,17 +29,20 @@ impl Waiting {
             }
         };
         base.store.roster_commit(peer, verified()).unwrap();
-        let mut waiting = Self::start(root, &base, peer);
+        let (mut waiting, peers) = Self::prepare(root, &base, peer);
+        // The first row can be read from disk before its offline notice reaches
+        // the dialer. Start it with the list already delivered so every request
+        // in the offline interval really was made after the notice.
         waiting.list(online).await;
-        // The dialer can read the new row before the notice about it, and then
-        // starts its first dial again. The paused clock moves on only when it has
-        // done so; `asks` skips the request of the dial that was given up.
+        for peer in peers {
+            waiting.runtime.spawn_peer_runtime(peer);
+        }
         sleep(Duration::from_millis(1)).await;
         waiting
     }
 
     /// Start a computer with the keys and the store of `before`.
-    fn start(root: PathBuf, before: &Shared, peer: PublicKey) -> Self {
+    fn prepare(root: PathBuf, before: &Shared, peer: PublicKey) -> (Self, Vec<crate::runtime::PeerRuntime>) {
         let (relay, requests) = crate::rdv_relay::relay_control_channel();
         let profile = serde_json::json!({
             "device_key_path": "/tmp/fed-rdv-control.key",
@@ -62,10 +65,7 @@ impl Waiting {
         // Signed in; without that, the dialer leaves the relay out.
         shared.health.set_rendezvous(RendezvousHealth::Connected);
         let (peers, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
-        for peer in peers {
-            runtime.spawn_peer_runtime(peer);
-        }
-        Self {
+        (Self {
             root,
             shared,
             runtime,
@@ -74,12 +74,16 @@ impl Waiting {
             seq: 0,
             peer,
             requests,
-        }
+        }, peers)
     }
 
     fn restart(self) -> Self {
         self.shared.shutdown.cancel();
-        Self::start(self.root, &self.shared, self.peer)
+        let (waiting, peers) = Self::prepare(self.root, &self.shared, self.peer);
+        for peer in peers {
+            waiting.runtime.spawn_peer_runtime(peer);
+        }
+        waiting
     }
 
     async fn deliver(&mut self, payload: impl FnOnce(DecimalString) -> SignedPayload) {

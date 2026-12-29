@@ -203,20 +203,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     if args.first().is_some_and(|action| action == "set-profile") {
         return set_profile(&args[1..], &mut std::io::stdout().lock());
     }
-    run_command(args, parse_remote)?;
-    if args == [OsString::from("devices")] {
-        let store = require_device_store(None)?;
-        let configuration =
-            crate::store::device_configuration_cli_read(&store).map_err(device_store_error)?;
-        for class in ["phone", "app"] {
-            let group = configuration
-                .remote_pair_groups
-                .get(class)
-                .map_or("not set", String::as_str);
-            println!("{class} permission group: {group}");
-        }
-    }
-    Ok(())
+    run_command(args, parse_remote)
 }
 
 fn set_profile(args: &[OsString], output: &mut impl std::io::Write) -> Result<(), CliError> {
@@ -274,6 +261,7 @@ fn set_profile_with(
             "Nothing changed: {class} permission group is already {group}."
         )
     }
+    .and_then(|_| output.flush())
     .map_err(output_error)
 }
 
@@ -310,27 +298,44 @@ fn run_command(
             consumer: consumer.into(),
         };
         let mut output = io::stdout().lock();
-        if let Command::AddAll { device } = command {
-            return add_all(&ops, device, &mut Input::interrupts_only(), &mut output).await;
+        match command {
+            Command::Devices => {
+                let mut output = cortexkit_cli_output::Report::new(output);
+                execute(&ops, command, &mut output).await?;
+                let store = require_device_store(None)?;
+                let configuration = crate::store::device_configuration_cli_read(&store)
+                    .map_err(device_store_error)?;
+                for class in ["phone", "app"] {
+                    let group = configuration
+                        .remote_pair_groups
+                        .get(class)
+                        .map_or("not set", String::as_str);
+                    writeln!(output, "{class} permission group: {group}").map_err(output_error)?;
+                }
+                return output.flush().map_err(output_error);
+            }
+            Command::AddAll { device } => {
+                add_all(&ops, device, &mut Input::interrupts_only(), &mut output).await?;
+            }
+            Command::Add {
+                target,
+                device,
+                class,
+            } => {
+                verify_you::before_a_code(&ops, EXIT_UNVERIFIED, &mut output).await?;
+                add(
+                    &ops,
+                    target,
+                    device,
+                    class,
+                    &mut Input::terminal(),
+                    &mut output,
+                )
+                .await?;
+            }
+            _ => execute(&ops, command, &mut output).await?,
         }
-        let Command::Add {
-            target,
-            device,
-            class,
-        } = command
-        else {
-            return execute(&ops, command, &mut output).await;
-        };
-        verify_you::before_a_code(&ops, EXIT_UNVERIFIED, &mut output).await?;
-        add(
-            &ops,
-            target,
-            device,
-            class,
-            &mut Input::terminal(),
-            &mut output,
-        )
-        .await
+        output.flush().map_err(output_error)
     })
 }
 
@@ -732,6 +737,7 @@ async fn add_all(
         output,
         "Batch {shown_id}: cancellation requested; the final result isn't known yet. {BATCH_CANCEL_KEEPS_GRANTS}"
     )
+    .and_then(|_| output.flush())
     .map_err(output_error)?;
     Err(CliError::new(EXIT_UNVERIFIED, ""))
 }

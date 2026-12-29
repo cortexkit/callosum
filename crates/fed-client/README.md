@@ -86,6 +86,26 @@ challenge and builds the frames; the app makes the key and signs. Read the
 trait's documentation for the hash that each platform needs. The hook replaces
 `PairingHooks::attest` and `BatchHooks::attest`.
 
+## Leaving a computer from a phone
+
+Save the computer-local `pairing_id` while paired. When the person removes the
+computer on the phone, hide it from the UI and normal traffic and await
+`ReconnectingSession::close`. For up to 30 days, leave the pin in the store
+without tombstoning it. Keep the `with_proof` hook that identifies the genuine
+phone app, and the existing send log for mutation recovery. Call
+`ClientCoordinator::leave_computer` with the original ID and a deadline in
+milliseconds. Never look up a replacement ID. The computer checks that the ID
+still names the phone's current pairing and that the proof comes from a genuine
+release build of the phone app.
+
+This opens and closes one ordinary leaf link for at most one mutation. It
+does not retry or remove the local pin. `Confirmed`, `PairingChanged`, and
+`RemovedByComputer` report different evidence; only `Confirmed` proves that
+the call succeeded. `Unsupported` means the session did not offer the
+mutation. `Unknown` does not mean that it is safe to send another call.
+Cancel the attempt and await it before expiry, re-pairing, or sign-out. The
+app must also serialize these actions across coordinator instances.
+
 ## The address of the account service
 
 `fed_core::profile::RendezvousConfig::for_service` makes the whole configuration

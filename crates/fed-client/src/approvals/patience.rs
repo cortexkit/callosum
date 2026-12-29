@@ -22,6 +22,26 @@ pub(super) struct Patience {
 }
 
 impl Patience {
+    /// Start the review and signing budget when the challenge arrives, not at confirmation.
+    pub(super) fn for_removal(
+        clock: &Arc<dyn SleepClock>,
+        expires_at_ms: u64,
+        date_ms: Option<u64>,
+    ) -> Self {
+        let life = date_ms.map_or(DEFAULT_LIFE, |date| {
+            Duration::from_millis(expires_at_ms.saturating_sub(date)).min(DEFAULT_LIFE)
+        });
+        Self {
+            clock: Arc::clone(clock),
+            replied: clock.now(),
+            life,
+        }
+    }
+
+    pub(super) fn require_time(&self) -> Result<(), super::ApprovalError> {
+        self.left().map(|_| ()).ok_or(super::ApprovalError::TooLate)
+    }
+
     pub(super) fn new(
         clock: &Arc<dyn SleepClock>,
         expires_at_ms: &str,

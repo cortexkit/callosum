@@ -1,7 +1,7 @@
 //! Local hub discovery and account-wide hub choice.
 use crate::runtime::RendezvousRuntime;
 pub(crate) use fed_base::hub::{AfterPairingChoice, UnconfirmedSelfChoice};
-use fed_core::frame::{valid_machine_id, HubAnnouncement};
+use fed_core::frame::{valid_machine_id, HubAnnouncement, HubPin};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
@@ -9,6 +9,24 @@ use subc_protocol::Principal;
 
 /// The capability for `after_pairing` in `callosum.hub_set`.
 pub const HUB_SET_AFTER_PAIRING_CAPABILITY: &str = "hub-set-after-pairing/v1";
+
+/// Don't create durable leave or admission state until upgrade and undo tests
+/// prove a rollback cannot discard it.
+pub const HUB_LEAVE_ACTIVATION: HubLeaveActivation = HubLeaveActivation(false);
+
+#[derive(Clone, Copy)]
+pub struct HubLeaveActivation(bool);
+
+impl HubLeaveActivation {
+    pub const fn enabled(self) -> bool {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn for_test(enabled: bool) -> Self {
+        Self(enabled)
+    }
+}
 
 /// The hub computer sees its own choice before ck-bus has published a pin:
 /// ck-bus sets up the hub only after it reads `source: "self"`, and the pin
@@ -22,21 +40,35 @@ pub const HUB_SET_AFTER_PAIRING_CAPABILITY: &str = "hub-set-after-pairing/v1";
 pub fn read_body(hub: &HubAnnouncement, is_self: bool) -> Value {
     match (&hub.choice.fingerprint, &hub.pin) {
         (Some(fingerprint), pin) if hub.choice.kind == "computer" && (pin.is_some() || is_self) => {
-            let mut body = json!({
-                "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
-                "generation": hub.choice.generation.to_string(),
-                "candidates": [],
-            });
-            if let Some(pin) = pin {
-                body["spki_sha256"] = json!(pin.spki_sha256);
-            }
-            json!({ "hub": body })
+            role_body(
+                fingerprint,
+                &hub.choice.generation.to_string(),
+                pin.as_ref(),
+                is_self,
+            )
         }
         _ => json!({"hub": null}),
     }
 }
 
-fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutcome> {
+pub(crate) fn role_body(
+    fingerprint: &str,
+    generation: &str,
+    pin: Option<&HubPin>,
+    is_self: bool,
+) -> Value {
+    let mut body = json!({
+        "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
+        "generation": generation,
+        "candidates": [],
+    });
+    if let Some(pin) = pin {
+        body["spki_sha256"] = json!(pin.spki_sha256);
+    }
+    json!({ "hub": body })
+}
+
+pub(crate) fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutcome> {
     if if direct {
         matches!(caller, Some(Principal::Direct))
     } else {
@@ -52,7 +84,7 @@ fn authorize(caller: Option<&Principal>, direct: bool) -> Result<(), HandlerOutc
     }
 }
 
-fn empty_params(value: &Value) -> Result<(), HandlerOutcome> {
+pub(crate) fn empty_params(value: &Value) -> Result<(), HandlerOutcome> {
     if value["params"]
         .as_object()
         .is_some_and(|params| params.is_empty())
@@ -71,8 +103,12 @@ pub(crate) async fn read_reply(
 ) -> Result<Value, HandlerOutcome> {
     let runtime = runtime
         .ok_or_else(|| crate::sharing::error("fed_not_ready", "hub inventory is not ready"))?;
-    match crate::blocking::run_blocking("hub read", move || runtime.hub_read()).await {
-        Ok(Ok(body)) => Ok(body),
+    match crate::blocking::run_blocking("hub read", move || runtime.hub_legacy_bus_read()).await {
+        Ok(Ok(Some(body))) => Ok(body),
+        Ok(Ok(None)) => Err(crate::sharing::error(
+            "fed_not_ready",
+            "hub inventory is not ready",
+        )),
         _ => Err(crate::cause_reply::refused(
             "fed_target_unavailable",
             "could not read hub inventory",
@@ -311,15 +347,127 @@ where
             return crate::sharing::error("fed_target_unavailable", "could not read hub target")
         }
     };
-    if !runtime.access_settings().confirm_hub_change {
-        return runtime.hub_commit(target).await;
-    }
-    let summary = hub_question(target.fingerprint.as_ref().map(|_| target.name.as_str()));
-    let answer = crate::sharing::direct_confirmation(confirm(summary).await);
-    if let Err(refusal) = answer {
-        return crate::trust_confirmation::refused(&refusal, "The hub is unchanged.");
+    let question = HubQuestion::Ordinary {
+        ask: runtime.access_settings().confirm_hub_change,
+        name: target.fingerprint.as_ref().map(|_| target.name.as_str()),
+    };
+    if let Err(refusal) = question.confirm(confirm, "The hub is unchanged.").await {
+        return refusal;
     }
     runtime.hub_commit(target).await
+}
+
+/// A selection made without a daemon answer must not count as a fresh yes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubConfirmation {
+    AnsweredYes,
+    WithoutAnswer,
+}
+
+pub(crate) enum HubQuestion<'a> {
+    Ordinary {
+        ask: bool,
+        name: Option<&'a str>,
+    },
+    #[allow(dead_code, reason = "the rejoin workflow will ask this question")]
+    Rejoin {
+        paired_name: Option<&'a str>,
+        name_withheld: bool,
+    },
+    #[allow(dead_code, reason = "the leave workflow will ask this question")]
+    Leave {
+        paired_name: Option<&'a str>,
+        name_withheld: bool,
+    },
+}
+
+impl HubQuestion<'_> {
+    pub(crate) fn summary(&self) -> Option<crate::trust_confirmation::Question> {
+        match *self {
+            Self::Ordinary { ask, name } => ask.then(|| hub_question(name)),
+            Self::Rejoin {
+                paired_name,
+                name_withheld,
+            } => Some(paired_hub_question(false, paired_name, name_withheld)),
+            Self::Leave {
+                paired_name,
+                name_withheld,
+            } => Some(paired_hub_question(true, paired_name, name_withheld)),
+        }
+    }
+
+    pub(crate) async fn confirm<F, Fut>(
+        self,
+        confirm: F,
+        unchanged: &str,
+    ) -> Result<HubConfirmation, HandlerOutcome>
+    where
+        F: FnOnce(crate::trust_confirmation::Question) -> Fut,
+        Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        let Some(summary) = self.summary() else {
+            return Ok(HubConfirmation::WithoutAnswer);
+        };
+        let answer = confirm(summary).await;
+        if answer.is_ok() {
+            return Ok(HubConfirmation::AnsweredYes);
+        }
+        // Only ordinary changes accept the Direct app's own confirmation on a platform
+        // without a prompt. Rejoining or leaving requires an answer to its own question.
+        let answer = if matches!(self, Self::Ordinary { .. }) {
+            crate::sharing::direct_confirmation(answer)
+        } else {
+            answer
+        };
+        answer
+            .map(|()| HubConfirmation::WithoutAnswer)
+            .map_err(|refusal| crate::trust_confirmation::refused(&refusal, unchanged))
+    }
+}
+
+fn paired_hub_question(
+    leaving: bool,
+    paired_name: Option<&str>,
+    name_withheld: bool,
+) -> crate::trust_confirmation::Question {
+    use crate::trust_confirmation::{fit_prompt, Question};
+    use cortexkit_causes::Value as Word;
+
+    // The target may have a display name from discovery even when the pairing has no
+    // usable name. Only the name verified with the pairing belongs in this question.
+    let name = paired_name
+        .filter(|_| !name_withheld)
+        .map(fed_core::pairing::display_safe)
+        .filter(|name| !name.is_empty());
+    const KIND: &str = "choose_computer_hub";
+    match (leaving, name) {
+        (false, Some(name)) => fit_prompt(&[&name], |names| {
+            let name = &names[0];
+            Question::new(
+                KIND,
+                format!("Make this computer use \"{name}\" as its hub? Your other computers don't change."),
+                [("choice", Word::choice("rejoin")), ("target", Word::name(name))],
+            )
+        }),
+        (false, None) => Question::new(
+            KIND,
+            "Make this computer use the other computer as its hub? Your other computers don't change.",
+            [("choice", Word::choice("rejoin_unnamed"))],
+        ),
+        (true, Some(name)) => fit_prompt(&[&name], |names| {
+            let name = &names[0];
+            Question::new(
+                KIND,
+                format!("Stop joining \"{name}\" and use this computer's own hub again? Your other computers don't change."),
+                [("choice", Word::choice("leave")), ("target", Word::name(name))],
+            )
+        }),
+        (true, None) => Question::new(
+            KIND,
+            "Stop joining the other computer and use this computer's own hub again? Your other computers don't change.",
+            [("choice", Word::choice("leave_unnamed"))],
+        ),
+    }
 }
 
 pub(crate) fn hub_question(name: Option<&str>) -> crate::trust_confirmation::Question {

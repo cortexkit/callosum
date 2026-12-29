@@ -205,6 +205,7 @@ pub(super) async fn check(
         writeln!(output, "{line}")
             .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))?;
     }
+    output.flush().map_err(super::output_error)?;
     if go_on {
         Ok(())
     } else {

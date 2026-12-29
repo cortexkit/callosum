@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[cfg(test)]
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_cli_output::{errln, Report};
 use fed_core::identity::PublicKey;
 #[cfg(test)]
 use fed_core::identity::{DeviceKeypair, PushSealKeypair};
@@ -55,13 +56,25 @@ use fed_runtime::cli::{
 
 const EXIT_UNVERIFIED: u8 = 2;
 
+fn output_error(error: io::Error) -> CliError {
+    CliError::new(EXIT_FAILURE, format!("output failed: {error}"))
+}
+
+fn write_stdout(text: std::fmt::Arguments<'_>) -> Result<(), CliError> {
+    let mut output = io::stdout().lock();
+    output
+        .write_fmt(text)
+        .and_then(|_| output.flush())
+        .map_err(output_error)
+}
+
 pub fn run_from_env() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             if !err.message.is_empty() {
-                eprintln!("ck-callosum: {}", err.message);
+                errln!("ck-callosum: {}", err.message);
             }
             ExitCode::from(err.exit_code)
         }
@@ -97,8 +110,7 @@ fn run_with_dispatch(
     dispatch: impl FnOnce(&[OsString], bool) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     if args.len() == 1 && args[0] == "--ck-domain" {
-        println!("{CK_DOMAIN_HEADLINE}");
-        return Ok(());
+        return write_stdout(format_args!("{CK_DOMAIN_HEADLINE}\n"));
     }
     // A rename can take a literal name that looks like a flag after `--`.
     let literal = if args
@@ -125,8 +137,7 @@ fn run_with_dispatch(
         || matches!(args.as_slice(), [command, alias]
             if (command == "remote-pair" || command == "vault-hold") && alias == "help")
     {
-        help.print();
-        return Ok(());
+        return help.print(io::stdout().lock());
     }
     if json && !help.supports_json() {
         return Err(help.hint(CliError::usage(format!(
@@ -145,8 +156,10 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
     match string_arg(command, "command")?.as_str() {
         "--version" | "-V" => {
             no_extra_arguments(args.first())?;
-            println!("{}", version_line());
-            Ok(())
+            let mut output = Report::new(io::stdout().lock());
+            writeln!(output, "{}", version_line())
+                .and_then(|_| output.flush())
+                .map_err(output_error)
         }
         "audit" => cmd_audit(args),
         "fingerprint" => cmd_fingerprint(args),
@@ -188,11 +201,10 @@ fn cmd_use_shared_permissions(args: &[OsString]) -> Result<(), CliError> {
         let reply = ops.call_management(crate::SHARED_PERMISSIONS_USE_OPERATION, serde_json::json!({"use":true}))
             .await.map_err(|error| CliError::new(EXIT_FAILURE, refusal_text(&error.code, &error.message)))?;
         match reply["changed"].as_bool() {
-            Some(true) => println!("This computer will use the permissions for all your computers without waiting for the others.\n{}", crate::fleet_carrier::SHARED_PERMISSIONS_USE_WARNING),
-            Some(false) => println!("Nothing changed: this computer isn't waiting to use the permissions for all your computers."),
-            None => return Err(CliError::new(EXIT_FAILURE, "Connected Devices returned no valid answer")),
+            Some(true) => write_stdout(format_args!("This computer will use the permissions for all your computers without waiting for the others.\n{}\n", crate::fleet_carrier::SHARED_PERMISSIONS_USE_WARNING)),
+            Some(false) => write_stdout(format_args!("Nothing changed: this computer isn't waiting to use the permissions for all your computers.\n")),
+            None => Err(CliError::new(EXIT_FAILURE, "Connected Devices returned no valid answer")),
         }
-        Ok(())
     })
 }
 
@@ -211,8 +223,10 @@ fn cmd_fingerprint(args: &[OsString]) -> Result<(), CliError> {
             }
         }
     }
-    println!("{}", load_own_public_key(store)?.fingerprint());
-    Ok(())
+    write_stdout(format_args!(
+        "{}\n",
+        load_own_public_key(store)?.fingerprint()
+    ))
 }
 
 fn cmd_add_peer(args: &[OsString], output: &mut impl Write) -> Result<(), CliError> {
@@ -261,6 +275,7 @@ fn cmd_add_peer(args: &[OsString], output: &mut impl Write) -> Result<(), CliErr
                 "Nothing changed: {} ({short}) is already recorded as an unpaired device.",
                 fed_core::pairing::display_safe(&name)
             )
+            .and_then(|_| output.flush())
             .map_err(device_store_error)?;
             return Ok(());
         }
@@ -284,6 +299,7 @@ fn cmd_add_peer(args: &[OsString], output: &mut impl Write) -> Result<(), CliErr
         "{} ({short}) recorded as an unpaired device.",
         fed_core::pairing::display_safe(&name)
     )
+    .and_then(|_| output.flush())
     .map_err(device_store_error)?;
     Ok(())
 }
@@ -305,8 +321,12 @@ fn cmd_expose(args: &[OsString]) -> Result<(), CliError> {
                 Some(other) => return Err(unexpected_argument(other)),
             };
             let store = require_device_store(store)?;
-            print!("{}", render_exposures(&read_device_policy(&store)?));
-            Ok(())
+            let text = render_exposures(&read_device_policy(&store)?);
+            let mut output = Report::new(io::stdout().lock());
+            output
+                .write_all(text.as_bytes())
+                .and_then(|_| output.flush())
+                .map_err(output_error)
         }
         action @ ("add" | "remove") => cmd_expose_edit(args, action),
         other => Err(CliError::usage(format!(
@@ -459,7 +479,7 @@ fn write_expose_edit_result(
         .map_err(device_store_error)?;
     }
     if reply["changed"].as_bool() == Some(false) {
-        return Ok(());
+        return output.flush().map_err(output_error);
     }
     for status in reply["devices"].as_array().into_iter().flatten() {
         if let (Some(name), Some(verified)) =
@@ -468,7 +488,7 @@ fn write_expose_edit_result(
             writeln!(output, "{name} verified={verified}").map_err(device_store_error)?;
         }
     }
-    Ok(())
+    output.flush().map_err(output_error)
 }
 
 async fn peer_set_profile_with_ops(
@@ -504,6 +524,7 @@ async fn peer_set_profile_with_ops(
             "Nothing changed: {name} ({short}) profile is already {group}."
         )
     }
+    .and_then(|_| output.flush())
     .map_err(device_store_error)
 }
 
@@ -722,8 +743,10 @@ async fn peer_access_with_ops(
             "{}",
             serde_json::to_string_pretty(&reply).expect("daemon reply serializes")
         )
-        .map_err(device_store_error)
+        .and_then(|_| output.flush())
+        .map_err(output_error)
     } else {
+        let mut output = Report::new(output);
         let text = render_peer_access(&reply)?;
         let device = inventory["devices"]
             .as_array()
@@ -738,7 +761,8 @@ async fn peer_access_with_ops(
             }
             _ => write!(output, "{text}"),
         }
-        .map_err(device_store_error)
+        .and_then(|_| output.flush())
+        .map_err(output_error)
     }
 }
 
@@ -826,7 +850,7 @@ async fn confirm_management(
             .remove("confirm")
             .is_some();
         if retry && refusal.code == crate::trust_confirmation::STALE {
-            eprintln!("The requested change no longer matches the confirmation; starting over.");
+            errln!("The requested change no longer matches the confirmation; starting over.");
             continue;
         }
         if retry || refusal.code != crate::trust_confirmation::TYPED_REQUIRED {
@@ -854,10 +878,12 @@ async fn typed_confirmation(detail: Option<&Value>) -> Result<String, String> {
     if !std::io::stdin().is_terminal() {
         return Err("Typing the confirmation needs a terminal. No change was made.".into());
     }
-    eprint!("{summary} Type yes to confirm: ");
-    std::io::stderr()
-        .flush()
-        .map_err(|error| error.to_string())?;
+    {
+        let mut output = io::stderr().lock();
+        write!(output, "{summary} Type yes to confirm: ")
+            .and_then(|_| output.flush())
+            .map_err(|error| error.to_string())?;
+    }
     let answer = read_operator_line()
         .await
         .map_err(|error| error.to_string())?;
@@ -1054,8 +1080,9 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
         })?;
         let count = rdv_cli_request_join_acks(&path, &fingerprint, unix_now_ms())
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices ack failed: {e}")))?;
-        println!("ack requested for {count} device_joined event(s): {fingerprint}");
-        return Ok(());
+        return write_stdout(format_args!(
+            "ack requested for {count} device_joined event(s): {fingerprint}\n"
+        ));
     }
 
     let Some(path) = store_path else {
@@ -1065,17 +1092,18 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
     };
     let notices = rdv_cli_unanswered_join_notices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
-    print!("{}", join_notices_text(&notices));
+    let mut output = Report::new(io::stdout().lock());
+    write!(output, "{}", join_notices_text(&notices)).map_err(output_error)?;
     let mut nothing_to_say = notices.is_empty();
     for (peer, name) in roster_cli_gone_devices(&path)
         .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
     {
         nothing_to_say = false;
-        println!("{}", gone_device_line(peer, name.as_deref()));
+        writeln!(output, "{}", gone_device_line(peer, name.as_deref())).map_err(output_error)?;
         let introduced = crate::store::introduced_cli_names(&path, peer)
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?;
         if let Some(line) = introduced_computers_line(&introduced) {
-            println!("{line}");
+            writeln!(output, "{line}").map_err(output_error)?;
         }
     }
     for reenrolled in roster_cli_reenrolled_pending(&path)
@@ -1088,14 +1116,14 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
                 .unwrap_or(peer_pubkey_hex)
         };
         match reenrolled {
-            ReenrolledPending::RepairRequired { peer_pubkey_hex } => println!(
+            ReenrolledPending::RepairRequired { peer_pubkey_hex } => writeln!(output,
                 "previously removed device re-enrolling — re-pair required: {}",
                 fingerprint_of(peer_pubkey_hex)
-            ),
+            ).map_err(output_error)?,
             ReenrolledPending::Unreadable {
                 peer_pubkey_hex,
                 reason,
-            } => eprintln!(
+            } => errln!(
                 "ck-callosum: warning: cannot tell whether removed device {} is re-enrolling: {reason}",
                 fingerprint_of(peer_pubkey_hex)
             ),
@@ -1105,16 +1133,18 @@ fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
         let signed_in = crate::store::enrollment_cli_account_binding(&path)
             .map_err(|e| CliError::new(EXIT_FAILURE, format!("devices failed: {e}")))?
             .is_some();
-        println!(
+        writeln!(
+            output,
             "{}",
             if signed_in {
                 "Nothing new in your account. ck callosum devices list shows all its devices."
             } else {
                 device_approval_ops::NOT_SIGNED_IN
             }
-        );
+        )
+        .map_err(output_error)?;
     }
-    Ok(())
+    output.flush().map_err(output_error)
 }
 
 /// What `ck callosum devices` says about devices that joined the account and that
@@ -1211,13 +1241,12 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
     let artifact = export_trust_document(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
     write_trust_export(&destination, &artifact.bytes)?;
-    println!(
-        "trust export source_incarnation={} digest={} output={}",
+    write_stdout(format_args!(
+        "trust export source_incarnation={} digest={} output={}\n",
         artifact.source_incarnation,
         artifact.digest,
         output_path.display()
-    );
-    Ok(())
+    ))
 }
 
 fn trust_export_path(path: &Path) -> Result<PathBuf, CliError> {
@@ -1324,11 +1353,10 @@ fn cmd_trust_import(args: &[OsString]) -> Result<(), CliError> {
     let machine_id = read_local_machine_id();
     let receipt = import_trust_document(&document, &store_directory, machine_id.as_ref())
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust import failed: {error}")))?;
-    println!(
-        "trust import source_incarnation={} digest={} retirements_reapplied={}",
+    write_stdout(format_args!(
+        "trust import source_incarnation={} digest={} retirements_reapplied={}\n",
         receipt.source_incarnation, receipt.digest, receipt.retirements_reapplied
-    );
-    Ok(())
+    ))
 }
 
 fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
@@ -1348,12 +1376,13 @@ fn cmd_audit(args: &[OsString]) -> Result<(), CliError> {
         return cmd_audit_acknowledge_break(&args[1..]);
     }
     let path = audit_store_path(args)?;
+    let mut output = Report::new(io::stdout().lock());
     for row in crate::store::audit_cli_rows(&path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("audit read failed: {error}")))?
     {
-        println!("{}", format_audit_row(&row));
+        writeln!(output, "{}", format_audit_row(&row)).map_err(output_error)?;
     }
-    Ok(())
+    output.flush().map_err(output_error)
 }
 
 /// The device store an audit command names with `--store`, or the default one.
@@ -1382,24 +1411,28 @@ fn cmd_audit_acknowledge_break(args: &[OsString]) -> Result<(), CliError> {
         )
     })?;
     if acknowledged.is_empty() {
-        println!("no unacknowledged audit chain break");
-        return Ok(());
+        return write_stdout(format_args!("no unacknowledged audit chain break\n"));
     }
     let evidence_dir = path
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join(crate::store::AUDIT_BREAKS_DIR);
+    let mut output = io::stdout().lock();
     for (row_id, file) in &acknowledged {
-        println!(
+        writeln!(
+            output,
             "acknowledged the audit chain break at row {row_id}; evidence: {}",
             evidence_dir.join(file).display()
-        );
+        )
+        .map_err(output_error)?;
     }
-    println!(
+    writeln!(
+        output,
         "acknowledged {} audit chain break(s); the evidence files and audit rows were kept",
         acknowledged.len()
-    );
-    Ok(())
+    )
+    .and_then(|_| output.flush())
+    .map_err(output_error)
 }
 
 fn format_audit_row(row: &crate::store::AuditEvent) -> String {
@@ -1453,12 +1486,11 @@ fn cmd_roster_set_class(args: &[OsString]) -> Result<(), CliError> {
         crate::trust_management::SET_CLASS,
         serde_json::json!({"peer": target, "class": class}),
     )?;
-    println!(
-        "set device_class for {} ({}) to {class}",
+    write_stdout(format_args!(
+        "set device_class for {} ({}) to {class}\n",
         reply["name"].as_str().unwrap_or(&target),
         reply["fingerprint"].as_str().unwrap_or(&target)
-    );
-    Ok(())
+    ))
 }
 
 fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
@@ -1482,6 +1514,7 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
         .into_iter()
         .map(|device| device.public_key)
         .collect::<BTreeSet<_>>();
+    let mut output = io::stdout().lock();
     for (peer, entry) in rdv_cli_roster_list(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("roster list failed: {error}")))?
     {
@@ -1490,7 +1523,8 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
         } else {
             "no"
         };
-        println!(
+        writeln!(
+            output,
             "peer_pubkey_hex={} provenance={} roster_version={} profile_peer={profile_peer}{}",
             peer.to_hex(),
             roster_provenance_name(entry.provenance),
@@ -1500,9 +1534,10 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
             } else {
                 ""
             },
-        );
+        )
+        .map_err(output_error)?;
     }
-    Ok(())
+    output.flush().map_err(output_error)
 }
 
 fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
@@ -1544,10 +1579,7 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
     )
     .map_err(|error| CliError::new(EXIT_FAILURE, format!("roster retire failed: {error}")))?
     {
-        RosterRetirementOutcome::Retired => {
-            println!("retired {}", peer.to_hex());
-            Ok(())
-        }
+        RosterRetirementOutcome::Retired => write_stdout(format_args!("retired {}\n", peer.to_hex())),
         RosterRetirementOutcome::NoSuchRow => Err(CliError::new(
             EXIT_FAILURE,
             format!("no roster row exists for {}; run roster list first", peer.to_hex()),

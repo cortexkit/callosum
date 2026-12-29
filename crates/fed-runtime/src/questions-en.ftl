@@ -51,6 +51,10 @@ allow_unnamed_computer_to_add_devices = May the computer with key { $key } { $de
     }
 choose_computer_hub = { $choice ->
     [set] Make "{ $target }" the hub for all your computers?
+    [rejoin] Make this computer use "{ $target }" as its hub? Your other computers don't change.
+    [rejoin_unnamed] Make this computer use the other computer as its hub? Your other computers don't change.
+    [leave] Stop joining "{ $target }" and use this computer's own hub again? Your other computers don't change.
+    [leave_unnamed] Stop joining the other computer and use this computer's own hub again? Your other computers don't change.
    *[clear] Stop using a hub for your computers?
     }
 confirm_pairing_with_other_computer = Pair "{ $device }" ({ $platform ->

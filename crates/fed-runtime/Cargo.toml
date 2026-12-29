@@ -30,7 +30,7 @@ rand = { workspace = true }
 cortexkit-approval-statement = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
-cortexkit-doctor = "=0.7.7"
+cortexkit-doctor = "=0.7.8"
 cortexkit-lease = { workspace = true }
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }

@@ -1105,28 +1105,6 @@ impl CatalogClient {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Ask the daemon for the current advertisement, not the last projected
-    /// peer catalog, which can retain offers through a module restart.
-    /// The capabilities all come from one read, so callers can ask for several.
-    /// An unreachable catalog cannot establish what the module provides.
-    pub(crate) async fn running_module_provides<const N: usize>(
-        &self,
-        module: &str,
-        capabilities: [&str; N],
-    ) -> Option<[bool; N]> {
-        let (_, entries, _) = self.catalog_read(None, CONTROL_TIMEOUT).await.ok()?;
-        Some(capabilities.map(|capability| {
-            entries.iter().any(|entry| {
-                entry.module_id == module
-                    && matches!(entry.state, None | Some(CatalogState::Running))
-                    && entry
-                        .capabilities
-                        .as_ref()
-                        .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
-            })
-        }))
-    }
-
     async fn catalog_read(
         &self,
         module_id: Option<&str>,
@@ -3159,44 +3137,13 @@ pub trait LocalManagementCall: Send + Sync {
     ) -> Result<Vec<u8>, LocalManagementCallError> {
         self.call_management(module_id, body, deadline)
             .await
-            .map_err(|message| LocalManagementCallError {
-                code: None,
-                message,
-            })
+            .map_err(LocalManagementCallError::untyped)
     }
 }
 
-#[derive(Debug)]
-pub struct LocalManagementCallError {
-    pub code: Option<String>,
-    pub message: String,
-}
-
-impl From<subc_client_rs::CallError> for LocalManagementCallError {
-    fn from(error: subc_client_rs::CallError) -> Self {
-        Self {
-            code: error.code().map(str::to_owned),
-            message: error.to_string(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod management_call_error_tests {
-    use super::*;
-
-    #[test]
-    fn management_call_error_preserves_terminal_code_without_parsing_message() {
-        let error = subc_client_rs::CallError::Module(subc_protocol::ErrorBody::new(
-            "scope_ended",
-            "epoch is no longer live",
-        ));
-        let display = error.to_string();
-        let classified = LocalManagementCallError::from(error);
-        assert_eq!(classified.code.as_deref(), Some("scope_ended"));
-        assert_eq!(classified.message, display);
-    }
-}
+#[path = "management_call_error.rs"]
+mod management_call_error;
+pub use management_call_error::LocalManagementCallError;
 
 /// A held vault request on the same consumer and principal as local reads.
 #[async_trait::async_trait]
@@ -3274,9 +3221,38 @@ fn module_watch_end(closed: Result<(), CallError>) -> crate::subscription::Modul
 }
 
 impl ConsumerDispatchShared {
+    pub(crate) async fn call_management_pinned(
+        &self,
+        module: &str,
+        pin: RouteTargetPin,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, CallError> {
+        self.call_pinned_management_surface(module, own_key_bind_identity(), pin, body, deadline)
+            .await
+    }
+
     pub(crate) async fn call_fleet_guard(
         &self,
         module: &str,
+        pin: RouteTargetPin,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, CallError> {
+        self.call_pinned_management_surface(
+            module,
+            fleet_guard_bind_identity(module),
+            pin,
+            body,
+            deadline,
+        )
+        .await
+    }
+
+    async fn call_pinned_management_surface(
+        &self,
+        module: &str,
+        identity: BindIdentity,
         pin: RouteTargetPin,
         body: Vec<u8>,
         deadline: Duration,
@@ -3292,7 +3268,7 @@ impl ConsumerDispatchShared {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                fleet_guard_bind_identity(module),
+                identity,
                 pin,
                 body,
                 CallOptions {
@@ -3573,10 +3549,7 @@ impl LocalManagementCall for ConsumerDispatchShared {
         deadline: Duration,
     ) -> Result<Vec<u8>, LocalManagementCallError> {
         let Some(consumer) = self.consumer() else {
-            return Err(LocalManagementCallError {
-                code: None,
-                message: CONSUMER_NOT_CONNECTED.to_string(),
-            });
+            return Err(LocalManagementCallError::untyped(CONSUMER_NOT_CONNECTED));
         };
         let target = RouteTarget::ManagementSurface {
             module_id: module_id.to_string(),
@@ -3846,7 +3819,7 @@ fn classify_call_error(error: CallError) -> DispatchOutcome {
     }
 }
 
-fn allows_non_dispatch_proof(
+pub(crate) fn allows_non_dispatch_proof(
     never_forwarded: Option<bool>,
     cause: Option<subc_client_rs::consumer::NotSentCause>,
 ) -> bool {
@@ -3868,6 +3841,9 @@ fn allows_non_dispatch_proof(
             )
         )
 }
+
+#[path = "subc/running_registration.rs"]
+mod running_registration;
 
 /// Reduce the daemon's `route.open` refusal to the closed hint fed-wire §8.5
 /// lets a peer see on `fed_target_unavailable`.

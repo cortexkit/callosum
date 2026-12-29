@@ -367,7 +367,7 @@ use crate::{
     subc::{CatalogClient, ConsumerDispatchShared},
 };
 
-mod tombstone_ack {
+pub(crate) mod tombstone_ack {
     include!("../rdv_control_tombstone_tests.rs");
 }
 
@@ -2900,13 +2900,19 @@ fn authenticated_signed_payload_parses_once_and_carries_join_event_id() {
     // As if this session's barrier snapshot had been applied at seq 0.
     state.server_cursor.expected_next = Some(1);
 
-    let authenticated =
-        authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
+    let authenticated = authenticate_signed_payload(
+        &account_key.pin(),
+        &mut state,
+        raw,
+        &bytes,
+        false,
+        |value| {
             parse_count.set(parse_count.get() + 1);
             parse_strict_signed_payload(value)
-        })
-        .unwrap()
-        .unwrap();
+        },
+    )
+    .unwrap()
+    .unwrap();
 
     assert_eq!(parse_count.get(), 1);
     assert!(matches!(
@@ -2952,6 +2958,7 @@ fn wrong_account_key_id_locks_out_rather_than_failing_generically() {
         &mut state,
         raw,
         &bytes,
+        false,
         parse_strict_signed_payload,
     );
 
@@ -2990,6 +2997,7 @@ fn wrong_account_key_id_locks_out_rather_than_failing_generically() {
             &mut fresh,
             good,
             &good_bytes,
+            false,
             parse_strict_signed_payload,
         )
         .is_ok(),
@@ -3013,11 +3021,17 @@ fn invalid_signature_prevents_typed_parse_and_cursor_mutation() {
     let parse_count = Cell::new(0);
     let mut state = SessionState::new();
 
-    let result =
-        authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
+    let result = authenticate_signed_payload(
+        &account_key.pin(),
+        &mut state,
+        raw,
+        &bytes,
+        false,
+        |value| {
             parse_count.set(parse_count.get() + 1);
             parse_strict_signed_payload(value)
-        });
+        },
+    );
 
     // A bad signature is its own error kind, counted towards a refusal on
     // health, not a generic protocol fault.
@@ -3105,11 +3119,17 @@ fn malformed_signed_payload_is_rejected_by_single_post_signature_parse() {
     let parse_count = Cell::new(0);
     let mut state = SessionState::new();
 
-    let result =
-        authenticate_signed_payload(&account_key.pin(), &mut state, raw, &bytes, |value| {
+    let result = authenticate_signed_payload(
+        &account_key.pin(),
+        &mut state,
+        raw,
+        &bytes,
+        false,
+        |value| {
             parse_count.set(parse_count.get() + 1);
             parse_control_signed_payload(value)
-        });
+        },
+    );
 
     assert!(matches!(
         result,
@@ -4263,6 +4283,17 @@ fn negotiate_rdv_subprotocol(
     Ok(response)
 }
 
+#[allow(clippy::result_large_err)]
+fn negotiate_computer_rdv_subprotocol(
+    request: &Request,
+    response: Response,
+) -> Result<Response, ErrorResponse> {
+    assert_eq!(request.headers()["ck-rendezvous-accept"], "tombstone-self-v1");
+    assert_eq!(request.headers()[SEC_WEBSOCKET_PROTOCOL], RDV_SUBPROTOCOL);
+    assert!(request.headers().contains_key("authorization"));
+    negotiate_rdv_subprotocol(request, response)
+}
+
 fn control_test_config(
     root: &std::path::Path,
     shared: &Shared,
@@ -4284,6 +4315,15 @@ fn seed_control_test_credential(
     account_key: &AccountSigningKeyPair,
     account_id: &str,
 ) -> RendezvousCredential {
+    seed_control_test_credential_for_pin(root, shared, account_key.pin(), account_id)
+}
+
+fn seed_control_test_credential_for_pin(
+    root: &std::path::Path,
+    shared: &Shared,
+    pin: AccountSigningKeyPin,
+    account_id: &str,
+) -> RendezvousCredential {
     let token_body = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&serde_json::json!({
             "account_id": account_id,
@@ -4301,7 +4341,7 @@ fn seed_control_test_credential(
     }
     let credential = RendezvousCredential {
         device_token: format!("{token_body}.test-signature"),
-        account_signing_key: account_key.pin(),
+        account_signing_key: pin,
         device_joined: Vec::new(),
         acked_device_fingerprints: Vec::new(),
         tombstones: Vec::new(),
@@ -4385,7 +4425,7 @@ async fn assert_control_frame_is_skipped(tag: &str, frame: Message) {
     let data_frame = barrier_snapshot_frame(&account_key);
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_hdr_async(stream, negotiate_rdv_subprotocol)
+        let mut ws = accept_hdr_async(stream, negotiate_computer_rdv_subprotocol)
             .await
             .unwrap();
         let _ = ws.send(hello_challenge_frame()).await;

@@ -368,6 +368,7 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
             fed_core::frame::KeyRecordSeen::new([("msgsig_ed25519".into(), 99)]).unwrap(),
         ),
         hub: None,
+        hub_detached: false,
     };
     let hello = params(
         "reserved:claustrum fed-computer:impostor callosum-self",

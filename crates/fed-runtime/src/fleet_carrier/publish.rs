@@ -810,6 +810,7 @@ mod tests {
             Err(LocalManagementCallError {
                 code: self.0.map(str::to_owned),
                 message: "vault did not sign".into(),
+                detail: None,
             })
         }
     }
