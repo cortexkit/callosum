@@ -15,13 +15,16 @@ impl FedStore {
     /// Store a new introduction after confirmation. The caller and both computers are
     /// identified by their keys and the ceremony counters frozen before the question.
     /// Before calling, runtime checks that these computers still need to pair
-    /// with each other and that local policy permits the introduction.
+    /// with each other and that local policy permits the introduction. `allowed`
+    /// reads the live policy again after any wait for the writer. It must not
+    /// block or call back into the store.
     pub fn guarded_phone_introduction_make(
         &self,
         caller: (PublicKey, u64),
         left: (PublicKey, u64),
         right: (PublicKey, u64),
         now: u64,
+        allowed: impl FnOnce() -> bool,
     ) -> Result<Made, PhoneIntroductionError> {
         use PhoneIntroductionError::*;
 
@@ -55,6 +58,9 @@ impl FedStore {
             if running_conn(tx, left.0, right.0)?
                 .is_some_and(|running| running.created_ms > now.saturating_sub(LIFETIME_MS))
             {
+                return Ok(Err(NotAvailable));
+            }
+            if !allowed() {
                 return Ok(Err(NotAvailable));
             }
             sweep_tx(tx, now)?;

@@ -882,7 +882,7 @@ fn guarded_phone_introduction_pins_pairings_and_rejects_competing_work() {
     let caller = introduction_requester(&rig);
     let left = (b, rig.generation(b));
     let right = (c, rig.generation(c));
-    let request = || store.guarded_phone_introduction_make(caller, left, right, now);
+    let request = || store.guarded_phone_introduction_make(caller, left, right, now, || true);
     let running = store.introduction_running(b, c).unwrap().unwrap();
     assert_eq!(request(), Err(NotAvailable), "a competitor already started");
     assert_eq!(store.introduction_running(b, c).unwrap(), Some(running));
@@ -898,7 +898,7 @@ fn guarded_phone_introduction_pins_pairings_and_rejects_competing_work() {
         assert_eq!(rows(), before);
     };
     assert_eq!(
-        store.guarded_phone_introduction_make(caller, left, left, now),
+        store.guarded_phone_introduction_make(caller, left, left, now, || true),
         Err(SameComputer)
     );
     for (key, counter) in [caller, left, right] {
@@ -966,10 +966,19 @@ fn guarded_phone_introduction_pins_pairings_and_rejects_competing_work() {
     assert!(rig.paired(legacy.0));
     let before = rows();
     assert_eq!(
-        store.guarded_phone_introduction_make(caller, left, legacy, now),
+        store.guarded_phone_introduction_make(caller, left, legacy, now, || true),
         Err(NotAvailable)
     );
     assert_eq!(rows(), before);
+    assert_eq!(
+        store.guarded_phone_introduction_make(caller, left, right, now, || false),
+        Err(NotAvailable)
+    );
+    assert_eq!(
+        rows(),
+        before,
+        "a policy refusal must not sweep expired rows"
+    );
     let new = request().unwrap();
     assert_ne!(new.id, expired.id);
     assert_eq!((new.left.key, new.left.generation), left);
@@ -1016,7 +1025,7 @@ fn guarded_phone_introduction_distinguishes_unreadable_store_from_failed_commit(
     let caller = introduction_requester(&rig);
     let left = (b, rig.generation(b));
     let right = (c, rig.generation(c));
-    let request = || store.guarded_phone_introduction_make(caller, left, right, now);
+    let request = || store.guarded_phone_introduction_make(caller, left, right, now, || true);
     let oldest = sql_integer(now - LIFETIME_MS).unwrap();
     rig.sql("UPDATE introductions_made SET created_ms = ?1", &[&oldest]);
     let expired = store.introduction_running(b, c).unwrap();
