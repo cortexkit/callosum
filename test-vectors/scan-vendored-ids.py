@@ -2180,6 +2180,18 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "routes.json": "686f637b41eb4d15debaac44a904f1c150853b4f94ffdf132351a6577688bcd1",
         }.items()
     },
+    **{
+        f"test-vectors/device-host-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "cortexkit-cloud (device-host-v1 worker recordings)",
+            "source_path": f"device-host-v1/{name}",
+        }
+        for name, digest in {
+            "README.md": "6e913980d46677889b613d28cd380b023fc565471a3bdc09d0a466b449e3ab85",
+            "SHA256SUMS": "4e5772ce75d39b5cf3c0ec8268ee5ab9a5df3805aa1b181ed42ea261724851a5",
+            "routes.json": "72afe548b1612638bd51d465b740627e2c0c4cf605b448f0aca8e564f9addabb",
+        }.items()
+    },
     "test-vectors/device-approval-server/enroll-flow.json": {
         "sha256": "eee3e6928297eb488970066098e4252bbe8471f737a3d375d102fafaa1aa4a8d",
         "source_repo": "cortexkit-cloud (device-approval-enroll-flow-v1.1)",
