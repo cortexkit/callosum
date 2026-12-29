@@ -47,8 +47,15 @@ impl Sample {
     }
 
     fn hosted() -> Self {
+        Self::hosted_pair(
+            "phone asks to remove the computer",
+            "phone removes the computer and its hosted app",
+        )
+    }
+
+    fn hosted_pair(ask: &str, decide: &str) -> Self {
         let recordings: Value = serde_json::from_str(include_str!(
-            "../../../../test-vectors/device-host-v1/routes.json"
+            "../../../../test-vectors/device-host-v1.1/routes.json"
         ))
         .unwrap();
         let case = |name: &str| {
@@ -60,10 +67,7 @@ impl Sample {
                 .unwrap_or_else(|| panic!("missing recording: {name}"))
                 .clone()
         };
-        Self::from_recordings(
-            case("phone asks to remove the computer"),
-            case("phone removes the computer and its hosted app"),
-        )
+        Self::from_recordings(case(ask), case(decide))
     }
 
     fn from_recordings(challenge: Value, signed: Value) -> Self {
@@ -702,4 +706,42 @@ async fn approvals_other_removal_never_confirms_an_inconsistent_signed_reply() {
         }),
     )
     .await;
+}
+#[tokio::test]
+async fn approvals_other_removal_replays_linked_apps_in_both_scopes() {
+    for (description, scope, count) in [
+        (
+            "the standalone computer and its hosted app",
+            RemovalScope::Entry,
+            2,
+        ),
+        (
+            "the paired computer and its two hosted apps",
+            RemovalScope::Account,
+            4,
+        ),
+    ] {
+        let sample = Sample::hosted_pair(
+            &format!("phone asks to remove {description}"),
+            &format!("phone removes {description}"),
+        );
+        let service = Service::new().await;
+        service.set(CHALLENGE, [recorded_removal_reply(&sample.challenge)]);
+        service.set(DECIDE, [recorded_removal_reply(&sample.signed)]);
+        let (client, person) = (sample.client(&service), Person::new());
+        let prepared = sample.prepare(&client).await;
+        assert_eq!(prepared.scope(), scope);
+        let reviewed = prepared.entries().to_vec();
+        assert_eq!(reviewed.len(), count);
+        assert_eq!(person.asked(), 0);
+        let OtherRemoval::Removed(result) =
+            sample.confirm(&client, prepared, &person).await.unwrap()
+        else {
+            panic!("expected a final removal decision");
+        };
+        assert_eq!(result.entries, reviewed);
+        assert_eq!(result.scope, scope);
+        assert_eq!(result.removal.state, "retiring");
+        sample.assert_wire(&service, 1, &person);
+    }
 }

@@ -2181,15 +2181,15 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/device-host-v1/{name}": {
+        f"test-vectors/device-host-v1.1/{name}": {
             "sha256": digest,
-            "source_repo": "cortexkit-cloud (device-host-v1 worker recordings)",
-            "source_path": f"device-host-v1/{name}",
+            "source_repo": "cortexkit-cloud (device-host-v1.1 worker recordings)",
+            "source_path": f"device-host-v1.1/{name}",
         }
         for name, digest in {
-            "README.md": "6e913980d46677889b613d28cd380b023fc565471a3bdc09d0a466b449e3ab85",
-            "SHA256SUMS": "4e5772ce75d39b5cf3c0ec8268ee5ab9a5df3805aa1b181ed42ea261724851a5",
-            "routes.json": "72afe548b1612638bd51d465b740627e2c0c4cf605b448f0aca8e564f9addabb",
+            "README.md": "5eb52ae4c743273275a5a3c31b5e3e19a69f088cffeecee3b78a234ef37f557b",
+            "SHA256SUMS": "a50bb14a3ef9597cbfed22cd8ed1d753c4a33699d7596143f750760212a977e6",
+            "routes.json": "4c355e88feeec2b51b99cd2021cb0bc1a8a2c7bbc9f9541f9835f6a469adfeeb",
         }.items()
     },
     "test-vectors/device-approval-server/enroll-flow.json": {

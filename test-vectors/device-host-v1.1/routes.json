@@ -237,6 +237,98 @@
         },
         "body": "{\"error\":\"device_token_expired\"}"
       }
+    },
+    {
+      "name": "phone asks to remove the standalone computer and its hosted app",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/removals/other/challenge",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDMiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaM0siLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiYTQ5ZWI0OTJiZjNjMzllZTEyM2MzYWE3YzdhOGRhM2ZkNTFhYzlhZDA1OGE2OWEyNWVlMGY3MmVhMWVmZDE3NiJ9.Ils1Fg5Jn7iFRL18CQ88ozHeqmKo9SWcl2Gw6veETw0",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"target_device_id\":\"cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "cache-control": "no-store",
+          "ck-removal-entries": "rendezvous:cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106, rendezvous:d7b5e81d336e578b13b8d706e82d061e3038c96bce66cdcf50d566b96ddbba10",
+          "ck-removal-scope": "entry",
+          "content-type": "application/json"
+        },
+        "body": "{\"challenge_id\":\"01R0JWVT40DY3867QZ7BBBWYB0\",\"nonce\":\"lwMGUrOQefKmWQxX79Lmk6vqT5tVvOCD2G8U19nATh4\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D03\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT403M9SYM9PKM4FSQ2P\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"rendezvous\",\"target_device_id\":\"cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"38a92b94ff6dfe769b79ad275b1a48d5eb5b14ae8c07de7249312880d3af0c07\",\"ed25519_pubkey_hex\":\"2df04125f0015afb47ce853aef8772094ff9498c14cb1b9e12973c2927da0fa6\",\"x25519_pubkey_hex\":\"cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106\",\"actor_roster\":\"rendezvous\",\"actor_device_id\":\"a49eb492bf3c39ee123c3aa7c7a8da3fd51ac9ad058a69a25ee0f72ea1efd176\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"01R0JWVT40KCJRN7G8B72DVDKV\",\"transcript\":\"ck-phone-device-removal-authorize-v1|account.cortexkit.io|01K00000000000000000000D03|1|01R0JWVT403M9SYM9PKM4FSQ2P|1|revoke|rendezvous|cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106|1|38a92b94ff6dfe769b79ad275b1a48d5eb5b14ae8c07de7249312880d3af0c07|rendezvous|a49eb492bf3c39ee123c3aa7c7a8da3fd51ac9ad058a69a25ee0f72ea1efd176|1|01R0JWVT40KCJRN7G8B72DVDKV|01R0JWVT40DY3867QZ7BBBWYB0|lwMGUrOQefKmWQxX79Lmk6vqT5tVvOCD2G8U19nATh4|1924779900000\"}"
+      }
+    },
+    {
+      "name": "phone removes the standalone computer and its hosted app",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/removals/other",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDMiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaM0siLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiYTQ5ZWI0OTJiZjNjMzllZTEyM2MzYWE3YzdhOGRhM2ZkNTFhYzlhZDA1OGE2OWEyNWVlMGY3MmVhMWVmZDE3NiJ9.Ils1Fg5Jn7iFRL18CQ88ozHeqmKo9SWcl2Gw6veETw0",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"challenge_id\":\"01R0JWVT40DY3867QZ7BBBWYB0\",\"signature\":\"c6b9920450906cd720c87154615b68a2693622df4c48b8780594b0204dbd96207f51b6178f2ba608d363c26baeba6cea4658292e009379cb30f65c1de21febf1\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"removal\":{\"removal_id\":\"01R0JWVT403M9SYM9PKM4FSQ2P\",\"account\":\"01K00000000000000000000D03\",\"target_roster\":\"rendezvous\",\"target_device_id\":\"cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"38a92b94ff6dfe769b79ad275b1a48d5eb5b14ae8c07de7249312880d3af0c07\",\"ed25519_pubkey_hex\":\"2df04125f0015afb47ce853aef8772094ff9498c14cb1b9e12973c2927da0fa6\",\"x25519_pubkey_hex\":\"cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106\",\"kind\":\"revoke\",\"device_name\":\"Standalone computer\",\"platform\":\"linux\",\"signin_method\":\"email\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"entry\",\"entries\":[{\"roster\":\"rendezvous\",\"device_id\":\"cd48d0681ea73f09a00f83859bd10880df56822019cda3c883e0d1514e35b106\"},{\"roster\":\"rendezvous\",\"device_id\":\"d7b5e81d336e578b13b8d706e82d061e3038c96bce66cdcf50d566b96ddbba10\"}]}"
+      }
+    },
+    {
+      "name": "phone asks to remove the paired computer and its two hosted apps",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/removals/other/challenge",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDMiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaM0siLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiYTQ5ZWI0OTJiZjNjMzllZTEyM2MzYWE3YzdhOGRhM2ZkNTFhYzlhZDA1OGE2OWEyNWVlMGY3MmVhMWVmZDE3NiJ9.Ils1Fg5Jn7iFRL18CQ88ozHeqmKo9SWcl2Gw6veETw0",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"target_device_id\":\"261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "cache-control": "no-store",
+          "ck-removal-entries": "rendezvous:261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161, machine:01R0JWVT407239QMRW9WZ9GPZD, rendezvous:132c442be010fbd57e72603328aa76e71fccc1503aae219327d14d9c9993f472, rendezvous:ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b",
+          "ck-removal-scope": "account",
+          "content-type": "application/json"
+        },
+        "body": "{\"challenge_id\":\"01R0JWVT401537FDHREP3PXXE6\",\"nonce\":\"8pl1A5TL0sGBp7RAiIq-_-_vgVYzSOMESvpxFGuiXFg\",\"expires_at_ms\":\"1924779900000\",\"account\":\"01K00000000000000000000D03\",\"lifecycle_generation\":\"1\",\"removal_id\":\"01R0JWVT40KT6PADEXE925X6D7\",\"removal_version\":\"1\",\"action\":\"authorize\",\"kind\":\"revoke\",\"target_roster\":\"rendezvous\",\"target_device_id\":\"261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"d908d239d4567bcfb2a75fd6c3103bbc8ac91d09da41281a8338b6ddef1b9b6b\",\"ed25519_pubkey_hex\":\"2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7\",\"x25519_pubkey_hex\":\"261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161\",\"actor_roster\":\"rendezvous\",\"actor_device_id\":\"a49eb492bf3c39ee123c3aa7c7a8da3fd51ac9ad058a69a25ee0f72ea1efd176\",\"actor_approval_generation\":\"1\",\"actor_key_id\":\"01R0JWVT40KCJRN7G8B72DVDKV\",\"transcript\":\"ck-phone-device-removal-authorize-v1|account.cortexkit.io|01K00000000000000000000D03|1|01R0JWVT40KT6PADEXE925X6D7|1|revoke|rendezvous|261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161|1|d908d239d4567bcfb2a75fd6c3103bbc8ac91d09da41281a8338b6ddef1b9b6b|rendezvous|a49eb492bf3c39ee123c3aa7c7a8da3fd51ac9ad058a69a25ee0f72ea1efd176|1|01R0JWVT40KCJRN7G8B72DVDKV|01R0JWVT401537FDHREP3PXXE6|8pl1A5TL0sGBp7RAiIq-_-_vgVYzSOMESvpxFGuiXFg|1924779900000\"}"
+      }
+    },
+    {
+      "name": "phone removes the paired computer and its two hosted apps",
+      "service": "rendezvous",
+      "request": {
+        "path": "/v1/device/removals/other",
+        "method": "POST",
+        "headers": {
+          "CF-Connecting-IP": "192.0.2.46",
+          "Authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBEMDMiLCJleHBpcmVzX2F0X21zIjoiMTkzMjU1NTYwMDAwMCIsInRva2VuX2lkIjoiMDFSMEpXVlQ0MDhITjlQVlAxMUQ3SjRaM0siLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiYTQ5ZWI0OTJiZjNjMzllZTEyM2MzYWE3YzdhOGRhM2ZkNTFhYzlhZDA1OGE2OWEyNWVlMGY3MmVhMWVmZDE3NiJ9.Ils1Fg5Jn7iFRL18CQ88ozHeqmKo9SWcl2Gw6veETw0",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"challenge_id\":\"01R0JWVT401537FDHREP3PXXE6\",\"signature\":\"4cee22928b1a8c4b38a18ebf8880a8744ad861140aa65ad58d4ea8f564ccd43a5c6e4d58b2135ba5009d652c1f06f97a59fd84d556a71b94ecff7adc23b5464c\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "application/json"
+        },
+        "body": "{\"removal\":{\"removal_id\":\"01R0JWVT40KT6PADEXE925X6D7\",\"account\":\"01K00000000000000000000D03\",\"target_roster\":\"rendezvous\",\"target_device_id\":\"261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161\",\"target_approval_generation\":\"1\",\"target_approval_fingerprint\":\"d908d239d4567bcfb2a75fd6c3103bbc8ac91d09da41281a8338b6ddef1b9b6b\",\"ed25519_pubkey_hex\":\"2012cb90ca60e8e5d8daf66e2272d2233e0486d557e8c66141ed8920177d7eb7\",\"x25519_pubkey_hex\":\"261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161\",\"kind\":\"revoke\",\"device_name\":\"Office computer\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1924779600000\",\"execute_after_ms\":\"1924952400000\",\"state\":\"retiring\",\"state_version\":\"1\",\"automatic_hold\":null,\"owner_fenced\":false,\"external_cleanup_pending\":true},\"scope\":\"account\",\"entries\":[{\"roster\":\"rendezvous\",\"device_id\":\"261cd9cd2e935f9c2455876a80f02a4d6786b8ab877f07227737ca0b577bf161\"},{\"roster\":\"machine\",\"device_id\":\"01R0JWVT407239QMRW9WZ9GPZD\"},{\"roster\":\"rendezvous\",\"device_id\":\"132c442be010fbd57e72603328aa76e71fccc1503aae219327d14d9c9993f472\"},{\"roster\":\"rendezvous\",\"device_id\":\"ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b\"}]}"
+      }
     }
   ],
   "hosted_app_socket_close": {
