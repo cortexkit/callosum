@@ -4430,6 +4430,7 @@ it.
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
 | `callosum.introduce` | Direct caller | Never federated |
 | `callosum.introduce_ask` | `reserved:callosum` | Never federated |
+| `callosum.introduce_confirm_local` | `reserved:callosum` | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
