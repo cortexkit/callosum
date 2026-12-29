@@ -261,6 +261,29 @@ pub(super) fn read_key(
     .optional()
 }
 
+/// A phone's registered key for a person's approval. The separate tap key
+/// can sign without asking anyone, and a vouched key belongs to an app.
+pub(super) fn strong_phone_key_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    pairing: &str,
+) -> rusqlite::Result<Option<[u8; 65]>> {
+    let bytes: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT public_key FROM consent_keys
+             WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 AND source = ?3",
+            rusqlite::params![peer_hex, pairing, SELF_REGISTERED],
+            |row| row.get(0),
+        )
+        .optional()?;
+    bytes
+        .map(|bytes| {
+            crate::approval_public_key::uncompressed_p256_key(&bytes)
+                .ok_or(rusqlite::Error::InvalidQuery)
+        })
+        .transpose()
+}
+
 /// The public keys in one row. A removal is recorded for the row, so whoever
 /// ends the first key can't leave out the second one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -424,7 +447,7 @@ fn being_paired_conn(
     .collect()
 }
 
-fn presence_candidates_conn(
+pub(super) fn presence_candidates_conn(
     conn: &rusqlite::Connection,
     incarnation: &str,
     peer_hex: Option<&str>,

@@ -83,6 +83,13 @@ pub use introduce::{
 #[cfg(any(test, feature = "fault-hooks"))]
 pub use introduce::fixture as introduce_test_support;
 
+#[path = "store/phone_management.rs"]
+mod phone_management;
+pub use phone_management::{
+    ApprovalCapability, CurrentDevicePairing, CurrentPhoneStatus, PhoneApprovalKeyStatus,
+    PhoneManagementDevice, PhoneManagementSnapshot,
+};
+
 #[path = "store/sharing.rs"]
 mod sharing;
 pub use sharing::{SharingApprovals, SharingWrite};

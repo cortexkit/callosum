@@ -569,6 +569,13 @@ fn an_android_phones_approval_key_goes_with_its_accepted_proof() {
     type Change = fn(&Fixture);
     let ways: [(&str, Change); 8] = [
         ("a new list names the proof", |f| {
+            let pairing = counter(&f.store, f.phone);
+            let before = f.store.phone_management_snapshot(f.phone, pairing).unwrap();
+            assert_eq!(before.caller, CurrentPhoneStatus::Current);
+            assert_eq!(
+                before.caller_approval_key,
+                Some(PhoneApprovalKeyStatus::Registered)
+            );
             let listed = list_json(&[SERIAL]);
             assert_eq!(
                 f.store
@@ -577,6 +584,12 @@ fn an_android_phones_approval_key_goes_with_its_accepted_proof() {
                     .len(),
                 1
             );
+            let snapshot = f.store.phone_management_snapshot(f.phone, pairing).unwrap();
+            assert_eq!(snapshot.caller, CurrentPhoneStatus::NotCurrent);
+            assert_eq!(snapshot.caller_approval_key, None);
+            assert!(snapshot.devices.iter().any(|device| {
+                device.pairing.key == f.phone && device.pairing.ceremony_counter == pairing
+            }));
         }),
         ("the stored list names the proof at the next review", |f| {
             list_now(f, SERIAL);
