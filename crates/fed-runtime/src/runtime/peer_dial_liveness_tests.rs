@@ -644,6 +644,7 @@ async fn hello_logging_raw_connection(
 ) -> (RawConnection, tokio::io::DuplexStream, NoiseSession) {
     let peer_public = remote_key.public();
     let pinned = [shared.keypair.public()];
+    let hub_attempt = shared.store.hub_hello_attempt(peer_public).unwrap();
     let (mut local, mut remote) = tokio::io::duplex(64 * 1024);
     let (local_noise, remote_noise) = timeout(Duration::from_secs(30), async {
         tokio::join!(
@@ -654,7 +655,7 @@ async fn hello_logging_raw_connection(
     .await
     .expect("Noise must finish before testing hello");
     let raw = RawConnection {
-        hub_attempt: TEST_HUB_ATTEMPT,
+        hub_attempt,
         stream: Box::new(local),
         noise: local_noise.unwrap(),
         local_attempt_id: None,

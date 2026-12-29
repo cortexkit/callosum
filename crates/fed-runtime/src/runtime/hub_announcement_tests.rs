@@ -1,6 +1,13 @@
 use super::*;
 use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 use serde_json::{json, Value};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
 
 #[cfg(test)]
 mod released_hello {
@@ -204,7 +211,9 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
             .preparation_context()
             .local_announcement()
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap()
+            .announcement;
         assert!(!announce.hub_detached);
         if class == Some(DeviceClass::Computer) {
             assert_eq!(announce.hub, node.shared.store.hub_read().unwrap());
@@ -229,6 +238,8 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
                     .local_announcement()
                     .await
                     .unwrap()
+                    .unwrap()
+                    .announcement
                     .hub
                     .unwrap()
                     .pin
@@ -247,7 +258,9 @@ async fn emitted_hello_hub_is_computer_only_and_failed_identity_reads_keep_the_a
             .preparation_context()
             .local_announcement()
             .await
-            .unwrap();
+            .unwrap()
+            .unwrap()
+            .announcement;
         assert!(announce.hub.is_none(), "detachment announces no hub or pin");
         assert_eq!(announce.hub_detached, class == Some(DeviceClass::Computer));
         assert_eq!(node.shared.store.hub_read().unwrap(), retained);
@@ -275,6 +288,320 @@ fn detach_for_hello_test(node: &Node) {
             }),
         )
         .unwrap());
+}
+
+/// Gate a post-Noise stream at its first hello write (or immediately after
+/// accepting one byte). A read notice lets the remote withhold its own hello.
+struct HelloGate {
+    stream: DuplexStream,
+    reading: Option<oneshot::Sender<()>>,
+    writing: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    release: Option<oneshot::Receiver<()>>,
+    send_first_byte: bool,
+}
+
+impl AsyncRead for HelloGate {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if let Some(reading) = self.reading.take() {
+            reading.send(()).unwrap();
+        }
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HelloGate {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.send_first_byte {
+            self.send_first_byte = false;
+            let result = Pin::new(&mut self.stream).poll_write(cx, &buf[..1]);
+            assert!(matches!(result, Poll::Ready(Ok(1))));
+            return result;
+        }
+        if let Some((writing, release)) = self.writing.take() {
+            writing.send(()).unwrap();
+            self.release = Some(release);
+        }
+        if let Some(release) = &mut self.release {
+            if Pin::new(release).poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.release = None;
+        }
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HelloPause {
+    DialReading,
+    DialWriting,
+    AcceptWriting,
+    AcceptAfterFirstByte,
+}
+
+fn commit_test_detachment(sender: &Node, choice: &HubChoice, rejoin: bool) {
+    let db = rusqlite::Connection::open(store_path(&sender.root)).unwrap();
+    let end = if rejoin {
+        "DELETE FROM hub_detachment;"
+    } else {
+        ""
+    };
+    // Run the detachment triggers inside a real store commit that holds the
+    // hello revision lock. Keep the shared choice byte-for-byte unchanged.
+    db.execute_batch(&format!(
+        "CREATE TRIGGER test_commit_detachment AFTER UPDATE ON hub
+         WHEN NEW.generation > OLD.generation BEGIN
+             UPDATE hub SET generation = OLD.generation WHERE singleton = 1;
+             INSERT INTO hub_detachment (singleton, previous_generation, finalized)
+                 VALUES (1, '007', 1);
+             {end}
+         END;"
+    ))
+    .unwrap();
+    let store = &sender.shared.store;
+    let revision = store.hub_hello_revision().unwrap();
+    store
+        .hub_set(choice.fingerprint.as_deref(), &choice.set_by, None)
+        .unwrap();
+    assert_eq!(store.hub_hello_revision(), Some(revision + 1));
+}
+
+#[tokio::test]
+async fn hello_send_fence_never_delivers_a_stale_choice_before_the_first_byte() {
+    use HelloPause::*;
+
+    for (pause, detachment, rejoin) in [
+        (DialReading, false, false),
+        (DialReading, true, false),
+        (DialReading, true, true),
+        (DialWriting, false, false),
+        (DialWriting, true, false),
+        (DialWriting, true, true),
+        (AcceptWriting, false, false),
+        (AcceptWriting, true, false),
+        (AcceptWriting, true, true),
+        (AcceptAfterFirstByte, true, false),
+    ] {
+        let context = (pause, detachment, rejoin);
+        let remote_keys = DeviceKeypair::generate().unwrap();
+        let remote_key = remote_keys.public();
+        let mut sender = node(
+            &format!("send-hello-{context:?}"),
+            Some(ID_LOCAL),
+            &[(remote_key, None)],
+        );
+        sender.set_class(remote_key, DeviceClass::Computer);
+        let own_key = sender.keypair.public();
+        let own = own_key.fingerprint();
+        let peer = node(
+            &format!("receive-hello-{context:?}"),
+            Some(ID_X),
+            &[(own_key, None)],
+        );
+        peer.set_class(own_key, DeviceClass::Computer);
+        let store = Arc::clone(&sender.shared.store);
+        store.hub_set(Some(&own), &own, None).unwrap();
+        let old = store.hub_read().unwrap();
+        let peer_db = rusqlite::Connection::open(store_path(&peer.root)).unwrap();
+        released_hello::merge(&peer_db, own_key, old.as_ref()).unwrap();
+        assert_eq!(peer.shared.store.hub_read().unwrap(), old);
+        assert_eq!(peer.shared.store.hub_joined().unwrap(), vec![own_key]);
+        store
+            .hub_set(Some(&remote_key.fingerprint()), &own, None)
+            .unwrap();
+        let would_send = store.hub_read().unwrap();
+        let capture = store.hub_hello_attempt(remote_key).unwrap();
+
+        let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+        let local_keys = Arc::clone(&sender.keypair);
+        let remote_keys = Arc::new(remote_keys);
+        let dial_reading = matches!(pause, DialReading);
+        let pinned = [if matches!(pause, DialReading | DialWriting) {
+            own_key
+        } else {
+            remote_key
+        }];
+        let (local_noise, remote_noise) = if matches!(pause, DialReading | DialWriting) {
+            tokio::join!(
+                initiate(&mut local, local_keys, remote_key),
+                respond(&mut remote, remote_keys, &pinned)
+            )
+        } else {
+            tokio::join!(
+                respond(&mut local, local_keys, &pinned),
+                initiate(&mut remote, remote_keys, own_key)
+            )
+        };
+        let mut remote_noise = remote_noise.unwrap();
+        let (entered, waiting) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let (reading, writing) = if dial_reading {
+            (Some(entered), None)
+        } else {
+            (None, Some((entered, released)))
+        };
+        let raw = RawConnection {
+            stream: Box::new(HelloGate {
+                stream: local,
+                reading,
+                writing,
+                release: None,
+                send_first_byte: matches!(pause, AcceptAfterFirstByte),
+            }),
+            noise: local_noise.unwrap(),
+            local_attempt_id: None,
+            source: CandidateSource::StaticProfile,
+            carrier: CarrierKind::Tcp,
+            remote_endpoint: RemoteEndpoint::Unknown,
+            hub_attempt: capture,
+        };
+        let manager = sender.manager_for(remote_key);
+        let remote_side = async {
+            let header =
+                fed_core::session::encode_hello(&remote_params(), &HelloAnnouncement::default());
+            let frame = encode_frame(&header, &[]).unwrap();
+            if !dial_reading {
+                remote_noise.send_all(&mut remote, &frame).await.unwrap();
+            }
+            waiting
+                .await
+                .unwrap_or_else(|_| panic!("hello never reached {context:?}"));
+            if detachment {
+                commit_test_detachment(&sender, &would_send.as_ref().unwrap().choice, rejoin);
+                assert_eq!(store.hub_read().unwrap(), would_send);
+                assert_eq!(
+                    store.hub_hello_attempt(remote_key).unwrap().role_revision,
+                    capture.role_revision + if rejoin { 2 } else { 1 }
+                );
+            }
+            if dial_reading {
+                remote_noise.send_all(&mut remote, &frame).await.unwrap();
+            } else {
+                release.send(()).unwrap();
+            }
+            let mut wire = Vec::new();
+            remote.read_to_end(&mut wire).await.unwrap();
+            wire
+        };
+        let (prepared, wire) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                async { manager.prepare_session(raw).await.is_some() },
+                remote_side
+            )
+        })
+        .await
+        .expect("hello send test hung");
+
+        let sent = !detachment || matches!(pause, AcceptAfterFirstByte);
+        if sent {
+            assert!(prepared, "{context:?}");
+            let mut plaintext = Vec::new();
+            remote_noise
+                .recv_chunk(&mut wire.as_slice(), &mut plaintext)
+                .await
+                .unwrap();
+            let len = u32::from_le_bytes(plaintext[..4].try_into().unwrap()) as usize;
+            let incoming = released_hello::announcement(&plaintext[4..4 + len]).unwrap();
+            assert_eq!(incoming, would_send, "{context:?}");
+            released_hello::merge(&peer_db, own_key, incoming.as_ref()).unwrap();
+        } else {
+            assert!(
+                wire.is_empty(),
+                "stale hello or bye reached the peer: {context:?}"
+            );
+            assert!(!prepared, "{context:?}");
+        }
+        assert_eq!(
+            peer.shared.store.hub_read().unwrap(),
+            if sent { would_send } else { old },
+            "{context:?}"
+        );
+        drop(manager);
+        peer.stop();
+        sender.stop();
+    }
+}
+
+#[tokio::test]
+async fn hello_send_fence_builds_the_choice_and_alignment_from_one_snapshot() {
+    let remote = DeviceKeypair::generate().unwrap().public();
+    let replacement = DeviceKeypair::generate().unwrap().public().fingerprint();
+    let mut sender = node(
+        "hello-alignment-snapshot",
+        Some(ID_LOCAL),
+        &[(remote, None)],
+    );
+    sender.set_class(remote, DeviceClass::Computer);
+    let store = Arc::clone(&sender.shared.store);
+    let own = sender.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    let db = rusqlite::Connection::open(store_path(&sender.root)).unwrap();
+    db.execute("UPDATE hub_local_state SET outbound_suppressed = 1", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO hub_joined (peer_key_hex) VALUES (?1)",
+        [remote.to_hex()],
+    )
+    .unwrap();
+
+    let manager = sender.manager_for(remote);
+    let preparation = manager.preparation_context();
+    let old = preparation
+        .local_announcement()
+        .await
+        .unwrap()
+        .unwrap()
+        .announcement
+        .hub;
+    assert_eq!(
+        old.as_ref().unwrap().choice.fingerprint.as_deref(),
+        Some(own.as_str())
+    );
+    let (entered, waiting) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    store
+        .fault_hooks()
+        .arm_callback(crate::store::FaultPoint::HubRead, move || {
+            entered.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+    let (built, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(preparation.local_announcement(), async {
+            waiting.await.unwrap();
+            store.hub_set(Some(&replacement), &own, None).unwrap();
+            release.send(()).unwrap();
+        })
+    })
+    .await
+    .expect("hello build did not reach the hub read");
+    let announced = built.unwrap().unwrap().announcement.hub;
+    assert!(
+        announced.is_none() || announced == old,
+        "the alignment to the old hub must not authorize the new choice"
+    );
+    assert_eq!(
+        store.hub_read().unwrap().unwrap().choice.fingerprint,
+        Some(replacement)
+    );
+    assert!(store.hub_joined().unwrap().is_empty());
+    drop((preparation, manager));
+    sender.stop();
 }
 
 #[tokio::test]

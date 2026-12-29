@@ -251,22 +251,26 @@ fn ordered_keys(first_lower: bool) -> (Arc<DeviceKeypair>, Arc<DeviceKeypair>) {
 /// A Noise connection from `dialer` to `listener`: the dialer's end, and the
 /// listener's end as the connection its manager receives.
 async fn noise_pair(
-    dialer: &DeviceKeypair,
-    listener: &DeviceKeypair,
+    dialer: &Shared,
+    listener: &Shared,
     carrier: CarrierKind,
 ) -> (RawConnection, RawConnection) {
     let (mut a, mut b) = tokio::io::duplex(1 << 20);
-    let pinned = [dialer.public()];
+    let pinned = [dialer.keypair.public()];
+    let dial_capture = dialer
+        .store
+        .hub_hello_attempt(listener.keypair.public())
+        .unwrap();
+    let accept_capture = listener
+        .store
+        .hub_hello_attempt(dialer.keypair.public())
+        .unwrap();
     let (dialed, accepted) = tokio::join!(
-        initiate(
-            &mut a,
-            std::sync::Arc::new(dialer.clone()),
-            listener.public()
-        ),
-        respond(&mut b, std::sync::Arc::new(listener.clone()), &pinned),
+        initiate(&mut a, dialer.keypair.clone(), listener.keypair.public()),
+        respond(&mut b, listener.keypair.clone(), &pinned),
     );
-    let raw = |stream: tokio::io::DuplexStream, noise| RawConnection {
-        hub_attempt: TEST_HUB_ATTEMPT,
+    let raw = |stream: tokio::io::DuplexStream, noise, hub_attempt| RawConnection {
+        hub_attempt,
         stream: Box::new(stream),
         noise,
         local_attempt_id: None,
@@ -278,22 +282,24 @@ async fn noise_pair(
             RemoteEndpoint::Unknown
         },
     };
-    (raw(a, dialed.unwrap()), raw(b, accepted.unwrap()))
+    (
+        raw(a, dialed.unwrap(), dial_capture),
+        raw(b, accepted.unwrap(), accept_capture),
+    )
 }
 
 /// A relay stand-in: the dialing computer's end of a pipe whose other end
 /// its peer's connection manager redeems, as a relay grant would.
 fn relay_through(dialer: &Computer, peer: &Computer) -> TestRelayDial {
-    let keypair = Arc::clone(&dialer.keypair);
-    let peer_keypair = Arc::clone(&peer.keypair);
+    let dialer = Arc::clone(&dialer.shared);
+    let peer_shared = Arc::clone(&peer.shared);
     let prepare = peer.prepare.clone();
     Arc::new(move |_| {
-        let keypair = Arc::clone(&keypair);
-        let peer_keypair = Arc::clone(&peer_keypair);
+        let dialer = Arc::clone(&dialer);
+        let peer_shared = Arc::clone(&peer_shared);
         let prepare = prepare.clone();
         Box::pin(async move {
-            let (dialed, accepted) =
-                noise_pair(&keypair, &peer_keypair, CarrierKind::RelayWs).await;
+            let (dialed, accepted) = noise_pair(&dialer, &peer_shared, CarrierKind::RelayWs).await;
             prepare.send(accepted).ok()?;
             Some(dialed)
         })
@@ -322,16 +328,18 @@ async fn listen() -> (SocketAddr, mpsc::UnboundedReceiver<TcpStream>) {
 async fn hub_listener(hub: &Computer, paired: PublicKey) -> SocketAddr {
     let (address, mut accepted) = listen().await;
     let keypair = Arc::clone(&hub.keypair);
+    let store = Arc::clone(&hub.shared.store);
     let prepare = hub.prepare.clone();
     tokio::spawn(async move {
         while let Some(mut stream) = accepted.recv().await {
+            let hub_attempt = store.hub_hello_attempt(paired).unwrap();
             let Ok(noise) =
                 respond(&mut stream, std::sync::Arc::new(keypair.clone()), &[paired]).await
             else {
                 continue;
             };
             let _ = prepare.send(RawConnection {
-                hub_attempt: TEST_HUB_ATTEMPT,
+                hub_attempt,
                 stream: Box::new(stream),
                 noise,
                 local_attempt_id: None,
@@ -369,10 +377,10 @@ async fn ordinary_session(
         app_version: None,
     };
     let (mut a, mut b) = if carrier == CarrierKind::Tcp {
-        let (hub_end, bridging_end) = noise_pair(&hub.keypair, &bridging.keypair, carrier).await;
+        let (hub_end, bridging_end) = noise_pair(&hub.shared, &bridging.shared, carrier).await;
         (bridging_end, hub_end)
     } else {
-        noise_pair(&bridging.keypair, &hub.keypair, carrier).await
+        noise_pair(&bridging.shared, &hub.shared, carrier).await
     };
     let (ours_a, ours_b) = (params("bridging"), params("hub"));
     let (na, nb) = tokio::join!(
@@ -959,8 +967,8 @@ async fn higher_key_bridging_computer_reports_the_hub_refusal() {
 /// `bridge_id`, and return the code it closes with.
 async fn requested_bridge_verdict(pair: &Pair, bridge_id: &str) -> String {
     let (mut dialed, accepted) = noise_pair(
-        &pair.hub.keypair,
-        &pair.bridging.keypair,
+        &pair.hub.shared,
+        &pair.bridging.shared,
         CarrierKind::RelayWs,
     )
     .await;
@@ -1015,8 +1023,8 @@ async fn requested_bridges_need_a_live_single_use_request_from_the_hub() {
         tokio::time::Instant::now() + BRIDGE_REQUEST_TTL,
     );
     let (mut dialed, accepted) = noise_pair(
-        &pair.hub.keypair,
-        &pair.bridging.keypair,
+        &pair.hub.shared,
+        &pair.bridging.shared,
         CarrierKind::RelayWs,
     )
     .await;
@@ -1064,8 +1072,7 @@ async fn requested_bridges_need_a_live_single_use_request_from_the_hub() {
 /// Dial the hub computer with a bridge hello and return how it answers:
 /// `Ok` for `bridge_ready`, else the `bye` code.
 async fn hub_verdict(bridging: &Computer, hub: &Computer) -> Result<(), String> {
-    let (mut dialed, accepted) =
-        noise_pair(&bridging.keypair, &hub.keypair, CarrierKind::Tcp).await;
+    let (mut dialed, accepted) = noise_pair(&bridging.shared, &hub.shared, CarrierKind::Tcp).await;
     hub.accept(accepted);
     let hello = exchange_leaf_bridge_hello(
         &mut dialed.stream,
@@ -1393,8 +1400,8 @@ async fn a_hub_row_read_never_runs_on_the_async_runtime() {
         .expect("admission must answer");
     assert_eq!(verdict, Ok(()));
     let readers = readers.lock().unwrap();
-    // The hello's own announcement read and the admission read.
-    assert!(readers.len() >= 2);
+    // Building the hello, revalidating it before sending, and checking bridge admission.
+    assert!(readers.len() >= 3);
     assert!(!readers.contains(&std::thread::current().id()));
 }
 
@@ -1542,18 +1549,22 @@ async fn hub_unpair_between_admission_and_stop_registration_prevents_leaf_connec
     }
 }
 
-/// Run `action` on the second hub-row read of `store`. The hub computer's
-/// first read builds its hello; the second is its bridge admission, which
-/// runs while the bridging computer waits for `bridge_ready`.
-fn on_second_hub_read(store: &Arc<FedStore>, action: impl FnOnce() + Send + 'static) {
+/// Run `action` when the hub checks bridge admission while the bridging
+/// computer waits for `bridge_ready`. Skip the two reads for the hub's hello
+/// (building and revalidating the announcement).
+fn on_bridge_admission_hub_read(store: &Arc<FedStore>, action: impl FnOnce() + Send + 'static) {
+    on_hub_read(store, 3, action);
+}
+
+fn on_hub_read(store: &Arc<FedStore>, read: usize, action: impl FnOnce() + Send + 'static) {
     let weak = Arc::downgrade(store);
     store
         .fault_hooks()
         .arm_callback(crate::store::FaultPoint::HubRead, move || {
-            if let Some(store) = weak.upgrade() {
-                store
-                    .fault_hooks()
-                    .arm_callback(crate::store::FaultPoint::HubRead, action);
+            if read == 1 {
+                action();
+            } else if let Some(store) = weak.upgrade() {
+                on_hub_read(&store, read - 1, action);
             }
         });
 }
@@ -1570,7 +1581,7 @@ async fn bridging_unpair_during_the_dial_refuses_the_bridge() {
     // Unpair the hub on the bridging computer while it waits for
     // `bridge_ready`, in the order the peer manager uses: publish the
     // downgrade, then close the peer's bridges.
-    on_second_hub_read(&pair.hub.shared.store, move || {
+    on_bridge_admission_hub_read(&pair.hub.shared.store, move || {
         let revoked = store
             .roster_commit(hub, RosterEntry::local(LocalTrust::Revoked, 0))
             .unwrap();

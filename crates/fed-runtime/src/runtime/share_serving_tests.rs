@@ -150,6 +150,11 @@ impl Phone {
     ) -> Self {
         let (mut stream, mut server) = tokio::io::duplex(1 << 20);
         let pinned = [phone.public()];
+        let hub_attempt = context
+            .shared
+            .store
+            .hub_hello_attempt(phone.public())
+            .unwrap();
         let (noise, server_noise) = tokio::join!(
             initiate(
                 &mut stream,
@@ -168,7 +173,7 @@ impl Phone {
         }
         hello["max_in_flight"] = serde_json::json!(1);
         let raw = RawConnection {
-            hub_attempt: TEST_HUB_ATTEMPT,
+            hub_attempt,
             stream: server,
             noise: server_noise.unwrap(),
             local_attempt_id: None,
