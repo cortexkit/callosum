@@ -2170,14 +2170,14 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
-        f"test-vectors/removals-other-v1/{name}": {
+        f"test-vectors/removals-other-v1.1/{name}": {
             "sha256": digest,
-            "source_repo": "cortexkit-cloud (removals-other-v1 worker recordings)",
-            "source_path": f"removals-other-v1/{name}",
+            "source_repo": "cortexkit-cloud (removals-other-v1.1 worker recordings)",
+            "source_path": f"removals-other-v1.1/{name}",
         }
         for name, digest in {
-            "SHA256SUMS": "f97d85838bd9c13b5bc7e5413683147bbece4f21e95afb231041bb3129a34958",
-            "routes.json": "5cdd76f56d775302566d6c061281c6ab1a76d005b201c06d89857f543b9b1dd0",
+            "SHA256SUMS": "bdd96ce3516191f04df2b724745cfdc05634f1f07e20c221ee46a4802d5d10d4",
+            "routes.json": "686f637b41eb4d15debaac44a904f1c150853b4f94ffdf132351a6577688bcd1",
         }.items()
     },
     "test-vectors/device-approval-server/enroll-flow.json": {

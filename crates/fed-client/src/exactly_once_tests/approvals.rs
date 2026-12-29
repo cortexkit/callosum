@@ -270,7 +270,7 @@ impl Service {
 
 fn removal_recording(name: &str) -> Value {
     let recordings: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/removals-other-v1/routes.json"
+        "../../../../test-vectors/removals-other-v1.1/routes.json"
     ))
     .unwrap();
     recordings["cases"]

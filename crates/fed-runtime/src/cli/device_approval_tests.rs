@@ -163,8 +163,9 @@ struct Step {
     bearer: Option<&'static str>,
     status: u16,
     body: Value,
+    raw_body: Option<String>,
     retry: Option<u64>,
-    last_approver: Option<&'static str>,
+    last_approver: Option<String>,
     check: Option<RequestCheck>,
     disconnect: bool,
 }
@@ -179,6 +180,7 @@ impl Step {
             bearer: Some("enrollment-secret"),
             status: 200,
             body: serde_json::to_value(body).unwrap(),
+            raw_body: None,
             retry: None,
             last_approver: None,
             check: None,
@@ -206,8 +208,8 @@ impl Step {
         self.retry = Some(retry);
         self
     }
-    fn last_approver(mut self, value: &'static str) -> Self {
-        self.last_approver = Some(value);
+    fn last_approver(mut self, value: &str) -> Self {
+        self.last_approver = Some(value.to_owned());
         self
     }
 }
@@ -300,7 +302,9 @@ impl Server {
                 if step.disconnect {
                     continue;
                 }
-                let body = serde_json::to_string(&step.body).unwrap();
+                let body = step
+                    .raw_body
+                    .unwrap_or_else(|| serde_json::to_string(&step.body).unwrap());
                 let retry = step
                     .retry
                     .map(|n| format!("Retry-After: {n}\r\n"))
@@ -2000,6 +2004,82 @@ fn legacy_removal_cancel_checks_code_confirmation_and_the_current_sign_in() {
             if code == "fed_operation_failed" && message == "The account changed. Refresh devices list and try again."), "{result:?}");
     });
     assert_eq!(server.finish(), 6);
+}
+
+#[test]
+fn self_challenge_replays_the_connected_computer_last_approver_recording() {
+    let recordings: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/removals-other-v1.1/routes.json"
+    ))
+    .unwrap();
+    let sample = recordings["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "last approver: connected computer self challenge")
+        .unwrap();
+
+    let request = &sample["request"];
+    assert_eq!(request["method"], "POST");
+    assert!(request["headers"].get("Authorization").is_none());
+    let request_body: Value = serde_json::from_str(request["body"].as_str().unwrap()).unwrap();
+    let account = request_body["account"].as_str().unwrap();
+    let reply = &sample["reply"];
+    let reply_body = reply["body"].as_str().unwrap();
+    let recorded_warning = reply["headers"]["ck-last-approver"].as_str().unwrap();
+    let challenge: RemovalChallenge = serde_json::from_str(reply_body).unwrap();
+    let target = ConfirmedTarget {
+        id: request_body["target_device_id"].as_str().unwrap().into(),
+        ed25519: challenge.ed25519_pubkey_hex,
+        fingerprint: challenge.target_approval_fingerprint,
+    };
+
+    // The loopback server supplies HTTP framing, not the worker's proxy or
+    // cache headers. The challenge body and public keys are replayed unchanged.
+    let replay = |body: &str, warning| {
+        let expected = request_body.clone();
+        let mut step = Step::post(request["path"].as_str().unwrap(), Value::Null)
+            .bearer(None)
+            .check(move |request| assert_eq!(request.body, expected));
+        step.status = reply["status"].as_u64().unwrap().try_into().unwrap();
+        step.raw_body = Some(body.to_owned());
+        match warning {
+            Some(value) => step.last_approver(value),
+            None => step,
+        }
+    };
+
+    // Only the first row is the recorded warning. The other rows change only
+    // the header; the final refusal instead changes only the transcript.
+    let warnings = [
+        (Some(recorded_warning), true),
+        (None, false),
+        (Some("false"), false),
+        (Some("True"), false),
+        (Some("1"), false),
+        (Some(""), false),
+        (Some("true, false"), false),
+    ];
+    let invalid = reply_body.replacen(&challenge.transcript, "wrong transcript", 1);
+    let server = Server::new(
+        warnings
+            .iter()
+            .map(|&(header, _)| replay(reply_body, header))
+            .chain(std::iter::once(replay(&invalid, Some(recorded_warning))))
+            .collect(),
+    );
+    let http = Http::new(&server.url).unwrap();
+    for (header, expected) in warnings {
+        let (id, transcript, warns) = check_self_challenge(&http, account, &target).unwrap();
+        assert_eq!(id, challenge.challenge_id);
+        assert_eq!(transcript.as_str(), challenge.transcript);
+        assert_eq!(warns, expected, "CK-Last-Approver: {header:?}");
+    }
+    assert!(matches!(
+        check_self_challenge(&http, account, &target),
+        Err(Failure::Invalid(message)) if message == "challenge or view context does not match the requested card"
+    ));
+    assert_eq!(server.finish(), warnings.len() + 1);
 }
 
 #[test]
@@ -4810,8 +4890,9 @@ mod join_flow {
             use crate::secret_ops::SELF_REMOVAL_PREVIEW;
             let device = Arc::new(DeviceKeypair::generate().unwrap());
             let mut own = removal(&device, "pending");
-            // Use the recorded last-approver challenge's envelope with the test
-            // computer's keys and Ed25519 transcript instead of the phone's action key.
+            // This preview test needs a local sign-in, so use generated keys
+            // and a synthetic transcript. The IDs and nonce come from the
+            // `last approver: phone self challenge` recording in removals-other-v1.1.
             own.account = "01K00000000000000000000D01".into();
             own.removal_id = "01R0JWVT4007Z3CM3Y0VGWHP77".into();
             let mut challenge = d_challenge(&own, &device, "authorize");
