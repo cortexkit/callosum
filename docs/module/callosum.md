@@ -341,7 +341,7 @@ account again with `ck account login --pair`, and pair it with your other comput
 **If you copied all the data to a new computer and chose it to replace the old
 one, keep using the new computer.** Do not run `ck machine use-again` on the old
 computer. If you already ran it, do not finish switching back by signing in there.
-Switching back can leave your Fonsos unavailable on both computers. Keep both
+Switching back can delete your Fonsos and their chats on the old computer. Keep both
 copies intact and contact [support](https://cortexkit.io/support).
 
 ### Remove a device
