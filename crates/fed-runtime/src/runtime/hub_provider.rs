@@ -39,10 +39,6 @@ pub(crate) struct HubProvider {
 }
 
 impl HubProvider {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Hub workflows will negotiate before calling")
-    )]
     pub(crate) async fn connect(
         catalog: &CatalogClient,
         requirement: ProviderRequirement,
@@ -81,10 +77,6 @@ impl HubProvider {
         &self.pin
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Hub workflows will use the pinned adapter")
-    )]
     pub(crate) async fn call(
         &self,
         dispatch: &ConsumerDispatchShared,
@@ -158,10 +150,6 @@ impl From<CallError> for ProviderError {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Hub workflows will construct these requests")
-)]
 pub(crate) enum HubRequest<'a> {
     AdmitMove {
         request_key: &'a str,
@@ -175,19 +163,50 @@ pub(crate) enum HubRequest<'a> {
         request_key: &'a str,
         target_hub_id: Option<&'a str>,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The leave workflow will request a preview")
+    )]
     LeavePreview,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The leave workflow will request a reservation")
+    )]
     LeavePrepare {
         request_key: &'a str,
         preview: &'a LeavePreview,
     },
-    LeaveAbort {
-        request_key: &'a str,
-    },
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The leave workflow will abort unfinished prepares"
+        )
+    )]
+    LeaveAbort { request_key: &'a str },
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The leave workflow will finalize saved reservations"
+        )
+    )]
     LeaveFinalize {
         request_key: &'a str,
         reservation_id: &'a str,
     },
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "The leave workflow will prove the installed bus hub"
+        )
+    )]
     OwnHubRead,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The leave workflow will prove the bus link")
+    )]
     HubStatus,
 }
 
@@ -222,7 +241,7 @@ impl HubRequest<'_> {
         }
     }
 
-    fn encode(&self) -> Result<Vec<u8>, ProviderError> {
+    pub(super) fn encode(&self) -> Result<Vec<u8>, ProviderError> {
         let params = match *self {
             Self::AdmitMove {
                 request_key,
@@ -236,7 +255,16 @@ impl HubRequest<'_> {
             } if valid_local_id(request_key) && target_hub_id.is_none_or(valid_hub_id) => {
                 json!({"request_key": request_key, "target_hub_id": target_hub_id})
             }
-            Self::CancelMove { request_key, .. } | Self::LeaveAbort { request_key }
+            // Legacy cancellation must send the stored key as it was recorded.
+            Self::CancelMove {
+                request_key,
+                targeted: false,
+            } => json!({"request_key": request_key}),
+            Self::CancelMove {
+                request_key,
+                targeted: true,
+            }
+            | Self::LeaveAbort { request_key }
                 if valid_local_id(request_key) =>
             {
                 json!({"request_key": request_key})
@@ -262,6 +290,13 @@ impl HubRequest<'_> {
             serde_json::to_vec(&json!({"method": self.operation().name(), "params": params}))
                 .expect("a JSON value serializes"),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn decode_success(&self, body: &[u8]) -> Result<HubReply, ProviderError> {
+        self.operation()
+            .decode_success(body)
+            .ok_or(ProviderError::MalformedReply)
     }
 }
 

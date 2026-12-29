@@ -87,6 +87,7 @@ impl Default for HealthState {
             release_builds: std::sync::Mutex::new(HashMap::new()),
             own_record_sessions: Arc::default(),
             hub_sessions: Default::default(),
+            hub_move_notification_failures: Default::default(),
             remote_providers: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             sender_catalog_suppression_log_events: AtomicU64::new(0),

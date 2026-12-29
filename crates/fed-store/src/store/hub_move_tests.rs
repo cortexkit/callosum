@@ -4,6 +4,17 @@ use crate::fixture::Fixture;
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 const LIVE: i64 = i64::MAX;
 
+thread_local! {
+    static BEFORE_REVALIDATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_revalidation() {
+    if let Some(hook) = BEFORE_REVALIDATION.take() {
+        hook();
+    }
+}
+
 /// The key and the choice change together or not at all.
 #[test]
 fn hub_move_key_is_single_and_ends_with_its_choice() {
@@ -52,6 +63,172 @@ fn hub_move_key_is_single_and_ends_with_its_choice() {
         HubMoveWrite::ChoiceChanged(Some(own.fingerprint()))
     );
     assert_eq!(pending(), None);
+}
+
+#[test]
+fn hub_move_timed_hold_expires_during_revalidation() {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
+
+    let f = Fixture::new();
+    let plan = f.store.hub_move_plan(f.local.public(), None).unwrap();
+    assert_eq!(
+        f.store.hub_move_begin(&plan, KEY).unwrap(),
+        HubMoveWrite::Done
+    );
+    let time = AtomicU64::new(0);
+    let (started, revalidating) = std::sync::mpsc::channel();
+    let (expired, resume) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let store = &f.store;
+        let choice = &plan;
+        let clock = &time;
+        let commit = scope.spawn(move || {
+            BEFORE_REVALIDATION.set(Some(Box::new(move || {
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(30)).unwrap();
+            })));
+            store.commit_move(
+                choice,
+                KEY,
+                HubMoveHold::Timed(1),
+                |_, _| None::<((), String)>,
+                || clock.load(Ordering::SeqCst),
+            )
+        });
+        revalidating.recv_timeout(Duration::from_secs(30)).unwrap();
+        time.store(1, Ordering::SeqCst);
+        expired.send(()).unwrap();
+        assert_eq!(commit.join().unwrap().unwrap(), HubMoveWrite::HoldEnded);
+    });
+    assert!(f.store.hub_read().unwrap().is_none());
+    assert_eq!(f.store.hub_move_pending().unwrap().as_deref(), Some(KEY));
+    assert!(f.store.hub_move_recovery().unwrap().notification.is_none());
+    assert_eq!(
+        f.store.hub_move_commit(&plan, KEY, LIVE).unwrap(),
+        HubMoveWrite::Done
+    );
+    assert!(f.store.hub_move_recovery().unwrap().notification.is_none());
+}
+
+#[test]
+fn hub_move_persistent_commit_and_acknowledgment_are_conditional() {
+    let f = Fixture::new();
+    let own = f.local.public();
+    f.store
+        .record_machine_id(&MachineId::parse(&"ce".repeat(16)).unwrap())
+        .unwrap();
+    let plan = f
+        .store
+        .hub_targeted_move_plan(own, HubMoveTarget::Own)
+        .unwrap();
+    let other = "fedcba9876543210fedcba9876543210";
+    let persistent = HubMoveHold::Persistent;
+    let no_session = |_, _| None::<((), String)>;
+    assert_eq!(
+        f.store.hub_move_begin(&plan, KEY).unwrap(),
+        HubMoveWrite::Done
+    );
+    assert_eq!(
+        f.store.hub_move_begin(&plan, other).unwrap(),
+        HubMoveWrite::HoldOutstanding
+    );
+    assert_eq!(
+        f.store
+            .hub_move_commit_hold(&plan, other, persistent, no_session)
+            .unwrap(),
+        HubMoveWrite::NotPending
+    );
+    f.store.store.with_conn(|conn| conn.execute_batch("INSERT INTO hub_detachment (singleton, previous_generation, request_key, reservation_id, own_hub_id) VALUES (1, '007', 'leave', 'reservation', 'pin')")).unwrap();
+    assert_eq!(
+        f.store
+            .hub_move_commit_hold(&plan, KEY, persistent, no_session)
+            .unwrap(),
+        HubMoveWrite::LeavePending
+    );
+    assert_eq!(
+        f.store.hub_move_begin(&plan, other).unwrap(),
+        HubMoveWrite::LeavePending
+    );
+    f.store
+        .store
+        .with_conn(|conn| conn.execute_batch("DELETE FROM hub_detachment"))
+        .unwrap();
+    let plan = f
+        .store
+        .hub_targeted_move_plan(own, HubMoveTarget::Own)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .commit_move(&plan, KEY, persistent, no_session, || panic!(
+                "a persistent hold never reads the clock"
+            ))
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+    let sent = f.store.hub_move_recovery().unwrap().notification.unwrap();
+    assert_eq!(sent.request_key, KEY);
+    assert_eq!(sent.target_hub_id, None);
+    assert!(f.store.hub_move_pending().unwrap().is_none());
+    assert_eq!(
+        f.store.hub_read().unwrap().unwrap().choice.fingerprint,
+        Some(own.fingerprint())
+    );
+    let plan = f
+        .store
+        .hub_targeted_move_plan(own, HubMoveTarget::Own)
+        .unwrap();
+    assert_eq!(
+        f.store.hub_move_begin(&plan, other).unwrap(),
+        HubMoveWrite::HoldOutstanding
+    );
+    f.store
+        .hub_move_acknowledge(&HubMoveNotification {
+            request_key: other.into(),
+            target_hub_id: None,
+        })
+        .unwrap();
+    f.store
+        .hub_move_acknowledge(&HubMoveNotification {
+            request_key: KEY.into(),
+            target_hub_id: Some("bb".repeat(32)),
+        })
+        .unwrap();
+    f.store.hub_move_forget(KEY).unwrap();
+    assert_eq!(
+        f.store.hub_move_recovery().unwrap().notification.as_ref(),
+        Some(&sent)
+    );
+    f.store.hub_move_acknowledge(&sent).unwrap();
+    f.store.hub_move_acknowledge(&sent).unwrap();
+    let recovery = f.store.hub_move_recovery().unwrap();
+    assert_eq!(recovery.notification, None);
+    assert!(recovery.null_binding);
+    assert_eq!(
+        f.store.hub_move_begin(&plan, other).unwrap(),
+        HubMoveWrite::Done
+    );
+    assert_eq!(
+        f.store.hub_move_commit(&plan, other, LIVE).unwrap(),
+        HubMoveWrite::PersistentRequired
+    );
+    assert_eq!(
+        f.store
+            .hub_move_commit_hold(&plan, other, persistent, no_session)
+            .unwrap(),
+        HubMoveWrite::Done
+    );
+    assert_eq!(
+        f.store
+            .hub_move_recovery()
+            .unwrap()
+            .notification
+            .unwrap()
+            .request_key,
+        other
+    );
 }
 
 /// A daemon that doesn't know about move keys can ignore a key for a timed hold.

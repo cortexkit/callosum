@@ -117,7 +117,10 @@ pub use hub_local::{
 
 #[path = "store/hub_move.rs"]
 mod hub_move;
-pub use hub_move::{HubMovePlan, HubMoveWrite};
+pub use hub_move::{
+    HubMoveHold, HubMoveNotification, HubMovePlan, HubMoveRecovery, HubMoveTarget, HubMoveWrite,
+    PendingHubMove,
+};
 
 #[path = "store/consent_key.rs"]
 mod consent_key;
@@ -1870,6 +1873,8 @@ pub struct FedStore {
     /// Held by whoever uses the one pending key in `hub_move_pending`, from before the
     /// key is saved until it is gone or given up, so nobody cancels a running move.
     pub hub_move_turn: tokio::sync::Mutex<()>,
+    /// Wakes move recovery after a choice or an unfinished key is saved.
+    pub hub_move_wake: tokio::sync::Notify,
     hub_hello_revision: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "fault-hooks"))]
     pub remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,

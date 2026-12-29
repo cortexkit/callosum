@@ -596,6 +596,7 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
         "intent",
         "key",
         "notification",
+        "exact notification with restored pairing",
         "null binding",
     ] {
         let target_dir = TestDir::new("hub-local-target");
@@ -621,6 +622,10 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
                     tx.execute("INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint, null_acknowledged)
                                 VALUES (1, ?1, ?2, ?3)", rusqlite::params![REQUEST, REMOTE, state == "null binding"])?;
                 }
+                "exact notification with restored pairing" => {
+                    tx.execute("INSERT INTO hub_move_binding (singleton, request_key, target_fingerprint, target_hub_id)
+                                VALUES (1, ?1, ?2, ?3)", rusqlite::params![REQUEST, peer.fingerprint(), "dd".repeat(32)])?;
+                }
                 "ordinary" => {}
                 _ => unreachable!(),
             }
@@ -643,9 +648,12 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
                 "exported {table} for {state}"
             );
         }
-        // The last four targets have no computer row after the import. Their
-        // local recovery state, not the shared choice, must stop bootstrap.
-        let with_roster = matches!(state, "ordinary" | "detached" | "suppressed");
+        // A target without a computer row still cannot bootstrap while it has
+        // local recovery state. A restored pairing cannot replace a saved pin.
+        let with_roster = matches!(
+            state,
+            "ordinary" | "detached" | "suppressed" | "exact notification with restored pairing"
+        );
         let artifact = if with_roster { &with_members } else { &empty };
         import_trust_document(&artifact.bytes, &target_dir, None).unwrap();
         let target = FedStore::open(&desc).unwrap();
@@ -657,13 +665,39 @@ fn hub_local_trust_import_keeps_local_state_and_restores_only_ordinary_membershi
         );
         assert_eq!(
             target.hub_joined().unwrap(),
-            if state == "ordinary" {
+            if matches!(
+                state,
+                "ordinary" | "exact notification with restored pairing"
+            ) {
                 vec![peer]
             } else {
                 vec![]
             },
             "membership: {state}"
         );
+        let move_state = target.hub_move_recovery().unwrap();
+        match state {
+            "key" => {
+                let pending = move_state.pending.unwrap();
+                assert!(pending.targeted);
+                assert_eq!(pending.request_key, REQUEST);
+                assert!(move_state.notification.is_none());
+            }
+            "notification" | "exact notification with restored pairing" => {
+                let notification = move_state.notification.unwrap();
+                assert_eq!(notification.request_key, REQUEST);
+                assert_eq!(
+                    notification.target_hub_id,
+                    (state == "exact notification with restored pairing").then(|| "dd".repeat(32))
+                );
+                assert!(move_state.pending.is_none());
+            }
+            "null binding" => {
+                assert!(move_state.null_binding);
+                assert!(move_state.pending.is_none() && move_state.notification.is_none());
+            }
+            _ => {}
+        }
         if !with_roster {
             assert!(target.roster_entry(peer).unwrap().is_none());
             assert!(

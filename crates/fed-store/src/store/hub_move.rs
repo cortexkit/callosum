@@ -1,5 +1,4 @@
-//! The choice of the main computer that a person was asked about, and the pending
-//! key of the hold on Fonso moves that protects it until it is saved.
+//! The choice a person was asked about and the durable handoff of its move hold.
 
 use super::*;
 
@@ -8,9 +7,27 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HubMovePlan {
     own: PublicKey,
-    peer: Option<PublicKey>,
+    wanted: HubMoveTarget,
     role: EffectiveHubRole,
     target: Target,
+    targeted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubMoveTarget {
+    Own,
+    Peer(PublicKey),
+    Clear,
+}
+
+impl HubMoveTarget {
+    fn fingerprint(self, own: PublicKey) -> Option<String> {
+        match self {
+            Self::Own => Some(own.fingerprint()),
+            Self::Peer(peer) => Some(peer.fingerprint()),
+            Self::Clear => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +37,7 @@ struct Target {
     /// The saved name.
     name: Option<String>,
     eligible: bool,
+    machine_id: Option<String>,
 }
 
 impl HubMovePlan {
@@ -35,8 +53,18 @@ impl HubMovePlan {
         self.target.eligible
     }
 
+    pub fn target_machine_id(&self) -> Option<&str> {
+        self.target.machine_id.as_deref()
+    }
+
     /// Why the plan doesn't hold any more, if it doesn't.
-    fn overtaken(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Option<HubMoveWrite>> {
+    fn overtaken(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        incarnation: &str,
+    ) -> rusqlite::Result<Option<HubMoveWrite>> {
+        #[cfg(test)]
+        tests::before_revalidation();
         let role = hub_local::read_effective(tx, || Ok(self.own.fingerprint()))?;
         if !role.same_choice(&self.role) {
             return Ok(Some(HubMoveWrite::ChoiceChanged(
@@ -48,12 +76,14 @@ impl HubMovePlan {
         if matches!(role.choice, EffectiveHubChoice::Detached(_)) {
             return Ok(Some(HubMoveWrite::Detached));
         }
-        let target = target(tx, self.own, self.peer)?;
+        let target = target(tx, self.own, self.wanted, self.targeted, incarnation)?;
         Ok(
             if !target.eligible || target.pairing != self.target.pairing {
                 Some(HubMoveWrite::TargetChanged)
             } else if target.name != self.target.name {
                 Some(HubMoveWrite::NameChanged)
+            } else if target.machine_id != self.target.machine_id {
+                Some(HubMoveWrite::MachineChanged)
             } else {
                 None
             },
@@ -70,33 +100,149 @@ pub enum HubMoveWrite {
     Detached,
     TargetChanged,
     NameChanged,
+    MachineChanged,
     HoldEnded,
+    HoldOutstanding,
+    PersistentRequired,
+    LeaveAborting,
+    LeavePending,
     /// Another key than the caller's is pending, or none.
     NotPending,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HubMoveHold {
+    Timed(i64),
+    Persistent,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingHubMove {
+    pub request_key: String,
+    /// Also true for an explicitly null target machine ID.
+    pub targeted: bool,
+    pub target_machine_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HubMoveNotification {
+    pub request_key: String,
+    pub target_hub_id: Option<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HubMoveRecovery {
+    pub pending: Option<PendingHubMove>,
+    pub notification: Option<HubMoveNotification>,
+    pub null_binding: bool,
 }
 
 fn target(
     conn: &rusqlite::Connection,
     own: PublicKey,
-    peer: Option<PublicKey>,
+    wanted: HubMoveTarget,
+    targeted: bool,
+    incarnation: &str,
 ) -> rusqlite::Result<Target> {
-    let Some(peer) = peer else {
+    let HubMoveTarget::Peer(peer) = wanted else {
+        let clear = wanted == HubMoveTarget::Clear;
         return Ok(Target {
             pairing: None,
-            name: rendezvous::own_registry_name_conn(conn, own)?,
-            eligible: !rendezvous::rdv_is_tombstoned_conn(conn, &own.to_hex())?,
+            name: if clear {
+                None
+            } else {
+                rendezvous::own_registry_name_conn(conn, own)?
+            },
+            eligible: clear || !rendezvous::rdv_is_tombstoned_conn(conn, &own.to_hex())?,
+            machine_id: if targeted {
+                conn.query_row(
+                    "SELECT machine_id FROM fed_identity WHERE id = 0",
+                    [],
+                    |row| row.get(0),
+                )?
+            } else {
+                None
+            },
         });
     };
+    let hex = peer.to_hex();
+    let pairing = conn
+        .query_row(
+            "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+            [&hex],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let machine_id = if targeted {
+        roster::learned_facts_conn(conn, &hex, incarnation)?
+            .filter(|facts| !facts.name_withheld)
+            .and_then(|facts| facts.bound_machine_id)
+    } else {
+        None
+    };
     Ok(Target {
-        pairing: conn
-            .query_row(
-                "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
-                [peer.to_hex()],
-                |row| row.get(0),
-            )
-            .optional()?,
+        pairing,
         name: paired_devices::paired_device_name_conn(conn, peer)?,
         eligible: hub::may_be_hub(conn, peer)?,
+        machine_id,
+    })
+}
+
+fn leave_blocker(conn: &rusqlite::Connection) -> rusqlite::Result<Option<HubMoveWrite>> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM hub_leave_intent),
+                EXISTS (SELECT 1 FROM hub_detachment WHERE finalized = 0)",
+        [],
+        |row| {
+            Ok(if row.get::<_, bool>(0)? {
+                Some(HubMoveWrite::LeaveAborting)
+            } else if row.get::<_, bool>(1)? {
+                Some(HubMoveWrite::LeavePending)
+            } else {
+                None
+            })
+        },
+    )
+}
+
+pub(super) fn move_recovery(conn: &rusqlite::Connection) -> rusqlite::Result<HubMoveRecovery> {
+    let pending = conn
+        .query_row(
+            "SELECT request_key, target_admission, target_machine_id FROM hub_move_pending",
+            [],
+            |row| {
+                Ok(PendingHubMove {
+                    request_key: row.get(0)?,
+                    targeted: row.get(1)?,
+                    target_machine_id: row.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    let binding = conn
+        .query_row(
+            "SELECT request_key, target_hub_id, null_acknowledged FROM hub_move_binding",
+            [],
+            |row| {
+                Ok((
+                    HubMoveNotification {
+                        request_key: row.get(0)?,
+                        target_hub_id: row.get(1)?,
+                    },
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let (notification, null_binding) = match binding {
+        Some((_, true)) => (None, true),
+        Some((notification, false)) => (Some(notification), false),
+        None => (None, false),
+    };
+    Ok(HubMoveRecovery {
+        pending,
+        notification,
+        null_binding,
     })
 }
 
@@ -107,13 +253,35 @@ impl FedStore {
         own: PublicKey,
         peer: Option<PublicKey>,
     ) -> Result<HubMovePlan, StoreError> {
+        self.plan_move(
+            own,
+            peer.map_or(HubMoveTarget::Own, HubMoveTarget::Peer),
+            false,
+        )
+    }
+
+    pub fn hub_targeted_move_plan(
+        &self,
+        own: PublicKey,
+        wanted: HubMoveTarget,
+    ) -> Result<HubMovePlan, StoreError> {
+        self.plan_move(own, wanted, true)
+    }
+
+    fn plan_move(
+        &self,
+        own: PublicKey,
+        wanted: HubMoveTarget,
+        targeted: bool,
+    ) -> Result<HubMovePlan, StoreError> {
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
             Ok(HubMovePlan {
                 own,
-                peer,
+                wanted,
                 role: hub_local::read_effective(&snapshot, || Ok(own.fingerprint()))?,
-                target: target(&snapshot, own, peer)?,
+                target: target(&snapshot, own, wanted, targeted, self.incarnation())?,
+                targeted,
             })
         })
     }
@@ -127,45 +295,129 @@ impl FedStore {
     ) -> Result<HubMoveWrite, StoreError> {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            if let Some(overtaken) = plan.overtaken(&tx)? {
+            if let Some(blocked) = leave_blocker(&tx)? {
+                return Ok(blocked);
+            }
+            if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
             }
+            let recovery = move_recovery(&tx)?;
+            if recovery.notification.is_some()
+                || (recovery.null_binding && !plan.targeted)
+                || (recovery.pending.is_some() && plan.targeted)
+            {
+                return Ok(HubMoveWrite::HoldOutstanding);
+            }
             tx.execute(
-                "INSERT INTO hub_move_pending (singleton, request_key) VALUES (1, ?1)",
-                [request_key],
+                "INSERT INTO hub_move_pending (singleton, request_key, target_admission, target_machine_id)
+                 VALUES (1, ?1, ?2, ?3)",
+                rusqlite::params![request_key, plan.targeted, plan.target_machine_id()],
             )?;
             tx.commit()?;
             Ok(HubMoveWrite::Done)
         })
     }
 
-    /// Write the choice and delete the pending key in one transaction. So a key that
-    /// is still pending proves that its choice was never written.
     pub fn hub_move_commit(
         &self,
         plan: &HubMovePlan,
         request_key: &str,
         hold_until_ms: i64,
     ) -> Result<HubMoveWrite, StoreError> {
+        self.hub_move_commit_hold(
+            plan,
+            request_key,
+            HubMoveHold::Timed(hold_until_ms),
+            |_, _| None::<((), String)>,
+        )
+    }
+
+    /// Write the choice and remove its pending admission key in one transaction. For a
+    /// persistent hold, the same write saves the notification before any send.
+    /// A remote pin must come with a session guard kept until commit.
+    pub fn hub_move_commit_hold<G>(
+        &self,
+        plan: &HubMovePlan,
+        request_key: &str,
+        hold: HubMoveHold,
+        lock_remote_pin: impl FnOnce(PublicKey, Option<i64>) -> Option<(G, String)>,
+    ) -> Result<HubMoveWrite, StoreError> {
+        self.commit_move(
+            plan,
+            request_key,
+            hold,
+            lock_remote_pin,
+            fed_core::time::now_ms,
+        )
+    }
+
+    fn commit_move<G>(
+        &self,
+        plan: &HubMovePlan,
+        request_key: &str,
+        hold: HubMoveHold,
+        lock_remote_pin: impl FnOnce(PublicKey, Option<i64>) -> Option<(G, String)>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<HubMoveWrite, StoreError> {
         let written = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            if let Some(overtaken) = plan.overtaken(&tx)? {
+            if let Some(blocked) = leave_blocker(&tx)? {
+                return Ok(blocked);
+            }
+            if let Some(overtaken) = plan.overtaken(&tx, self.incarnation())? {
                 return Ok(overtaken);
             }
-            // Read the clock only here, because waiting for the transaction takes time.
-            if sql_integer(fed_core::time::now_ms())? >= hold_until_ms {
-                return Ok(HubMoveWrite::HoldEnded);
-            }
-            let pending = tx.execute(
-                "DELETE FROM hub_move_pending WHERE request_key = ?1",
-                [request_key],
-            )?;
-            if pending == 0 {
+            let recovery = move_recovery(&tx)?;
+            if !recovery.pending.as_ref().is_some_and(|pending| {
+                pending.request_key == request_key
+                    && pending.targeted == plan.targeted
+                    && pending.target_machine_id.as_deref() == plan.target_machine_id()
+            }) {
                 return Ok(HubMoveWrite::NotPending);
             }
+            if recovery.notification.is_some() {
+                return Ok(HubMoveWrite::HoldOutstanding);
+            }
             let own = plan.own.fingerprint();
-            let wanted = plan.peer.unwrap_or(plan.own).fingerprint();
-            hub::choose(&tx, hub::read(&tx)?, Some(&wanted), &own)?;
+            let wanted = plan.wanted.fingerprint(plan.own);
+            let old = hub::read(&tx)?;
+            let remote_pin = match hold {
+                HubMoveHold::Timed(_) => {
+                    if recovery.null_binding || (plan.targeted && plan.target_machine_id().is_none()) {
+                        return Ok(HubMoveWrite::PersistentRequired);
+                    }
+                    None
+                }
+                HubMoveHold::Persistent => {
+                    if !plan.targeted || wanted.is_none() {
+                        return Ok(HubMoveWrite::NotPending);
+                    }
+                    match plan.wanted {
+                        HubMoveTarget::Peer(peer) => lock_remote_pin(peer, plan.target.pairing),
+                        _ => None,
+                    }
+                }
+            };
+            let exact = match (hold, plan.wanted) {
+                // Only a pin for the choice revalidated in this transaction is usable.
+                (HubMoveHold::Persistent, HubMoveTarget::Own) => old.as_ref().filter(|hub| hub.choice.fingerprint.as_deref() == Some(&own))
+                    .and_then(|hub| hub.pin.as_ref()).map(|pin| pin.spki_sha256.clone()),
+                _ => remote_pin.as_ref().map(|(_, pin)| pin.clone()),
+            };
+            if !hub::choose_if(&tx, old, wanted.as_deref(), &own, || match hold {
+                HubMoveHold::Timed(until_ms) => Ok(sql_integer(clock())? < until_ms),
+                HubMoveHold::Persistent => Ok(true),
+            })? {
+                return Ok(HubMoveWrite::HoldEnded);
+            }
+            tx.execute("DELETE FROM hub_move_pending WHERE request_key = ?1", [request_key])?;
+            if let (HubMoveHold::Persistent, Some(wanted)) = (hold, wanted) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO hub_move_binding (singleton, request_key, target_fingerprint, target_hub_id)
+                     VALUES (1, ?1, ?2, ?3)",
+                    rusqlite::params![request_key, wanted, exact],
+                )?;
+            }
             self.commit_hub_hello(tx)?;
             Ok(HubMoveWrite::Done)
         });
@@ -174,6 +426,28 @@ impl FedStore {
             self.management_signals.hub_changed();
         }
         written
+    }
+
+    pub fn hub_move_recovery(&self) -> Result<HubMoveRecovery, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            move_recovery(&snapshot)
+        })
+    }
+
+    /// An acknowledgment only covers the saved notification this call sent.
+    pub fn hub_move_acknowledge(&self, sent: &HubMoveNotification) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            let sql = if sent.target_hub_id.is_some() {
+                "DELETE FROM hub_move_binding
+                 WHERE request_key = ?1 AND target_hub_id IS ?2 AND null_acknowledged = 0"
+            } else {
+                "UPDATE hub_move_binding SET null_acknowledged = 1
+                 WHERE request_key = ?1 AND target_hub_id IS ?2 AND null_acknowledged = 0"
+            };
+            conn.execute(sql, rusqlite::params![sent.request_key, sent.target_hub_id])?;
+            Ok(())
+        })
     }
 
     pub fn hub_move_pending(&self) -> Result<Option<String>, StoreError> {
