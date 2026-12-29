@@ -142,7 +142,13 @@ website.
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
         ("join", "enroll") => ("join enroll", "\n\nRead {\"account_token\", \"signin_context\"} as JSON on standard input and enroll only\nConnected Devices, on a computer whose account key works already. Both values are secret\nand appear nowhere else. Prints {\"state\": \"active\"}, or {\"state\": \"pending\"} with the\n12-digit code to compare. join status goes on from there, and join cancel stops it."),
-        ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3."),
+        ("join", "status") => ("join status", " [--with-waiting-date]
+
+Check this computer's join once, collecting its credential if the join is approved.
+Prints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3.
+
+  --with-waiting-date     Include the last known activate_after_ms (Unix milliseconds as
+                          a decimal string) if pending and the local service supports it."),
         ("join", "copy") => ("join copy", "\n\nPrint the optional device-copy header for ck account as a JSON object. Reads no standard input."),
         ("join", "cancel") => ("join cancel", " [--enrollment <id>]
 

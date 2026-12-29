@@ -3231,6 +3231,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated join-enroll-v2 vectors)",
         "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
     },
+    "test-vectors/join-waiting-date-v1/README.md": {
+        "sha256": "e790e2786cffdcb0c4e17834693e1708dd75de67791394fbb9baae06fb68611c",
+        "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
+        "source_path": "test-vectors/join-waiting-date-v1/README.md",
+    },
+    "test-vectors/join-waiting-date-v1/SHA256SUMS": {
+        "sha256": "1473437c4e66fc3b8f1306bc4d6037502261dd685cb58a4b866d55ca6ac5c5da",
+        "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
+    },
+    "test-vectors/join-waiting-date-v1/cases.json": {
+        "sha256": "88c829a5aa42b54e3822b73313007556a46a64c03b14382db40f43076ac04c89",
+        "source_repo": "callosum (production-generated join-waiting-date-v1 vectors)",
+        "source_path": "crates/fed-runtime/src/cli/device_approval_tests.rs",
+    },
     "test-vectors/join-cancel-v1/README.md": {
         "sha256": "4074aa8b4daf82a520751726cae7f8aca41d5dcc609ceb4f5bacbd765ed8a21f",
         "source_repo": "callosum (production-generated join-cancel-v1 vectors)",
