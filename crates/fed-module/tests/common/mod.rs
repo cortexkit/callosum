@@ -11,6 +11,7 @@ pub(crate) mod conformance;
 pub(crate) mod conformance_peer;
 pub(crate) mod forwarded_provider;
 pub(crate) mod modeflip;
+pub(crate) mod release_phone;
 pub(crate) mod rig_report;
 pub(crate) mod serving_peer;
 

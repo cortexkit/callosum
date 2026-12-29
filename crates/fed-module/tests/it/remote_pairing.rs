@@ -177,6 +177,7 @@ pub(super) async fn start_computer_configured(
     let fixture = rig_profile(settings);
     let script_path = rig.join("operator-script");
     std::fs::write(&script_path, script).unwrap();
+    let operator_events = rig.join("operator-events");
     assert!(modules.get("callosum").is_none());
     modules["callosum"] = json!({"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]});
     let daemon = start_daemon_in_with_env(
@@ -187,6 +188,10 @@ pub(super) async fn start_computer_configured(
         WAIT,
         &[
             ("SUBC_TEST_OPERATOR_SCRIPT", script_path.into_os_string()),
+            (
+                "SUBC_TEST_OPERATOR_EVENTS",
+                operator_events.into_os_string(),
+            ),
             ("SUBC_TEST_OPERATOR_TIMEOUT_MS", prompt_timeout_ms.into()),
             (
                 "SUBC_TEST_OPERATOR_APP_HARNESS",
