@@ -5955,20 +5955,6 @@ unverified key name appears in the reply. In `complete`, only a pending
 done blocked by capacity can contribute `recovery_capacity`. A pending
 done blocked by `vault_unavailable` contributes no blocker.
 
-Runtime workers capture a `RecoveryStatusCut` before their checks. They use
-`RecoveryStatusFacts` to set the checked local activity, complete guard result,
-and per-witness receipt state (unknown, no verified receipt, verified but
-not counted, or counted), and to note validated current slot, removal,
-signer or capacity blockers. `set_recovery_status` replaces the incident's
-facts after rechecking the inputs; use an empty facts value to withdraw a
-check made stale by its input streams. A changed start, hold, fleet, hub
-link or registration invalidates the cut. Durable incident, done, skip and
-conflict rows are read separately. The start writer stores `witnesses` as
-the JSON array of sorted machine IDs. Saving a local receipt before it is
-published, or later acknowledging that publication, does not tell status
-which witnesses count. The facts are for display only, never receipt or
-release authority.
-
 [Generated requests and expected replies](../crates/fed-module/tests/fixtures/permission-recovery-status-v1/)
 are available for independent replay, not producer interoperability evidence.
 
