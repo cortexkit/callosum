@@ -40,7 +40,13 @@ async fn keep_as_new_reads_then_keeps_and_handles_null_and_already_kept() {
         calls: Mutex::new(Vec::new()),
     };
     let mut out = Vec::new();
-    keep_as_new_with_ops(&ops, &mut out).await.unwrap();
+    let mut warning = Vec::new();
+    keep_as_new_with_ops(&ops, &mut out, &mut warning)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(warning)
+        .unwrap()
+        .contains("permanently delete Fonsos and their chats"));
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "This computer is kept as a new one. If it isn't in your account any more, run ck account login --pair.\n"
@@ -66,7 +72,9 @@ async fn keep_as_new_reads_then_keeps_and_handles_null_and_already_kept() {
         calls: Mutex::new(Vec::new()),
     };
     let mut out = Vec::new();
-    keep_as_new_with_ops(&ops, &mut out).await.unwrap();
+    keep_as_new_with_ops(&ops, &mut out, &mut &mut [][..])
+        .await
+        .unwrap();
     assert!(String::from_utf8(out)
         .unwrap()
         .contains("Nothing to do: Connected Devices doesn't know"));
@@ -79,7 +87,9 @@ async fn keep_as_new_reads_then_keeps_and_handles_null_and_already_kept() {
         calls: Mutex::new(Vec::new()),
     };
     let mut out = Vec::new();
-    keep_as_new_with_ops(&ops, &mut out).await.unwrap();
+    keep_as_new_with_ops(&ops, &mut out, &mut &mut [][..])
+        .await
+        .unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         "This computer is already kept as a new one.\n"
@@ -96,6 +106,24 @@ async fn keep_as_new_reads_then_keeps_and_handles_null_and_already_kept() {
         calls: Mutex::new(Vec::new()),
     };
     let mut out = Vec::new();
-    let err = keep_as_new_with_ops(&ops, &mut out).await.unwrap_err();
+    let mut warning = Vec::new();
+    let err = keep_as_new_with_ops(&ops, &mut out, &mut warning)
+        .await
+        .unwrap_err();
+    assert!(!warning.is_empty());
     assert_eq!(err.message, "You declined. No change was made.");
+}
+
+#[tokio::test]
+async fn keep_as_new_requires_delivery_of_the_warning_before_confirmation() {
+    let ops = FakeOps {
+        current: serde_json::json!({"replacement":{"id":"ab".repeat(16),"state":"replaced","same_key":true}}),
+        keep_reply: Ok(serde_json::json!({"replacement":{"state":"kept"}})),
+        calls: Mutex::new(Vec::new()),
+    };
+    let mut full = &mut [][..];
+    assert!(keep_as_new_with_ops(&ops, &mut Vec::new(), &mut full)
+        .await
+        .is_err());
+    assert_eq!(ops.calls.lock().unwrap().len(), 1);
 }

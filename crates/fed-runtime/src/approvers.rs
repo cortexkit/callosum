@@ -341,8 +341,11 @@ fn wire_keys(local: &ApproverSnapshot) -> Vec<(String, ApproverKey)> {
     paired.chain(own).collect()
 }
 
-/// The digest of the offered key if the store has exactly this key for exactly this pairing.
-fn current_digest(local: &ApproverSnapshot, offered: &ApproverKey) -> Result<String, Failure> {
+/// Use the same local display name as the initial list, never a caller's label.
+fn current_key(
+    local: &ApproverSnapshot,
+    offered: &ApproverKey,
+) -> Result<(String, ApproverKey), Failure> {
     wire_keys(local)
         .into_iter()
         .find(|(_, stored)| {
@@ -355,7 +358,6 @@ fn current_digest(local: &ApproverSnapshot, offered: &ApproverKey) -> Result<Str
                 && stored.device_key == offered.device_key
                 && stored.pairing_id == offered.pairing_id
         })
-        .map(|(digest, _)| digest)
         .ok_or(Failure::NotCurrent)
 }
 
@@ -502,10 +504,9 @@ impl Approvers {
 
     async fn offer_in_turn(
         &self,
-        mut device: ApproverKey,
+        device: ApproverKey,
         live: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<ListedState, Failure> {
-        device.name = device.name.as_deref().and_then(wire_name);
         let mut state = self.state.lock().await;
         let mut last = Failure::Reconnected;
         for _ in 0..ATTEMPTS {
@@ -529,11 +530,14 @@ impl Approvers {
         // An ended pairing of this device must be gone first. Otherwise its key would keep
         // the new one from being the device's first.
         let (registration, local) = self.compare(state).await?;
-        let key = current_digest(&local, device)?;
+        let (key, mut stored) = current_key(&local, device)?;
+        // The local slot is shared; only the live registration distinguishes
+        // a vault-held key from one held by the local desktop app.
+        stored.kind = device.kind;
         if !live() {
             return Err(Failure::NotLive);
         }
-        let offer = self.service.offer(device.clone());
+        let offer = self.service.offer(stored);
         let mut view = state.view.take().ok_or(Failure::Reconnected)?;
         let answer = match self.call(state, registration, offer).await {
             Err(failure) if failure.is_final() => {
@@ -546,7 +550,7 @@ impl Approvers {
         state.view = Some(view);
         // The pairing or the key may have ended while the service took the key.
         let (_, local) = self.compare(state).await?;
-        current_digest(&local, device)?;
+        current_key(&local, device)?;
         Ok(answer)
     }
 

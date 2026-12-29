@@ -333,15 +333,14 @@ again. As soon as it's online, it learns that it was replaced and signs itself o
 your account. Its Fonsos stay asleep there, so that nothing is done twice. That stays
 so after a restart, and also if you sign in to your account on it again.
 
-If you don't need it any more, run `ck setup --uninstall` on it. If you want to use it
-as a computer of its own, run `ck callosum keep-as-new` on it and verify it's you. The
-Fonsos and sign-ins that the new computer took over stay there. Then add it to your
-account again with `ck account login --pair`, and pair it with your other computers.
+Keep using the replacement. **Do not run `ck callosum keep-as-new` yet.** It
+can permanently delete Fonsos and their chats on the old computer.
 
-If all its data was copied to the new computer and you want to go on with the old one
-after all, run `ck machine use-again` on it, and then `ck account login --pair`. Until you
-have signed in, the new computer goes on, and your phones and other computers don't
-connect to the old one.
+**If you copied all the data to a new computer and chose it to replace the old
+one, keep using the new computer.** Do not run `ck machine use-again` on the old
+computer. If you already ran it, do not finish switching back by signing in there.
+Switching back can delete your Fonsos and their chats on the old computer. Keep both
+copies intact and contact [support](https://cortexkit.io/support).
 
 ### Remove a device
 
@@ -576,7 +575,8 @@ router's settings.
 
 ### Platform differences
 
-Connected Devices runs on Windows, Linux and macOS. These parts differ:
+Connected Devices runs on Windows, Linux and macOS. On Mac it runs natively
+on both Apple silicon and Intel, starting with macOS 15. These parts differ:
 
 - **Choosing the main network.** On Linux, Connected Devices reads the default
   route from the kernel's routing table. On macOS, it asks the `route`
@@ -1044,10 +1044,8 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum use-shared-permissions` lets a returned computer use the permissions
   for all your computers before it hears from the others (see "This computer was away
   from your account" below). The CortexKit service asks you to verify it's you.
-- `ck callosum keep-as-new` keeps this computer as a new one after another computer
-  took its place (see "You find an old computer that was replaced" above). The
-  CortexKit service asks you to verify it's you. If this computer wasn't replaced, it
-  says so and changes nothing.
+- `ck callosum keep-as-new` keeps a replaced computer as a separate computer.
+  **Do not run it yet.** It can permanently delete Fonsos and chats here.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,

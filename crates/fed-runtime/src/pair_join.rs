@@ -135,10 +135,13 @@ const KEY_CHANGED_SIGN_IN_UNKNOWN: &str =
 pub const REFUSED: &str = "fed_join_refused";
 
 pub fn is_operation(operation: &str) -> bool {
-    matches!(
-        operation,
-        MATERIAL | PROOFS | ADOPT | ENROLL | STATUS | COPY | CANCEL
-    )
+    operation_label(operation).is_some()
+}
+
+fn operation_label(operation: &str) -> Option<&'static str> {
+    [MATERIAL, PROOFS, ADOPT, ENROLL, STATUS, COPY, CANCEL]
+        .into_iter()
+        .find(|&label| label == operation)
 }
 
 // Saved, so a member that a newer version added is ignored.
@@ -266,9 +269,48 @@ enum JoinError {
     /// reported beside the reason.
     Refused(RefusalReason, String, Option<Value>),
     /// The vault, the store or the cloud did not answer; retrying may succeed.
-    Unavailable(String),
+    Unavailable(JoinStep, String),
 }
 
+#[derive(Clone, Copy)]
+enum JoinStep {
+    SavedPending,
+    FormerAccount,
+    MachineKeyRead,
+    PushSealStage,
+    PushSealDiscard,
+    LocalStore,
+    DeviceKey,
+    DeviceProof,
+    HostName,
+    Enrollment,
+}
+
+impl JoinStep {
+    fn label(self) -> &'static str {
+        match self {
+            Self::SavedPending => "saved_pending",
+            Self::FormerAccount => "former_account",
+            Self::MachineKeyRead => "machine_key_read",
+            Self::PushSealStage => "push_seal_stage",
+            Self::PushSealDiscard => "push_seal_discard",
+            Self::LocalStore => "local_store",
+            Self::DeviceKey => "device_key",
+            Self::DeviceProof => "device_proof",
+            Self::HostName => "host_name",
+            Self::Enrollment => "enrollment",
+        }
+    }
+
+    fn unavailable(self, message: impl ToString) -> JoinError {
+        JoinError::Unavailable(self, message.to_string())
+    }
+}
+
+use JoinStep::{
+    DeviceKey, DeviceProof, Enrollment, FormerAccount, HostName, LocalStore, MachineKeyRead,
+    PushSealDiscard, PushSealStage, SavedPending,
+};
 use RefusalReason::{
     AccountKeyMismatch, AccountKeyUnproven, AlreadyActive, AlreadyJoined, AlreadyWaiting, Ended,
     InvalidRequest, Mismatch, NoMachineKey, NoMaterial,
@@ -297,10 +339,6 @@ pub fn refusal_detail(reason: RefusalReason, detail: Option<Value>) -> Value {
     detail
 }
 
-fn unavailable(message: impl ToString) -> JoinError {
-    JoinError::Unavailable(message.to_string())
-}
-
 /// Runs one operation; the caller holds the context's writer lock, which serializes these
 /// with enrollment, login and withdrawal over the same staged state.
 pub(crate) async fn handle(
@@ -308,6 +346,7 @@ pub(crate) async fn handle(
     operation: &str,
     params: Value,
 ) -> HandlerOutcome {
+    let operation = operation_label(operation).unwrap_or("unknown");
     let result = match operation {
         MATERIAL => match decode::<MaterialParams>(params) {
             Ok(params) => material(context, params).await,
@@ -343,10 +382,10 @@ pub(crate) async fn handle(
         },
         _ => Err(refused(InvalidRequest, "unknown join operation")),
     };
-    outcome(result)
+    outcome(operation, result)
 }
 
-fn outcome(result: Result<Value, JoinError>) -> HandlerOutcome {
+fn outcome(operation: &'static str, result: Result<Value, JoinError>) -> HandlerOutcome {
     match result {
         Ok(value) => HandlerOutcome::Response(serde_json::to_vec(&value).expect("join reply")),
         Err(JoinError::Refused(reason, message, detail)) => HandlerOutcome::ErrorWithDetail {
@@ -354,10 +393,14 @@ fn outcome(result: Result<Value, JoinError>) -> HandlerOutcome {
             message,
             detail: refusal_detail(reason, detail),
         },
-        Err(JoinError::Unavailable(message)) => HandlerOutcome::Error {
-            code: "fed_target_unavailable".into(),
-            message,
-        },
+        Err(JoinError::Unavailable(step, message)) => {
+            tracing::warn!(target: "secret-source", operation_code = operation, step_code = step.label(),
+                "Join operation unavailable");
+            HandlerOutcome::Error {
+                code: "fed_target_unavailable".into(),
+                message,
+            }
+        }
     }
 }
 
@@ -366,19 +409,19 @@ fn outcome(result: Result<Value, JoinError>) -> HandlerOutcome {
 /// credential over theirs, nor theirs over the join's.
 pub(crate) async fn in_flight(context: &Arc<Context>) -> Result<bool, String> {
     let context_for_store = Arc::clone(context);
-    let attempt = blocking("read join attempt", move || {
+    let attempt = blocking(LocalStore, "read join attempt", move || {
         read_attempt(&context_for_store)
     })
     .await
     .map_err(|error| match error {
-        JoinError::Refused(_, message, _) | JoinError::Unavailable(message) => message,
+        JoinError::Refused(_, message, _) | JoinError::Unavailable(_, message) => message,
     })?;
     if attempt.is_some() {
         return Ok(true);
     }
     match saved_request(context, &client(context)).await {
         Ok(saved) => Ok(saved.is_some_and(|saved| saved.is_join())),
-        Err(JoinError::Refused(_, message, _) | JoinError::Unavailable(message)) => Err(message),
+        Err(JoinError::Refused(_, message, _) | JoinError::Unavailable(_, message)) => Err(message),
     }
 }
 
@@ -394,15 +437,16 @@ async fn saved_request(
             Err(refused(Mismatch, UNREADABLE_REQUEST))
         }
         Err(EnrollmentError::SealingKeyLost) => Err(refused(Mismatch, LOST_SIGN_IN)),
-        Err(error) => Err(unavailable(error)),
+        Err(error) => Err(SavedPending.unavailable(error)),
     }
 }
 
 /// The id of the saved request, if this version understands the request.
 async fn saved_request_id(context: &Arc<Context>) -> Result<Option<String>, JoinError> {
     let secrets = Arc::clone(&context.secrets);
-    blocking("read saved request id", move || {
-        let saved = EnrollmentStore::read_pending(secrets.as_ref()).map_err(unavailable)?;
+    blocking(SavedPending, "read saved request id", move || {
+        let saved = EnrollmentStore::read_pending(secrets.as_ref())
+            .map_err(|error| SavedPending.unavailable(error))?;
         Ok(saved
             .and_then(|bytes| PendingEnrollment::decode(&bytes, true).ok())
             .map(|saved| saved.enrollment.enrollment_id))
@@ -412,10 +456,10 @@ async fn saved_request_id(context: &Arc<Context>) -> Result<Option<String>, Join
 
 async fn request_is_unreadable(context: &Arc<Context>) -> Result<bool, JoinError> {
     let secrets = Arc::clone(&context.secrets);
-    blocking("read saved request", move || {
+    blocking(SavedPending, "read saved request", move || {
         crate::rdv_pending::saved_request(&secrets, &secrets.keypair())
             .map(|request| request == SavedRequest::Unreadable)
-            .map_err(unavailable)
+            .map_err(|error| SavedPending.unavailable(error))
     })
     .await
 }
@@ -438,7 +482,7 @@ fn vault(context: &Context) -> Result<&Arc<dyn LocalManagementCall>, JoinError> 
     context
         .vault
         .as_ref()
-        .ok_or_else(|| unavailable("the vault is not connected yet"))
+        .ok_or_else(|| MachineKeyRead.unavailable("the vault is not connected yet"))
 }
 
 /// `signing:ck-account-machine:<n>`, n a positive decimal with no leading zero.
@@ -466,7 +510,7 @@ async fn machine_key(context: &Context, id: &str) -> Result<String, JoinError> {
             "this computer has no account machine key under that id, or no read grant on it; \
              sign in with ck account first",
         )),
-        Err(OwnKeyReadError::Failed(reason)) => Err(unavailable(reason)),
+        Err(OwnKeyReadError::Failed(reason)) => Err(MachineKeyRead.unavailable(reason)),
     }
 }
 
@@ -482,12 +526,13 @@ fn client(context: &Context) -> cortexkit_fed_client::enrollment::EnrollmentClie
 }
 
 async fn blocking<T: Send + 'static>(
+    step: JoinStep,
     label: &'static str,
     work: impl FnOnce() -> Result<T, JoinError> + Send + 'static,
 ) -> Result<T, JoinError> {
     crate::blocking::run_blocking(label, work)
         .await
-        .map_err(|_| unavailable("local join step could not complete"))?
+        .map_err(|_| step.unavailable("local join step could not complete"))?
 }
 
 fn read_field<T: serde::de::DeserializeOwned>(
@@ -499,7 +544,7 @@ fn read_field<T: serde::de::DeserializeOwned>(
         Ok(Some(value)) => serde_json::from_value(value)
             .map(Some)
             .map_err(|_| refused(Mismatch, UNREADABLE_REQUEST)),
-        Err(error) => Err(unavailable(error)),
+        Err(error) => Err(LocalStore.unavailable(error)),
     }
 }
 
@@ -513,7 +558,7 @@ fn write_field<T: Serialize>(
         .secrets
         .store()
         .set_enrollment_field(field, &value)
-        .map_err(unavailable)
+        .map_err(|error| LocalStore.unavailable(error))
 }
 
 fn read_attempt(context: &Context) -> Result<Option<Attempt>, JoinError> {
@@ -545,7 +590,7 @@ fn credential_present(context: &Context) -> Result<bool, JoinError> {
     match context.secrets.sign_in_fault() {
         Ok(Some(SignInFault::Lost)) => Ok(false),
         Ok(Some(SignInFault::OtherKey)) => Err(refused(AccountKeyMismatch, KEY_CHANGED)),
-        Ok(None) | Err(_) => Err(unavailable(reason)),
+        Ok(None) | Err(_) => Err(FormerAccount.unavailable(reason)),
     }
 }
 
@@ -593,7 +638,7 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
                 .await
         }
         CredentialStanding::Unanswered => {
-            return Err(unavailable(
+            return Err(FormerAccount.unavailable(
                 "the cloud did not answer whether this computer is still in its account",
             ))
         }
@@ -601,7 +646,7 @@ async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
         // longer has this computer.
         _ => return Err(already_joined(context)),
     }
-    .map_err(unavailable)?;
+    .map_err(|error| FormerAccount.unavailable(error))?;
     if credential_present(context)? {
         return Err(already_joined(context));
     }
@@ -620,7 +665,7 @@ async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
         *crate::lock_poison::lock(&context.join_poll_floor) = None;
         match status(context, false).await {
             Ok(reply) if reply["state"] == "active" => return Err(already_joined(context)),
-            Err(error @ JoinError::Unavailable(_)) => return Err(error),
+            Err(error @ JoinError::Unavailable(..)) => return Err(error),
             Err(JoinError::Refused(Ended, ..))
                 if saved_request(context, &client(context)).await?.is_none() =>
             {
@@ -638,7 +683,7 @@ async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
     match client(context).poll(None, 0).await {
         Ok(Some(EnrollmentOutcome::Active { .. })) => return Err(already_joined(context)),
         Ok(Some(EnrollmentOutcome::Pending { poll_errors, .. })) if poll_errors > 0 => {
-            return Err(unavailable(
+            return Err(SavedPending.unavailable(
                 "the cloud did not answer whether an earlier request of this computer still waits",
             ))
         }
@@ -664,7 +709,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
     leave_former_account(context).await?;
     machine_key(context, &params.machine_key_id).await?;
     let context_for_store = Arc::clone(context);
-    let push_key = blocking("stage join material", move || {
+    let push_key = blocking(PushSealStage, "stage join material", move || {
         let context = context_for_store;
         let push = push(&context);
         let previous = read_attempt(&context)?;
@@ -675,7 +720,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
             Some(mut attempt)
                 if push
                     .find_staged(&attempt.push_seal_pubkey_hex)
-                    .map_err(unavailable)?
+                    .map_err(|error| PushSealStage.unavailable(error))?
                     .is_some() =>
             {
                 if attempt.machine_key_id != params.machine_key_id {
@@ -693,9 +738,13 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
                 let keep = context
                     .secrets
                     .uncertain_enrollment_keys()
-                    .map_err(unavailable)?;
-                push.prune_abandoned(&keep).map_err(unavailable)?;
-                let public = push.stage().map_err(unavailable)?.to_hex();
+                    .map_err(|error| LocalStore.unavailable(error))?;
+                push.prune_abandoned(&keep)
+                    .map_err(|error| PushSealStage.unavailable(error))?;
+                let public = push
+                    .stage()
+                    .map_err(|error| PushSealStage.unavailable(error))?
+                    .to_hex();
                 (
                     Attempt {
                         machine_key_id: params.machine_key_id,
@@ -718,7 +767,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
                 newly_staged.then_some(attempt.push_seal_pubkey_hex.as_str()),
                 missing_stage.as_deref(),
             )
-            .map_err(unavailable)?;
+            .map_err(|error| LocalStore.unavailable(error))?;
         Ok(attempt.push_seal_pubkey_hex)
     })
     .await?;
@@ -728,7 +777,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
         x25519_pubkey_hex: keys.public().to_hex(),
         ed25519_pubkey_hex: keys
             .cloud_signing_public_hex()
-            .ok_or_else(|| unavailable("this computer has no signing key"))?,
+            .ok_or_else(|| DeviceKey.unavailable("this computer has no signing key"))?,
         platform: platform(),
         push_seal_pubkey_hex: push_key,
         capabilities: capabilities(),
@@ -739,7 +788,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     let field =
         |error: fed_core::rdv::device_approval::Error| refused(InvalidRequest, error.to_string());
     let context_for_store = Arc::clone(context);
-    let mut attempt = blocking("read join attempt", move || {
+    let mut attempt = blocking(LocalStore, "read join attempt", move || {
         read_attempt(&context_for_store)
     })
     .await?
@@ -778,7 +827,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     let keys = context.secrets.keypair();
     let ed25519 = keys
         .cloud_signing_public_hex()
-        .ok_or_else(|| unavailable("this computer has no signing key"))?;
+        .ok_or_else(|| DeviceKey.unavailable("this computer has no signing key"))?;
     let fingerprint = PairApprovalFingerprint::new(
         params.machine_ed25519_pubkey_hex.parse().map_err(field)?,
         keys.public().to_hex().parse().map_err(field)?,
@@ -812,7 +861,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     )
     .map_err(|error| match error {
         // The key provider may answer next time; anything else is the input.
-        MessageError::Provider(error) => unavailable(error),
+        MessageError::Provider(error) => DeviceProof.unavailable(error),
         other => refused(InvalidRequest, other.to_string()),
     })?;
     // Record what was signed before the proofs leave, so `adopt` can tell this
@@ -829,7 +878,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     let excess = attempt.signed.len().saturating_sub(SIGNED_KEPT);
     attempt.signed.drain(..excess);
     let context_for_store = Arc::clone(context);
-    blocking("record join proofs", move || {
+    blocking(LocalStore, "record join proofs", move || {
         write_attempt(&context_for_store, Some(&attempt))
     })
     .await?;
@@ -843,7 +892,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
     let keys = context.secrets.keypair();
     let ed25519 = keys
         .cloud_signing_public_hex()
-        .ok_or_else(|| unavailable("this computer has no signing key"))?;
+        .ok_or_else(|| DeviceKey.unavailable("this computer has no signing key"))?;
     if view.roster != "pair"
         || view.device_id != keys.public().to_hex()
         || view.ed25519_pubkey_hex != ed25519
@@ -863,7 +912,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
         .clone()
         .ok_or_else(|| refused(InvalidRequest, "a computer pair names its machine key"))?;
     let context_for_store = Arc::clone(context);
-    let attempt = blocking("read join attempt", move || {
+    let attempt = blocking(LocalStore, "read join attempt", move || {
         read_attempt(&context_for_store)
     })
     .await?;
@@ -891,7 +940,11 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
         }
         // A retry after a lost reply: the attempt was cleared once the enrollment was
         // saved. Only that same enrollment is acknowledged, after the client compares it.
-        None => match client.saved_pending().await.map_err(unavailable)? {
+        None => match client
+            .saved_pending()
+            .await
+            .map_err(|error| SavedPending.unavailable(error))?
+        {
             Some(saved) if saved.enrollment.enrollment_id == view.enrollment_id => saved
                 .push_seal_pubkey_hex
                 .ok_or_else(|| refused(NoMaterial, "the saved join has no sealing key"))?,
@@ -920,7 +973,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
             let other_waits = client
                 .saved_pending()
                 .await
-                .map_err(unavailable)?
+                .map_err(|error| SavedPending.unavailable(error))?
                 .is_some_and(|saved| saved.enrollment.enrollment_id != enrollment_id);
             let reason = if other_waits {
                 AlreadyWaiting
@@ -929,10 +982,10 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
             };
             return Err(refused(reason, message));
         }
-        Err(other) => return Err(unavailable(other)),
+        Err(other) => return Err(Enrollment.unavailable(other)),
     };
     let context_for_store = Arc::clone(context);
-    blocking("clear join attempt", move || {
+    blocking(LocalStore, "clear join attempt", move || {
         write_attempt(&context_for_store, None)
     })
     .await?;
@@ -956,7 +1009,7 @@ async fn enroll(context: &Arc<Context>, params: JoinEnrollParams) -> Result<Valu
     refuse_if_waiting(context).await?;
     leave_former_account(context).await?;
     let context_for_store = Arc::clone(context);
-    let begun = blocking("read join attempt", move || {
+    let begun = blocking(LocalStore, "read join attempt", move || {
         read_attempt(&context_for_store)
     })
     .await?;
@@ -969,10 +1022,10 @@ async fn enroll(context: &Arc<Context>, params: JoinEnrollParams) -> Result<Valu
     }
     let device_name = crate::cli::enrollment::host_name()
         .await
-        .map_err(|_| unavailable("the system doesn't say what this computer is called"))?;
+        .map_err(|_| HostName.unavailable("the system doesn't say what this computer is called"))?;
     // From here on, only this join is what `status` answers for.
     let context_for_store = Arc::clone(context);
-    blocking("clear join result", move || {
+    blocking(LocalStore, "clear join result", move || {
         write_field(&context_for_store, RESULT_FIELD, None::<&Value>)
     })
     .await?;
@@ -1016,7 +1069,7 @@ async fn start_refused(context: &Arc<Context>, error: EnrollmentError, account: 
         EnrollmentError::StartRefusal {
             status: 429 | 500..=599,
             ..
-        } => unavailable(error),
+        } => Enrollment.unavailable(error),
         EnrollmentError::StartRefusal {
             status, ref code, ..
         } => JoinError::Refused(
@@ -1040,7 +1093,7 @@ async fn start_refused(context: &Arc<Context>, error: EnrollmentError, account: 
             refused(AccountKeyUnproven, crate::signing_keys::UNPROVEN_MESSAGE)
         }
         EnrollmentError::SealingKeyLost => refused(Mismatch, LOST_SIGN_IN),
-        error => unavailable(error),
+        error => Enrollment.unavailable(error),
     }
 }
 
@@ -1087,14 +1140,18 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
         *crate::lock_poison::lock(&context.join_poll_floor) = None;
         // No join is waiting: answer for the last join that ended, and only for it.
         let context_for_store = Arc::clone(context);
-        let ended = blocking("read join result", move || {
+        let ended = blocking(LocalStore, "read join result", move || {
             let secrets = &context_for_store.secrets;
-            let result = secrets.read_pair_join_result().map_err(unavailable)?;
+            let result = secrets
+                .read_pair_join_result()
+                .map_err(|error| LocalStore.unavailable(error))?;
             if let Some(result) = &result {
                 if result.state == PairJoinState::Active {
                     let credential = match secrets.optional_authentication_credential() {
                         Err(_) if matches!(secrets.sign_in_fault(), Ok(Some(_))) => None,
-                        credential => credential.map_err(unavailable)?,
+                        credential => {
+                            credential.map_err(|error| FormerAccount.unavailable(error))?
+                        }
                     };
                     let current_account = credential.as_ref().and_then(|current| {
                         cortexkit_fed_client::enrollment::enrollment_account(&current.device_token)
@@ -1149,7 +1206,7 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
             poll_errors,
             retry_after_s,
             ..
-        })) if poll_errors > 0 => Err(unavailable(format!(
+        })) if poll_errors > 0 => Err(Enrollment.unavailable(format!(
             "the cloud did not answer; check again in {retry_after_s} s"
         ))),
         Ok(Some(EnrollmentOutcome::Pending {
@@ -1162,7 +1219,7 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
         }
         // The writer lock is held since the record above was read, so it can't have
         // gone; report it as unavailable rather than guess what happened.
-        Ok(None) => Err(unavailable("the join's record changed; check again")),
+        Ok(None) => Err(Enrollment.unavailable("the join's record changed; check again")),
         Err(EnrollmentError::Terminal { message, .. }) => {
             Err(refused_enrollment(Ended, message, &enrollment_id))
         }
@@ -1190,7 +1247,7 @@ async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value
             &enrollment_id,
         )),
         // Anything else leaves the join saved, so the next round may pass.
-        Err(error) => Err(unavailable(error)),
+        Err(error) => Err(Enrollment.unavailable(error)),
     }
 }
 
@@ -1218,7 +1275,9 @@ async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, Joi
             Ok(None) => return Ok(json!({"cancelled": false})),
             // It can't be read, or its sign-in can't be completed.
             Err(JoinError::Refused(..)) => saved_request_id(context).await?,
-            Err(JoinError::Unavailable(message)) => return Err(unavailable(message)),
+            Err(JoinError::Unavailable(step, message)) => {
+                return Err(JoinError::Unavailable(*step, message.clone()))
+            }
         };
         if waiting.as_deref() != Some(only) {
             return Err(JoinError::Refused(
@@ -1260,12 +1319,12 @@ async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, Joi
                     enrollment_id.map(|id| json!({ "enrollment_id": id })),
                 ))
             }
-            Err(error) => return Err(unavailable(error)),
+            Err(error) => return Err(Enrollment.unavailable(error)),
         }
         stopped = true;
     }
     let context_for_store = Arc::clone(context);
-    let discarded = blocking("discard join attempt", move || {
+    let discarded = blocking(PushSealDiscard, "discard join attempt", move || {
         let context = context_for_store;
         let attempt = match read_attempt(&context) {
             Ok(Some(attempt)) => attempt,
@@ -1279,12 +1338,12 @@ async fn cancel(context: &Arc<Context>, only: Option<&str>) -> Result<Value, Joi
         };
         push(&context)
             .discard_staged(&attempt.push_seal_pubkey_hex)
-            .map_err(unavailable)?;
+            .map_err(|error| PushSealDiscard.unavailable(error))?;
         EnrollmentStore::clear_enrollment_submission(
             context.secrets.as_ref(),
             &attempt.push_seal_pubkey_hex,
         )
-        .map_err(unavailable)?;
+        .map_err(|error| LocalStore.unavailable(error))?;
         write_attempt(&context, None)?;
         Ok(true)
     })
@@ -1304,8 +1363,11 @@ async fn acceptable_key(
     joining: Option<&str>,
 ) -> Result<Option<KeptKey>, JoinError> {
     let context = Arc::clone(context);
-    let kept = blocking("read kept account key", move || {
-        context.secrets.kept_account_key().map_err(unavailable)
+    let kept = blocking(LocalStore, "read kept account key", move || {
+        context
+            .secrets
+            .kept_account_key()
+            .map_err(|error| LocalStore.unavailable(error))
     })
     .await?;
     Ok(kept.filter(|(account, _)| joining.is_none_or(|joining| joining == account)))
@@ -1342,7 +1404,7 @@ where
     let params: AcceptParams =
         match decode(value.get("params").cloned().unwrap_or_else(|| json!({}))) {
             Ok(params) => params,
-            Err(refusal) => return outcome(Err(refusal)),
+            Err(refusal) => return outcome(ACCEPT_NEW_KEY, Err(refusal)),
         };
     let ticket = match params
         .confirm
@@ -1359,7 +1421,7 @@ where
         let _writer = context.writer.lock().await;
         match key_to_accept(&context).await {
             Ok((_, key)) => key,
-            Err(refusal) => return outcome(Err(refusal)),
+            Err(refusal) => return outcome(ACCEPT_NEW_KEY, Err(refusal)),
         }
     };
     if let Some((account, pin)) = &offered {
@@ -1388,17 +1450,17 @@ where
     let _writer = context.writer.lock().await;
     let (waiting, current) = match key_to_accept(&context).await {
         Ok(found) => found,
-        Err(refusal) => return outcome(Err(refusal)),
+        Err(refusal) => return outcome(ACCEPT_NEW_KEY, Err(refusal)),
     };
     if current != offered {
         return confirmation::stale();
     }
     if let Some((account, pin)) = current {
         let secrets = Arc::clone(&context.secrets);
-        let forgotten = blocking("forget kept account key", move || {
+        let forgotten = blocking(LocalStore, "forget kept account key", move || {
             secrets
                 .give_up_kept_key(&account, &pin)
-                .map_err(unavailable)
+                .map_err(|error| LocalStore.unavailable(error))
         })
         .await;
         match forgotten {
@@ -1406,22 +1468,25 @@ where
                 tracing::info!(target: "secret-source", "The person accepted a new signing key for the account that this computer isn't signed in to any more.");
             }
             Ok(false) => return confirmation::stale(),
-            Err(error) => return outcome(Err(error)),
+            Err(error) => return outcome(ACCEPT_NEW_KEY, Err(error)),
         }
     }
     if !waiting {
-        return outcome(Ok(json!({"state": "none"})));
+        return outcome(ACCEPT_NEW_KEY, Ok(json!({"state": "none"})));
     }
     // The saved join was refused for its key, so the service's poll delay doesn't apply.
     *crate::lock_poison::lock(&context.join_poll_floor) = None;
-    outcome(status(&context, false).await)
+    outcome(ACCEPT_NEW_KEY, status(&context, false).await)
 }
 
 type KeptKey = (String, AccountSigningKeyPin);
 
 /// Whether an enrollment is saved here, and the kept key that accepting would give up.
 async fn key_to_accept(context: &Arc<Context>) -> Result<(bool, Option<KeptKey>), JoinError> {
-    let saved = client(context).saved_pending().await.map_err(unavailable)?;
+    let saved = client(context)
+        .saved_pending()
+        .await
+        .map_err(|error| SavedPending.unavailable(error))?;
     match credential_present(context) {
         Ok(true) => {
             return Err(refused(

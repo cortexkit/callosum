@@ -1275,6 +1275,19 @@ async fn fleet_carrier_claustrum_fleet_revoke_v1_signing() {
     let pending = carrier.store.fleet_publications(fleet).unwrap();
     assert_eq!(pending.len(), 1, "outbound_revoke_sign outbox");
     let pending = &pending[0];
+    // The vault's synthetic public key for the fleet-revoke-v1 recording.
+    // The publisher verifies the signed container before clearing the queue.
+    let mut public = [0; 32];
+    hex::decode_to_slice(
+        "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c",
+        &mut public,
+    )
+    .unwrap();
+    carrier
+        .keybook
+        .lock()
+        .unwrap()
+        .build(machine, vec![], Some(public), None);
     carrier
         .publish_one(
             &carrier.active().unwrap(),
@@ -1285,8 +1298,7 @@ async fn fleet_carrier_claustrum_fleet_revoke_v1_signing() {
         .await
         .expect("sign_revoke reply should be accepted for this computer");
 
-    // Publication checks the signer matches this computer without verifying
-    // against a public key; the sample was signed with the vault's test key.
+    assert!(carrier.store.fleet_publications(fleet).unwrap().is_empty());
     let queued = Record::decode(&pending.value).unwrap();
     let slot = records::bucket_key(&queued).unwrap();
     let entry = fixture
@@ -1295,7 +1307,16 @@ async fn fleet_carrier_claustrum_fleet_revoke_v1_signing() {
         .await
         .unwrap()
         .unwrap();
-    let container: Value = serde_json::from_slice(&entry.bytes.unwrap()).unwrap();
+    let bytes = entry.bytes.unwrap();
+    assert_eq!(
+        carrier
+            .store
+            .fleet_removal_container(fleet, &slot, &fingerprint(&bytes))
+            .unwrap()
+            .as_ref(),
+        Some(&bytes)
+    );
+    let container: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         container["signer"],
         json!({"key":"computer","box_id":machine})

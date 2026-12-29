@@ -16,11 +16,15 @@ pub(super) fn run(args: &[OsString], _json: bool) -> Result<(), CliError> {
     runtime.block_on(async {
         let ops = super::connect_daemon().await?;
         let mut output = io::stdout().lock();
-        keep_as_new_with_ops(&ops, &mut output).await
+        keep_as_new_with_ops(&ops, &mut output, &mut io::stderr()).await
     })
 }
 
-async fn keep_as_new_with_ops(ops: &impl PairOps, output: &mut impl Write) -> Result<(), CliError> {
+async fn keep_as_new_with_ops(
+    ops: &impl PairOps,
+    output: &mut impl Write,
+    warning: &mut impl Write,
+) -> Result<(), CliError> {
     let current = ops
         .call(crate::REPLACEMENT_READ_OPERATION, serde_json::json!({}))
         .await
@@ -47,6 +51,8 @@ async fn keep_as_new_with_ops(ops: &impl PairOps, output: &mut impl Write) -> Re
             .map_err(output_error);
     }
 
+    writeln!(warning, "Warning: Continuing can permanently delete Fonsos and their chats on this computer. To keep them, decline the confirmation and keep using the other computer.")
+        .and_then(|()| warning.flush()).map_err(output_error)?;
     let reply = ops
         .call(
             crate::REPLACEMENT_KEEP_OPERATION,

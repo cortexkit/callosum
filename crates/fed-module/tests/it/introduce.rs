@@ -326,7 +326,9 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
         op: "callosum.presence_watch".into(),
     })
     .unwrap();
-    alfonso.send_frame(&watch, br#"{"any_device":true}"#).await;
+    alfonso
+        .send_frame(&watch, br#"{"any_device":true,"results":true}"#)
+        .await;
     frame(&mut alfonso, |header| {
         matches!(header, FedHeader::Open { id: 1 })
     })
@@ -403,6 +405,7 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
         .unwrap();
     assert!(row(&on_server, &laptop).is_none(), "nothing before the yes");
 
+    let answer = approval_params(&question, &approval);
     alfonso
         .call(
             1,
@@ -411,22 +414,53 @@ async fn introduce_pairs_two_computers_after_a_yes_on_a_paired_app() {
             Some(true),
             None,
             20_000,
-            &json!({"method": "callosum.presence_answer", "params": approval_params(&question, &approval)}),
+            &json!({"method": "callosum.presence_answer", "params": answer}),
         )
         .await;
-    let answered = frame(&mut alfonso, |header| {
-        matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == 1)
-    })
-    .await;
-    assert!(
-        matches!(
-            answered.header,
+    // The local reply and the service verdict travel independently. Only the
+    // two watch notices have a fixed order.
+    let mut notices = Vec::new();
+    let mut answered = false;
+    for _ in 0..3 {
+        let next = frame(&mut alfonso, |header| {
+            matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == 1)
+                || matches!(header, FedHeader::Notice { id: 1 })
+        })
+        .await;
+        match next.header {
             FedHeader::CallFrame {
                 kind: CallFrameKind::Response,
                 ..
+            } => {
+                assert!(!answered);
+                answered = true;
             }
-        ),
-        "{answered:?}"
+            FedHeader::Notice { .. } => {
+                notices.push(serde_json::from_slice::<Value>(&next.body).unwrap())
+            }
+            _ => panic!("unexpected answer: {next:?}"),
+        }
+    }
+    assert!(answered);
+    assert_eq!(notices.len(), 2);
+    for notice in &notices {
+        assert_eq!(notice["request_id"], question["request_id"]);
+        assert_eq!(notice["ended"], "answered");
+    }
+    assert!(notices[0].get("result").is_none());
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(answer["statement"].as_str().unwrap())
+        .chain_update([0])
+        .chain_update(
+            STANDARD
+                .decode(answer["signature"].as_str().unwrap())
+                .unwrap(),
+        )
+        .finalize();
+    assert_eq!(
+        notices[1]["result"],
+        json!({"counted":true,"answer_sha256":format!("{digest:x}")})
     );
 
     let through_studio = json!({"fingerprint": studio.fingerprint(), "name": "studio"});

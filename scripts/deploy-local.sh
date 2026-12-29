@@ -17,7 +17,7 @@
 # running process: healthy, the build it reports is the expected commit, the
 # image it runs is the placed file, and a debugger attach is refused.
 #
-# Usage: scripts/deploy-local.sh --package <ck-callosum-darwin-arm64.zip>
+# Usage: scripts/deploy-local.sh --package <ck-callosum-darwin-{arm64,x64}.zip>
 #        scripts/deploy-local.sh
 #
 # With --package, nothing is compiled here: the program comes from a package,
@@ -161,7 +161,7 @@ package=""
 case "$#:${1:-}" in
   0:) ;;
   2:--package) package="$2" ;;
-  *) fail "usage: deploy-local.sh [--package <ck-callosum-darwin-arm64.zip>]" ;;
+  *) fail "usage: deploy-local.sh [--package <ck-callosum-darwin-{arm64,x64}.zip>]" ;;
 esac
 [ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
 

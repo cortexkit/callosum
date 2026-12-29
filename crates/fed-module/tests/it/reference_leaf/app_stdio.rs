@@ -101,7 +101,7 @@ async fn stdio_app_pairs_reads_changes_and_watches_over_a_real_daemon() {
         &binary,
         &computer,
         paired_already,
-        "approve\n",
+        "approve-interactively\n",
         |settings| {
             settings["expose_profiles"]["mobile"] = json!({"expose":[
                 {"module":MODULE,"operation":"read"},

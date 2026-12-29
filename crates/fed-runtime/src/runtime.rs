@@ -601,7 +601,7 @@ struct OwnRecordSession {
 }
 
 struct OwnKeyWatchFallback {
-    reason: String,
+    category: &'static str,
     retry_after: Duration,
 }
 

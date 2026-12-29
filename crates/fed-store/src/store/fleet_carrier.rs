@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "fleet_carrier_tests.rs"]
+mod tests;
+
 pub struct SeenFleetContainer<'a> {
     pub hash: &'a str,
     pub key: &'a str,
@@ -288,34 +292,7 @@ impl FedStore {
         fleet: &str,
         removals: &[FleetRemoval<'_>],
     ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
-            let mut verified = tx.prepare(
-                "INSERT INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
-                 VALUES (?1, ?2, ?3, ?4, 1)
-                 ON CONFLICT(fleet_id, bucket_key, container_hash) DO UPDATE SET verified = 1
-                 WHERE verified = 0",
-            )?;
-            let mut unverified = tx.prepare(
-                "INSERT OR IGNORE INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
-                 SELECT ?1, ?2, ?3, ?4, 0 WHERE (
-                     SELECT COUNT(*) FROM fleet_removals WHERE fleet_id = ?1 AND verified = 0) < ?5",
-            )?;
-            for row in removals {
-                let (key, hash, container) = (row.key, row.hash, row.container);
-                if row.is_checked {
-                    verified.execute(rusqlite::params![fleet, key, hash, container])?;
-                } else {
-                    unverified.execute(rusqlite::params![
-                        fleet,
-                        key,
-                        hash,
-                        container,
-                        UNVERIFIED_REMOVALS
-                    ])?;
-                }
-            }
-            Ok(())
-        })
+        with_write_transaction(self, |tx| keep_removals(tx, fleet, removals))
     }
 
     /// The key and hash of every kept removal, and whether it is verified. Those come first, so
@@ -820,30 +797,53 @@ impl FedStore {
         })
     }
 
+    /// Acknowledge a queued removal only after the caller has verified its signed container.
+    /// Keep the exact bytes with the acknowledgement in case the hub loses them.
+    /// Returns whether the queued record matched.
     pub fn fleet_record_published(
         &self,
         fleet: &str,
         pending: &FleetPublication,
         key: &str,
         hash: &str,
-    ) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        container: &[u8],
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
             let matched = tx.execute(
                 "DELETE FROM fleet_outbox WHERE fleet_id = ?1 AND kind = ?5
-                   AND record_id = ?2 AND record_digest = ?3 AND value = ?4",
-                rusqlite::params![fleet, pending.id, pending.digest, pending.value, pending.kind],
+                   AND record_id = ?2 AND record_digest = ?3 AND value = ?4
+                   AND issuer = ?6 AND payload IS ?7",
+                rusqlite::params![
+                    fleet,
+                    pending.id,
+                    pending.digest,
+                    pending.value,
+                    pending.kind,
+                    pending.issuer,
+                    pending.payload
+                ],
             )?;
-            if matched != 0 {
-                // Remember the record for status, without claiming it was delivered.
-                tx.execute(
-                    "INSERT OR IGNORE INTO fleet_containers_seen
+            if matched == 0 {
+                return Ok(false);
+            }
+            // Remember the record for status, without claiming it was delivered.
+            tx.execute(
+                "INSERT OR IGNORE INTO fleet_containers_seen
                      (fleet_id, container_hash, record_id, record_digest, issuer, record, bucket_key, outcome)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'published_local')",
-                    rusqlite::params![fleet, hash, pending.id, pending.digest, pending.issuer, pending.value, key],
-                )?;
-            }
-            tx.commit()
+                rusqlite::params![fleet, hash, pending.id, pending.digest, pending.issuer, pending.value, key],
+            )?;
+            keep_removals(
+                tx,
+                fleet,
+                &[FleetRemoval {
+                    key,
+                    hash,
+                    container,
+                    is_checked: true,
+                }],
+            )?;
+            Ok(true)
         })
     }
 
@@ -883,6 +883,39 @@ impl FedStore {
             tx.commit()
         })
     }
+}
+
+fn keep_removals(
+    tx: &rusqlite::Transaction<'_>,
+    fleet: &str,
+    removals: &[FleetRemoval<'_>],
+) -> rusqlite::Result<()> {
+    let mut verified = tx.prepare(
+        "INSERT INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
+         VALUES (?1, ?2, ?3, ?4, 1)
+         ON CONFLICT(fleet_id, bucket_key, container_hash) DO UPDATE SET verified = 1
+         WHERE verified = 0",
+    )?;
+    let mut unverified = tx.prepare(
+        "INSERT OR IGNORE INTO fleet_removals (fleet_id, bucket_key, container_hash, container, verified)
+         SELECT ?1, ?2, ?3, ?4, 0 WHERE (
+             SELECT COUNT(*) FROM fleet_removals WHERE fleet_id = ?1 AND verified = 0) < ?5",
+    )?;
+    for row in removals {
+        let (key, hash, container) = (row.key, row.hash, row.container);
+        if row.is_checked {
+            verified.execute(rusqlite::params![fleet, key, hash, container])?;
+        } else {
+            unverified.execute(rusqlite::params![
+                fleet,
+                key,
+                hash,
+                container,
+                UNVERIFIED_REMOVALS
+            ])?;
+        }
+    }
+    Ok(())
 }
 
 fn same_verdict(stored: &[u8], answer: &cortexkit_fleet_records::result::ResultRecord) -> bool {

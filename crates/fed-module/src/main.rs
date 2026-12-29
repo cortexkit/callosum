@@ -443,6 +443,9 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         provided_capabilities
             .push(subc_protocol::session::PRESENCE_REQUEST_WORDS_CAPABILITY.into());
     }
+    if fed_module::presence::PRESENCE_RESULTS_SERVED {
+        provided_capabilities.push(subc_protocol::session::PRESENCE_RESULT_CAPABILITY.into());
+    }
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
     }
@@ -2345,6 +2348,12 @@ impl ModuleHandler for FedModuleHandler {
         (reply, approval_service::proof(supported, proof))
     }
 
+    async fn presence_result(&self, result: subc_protocol::session::PresenceResult) {
+        if let Some(registry) = self.state.presence.get() {
+            registry.relay_result(result).await;
+        }
+    }
+
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         // One DEBUG line per local call (see
         // `log_local_management_call`): whether a local module's call reached
@@ -3385,6 +3394,9 @@ impl ModuleHandler for FedModuleHandler {
     }
 
     async fn on_hello_ack(&self, ack: &subc_protocol::ModuleHelloAckBody) {
+        if let Some(registry) = self.state.presence.get() {
+            registry.registration_changed();
+        }
         let reads = fleet_carrier::Reads::of_service(&ack.subc_capabilities);
         self.state.service_reads.send_replace(Some(reads));
         if let Some(tx) = self
@@ -4544,6 +4556,9 @@ mod tests {
         ];
         if fed_module::presence::PRESENCE_WORDS_SERVED {
             expected.push("presence-request-words/v1");
+        }
+        if fed_module::presence::PRESENCE_RESULTS_SERVED {
+            expected.push("presence-result/v1");
         }
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);

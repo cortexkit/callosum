@@ -668,7 +668,8 @@ async fn hello_logging_raw_connection(
 #[tokio::test]
 async fn hello_announces_presence_features_for_phone_and_app() {
     use fed_core::session::{
-        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_REVIEW_V1, FEATURE_PRESENCE_WORDS_V1,
+        FEATURE_PRESENCE_MARKS_V1, FEATURE_PRESENCE_RESULT_V1, FEATURE_PRESENCE_REVIEW_V1,
+        FEATURE_PRESENCE_WORDS_V1,
     };
 
     let fixture = hello_logging_fixture("presence-review-hello");
@@ -714,6 +715,10 @@ async fn hello_announces_presence_features_for_phone_and_app() {
             (
                 FEATURE_PRESENCE_WORDS_V1,
                 crate::presence::PRESENCE_WORDS_SERVED,
+            ),
+            (
+                FEATURE_PRESENCE_RESULT_V1,
+                crate::presence::PRESENCE_RESULTS_SERVED,
             ),
         ] {
             assert_eq!(
