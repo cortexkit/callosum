@@ -1,4 +1,3 @@
-
 #[cfg(test)]
 use super::*;
 #[cfg(test)]
@@ -533,7 +532,8 @@ async fn unknown_method_keeps_sixty_second_reads_and_shutdown_stops_them() {
 #[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn failed_watch_read_clears_record_and_logs_warn_once_then_recovers() {
-    let mark = crate::rdv_control::install_test_logger();
+    let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+    let _capture = log.start();
     let vault = Arc::new(ScriptVault::default());
     const FAILURE: &str = "own-key-watch-scripted-read-failure-91822";
     const VERSION: u64 = 9_182_201;
@@ -554,13 +554,19 @@ async fn failed_watch_read_clears_record_and_logs_warn_once_then_recovers() {
     }
     assert_eq!(delivered.load(Ordering::SeqCst), 4);
     assert_eq!(source.current(), Some(record("beef", VERSION)));
-    let records = crate::rdv_control::test_records_since(mark);
+    assert!(!log.text().contains(FAILURE));
+    assert!(!log.text().contains(crate::subc::MSGSIG_CREDENTIAL_ID));
+    let records = log.records();
     let failures: Vec<_> = records
         .iter()
-        .filter(|r| r.message.contains(FAILURE))
+        .filter(|r| {
+            r.message
+                .contains("not announcing this machine's signing key")
+        })
         .collect();
     assert_eq!(failures.len(), 1, "a repeated failure logs once");
     assert_eq!(failures[0].level, tracing::Level::WARN);
+    assert!(failures[0].message.contains("category=read_failed"));
     let tag = format!("version={VERSION}");
     let successes: Vec<_> = records
         .iter()
@@ -808,7 +814,8 @@ async fn fallback_makes_at_most_one_subscribe_after_each_ticks_read() {
 #[tokio::test(start_paused = true)]
 async fn fallback_logs_only_transitions_and_waits_for_a_notice_to_log_recovery() {
     const REASON: &str = "own-key-watch-log-transition-817399";
-    let mark = crate::rdv_control::install_test_logger();
+    let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+    let _capture = log.start();
     let vault = Arc::new(ScriptVault::default());
     for _ in 0..6 {
         vault.full_read("abcd", 7);
@@ -822,9 +829,10 @@ async fn fallback_logs_only_transitions_and_waits_for_a_notice_to_log_recovery()
     let (_, shutdown, task) = start(vault.clone());
     settle().await;
     let lines = || {
-        crate::rdv_control::test_records_since(mark)
+        assert!(!log.text().contains(REASON));
+        log.records()
             .into_iter()
-            .filter(|r| r.message.contains(REASON))
+            .filter(|r| r.message.contains("category=open_failed"))
             .map(|r| {
                 assert_eq!(r.level, tracing::Level::INFO);
                 r.message

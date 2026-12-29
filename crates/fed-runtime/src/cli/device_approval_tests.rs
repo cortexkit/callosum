@@ -2997,7 +2997,10 @@ mod join_flow {
     const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
 
     /// The vault, holding (or not) this computer's account machine key.
-    struct MachineVault(Option<String>);
+    enum MachineVault {
+        Key(Option<String>),
+        Refusal(Value),
+    }
 
     #[async_trait::async_trait]
     impl crate::subc::LocalManagementCall for MachineVault {
@@ -3010,10 +3013,13 @@ mod join_flow {
             assert_eq!(module, crate::subc::VAULT_MODULE_ID);
             let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["params"]["credential_id"], MACHINE_KEY_ID);
-            let result = match (request["method"].as_str().unwrap(), &self.0) {
-                ("credential.status", Some(_)) => json!({"record_version": 1}),
-                ("credential.status", None) => json!({"last_error_code": "not_found"}),
-                ("credential.public_key", Some(public)) => json!({"public_key_hex": public}),
+            let result = match (request["method"].as_str().unwrap(), self) {
+                ("credential.status", Self::Key(Some(_))) => json!({"record_version": 1}),
+                ("credential.status", Self::Key(None)) => json!({"last_error_code": "not_found"}),
+                ("credential.status", Self::Refusal(error)) => json!({"error": error}),
+                ("credential.public_key", Self::Key(Some(public))) => {
+                    json!({"public_key_hex": public})
+                }
                 (method, _) => panic!("unexpected vault request {method}"),
             };
             Ok(serde_json::to_vec(&json!({ "result": result })).unwrap())
@@ -3070,6 +3076,10 @@ mod join_flow {
         machine: Option<String>,
         device: Arc<DeviceKeypair>,
     ) -> Harness {
+        harness_with_vault(url, MachineVault::Key(machine), device)
+    }
+
+    fn harness_with_vault(url: &str, vault: MachineVault, device: Arc<DeviceKeypair>) -> Harness {
         let dir = Dir::new();
         let source = dir.source_with(device.clone());
         let context = crate::secret_ops::Context::new(
@@ -3081,7 +3091,7 @@ mod join_flow {
             Arc::new(crate::rdv_renew::production(source, url)),
         )
         .unwrap()
-        .with_vault(Arc::new(MachineVault(machine)));
+        .with_vault(Arc::new(vault));
         Harness {
             _dir: dir,
             device,
@@ -3319,7 +3329,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(source, &server.url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault(Some(machine.clone())))),
+            .with_vault(Arc::new(MachineVault::Key(Some(machine.clone())))),
         );
         let h = Harness {
             _dir: dir,
@@ -3375,6 +3385,44 @@ mod join_flow {
             "x25519_pubkey_hex": h.device.public().to_hex(),
             "ed25519_pubkey_hex": h.device.require_cloud_signing_key().unwrap().public_key_hex(),
         }), &ed25519_hex(6), "Studio computer")).await.unwrap_err().0, REFUSED);
+
+        const PRIVATE_CODE: &str = "synthetic_private_credential_code_823174";
+        const PRIVATE_MESSAGE: &str = "synthetic private vault message 823174";
+        for (error, safe_code) in [
+            (
+                json!({"code": PRIVATE_CODE, "message": PRIVATE_MESSAGE, "class": PRIVATE_MESSAGE}),
+                "other",
+            ),
+            (
+                json!({"code": PRIVATE_CODE, "class": "unauthorized"}),
+                "unauthorized",
+            ),
+        ] {
+            let h = harness_with_vault(
+                "http://127.0.0.1:9",
+                MachineVault::Refusal(error),
+                Arc::new(DeviceKeypair::generate().unwrap()),
+            );
+            let log = fed_base::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+            let _capture = log.start();
+            let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+            assert_eq!(code, "fed_target_unavailable");
+            assert_eq!(
+                refusal["message"],
+                format!("credential.status refused {MACHINE_KEY_ID}: {PRIVATE_CODE}")
+            );
+            let text = log.text();
+            assert!(
+                text.contains("operation_code=callosum.join_material step_code=machine_key_read"),
+                "{text}"
+            );
+            assert!(text.contains(&format!(
+                "module_code=claustrum operation_code=credential.status error_variant_code=refused code={safe_code} elapsed_ms="
+            )), "{text}");
+            for private in [PRIVATE_CODE, PRIVATE_MESSAGE, MACHINE_KEY_ID] {
+                assert!(!text.contains(private), "{text}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -4021,7 +4069,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(source, &server.url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault(Some(machine.clone())))),
+            .with_vault(Arc::new(MachineVault::Key(Some(machine.clone())))),
         );
         let h = Harness {
             _dir: dir,
@@ -4611,7 +4659,7 @@ mod join_flow {
                 Arc::new(crate::rdv_renew::production(secrets, url)),
             )
             .unwrap()
-            .with_vault(Arc::new(MachineVault(Some(ed25519_hex(6)))));
+            .with_vault(Arc::new(MachineVault::Key(Some(ed25519_hex(6)))));
             let outcome = Arc::new(context)
                 .handle(MATERIAL, Some(&Principal::Direct), material_params())
                 .await;
