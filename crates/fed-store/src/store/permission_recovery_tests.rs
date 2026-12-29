@@ -15,6 +15,41 @@ const CONTAINER: &[u8] = b"held\x00container";
 const DONE: &[u8] = b"pending done";
 
 #[test]
+fn recovery_guard_history_keeps_absent_guards_and_the_last_proven_capability() {
+    let dir = TestDir::new("recovery-guards");
+    let descriptor = trust_store_descriptor(&dir.join("store.db"));
+    let store = FedStore::open(&descriptor).unwrap();
+    assert_eq!(
+        store
+            .record_permission_recovery_guards(&BTreeMap::from([
+                ("claustrum".into(), Some(true)),
+                ("other-guard".into(), Some(false)),
+                ("cingulate".into(), None),
+            ]))
+            .unwrap(),
+        BTreeMap::from([("claustrum".into(), true), ("other-guard".into(), false)])
+    );
+    drop(store);
+
+    let store = FedStore::open(&descriptor).unwrap();
+    assert_eq!(
+        store
+            .record_permission_recovery_guards(&BTreeMap::from([(
+                "other-guard".into(),
+                Some(true),
+            )]))
+            .unwrap(),
+        BTreeMap::from([("claustrum".into(), true), ("other-guard".into(), true)])
+    );
+    assert_eq!(
+        store
+            .record_permission_recovery_guards(&BTreeMap::from([("claustrum".into(), None)]))
+            .unwrap(),
+        BTreeMap::from([("claustrum".into(), false), ("other-guard".into(), true)])
+    );
+}
+
+#[test]
 fn skipped_removal_blockers_require_exact_or_verified_record_evidence() {
     let dir = TestDir::new("recovery-skips");
     let descriptor = trust_store_descriptor(&dir.join("store.db"));

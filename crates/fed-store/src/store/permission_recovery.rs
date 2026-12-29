@@ -137,6 +137,37 @@ pub(super) fn migrate(store: &SqliteStore) -> Result<MarkedOutcome, StoreError> 
 }
 
 impl FedStore {
+    /// Record the latest proven catalog registrations and return the durable guard set.
+    /// `None` means the registration no longer declares the guard role. It can
+    /// mark a known guard incompatible, but must not enroll an unrelated module.
+    /// IDs absent from the catalog keep their last proven capability.
+    pub fn record_permission_recovery_guards(
+        &self,
+        registrations: &BTreeMap<String, Option<bool>>,
+    ) -> Result<BTreeMap<String, bool>, StoreError> {
+        if registrations.is_empty() {
+            return self.store.with_read(recovery_guards);
+        }
+        with_write_transaction(self, |tx| {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO permission_recovery_guards (module_id, record_hold) VALUES (?1, ?2)
+                 ON CONFLICT (module_id) DO UPDATE SET record_hold = excluded.record_hold
+                 WHERE record_hold != excluded.record_hold",
+            )?;
+            let mut invalidate = tx.prepare_cached(
+                "UPDATE permission_recovery_guards SET record_hold = 0
+                 WHERE module_id = ?1 AND record_hold = 1",
+            )?;
+            for (module, capability) in registrations {
+                match capability {
+                    Some(record_hold) => upsert.execute(rusqlite::params![module, record_hold])?,
+                    None => invalidate.execute([module])?,
+                };
+            }
+            recovery_guards(tx)
+        })
+    }
+
     /// Latest durable skip blockers for local status. A receipt or release
     /// must check them again inside its own write transaction.
     pub fn permission_recovery_skipped_removals(
@@ -154,6 +185,13 @@ impl FedStore {
         self.store
             .with_conn(|conn| reader_mode_for(conn, env!("CARGO_PKG_VERSION")))
     }
+}
+
+fn recovery_guards(conn: &rusqlite::Connection) -> rusqlite::Result<BTreeMap<String, bool>> {
+    let mut query =
+        conn.prepare_cached("SELECT module_id, record_hold FROM permission_recovery_guards")?;
+    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
 }
 
 fn reader_mode_for(conn: &rusqlite::Connection, running_version: &str) -> rusqlite::Result<bool> {

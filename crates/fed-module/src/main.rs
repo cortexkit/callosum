@@ -1322,7 +1322,7 @@ async fn run_module(
         remote_pairing: Default::default(),
         secrets: std::sync::OnceLock::from(Arc::clone(&secrets)),
         keypair: Arc::clone(&keypair),
-        catalog: CatalogClient::new(&connection_file),
+        catalog: CatalogClient::new(&connection_file).with_recovery_guards(Arc::clone(&store)),
         catalog_tx: new_catalog_watch(),
         active_peers: Default::default(),
         sharing: Default::default(),

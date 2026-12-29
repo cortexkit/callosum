@@ -48,6 +48,7 @@ pub use returned_card::{
 pub use service_reads::Reads;
 
 const ROLE: &str = "fleet-guard/v1";
+const RECORD_HOLD_CAPABILITY: &str = "record-hold/v1";
 /// The capability of a module that tells the second keys of devices, which sign
 /// without asking the person, from the first ones.
 const TAP_CAPABILITY: &str = "fleet-guard-tap/v1";
@@ -95,6 +96,27 @@ fn provides(entry: &CatalogEntry, capability: &str) -> bool {
         .capabilities
         .as_ref()
         .is_some_and(|caps| caps.provides.iter().any(|name| name == capability))
+}
+
+pub(crate) fn recovery_guard_observations(
+    entries: &[CatalogEntry],
+) -> BTreeMap<String, Option<bool>> {
+    entries
+        .iter()
+        .filter(|entry| {
+            is_live_entry(entry)
+                && entry.incarnation.is_some()
+                && entry.spawn.is_some()
+                && fed_core::profile::valid_identifier(&entry.module_id)
+        })
+        .map(|entry| {
+            let capability = entry
+                .role_declarations
+                .contains_key(ROLE)
+                .then(|| provides(entry, RECORD_HOLD_CAPABILITY));
+            (entry.module_id.clone(), capability)
+        })
+        .collect()
 }
 
 pub(crate) fn approvals_takes_taps(entries: &[CatalogEntry]) -> bool {
