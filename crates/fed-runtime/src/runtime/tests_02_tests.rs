@@ -1841,6 +1841,8 @@ struct Harness {
     /// This side's device key, for a test that opens a second session to the
     /// same peer, as a reconnect does.
     origin_keypair: DeviceKeypair,
+    /// Vector tests use the same fixed computer key in the handshake and runtime.
+    serving_identity: Option<DeviceKeypair>,
     negotiated: NegotiatedSession,
     peer_stream: DuplexStream,
     peer_noise: NoiseSession,
@@ -1895,6 +1897,23 @@ impl Harness {
         phone: PhoneHello,
         fixture_identity: Option<(DeviceKeypair, &str)>,
     ) -> Self {
+        Self::new_with_identities(
+            serving_features,
+            with_exposure,
+            phone,
+            fixture_identity,
+            None,
+        )
+        .await
+    }
+
+    async fn new_with_identities(
+        serving_features: &[&str],
+        with_exposure: bool,
+        phone: PhoneHello,
+        fixture_identity: Option<(DeviceKeypair, &str)>,
+        serving_identity: Option<DeviceKeypair>,
+    ) -> Self {
         let root = temp_dir("runtime");
         let desc = descriptor(&root);
         let mut store = FedStore::open(&desc).unwrap();
@@ -1911,7 +1930,9 @@ impl Harness {
             None => DeviceKeypair::generate().unwrap(),
         };
         let store = Arc::new(store);
-        let alice = DeviceKeypair::generate().unwrap();
+        let alice = serving_identity
+            .clone()
+            .unwrap_or_else(|| DeviceKeypair::generate().unwrap());
         // The serving ledger refuses a device the store shows as removed, so
         // the remote peer is paired in the store as well as in memory.
         store.pair_device_for_test(bob.public()).unwrap();
@@ -2001,6 +2022,7 @@ impl Harness {
             peer_public: bob_pub,
             phone_keypair: bob,
             origin_keypair: alice,
+            serving_identity,
             negotiated: origin_negotiated,
             peer_stream,
             peer_noise,
@@ -2104,7 +2126,11 @@ impl Harness {
         Arc<ConsumerDispatchShared>,
         Arc<PeerLink>,
     ) {
-        let own_keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        let own_keypair = Arc::new(
+            self.serving_identity
+                .clone()
+                .unwrap_or_else(|| DeviceKeypair::generate().unwrap()),
+        );
         let exposure_json = serde_json::to_string(exposure).unwrap();
         let raw_profile = format!(
             r#"{{

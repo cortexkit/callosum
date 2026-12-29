@@ -8,8 +8,8 @@ use subc_protocol::FrameType;
 
 const WAIT: Duration = Duration::from_secs(30);
 
-struct IntroductionFixture {
-    page: PageFixture,
+pub(super) struct IntroductionFixture {
+    pub(super) page: PageFixture,
     service: Service,
     hub: Arc<RemotePairHub>,
     computers: [(PublicKey, u64); 2],
@@ -22,19 +22,31 @@ impl IntroductionFixture {
     }
 
     async fn with_manual_route(manual_route: bool) -> Self {
+        let keys = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+        Self::with_computers(manual_route, keys, phone_harness().await).await
+    }
+
+    pub(super) async fn with_computers(
+        manual_route: bool,
+        keys: [PublicKey; 2],
+        harness: Harness,
+    ) -> Self {
         let (dispatch, daemon) = if manual_route {
             scripted_daemon::start_with_manual_route_opens("phone-introduction").await
         } else {
             scripted_daemon::start("phone-introduction").await
         };
         let page =
-            PageFixture::with_dispatch("ws://127.0.0.1:1/v1/ws".into(), dispatch.clone()).await;
+            PageFixture::with_harness(harness, "ws://127.0.0.1:1/v1/ws".into(), dispatch.clone());
         let router = page_router(&page.peer);
         let hub = install_link_hub(&page.peer, &router);
         let machines = [41, 42].map(|byte| subc_protocol::MachineId::from_bytes([byte; 16]));
-        let computers = machines.each_ref().map(|machine| {
-            let key = DeviceKeypair::generate().unwrap().public();
-            (key, pair_link_computer(&page.peer, key, Some(machine)))
+        let computers = std::array::from_fn(|index| {
+            let key = keys[index];
+            (
+                key,
+                pair_link_computer(&page.peer, key, Some(&machines[index])),
+            )
         });
         let mut service =
             Service::serving(&page.peer.harness.root, hub.clone(), dispatch, daemon).await;
@@ -56,12 +68,12 @@ impl IntroductionFixture {
         self.computers.map(|(key, _)| key)
     }
 
-    fn request(&self) -> Value {
+    pub(super) fn request(&self) -> Value {
         let [left, right] = self.keys().map(|key| key.fingerprint());
         json!({"method": INTRODUCE, "params": {"left": left, "right": right}})
     }
 
-    fn history_len(&self) -> usize {
+    pub(super) fn history_len(&self) -> usize {
         self.page
             .peer
             .harness
@@ -71,7 +83,7 @@ impl IntroductionFixture {
             .len()
     }
 
-    async fn report(&self, index: usize) {
+    pub(super) async fn report(&self, index: usize) {
         report_missing_link(&self.page.peer, &self.hub, self.computers[index]).await;
     }
 
@@ -87,7 +99,7 @@ impl IntroductionFixture {
         assert_eq!(reply["code"], code, "{reply}");
     }
 
-    async fn start(&mut self, seq: u64) -> u64 {
+    pub(super) async fn start(&mut self, seq: u64) -> u64 {
         self.start_with_deadline(seq, 30_000).await
     }
 
@@ -106,11 +118,11 @@ impl IntroductionFixture {
             .unwrap()
     }
 
-    async fn yes(&mut self, corr: u64) -> OutboundCallFrame {
+    pub(super) async fn yes(&mut self, corr: u64) -> OutboundCallFrame {
         self.finish(corr, FrameType::Response, confirmed()).await
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.service.stop().await;
         self.page.peer.cleanup();
     }

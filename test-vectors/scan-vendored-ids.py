@@ -2731,6 +2731,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated rename-ops-v1 vectors)",
         "source_path": "crates/fed-runtime/src/rdv_control/rdv_control_tests.rs",
     },
+    **{
+        f"test-vectors/computer-page-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "callosum (production-generated computer-page-v1 vectors)",
+            "source_path": (
+                "crates/fed-runtime/src/runtime/phone_page_vectors_tests.rs"
+                if name == "vectors.json"
+                else f"test-vectors/computer-page-v1/{name}"
+            ),
+        }
+        for name, digest in {
+            "README.md": "224a506179dbc48403262caca725c2a1e901c766922371fdd73549db5fce376a",
+            "SHA256SUMS": "6e75b895e52ed3c63f548482e00d4e01c858c1c36e90f23e38ea9aff03412ad4",
+            "vectors.json": "cc3badc2f8016600101e50cc0e4e266d5db6cd1890142d87388eaf27c54964f1",
+        }.items()
+    },
     "test-vectors/paired-devices/cases.json": {
         "sha256": "9bf5afa89ce776252e8a0e7bbadefe83799bda111da97748dce6349414f30901",
         "source_repo": "callosum (production-generated paired-devices vectors)",

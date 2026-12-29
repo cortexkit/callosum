@@ -8,6 +8,8 @@ mod phone_introduction_tests;
 mod phone_leave_hold_tests;
 #[path = "phone_leave_tests.rs"]
 mod phone_leave_tests;
+#[path = "phone_page_vectors_tests.rs"]
+mod phone_page_vectors_tests;
 #[path = "phone_rename_tests.rs"]
 mod phone_rename_tests;
 #[path = "phone_unpair_tests.rs"]
@@ -514,6 +516,10 @@ async fn phone_management_restore_hold_withdraws_both_catalog_and_call_but_vault
 
 fn add_device(peer: &ConsentPeer, class: DeviceClass) -> (PublicKey, u64) {
     let key = DeviceKeypair::generate().unwrap().public();
+    (key, add_device_with_key(peer, key, class))
+}
+
+fn add_device_with_key(peer: &ConsentPeer, key: PublicKey, class: DeviceClass) -> u64 {
     let roster = peer
         .harness
         .store
@@ -527,15 +533,13 @@ fn add_device(peer: &ConsentPeer, class: DeviceClass) -> (PublicKey, u64) {
         class.as_str(),
     )
     .unwrap();
-    let counter = peer
-        .harness
+    peer.harness
         .store
         .roster_ceremony_counter(key)
         .unwrap()
         .unwrap()
         .try_into()
-        .unwrap();
-    (key, counter)
+        .unwrap()
 }
 
 fn row(page: &Value, key: PublicKey) -> Option<&Value> {
@@ -714,7 +718,14 @@ impl PageFixture {
     }
 
     async fn with_dispatch(control_url: String, dispatch: Arc<ConsumerDispatchShared>) -> Self {
-        let mut harness = phone_harness().await;
+        Self::with_harness(phone_harness().await, control_url, dispatch)
+    }
+
+    fn with_harness(
+        mut harness: Harness,
+        control_url: String,
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> Self {
         let (settings, receiver) = watch::channel(Some(crate::settings::Settings::default()));
         harness.settings = Some(receiver);
         harness.rendezvous = Some(fed_core::profile::RendezvousConfig {

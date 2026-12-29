@@ -54,12 +54,65 @@ fn call(peer: &ConsentPeer, effect: EffectRef, request: &Value, deadline_ms: u64
     }
 }
 
-fn register_transport(peer: &ConsentPeer, handle: SessionHandle) -> LeaveSession {
+pub(super) fn register_transport(peer: &ConsentPeer, handle: SessionHandle) -> LeaveSession {
     peer.session.shared.roster.leave_teardown.register(
         peer.harness.peer_public,
         peer.session.pairing_counter.unwrap(),
         handle,
     )
+}
+
+pub(super) fn pair_phone_again(peer: &ConsentPeer) -> u64 {
+    use crate::store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+        RdvPairingConfirmationOutcome,
+    };
+
+    let key = peer.harness.peer_public;
+    let path = peer.harness.root.join("store.db");
+    rdv_cli_begin_pairing_ceremony_for_machine(&path, key, fed_core::time::now_ms() + 60_000, None)
+        .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&path, key, None, "phone").unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    db(peer)
+        .execute(
+            "UPDATE roster SET build_class = 'production' WHERE peer_pubkey_hex = ?1",
+            [key.to_hex()],
+        )
+        .unwrap();
+    let shared = &peer.session.shared;
+    let counter =
+        u64::try_from(shared.store.roster_ceremony_counter(key).unwrap().unwrap()).unwrap();
+    assert_ne!(peer.session.pairing_counter, Some(counter));
+    shared.roster.leave_teardown.newer_pairing(key, counter);
+    counter
+}
+
+pub(super) async fn admit_replacement(peer: &mut ConsentPeer, counter: u64) -> SessionHandle {
+    let (replacement, _) = peer.harness.reopen_session().await;
+    let admission = &peer.harness.admission;
+    let entry = peer.harness.store.roster_entry(peer.harness.peer_public);
+    admission.publish_roster_entry(entry.unwrap().unwrap());
+    let (generation, authority, fence) = admission
+        .bind_session(replacement.clone(), &peer.harness.negotiated, false)
+        .unwrap();
+    assert!(admission.final_install(
+        generation,
+        &peer.harness.link_handle,
+        &ExecutionBudget::new(8),
+        8
+    ));
+    peer.session.admission_generation = generation;
+    peer.session.authority_generation = authority;
+    peer.session.session_fence = fence;
+    peer.session.pairing_counter = Some(counter);
+    peer.session.release_build = admission.session_release_build(generation);
+    peer.session.release_build.store(true, Ordering::Release);
+    peer.session.handle = replacement.clone();
+    install_forwarder(peer, 4096);
+    replacement
 }
 
 fn stored_state(harness: &Harness, effect: &EffectRef) -> Option<String> {
@@ -576,11 +629,6 @@ async fn phone_management_leave_rechecks_transient_account_removal_after_profile
 
 #[tokio::test]
 async fn phone_management_leave_repair_cannot_replay_or_retire_the_new_pairing() {
-    use crate::store::{
-        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
-        RdvPairingConfirmationOutcome,
-    };
-
     let mut f = PageFixture::new().await;
     let key = f.peer.harness.peer_public;
     let (unsigned_target, _) = add_device(&f.peer, DeviceClass::Sim);
@@ -610,19 +658,7 @@ async fn phone_management_leave_repair_cannot_replay_or_retire_the_new_pairing()
     );
 
     // A new pairing can be established while the first call is still settling.
-    let path = f.peer.harness.root.join("store.db");
-    rdv_cli_begin_pairing_ceremony_for_machine(&path, key, fed_core::time::now_ms() + 60_000, None)
-        .unwrap();
-    assert_eq!(
-        rdv_cli_confirm_pairing_ceremony_for_device(&path, key, None, "phone").unwrap(),
-        RdvPairingConfirmationOutcome::Granted
-    );
-    db(&f.peer)
-        .execute(
-            "UPDATE roster SET build_class = 'production' WHERE peer_pubkey_hex = ?1",
-            [key.to_hex()],
-        )
-        .unwrap();
+    let counter = pair_phone_again(&f.peer);
     assert_eq!(
         shared
             .store
@@ -630,35 +666,12 @@ async fn phone_management_leave_repair_cannot_replay_or_retire_the_new_pairing()
             .unwrap(),
         LedgerAnswer::Expired
     );
-    let counter =
-        u64::try_from(shared.store.roster_ceremony_counter(key).unwrap().unwrap()).unwrap();
-    assert_ne!(f.peer.session.pairing_counter, Some(counter));
-    shared.roster.leave_teardown.newer_pairing(key, counter);
     resume.send(()).unwrap();
     let old_output = terminal(&mut f).await;
     assert_eq!(old_output.body, b"{}");
     assert_eq!(stored_state(&f.peer.harness, &retirement), None);
 
-    let (replacement, _) = f.peer.harness.reopen_session().await;
-    let admission = &f.peer.harness.admission;
-    admission.publish_roster_entry(shared.store.roster_entry(key).unwrap().unwrap());
-    let (generation, authority, fence) = admission
-        .bind_session(replacement.clone(), &f.peer.harness.negotiated, false)
-        .unwrap();
-    assert!(admission.final_install(
-        generation,
-        &f.peer.harness.link_handle,
-        &ExecutionBudget::new(8),
-        8
-    ));
-    f.peer.session.admission_generation = generation;
-    f.peer.session.authority_generation = authority;
-    f.peer.session.session_fence = fence;
-    f.peer.session.pairing_counter = Some(counter);
-    f.peer.session.release_build = admission.session_release_build(generation);
-    f.peer.session.release_build.store(true, Ordering::Release);
-    f.peer.session.handle = replacement.clone();
-    install_forwarder(&mut f.peer, 4096);
+    let replacement = admit_replacement(&mut f.peer, counter).await;
     let _new_transport = register_transport(&f.peer, replacement.clone());
     // Register the same public key for the new pairing; a rejected signature
     // must not be explained by a missing key or a changed target pairing.
