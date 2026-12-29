@@ -3145,6 +3145,18 @@ mod join_flow {
                 serde_json::from_str(vectors[index]["stdout"].as_str().unwrap()).unwrap();
             assert_eq!(reply, sample);
         }
+        // The old join_status used the same empty-parameter decoder as join_copy.
+        let (code, refusal) = call(&h, COPY, json!({"with_waiting_date": true}))
+            .await
+            .unwrap_err();
+        assert_eq!(code, REFUSED);
+        assert_eq!(
+            refusal,
+            json!({
+                "message": "invalid join parameters: unknown field `with_waiting_date`, there are no fields",
+                "detail": {"reason": "invalid_request"},
+            })
+        );
     }
 
     async fn call(h: &Harness, operation: &str, params: Value) -> Result<Value, (String, Value)> {
@@ -3359,6 +3371,12 @@ mod join_flow {
             call(&h, STATUS, json!({})).await.unwrap(),
             json!({"state":"none"})
         );
+        assert_eq!(
+            call(&h, STATUS, json!({"with_waiting_date": true}))
+                .await
+                .unwrap(),
+            json!({"state":"none"})
+        );
         let material = call(&h, MATERIAL, material_params()).await.unwrap();
         call(
             &h,
@@ -3382,7 +3400,9 @@ mod join_flow {
         tokio::time::advance(std::time::Duration::from_secs(90)).await;
         tokio::time::resume();
         assert_eq!(
-            call(&h, STATUS, json!({})).await.unwrap(),
+            call(&h, STATUS, json!({"with_waiting_date": true}))
+                .await
+                .unwrap(),
             json!({"state":"active","enrollment_id":ID,"account":ACCOUNT})
         );
         assert_eq!(
@@ -3907,10 +3927,12 @@ mod join_flow {
         let machine = ed25519_hex(6);
         let h = harness("http://127.0.0.1:9", Some(machine.clone()));
         seed_pending(&h, &machine);
-        assert_eq!(
-            call(&h, STATUS, json!({})).await.unwrap_err().0,
-            "fed_target_unavailable"
-        );
+        for params in [json!({}), json!({"with_waiting_date": true})] {
+            assert_eq!(
+                call(&h, STATUS, params).await.unwrap_err().0,
+                "fed_target_unavailable"
+            );
+        }
     }
 
     /// A join that was cancelled on another device is still saved here until somebody asks. It
@@ -4011,15 +4033,121 @@ mod join_flow {
             seed_pending(&h, &machine);
             for _ in 0..2 {
                 assert_eq!(
-                    call(&h, STATUS, json!({})).await.unwrap(),
-                    json!({"state":"pending", "enrollment_id": ID})
+                    call(&h, STATUS, json!({"with_waiting_date": true}))
+                        .await
+                        .unwrap(),
+                    json!({"state":"pending", "enrollment_id": ID, "activate_after_ms": "172801000"})
                 );
             }
+            assert_eq!(
+                call(&h, STATUS, json!({})).await.unwrap(),
+                json!({"state":"pending", "enrollment_id": ID})
+            );
             tokio::time::pause();
             tokio::time::advance(std::time::Duration::from_secs(600)).await;
             tokio::time::resume();
             assert_eq!(call(&h, STATUS, json!({})).await.unwrap_err().0, REFUSED);
             assert_eq!(server.finish(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn join_status_waiting_date_samples_follow_the_latest_view() {
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let pending = pair_view(&device, &machine, "pending");
+        let revised = |date: &str| {
+            let mut revised = pending.clone();
+            // A date can change without a state transition or a version bump.
+            revised.activate_after_ms = date.into();
+            status(&revised)
+        };
+        let mut missing = status(&pending);
+        missing["enrollment"]
+            .as_object_mut()
+            .unwrap()
+            .remove("activate_after_ms");
+        let server = Server::new(vec![
+            Step::get(&path(""), status(&pending)),
+            Step::get(&path(""), revised("259201000")),
+            Step::get(&path(""), revised("86401000")),
+            Step::get(&path(""), missing),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine), device);
+        seed_enrollment(&h, pending);
+
+        let mut cases = Vec::new();
+        let with_date = json!({"with_waiting_date": true});
+        for (name, params, after_floor, date) in [
+            ("initial_date", with_date.clone(), false, Some("172801000")),
+            ("legacy_pending", json!({}), false, None),
+            (
+                "date_moves_later",
+                with_date.clone(),
+                true,
+                Some("259201000"),
+            ),
+            (
+                "saved_date_during_floor",
+                with_date.clone(),
+                false,
+                Some("259201000"),
+            ),
+            (
+                "date_moves_earlier",
+                with_date.clone(),
+                true,
+                Some("86401000"),
+            ),
+        ] {
+            if after_floor {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(90)).await;
+                tokio::time::resume();
+            }
+            let reply = call(&h, STATUS, params.clone()).await.unwrap();
+            let mut expected = json!({"state":"pending", "enrollment_id": ID});
+            if let Some(date) = date {
+                expected["activate_after_ms"] = json!(date);
+            }
+            assert_eq!(reply, expected, "{name}");
+            cases.push(json!({"name": name, "request": {"method": STATUS, "params": params}, "reply": reply}));
+        }
+        assert_eq!(
+            call(&h, STATUS, json!({"with_waiting_date": false}))
+                .await
+                .unwrap(),
+            json!({"state":"pending", "enrollment_id": ID})
+        );
+        for bad in [
+            json!({"with_waiting_date": "true"}),
+            json!({"with_waiting_date": true, "unexpected": true}),
+        ] {
+            let (code, error) = call(&h, STATUS, bad).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(error["detail"], json!({"reason": "invalid_request"}));
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(90)).await;
+        tokio::time::resume();
+        let (code, error) = call(&h, STATUS, with_date.clone()).await.unwrap_err();
+        assert_eq!(code, "fed_target_unavailable");
+        cases.push(json!({"name": "missing_cloud_date", "request": {"method": STATUS, "params": with_date}, "error": {"code": code, "message": error["message"]}}));
+        assert_eq!(server.finish(), 4);
+
+        let bytes = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({"cases": cases})).unwrap()
+        );
+        if let Some(output) = std::env::var_os("JOIN_WAITING_DATE_VECTOR_OUTPUT") {
+            let output = PathBuf::from(output);
+            fs::create_dir_all(&output).unwrap();
+            fs::write(output.join("cases.json"), bytes).unwrap();
+        } else {
+            let published = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/join-waiting-date-v1/cases.json");
+            assert_eq!(fs::read_to_string(published).unwrap(), bytes);
         }
     }
 

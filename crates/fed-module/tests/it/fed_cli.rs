@@ -140,6 +140,10 @@ fn help_at_every_command_level_without_a_store() {
         ),
         ("devices removal-cancel", &["<removal>", "--store"]),
         (
+            "join status",
+            &["[--with-waiting-date]", "activate_after_ms"],
+        ),
+        (
             "enroll",
             &[
                 "--resume",

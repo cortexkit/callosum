@@ -216,6 +216,12 @@ struct NoParams {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct StatusParams {
+    with_waiting_date: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CancelParams {
     /// Stop only the join that waits under this id.
     #[serde(default, deserialize_with = "present")]
@@ -323,8 +329,8 @@ pub(crate) async fn handle(
                 "the input needs account_token and signin_context, both strings, and nothing else",
             )),
         },
-        STATUS => match decode::<NoParams>(params) {
-            Ok(_) => status(context).await,
+        STATUS => match status_waiting_date(params) {
+            Ok(with_waiting_date) => status(context, with_waiting_date).await,
             Err(refusal) => Err(refusal),
         },
         COPY => decode::<NoParams>(params).map(|_| match context.secrets.device_copy_header() {
@@ -417,6 +423,15 @@ async fn request_is_unreadable(context: &Arc<Context>) -> Result<bool, JoinError
 fn decode<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, JoinError> {
     serde_json::from_value(params)
         .map_err(|error| refused(InvalidRequest, format!("invalid join parameters: {error}")))
+}
+
+fn status_waiting_date(params: Value) -> Result<bool, JoinError> {
+    if params.get("with_waiting_date").is_some() {
+        decode::<StatusParams>(params).map(|params| params.with_waiting_date)
+    } else {
+        // Keep the legacy parameter refusals as well as successful replies unchanged.
+        decode::<NoParams>(params).map(|_| false)
+    }
 }
 
 fn vault(context: &Context) -> Result<&Arc<dyn LocalManagementCall>, JoinError> {
@@ -603,7 +618,7 @@ async fn refuse_if_waiting(context: &Arc<Context>) -> Result<(), JoinError> {
     if saved.is_join() {
         // The person starts a new join now, so the delay between two polls doesn't apply.
         *crate::lock_poison::lock(&context.join_poll_floor) = None;
-        match status(context).await {
+        match status(context, false).await {
             Ok(reply) if reply["state"] == "active" => return Err(already_joined(context)),
             Err(error @ JoinError::Unavailable(_)) => return Err(error),
             Err(JoinError::Refused(Ended, ..))
@@ -974,7 +989,7 @@ async fn enroll(context: &Arc<Context>, params: JoinEnrollParams) -> Result<Valu
         })
         .await;
     match started {
-        Ok(EnrollmentOutcome::Active { .. }) => status(context).await,
+        Ok(EnrollmentOutcome::Active { .. }) => status(context, false).await,
         Ok(EnrollmentOutcome::Pending {
             enrollment,
             code,
@@ -1058,7 +1073,15 @@ fn shown_id(result: &PairJoinResult) -> String {
         .collect()
 }
 
-async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
+fn pending_status(enrollment: &EnrollmentView, with_waiting_date: bool) -> Value {
+    let mut reply = json!({"state": "pending", "enrollment_id": enrollment.enrollment_id});
+    if with_waiting_date {
+        reply["activate_after_ms"] = json!(enrollment.activate_after_ms);
+    }
+    reply
+}
+
+async fn status(context: &Arc<Context>, with_waiting_date: bool) -> Result<Value, JoinError> {
     let client = client(context);
     let Some(saved) = saved_request(context, &client).await? else {
         *crate::lock_poison::lock(&context.join_poll_floor) = None;
@@ -1114,7 +1137,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         if floor.as_ref().is_some_and(|floor| {
             floor.enrollment_id == enrollment_id && floor.since.elapsed() < floor.delay
         }) {
-            return Ok(json!({"state": "pending", "enrollment_id": enrollment_id}));
+            return Ok(pending_status(&saved.enrollment, with_waiting_date));
         }
         *floor = None;
     }
@@ -1129,9 +1152,13 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         })) if poll_errors > 0 => Err(unavailable(format!(
             "the cloud did not answer; check again in {retry_after_s} s"
         ))),
-        Ok(Some(EnrollmentOutcome::Pending { retry_after_s, .. })) => {
+        Ok(Some(EnrollmentOutcome::Pending {
+            enrollment,
+            retry_after_s,
+            ..
+        })) => {
             remember_poll_delay(context, &enrollment_id, retry_after_s);
-            Ok(json!({"state": "pending", "enrollment_id": enrollment_id}))
+            Ok(pending_status(&enrollment, with_waiting_date))
         }
         // The writer lock is held since the record above was read, so it can't have
         // gone; report it as unavailable rather than guess what happened.
@@ -1387,7 +1414,7 @@ where
     }
     // The saved join was refused for its key, so the service's poll delay doesn't apply.
     *crate::lock_poison::lock(&context.join_poll_floor) = None;
-    outcome(status(&context).await)
+    outcome(status(&context, false).await)
 }
 
 type KeptKey = (String, AccountSigningKeyPin);

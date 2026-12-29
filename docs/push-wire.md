@@ -1678,6 +1678,20 @@ another sign-in over the join.
   else polls a saved join, so `ck account` calls this each time it checks its own
   half. While the daemon is running, a call before the saved join's poll delay
   elapses answers `pending` without another cloud request.
+  `ck callosum join status --with-waiting-date` sends `{"with_waiting_date":true}`
+  instead of `{}`. Only that opt-in adds `activate_after_ms` to a `pending` reply
+  (a decimal string of Unix milliseconds, as in `join_enroll`). A successful
+  poll uses the date in its reply, which may move earlier or later even when
+  `state_version` stays the same. During the poll delay, or when the cloud
+  asks the daemon to wait without supplying a new view, the date is the last one
+  saved, not a deadline the cloud just confirmed. A failed poll, including a
+  malformed cloud reply without the date, still reports an error, not the saved
+  date. The CLI retries with `{}` only on the exact parameter refusal an older
+  local service returns before polling; its pending reply has no date. A lost
+  reply or a successful reply without a date does not cause a retry, since status
+  may have collected the credential. Without the flag, the request and all
+  replies are unchanged for strict readers. See
+  [samples](../test-vectors/join-waiting-date-v1/README.md).
 - `callosum.join_copy {}` is read-only and has the same callers as `join_status`.
   `ck callosum join copy` reads no input and exits 0 with `{"device_copy":"v1 <copy> <counts_since_ms>"}`,
   or `{}` when the local service did not supply the copy information.
